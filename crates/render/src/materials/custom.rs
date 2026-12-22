@@ -1,17 +1,17 @@
-//! Phase 1 GPU programmable custom-material runtime:
+//! Phase 2 GPU programmable custom-material runtime:
 //! - Deterministic 32 KiB uniform parameter buffer (`@group(0) @binding(16)`, 2048 `vec4f`s)
-//! - Zero storage buffers consumed (`vis_resolve` stays at 6/8, 7/8 with `+rays`)
+//! - Zero storage buffers consumed (`vis_resolve` stays at <= 6/8, <= 7/8 with `+rays`)
 //! - Slot 0 reserved for the terrain ground custom-material header
 //! - Per-frame static packing for `MaterialAsset` & `MaterialInstance` with 60 Hz
 //!   `State::named_material_params` interpolation, plus dynamic per-actor `MaterialOverride.params`
-//! - BLAKE3 shader fingerprint for zero-recompile hot-reload when only parameter values change.
+//! - WPO `maxDisplacementMeters` packed into `custom_mat[3]` and `has_vertex` bit 4 (`16`) in `custom_mat[2]`
+//! - Fast `slot_hash(master_id, param_base)` for shadow-cache invalidation on WPO / masked parameter changes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use wgpu as w;
 use world::materials::{
     BlendMode, MAX_MATERIAL_PARAMS_VEC4, ParamLayout, ParamValue, ResolvedMaterial,
-    apply_custom_materials, has_programmable_materials, layout_params, master_indices,
-    pack_instance_params, resolve,
+    has_programmable_materials, layout_params, master_indices, pack_instance_params, resolve,
 };
 
 /// Unbound surface slot sentinel matching `world::materials::shader::UNBOUND_SURFACE_SLOT`
@@ -21,22 +21,12 @@ pub(crate) const UNBOUND_SURFACE_SLOT: u32 = 248;
 /// Byte size of the GPU `OEMaterialParamTable` uniform buffer (`2048 * 16 = 32,768 B < 49,152 B`).
 pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
 
-const CUSTOM_SEP: &str = "\0__OE_CUSTOM_MAT_SPLIT__\0";
-const CUSTOM_TEMPLATE: &str = concat!(
-    "/*OE_CUSTOM_MATERIAL_DECLS*/",
-    "\0__OE_CUSTOM_MAT_SPLIT__\0",
-    "/*OE_CUSTOM_MATERIAL_SURFACE*/",
-    "\0__OE_CUSTOM_MAT_SPLIT__\0",
-    "/*OE_CUSTOM_MATERIAL_MASK*/",
-    "\0__OE_CUSTOM_MAT_SPLIT__\0",
-    "/*OE_CUSTOM_SHADOW_MASK*/",
-);
-
 /// Packs custom material flags into `custom_mat.z` (and `oe_mat_params.data[0].z`):
 /// - bit 0 (`1`): `two_sided`
 /// - bit 1 (`2`): `has_mask` (`BlendMode::Masked`)
 /// - bit 2 (`4`): `unlit`
 /// - bit 3 (`8`): `translucent` (`BlendMode::Translucent`)
+/// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -51,16 +41,16 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     if resolved.blend == BlendMode::Translucent {
         flags |= 8;
     }
+    if resolved.has_vertex() {
+        flags |= 16;
+    }
     flags
 }
 
-/// Computes a deterministic BLAKE3 digest of all shader-affecting custom material
-/// declarations (`project.material_functions` + programmable `project.materials`
-/// WGSL bodies and parameter layouts).
-///
-/// Editing ONLY `MaterialInstance` values or `MaterialAsset` numeric/color defaults
-/// preserves the exact same fingerprint so live hot-reload uploads uniform bytes
-/// without rebuilding any GPU pipelines.
+/// Computes an aggregate BLAKE3 digest across all programmable Master Material
+/// shader fingerprints in `project`. Editing ONLY `MaterialInstance` values or
+/// `MaterialAsset` numeric/color defaults preserves the exact same fingerprint.
+#[cfg(test)]
 pub(crate) fn shader_fingerprint(project: &world::Project) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     let enabled = has_programmable_materials(project);
@@ -68,261 +58,17 @@ pub(crate) fn shader_fingerprint(project: &world::Project) -> [u8; 32] {
     if !enabled {
         return *h.finalize().as_bytes();
     }
-
     let indices = master_indices(project);
-    h.update(&(project.material_functions.len() as u32).to_le_bytes());
-    for (name, func) in &project.material_functions {
-        h.update(b"fn:");
-        h.update(&(name.len() as u32).to_le_bytes());
-        h.update(name.as_bytes());
-        h.update(&(func.params.len() as u32).to_le_bytes());
-        for p in &func.params {
-            h.update(&(p.name.len() as u32).to_le_bytes());
-            h.update(p.name.as_bytes());
-            h.update(p.ty.wgsl().as_bytes());
-            h.update(b";");
-        }
-        h.update(func.returns.wgsl().as_bytes());
-        h.update(&(func.body.len() as u32).to_le_bytes());
-        h.update(func.body.as_bytes());
-    }
-
     h.update(&(indices.len() as u32).to_le_bytes());
     for (id, &idx) in &indices {
-        let Some(mat) = project.materials.get(id) else {
-            continue;
-        };
-        h.update(b"mat:");
         h.update(&idx.to_le_bytes());
         h.update(&(id.len() as u32).to_le_bytes());
         h.update(id.as_bytes());
-        let layout = layout_params(&mat.params);
-        h.update(&layout.vec4_count.to_le_bytes());
-        h.update(&(layout.entries.len() as u32).to_le_bytes());
-        for slot in &layout.entries {
-            h.update(&(slot.name.len() as u32).to_le_bytes());
-            h.update(slot.name.as_bytes());
-            let kind_tag = match slot.kind {
-                world::materials::ParamKind::Scalar => 1u8,
-                world::materials::ParamKind::Vec2 => 2,
-                world::materials::ParamKind::Vec3 => 3,
-                world::materials::ParamKind::Vec4 => 4,
-                world::materials::ParamKind::Color => 5,
-                world::materials::ParamKind::Surface => 6,
-            };
-            h.update(&[kind_tag]);
-            h.update(&slot.vec4_index.to_le_bytes());
-            h.update(&slot.lane.to_le_bytes());
-        }
-        h.update(&(mat.functions.len() as u32).to_le_bytes());
-        for f in &mat.functions {
-            h.update(&(f.len() as u32).to_le_bytes());
-            h.update(f.as_bytes());
-        }
-        if let Some(s) = &mat.surface {
-            h.update(&[1]);
-            h.update(&(s.len() as u32).to_le_bytes());
-            h.update(s.as_bytes());
-        } else {
-            h.update(&[0]);
-        }
-        if let Some(m) = &mat.mask {
-            h.update(&[1]);
-            h.update(&(m.len() as u32).to_le_bytes());
-            h.update(m.as_bytes());
-        } else {
-            h.update(&[0]);
+        if let Some(fp) = world::materials::master_shader_fingerprint(project, id) {
+            h.update(&fp);
         }
     }
-
     *h.finalize().as_bytes()
-}
-
-/// Comment-aware WGSL identifier scanner matching `world::materials::shader::scan_ident_tokens`.
-fn scan_ident_tokens(src: &str) -> BTreeSet<String> {
-    let bytes = src.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut out = BTreeSet::new();
-    let mut block_depth = 0usize;
-
-    while i < n {
-        if block_depth > 0 {
-            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_depth += 1;
-                i += 2;
-            } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_depth -= 1;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_depth = 1;
-            i += 2;
-            continue;
-        }
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            if let Ok(tok) = std::str::from_utf8(&bytes[start..i]) {
-                out.insert(tok.to_string());
-            }
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// Determines the exact static resource usage flags of `apply_custom_materials(project, ...)`:
-/// `(any_surface, mask_uses_params, mask_uses_orm)`.
-///
-/// Auto-layout (`layout: None`) in wgpu only includes bindings statically referenced
-/// by each entry point, so bind group builders must match these exact flags:
-/// - Forward surface passes (`eval_surface_material`) read `@binding(16)` iff `any_surface`.
-/// - Coverage / shadow cutout passes (`coverage_test`, `visual_cutout`) read `@binding(16)`
-///   iff `mask_uses_params`, and read `materials_orm` (`@binding(11)`) iff `mask_uses_orm`.
-fn analyze_binding_usage(project: &world::Project) -> (bool, bool, bool) {
-    let mut any_surface = false;
-    let mut mask_uses_params = false;
-    let mut mask_uses_orm = false;
-
-    for mat in project.materials.values() {
-        if !mat.is_programmable() {
-            continue;
-        }
-        if mat.surface.is_some() {
-            any_surface = true;
-        }
-        if !mat.params.is_empty() {
-            mask_uses_params = true;
-        }
-        if !mask_uses_orm
-            && let Some(body) = mat.mask.as_deref().or(mat.surface.as_deref())
-        {
-            let mut visited = BTreeSet::new();
-            let mut queue: Vec<String> = scan_ident_tokens(body).into_iter().collect();
-            while let Some(tok) = queue.pop() {
-                if tok == "oe_sample" || tok == "oe_triplanar" {
-                    mask_uses_orm = true;
-                    break;
-                }
-                if let Some(func) = project.material_functions.get(&tok)
-                    && visited.insert(tok)
-                {
-                    queue.extend(scan_ident_tokens(&func.body));
-                }
-            }
-        }
-    }
-
-    (any_surface, mask_uses_params, mask_uses_orm)
-}
-
-/// Owned, `Send + Sync` shader-linking snapshot for custom materials.
-/// Stored on `Recipe` and `SurfacePrograms` so background compilation, ray-query
-/// fallback, diagnostics, and feature admission can re-link `main.wgsl` cleanly
-/// without cloning `world::Project`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CustomShaderSpec {
-    pub enabled: bool,
-    pub fingerprint: [u8; 32],
-    pub any_surface: bool,
-    pub mask_uses_params: bool,
-    pub mask_uses_orm: bool,
-    sections: Option<[String; 4]>,
-}
-
-impl Default for CustomShaderSpec {
-    fn default() -> Self {
-        let mut h = blake3::Hasher::new();
-        h.update(&[0u8]);
-        Self {
-            enabled: false,
-            fingerprint: *h.finalize().as_bytes(),
-            any_surface: false,
-            mask_uses_params: false,
-            mask_uses_orm: false,
-            sections: None,
-        }
-    }
-}
-
-impl CustomShaderSpec {
-    pub fn from_project(project: &world::Project) -> Self {
-        let enabled = has_programmable_materials(project);
-        let fingerprint = shader_fingerprint(project);
-        if !enabled {
-            return Self {
-                enabled: false,
-                fingerprint,
-                any_surface: false,
-                mask_uses_params: false,
-                mask_uses_orm: false,
-                sections: None,
-            };
-        }
-        let (any_surface, mask_uses_params, mask_uses_orm) = analyze_binding_usage(project);
-        let applied = apply_custom_materials(project, CUSTOM_TEMPLATE);
-        let mut parts = applied.split(CUSTOM_SEP);
-        let sections = [
-            parts.next().unwrap_or_default().to_owned(),
-            parts.next().unwrap_or_default().to_owned(),
-            parts.next().unwrap_or_default().to_owned(),
-            parts.next().unwrap_or_default().to_owned(),
-        ];
-        Self {
-            enabled: true,
-            fingerprint,
-            any_surface,
-            mask_uses_params,
-            mask_uses_orm,
-            sections: Some(sections),
-        }
-    }
-
-    /// Applies the precomputed custom-material WGSL injections to `main_wgsl`.
-    /// Returns `main_wgsl` unchanged when `!self.enabled`.
-    pub fn apply(&self, main_wgsl: String) -> String {
-        let Some([decls, surface, mask, shadow_mask]) = &self.sections else {
-            return main_wgsl;
-        };
-        main_wgsl
-            .replace("/*OE_CUSTOM_MATERIAL_DECLS*/", decls)
-            .replace("/*OE_CUSTOM_MATERIAL_SURFACE*/", surface)
-            .replace("/*OE_CUSTOM_MATERIAL_MASK*/", mask)
-            .replace("/*OE_CUSTOM_SHADOW_MASK*/", shadow_mask)
-    }
-
-    /// Whether forward surface passes (`surface`, `model_surface`, `deep_surface`,
-    /// `living_surface`, `transparent`, `vis_resolve`) bind `@binding(16)`.
-    pub fn surface_needs_params(&self) -> bool {
-        self.enabled && self.any_surface
-    }
-
-    /// Whether coverage & shadow cutout passes (`coverage`, `id_coverage`,
-    /// `visual_cutout`, diagnostic sight/wire/cost) bind `@binding(16)`.
-    pub fn mask_needs_params(&self) -> bool {
-        self.enabled && self.mask_uses_params
-    }
-
-    /// Whether coverage & shadow cutout passes read `materials_orm` (`@binding(11)`).
-    pub fn mask_needs_orm(&self) -> bool {
-        self.enabled && self.mask_uses_orm
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -331,6 +77,8 @@ struct StaticSlot {
     master_id: u32,
     param_base: u32,
     flags: u32,
+    max_displacement_m: f32,
+    has_surface: bool,
     evaluated_params: BTreeMap<String, ParamValue>,
 }
 
@@ -340,7 +88,10 @@ pub(crate) struct CustomMaterials {
     pub master_ids: BTreeMap<String, u32>,
     pub layouts: BTreeMap<String, ParamLayout>,
     pub buffer: w::Buffer,
+    pub terrain_master_id: u32,
+    #[cfg(test)]
     pub shader_fingerprint: [u8; 32],
+    master_row_counts: BTreeMap<u32, u32>,
     data: Vec<[f32; 4]>,
     cursor: u32,
     static_slots: BTreeMap<String, StaticSlot>,
@@ -359,7 +110,10 @@ impl CustomMaterials {
             master_ids: BTreeMap::new(),
             layouts: BTreeMap::new(),
             buffer,
+            terrain_master_id: 0,
+            #[cfg(test)]
             shader_fingerprint: [0u8; 32],
+            master_row_counts: BTreeMap::new(),
             data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
             cursor: 1,
             static_slots: BTreeMap::new(),
@@ -368,23 +122,35 @@ impl CustomMaterials {
         out
     }
 
-    /// Refreshes master indices, parameter layouts, and shader fingerprint from
-    /// `project` while keeping the same 32 KiB GPU uniform buffer.
-    /// Returns `true` if the shader fingerprint changed (requiring pipeline rebuild).
-    pub fn refresh(&mut self, project: &world::Project) -> bool {
-        let prev = self.shader_fingerprint;
+    /// Refreshes master indices, parameter layouts, row counts, and terrain
+    /// ground master ID from `project` while keeping the same 32 KiB GPU uniform buffer.
+    pub fn refresh(&mut self, project: &world::Project) {
         self.enabled = has_programmable_materials(project);
-        self.shader_fingerprint = shader_fingerprint(project);
+        #[cfg(test)]
+        {
+            self.shader_fingerprint = shader_fingerprint(project);
+        }
         self.master_ids = master_indices(project);
         self.layouts.clear();
-        for (id, mat) in &project.materials {
-            if mat.is_programmable() {
-                self.layouts.insert(id.clone(), layout_params(&mat.params));
+        self.master_row_counts.clear();
+        for (id, &master_id) in &self.master_ids {
+            if let Some(mat) = project.materials.get(id) {
+                let layout = layout_params(&mat.params);
+                self.master_row_counts.insert(master_id, layout.vec4_count);
+                self.layouts.insert(id.clone(), layout);
             }
+        }
+        self.terrain_master_id = 0;
+        if self.enabled
+            && let Some(surfaces) = &project.game.terrain().surfaces
+            && let Some(resolved) = resolve(project, &surfaces.ground.material)
+            && resolved.master.surface.is_some()
+            && let Some(&mid) = self.master_ids.get(resolved.master_id)
+        {
+            self.terrain_master_id = mid;
         }
         self.static_slots.clear();
         self.cursor = 1;
-        prev != self.shader_fingerprint
     }
 
     /// Resets the per-frame parameter cursor to `1` (slot `0` is reserved for
@@ -415,6 +181,7 @@ impl CustomMaterials {
         self.cursor = 1;
         self.static_slots.clear();
         self.data[0] = [0.0; 4];
+        self.terrain_master_id = 0;
         if !self.enabled {
             return;
         }
@@ -454,6 +221,7 @@ impl CustomMaterials {
                 0
             };
             let flags = material_flags(&resolved);
+            let max_displacement_m = resolved.max_displacement_m.unwrap_or(0.0).max(0.0);
             self.static_slots.insert(
                 id.to_owned(),
                 StaticSlot {
@@ -461,6 +229,8 @@ impl CustomMaterials {
                     master_id,
                     param_base,
                     flags,
+                    max_displacement_m,
+                    has_surface: resolved.master.surface.is_some(),
                     evaluated_params: values,
                 },
             );
@@ -475,6 +245,9 @@ impl CustomMaterials {
                 f32::from_bits(slot.flags),
                 0.0,
             ];
+            if slot.has_surface {
+                self.terrain_master_id = slot.master_id;
+            }
         }
     }
 
@@ -522,9 +295,9 @@ impl CustomMaterials {
         Some(base)
     }
 
-    /// Resolves `custom_mat = [master_id, param_base, flags, 0]` for a piece bound to
-    /// `mat_id`, reusing its pre-allocated static slot unless `override_params` overrides
-    /// one of its named parameters.
+    /// Resolves `custom_mat = [master_id, param_base, flags, max_displacement_m.to_bits()]`
+    /// for a piece bound to `mat_id`, reusing its pre-allocated static slot unless
+    /// `override_params` overrides one of its named parameters.
     pub fn resolve_slot(
         &mut self,
         mat_id: &str,
@@ -537,6 +310,7 @@ impl CustomMaterials {
         let slot = self.static_slots.get(mat_id)?;
         let master_id = slot.master_id;
         let flags = slot.flags;
+        let max_disp_bits = slot.max_displacement_m.to_bits();
         let mut param_base = slot.param_base;
         if let Some(ov) = override_params
             && !ov.is_empty()
@@ -549,7 +323,27 @@ impl CustomMaterials {
                 param_base = dyn_base;
             }
         }
-        Some([master_id, param_base, flags, 0])
+        Some([master_id, param_base, flags, max_disp_bits])
+    }
+
+    /// Deterministic hash of the packed `[f32; 4]` parameter slice for
+    /// `(master_id, param_base)`. Used by shadow cache stamping so changing
+    /// WPO or custom-mask parameters invalidates cached shadow tiles/cascades.
+    pub fn slot_hash(&self, master_id: u32, param_base: u32) -> u64 {
+        let rows = self.master_row_counts.get(&master_id).copied().unwrap_or(0) as usize;
+        let base = param_base as usize;
+        if rows == 0 || base == 0 || base >= self.data.len() {
+            return u64::from(master_id);
+        }
+        let end = (base + rows).min(self.data.len());
+        let mut h: u64 = 0xcbf29ce484222325 ^ u64::from(master_id);
+        for row in &self.data[base..end] {
+            for f in row {
+                h ^= u64::from(f.to_bits());
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        h
     }
 
     /// Uploads the staged 32 KiB uniform parameter table to the GPU when enabled.

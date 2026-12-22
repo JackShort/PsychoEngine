@@ -90,7 +90,7 @@ pub fn bake_material(
         .filter(|s| !s.is_empty())
         .and_then(|s| slot_map.get(s).copied());
 
-    if !resolved.master.is_programmable() {
+    if !resolved.master.has_fragment() {
         return Ok(bake_fast_path(
             &resolved,
             &layers,
@@ -4627,5 +4627,79 @@ return o;"#
         assert_eq!(baked.roughness[0], f32_to_u8(0.5));
         // Must have non-zero voronoi color (meaning `ok == true`!).
         assert!(baked.color.as_chunks::<4>().0.iter().any(|c| c[0] > 30 && c[1] > 30));
+    }
+
+    #[test]
+    fn bake_wpo_starter_presets_and_vertex_only_fast_path() {
+        let mut project = starter_project();
+        let opts = BakeOptions {
+            edge: 32,
+            time: 1.25,
+            wetness: 0.2,
+            tile_scale: 1.0,
+        };
+
+        // 7. wind_flag: non-flat cloth weave + border stripes + perturbed bump normals
+        let flag = bake_material(&project, "wind_flag", &BTreeMap::new(), &opts).unwrap();
+        assert_valid_baked_lengths(&flag, 32);
+        assert!(!flag.has_emission);
+        assert!(!flag.has_alpha);
+        let flag_distinct_r: BTreeSet<u8> = flag.color.as_chunks::<4>().0.iter().map(|c| c[0]).collect();
+        assert!(flag_distinct_r.len() > 8, "wind_flag should produce non-flat cloth albedo");
+
+        // 8. magma_wave: glowing molten fissures (`has_emission == true`)
+        let magma = bake_material(&project, "magma_wave", &BTreeMap::new(), &opts).unwrap();
+        assert_valid_baked_lengths(&magma, 32);
+        assert!(magma.has_emission, "magma_wave must emit molten glow");
+        assert!(!magma.has_alpha);
+        let max_em = magma.emission_linear.iter().copied().fold(0.0_f32, f32::max);
+        assert!(max_em > 0.2, "magma_wave expected strong emission, got {max_em}");
+
+        // 9. breathing_membrane: translucent (`has_alpha == true`) and fleshy cellular variation
+        let membrane = bake_material(&project, "breathing_membrane", &BTreeMap::new(), &opts).unwrap();
+        assert_valid_baked_lengths(&membrane, 32);
+        assert!(membrane.has_alpha, "breathing_membrane must report has_alpha == true");
+        let partial = membrane
+            .alpha
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|a| a[0] > 0 && a[0] < 255)
+            .count();
+        assert_eq!(partial, 32 * 32, "breathing_membrane should bake partial translucency");
+
+        // Vertex-only WPO material must take the fast PBR bake path identically to non-programmable PBR!
+        project.materials.insert(
+            "plain_brass".to_string(),
+            MaterialAsset {
+                blend: BlendMode::Opaque,
+                color: Some("#d4af37".to_string()),
+                roughness: Some(0.3),
+                metallic: Some(0.95),
+                ..Default::default()
+            },
+        );
+        project.materials.insert(
+            "wobble_brass".to_string(),
+            MaterialAsset {
+                blend: BlendMode::Opaque,
+                color: Some("#d4af37".to_string()),
+                roughness: Some(0.3),
+                metallic: Some(0.95),
+                max_displacement_m: Some(0.4),
+                vertex: Some("var o = oe_vertex(v); o.offset = v.normal * (0.1 * sin(v.seconds)); return o;".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(project.materials["wobble_brass"].is_programmable());
+        assert!(!project.materials["wobble_brass"].has_fragment());
+        let plain_b = bake_material(&project, "plain_brass", &BTreeMap::new(), &opts).unwrap();
+        let wpo_b = bake_material(&project, "wobble_brass", &BTreeMap::new(), &opts).unwrap();
+        assert_eq!(wpo_b.color, plain_b.color);
+        assert_eq!(wpo_b.normal, plain_b.normal);
+        assert_eq!(wpo_b.roughness, plain_b.roughness);
+        assert_eq!(wpo_b.metallic, plain_b.metallic);
+        assert_eq!(wpo_b.alpha, plain_b.alpha);
+        assert_eq!(wpo_b.ao, plain_b.ao);
     }
 }

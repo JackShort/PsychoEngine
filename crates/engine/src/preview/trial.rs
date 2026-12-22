@@ -308,6 +308,25 @@ pub(super) fn prepare_with_materials(
                             format!("candidate.materialInstances.{id}.unlit: expected boolean or null")
                         })?;
                     }
+                    "maxDisplacementMeters" => {
+                        let v: Option<f32> = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.maxDisplacementMeters: expected number in [0, 64] or null")
+                            })?,
+                        );
+                        if let Some(d) = v {
+                            ensure!(
+                                d.is_finite() && (0.0..=64.0).contains(&d),
+                                "candidate.materialInstances.{id}.maxDisplacementMeters: must be finite in [0, 64]"
+                            );
+                        }
+                        updated.max_displacement_m = v;
+                    }
+                    "vertex" | "surface" | "mask" => {
+                        bail!(
+                            "candidate.materialInstances.{id}: unknown or disallowed field {field:?} (WGSL shader hooks cannot be overridden in a preview candidate; overrides are strictly zero-compile)"
+                        );
+                    }
                     other => {
                         bail!(
                             "candidate.materialInstances.{id}: unknown or disallowed field {other:?}"
@@ -320,6 +339,12 @@ pub(super) fn prepare_with_materials(
         } else if let Some(parent_id) = patch_obj.get("parent").and_then(Value::as_str)
             && sealed.materials.contains_key(parent_id)
         {
+            for disallowed in ["vertex", "surface", "mask"] {
+                ensure!(
+                    !patch_obj.contains_key(disallowed),
+                    "candidate.materialInstances.{id}: unknown or disallowed field {disallowed:?} (WGSL shader hooks cannot be overridden in a preview candidate; overrides are strictly zero-compile)"
+                );
+            }
             ensure!(
                 !sealed.materials.contains_key(id) && !author.materials.contains_key(id),
                 "candidate.materialInstances.{id}: ID collides with an existing material"
@@ -339,6 +364,13 @@ pub(super) fn prepare_with_materials(
             inst.emission = canonicalize_opt_f32(inst.emission);
             inst.wetness = canonicalize_opt_f32(inst.wetness);
             inst.repeat = canonicalize_opt_f32(inst.repeat);
+            inst.max_displacement_m = canonicalize_opt_f32(inst.max_displacement_m);
+            if let Some(d) = inst.max_displacement_m {
+                ensure!(
+                    d.is_finite() && (0.0..=64.0).contains(&d),
+                    "candidate.materialInstances.{id}.maxDisplacementMeters: must be finite in [0, 64]"
+                );
+            }
             if let Some(ref s) = inst.base_surface {
                 ensure!(
                     is_surface_asset(&sealed, s),
@@ -366,6 +398,159 @@ pub(super) fn prepare_with_materials(
             }
             author.material_instances.insert(id.clone(), inst.clone());
             sealed.material_instances.insert(id.clone(), inst);
+        } else if !patch_obj.contains_key("parent")
+            && let Some(existing_mat) = sealed.materials.get(id).cloned()
+        {
+            let mut updated = existing_mat;
+            for (field, val) in patch_obj {
+                match field.as_str() {
+                    "params" => {
+                        let param_obj = val.as_object().with_context(|| {
+                            format!("candidate.materialInstances.{id}.params: expected a JSON object")
+                        })?;
+                        ensure!(
+                            param_obj.len() <= world::materials::MAX_PARAMS_PER_MATERIAL,
+                            "candidate.materialInstances.{id}.params: at most {} parameters",
+                            world::materials::MAX_PARAMS_PER_MATERIAL
+                        );
+                        for (k, v) in param_obj {
+                            let spec = updated.params.get(k).cloned().with_context(|| {
+                                format!(
+                                    "candidate.materialInstances.{id}.params.{k}: unknown parameter not declared on material {id:?}"
+                                )
+                            })?;
+                            let mut pv: world::materials::ParamValue =
+                                serde_json::from_value(v.clone()).with_context(|| {
+                                    format!(
+                                        "candidate.materialInstances.{id}.params.{k}: invalid parameter value"
+                                    )
+                                })?;
+                            validate_param_override(
+                                &sealed,
+                                &format!("candidate.materialInstances.{id}.params.{k}"),
+                                &spec,
+                                &mut pv,
+                            )?;
+                            updated.params.get_mut(k).expect("checked param").default = pv;
+                        }
+                    }
+                    "color" => {
+                        updated.color = serde_json::from_value(val.clone()).with_context(|| {
+                            format!("candidate.materialInstances.{id}.color: expected #RRGGBB or null")
+                        })?;
+                    }
+                    "roughness" => {
+                        updated.roughness = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.roughness: expected number or null")
+                            })?,
+                        );
+                    }
+                    "metallic" => {
+                        updated.metallic = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.metallic: expected number or null")
+                            })?,
+                        );
+                    }
+                    "opacity" => {
+                        updated.opacity = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.opacity: expected number or null")
+                            })?,
+                        );
+                    }
+                    "emission" => {
+                        updated.emission = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.emission: expected number or null")
+                            })?,
+                        );
+                    }
+                    "wetness" => {
+                        updated.wetness = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.wetness: expected number or null")
+                            })?,
+                        );
+                    }
+                    "repeat" => {
+                        updated.repeat = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.repeat: expected number or null")
+                            })?,
+                        );
+                    }
+                    "shading" => {
+                        updated.shading = serde_json::from_value(val.clone()).with_context(|| {
+                            format!("candidate.materialInstances.{id}.shading: invalid shading configuration")
+                        })?;
+                    }
+                    "baseSurface" => {
+                        let surf: Option<String> =
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.baseSurface: expected surface asset ID or null")
+                            })?;
+                        if let Some(ref s) = surf {
+                            ensure!(
+                                is_surface_asset(&sealed, s),
+                                "candidate.materialInstances.{id}.baseSurface: surface asset {s:?} is not cooked in the preview build"
+                            );
+                        }
+                        updated.base_surface = surf;
+                    }
+                    "blend" => {
+                        updated.blend = serde_json::from_value(val.clone()).with_context(|| {
+                            format!("candidate.materialInstances.{id}.blend: expected opaque, masked, or translucent")
+                        })?;
+                    }
+                    "cutoff" => {
+                        updated.cutoff = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.cutoff: expected number or null")
+                            })?,
+                        );
+                    }
+                    "twoSided" => {
+                        updated.two_sided = serde_json::from_value(val.clone()).with_context(|| {
+                            format!("candidate.materialInstances.{id}.twoSided: expected boolean")
+                        })?;
+                    }
+                    "unlit" => {
+                        updated.unlit = serde_json::from_value(val.clone()).with_context(|| {
+                            format!("candidate.materialInstances.{id}.unlit: expected boolean")
+                        })?;
+                    }
+                    "maxDisplacementMeters" => {
+                        let v: Option<f32> = canonicalize_opt_f32(
+                            serde_json::from_value(val.clone()).with_context(|| {
+                                format!("candidate.materialInstances.{id}.maxDisplacementMeters: expected number in [0, 64] or null")
+                            })?,
+                        );
+                        if let Some(d) = v {
+                            ensure!(
+                                d.is_finite() && (0.0..=64.0).contains(&d),
+                                "candidate.materialInstances.{id}.maxDisplacementMeters: must be finite in [0, 64]"
+                            );
+                        }
+                        updated.max_displacement_m = v;
+                    }
+                    "vertex" | "surface" | "mask" | "functions" => {
+                        bail!(
+                            "candidate.materialInstances.{id}: unknown or disallowed field {field:?} (WGSL shader hooks cannot be overridden in a preview candidate; overrides are strictly zero-compile)"
+                        );
+                    }
+                    other => {
+                        bail!(
+                            "candidate.materialInstances.{id}: unknown or disallowed field {other:?}"
+                        );
+                    }
+                }
+            }
+            if author.materials.contains_key(id) {
+                author.materials.insert(id.clone(), updated.clone());
+            }
+            sealed.materials.insert(id.clone(), updated);
         } else {
             bail!(
                 "unknown materialInstance {id} (supply parent to define a temporary preview instance)"
@@ -1018,6 +1203,124 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("not cooked"), "expected uncooked surface error, got: {err}");
+
+        Ok(())
+    }
+
+    #[test]
+    fn trial_prepare_max_displacement_overrides_and_rejects_vertex_hook() -> Result<()> {
+        let (_tmp, db, s, staged) = setup_material_project("trial_wpo_disp")?;
+        let before_rev = store::read(&db.sql, &s.head)?;
+
+        // 1. Valid maxDisplacementMeters overrides on existing MaterialInstance, temporary
+        //    MaterialInstance, AND existing MaterialAsset (without parent) — zero-compile!
+        let work1 = Scratch(project::local(&db.root, ".engine/work/trial-wpo-ok")?);
+        store::private_dir(&work1.0)?;
+        let (receipt1, mat_hash1) = prepare_with_materials(
+            &db,
+            &s.head,
+            &staged.dir,
+            &staged.id,
+            &work1.0,
+            &json!({
+                "candidate": {
+                    "materialInstances": {
+                        "aged_bronze": {
+                            "maxDisplacementMeters": 2.5
+                        },
+                        "weathered_bronze": {
+                            "maxDisplacementMeters": 0.75
+                        },
+                        "temp_wpo_inst": {
+                            "parent": "weathered_bronze",
+                            "maxDisplacementMeters": -0.0
+                        }
+                    }
+                }
+            }),
+        )?;
+        assert_eq!(receipt1["committed"], false);
+        assert_ne!(
+            mat_hash1.expect("materials hash must update"),
+            staged.hashes.materials
+        );
+        let world1: world::Project = serde_json::from_slice(&fs::read(work1.0.join("world.json"))?)?;
+        assert_eq!(world1.material_instances["aged_bronze"].max_displacement_m, Some(2.5));
+        assert_eq!(world1.materials["weathered_bronze"].max_displacement_m, Some(0.75));
+        let temp_zero = world1.material_instances["temp_wpo_inst"]
+            .max_displacement_m
+            .expect("0.0 maxDisplacementMeters");
+        assert_eq!(temp_zero, 0.0);
+        assert!(!temp_zero.is_sign_negative(), "-0.0 must canonicalize to +0.0");
+        assert_eq!(store::read(&db.sql, &s.head)?, before_rev);
+
+        // 2. Null clears maxDisplacementMeters cleanly.
+        let work2 = Scratch(project::local(&db.root, ".engine/work/trial-wpo-null")?);
+        store::private_dir(&work2.0)?;
+        prepare_with_materials(
+            &db,
+            &s.head,
+            &staged.dir,
+            &staged.id,
+            &work2.0,
+            &json!({
+                "candidate": {
+                    "materialInstances": {
+                        "aged_bronze": { "maxDisplacementMeters": null },
+                        "weathered_bronze": { "maxDisplacementMeters": null }
+                    }
+                }
+            }),
+        )?;
+        let world2: world::Project = serde_json::from_slice(&fs::read(work2.0.join("world.json"))?)?;
+        assert_eq!(world2.material_instances["aged_bronze"].max_displacement_m, None);
+        assert_eq!(world2.materials["weathered_bronze"].max_displacement_m, None);
+
+        // 3. Reject out-of-range maxDisplacementMeters and WGSL vertex/surface/mask overrides.
+        let run_err = |candidate: Value| -> String {
+            let work = Scratch(
+                project::local(
+                    &db.root,
+                    &format!(".engine/work/{}", store::token(&db.sql, "wpo-rej").unwrap()),
+                )
+                .unwrap(),
+            );
+            store::private_dir(&work.0).unwrap();
+            prepare(
+                &db,
+                &s.head,
+                &staged.dir,
+                &staged.id,
+                &work.0,
+                &json!({"candidate": candidate}),
+            )
+            .unwrap_err()
+            .to_string()
+        };
+
+        for bad in [
+            json!({"materialInstances": {"aged_bronze": {"maxDisplacementMeters": -0.01}}}),
+            json!({"materialInstances": {"aged_bronze": {"maxDisplacementMeters": 64.01}}}),
+            json!({"materialInstances": {"weathered_bronze": {"maxDisplacementMeters": 128.0}}}),
+            json!({"materialInstances": {"temp_bad": {"parent": "weathered_bronze", "maxDisplacementMeters": 70.0}}}),
+        ] {
+            let e = run_err(bad);
+            assert!(e.contains("[0, 64]"), "expected range error, got: {e}");
+        }
+
+        for bad_hook in [
+            json!({"materialInstances": {"aged_bronze": {"vertex": "return oe_vertex(v);"}}}),
+            json!({"materialInstances": {"weathered_bronze": {"vertex": "return oe_vertex(v);"}}}),
+            json!({"materialInstances": {"weathered_bronze": {"surface": "return oe_surface(p);"}}}),
+            json!({"materialInstances": {"weathered_bronze": {"mask": "return 1.0;"}}}),
+            json!({"materialInstances": {"temp_hook": {"parent": "weathered_bronze", "vertex": "return oe_vertex(v);"}}}),
+        ] {
+            let e = run_err(bad_hook);
+            assert!(
+                e.contains("unknown or disallowed field") && e.contains("zero-compile"),
+                "expected clear zero-compile rejection, got: {e}"
+            );
+        }
 
         Ok(())
     }

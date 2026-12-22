@@ -11,10 +11,14 @@
 //! and starts with a digest of its contents. Any other file is ignored and
 //! replaced. `PSYCHOENGINE_SHADER_CACHE` names another folder, or is `off`.
 use std::{
+    cell::Cell,
     ffi::c_void,
     path::{Path, PathBuf},
-    sync::OnceLock,
-    time::{Duration, SystemTime},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
 };
 use windows::Win32::{
     Foundation::{E_NOTIMPL, S_OK},
@@ -27,6 +31,104 @@ use windows_core::{BOOL, GUID, HRESULT, Interface, OutRef, PCSTR, PCWSTR, Ref, R
 const LIMIT: u64 = 256 << 20;
 const DIGEST: usize = 32;
 type Create = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+/// Cumulative DXIL disk-cache counters and durations in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DxilStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub unsigned_skipped: u64,
+    pub compile_us: u64,
+    pub read_us: u64,
+}
+impl DxilStats {
+    pub fn compile_ms(&self) -> f64 {
+        self.compile_us as f64 / 1000.0
+    }
+    pub fn read_ms(&self) -> f64 {
+        self.read_us as f64 / 1000.0
+    }
+}
+
+static HITS: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+static UNSIGNED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static COMPILE_US: AtomicU64 = AtomicU64::new(0);
+static READ_US: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_STATS: Cell<DxilStats> = const {
+        Cell::new(DxilStats {
+            hits: 0,
+            misses: 0,
+            unsigned_skipped: 0,
+            compile_us: 0,
+            read_us: 0,
+        })
+    };
+}
+
+fn duration_us(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn record_hit(read_us: u64) {
+    HITS.fetch_add(1, Ordering::Relaxed);
+    READ_US.fetch_add(read_us, Ordering::Relaxed);
+    THREAD_STATS.with(|stats| {
+        let mut current = stats.get();
+        current.hits = current.hits.saturating_add(1);
+        current.read_us = current.read_us.saturating_add(read_us);
+        stats.set(current);
+    });
+}
+
+fn record_miss(compile_us: u64) {
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    COMPILE_US.fetch_add(compile_us, Ordering::Relaxed);
+    THREAD_STATS.with(|stats| {
+        let mut current = stats.get();
+        current.misses = current.misses.saturating_add(1);
+        current.compile_us = current.compile_us.saturating_add(compile_us);
+        stats.set(current);
+    });
+}
+
+fn record_unsigned_skipped() {
+    UNSIGNED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    THREAD_STATS.with(|stats| {
+        let mut current = stats.get();
+        current.unsigned_skipped = current.unsigned_skipped.saturating_add(1);
+        stats.set(current);
+    });
+}
+
+/// Process-wide DXIL disk-cache totals.
+pub fn global_stats() -> DxilStats {
+    DxilStats {
+        hits: HITS.load(Ordering::Relaxed),
+        misses: MISSES.load(Ordering::Relaxed),
+        unsigned_skipped: UNSIGNED_SKIPPED.load(Ordering::Relaxed),
+        compile_us: COMPILE_US.load(Ordering::Relaxed),
+        read_us: READ_US.load(Ordering::Relaxed),
+    }
+}
+
+/// Cumulative DXIL disk-cache telemetry on the calling thread.
+pub fn thread_snapshot() -> DxilStats {
+    THREAD_STATS.with(Cell::get)
+}
+
+/// Saturating difference `after - before` between two DXIL telemetry snapshots.
+pub fn stats_delta(before: DxilStats, after: DxilStats) -> DxilStats {
+    DxilStats {
+        hits: after.hits.saturating_sub(before.hits),
+        misses: after.misses.saturating_sub(before.misses),
+        unsigned_skipped: after.unsigned_skipped.saturating_sub(before.unsigned_skipped),
+        compile_us: after.compile_us.saturating_sub(before.compile_us),
+        read_us: after.read_us.saturating_sub(before.read_us),
+    }
+}
 
 struct Dxc {
     create: Create,
@@ -131,13 +233,14 @@ fn read(path: &Path) -> Option<Vec<u8>> {
 }
 /// Several threads and players write here, so a file appears complete or not at all.
 fn write(path: &Path, dxil: &[u8]) {
-    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static COUNT: AtomicU32 = AtomicU32::new(0);
     // Without its signature Direct3D 12 refuses a shader, so it is not worth
     // keeping: the container's own digest stays zero.
     if dxil.len() < 20 || &dxil[..4] != b"DXBC" || dxil[4..20] == [0; 16] {
+        record_unsigned_skipped();
         return;
     }
-    let part = path.with_extension(format!("{}-{}.part", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let part = path.with_extension(format!("{}-{}.part", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let whole = [blake3::hash(dxil).as_bytes(), dxil].concat();
     if std::fs::write(&part, whole).and_then(|()| std::fs::rename(&part, path)).is_err() {
         let _ = std::fs::remove_file(&part);
@@ -184,10 +287,15 @@ impl IDxcCompiler3_Impl for Compiler_Impl {
                 key.update(bytemuck::cast_slice(argument.as_wide())).update(&[0; 2]);
             }
             let path = self.folder.join(format!("{}.dxil", key.update(text).finalize().to_hex()));
+            let read_start = Instant::now();
             if let Some(dxil) = read(&path) {
+                record_hit(duration_us(read_start.elapsed()));
                 return IDxcResult::from(Found(IDxcBlobUtf8::from(Bytes(dxil)))).query(interface, result).ok();
             }
-            let made: IDxcResult = self.inner.Compile(source, Some(arguments), include.as_ref())?;
+            let compile_start = Instant::now();
+            let compiled: Result<IDxcResult> = self.inner.Compile(source, Some(arguments), include.as_ref());
+            record_miss(duration_us(compile_start.elapsed()));
+            let made = compiled?;
             if made.GetStatus()?.is_ok() {
                 let mut object: Option<IDxcBlob> = None;
                 made.GetOutput(DXC_OUT_OBJECT, &mut None, &mut object)?;
@@ -321,9 +429,15 @@ mod tests {
             assert_eq!(kept[DIGEST..], first);
             // Prove the next one is read, by keeping something else in its place.
             write(file, b"DXBC0123456789abcdef-kept");
+            let before_hit = thread_snapshot();
             assert_eq!(compile(&compiler, code).unwrap(), b"DXBC0123456789abcdef-kept");
+            let hit_delta = stats_delta(before_hit, thread_snapshot());
+            assert_eq!((hit_delta.hits, hit_delta.misses), (1, 0));
             std::fs::write(file, &kept[..kept.len() - 1]).unwrap();
+            let before_miss = thread_snapshot();
             assert_eq!(compile(&compiler, code).unwrap(), first);
+            let miss_delta = stats_delta(before_miss, thread_snapshot());
+            assert_eq!((miss_delta.hits, miss_delta.misses), (0, 1));
             assert_eq!(std::fs::read(file).unwrap(), kept);
         }
         std::fs::remove_dir_all(folder).unwrap();
@@ -331,7 +445,11 @@ mod tests {
     #[test]
     fn unsigned_shaders_are_not_kept_and_the_oldest_files_go_first() {
         let folder = temp("trim");
+        let before = thread_snapshot();
         write(&folder.join("unsigned.dxil"), &[b"DXBC".as_slice(), &[0; 60]].concat());
+        let delta = stats_delta(before, thread_snapshot());
+        assert_eq!(delta.unsigned_skipped, 1);
+        assert!(global_stats().unsigned_skipped >= 1);
         assert!(files(&folder).is_empty());
         for (age, name) in ["new", "old"].iter().enumerate() {
             let path = folder.join(name).with_extension("dxil");
@@ -345,5 +463,15 @@ mod tests {
         assert_eq!(files(&folder), [folder.join("new.dxil")]);
         assert_eq!(read(&folder.join("new.dxil")).unwrap().len(), 64);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn stats_delta_and_millisecond_conversions() {
+        let before = DxilStats { hits: 2, misses: 5, unsigned_skipped: 1, compile_us: 12_500, read_us: 750 };
+        let after = DxilStats { hits: 4, misses: 6, unsigned_skipped: 1, compile_us: 15_000, read_us: 1_250 };
+        let delta = stats_delta(before, after);
+        assert_eq!(delta, DxilStats { hits: 2, misses: 1, unsigned_skipped: 0, compile_us: 2_500, read_us: 500 });
+        assert_eq!(delta.compile_ms(), 2.5);
+        assert_eq!(delta.read_ms(), 0.5);
+        assert_eq!(stats_delta(after, before), DxilStats::default());
     }
 }

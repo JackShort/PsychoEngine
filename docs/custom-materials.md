@@ -1,6 +1,6 @@
 # Custom programmable materials
 
-PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in forward PBR shading, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
+PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in forward PBR shading, World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
 
 Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
@@ -8,12 +8,13 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 
 | Concept | Project table | Compiled WGSL? | Purpose |
 | --- | --- | --- | --- |
-| **`Material`** (Master Material) | `materials` | Only if `surface` or `mask` is set | Defines blending (`opaque`, `masked`, `translucent`), base PBR properties, optional `shading` slabs, up to 16 typed named `params`, imported `functions`, and optional WGSL `surface` / `mask` hooks. |
-| **`MaterialInstance`** (child variant) | `materialInstances` | **No (zero compile)** | Lightweight data-only child inheriting its `parent` Master Material's shader and parameter schema while overriding parameter values or PBR/blend properties. |
-| **`MaterialFunction`** (WGSL helper) | `materialFunctions` | Linked on import | Pure typed WGSL helper function imported by one or more Master Materials via `functions`. Supports transitive helper calls with cycle detection. |
+| **`Material`** (Master Material) | `materials` | Only if `surface`, `mask`, or `vertex` is set (per-Master cached) | Defines blending (`opaque`, `masked`, `translucent`), base PBR properties, optional `shading` slabs, up to 16 typed named `params`, imported `functions`, optional WGSL `surface` / `mask` / `vertex` (WPO) hooks, and `maxDisplacementMeters`. |
+| **`MaterialInstance`** (child variant) | `materialInstances` | **No (zero compile)** | Lightweight data-only child inheriting its `parent` Master Material's shader and parameter schema while overriding parameter values, `maxDisplacementMeters`, or PBR/blend properties. |
+| **`MaterialFunction`** (WGSL helper) | `materialFunctions` | Linked on import | Pure typed WGSL helper function imported by one or more Master Materials via `functions`. Supports transitive helper calls with cycle detection; helpers free of fragment-only sampling/derivatives are marked `vertexSafe: true` and work in `vertex` hooks too. |
 
 - **Pairwise disjoint IDs:** IDs across `materials`, `materialInstances`, and imported `"surface"` assets in `assets` must be unique and non-colliding.
-- **Pure-data PBR materials:** A `Material` without `surface` or `mask` is a pure-data PBR material. It compiles zero WGSL, adds zero shader cost, and does not count against the 64 programmable Master Material limit.
+- **Pure-data PBR materials:** A `Material` without `surface`, `mask`, or `vertex` is a pure-data PBR material. It compiles zero WGSL, adds zero shader cost, and renders through base `main.wgsl` directly.
+- **Per-Master compilation (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. The legacy 64 programmable Master Material cap is lifted; active instances share the 32 KiB (`2,048` `vec4f`) uniform parameter table.
 - **Deterministic identifiers:** Function names and material parameter names must be valid non-reserved ASCII WGSL identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 64 chars, not `_`, not starting with `__`, not a WGSL keyword/predeclared type, and not colliding with `oe_*` stdlib or internal prefixes).
 
 ## Authoring commands
@@ -22,11 +23,11 @@ All material authoring operations are available through `pe`, MCP (`material_*`)
 
 | Operation | Role |
 | --- | --- |
-| `material.validate` | Preflight a `Material`, `MaterialFunction`, or the full project material library through structural checks and Naga WGSL compilation without mutating the project. Returns `valid`, `programmable`, `blend`, `operationsPerPixel`, and packed `paramLayout`. |
+| `material.validate` | Preflight a `Material`, `MaterialFunction`, or `MaterialInstance` through structural checks and Naga WGSL compilation without mutating the project. Returns `valid`, `programmable`, `hasVertex`, `blend`, `operationsPerPixel`, `operationsPerVertex`, `maxDisplacementMeters`, `shaderFingerprint`, and packed `paramLayout` (plus `vertexSafe` on functions in project validation). |
 | `material.set` | Create or replace a Master `Material` in `materials`. |
 | `material.instance` | Create or replace a data-only `MaterialInstance` in `materialInstances` inheriting from `parent` (zero shader compile). |
 | `material.function` | Create or replace a reusable WGSL `MaterialFunction` in `materialFunctions`. |
-| `material.presets` | List or install the starter library of 4 `MaterialFunction`s and 6 programmable `Material`s. |
+| `material.presets` | List or install the starter library of 4 `MaterialFunction`s and 9 programmable `Material`s (including 3 WPO presets: `wind_flag`, `magma_wave`, `breathing_membrane`). |
 | `material.bake` | Render a `Material` or `MaterialInstance` offscreen in `[0, 1]^2` UV space and cook the output into a standard project `"surface"` texture asset (`512`, `1024`, `2048`, or `4096`, optional `virtual: true` and cutout flags). |
 | `material.inspect` | Inspect stored `materials`, `materialInstances`, and `materialFunctions`, including resolved parameter values, packed `paramLayout`, references, and static op costs. |
 | `material.remove` | Remove a `Material`, `MaterialInstance`, or `MaterialFunction`. Rejects removal if another material, instance, terrain layer, or entity still references it unless updated together in `scene.patch`. |
@@ -39,7 +40,7 @@ const fnRes = await call("material.function", {
   base: ctx.revision,
   id: "patina_band",
   requestKey: "mat-fn-patina-1",
-  value: {
+  function: {
     params: [
       { name: "p", type: "vec3f" },
       { name: "scale", type: "f32" }
@@ -73,7 +74,7 @@ const bronzeMaster = {
   `
 }
 
-const check = await call("material.validate", { id: "weathered_bronze", value: bronzeMaster })
+const check = await call("material.validate", { id: "weathered_bronze", material: bronzeMaster })
 if (!check.valid) throw new Error("Material validation failed")
 
 // 3. Commit master + zero-compile child instance + entity binding atomically in scene.patch
@@ -81,11 +82,11 @@ const patched = await call("scene.patch", {
   base: fnRes.revision,
   requestKey: "mat-bronze-commit-1",
   ops: [
-    { op: "material.set", id: "weathered_bronze", value: bronzeMaster },
+    { op: "material.set", id: "weathered_bronze", material: bronzeMaster },
     {
       op: "material.instance",
       id: "aged_statue_bronze",
-      value: {
+      instance: {
         parent: "weathered_bronze",
         params: { patina_amount: 0.82, patina_color: "#2f6b5c" }
       }
@@ -124,29 +125,31 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `repeat` | `f32` in `[0.001, 1024]` | none | UV tiling multiplier. |
 | `params` | map of `ParamSpec` (up to 16) | `{}` | Declared typed parameters exposed as `params.<name>` in WGSL and overridable on instances or at 60 Hz. |
 | `functions` | `string[]` | `[]` | `MaterialFunction` IDs imported into this material's WGSL scope (transitive dependencies resolve automatically). |
-| `surface` | ASCII WGSL (`<= 16,384` B) | none | Fragment surface body `(p: MaterialInput, params) -> MaterialOutput`. |
-| `mask` | ASCII WGSL (`<= 16,384` B) | none | Lightweight cutout mask body `(p: MaterialInput, params) -> f32` for coverage and shadow passes when `blend: "masked"`. |
+| `surface` | ASCII WGSL (`<= 16,384` B) | none | Fragment surface body `(p: MaterialInput, params: OEParams) -> MaterialOutput`. |
+| `mask` | ASCII WGSL (`<= 16,384` B) | none | Lightweight cutout mask body `(p: MaterialInput, params: OEParams) -> f32` for coverage and shadow passes when `blend: "masked"`. |
+| `vertex` | ASCII WGSL (`<= 16,384` B) | none | World Position Offset (WPO) vertex body `(v: VertexInput, params: OEParams) -> VertexOutput`. |
+| `maxDisplacementMeters` | `f32` in `[0, 64]` | none | Maximum WPO displacement radius in metres. Clamps `length(o.offset)` on the GPU and inflates CPU frustum/shadow culling bounds. Overridable on `MaterialInstance` and preview candidates. |
 | `description` | `string` | none | Human-readable summary. |
 
-**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
+**`MaterialInstance` fields** (`materialInstances.<id>`): requires `parent` (a Master `Material` ID) plus any optional subset of `blend`, `cutoff`, `twoSided`, `unlit`, `shading`, `baseSurface`, `color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters` (`f32` in `[0, 64]`), `params` (map of `<name>: value` validated against the parent's `ParamSpec`), and `description`.
 
-**`MaterialFunction` fields** (`materialFunctions.<id>`): `params` (array of up to 16 `{ name, type }` entries where `type` is `"f32" | "vec2f" | "vec3f" | "vec4f" | "u32" | "bool"`), `returns` (same WGSL type set), `body` (ASCII WGSL up to `16,384` bytes), and optional `description`.
+**`MaterialFunction` fields** (`materialFunctions.<id>`): `params` (array of up to 16 `{ name, type }` entries where `type` is `"f32" | "vec2f" | "vec3f" | "vec4f" | "u32" | "bool"`), `returns` (same WGSL type set), `body` (ASCII WGSL up to `16,384` bytes), and optional `description`. Project validation reports `vertexSafe: true` when the function (and its transitive callees) uses only pure vertex-safe helpers and zero screen-space derivatives.
 
 ## Saving a material as textures (`material.bake`)
 
 `material.bake` evaluates a `Material` or `MaterialInstance` offscreen across `[0, 1]^2` UV space and cooks the result into a standard immutable `"surface"` texture asset in `assets`:
 
 - **Outputs baked:** sRGB base color + alpha coverage, tangent-space normal XY + roughness + metallic, and emission + ambient occlusion (blending `baseSurface` and `normal_tangent` / `normal_world`).
-- **Resolution & virtual streaming:** Supports `textureEdge` of `512` (default), `1024`, `2048`, or `4096`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md); `4096` always streams as virtual tiles.
+- **Resolution & virtual streaming:** Supports `edge` of `512` (default), `1024`, `2048`, or `4096`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md); `4096` always streams as virtual tiles.
 - **Cutouts:** Baking a `blend: "masked"` material automatically sets cutout surface flags and generates coverage-preserving alpha mips at the resolved `cutoff`, making the baked surface immediately usable on foliage cards and terrain `cover`.
 
 ### When to bake vs keep live
 
 | Bake with `material.bake` | Keep live as a programmable `Material` |
 | --- | --- |
-| Static UV-space procedural textures (bricks, stone masonry, wood planks, fabric weaves, painted tiles, leaf cutout cards). | Animated materials reading `p.seconds` (rain ripples, flowing lava, scrolling holograms, pulsing runes). |
+| Static UV-space procedural textures (bricks, stone masonry, wood planks, fabric weaves, painted tiles, leaf cutout cards). | Animated materials reading `p.seconds` or WPO `vertex` hooks (`v.seconds`, `v.wind`) for ripples, flags, magma heave, or pulsing meshes (`material.bake` evaluates fragment `surface`/`mask` in UV space only). |
 | You want zero runtime ALU overhead, Mobile/Compact parity, or 4K virtual-texture tile streaming. | View-dependent effects reading `p.view_dir` (Fresnel energy rims, iridescence, grazing sheen shifts). |
-| You want to free one of the 64 programmable Master Material slots once look-dev is finalized. | World-space / triplanar materials reading `p.position`, `p.geo_normal`, or `p.vertex_color` (slope moss, height grime, seamless world-scale rock). |
+| You want to reduce per-Master shader count or first-launch compile cost once look-dev is finalized. | World-space / triplanar materials reading `p.position`, `p.geo_normal`, or `p.vertex_color` (slope moss, height grime, seamless world-scale rock). |
 | The baked surface will be shared across terrain layers, decals, and static meshes as a standard `"surface"` asset. | Materials driven dynamically at 60 Hz from gameplay via `materialParams` or `actors.<id>.materials.<slot>.params`. |
 
 ```js
@@ -154,8 +157,8 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 const baked = await call("material.bake", {
   base: ctx.revision,
   id: "courtyard_brick_tex",
-  source: "dark_brick_inst",
-  textureEdge: 2048,
+  material: "dark_brick_inst",
+  edge: 2048,
   virtual: true,
   requestKey: "bake-courtyard-brick-1"
 })
@@ -286,7 +289,7 @@ return {
 Iterate on material look-dev in `render.capture` or `render.sweep` without committing project revisions, re-cooking meshes/textures, or recompiling WGSL shaders by passing `candidate.materialParams` and/or `candidate.materialInstances`:
 
 - **`candidate.materialParams`** (up to 64 materials, up to 16 params each): overrides declared parameter values on existing `MaterialInstance`s or Master `Material` defaults temporarily in the private preview worker. Every override is validated against the master's `ParamSpec` (type, `min`/`max`, and cooked `"surface"` asset existence).
-- **`candidate.materialInstances`** (up to 64 instances): overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
+- **`candidate.materialInstances`** (up to 64 instances): overlays data fields on an existing `MaterialInstance` (`color`, `roughness`, `metallic`, `opacity`, `emission`, `wetness`, `repeat`, `maxDisplacementMeters`, `shading`, `baseSurface`, `blend`, `cutoff`, `twoSided`, `unlit`, and key-by-key `params` where `null` clears an override back to the parent default; `parent` cannot change), or defines a temporary preview instance by supplying `parent` referencing an existing Master `Material`. WGSL fields (`surface`, `mask`, `vertex`, `functions`) are not accepted in preview candidates so every trial stays on the zero-compile `ReloadTier::Materials` uniform-only fast path.
 
 ```js
 const { render } = studio()
@@ -320,7 +323,11 @@ return { shots }
 
 ### Input, output, and `oe_surface(p)`
 
-Every `surface` body runs inside `fn(p: MaterialInput, params: OEParams_N) -> MaterialOutput`. Every `mask` body runs inside `fn(p: MaterialInput, params: OEParams_N) -> f32` and returns coverage in `[0, 1]` (if a `masked` programmable material omits `mask`, coverage and shadow passes fall back to `surface(p, params).opacity`).
+Each programmable Master Material compiles its own lean shader with unnumbered entry helpers:
+
+- `surface`: `fn oe_custom_surface(p: MaterialInput, params: OEParams) -> MaterialOutput`
+- `mask`: `fn oe_custom_mask(p: MaterialInput, params: OEParams) -> f32` (returns coverage in `[0, 1]`; if a `masked` programmable material omits `mask`, coverage and shadow passes fall back to `oe_custom_surface(p, params).opacity`)
+- `vertex`: `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput` (World Position Offset; see below)
 
 Start every `surface` body with `var o = oe_surface(p);` to initialize all output channels from the incoming PBR state and leave slab overrides untouched (`-1.0` sentinels).
 
@@ -365,6 +372,92 @@ struct OETexSample {
 }
 ```
 
+### World Position Offset (`vertex` & `maxDisplacementMeters`)
+
+Set `vertex` on a Master `Material` to displace mesh vertices in world space across forward rendering, depth prepass, and shadow passes. Every `vertex` body runs inside `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput`. Start every `vertex` body with `var o = oe_vertex(v);` (which initializes `offset = vec3f(0.0)` and `normal_world = vec3f(0.0)`). A Master Material can define `vertex` alone (keeping standard PBR fragment shading) or combine `vertex` with `surface` / `mask`.
+
+```wgsl
+struct VertexInput {
+    position: vec3f,       // world-space position after skinning/morph/foliage sway (metres)
+    local_position: vec3f, // model-space position after morph targets (metres)
+    normal: vec3f,         // world-space vertex normal
+    uv: vec2f,             // scaled/transformed texture coordinates
+    vertex_color: vec4f,   // raw vertex color RGBA
+    object_origin: vec3f,  // world-space instance origin
+    seconds: f32,          // presentation clock in seconds (current or previous frame)
+    wind: f32,             // active weather wind intensity
+    vertex_index: u32,     // @builtin(vertex_index)
+}
+
+struct VertexOutput {
+    offset: vec3f,         // world-space displacement added to position (clamped to maxDisplacementMeters when > 0)
+    normal_world: vec3f,   // non-zero replaces world-space shading normal (normalized); (0, 0, 0) keeps mesh normal
+}
+```
+
+- **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 64.0]` on `Material` and overridable on `MaterialInstance` and preview `candidate.materialInstances` (zero recompile). When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
+- **Exact TAA velocity vectors:** The forward `visual` vertex pass automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors for TAA and motion blur without ghosting.
+- **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
+- **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
+- **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
+
+```js
+// Author a swaying cloth banner with WPO + zero-compile instance override
+const bannerMaster = {
+  blend: "opaque",
+  twoSided: true,
+  roughness: 0.82,
+  maxDisplacementMeters: 0.45,
+  params: {
+    cloth_color: { kind: "color", default: "#b8292f" },
+    amplitude: { kind: "scalar", default: 0.22, min: 0.0, max: 1.0 },
+    speed: { kind: "scalar", default: 4.0, min: 0.0, max: 20.0 }
+  },
+  vertex: `
+    var o = oe_vertex(v);
+    let pin = clamp(v.uv.x, 0.0, 1.0);
+    let phase = v.uv.x * 16.0 - v.seconds * params.speed * max(0.35, v.wind);
+    let ripple = sin(phase) * params.amplitude * pin * pin;
+    o.offset = normalize(v.normal + vec3f(0.0, 0.0, 1e-6)) * ripple;
+    return o;
+  `,
+  surface: `
+    var o = oe_surface(p);
+    o.base = params.cloth_color * (0.9 + 0.1 * oe_fbm2(p.uv * 8.0, 3u));
+    o.sheen_weight = 0.35;
+    o.sheen_roughness = 0.65;
+    return o;
+  `
+}
+
+const vcheck = await call("material.validate", { id: "storm_banner", material: bannerMaster })
+if (!vcheck.valid || !vcheck.hasVertex) throw new Error("WPO validation failed")
+
+// Commit master + zero-compile storm variant overriding amplitude & maxDisplacementMeters
+const res = await call("scene.patch", {
+  base: ctx.revision,
+  requestKey: "mat-banner-wpo-1",
+  ops: [
+    { op: "material.set", id: "storm_banner", material: bannerMaster },
+    {
+      op: "material.instance",
+      id: "gale_banner",
+      instance: {
+        parent: "storm_banner",
+        maxDisplacementMeters: 0.8,
+        params: { amplitude: 0.55, speed: 7.5, cloth_color: "#1e4d8c" }
+      }
+    }
+  ]
+})
+return {
+  revision: res.revision,
+  vertexOps: vcheck.operationsPerVertex,
+  pixelOps: vcheck.operationsPerPixel,
+  fingerprint: vcheck.shaderFingerprint
+}
+```
+
 ### Named typed `params.<name>`
 
 Parameters declared in `Material.params` are packed deterministically (sorted by key name) into `vec4f` rows in the uniform parameter table and unpacked automatically into the strongly typed `params` struct:
@@ -380,34 +473,37 @@ Parameters declared in `Material.params` are packed deterministically (sorted by
 
 ### Built-in `oe_*` standard library reference
 
-All 24 helpers are predeclared in every `MaterialFunction`, `surface`, and `mask` body with zero global state.
+All 25 helpers are predeclared with zero global state: 22 pure helpers (`Both`) are available in `vertex`, `surface`, `mask`, and `MaterialFunction` bodies, while 3 helpers (`Fragment only`) require screen-space derivatives or texture sampling and are available only in fragment hooks (`surface`, `mask`, and fragment-only `MaterialFunction`s).
 
-| Category | Signature | Behavior |
-| --- | --- | --- |
-| **Init** | `oe_surface(p: MaterialInput) -> MaterialOutput` | Initializes `MaterialOutput` from `p` with `normal_tangent = (0, 0, 1)`, `normal_world = (0, 0, 0)`, `emission = (0, 0, 0)`, and `-1.0` coat/sheen sentinels. |
-| **Hashes** | `oe_hash1(x: f32) -> f32` | Deterministic 1D hash in `[0, 1)`. |
-| | `oe_hash2(p: vec2f) -> f32` | Deterministic 2D-to-1D hash in `[0, 1)`. |
-| | `oe_hash22(p: vec2f) -> vec2f` | Deterministic 2D-to-2D hash in `[0, 1)^2`. |
-| | `oe_hash3(p: vec3f) -> f32` | Deterministic 3D-to-1D hash in `[0, 1)`. |
-| | `oe_hash33(p: vec3f) -> vec3f` | Deterministic 3D-to-3D hash in `[0, 1)^3`. |
-| **Noise & FBM** | `oe_noise2(p: vec2f) -> f32` | Smooth 2D value noise in `[0, 1]`. |
-| | `oe_noise3(p: vec3f) -> f32` | Smooth 3D value noise in `[0, 1]`. |
-| | `oe_fbm2(p: vec2f, octaves: u32) -> f32` | Rotated 2D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
-| | `oe_fbm3(p: vec3f, octaves: u32) -> f32` | 3D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
-| | `oe_ridged_fbm2(p: vec2f, octaves: u32) -> f32` | 2D ridged multifractal FBM in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
-| **Patterns** | `oe_voronoi2(p: vec2f) -> vec3f` | 2D Voronoi returning `vec3f(dist_to_center, dist_to_edge, cell_id)`. |
-| | `oe_voronoi3(p: vec3f) -> vec2f` | 3D Voronoi returning `vec2f(dist_to_center, cell_id)`. |
-| | `oe_checker(uv: vec2f, scale: f32) -> f32` | 2D checkerboard pattern (`0.0` or `1.0`). |
-| | `oe_brick(uv: vec2f, ratio: vec2f, mortar: f32) -> vec3f` | Staggered running-bond bricks returning `vec3f(brick_mask, row, brick_hash)`. |
-| | `oe_stripes(x: f32, duty: f32, softness: f32) -> f32` | Smooth periodic stripes in `[0, 1]` with `duty` in `[0, 1]` and edge `softness`. |
-| **Normals & Bump** | `oe_blend_normals(a: vec3f, b: vec3f) -> vec3f` | Reoriented Normal Mapping (RNM) blend of two tangent-space normals. |
-| | `oe_bump_height(height: f32, uv: vec2f, strength: f32) -> vec3f` | Fragment screen-space derivative bump mapping (`dpdx`/`dpdy`) turning scalar `height` into a tangent-space normal (`strength` clamped to `[-8, 8]`). |
-| | `oe_bump_from_grad(dh_du: f32, dh_dv: f32, strength: f32) -> vec3f` | Analytic tangent-space normal from explicit height gradients `dh_du`, `dh_dv` (`strength` clamped to `[-8, 8]`). |
-| **Utility** | `oe_fresnel(n: vec3f, v: vec3f, power: f32) -> f32` | Grazing rim factor `pow(1 - clamp(dot(n, v), 0, 1), max(power, 0.01))`. |
-| | `oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f` | Rotates `uv` counter-clockwise by `angle` radians. |
-| | `oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32` | Clamped linear remap from `[in_lo, in_hi]` to `[out_lo, out_hi]`. |
-| **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
-| | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
+| Category | Signature | Stage | Behavior |
+| --- | --- | --- | --- |
+| **Init** | `oe_surface(p: MaterialInput) -> MaterialOutput` | `Both` | Initializes `MaterialOutput` from `p` with `normal_tangent = (0, 0, 1)`, `normal_world = (0, 0, 0)`, `emission = (0, 0, 0)`, and `-1.0` coat/sheen sentinels (for `surface`). |
+| | `oe_vertex(v: VertexInput) -> VertexOutput` | `Both` | Initializes `VertexOutput` with `offset = (0, 0, 0)` and `normal_world = (0, 0, 0)` (for `vertex` WPO). |
+| **Hashes** | `oe_hash1(x: f32) -> f32` | `Both` | Deterministic 1D hash in `[0, 1)`. |
+| | `oe_hash2(p: vec2f) -> f32` | `Both` | Deterministic 2D-to-1D hash in `[0, 1)`. |
+| | `oe_hash22(p: vec2f) -> vec2f` | `Both` | Deterministic 2D-to-2D hash in `[0, 1)^2`. |
+| | `oe_hash3(p: vec3f) -> f32` | `Both` | Deterministic 3D-to-1D hash in `[0, 1)`. |
+| | `oe_hash33(p: vec3f) -> vec3f` | `Both` | Deterministic 3D-to-3D hash in `[0, 1)^3`. |
+| **Noise & FBM** | `oe_noise2(p: vec2f) -> f32` | `Both` | Smooth 2D value noise in `[0, 1]`. |
+| | `oe_noise3(p: vec3f) -> f32` | `Both` | Smooth 3D value noise in `[0, 1]`. |
+| | `oe_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | Rotated 2D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
+| | `oe_fbm3(p: vec3f, octaves: u32) -> f32` | `Both` | 3D fractal Brownian motion in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
+| | `oe_ridged_fbm2(p: vec2f, octaves: u32) -> f32` | `Both` | 2D ridged multifractal FBM in `[0, 1]` (`octaves` clamped to `1u..=8u`). |
+| **Patterns** | `oe_voronoi2(p: vec2f) -> vec3f` | `Both` | 2D Voronoi returning `vec3f(dist_to_center, dist_to_edge, cell_id)`. |
+| | `oe_voronoi3(p: vec3f) -> vec2f` | `Both` | 3D Voronoi returning `vec2f(dist_to_center, cell_id)`. |
+| | `oe_checker(uv: vec2f, scale: f32) -> f32` | `Both` | 2D checkerboard pattern (`0.0` or `1.0`). |
+| | `oe_brick(uv: vec2f, ratio: vec2f, mortar: f32) -> vec3f` | `Both` | Staggered running-bond bricks returning `vec3f(brick_mask, row, brick_hash)`. |
+| | `oe_stripes(x: f32, duty: f32, softness: f32) -> f32` | `Both` | Smooth periodic stripes in `[0, 1]` with `duty` in `[0, 1]` and edge `softness`. |
+| **Normals & Bump** | `oe_blend_normals(a: vec3f, b: vec3f) -> vec3f` | `Both` | Reoriented Normal Mapping (RNM) blend of two tangent-space normals. |
+| | `oe_bump_height(height: f32, uv: vec2f, strength: f32) -> vec3f` | `Fragment only` | Fragment screen-space derivative bump mapping (`dpdx`/`dpdy`) turning scalar `height` into a tangent-space normal (`strength` clamped to `[-8, 8]`). |
+| | `oe_bump_from_grad(dh_du: f32, dh_dv: f32, strength: f32) -> vec3f` | `Both` | Analytic tangent-space normal from explicit height gradients `dh_du`, `dh_dv` (`strength` clamped to `[-8, 8]`). |
+| **Utility** | `oe_fresnel(n: vec3f, v: vec3f, power: f32) -> f32` | `Both` | Grazing rim factor `pow(1 - clamp(dot(n, v), 0, 1), max(power, 0.01))`. |
+| | `oe_rotate_uv(uv: vec2f, angle: f32) -> vec2f` | `Both` | Rotates `uv` counter-clockwise by `angle` radians. |
+| | `oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32` | `Both` | Clamped linear remap from `[in_lo, in_hi]` to `[out_lo, out_hi]`. |
+| **Sampling** | `oe_sample(slot: u32, uv: vec2f) -> OETexSample` | `Fragment only` | Samples a `surface` parameter (`params.<surf>`) at `uv` with gradient-filtered mip selection. |
+| | `oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OETexSample` | `Fragment only` | World-space triplanar projection of a `surface` parameter blended by `|n|^sharpness`. |
+
+> **Forbidden in `vertex` hooks:** Screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, texture sampling (`oe_sample`, `oe_triplanar`, or direct texture intrinsics), `oe_bump_height`, and any `MaterialFunction` with `vertexSafe: false`.
 
 ### Bounded loops and `// oe:repeat`
 
@@ -428,15 +524,19 @@ Two deterministic iteration mechanisms are permitted:
    // oe:end
    ```
 
-### Validator safety rules
+### Validator safety rules & validation output
 
-Every `MaterialFunction` and programmable `Material` is validated standalone and linked into `main.wgsl` through Naga before commit:
+Every `MaterialFunction` and programmable `Material` is validated standalone (including a synthetic `@vertex` entry-point check for `vertex` hooks) and linked individually per Master Material into `main.wgsl` through Naga (deduplicated by `shaderFingerprint`) before commit:
 
+- **Validation report fields:**
+  - On `Material`: `valid`, `programmable`, `hasVertex`, `blend`, `operationsPerPixel`, `operationsPerVertex`, `paramLayout`, optional `maxDisplacementMeters`, and a 64-hex-char BLAKE3 `shaderFingerprint` (for programmable masters).
+  - On `MaterialFunction` (project validation): `valid`, `operationsPerPixel`, and `vertexSafe` (`true` when the function and all transitive callees pass pure vertex-stage validation).
 - **Source bounds:** Non-empty ASCII WGSL up to `16,384` bytes (`16 KiB`) per body, with no `@` attributes.
-- **No `discard`:** Calling `discard` inside `surface` or `mask` is rejected. For alpha cutouts, set `blend: "masked"` (with `cutoff`, default `0.5`) and return coverage in `[0, 1]` from `mask` (or `o.opacity` from `surface`) so the engine tests coverage consistently across forward, ID, and shadow passes.
+- **No `discard`:** Calling `discard` inside `surface`, `mask`, or `vertex` is rejected. For alpha cutouts, set `blend: "masked"` (with `cutoff`, default `0.5`) and return coverage in `[0, 1]` from `mask` (or `o.opacity` from `surface`) so the engine tests coverage consistently across forward, ID, and shadow passes.
+- **Vertex-stage purity:** `vertex` hooks reject `dpdx`/`dpdy`/`fwidth`, `discard`, texture sampling (`oe_sample`, `oe_triplanar`), `oe_bump_height`, and non-`vertexSafe` functions.
 - **No recursion:** Direct and mutual call cycles across `MaterialFunction`s are rejected.
 - **No unbounded loops:** `while`, `loop`, dynamic upper-bound `for`, mutating loop counters, or trip counts above `64` are rejected.
-- **Pure shader scope:** No extra function declarations, module-scope constants, global variables, bindings, overrides, or entry points. No barriers, atomics, storage texture writes, workgroup operations, direct texture ops (use `oe_sample` / `oe_triplanar`), ray queries, or subgroup ops.
+- **Pure shader scope:** No extra function declarations, module-scope constants, global variables, bindings, overrides, or entry points. No barriers, atomics, storage texture writes, workgroup operations, direct texture ops (use `oe_sample` / `oe_triplanar` in fragment hooks), ray queries, or subgroup ops.
 - **Complexity caps:** At most `64` mutable local variables and control-flow nesting depth `<= 16`.
 
 ## Starter presets (`material.presets`)
@@ -445,6 +545,8 @@ Install ready-to-use building blocks and reference materials via `material.prese
 
 ### Starter functions (4)
 
+All 4 starter functions are pure (`vertexSafe: true`) and usable in both fragment (`surface`/`mask`) and `vertex` WPO hooks.
+
 | Name | Signature | Description |
 | --- | --- | --- |
 | `slope_mask` | `(n: vec3f, bias: f32, sharpness: f32) -> f32` | World-up slope mask in `[0, 1]` controlled by bias and edge sharpness. |
@@ -452,7 +554,7 @@ Install ready-to-use building blocks and reference materials via `material.prese
 | `rain_ripples` | `(uv: vec2f, seconds: f32, scale: f32) -> f32` | Tileable animated concentric raindrop ripple height in `[0, 1]`. |
 | `edge_pulse` | `(n: vec3f, v: vec3f, seconds: f32, speed: f32) -> f32` | Animated Fresnel grazing-angle pulse factor in `[0, 1]`. |
 
-### Starter materials (6)
+### Starter materials (9)
 
 | Name | Blend / Flags | Imported functions | Key parameters | Best used as |
 | --- | --- | --- | --- | --- |
@@ -462,16 +564,41 @@ Install ready-to-use building blocks and reference materials via `material.prese
 | `animated_puddles` | `opaque` | `slope_mask`, `rain_ripples` | `puddle_level`, `ripple_scale`, `ripple_strength`, `puddle_tint` | Live dynamic puddles with animated raindrop ripples and glossy clearcoat (`coat_weight`). |
 | `hologram_energy` | `translucent`, `twoSided`, `unlit` | `edge_pulse` | `glow_color`, `core_color`, `intensity`, `scan_density`, `pulse_speed`, `base_opacity` | Live translucent unlit hologram with pulsing Fresnel edges and scrolling scanlines. |
 | `foliage_cutout` | `masked` (`cutoff: 0.5`), `twoSided`, `shading: { family: "foliage" }` | — | `leaf_color`, `tip_color`, `vein_color`, `leaf_scale`, `bump_strength` | Two-sided masked foliage blade with fast `mask` cutout, veins, and relief (live or baked). |
+| `wind_flag` | `opaque`, `twoSided`, `vertex` WPO (`maxDisplacementMeters: 0.5`) | — | `color`, `stripe_color`, `amplitude`, `frequency`, `speed` | Two-sided wind-rippled cloth banner pinned along `uv.x == 0` with woven fabric sheen. |
+| `magma_wave` | `opaque`, `vertex` WPO (`maxDisplacementMeters: 0.35`) | — | `crust_color`, `lava_color`, `amplitude`, `scale`, `speed`, `glow_intensity` | Slow volcanic magma crust heave along world normals with glowing molten Voronoi fissures. |
+| `breathing_membrane` | `translucent`, `twoSided`, `vertex` WPO (`maxDisplacementMeters: 0.25`) | — | `base_color`, `iridescent_color`, `amplitude`, `rate`, `vein_scale`, `base_opacity` | Organic translucent pulsing membrane with radial normal displacement and iridescent Fresnel coat. |
+
+## Per-Master compiled pipelines, caching & compile telemetry
+
+Programmable materials compile through a per-Master pipeline cache designed for fast live iteration and zero overhead on standard scenes:
+
+- **Zero overhead on base `main.wgsl`:** Base `main.wgsl` contains zero custom shader code and never rebuilds when custom materials are added, edited, or removed.
+- **Lean per-Master shaders & pipelines:** Each unique programmable Master Material compiles its own switch-free `ShaderModule` and only the minimal `RenderPipeline` subset it actually uses (e.g., forward/depth/shadow/cutout/translucent variants matching its hooks and exact auto-layout bindings).
+- **BLAKE3 `shaderFingerprint` caching & selective hot-reload:** Compiled Master modules and pipelines are keyed by their 64-hex-char BLAKE3 `shaderFingerprint` (computed over the transitive `MaterialFunction` closure, parameter packing layout, and `surface`/`mask`/`vertex` bodies — excluding default values, `MaterialInstance`s, blend/cull flags, `maxDisplacementMeters`, and unrelated materials):
+  - Editing Master B never recompiles Master A or base `main.wgsl`.
+  - Undoing a WGSL edit hits the in-memory LRU cache in **0 ms**.
+  - Editing `MaterialInstance` fields, named parameters, or `maxDisplacementMeters` (including preview `candidate` sweeps) performs a zero-compile uniform upload only.
+- **Compile telemetry for performance budgeting:** Inspect `renderer.report()["customMaterials"]` (or live swap / headless `load_scene` status replies) to budget shader compilation and verify cache hits:
+
+| Telemetry field | Meaning |
+| --- | --- |
+| `pipelinesRebuilt` | `true` if any GPU render pipeline (base or custom) was compiled during the load or swap. |
+| `basePipelinesRebuilt` | `true` only if base `main.wgsl` pipelines rebuilt (`false` on custom-material-only edits). |
+| `customMastersCompiled` | Number of unique programmable Master Materials freshly compiled (cache misses). |
+| `customMastersCached` | Number of programmable Master Materials reused directly from the BLAKE3 fingerprint cache (0 ms hits). |
+| `customCompileMs` | Wall-clock milliseconds spent compiling custom Master shader modules and pipelines. |
+| `dxilCache` | Windows Direct3D 12 first-launch DXIL disk-cache telemetry (hits, misses, unsigned skipped blobs, compile/read timings; folder controlled by `PSYCHOENGINE_SHADER_CACHE`). |
 
 ## Budgets and WebGPU portability
 
 | Budget | Limit | Notes |
 | --- | --- | --- |
-| Programmable Master Materials | **64** per project | Materials defining a `surface` or `mask` WGSL body. Pure-data PBR `Material`s are **unlimited**. |
+| Programmable Master Materials | **No hard 64-master cap** | Each programmable Master (`surface`, `mask`, or `vertex`) compiles independently into the BLAKE3 pipeline cache; active instances share the 32 KiB uniform parameter table. Pure-data PBR `Material`s compile zero WGSL. |
 | `MaterialInstance`s | Zero compile cost | Bounded only by total packed rows in the uniform parameter table. |
-| `MaterialFunction`s | **128** per project | Up to `16` params per function; topologically ordered at link time. |
+| `MaterialFunction`s | **128** per project | Up to `16` params per function; topologically ordered at link time; pure helpers automatically marked `vertexSafe: true`. |
 | Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
+| `maxDisplacementMeters` | `0.0..=64.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
 | Uniform parameter table | **32 KiB** (`2,048` `vec4f` rows) | Bound as one uniform buffer at `@group(0) @binding(16)` (`OEMaterialParamTable`) shared across masters, instances, and 60 Hz updates. |
 | Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
 | Per-body WGSL source size | **16 KiB** (`16,384` bytes) | Expanded `// oe:repeat` limit: `256 KiB`. |
-| Baseline overhead when unused | **0** | Projects without programmable materials leave `main.wgsl` unmodified with zero shader, binding, or digest overhead. |
+| Baseline overhead when unused | **0** | Base `main.wgsl` is always unmodified with zero custom shader, binding, or digest overhead. |

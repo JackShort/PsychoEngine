@@ -10,6 +10,8 @@ pub(super) struct Lists {
     pub sorted: u32,
     pub instances: Vec<Batch>,
     pub models: Vec<Batch>,
+    #[serde(skip)]
+    pub model_masters: Vec<u32>,
     indirect: [(usize,usize);2],
 }
 impl Lists {
@@ -22,18 +24,28 @@ impl Lists {
         }
         let mut instances:Vec<Batch> = geo.instances.submitted().collect();
         let mut models=Vec::new();
+        let mut model_masters=Vec::new();
         let mut indirect=[(0,0);2];
         for (cut,_) in geo.cuts(){
             let selected=r.cluster_list(cut).await?;
             let commands=cut.elements.iter().filter(|entry|entry.instance.is_some()).count();
             indirect[cut.prototype as usize]=(commands,selected.len());
-            if cut.prototype{instances.extend(selected)}else{models.extend(selected)}
+            if cut.prototype{
+                instances.extend(selected);
+            }else{
+                model_masters.extend(std::iter::repeat_n(0u32, selected.len()));
+                models.extend(selected);
+            }
         }
-        models.extend(geo.visuals.iter().flat_map(|v|v.submitted()));
+        for (indices, copies, master) in geo.visuals.iter().flat_map(|v| v.submitted_with_masters()) {
+            models.push((indices, copies));
+            model_masters.push(master);
+        }
         Ok(Self {
             sorted,
             instances,
             models,
+            model_masters,
             indirect,
         })
     }
@@ -151,26 +163,56 @@ enum Step {
     Cost,
     Wire,
 }
+struct ObservationModules {
+    base: w::ShaderModule,
+    custom: std::collections::BTreeMap<u32, w::ShaderModule>,
+}
+
 struct Stages {
     step: Step,
     scenery: RenderPipeline,
+    custom_scenery: Option<(u32, RenderPipeline)>,
     models: Option<RenderPipeline>,
+    custom_models: std::collections::BTreeMap<u32, RenderPipeline>,
 }
 impl Stages {
-    fn make(d: &Device, m: &w::ShaderModule, lists: &Lists, step: Step) -> Self {
+    fn make(
+        d: &Device,
+        modules: &ObservationModules,
+        lists: &Lists,
+        terrain_master: u32,
+        step: Step,
+    ) -> Self {
         let (fragment, format, z) = match step {
             Step::Sight => ("diagnostic_sight", Format::Rgba32Uint, true),
             Step::Shade => ("diagnostic_shaded", HDR, true),
             Step::Cost => ("diagnostic_cost", Format::Rgba8Unorm, false),
             Step::Wire => ("diagnostic_wire", Format::Rgba8Unorm, false),
         };
-        let build = |vertex| raster(d, m, vertex, Some(fragment), &[format], z);
+        let build = |m: &w::ShaderModule, vertex| raster(d, m, vertex, Some(fragment), &[format], z);
+        let custom_scenery = (terrain_master != 0)
+            .then(|| modules.custom.get(&terrain_master).map(|m| (terrain_master, build(m, "scenery"))))
+            .flatten();
+        let mut custom_models = std::collections::BTreeMap::new();
+        if !lists.models.is_empty() {
+            for &master_id in &lists.model_masters {
+                if master_id != 0
+                    && !custom_models.contains_key(&master_id)
+                    && let Some(m) = modules.custom.get(&master_id)
+                {
+                    custom_models.insert(master_id, build(m, "visual"));
+                }
+            }
+        }
         Self {
             step,
-            scenery: build("scenery"),
-            models: (!lists.models.is_empty()).then(|| build("visual")),
+            scenery: build(&modules.base, "scenery"),
+            custom_scenery,
+            models: (!lists.models.is_empty()).then(|| build(&modules.base, "visual")),
+            custom_models,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         &self,
         r: &Renderer,
@@ -179,9 +221,11 @@ impl Stages {
         extra: Option<(u32, &Buffer)>,
         depth: &Image,
         cost: Option<&Buffer>,
+        custom_usage: Option<world::materials::MasterBindingUsage>,
     ) -> BindGroup {
         let s = &r.steady;
         let p = &r.program;
+        let is_visual = extra.is_some();
         let mut list = vec![
             buf(0, uniform),
             sample(9, &p.tile),
@@ -220,7 +264,9 @@ impl Stages {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
-                if p.custom.surface_needs_params() || p.custom.mask_needs_params() {
+                if let Some(bu) = custom_usage
+                    && (bu.surface_uses_params || bu.mask_uses_params || (is_visual && bu.vertex_uses_params))
+                {
                     list.push(buf(16, &s.custom_materials.buffer));
                 }
                 if p.rtt {
@@ -232,19 +278,23 @@ impl Stages {
                 if let Some(storage) = cost {
                     list.push(buf(25, storage));
                 }
-                if p.custom.mask_needs_orm() {
-                    list.push(tex(11, &s.materials.maps[1]));
-                }
-                if p.custom.mask_needs_params() {
-                    list.push(buf(16, &s.custom_materials.buffer));
+                if let Some(bu) = custom_usage {
+                    if bu.mask_uses_orm {
+                        list.push(tex(11, &s.materials.maps[1]));
+                    }
+                    if bu.mask_uses_params || (is_visual && bu.vertex_uses_params) {
+                        list.push(buf(16, &s.custom_materials.buffer));
+                    }
                 }
             }
             Step::Sight => {
-                if p.custom.mask_needs_orm() {
-                    list.push(tex(11, &s.materials.maps[1]));
-                }
-                if p.custom.mask_needs_params() {
-                    list.push(buf(16, &s.custom_materials.buffer));
+                if let Some(bu) = custom_usage {
+                    if bu.mask_uses_orm {
+                        list.push(tex(11, &s.materials.maps[1]));
+                    }
+                    if bu.mask_uses_params || (is_visual && bu.vertex_uses_params) {
+                        list.push(buf(16, &s.custom_materials.buffer));
+                    }
                 }
             }
         }
@@ -269,12 +319,33 @@ impl Stages {
             Usage::UNIFORM,
             std::slice::from_ref(frame),
         );
-        let fixed = self.bind(r, &self.scenery, &u, None, depth, cost);
+        let fixed = self.bind(r, &self.scenery, &u, None, depth, cost, None);
+        let custom_fixed = self.custom_scenery.as_ref().and_then(|(tid, pipe)| {
+            let bu = r.program.custom.get(*tid)?.programs.bindings;
+            Some((pipe, self.bind(r, pipe, &u, None, depth, cost, Some(bu))))
+        });
         let models = self
             .models
             .as_ref()
             .zip(geo.visuals.as_ref())
-            .map(|(p, v)| self.bind(r, p, &u, Some((14, &v.joints)), depth, cost));
+            .map(|(p, v)| self.bind(r, p, &u, Some((14, &v.joints)), depth, cost, None));
+        let mut custom_model_bgs = std::collections::BTreeMap::new();
+        if let Some(v) = geo.visuals.as_ref() {
+            for (&master_id, pipe) in &self.custom_models {
+                if let Some(active) = r.program.custom.get(master_id) {
+                    let bg = self.bind(
+                        r,
+                        pipe,
+                        &u,
+                        Some((14, &v.joints)),
+                        depth,
+                        cost,
+                        Some(active.programs.bindings),
+                    );
+                    custom_model_bgs.insert(master_id, bg);
+                }
+            }
+        }
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("diagnostic replay of submitted geometry"),
             color_attachments: &[clear(&output.view)],
@@ -296,16 +367,23 @@ impl Stages {
                 );
             }
         };
-        pass.set_pipeline(&self.scenery);
-        pass.set_bind_group(0, &fixed, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
         pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
         if lists.sorted > 0 {
+            if let Some((pipe, bg)) = custom_fixed.as_ref() {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+            } else {
+                pass.set_pipeline(&self.scenery);
+                pass.set_bind_group(0, &fixed, &[]);
+            }
             let indices = lines.and_then(|v| v.sorted.as_ref()).unwrap_or(&geo.sorted);
             pass.set_index_buffer(indices.slice(..), w::IndexFormat::Uint32);
             pass.draw_indexed(0..lists.sorted * factor, 0, 0..1);
         }
         if !lists.instances.is_empty() {
+            pass.set_pipeline(&self.scenery);
+            pass.set_bind_group(0, &fixed, &[]);
             use_batch(
                 &mut pass,
                 lines
@@ -320,15 +398,36 @@ impl Stages {
             .zip(models.as_ref())
             .zip(geo.visuals.as_ref())
         {
-            pass.set_pipeline(program);
-            pass.set_bind_group(0, binding, &[]);
             pass.set_vertex_buffer(0, v.vertices.slice(..));
             pass.set_vertex_buffer(1, v.instance_ids.slice(..));
-            use_batch(
-                &mut pass,
-                lines.and_then(|e| e.models.as_ref()).unwrap_or(&v.indices),
-                &lists.models,
-            );
+            let source = lines.and_then(|e| e.models.as_ref()).unwrap_or(&v.indices);
+            pass.set_index_buffer(source.slice(..), w::IndexFormat::Uint32);
+            let mut active_master: Option<u32> = None;
+            for ((indices, copies), &master) in lists.models.iter().zip(&lists.model_masters) {
+                let eff = if master != 0
+                    && self.custom_models.contains_key(&master)
+                    && custom_model_bgs.contains_key(&master)
+                {
+                    master
+                } else {
+                    0
+                };
+                if active_master != Some(eff) {
+                    if eff == 0 {
+                        pass.set_pipeline(program);
+                        pass.set_bind_group(0, binding, &[]);
+                    } else {
+                        pass.set_pipeline(&self.custom_models[&eff]);
+                        pass.set_bind_group(0, &custom_model_bgs[&eff], &[]);
+                    }
+                    active_master = Some(eff);
+                }
+                pass.draw_indexed(
+                    indices.start * factor..indices.end * factor,
+                    0,
+                    copies.clone(),
+                );
+            }
         }
     }
 }
@@ -377,23 +476,39 @@ pub(super) async fn pixels(r: &Renderer, image: &Image, bpp: u32) -> JsResult<Ve
     Ok(bytes)
 }
 
-fn observation(r: &Renderer) -> w::ShaderModule {
+fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
     // Match vertex displacement in the main pass without adding its
     // optional G-buffer outputs to the diagnostic fragment targets.
-    let mut forward = super::super::graphics::forward(r.program.graph.spec.as_ref(), Some(&r.program.custom), r.program.detail, r.program.signals.feedback, r.program.rtt);
+    let mut forward = super::super::graphics::forward(
+        r.program.graph.spec.as_ref(),
+        r.program.detail,
+        r.program.signals.feedback,
+        r.program.rtt,
+    );
     if r.program.signals.deformation {
         forward = world::extension_gpu::deformation::link(forward);
     }
-    shader(
-        &r.device,
-        "observation",
-        &[
-            forward.as_str(),
-            include_str!("../shaders/diagnostics.wgsl"),
-        ]
-        .join("\n"),
-        true,
-    )
+    let diag = include_str!("../shaders/diagnostics.wgsl");
+    let base = shader(&r.device, "observation", &[forward.as_str(), diag].join("\n"), true);
+    let mut needed: std::collections::BTreeSet<u32> = lists
+        .model_masters
+        .iter()
+        .copied()
+        .filter(|&m| m != 0)
+        .collect();
+    if r.steady.custom_materials.terrain_master_id != 0 {
+        needed.insert(r.steady.custom_materials.terrain_master_id);
+    }
+    let mut custom = std::collections::BTreeMap::new();
+    for master_id in needed {
+        if let Some(active) = r.program.custom.get(master_id) {
+            let src = format!("{}\n{diag}", active.compiled.apply_to_main(&forward));
+            let disable_deriv = active.programs.has_surface || active.programs.has_mask;
+            let linked = crate::gpu::shader_source::link_custom(&src, true, disable_deriv);
+            custom.insert(master_id, module(&r.device, "observation custom", linked));
+        }
+    }
+    ObservationModules { base, custom }
 }
 
 /// Shade each of `channels` of the committed frame into an image of its
@@ -402,9 +517,15 @@ fn observation(r: &Renderer) -> w::ShaderModule {
 pub(super) fn shade_images(r: &Renderer, lists: &Lists, channels: &[u32]) -> (Vec<Image>, Image) {
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
-    let module = observation(r);
+    let modules = observation(r, lists);
     let depth = Image::new(d, "reference depth", width, height, DEPTH);
-    let pipeline = Stages::make(d, &module, lists, Step::Shade);
+    let pipeline = Stages::make(
+        d,
+        &modules,
+        lists,
+        r.steady.custom_materials.terrain_master_id,
+        Step::Shade,
+    );
     let mut f = r.frame;
     f.mask = [0; 4];
     let images = channels
@@ -430,7 +551,8 @@ pub(super) async fn capture(
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
     let image = |name, format| Image::new(d, name, width, height, format);
-    let module = observation(r);
+    let modules = observation(r, lists);
+    let terrain_master = r.steady.custom_materials.terrain_master_id;
     let depth = image("diagnostic depth", DEPTH);
     let mut f = r.frame;
     f.mask = if options.isolate {
@@ -446,7 +568,7 @@ pub(super) async fn capture(
     f.settings[2] = 0;
     {
         let target = image("object, class, axial and device depth", Format::Rgba32Uint);
-        let pipeline = Stages::make(d, &module, lists, Step::Sight);
+        let pipeline = Stages::make(d, &modules, lists, terrain_master, Step::Sight);
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, None);
         r.queue.submit([e.finish()]);
@@ -466,7 +588,7 @@ pub(super) async fn capture(
             size,
         );
         let target = image("diagnostic cost attachment", Format::Rgba8Unorm);
-        let pipeline = Stages::make(d, &module, lists, Step::Cost);
+        let pipeline = Stages::make(d, &modules, lists, terrain_master, Step::Cost);
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, Some(&counters), None);
         r.queue.submit([e.finish()]);
@@ -475,7 +597,7 @@ pub(super) async fn capture(
     if options.wants("wireframe") {
         let lines = Lines::build(r, lists)?;
         let target = image("triangle edges", Format::Rgba8Unorm);
-        let pipeline = Stages::make(d, &module, lists, Step::Wire);
+        let pipeline = Stages::make(d, &modules, lists, terrain_master, Step::Wire);
         let mut e = d.create_command_encoder(&Default::default());
         pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, Some(&lines));
         r.queue.submit([e.finish()]);
@@ -522,7 +644,7 @@ pub(super) async fn capture(
         .collect::<Vec<_>>();
     if !requested.is_empty() {
         let target = image("shaded diagnostic", HDR);
-        let pipeline = Stages::make(d, &module, lists, Step::Shade);
+        let pipeline = Stages::make(d, &modules, lists, terrain_master, Step::Shade);
         for &(label, channel) in requested {
             f.settings[2] = channel;
             let mut e = d.create_command_encoder(&Default::default());

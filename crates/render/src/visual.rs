@@ -378,6 +378,8 @@ struct PieceMaterial {
     id: Option<String>,
     fallback_master_id: u32,
     programmable: bool,
+    has_vertex: bool,
+    max_displacement: f32,
     blend: Option<world::materials::BlendMode>,
     cutoff: f32,
     flags: u32,
@@ -476,6 +478,8 @@ fn resolve_piece_materials(
                 id: Some(resolved.id.to_owned()),
                 fallback_master_id,
                 programmable,
+                has_vertex: resolved.has_vertex(),
+                max_displacement: resolved.max_displacement_m.unwrap_or(0.0).max(0.0),
                 blend: Some(resolved.blend),
                 cutoff: resolved.cutoff,
                 flags: crate::materials::custom::material_flags(&resolved),
@@ -496,6 +500,8 @@ fn resolve_piece_materials(
                     id: None,
                     fallback_master_id: 0,
                     programmable: false,
+                    has_vertex: false,
+                    max_displacement: 0.0,
                     blend: None,
                     cutoff: 0.0,
                     flags: 0,
@@ -773,10 +779,20 @@ impl Root {
         Ok(())
     }
 }
-struct Draw {
-    indices: Range<u32>,
-    instances: Range<u32>,
-    masked: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct Draw {
+    pub indices: Range<u32>,
+    pub instances: Range<u32>,
+    pub masked: bool,
+    pub custom_master: u32,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CustomRange {
+    pub master: u32,
+    pub program: Program,
+    pub masked: bool,
+    pub start: usize,
+    pub end: usize,
 }
 /// The forward programs that draw opaque model pieces, in drawing order.
 /// Each holds only the shading its pieces need: one that held all of it
@@ -812,27 +828,46 @@ struct Pending {
     /// Whether the piece can discard fragments in the coverage prepass
     /// (alpha cutoff, hair strands, or low-alpha vertex colours).
     masked: bool,
+    /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
+    custom_master: u32,
 }
 #[derive(Default)]
 struct Batch {
     pending: Vec<Pending>,
     draws: Vec<Draw>,
-    /// Where the opaque draws of each program begin. Each program's draws
-    /// end where the next one's begin; the last end with the list.
+    /// Built-in (`custom_master == 0`) draws occupy `0..builtin_end`.
+    builtin_end: usize,
+    /// Where built-in opaque draws of each program begin within `0..builtin_end`.
+    /// Each program's draws end where the next one's begin; the last ends at `builtin_end`.
     starts: [usize; 3],
+    /// Contiguous ranges within `builtin_end..draws.len()` grouped by
+    /// `(master, program, masked)` for custom Master Material pipelines.
+    custom_ranges: Vec<CustomRange>,
 }
 impl Batch {
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.draws.clear();
+        self.builtin_end = 0;
+        self.starts = [0; 3];
+        self.custom_ranges.clear();
+    }
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
+        self.builtin_end = 0;
         self.starts = [0; 3];
+        self.custom_ranges.clear();
         if transparent {
+            // Sort strictly back-to-front by distance; merge ONLY adjacent draws
+            // that share both mesh range and custom_master so transparent custom
+            // materials never violate depth compositing order.
             self.pending
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
                 instances.push(item.object);
                 if let Some(last) = self.draws.last_mut() {
-                    if last.indices.start == item.start {
+                    if last.indices.start == item.start && last.custom_master == item.custom_master {
                         last.instances.end += 1;
                         continue;
                     }
@@ -841,71 +876,106 @@ impl Batch {
                     indices: item.start..item.start + item.count,
                     instances: start..start + 1,
                     masked: item.masked,
+                    custom_master: item.custom_master,
                 });
             }
+            self.builtin_end = self.draws.len();
             self.starts = [0, self.draws.len(), self.draws.len()];
             return;
         }
-        // Partition solid pieces before masked ones within each forward program,
-        // grouping identical (program, masked, index-range) items to preserve
-        // GPU instancing, then ordering draw groups front-to-back so nearby
-        // static chunks populate depth before distant ones.
+        // Partition built-in (`custom_master == 0`) first, then per-Master groups.
+        // Within each `(custom_master, program, masked)`, group identical index ranges
+        // so different `MaterialInstance`s of the same Master merge into 1 instanced draw,
+        // ordered front-to-back by nearest distance.
         self.pending.sort_unstable_by(|a, b| {
-            (a.program, a.masked, a.start)
-                .cmp(&(b.program, b.masked, b.start))
+            (a.custom_master, a.program, a.masked, a.start)
+                .cmp(&(b.custom_master, b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
         });
-        let mut groups: Vec<(Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
+        let mut groups: Vec<(u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
             let p = &self.pending[i];
             let mut end = i + 1;
             while end < self.pending.len()
+                && self.pending[end].custom_master == p.custom_master
                 && self.pending[end].program == p.program
                 && self.pending[end].masked == p.masked
                 && self.pending[end].start == p.start
             {
                 end += 1;
             }
-            groups.push((p.program, p.masked, p.distance, p.start, p.count, i, end));
+            groups.push((p.custom_master, p.program, p.masked, p.distance, p.start, p.count, i, end));
             i = end;
         }
         groups.sort_unstable_by(|a, b| {
-            (a.0, a.1)
-                .cmp(&(b.0, b.1))
-                .then_with(|| a.2.total_cmp(&b.2))
-                .then_with(|| a.3.cmp(&b.3))
+            (a.0, a.1, a.2)
+                .cmp(&(b.0, b.1, b.2))
+                .then_with(|| a.3.total_cmp(&b.3))
+                .then_with(|| a.4.cmp(&b.4))
         });
         let mut program = Program::Plain;
-        for (prog, masked, _, first_index, count, begin, end) in groups {
-            if prog != program {
-                for p in program as usize + 1..=prog as usize {
-                    self.starts[p] = self.draws.len();
+        let mut finished_builtin = false;
+        for (master, prog, masked, _, first_index, count, begin, end) in groups {
+            if master == 0 {
+                if prog != program {
+                    for p in program as usize + 1..=prog as usize {
+                        self.starts[p] = self.draws.len();
+                    }
+                    program = prog;
                 }
-                program = prog;
+            } else if !finished_builtin {
+                self.builtin_end = self.draws.len();
+                for p in program as usize + 1..3 {
+                    self.starts[p] = self.builtin_end;
+                }
+                finished_builtin = true;
             }
             let inst_start = instances.len() as u32;
             for item in &self.pending[begin..end] {
                 instances.push(item.object);
             }
+            let draw_idx = self.draws.len();
             self.draws.push(Draw {
                 indices: first_index..first_index + count,
                 instances: inst_start..instances.len() as u32,
                 masked,
+                custom_master: master,
             });
+            if master != 0 {
+                if let Some(last) = self.custom_ranges.last_mut()
+                    && last.master == master
+                    && last.program == prog
+                    && last.masked == masked
+                    && last.end == draw_idx
+                {
+                    last.end = draw_idx + 1;
+                } else {
+                    self.custom_ranges.push(CustomRange {
+                        master,
+                        program: prog,
+                        masked,
+                        start: draw_idx,
+                        end: draw_idx + 1,
+                    });
+                }
+            }
         }
-        for p in program as usize + 1..3 {
-            self.starts[p] = self.draws.len();
+        if !finished_builtin {
+            self.builtin_end = self.draws.len();
+            for p in program as usize + 1..3 {
+                self.starts[p] = self.builtin_end;
+            }
         }
         self.pending.clear();
     }
-    /// The opaque draws of one program.
+    /// The built-in opaque draws of one program.
     fn of(&self, program: Program) -> &[Draw] {
         let i = program as usize;
-        let end = if i + 1 < 3 { self.starts[i + 1] } else { self.draws.len() };
+        let end = if i + 1 < 3 { self.starts[i + 1] } else { self.builtin_end };
         &self.draws[self.starts[i]..end]
     }
-    /// Either the solid (`!masked`) or masked (`masked`) opaque draws of one program.
+    /// Either the built-in solid (`!masked`) or masked (`masked`) opaque draws of one program.
     fn slice(&self, program: Program, masked: bool) -> &[Draw] {
         let draws = self.of(program);
         let split = draws.partition_point(|d| !d.masked);
@@ -1353,10 +1423,8 @@ impl Planner {
         self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
-        self.viewmodel_opaque.pending.clear();
-        self.viewmodel_opaque.draws.clear();
-        self.viewmodel_transparent.pending.clear();
-        self.viewmodel_transparent.draws.clear();
+        self.viewmodel_opaque.clear();
+        self.viewmodel_transparent.clear();
         let vm_sight_owned = self.viewmodel_sight;
         let vm_sight: Option<Sight<'_>> = match &vm_sight_owned {
             ViewmodelSight::Inherit => Some(sight),
@@ -1373,10 +1441,8 @@ impl Planner {
         self.sun_unique_drawn = 0;
         self.sun_committed_attr.clear();
         for k in 0..crate::cascades::CASCADES {
-            self.sun_static[k].pending.clear();
-            self.sun_static[k].draws.clear();
-            self.sun_dynamic[k].pending.clear();
-            self.sun_dynamic[k].draws.clear();
+            self.sun_static[k].clear();
+            self.sun_dynamic[k].clear();
             self.sun_static_attr[k].clear();
             self.sun_dynamic_attr[k].clear();
         }
@@ -1544,6 +1610,13 @@ impl Planner {
                     if let Some(disp) = piece_shading.displacement_scale.filter(|&d| d > 0.) {
                         aabb.lo -= Vec3::splat(disp);
                         aabb.hi += Vec3::splat(disp);
+                    }
+                    if let Some(pm) = part.piece_materials.get(i).and_then(Option::as_ref)
+                        && pm.has_vertex
+                        && pm.max_displacement > 0.
+                    {
+                        aabb.lo -= Vec3::splat(pm.max_displacement);
+                        aabb.hi += Vec3::splat(pm.max_displacement);
                     }
                     if has_any_pres_sim && part.deformation.is_none() {
                         let sim_travel = self
@@ -1821,6 +1894,7 @@ impl Planner {
                         i,
                         piece.material_name.as_deref(),
                     );
+                    let mut custom_param_hash = 0u64;
                     if let Some(pm) = piece_mat
                         && pm.programmable
                     {
@@ -1835,10 +1909,13 @@ impl Planner {
                             })
                         {
                             custom_mat = slot;
+                            custom_param_hash = cm.slot_hash(slot[0], slot[1]);
                         } else if pm.fallback_master_id != 0 {
-                            custom_mat = [pm.fallback_master_id, 0, pm.flags, 0];
+                            custom_mat = [pm.fallback_master_id, 0, pm.flags, pm.max_displacement.to_bits()];
                         }
                     }
+                    let has_wpo = custom_mat[0] != 0 && (custom_mat[2] & 16) != 0;
+                    let custom_masked_prog = custom_mat[0] != 0 && (custom_mat[2] & 2) != 0;
                     let eff_roughness = piece_override
                         .as_ref()
                         .and_then(|o| o.roughness)
@@ -2039,7 +2116,7 @@ impl Planner {
                             && binding.is_none()
                             && self.pres_sim.has_piece(sim_key);
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
-                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none() && !piece_has_sim;
+                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
                         let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
@@ -2262,7 +2339,8 @@ impl Planner {
                         || morph != 0
                         || binding.is_some()
                         || has_pres_sim
-                        || wind_moving;
+                        || wind_moving
+                        || has_wpo;
                     let live = part.glow[i].live(glow, uv_xform, glow_map, moving, cut);
                     let object = Object {
                         current: rows(matrix),
@@ -2302,6 +2380,7 @@ impl Planner {
                             object,
                             program,
                             masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
+                            custom_master: custom_mat[0],
                         };
                         self.stats.families[shading.family as usize] += 1;
                         if strand {
@@ -2314,6 +2393,7 @@ impl Planner {
                             let nearest = b.center().distance(view.eye) - b.radius();
                             self.stats.flesh = self.stats.flesh.max(crate::skin::reach(shading.weight, view.px, nearest.max(0.05)));
                         }
+                        let mut used_cluster = false;
                         if part.viewmodel {
                             if response.blend || opacity < 0.9999 || transmission > 0. {
                                 self.viewmodel_transparent.pending.push(item);
@@ -2334,8 +2414,9 @@ impl Planner {
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
-                        } else if let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab && custom_mat[0] == 0;
+                        } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
+                            used_cluster = true;
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab;
                             let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
@@ -2357,7 +2438,7 @@ impl Planner {
                         }
                         self.stats.submitted += 1;
                         self.stats.high += part.high as usize;
-                        if part.cluster_jobs.get(i).is_none_or(Option::is_none) {
+                        if !used_cluster {
                             self.stats.triangles += count as usize / 3;
                         }
                         self.stats.skinned += piece.skin.is_some() as usize;
@@ -2410,9 +2491,19 @@ impl Planner {
                             for w in object.custom_mat {
                                 hash.write_u32(w);
                             }
+                            if has_wpo {
+                                hash.write_u32(seconds.to_bits());
+                                hash.write_u32(self.wind_clock.to_bits());
+                            }
+                            if has_wpo || custom_masked_prog {
+                                hash.write_u64(custom_param_hash);
+                            }
                         }
                         hash.finish()
                     };
+                    let shadow_master = if has_wpo || custom_masked_prog { custom_mat[0] } else { 0 };
+                    let shadow_masked = custom_masked_prog
+                        || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
                             piece_stamp = compute_stamp(&mut self.stamps);
@@ -2428,7 +2519,8 @@ impl Planner {
                             distance: bc.distance_squared(view.eye),
                             object,
                             program: Program::Plain,
-                            masked: false,
+                            masked: shadow_masked,
+                            custom_master: shadow_master,
                         });
                         if sun_frustums.is_none() {
                             self.stats.shadow += 1;
@@ -2436,13 +2528,13 @@ impl Planner {
                         }
                     }
                     if sun_frustums.is_some() && piece_any_sun {
-                        let custom_masked_prog = custom_mat[0] != 0 && (custom_mat[2] & 2) != 0;
                         let piece_non_wind_dynamic = part_dynamic
                             || piece.skin.is_some()
                             || morph != 0
                             || has_pres_sim
                             || (bent && self.bends_moving)
-                            || custom_masked_prog;
+                            || custom_masked_prog
+                            || has_wpo;
                         let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                         let attr_info = self.collect_shadow_attribution.then(|| {
                             use crate::shadow_attribution::{
@@ -2478,7 +2570,7 @@ impl Planner {
                                 if bent && self.bends_moving {
                                     r.insert(CasterReasons::FOLIAGE_BEND);
                                 }
-                                if custom_masked_prog {
+                                if custom_masked_prog || has_wpo {
                                     r.insert(CasterReasons::CUSTOM_MATERIAL);
                                 }
                                 if r.is_empty() {
@@ -2518,7 +2610,8 @@ impl Planner {
                                 distance: piece_dist,
                                 object,
                                 program: Program::Plain,
-                                masked: false,
+                                masked: shadow_masked,
+                                custom_master: shadow_master,
                             };
                             if piece_dynamic {
                                 self.sun_dynamic[k].pending.push(item);
@@ -2632,8 +2725,7 @@ impl Planner {
         if sun_frustums.is_none() || self.shadow_keys.is_some() {
             self.shadow.compile(&mut self.instances, false);
         } else {
-            self.shadow.pending.clear();
-            self.shadow.draws.clear();
+            self.shadow.clear();
         }
     }
     /// Compile only the per-cascade sun shadow batches that will actually draw
@@ -2664,8 +2756,7 @@ impl Planner {
                 }
                 static_drawn_mask |= 1u8 << k;
             } else {
-                self.sun_static[k].pending.clear();
-                self.sun_static[k].draws.clear();
+                self.sun_static[k].clear();
                 self.sun_static_attr[k].clear();
             }
             if action.draws_dynamic() {
@@ -2685,8 +2776,7 @@ impl Planner {
                 }
                 dynamic_drawn_mask |= 1u8 << k;
             } else {
-                self.sun_dynamic[k].pending.clear();
-                self.sun_dynamic[k].draws.clear();
+                self.sun_dynamic[k].clear();
                 self.sun_dynamic_attr[k].clear();
             }
         }
@@ -3459,9 +3549,6 @@ impl Visuals {
     pub fn uses_viewmodel(&self, program: Program) -> bool {
         !self.planner.viewmodel_opaque.of(program).is_empty()
     }
-    pub fn has_viewmodel_transparent(&self) -> bool {
-        !self.planner.viewmodel_transparent.draws.is_empty()
-    }
     pub fn draw_viewmodel_direct(&self, p: &mut wgpu::RenderPass<'_>, program: Program, masked: bool) {
         let draws = self.planner.viewmodel_opaque.slice(program, masked);
         if draws.is_empty() {
@@ -3477,29 +3564,6 @@ impl Visuals {
     pub fn draw_viewmodel_opaque(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
         let draws = self.planner.viewmodel_opaque.of(program);
         if draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instance_ids.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
-        }
-    }
-    pub fn draw_viewmodel_transparent(&self, p: &mut wgpu::RenderPass<'_>) {
-        if self.planner.viewmodel_transparent.draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_vertex_buffer(1, self.instance_ids.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in &self.planner.viewmodel_transparent.draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
-        }
-    }
-    pub fn draw_viewmodel_all(&self, p: &mut wgpu::RenderPass<'_>) {
-        let draws = self.planner.viewmodel_opaque.draws.iter().chain(&self.planner.viewmodel_transparent.draws);
-        if self.planner.viewmodel_opaque.draws.is_empty() && self.planner.viewmodel_transparent.draws.is_empty() {
             return;
         }
         p.set_vertex_buffer(0, self.vertices.slice(..));
@@ -3569,13 +3633,86 @@ impl Visuals {
             _=>Value::Null,
         }
     }
-    pub(crate) fn submitted(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>)> + '_ {
+    pub(crate) fn submitted_with_masters(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>, u32)> + '_ {
         self.planner
             .opaque
             .draws
             .iter()
             .chain(&self.planner.transparent.draws)
-            .map(|entry| (entry.indices.clone(), entry.instances.clone()))
+            .map(|entry| (entry.indices.clone(), entry.instances.clone(), entry.custom_master))
+    }
+    pub(crate) fn bind_model_buffers(&self, p: &mut wgpu::RenderPass<'_>, with_instance_ids: bool) {
+        p.set_vertex_buffer(0, self.vertices.slice(..));
+        if with_instance_ids {
+            p.set_vertex_buffer(1, self.instance_ids.slice(..));
+        }
+        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+    }
+    pub(crate) fn draw_slice(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw], with_instance_ids: bool) {
+        if draws.is_empty() {
+            return;
+        }
+        self.bind_model_buffers(p, with_instance_ids);
+        for item in draws {
+            p.draw_indexed(item.indices.clone(), 0, item.instances.clone());
+        }
+    }
+    pub(crate) fn builtin_opaque_draws(&self) -> &[Draw] {
+        &self.planner.opaque.draws[..self.planner.opaque.builtin_end]
+    }
+    pub(crate) fn opaque_draws_slice(&self) -> &[Draw] {
+        &self.planner.opaque.draws
+    }
+    pub(crate) fn custom_opaque_ranges(&self) -> &[CustomRange] {
+        &self.planner.opaque.custom_ranges
+    }
+    pub(crate) fn transparent_draws_slice(&self) -> &[Draw] {
+        &self.planner.transparent.draws
+    }
+    pub(crate) fn builtin_viewmodel_opaque_draws(&self) -> &[Draw] {
+        &self.planner.viewmodel_opaque.draws[..self.planner.viewmodel_opaque.builtin_end]
+    }
+    pub(crate) fn viewmodel_opaque_draws_slice(&self) -> &[Draw] {
+        &self.planner.viewmodel_opaque.draws
+    }
+    pub(crate) fn custom_viewmodel_opaque_ranges(&self) -> &[CustomRange] {
+        &self.planner.viewmodel_opaque.custom_ranges
+    }
+    pub(crate) fn viewmodel_transparent_draws_slice(&self) -> &[Draw] {
+        &self.planner.viewmodel_transparent.draws
+    }
+    pub(crate) fn builtin_shadow_draws(&self) -> &[Draw] {
+        &self.planner.shadow.draws[..self.planner.shadow.builtin_end]
+    }
+    pub(crate) fn shadow_draws_slice(&self) -> &[Draw] {
+        &self.planner.shadow.draws
+    }
+    pub(crate) fn custom_shadow_ranges(&self) -> &[CustomRange] {
+        &self.planner.shadow.custom_ranges
+    }
+    pub(crate) fn builtin_cascade_draws(&self, cascade: usize, dynamic: bool) -> &[Draw] {
+        let batch = if dynamic {
+            &self.planner.sun_dynamic[cascade]
+        } else {
+            &self.planner.sun_static[cascade]
+        };
+        &batch.draws[..batch.builtin_end]
+    }
+    pub(crate) fn cascade_draws_slice(&self, cascade: usize, dynamic: bool) -> &[Draw] {
+        let batch = if dynamic {
+            &self.planner.sun_dynamic[cascade]
+        } else {
+            &self.planner.sun_static[cascade]
+        };
+        &batch.draws
+    }
+    pub(crate) fn custom_cascade_ranges(&self, cascade: usize, dynamic: bool) -> &[CustomRange] {
+        let batch = if dynamic {
+            &self.planner.sun_dynamic[cascade]
+        } else {
+            &self.planner.sun_static[cascade]
+        };
+        &batch.custom_ranges
     }
     /// Indices to cover when replaying any submitted span: the fixed
     /// region's fill, or through the last pooled page.
@@ -3618,28 +3755,15 @@ impl Visuals {
     pub fn allow_strands(&mut self, allowed: bool) {
         self.planner.strands = allowed;
     }
-    /// Frustum-culled static or dynamic casters of one sun cascade (0..5).
-    pub fn draw_cascade(&self, p: &mut wgpu::RenderPass<'_>, cascade: usize, dynamic: bool) {
-        let batch = if dynamic {
-            &self.planner.sun_dynamic[cascade]
-        } else {
-            &self.planner.sun_static[cascade]
-        };
-        if batch.draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in &batch.draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
-        }
-    }
     /// Whether a forward program has any piece in view outside the viewmodel.
     pub fn draws(&self, program: Program) -> bool {
         self.has_cuts(program) || !self.planner.opaque.of(program).is_empty()
     }
     pub fn has_transparent(&self) -> bool {
         !self.planner.transparent.draws.is_empty()
+    }
+    pub fn has_viewmodel_transparent(&self) -> bool {
+        !self.planner.viewmodel_transparent.draws.is_empty()
     }
     /// Whether a forward program has clustered placements in view.
     pub fn has_cuts(&self, program: Program) -> bool {
@@ -3681,30 +3805,6 @@ impl Visuals {
         p.set_vertex_buffer(1, self.instance_ids.slice(..));
         p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         for item in draws {
-            p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
-        }
-    }
-    pub fn draw(&self, p: &mut wgpu::RenderPass<'_>, shadow: bool, transparent: bool) {
-        if !shadow&&!transparent&&let Some(c)=&self.cuts{
-            p.set_vertex_buffer(0,self.vertices.slice(..));
-            c.draw(p,&self.instance_ids,4,None);
-        }
-        let batch = if shadow {
-            &self.planner.shadow
-        } else if transparent {
-            &self.planner.transparent
-        } else {
-            &self.planner.opaque
-        };
-        if batch.draws.is_empty() {
-            return;
-        }
-        p.set_vertex_buffer(0, self.vertices.slice(..));
-        if !shadow {
-            p.set_vertex_buffer(1, self.instance_ids.slice(..));
-        }
-        p.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        for item in &batch.draws {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone())
         }
     }
@@ -3861,6 +3961,7 @@ mod strand_tests {
             object: Object::zeroed(),
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
+            custom_master: 0,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -3883,7 +3984,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, custom_master: 0 };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

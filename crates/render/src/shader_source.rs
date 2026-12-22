@@ -7,7 +7,19 @@ pub fn link(src: &str, lighting: bool) -> String {
 }
 
 pub fn link_with_f16(src: &str, lighting: bool, f16: bool) -> String {
-    let diag = if src.contains("oe_mat_params") {
+    link_inner(src, lighting, f16, false)
+}
+
+/// Link a per-Master custom material shader. `disable_derivative_uniformity` is
+/// triggered explicitly when the Master defines `surface` or `mask` hooks (never
+/// by scanning for `oe_mat_params` so base shaders stay strict).
+#[allow(dead_code)]
+pub fn link_custom(src: &str, lighting: bool, disable_derivative_uniformity: bool) -> String {
+    link_inner(src, lighting, false, disable_derivative_uniformity)
+}
+
+fn link_inner(src: &str, lighting: bool, f16: bool, disable_derivative_uniformity: bool) -> String {
+    let diag = if disable_derivative_uniformity {
         "diagnostic(off, derivative_uniformity);\n"
     } else {
         ""
@@ -29,8 +41,14 @@ pub fn link_with_f16(src: &str, lighting: bool, f16: bool) -> String {
 /// place of the software walk: see shaders/trace_native.wgsl.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn link_ray_query(src: &str) -> String {
+    link_ray_query_custom(src, false)
+}
+
+/// `link_custom(src, true, disable_derivative_uniformity)` with hardware ray queries.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub fn link_ray_query_custom(src: &str, disable_derivative_uniformity: bool) -> String {
     let walk = "fn mesh_trace(o:vec3f";
-    let code = link(src, true);
+    let code = link_custom(src, true, disable_derivative_uniformity);
     assert_eq!(code.matches(walk).count(), 1, "one software walk to replace");
     ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
 }

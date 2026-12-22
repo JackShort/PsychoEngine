@@ -109,7 +109,7 @@ impl Renderer{
         }
         self.subs.truncate(sizes.len()-1);
         for (k,&size) in sizes.iter().enumerate().skip(1){
-            let stale=self.subs.get(k-1).is_none_or(|s|s.targets.dimensions()!=size||s.stamp!=self.bind.gi[0]);
+            let stale=self.subs.get(k-1).is_none_or(|s|s.targets.dimensions()!=size||s.stamp!=self.bind.gi[0]||s.targets.custom_generation!=self.program.custom.generation());
             if stale{
                 let sub=self.sub(project,size);
                 if k-1<self.subs.len(){self.subs[k-1]=sub}else{self.subs.push(sub)}

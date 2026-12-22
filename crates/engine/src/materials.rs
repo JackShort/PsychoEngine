@@ -16,37 +16,130 @@ use std::{
 use world::{
     Project,
     materials::{
-        BlendMode, MaterialAsset, MaterialFunction, MaterialInstance,
+        BlendMode, MaterialAsset, MaterialFunction, MaterialInstance, ResolvedMaterial,
         bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material},
-        layout_params,
+        is_function_vertex_safe, layout_params, master_shader_fingerprint,
         presets::{starter_functions, starter_materials},
         resolve, surfaces_used_by, valid_wgsl_ident, validate_function, validate_material,
         validate_project_materials, validate_structure,
     },
 };
 
+fn hex32(bytes: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Extracts WGSL function call identifiers (`ident(...)`) outside `//` and nested
+/// `/* ... */` comments, excluding member accesses such as `params.foo(...)`.
+pub(crate) fn scan_wgsl_calls(src: &str) -> BTreeSet<String> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut out = BTreeSet::new();
+    let mut block_depth = 0usize;
+    let mut prev_non_ws = 0u8;
+
+    while i < n {
+        if block_depth > 0 {
+            if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if prev_non_ws != b'.' {
+                let mut look = i;
+                while look < n && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look < n
+                    && bytes[look] == b'('
+                    && let Ok(tok) = std::str::from_utf8(&bytes[start..i])
+                {
+                    out.insert(tok.to_string());
+                }
+            }
+            prev_non_ws = b'a';
+        } else {
+            if !b.is_ascii_whitespace() {
+                prev_non_ws = b;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn reject_instance_shader_hooks(raw: &Value) -> Result<()> {
+    if let Some(obj) = raw.as_object() {
+        for disallowed in ["vertex", "surface", "mask"] {
+            ensure!(
+                !obj.contains_key(disallowed),
+                "MaterialInstance cannot define WGSL {disallowed:?} hook; author {disallowed:?} on the parent MaterialAsset instead"
+            );
+        }
+    }
+    Ok(())
+}
+
 pub const GUIDE: &str = concat!(
     "Author reusable PBR and programmable WGSL materials as first-class project assets.\n",
     "Workflow:\n",
-    "- Inspect starter helpers and procedural presets with material.presets (read-only, no session needed).\n",
-    "- Preflight WGSL bodies through Naga with material.validate (standalone with optional functions map, or against an open session).\n",
-    "- Define reusable WGSL helpers with material.function {base,id,function:{params:[{name,type}],returns,body}}.\n",
-    "- Define master materials with material.set {base,id,material:{blend,cutoff,twoSided,unlit,shading,baseSurface,color,roughness,metallic,opacity,emission,wetness,repeat,params,functions,surface,mask}}.\n",
-    "- Derive lightweight variants with material.instance {base,id,instance:{parent,params,...}} (instant uniform-only edits, zero shader recompile).\n",
-    "- Inspect resolved parameters, vec4 packing layout, surface dependencies and scene users with material.inspect. Remove unreferenced records with material.remove.\n",
+    "- Inspect starter helpers and 9 procedural presets (including WPO presets wind_flag, magma_wave, breathing_membrane) with material.presets (read-only, no session needed).\n",
+    "- Preflight WGSL bodies through Naga with material.validate (standalone with optional functions map, or against an open session by inline object or existing id).\n",
+    "- Define reusable WGSL helpers with material.function {base,id,function:{params:[{name,type}],returns,body}} (reports vertexSafe compatibility).\n",
+    "- Define master materials with material.set {base,id,material:{blend,cutoff,twoSided,unlit,shading,baseSurface,color,roughness,metallic,opacity,emission,wetness,repeat,maxDisplacementMeters,params,functions,surface,mask,vertex}}.\n",
+    "- Derive lightweight variants with material.instance {base,id,instance:{parent,maxDisplacementMeters,params,...}} (instant uniform-only edits, zero shader recompile).\n",
+    "- Inspect resolved parameters, vec4 packing layout, hasVertex, maxDisplacementMeters, BLAKE3 shaderFingerprint, vertexSafe, surface dependencies and scene users with material.inspect. Remove unreferenced records with material.remove.\n",
     "- Bake static procedural materials into cooked MAT1 surface assets with material.bake {base,id,material,edge:512|1024|2048|4096,time,wetness,tileScale,virtual,slot}.\n",
     "WGSL Shader Contract:\n",
-    "- surface body receives (p: MaterialInput, params: OEParams_N) and returns MaterialOutput. Start from var o = oe_surface(p); then mutate o.base, o.roughness, o.metallic, o.ao, o.emission, o.opacity, o.normal_tangent, o.normal_world, o.coat_weight, o.coat_roughness, o.sheen_weight, o.sheen_roughness and return o;.\n",
-    "- MaterialInput fields: p.base, p.normal, p.geo_normal, p.position, p.uv, p.view_dir, p.roughness, p.metallic, p.ao, p.opacity, p.seconds, p.wetness, p.color.\n",
+    "- surface body receives (p: MaterialInput, params: OEParams) and returns MaterialOutput. Start from var o = oe_surface(p); then mutate o.base, o.roughness, o.metallic, o.ao, o.emission, o.opacity, o.normal_tangent, o.normal_world, o.coat_weight, o.coat_roughness, o.sheen_weight, o.sheen_roughness and return o;.\n",
+    "- MaterialInput fields: p.base, p.normal, p.geo_normal, p.position, p.uv, p.view_dir, p.roughness, p.metallic, p.ao, p.opacity, p.seconds, p.wetness, p.vertex_color.\n",
     "- Masked materials (blend:'masked', default cutoff 0.5) accept an optional lightweight mask body returning f32 alpha in [0,1] for shadow/depth cutouts.\n",
+    "- World Position Offset (WPO) vertex hook: author material.vertex as the body of fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput. Start from var o = oe_vertex(v); then set o.offset (world-space metres) and optional o.normal_world (nonzero overrides shading normal) and return o;.\n",
+    "- VertexInput fields: v.position, v.local_position, v.normal, v.uv, v.vertex_color, v.object_origin, v.seconds, v.wind, v.vertex_index. VertexOutput fields: o.offset, o.normal_world (helper oe_vertex(v)).\n",
+    "- maxDisplacementMeters in [0, 64] clamps GPU o.offset length AND inflates CPU culling/shadow bounds; overridable per MaterialInstance and per preview Candidate (candidate.materialInstances.<id>.maxDisplacementMeters) with zero shader recompile.\n",
+    "- Vertex-stage rules: pure stdlib math, noise/FBM/Voronoi (oe_hash*, oe_noise*, oe_fbm*, oe_ridged_fbm2, oe_voronoi*, oe_brick, oe_checker, oe_stripes, oe_fresnel, oe_rotate_uv, oe_remap), bounded loops, and vertexSafe MaterialFunctions are allowed; NO dpdx/dpdy/fwidth, oe_bump_height, oe_sample, oe_triplanar, or discard.\n",
     "- Declare typed named parameters in material.params ({kind:'scalar'|'vec2'|'vec3'|'vec4'|'color'|'surface', default, min?, max?}) and read them as params.<name> in WGSL.\n",
-    "- Built-in stdlib: oe_surface, oe_hash1/2/22/3/33, oe_noise2/3, oe_fbm2/3, oe_ridged_fbm2, oe_voronoi2/3, oe_brick, oe_checker, oe_stripes, oe_sample, oe_triplanar, oe_blend_normals, oe_bump_height, oe_bump_from_grad, oe_fresnel, oe_rotate_uv, oe_remap.\n",
+    "- Built-in stdlib: oe_surface, oe_vertex, oe_hash1/2/22/3/33, oe_noise2/3, oe_fbm2/3, oe_ridged_fbm2, oe_voronoi2/3, oe_brick, oe_checker, oe_stripes, oe_sample, oe_triplanar, oe_blend_normals, oe_bump_height, oe_bump_from_grad, oe_fresnel, oe_rotate_uv, oe_remap.\n",
     "- Loops must use constant-bound for loops (<= 64 iterations, unmutated counter) or // oe:repeat N i ... // oe:end (nested loop product <= 256). No '@' attributes, globals, recursion, barriers, or discard.\n",
+    "Pipelines, Caching & Hot-Reload:\n",
+    "- Per-Master compiled pipelines with BLAKE3 shaderFingerprint caching and selective hot-reload: no 64-material project cap; editing one Master Material never recompiles unrelated masters or base shaders; MaterialInstance parameter and maxDisplacementMeters tweaks are zero-compile uniform uploads.\n",
+    "- Starter presets (9): procedural_brick, mossy_rock, triplanar_weathered, animated_puddles, hologram_energy, foliage_cutout, plus WPO presets wind_flag, magma_wave, breathing_membrane.\n",
     "Assignment & Runtime Animation:\n",
     "- Paint any Visual primitive, mesh or model via Visual.material or per-slot Visual.materials.<slot>, geometry.generate appearance.material, geometry.interior SurfaceStyle, geometry.instance, geometry.pcg, and terrain.configure surfaces.\n",
     "- Bind imported glTF/FBX/OBJ/USD/MetaHuman model slots via settings.materials.<slot>.material (preserved across mergeStatic rebuilds) or top-level settings.material.\n",
     "- Animate parameters at 60 Hz from Psychoscript via actors.<id>.materialParams and per-slot actors.<id>.materials.<slot>.params, and hot-reload live shader or uniform edits with runtime.preflight and runtime.apply (no restart required). See docs/materials.md.\n",
-    "- Sweep material look-dev variations with zero commits and zero shader recompiles via render.capture / render.sweep candidate:{materialParams:{...}, materialInstances:{...}} (data/parameter overrides only; see docs/custom-materials.md)."
+    "- Sweep material look-dev and maxDisplacementMeters variations with zero commits and zero shader recompiles via render.capture / render.sweep candidate:{materialParams:{...}, materialInstances:{...}} (data/parameter overrides only; see docs/custom-materials.md)."
 );
 
 pub fn presets(a: &Value) -> Result<Value> {
@@ -124,6 +217,12 @@ fn validate_standalone_material_fields(name: &str, mat: &MaterialAsset) -> Resul
     if let Some(v) = mat.repeat {
         ensure!((0.001..=1024.0).contains(&v), "materials.{name}: repeat must be in [0.001, 1024]");
     }
+    if let Some(v) = mat.max_displacement_m {
+        ensure!(
+            v.is_finite() && (0.0..=64.0).contains(&v),
+            "materials.{name}: maxDisplacementMeters must be finite in [0, 64]"
+        );
+    }
     if let Some(c) = &mat.color {
         ensure!(world::valid_color(c), "materials.{name}: color {c:?} must be #RRGGBB");
     }
@@ -175,9 +274,10 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
     let has_mat = a.get("material").is_some();
     let has_fn = a.get("function").is_some();
     let has_inst = a.get("instance").is_some();
+    let inline_count = usize::from(has_mat) + usize::from(has_fn) + usize::from(has_inst);
     ensure!(
-        usize::from(has_mat) + usize::from(has_fn) + usize::from(has_inst) == 1,
-        "supply exactly one of material, function, or instance"
+        inline_count <= 1,
+        "supply at most one of material, function, or instance"
     );
 
     let mut all_fns: BTreeMap<String, MaterialFunction> = ctx
@@ -189,16 +289,82 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
         all_fns.extend(parsed);
     }
 
+    if inline_count == 0 {
+        let Some(key) = a.opt("id") else {
+            bail!("supply exactly one of material, function, or instance (or id with an open session)");
+        };
+        let (p, rev) = ctx.context(
+            "validating an existing material by id requires an open session, or supply material, function, or instance",
+        )?;
+        let kind = detect_kind(p, key, None)?;
+        return match kind {
+            "function" => {
+                let func = &p.material_functions[key];
+                let ops = validate_function(key, func, &all_fns).map_err(anyhow::Error::msg)?;
+                let vertex_safe = is_function_vertex_safe(key, func, &all_fns);
+                Ok(json!({
+                    "valid": true,
+                    "kind": "function",
+                    "id": key,
+                    "operationsPerPixel": ops,
+                    "vertexSafe": vertex_safe,
+                    "paramCount": func.params.len(),
+                    "returns": func.returns,
+                    "revision": rev,
+                }))
+            }
+            "material" => {
+                let mat = &p.materials[key];
+                let mut tmp = p.clone();
+                tmp.material_functions = all_fns.clone();
+                validate_structure(&tmp).map_err(anyhow::Error::msg)?;
+                let mut report =
+                    validate_material(key, mat, &all_fns).map_err(anyhow::Error::msg)?;
+                report["kind"] = json!("material");
+                report["revision"] = json!(rev);
+                Ok(report)
+            }
+            "instance" => {
+                let inst = &p.material_instances[key];
+                validate_structure(p).map_err(anyhow::Error::msg)?;
+                let resolved = resolve(p, key).context("failed to resolve MaterialInstance")?;
+                let param_layout = layout_params(&resolved.master.params);
+                let mut out = json!({
+                    "valid": true,
+                    "kind": "instance",
+                    "id": key,
+                    "parent": inst.parent,
+                    "blend": resolved.blend,
+                    "programmable": resolved.is_programmable(),
+                    "hasVertex": resolved.has_vertex(),
+                    "paramCount": inst.params.len(),
+                    "paramLayout": param_layout,
+                    "revision": rev,
+                });
+                if let Some(d) = resolved.max_displacement_m {
+                    out["maxDisplacementMeters"] = json!(d);
+                }
+                if let Some(fp) = master_shader_fingerprint(p, resolved.master_id) {
+                    out["shaderFingerprint"] = json!(hex32(&fp));
+                }
+                Ok(out)
+            }
+            _ => unreachable!(),
+        };
+    }
+
     if let Some(raw_fn) = a.get("function") {
         let name = a.opt("id").unwrap_or("preview_fn");
         let func: MaterialFunction =
             serde_json::from_value(raw_fn.clone()).context("invalid MaterialFunction")?;
         let ops = validate_function(name, &func, &all_fns).map_err(anyhow::Error::msg)?;
+        let vertex_safe = is_function_vertex_safe(name, &func, &all_fns);
         let mut out = json!({
             "valid": true,
             "kind": "function",
             "id": name,
             "operationsPerPixel": ops,
+            "vertexSafe": vertex_safe,
             "paramCount": func.params.len(),
             "returns": func.returns,
         });
@@ -230,6 +396,7 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
     }
 
     let raw_inst = a.get("instance").context("missing instance")?;
+    reject_instance_shader_hooks(raw_inst)?;
     let (p, rev) = ctx.context(
         "validating a MaterialInstance requires an open session so parent parameters can be verified",
     )?;
@@ -241,17 +408,25 @@ pub fn validate(ctx: Option<(&Project, &str)>, a: &Value) -> Result<Value> {
     validate_structure(&tmp).map_err(anyhow::Error::msg)?;
     let resolved = resolve(&tmp, name).context("failed to resolve MaterialInstance")?;
     let param_layout = layout_params(&resolved.master.params);
-    Ok(json!({
+    let mut out = json!({
         "valid": true,
         "kind": "instance",
         "id": name,
         "parent": inst.parent,
         "blend": resolved.blend,
         "programmable": resolved.is_programmable(),
+        "hasVertex": resolved.has_vertex(),
         "paramCount": inst.params.len(),
         "paramLayout": param_layout,
         "revision": rev,
-    }))
+    });
+    if let Some(d) = resolved.max_displacement_m {
+        out["maxDisplacementMeters"] = json!(d);
+    }
+    if let Some(fp) = master_shader_fingerprint(&tmp, resolved.master_id) {
+        out["shaderFingerprint"] = json!(hex32(&fp));
+    }
+    Ok(out)
 }
 
 fn model_material_refs(p: &Project) -> Vec<(String, String, String)> {
@@ -292,8 +467,26 @@ pub(crate) fn users_of(p: &Project, key: &str, kind: &str) -> Vec<String> {
     let mut out = Vec::new();
     if kind == "function" {
         for (mat_id, mat) in &p.materials {
-            if mat.functions.iter().any(|f| f == key) {
+            let referenced = mat.functions.iter().any(|f| f == key)
+                || mat
+                    .surface
+                    .as_deref()
+                    .is_some_and(|s| scan_wgsl_calls(s).contains(key))
+                || mat
+                    .mask
+                    .as_deref()
+                    .is_some_and(|s| scan_wgsl_calls(s).contains(key))
+                || mat
+                    .vertex
+                    .as_deref()
+                    .is_some_and(|s| scan_wgsl_calls(s).contains(key));
+            if referenced {
                 out.push(format!("material:{mat_id}"));
+            }
+        }
+        for (fn_id, func) in &p.material_functions {
+            if fn_id != key && scan_wgsl_calls(&func.body).contains(key) {
+                out.push(format!("materialFunction:{fn_id}"));
             }
         }
         return out;
@@ -395,17 +588,36 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                 validate_structure(p).map_err(anyhow::Error::msg)?;
                 let report =
                     validate_material(&key, &mat, &p.material_functions).map_err(anyhow::Error::msg)?;
-                validate_project_materials(p).map_err(anyhow::Error::msg)?;
+                if mat.is_programmable() {
+                    // Validate linked per-Master WGSL against main.wgsl for this master
+                    // (Phase 2 compiles each Master independently with no 64-master cap).
+                    let mut single = p.clone();
+                    single.materials.clear();
+                    single.material_instances.clear();
+                    single.materials.insert(key.clone(), mat.clone());
+                    validate_project_materials(&single).map_err(anyhow::Error::msg)?;
+                }
                 Ok(report)
             })();
             match check {
-                Ok(report) => Ok(json!({
-                    "id": key,
-                    "operationsPerPixel": report["operationsPerPixel"],
-                    "paramLayout": report["paramLayout"],
-                    "blend": mat.blend,
-                    "programmable": mat.is_programmable(),
-                })),
+                Ok(report) => {
+                    let mut out = json!({
+                        "id": key,
+                        "operationsPerPixel": report["operationsPerPixel"],
+                        "operationsPerVertex": report["operationsPerVertex"],
+                        "hasVertex": mat.has_vertex(),
+                        "paramLayout": report["paramLayout"],
+                        "blend": mat.blend,
+                        "programmable": mat.is_programmable(),
+                    });
+                    if let Some(d) = mat.max_displacement_m {
+                        out["maxDisplacementMeters"] = json!(d);
+                    }
+                    if let Some(fp) = report.get("shaderFingerprint").filter(|v| !v.is_null()) {
+                        out["shaderFingerprint"] = fp.clone();
+                    }
+                    Ok(out)
+                }
                 Err(err) => {
                     match prev {
                         Some(old) => {
@@ -421,10 +633,10 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
         }
         "material.instance" => {
             let key = id(a.text("id")?)?.to_string();
-            let inst: MaterialInstance = serde_json::from_value(
-                a.get("instance").context("missing instance")?.clone(),
-            )
-            .context("invalid MaterialInstance")?;
+            let raw_inst = a.get("instance").context("missing instance")?;
+            reject_instance_shader_hooks(raw_inst)?;
+            let inst: MaterialInstance = serde_json::from_value(raw_inst.clone())
+                .context("invalid MaterialInstance")?;
             let prev = p.material_instances.insert(key.clone(), inst.clone());
             if let Err(err) = validate_structure(p).map_err(anyhow::Error::msg) {
                 match prev {
@@ -438,13 +650,21 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                 return Err(err);
             }
             let resolved = resolve(p, &key).context("failed to resolve MaterialInstance")?;
-            Ok(json!({
+            let mut out = json!({
                 "id": key,
                 "parent": inst.parent,
                 "paramCount": inst.params.len(),
                 "blend": resolved.blend,
                 "programmable": resolved.is_programmable(),
-            }))
+                "hasVertex": resolved.has_vertex(),
+            });
+            if let Some(d) = resolved.max_displacement_m {
+                out["maxDisplacementMeters"] = json!(d);
+            }
+            if let Some(fp) = master_shader_fingerprint(p, resolved.master_id) {
+                out["shaderFingerprint"] = json!(hex32(&fp));
+            }
+            Ok(out)
         }
         "material.function" => {
             let key = a.text("id")?.to_string();
@@ -457,17 +677,19 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
             )
             .context("invalid MaterialFunction")?;
             let prev = p.material_functions.insert(key.clone(), func.clone());
-            let check = (|| -> Result<u32> {
+            let check = (|| -> Result<(u32, bool)> {
                 validate_structure(p).map_err(anyhow::Error::msg)?;
                 let ops =
                     validate_function(&key, &func, &p.material_functions).map_err(anyhow::Error::msg)?;
+                let vertex_safe = is_function_vertex_safe(&key, &func, &p.material_functions);
                 validate_project_materials(p).map_err(anyhow::Error::msg)?;
-                Ok(ops)
+                Ok((ops, vertex_safe))
             })();
             match check {
-                Ok(ops) => Ok(json!({
+                Ok((ops, vertex_safe)) => Ok(json!({
                     "id": key,
                     "operationsPerPixel": ops,
+                    "vertexSafe": vertex_safe,
                     "paramCount": func.params.len(),
                     "returns": func.returns,
                 })),
@@ -519,7 +741,7 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
 
 fn resolved_json(p: &Project, key: &str) -> Option<Value> {
     let r = resolve(p, key)?;
-    Some(json!({
+    let mut out = json!({
         "id": r.id,
         "masterId": r.master_id,
         "blend": r.blend,
@@ -535,9 +757,15 @@ fn resolved_json(p: &Project, key: &str) -> Option<Value> {
         "emission": r.emission,
         "wetness": r.wetness,
         "repeat": r.repeat,
+        "maxDisplacementMeters": r.max_displacement_m,
         "programmable": r.is_programmable(),
+        "hasVertex": r.has_vertex(),
         "params": r.params,
-    }))
+    });
+    if let Some(fp) = master_shader_fingerprint(p, r.master_id) {
+        out["shaderFingerprint"] = json!(hex32(&fp));
+    }
+    Some(out)
 }
 
 pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
@@ -549,45 +777,67 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
                 let layout = layout_params(&mat.params);
                 let surfaces: Vec<String> = surfaces_used_by(p, key).into_iter().collect();
                 let users = users_of(p, key, "material");
-                Ok(json!({
+                let mut out = json!({
                     "revision": rev,
                     "kind": "material",
                     "id": key,
                     "material": mat,
+                    "hasVertex": mat.has_vertex(),
                     "resolved": resolved_json(p, key),
                     "paramLayout": layout,
                     "surfaces": surfaces,
                     "users": users,
-                }))
+                });
+                if let Some(d) = mat.max_displacement_m {
+                    out["maxDisplacementMeters"] = json!(d);
+                }
+                if let Some(fp) = master_shader_fingerprint(p, key) {
+                    out["shaderFingerprint"] = json!(hex32(&fp));
+                }
+                Ok(out)
             }
             "instance" => {
                 let inst = &p.material_instances[key];
+                let resolved = resolve(p, key);
                 let layout = p
                     .materials
                     .get(&inst.parent)
                     .map(|m| layout_params(&m.params));
                 let surfaces: Vec<String> = surfaces_used_by(p, key).into_iter().collect();
                 let users = users_of(p, key, "instance");
-                Ok(json!({
+                let mut out = json!({
                     "revision": rev,
                     "kind": "instance",
                     "id": key,
                     "instance": inst,
                     "parent": inst.parent,
+                    "hasVertex": resolved.as_ref().is_some_and(ResolvedMaterial::has_vertex),
                     "resolved": resolved_json(p, key),
                     "paramLayout": layout,
                     "surfaces": surfaces,
                     "users": users,
-                }))
+                });
+                if let Some(d) = resolved.as_ref().and_then(|r| r.max_displacement_m) {
+                    out["maxDisplacementMeters"] = json!(d);
+                }
+                if let Some(fp) = resolved
+                    .as_ref()
+                    .and_then(|r| master_shader_fingerprint(p, r.master_id))
+                {
+                    out["shaderFingerprint"] = json!(hex32(&fp));
+                }
+                Ok(out)
             }
             "function" => {
                 let func = &p.material_functions[key];
                 let users = users_of(p, key, "function");
+                let vertex_safe = is_function_vertex_safe(key, func, &p.material_functions);
                 Ok(json!({
                     "revision": rev,
                     "kind": "function",
                     "id": key,
                     "function": func,
+                    "vertexSafe": vertex_safe,
                     "users": users,
                 }))
             }
@@ -607,18 +857,23 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
     if kind.is_none_or(|k| k == "material") {
         for (k, mat) in &p.materials {
             let surfaces: Vec<String> = surfaces_used_by(p, k).into_iter().collect();
-            mats.insert(
-                k.clone(),
-                json!({
-                    "blend": mat.blend,
-                    "programmable": mat.is_programmable(),
-                    "params": mat.params.len(),
-                    "paramLayout": layout_params(&mat.params),
-                    "functions": mat.functions,
-                    "surfaces": surfaces,
-                    "users": users_of(p, k, "material"),
-                }),
-            );
+            let mut row = json!({
+                "blend": mat.blend,
+                "programmable": mat.is_programmable(),
+                "hasVertex": mat.has_vertex(),
+                "params": mat.params.len(),
+                "paramLayout": layout_params(&mat.params),
+                "functions": mat.functions,
+                "surfaces": surfaces,
+                "users": users_of(p, k, "material"),
+            });
+            if let Some(d) = mat.max_displacement_m {
+                row["maxDisplacementMeters"] = json!(d);
+            }
+            if let Some(fp) = master_shader_fingerprint(p, k) {
+                row["shaderFingerprint"] = json!(hex32(&fp));
+            }
+            mats.insert(k.clone(), row);
         }
     }
 
@@ -626,26 +881,37 @@ pub fn inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
     if kind.is_none_or(|k| k == "instance") {
         for (k, inst) in &p.material_instances {
             let surfaces: Vec<String> = surfaces_used_by(p, k).into_iter().collect();
-            insts.insert(
-                k.clone(),
-                json!({
-                    "parent": inst.parent,
-                    "overrides": inst.params.len(),
-                    "surfaces": surfaces,
-                    "users": users_of(p, k, "instance"),
-                }),
-            );
+            let resolved = resolve(p, k);
+            let mut row = json!({
+                "parent": inst.parent,
+                "overrides": inst.params.len(),
+                "hasVertex": resolved.as_ref().is_some_and(ResolvedMaterial::has_vertex),
+                "surfaces": surfaces,
+                "users": users_of(p, k, "instance"),
+            });
+            if let Some(d) = resolved.as_ref().and_then(|r| r.max_displacement_m) {
+                row["maxDisplacementMeters"] = json!(d);
+            }
+            if let Some(fp) = resolved
+                .as_ref()
+                .and_then(|r| master_shader_fingerprint(p, r.master_id))
+            {
+                row["shaderFingerprint"] = json!(hex32(&fp));
+            }
+            insts.insert(k.clone(), row);
         }
     }
 
     let mut fns = serde_json::Map::new();
     if kind.is_none_or(|k| k == "function") {
         for (k, func) in &p.material_functions {
+            let vertex_safe = is_function_vertex_safe(k, func, &p.material_functions);
             fns.insert(
                 k.clone(),
                 json!({
                     "params": func.params,
                     "returns": func.returns,
+                    "vertexSafe": vertex_safe,
                     "users": users_of(p, k, "function"),
                 }),
             );
@@ -882,7 +1148,7 @@ pub fn schema(name: &str, root: &mut Value) {
     let wgsl_ty = json!({"type":"string","enum":["f32","vec2f","vec3f","vec4f","u32","bool"]});
     let material_schema = json!({
         "type":"object","additionalProperties":false,
-        "description":"First-class MaterialAsset with optional PBR scalars, typed named params, imported MaterialFunctions, and WGSL surface/mask bodies.",
+        "description":"First-class MaterialAsset with optional PBR scalars, typed named params, imported MaterialFunctions, and WGSL surface/mask/vertex (WPO) bodies.",
         "properties":{
             "blend":blend,
             "cutoff":{"type":"number","minimum":0,"maximum":1,"description":"Alpha cutout threshold for Masked materials (default 0.5)."},
@@ -897,14 +1163,16 @@ pub fn schema(name: &str, root: &mut Value) {
             "emission":{"type":"number","minimum":0,"maximum":128},
             "wetness":{"type":"number","minimum":0,"maximum":1},
             "repeat":{"type":"number","minimum":0.001,"maximum":1024},
+            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":64,"description":"Maximum World Position Offset displacement in metres in [0, 64] (clamps GPU offset length and inflates CPU culling/shadow bounds). Pass null to clear."},
             "params":{"type":"object","maxProperties":16,"additionalProperties":{"type":"object","additionalProperties":false,"required":["kind","default"],"properties":{
                 "kind":param_kind,
                 "default":{"description":"Scalar, [f32;2..4], #RRGGBB color, or surface asset ID (or '' for unbound)."},
                 "min":{"type":"number"},"max":{"type":"number"},"description":{"type":"string"}
             }}},
             "functions":{"type":"array","items":{"type":"string"},"description":"Reusable MaterialFunction IDs imported into this shader."},
-            "surface":{"type":"string","description":"WGSL body receiving (p: MaterialInput, params: OEParams_N) and returning MaterialOutput."},
-            "mask":{"type":"string","description":"Optional lightweight WGSL alpha-mask body returning f32 in [0,1] for Masked shadow/depth cutouts."},
+            "surface":{"type":["string","null"],"description":"WGSL body receiving (p: MaterialInput, params: OEParams) and returning MaterialOutput. Pass null to clear."},
+            "mask":{"type":["string","null"],"description":"Optional lightweight WGSL alpha-mask body returning f32 in [0,1] for Masked shadow/depth cutouts. Pass null to clear."},
+            "vertex":{"type":["string","null"],"description":"Optional WGSL World Position Offset vertex body receiving (v: VertexInput, params: OEParams) and returning VertexOutput (start from var o = oe_vertex(v);). Pass null to clear."},
             "description":{"type":"string"}
         }
     });
@@ -922,7 +1190,7 @@ pub fn schema(name: &str, root: &mut Value) {
     });
     let instance_schema = json!({
         "type":"object","additionalProperties":false,"required":["parent"],
-        "description":"Lightweight MaterialInstance inheriting shader code from a parent MaterialAsset and overriding parameters or scalar properties without shader recompilation.",
+        "description":"Lightweight MaterialInstance inheriting shader code from a parent MaterialAsset and overriding parameters, maxDisplacementMeters, or scalar properties without shader recompilation.",
         "properties":{
             "parent":{"type":"string","description":"Parent MaterialAsset ID in project.materials."},
             "blend":blend,
@@ -932,6 +1200,7 @@ pub fn schema(name: &str, root: &mut Value) {
             "roughness":{"type":"number","minimum":0,"maximum":1},"metallic":{"type":"number","minimum":0,"maximum":1},
             "opacity":{"type":"number","minimum":0,"maximum":1},"emission":{"type":"number","minimum":0,"maximum":128},
             "wetness":{"type":"number","minimum":0,"maximum":1},"repeat":{"type":"number","minimum":0.001,"maximum":1024},
+            "maxDisplacementMeters":{"type":["number","null"],"minimum":0,"maximum":64,"description":"Optional per-instance World Position Offset bound override in metres in [0, 64] (clamps GPU offset and inflates CPU bounds without recompiling shaders). Pass null to inherit parent."},
             "params":{"type":"object","description":"Override values for parameters declared on parent."},
             "description":{"type":"string"}
         }
@@ -939,6 +1208,7 @@ pub fn schema(name: &str, root: &mut Value) {
 
     match name {
         "material.validate" => {
+            p["id"]["description"] = json!("Optional ID label for inline validation, or an existing project material/instance/function ID when validating against an open session without an inline body.");
             p["material"] = material_schema;
             p["function"] = function_schema;
             p["instance"] = instance_schema;
@@ -956,7 +1226,7 @@ pub fn schema(name: &str, root: &mut Value) {
         }
         "material.presets" => {
             p["kind"]["enum"] = json!(["material", "function"]);
-            p["id"]["description"] = json!("Optional starter preset ID (e.g. procedural_brick, mossy_rock, triplanar_weathered, animated_puddles, hologram_energy, foliage_cutout, slope_mask, height_blend, rain_ripples, edge_pulse).");
+            p["id"]["description"] = json!("Optional starter preset ID (e.g. procedural_brick, mossy_rock, triplanar_weathered, animated_puddles, hologram_energy, foliage_cutout, wind_flag, magma_wave, breathing_membrane, slope_mask, height_blend, rain_ripples, edge_pulse).");
         }
         "material.inspect" | "material.remove" => {
             p["kind"]["enum"] = json!(["material", "instance", "function"]);
@@ -1784,6 +2054,10 @@ mod tests {
                 .iter()
                 .any(|s| s == "materials")
         );
+        assert!(
+            !body.contains("p.color"),
+            "materials guide must fix p.color typo to p.vertex_color"
+        );
         for needle in [
             "material.set",
             "material.instance",
@@ -1792,6 +2066,17 @@ mod tests {
             "material.presets",
             "MaterialInput",
             "MaterialOutput",
+            "p.vertex_color",
+            "VertexInput",
+            "VertexOutput",
+            "oe_custom_vertex",
+            "oe_vertex",
+            "maxDisplacementMeters",
+            "shaderFingerprint",
+            "vertexSafe",
+            "wind_flag",
+            "magma_wave",
+            "breathing_membrane",
             "oe_surface",
             "oe_fbm2",
             "oe_voronoi2",
@@ -1816,5 +2101,355 @@ mod tests {
         assert!(names.contains(&"material.set"), "search missing 'material.set'; got {names:?}");
         assert!(names.contains(&"material.bake"), "search missing 'material.bake'; got {names:?}");
         assert!(names.contains(&"material.validate"), "search missing 'material.validate'; got {names:?}");
+    }
+
+    #[test]
+    fn phase2_wpo_authoring_validation_inspect_vertex_safe_and_presets() {
+        let (_dir, svc, session, mut rev) = open_test_service();
+
+        // 1. Starter presets include all 9 materials (including the 3 new WPO presets).
+        let all_presets = svc.call("material.presets", json!({})).unwrap();
+        let preset_mats = all_presets["materials"].as_object().unwrap();
+        assert_eq!(preset_mats.len(), 9, "expected 9 starter materials, got {:?}", preset_mats.keys().collect::<Vec<_>>());
+        for id in ["wind_flag", "magma_wave", "breathing_membrane"] {
+            assert!(preset_mats.contains_key(id), "missing WPO starter preset {id}");
+        }
+
+        // Seed all 4 starter functions and validate + install all 9 starter materials!
+        for (fn_id, func_val) in all_presets["functions"].as_object().unwrap() {
+            let v = svc
+                .call(
+                    "material.validate",
+                    json!({"id": fn_id, "function": func_val}),
+                )
+                .unwrap();
+            assert_eq!(v["valid"], true);
+            assert_eq!(v["vertexSafe"], true, "starter fn {fn_id} should be vertexSafe");
+
+            let r = svc
+                .call(
+                    "material.function",
+                    json!({
+                        "session": session,
+                        "base": rev,
+                        "id": fn_id,
+                        "function": func_val,
+                        "requestKey": format!("seed-fn-{fn_id}")
+                    }),
+                )
+                .unwrap();
+            rev = r["revision"].as_str().unwrap().to_string();
+            assert_eq!(r["details"]["vertexSafe"], true);
+        }
+
+        for (mat_id, mat_val) in preset_mats {
+            let v = svc
+                .call(
+                    "material.validate",
+                    json!({"session": session, "id": mat_id, "material": mat_val}),
+                )
+                .unwrap();
+            assert_eq!(v["valid"], true, "preset {mat_id} failed validate");
+            let is_wpo = matches!(
+                mat_id.as_str(),
+                "wind_flag" | "magma_wave" | "breathing_membrane"
+            );
+            assert_eq!(v["hasVertex"], is_wpo, "preset {mat_id} hasVertex mismatch");
+            if is_wpo {
+                assert!(v["operationsPerVertex"].as_u64().unwrap() > 0);
+                assert!(v["maxDisplacementMeters"].as_f64().unwrap() > 0.0);
+            }
+            let fp = v["shaderFingerprint"].as_str().unwrap();
+            assert_eq!(fp.len(), 64);
+
+            let r = svc
+                .call(
+                    "material.set",
+                    json!({
+                        "session": session,
+                        "base": rev,
+                        "id": mat_id,
+                        "material": mat_val,
+                        "requestKey": format!("seed-mat-{mat_id}")
+                    }),
+                )
+                .unwrap();
+            rev = r["revision"].as_str().unwrap().to_string();
+            assert_eq!(r["details"]["hasVertex"], is_wpo);
+            assert_eq!(r["details"]["shaderFingerprint"].as_str(), Some(fp));
+        }
+
+        // 2. Fragment-only helper function (using dpdx/oe_bump_height) reports vertexSafe: false.
+        let frag_only_fn = json!({
+            "params": [{"name": "h", "type": "f32"}, {"name": "uv", "type": "vec2f"}],
+            "returns": "vec3f",
+            "body": "return oe_bump_height(h, uv, 0.25);"
+        });
+        let frag_val = svc
+            .call(
+                "material.validate",
+                json!({"id": "frag_bump", "function": frag_only_fn}),
+            )
+            .unwrap();
+        assert_eq!(frag_val["valid"], true);
+        assert_eq!(frag_val["vertexSafe"], false);
+
+        let frag_set = svc
+            .call(
+                "material.function",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "frag_bump",
+                    "function": frag_only_fn,
+                    "requestKey": "set-frag-bump"
+                }),
+            )
+            .unwrap();
+        rev = frag_set["revision"].as_str().unwrap().to_string();
+        assert_eq!(frag_set["details"]["vertexSafe"], false);
+
+        // Inspect single function and list functions report vertexSafe accurately.
+        let fn_insp = svc
+            .call("material.inspect", json!({"session": session, "id": "frag_bump"}))
+            .unwrap();
+        assert_eq!(fn_insp["vertexSafe"], false);
+        let list_fns = svc
+            .call("material.inspect", json!({"session": session, "kind": "function"}))
+            .unwrap();
+        assert_eq!(list_fns["materialFunctions"]["frag_bump"]["vertexSafe"], false);
+        assert_eq!(list_fns["materialFunctions"]["slope_mask"]["vertexSafe"], true);
+
+        // 3. Author custom WPO material, verify standalone & by-id validation, edit maxDisplacementMeters
+        //    (and confirm shaderFingerprint stays invariant!), and clear vertex/maxDisplacementMeters via null.
+        let wpo_mat = json!({
+            "twoSided": true,
+            "maxDisplacementMeters": 0.75,
+            "params": {
+                "amp": {"kind": "scalar", "default": 0.2, "min": 0.0, "max": 2.0}
+            },
+            "vertex": "var o = oe_vertex(v);\nlet w = sin(v.position.x * 3.0 + v.seconds * 2.0);\no.offset = v.normal * (w * params.amp);\nreturn o;"
+        });
+        let wpo_val = svc
+            .call("material.validate", json!({"id": "custom_wpo", "material": wpo_mat}))
+            .unwrap();
+        assert_eq!(wpo_val["valid"], true);
+        assert_eq!(wpo_val["hasVertex"], true);
+        assert_eq!(wpo_val["maxDisplacementMeters"], 0.75);
+        assert!(wpo_val["operationsPerVertex"].as_u64().unwrap() > 0);
+        let fp1 = wpo_val["shaderFingerprint"].as_str().unwrap().to_string();
+        assert_eq!(fp1.len(), 64);
+
+        let set_wpo = svc
+            .call(
+                "material.set",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "custom_wpo",
+                    "material": wpo_mat,
+                    "requestKey": "set-custom-wpo"
+                }),
+            )
+            .unwrap();
+        rev = set_wpo["revision"].as_str().unwrap().to_string();
+        assert_eq!(set_wpo["details"]["hasVertex"], true);
+        assert_eq!(set_wpo["details"]["maxDisplacementMeters"], 0.75);
+        assert_eq!(set_wpo["details"]["shaderFingerprint"], fp1);
+
+        // Validate existing material by id against open session!
+        let by_id = svc
+            .call("material.validate", json!({"session": session, "id": "custom_wpo"}))
+            .unwrap();
+        assert_eq!(by_id["valid"], true);
+        assert_eq!(by_id["hasVertex"], true);
+        assert_eq!(by_id["shaderFingerprint"], fp1);
+
+        // Edit maxDisplacementMeters on master -> fingerprint stays identical!
+        let mut wpo_mat_2 = wpo_mat.clone();
+        wpo_mat_2["maxDisplacementMeters"] = json!(1.5);
+        let set_wpo_2 = svc
+            .call(
+                "material.set",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "custom_wpo",
+                    "material": wpo_mat_2,
+                    "requestKey": "set-custom-wpo-2"
+                }),
+            )
+            .unwrap();
+        rev = set_wpo_2["revision"].as_str().unwrap().to_string();
+        assert_eq!(set_wpo_2["details"]["maxDisplacementMeters"], 1.5);
+        assert_eq!(set_wpo_2["details"]["shaderFingerprint"], fp1);
+
+        // Instance overrides maxDisplacementMeters cleanly, inherits when null, and rejects vertex.
+        let inst_set = svc
+            .call(
+                "material.instance",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "custom_wpo_big",
+                    "instance": {
+                        "parent": "custom_wpo",
+                        "maxDisplacementMeters": 3.25,
+                        "params": {"amp": 0.8}
+                    },
+                    "requestKey": "inst-wpo-big"
+                }),
+            )
+            .unwrap();
+        rev = inst_set["revision"].as_str().unwrap().to_string();
+        assert_eq!(inst_set["details"]["hasVertex"], true);
+        assert_eq!(inst_set["details"]["maxDisplacementMeters"], 3.25);
+        assert_eq!(inst_set["details"]["shaderFingerprint"], fp1);
+
+        let inst_insp = svc
+            .call("material.inspect", json!({"session": session, "id": "custom_wpo_big"}))
+            .unwrap();
+        assert_eq!(inst_insp["hasVertex"], true);
+        assert_eq!(inst_insp["maxDisplacementMeters"], 3.25);
+        assert_eq!(inst_insp["resolved"]["maxDisplacementMeters"], 3.25);
+        assert_eq!(inst_insp["shaderFingerprint"], fp1);
+
+        // Clear instance maxDisplacementMeters with null -> inherits parent's 1.5!
+        let inst_clear = svc
+            .call(
+                "material.instance",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "custom_wpo_big",
+                    "instance": {
+                        "parent": "custom_wpo",
+                        "maxDisplacementMeters": null
+                    },
+                    "requestKey": "inst-wpo-clear"
+                }),
+            )
+            .unwrap();
+        rev = inst_clear["revision"].as_str().unwrap().to_string();
+        assert_eq!(inst_clear["details"]["maxDisplacementMeters"], 1.5);
+
+        let list_all = svc
+            .call("material.inspect", json!({"session": session}))
+            .unwrap();
+        assert_eq!(list_all["materials"]["custom_wpo"]["hasVertex"], true);
+        assert_eq!(list_all["materials"]["custom_wpo"]["maxDisplacementMeters"], 1.5);
+        assert_eq!(list_all["materials"]["custom_wpo"]["shaderFingerprint"], fp1);
+        assert_eq!(list_all["materialInstances"]["custom_wpo_big"]["maxDisplacementMeters"], 1.5);
+        assert_eq!(list_all["materialInstances"]["custom_wpo_big"]["shaderFingerprint"], fp1);
+
+        // Reject vertex hook on MaterialInstance cleanly.
+        let bad_inst_vertex = svc.call(
+            "material.instance",
+            json!({
+                "session": session,
+                "base": rev,
+                "id": "bad_inst",
+                "instance": {
+                    "parent": "custom_wpo",
+                    "vertex": "return oe_vertex(v);"
+                },
+                "requestKey": "bad-inst-vertex"
+            }),
+        );
+        assert!(bad_inst_vertex.is_err());
+        assert!(
+            bad_inst_vertex.unwrap_err().to_string().contains("MaterialInstance cannot define WGSL"),
+            "expected clear error rejecting vertex on MaterialInstance"
+        );
+
+        // 4. Reject invalid vertex WGSL (dpdx, oe_sample, oe_bump_height) and out-of-range maxDisplacementMeters.
+        for (tag, bad_mat) in [
+            (
+                "dpdx",
+                json!({"vertex": "var o = oe_vertex(v); o.offset = vec3f(dpdx(v.uv.x), 0.0, 0.0); return o;"}),
+            ),
+            (
+                "oe_sample",
+                json!({
+                    "params": {"tex": {"kind": "surface", "default": ""}},
+                    "vertex": "var o = oe_vertex(v); let s = oe_sample(params.tex, v.uv); o.offset = s.base; return o;"
+                }),
+            ),
+            (
+                "oe_bump_height",
+                json!({"vertex": "var o = oe_vertex(v); o.offset = oe_bump_height(v.uv.x, v.uv, 0.2); return o;"}),
+            ),
+            (
+                "max_disp_neg",
+                json!({"maxDisplacementMeters": -0.5, "vertex": "return oe_vertex(v);"}),
+            ),
+            (
+                "max_disp_over_64",
+                json!({"maxDisplacementMeters": 64.5, "vertex": "return oe_vertex(v);"}),
+            ),
+        ] {
+            let err = svc.call(
+                "material.validate",
+                json!({"id": format!("bad_{tag}"), "material": bad_mat}),
+            );
+            assert!(err.is_err(), "expected validation failure for {tag}");
+        }
+
+        // Clear vertex + maxDisplacementMeters with null via material.set.
+        let cleared = svc
+            .call(
+                "material.set",
+                json!({
+                    "session": session,
+                    "base": rev,
+                    "id": "custom_wpo",
+                    "material": {
+                        "roughness": 0.5,
+                        "vertex": null,
+                        "maxDisplacementMeters": null,
+                        "params": {
+                            "amp": {"kind": "scalar", "default": 0.2, "min": 0.0, "max": 2.0}
+                        }
+                    },
+                    "requestKey": "clear-wpo"
+                }),
+            )
+            .unwrap();
+        assert_eq!(cleared["details"]["hasVertex"], false);
+        assert_eq!(cleared["details"]["programmable"], false);
+        assert!(cleared["details"].get("maxDisplacementMeters").is_none());
+        assert!(cleared["details"].get("shaderFingerprint").is_none());
+    }
+
+    #[test]
+    fn phase2_allows_more_than_64_programmable_masters() {
+        let mut p = project::template("blank").unwrap();
+        let mut fps = BTreeSet::new();
+        for i in 0..68u32 {
+            let id = format!("prog_mat_{i:03}");
+            let surf = format!(
+                "var o = oe_surface(p); o.base = vec3f({:.4}, 0.3, 0.5); return o;",
+                (i as f32 + 1.0) / 100.0
+            );
+            let res = edit(
+                &mut p,
+                "material.set",
+                &json!({
+                    "id": id,
+                    "material": {
+                        "surface": surf
+                    }
+                }),
+            )
+            .unwrap_or_else(|e| panic!("failed to author master {i}: {e}"));
+            assert_eq!(res["programmable"], true);
+            let fp = res["shaderFingerprint"].as_str().unwrap().to_string();
+            assert_eq!(fp.len(), 64);
+            fps.insert(fp);
+        }
+        assert_eq!(p.materials.len(), 68);
+        assert_eq!(fps.len(), 68, "each unique programmable master must have a unique fingerprint");
+        let list = inspect(&p, "r_test", &json!({})).unwrap();
+        assert_eq!(list["materials"].as_object().unwrap().len(), 68);
     }
 }

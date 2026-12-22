@@ -945,6 +945,7 @@ impl PreviewSession {
             active.fingerprints.height = height;
         }
 
+        let mut materials_reply: Option<Value> = None;
         let effective_tier = match plan.tier {
             ReloadTier::None => {
                 if let Some(active) = self.active.as_mut() {
@@ -1029,7 +1030,8 @@ impl PreviewSession {
                         coarse.as_deref().unwrap_or(&[]),
                     );
                 match swapped {
-                    Ok(_) => {
+                    Ok(reply_text) => {
+                        materials_reply = Some(parse(&reply_text));
                         active.scenery = scenery_val;
                         active.store = store;
                         if !textures_unchanged {
@@ -1168,11 +1170,13 @@ impl PreviewSession {
             }
         };
 
-        Ok(json!({
-            "warm": warm,
-            "loaded": effective_tier == ReloadTier::Full,
-            "reloaded": effective_tier.as_str(),
-        }))
+        let renderer_report = self.active.as_ref().map(|a| a.view.report());
+        Ok(build_load_status(
+            warm,
+            effective_tier,
+            materials_reply.as_ref(),
+            renderer_report.as_ref(),
+        ))
     }
 
     /// Tier 5 (`reloaded: "scene"`): keep `wgpu::Device` & compiled WGSL `Programs`
@@ -1383,6 +1387,53 @@ impl PreviewSession {
         });
         Ok(())
     }
+}
+
+/// Build the `load_scene` status payload, preserving legacy `{warm, loaded, reloaded}`
+/// fields and defensively forwarding Phase 2 per-Master compile telemetry from
+/// `replace_materials_now` and `renderer.report()["customMaterials"]`.
+fn build_load_status(
+    warm: bool,
+    effective_tier: ReloadTier,
+    materials_reply: Option<&Value>,
+    renderer_report: Option<&Value>,
+) -> Value {
+    let mut out = json!({
+        "warm": warm,
+        "loaded": effective_tier == ReloadTier::Full,
+        "reloaded": effective_tier.as_str(),
+    });
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    if let Some(reply) = materials_reply.and_then(Value::as_object) {
+        for key in [
+            "pipelinesRebuilt",
+            "basePipelinesRebuilt",
+            "customMastersCompiled",
+            "customMastersCached",
+            "customCompileMs",
+            "texturesReused",
+        ] {
+            if let Some(v) = reply.get(key)
+                && !v.is_null()
+            {
+                obj.insert(key.to_string(), v.clone());
+            }
+        }
+    }
+    let custom_materials = renderer_report
+        .and_then(|r| r.get("customMaterials"))
+        .filter(|v| v.is_object())
+        .or_else(|| {
+            materials_reply
+                .and_then(|r| r.get("customMaterials"))
+                .filter(|v| v.is_object())
+        });
+    if let Some(cm) = custom_materials {
+        obj.insert("customMaterials".to_string(), cm.clone());
+    }
+    out
 }
 
 fn read_optional(store: &BuildStore, name: &str) -> Res<Option<Vec<u8>>> {
@@ -2880,5 +2931,174 @@ mod tests {
             ReloadPlan { tier: ReloadTier::Game, resize: false }
         );
         assert_eq!(fp_sup_base.materials, fp_sup_exp.materials);
+
+        // 7. Phase 2: editing `maxDisplacementMeters` on MaterialInstance or MaterialAsset
+        //    classifies as ReloadTier::Materials (NOT Scene or Full), keeping cooked textures warm.
+        let mut disp_inst_world = base_world.clone();
+        disp_inst_world["materialInstances"]["glow_a"]["maxDisplacementMeters"] = json!(1.25);
+        let work_disp_inst = TempDir::new("work_disp_inst");
+        let (fp_sup_disp_inst, cooked_disp_inst) = resolve_for_bundle(
+            &base_dir.0,
+            &base_seal,
+            Some(supplied_for_world(&disp_inst_world)),
+            Some(&disp_inst_world),
+            Some(&work_disp_inst.0),
+        );
+        assert_eq!(
+            classify_reload(Some(&fp_sup_base), &fp_sup_disp_inst),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_sup_base.fixed_scenery, fp_sup_disp_inst.fixed_scenery);
+        assert_eq!(fp_sup_base.visuals, fp_sup_disp_inst.visuals);
+        assert_eq!(fp_sup_base.sky, fp_sup_disp_inst.sky);
+        assert_eq!(fp_sup_base.gpu_graph, fp_sup_disp_inst.gpu_graph);
+        assert_ne!(fp_sup_base.materials, fp_sup_disp_inst.materials);
+        assert_eq!(cooked_base, cooked_disp_inst);
+
+        let mut disp_mat_world = base_world.clone();
+        disp_mat_world["materials"]["glow"]["maxDisplacementMeters"] = json!(0.5);
+        let disp_mat_dir = TempDir::new("mat_disp_asset");
+        let disp_mat_seal = write_sealed_bundle(&disp_mat_dir.0, &disp_mat_world, &scenery, coarse);
+        let (fp_disp_mat, cooked_disp_mat) =
+            resolve_for_bundle(&disp_mat_dir.0, &disp_mat_seal, None, None, None);
+        assert_eq!(
+            classify_reload(Some(&fp_base), &fp_disp_mat),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_base.fixed_scenery, fp_disp_mat.fixed_scenery);
+        assert_eq!(cooked_base, cooked_disp_mat);
+
+        // 8. Phase 2: editing `vertex` WGSL on a MaterialAsset classifies as ReloadTier::Materials
+        //    (selective per-Master recompile via replace_materials_now, NOT Scene or Full).
+        let mut vertex_world = base_world.clone();
+        vertex_world["materials"]["glow"]["vertex"] = json!(
+            "var o = oe_vertex(v); o.offset = v.normal * (0.2 * sin(v.seconds)); return o;"
+        );
+        let vertex_dir = TempDir::new("mat_vertex");
+        let vertex_seal = write_sealed_bundle(&vertex_dir.0, &vertex_world, &scenery, coarse);
+        let (fp_vertex, cooked_vertex) =
+            resolve_for_bundle(&vertex_dir.0, &vertex_seal, None, None, None);
+        assert_eq!(
+            classify_reload(Some(&fp_base), &fp_vertex),
+            ReloadPlan { tier: ReloadTier::Materials, resize: false }
+        );
+        assert_eq!(fp_base.fixed_scenery, fp_vertex.fixed_scenery);
+        assert_eq!(fp_base.visuals, fp_vertex.visuals);
+        assert_eq!(fp_base.sky, fp_vertex.sky);
+        assert_eq!(fp_base.gpu_graph, fp_vertex.gpu_graph);
+        assert_ne!(fp_base.materials, fp_vertex.materials);
+        assert_eq!(cooked_base, cooked_vertex);
+    }
+
+    #[test]
+    fn build_load_status_forwards_phase2_compile_telemetry_defensively() {
+        let replace_reply = json!({
+            "ok": true,
+            "pipelinesRebuilt": true,
+            "basePipelinesRebuilt": false,
+            "customMastersCompiled": 1,
+            "customMastersCached": 4,
+            "customCompileMs": 14.25,
+            "texturesReused": true,
+            "customMaterials": {
+                "activeMasters": 5,
+                "cachedEntries": 5
+            }
+        });
+        let report = json!({
+            "device": {"backend": "Metal"},
+            "customMaterials": {
+                "activeMasters": 5,
+                "cachedEntries": 6,
+                "totalPipelines": 18,
+                "cacheHits": 4,
+                "cacheMisses": 1,
+                "totalCompileMs": 14.25,
+                "lastReconcileWallMs": 14.8,
+                "dxilCache": {
+                    "hits": 2,
+                    "misses": 1,
+                    "unsignedSkipped": 0,
+                    "compileMs": 3.5,
+                    "readMs": 0.4
+                },
+                "masters": [
+                    {
+                        "id": "wind_flag",
+                        "masterId": "wind_flag",
+                        "digest": "a".repeat(64),
+                        "blend": "opaque",
+                        "hasSurface": true,
+                        "hasMask": false,
+                        "hasVertex": true,
+                        "maxDisplacementMeters": 0.5,
+                        "pipelineCount": 4,
+                        "compileMs": 14.25,
+                        "cacheHit": false,
+                        "dxilHits": 0,
+                        "dxilMisses": 1,
+                        "dxilCompileMs": 3.5
+                    }
+                ]
+            }
+        });
+
+        // 1. Materials tier merges replace_materials_now reply + full report()["customMaterials"].
+        let st = build_load_status(
+            true,
+            ReloadTier::Materials,
+            Some(&replace_reply),
+            Some(&report),
+        );
+        assert_eq!(st["warm"], true);
+        assert_eq!(st["loaded"], false);
+        assert_eq!(st["reloaded"], "materials");
+        assert_eq!(st["pipelinesRebuilt"], true);
+        assert_eq!(st["basePipelinesRebuilt"], false);
+        assert_eq!(st["customMastersCompiled"], 1);
+        assert_eq!(st["customMastersCached"], 4);
+        assert_eq!(st["customCompileMs"], 14.25);
+        assert_eq!(st["texturesReused"], true);
+        // Prefer fuller renderer report()["customMaterials"] (cachedEntries == 6 vs 5).
+        assert_eq!(st["customMaterials"]["cachedEntries"], 6);
+        assert_eq!(st["customMaterials"]["dxilCache"]["hits"], 2);
+        assert_eq!(st["customMaterials"]["masters"][0]["hasVertex"], true);
+
+        // 2. Legacy / partial replace_materials_now reply without report customMaterials still parses safely.
+        let partial_reply = json!({
+            "ok": true,
+            "pipelinesRebuilt": false,
+            "customMaterials": {"activeMasters": 1}
+        });
+        let st_partial = build_load_status(
+            true,
+            ReloadTier::Materials,
+            Some(&partial_reply),
+            Some(&json!({"device": {"backend": "Metal"}})),
+        );
+        assert_eq!(st_partial["reloaded"], "materials");
+        assert_eq!(st_partial["pipelinesRebuilt"], false);
+        assert!(st_partial.get("basePipelinesRebuilt").is_none());
+        assert_eq!(st_partial["customMaterials"]["activeMasters"], 1);
+
+        // 3. Cold Full load with no replace_materials_now reply still forwards report()["customMaterials"].
+        let st_full = build_load_status(false, ReloadTier::Full, None, Some(&report));
+        assert_eq!(st_full["warm"], false);
+        assert_eq!(st_full["loaded"], true);
+        assert_eq!(st_full["reloaded"], "full");
+        assert!(st_full.get("pipelinesRebuilt").is_none());
+        assert_eq!(st_full["customMaterials"]["activeMasters"], 5);
+
+        // 4. Planar renderer report without customMaterials leaves status strictly legacy-shaped.
+        let st_planar = build_load_status(
+            true,
+            ReloadTier::Game,
+            None,
+            Some(&json!({"device": {"backend": "Metal"}})),
+        );
+        assert_eq!(
+            st_planar,
+            json!({"warm": true, "loaded": false, "reloaded": "game"})
+        );
     }
 }

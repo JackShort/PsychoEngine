@@ -153,7 +153,8 @@ return clamp(rim * wave, 0.0, 1.0);"#
 }
 
 /// Starter programmable `MaterialAsset` presets (`procedural_brick`, `mossy_rock`,
-/// `triplanar_weathered`, `animated_puddles`, `hologram_energy`, `foliage_cutout`).
+/// `triplanar_weathered`, `animated_puddles`, `hologram_energy`, `foliage_cutout`,
+/// `wind_flag`, `magma_wave`, `breathing_membrane`).
 pub fn starter_materials() -> BTreeMap<String, MaterialAsset> {
     let mut out = BTreeMap::new();
 
@@ -535,6 +536,228 @@ return o;"#
                 ),
                 description: Some(
                     "Two-sided masked procedural foliage blade with serrated cutout, veins, and relief."
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        );
+    }
+
+    // 7. World Position Offset wind-driven cloth flag pinned along uv.x == 0.
+    {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "color".to_string(),
+            color_param("#b8292f", "Primary banner cloth albedo color."),
+        );
+        params.insert(
+            "stripe_color".to_string(),
+            color_param("#e8c86a", "Secondary woven trim stripe albedo color."),
+        );
+        params.insert(
+            "amplitude".to_string(),
+            scalar_param(0.22, 0.0, 1.0, "Peak flag ripple displacement amplitude in metres."),
+        );
+        params.insert(
+            "frequency".to_string(),
+            scalar_param(3.2, 0.25, 16.0, "Spatial wave frequency along the banner length."),
+        );
+        params.insert(
+            "speed".to_string(),
+            scalar_param(4.0, 0.0, 20.0, "Temporal wave scroll speed."),
+        );
+        out.insert(
+            "wind_flag".to_string(),
+            MaterialAsset {
+                blend: BlendMode::Opaque,
+                two_sided: true,
+                roughness: Some(0.82),
+                metallic: Some(0.0),
+                max_displacement_m: Some(0.5),
+                params,
+                vertex: Some(
+                    r#"var o = oe_vertex(v);
+let pin = clamp(v.uv.x, 0.0, 1.0);
+let pin2 = pin * pin;
+let wind_drive = max(0.35, v.wind);
+let phase = v.uv.x * params.frequency * 6.2831853 - v.seconds * params.speed * (0.7 + 0.3 * wind_drive);
+let cross_wave = sin(phase * 1.7 + v.uv.y * 5.0) * 0.28;
+let disp = (sin(phase) + cross_wave) * params.amplitude * pin2 * wind_drive;
+let nrm = normalize(v.normal + vec3f(0.0, 0.0, 1e-6));
+let droop = -0.18 * params.amplitude * pin2;
+o.offset = nrm * disp + vec3f(0.0, droop, 0.0);
+return o;"#
+                        .to_string(),
+                ),
+                surface: Some(
+                    r#"var o = oe_surface(p);
+let border = smoothstep(0.07, 0.09, p.uv.y) * (1.0 - smoothstep(0.91, 0.93, p.uv.y));
+let band = 1.0 - border;
+let weave_x = oe_stripes(p.uv.x * 64.0, 0.5, 0.35);
+let weave_y = oe_stripes(p.uv.y * 64.0, 0.5, 0.35);
+let weave = 0.5 * (weave_x + weave_y);
+let fold = oe_fbm2(p.uv * vec2f(4.0, 2.0) - vec2f(p.seconds * 0.6, 0.0), 3u);
+let col = mix(params.color, params.stripe_color, band) * (0.86 + 0.24 * weave) * (0.9 + 0.2 * fold);
+o.base = clamp(col, vec3f(0.0), vec3f(1.0));
+o.roughness = clamp(0.76 + 0.16 * (1.0 - weave), 0.3, 0.98);
+o.metallic = 0.0;
+o.sheen_weight = 0.35;
+o.sheen_roughness = 0.65;
+o.normal_tangent = oe_bump_height(weave * 0.6 + fold * 0.4, p.uv, 0.14);
+return o;"#
+                        .to_string(),
+                ),
+                description: Some(
+                    "Two-sided wind-rippled cloth flag pinned at uv.x == 0 with woven fabric sheen."
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        );
+    }
+
+    // 8. World Position Offset volcanic crust heave with glowing molten cracks.
+    {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "crust_color".to_string(),
+            color_param("#262224", "Cooled dark basalt crust albedo."),
+        );
+        params.insert(
+            "lava_color".to_string(),
+            color_param("#ff4d0a", "Molten fissure emission color."),
+        );
+        params.insert(
+            "amplitude".to_string(),
+            scalar_param(0.24, 0.0, 1.0, "Volcanic crust heave displacement amplitude in metres."),
+        );
+        params.insert(
+            "scale".to_string(),
+            scalar_param(1.35, 0.1, 16.0, "World-space magma crust noise scale."),
+        );
+        params.insert(
+            "speed".to_string(),
+            scalar_param(0.35, 0.0, 8.0, "Slow convective magma heave speed."),
+        );
+        params.insert(
+            "glow_intensity".to_string(),
+            scalar_param(4.5, 0.0, 32.0, "Emissive HDR brightness of molten cracks."),
+        );
+        out.insert(
+            "magma_wave".to_string(),
+            MaterialAsset {
+                blend: BlendMode::Opaque,
+                roughness: Some(0.86),
+                metallic: Some(0.0),
+                max_displacement_m: Some(0.35),
+                params,
+                vertex: Some(
+                    r#"var o = oe_vertex(v);
+let flow = vec3f(v.seconds * params.speed * 0.25, v.seconds * params.speed * 0.15, -v.seconds * params.speed * 0.2);
+let h = oe_fbm3(v.position * params.scale + flow, 4u);
+let swell = sin(v.seconds * params.speed * 2.0 + h * 6.2831853) * 0.25 + (h - 0.5) * 1.5;
+let nrm = normalize(v.normal + vec3f(0.0, 1e-6, 0.0));
+o.offset = nrm * (swell * params.amplitude);
+return o;"#
+                        .to_string(),
+                ),
+                surface: Some(
+                    r#"var o = oe_surface(p);
+let flow = vec3f(p.seconds * params.speed * 0.25, p.seconds * params.speed * 0.15, -p.seconds * params.speed * 0.2);
+let wp = p.position * params.scale + flow;
+let crust_n = oe_fbm3(wp, 4u);
+let vor = oe_voronoi2(wp.xz * 2.2 + vec2f(crust_n * 0.6, -crust_n * 0.4));
+let crack = 1.0 - smoothstep(0.04, 0.22, vor.y);
+let hot = clamp(crack * (0.65 + 0.55 * sin(p.seconds * params.speed * 3.0 + vor.z * 6.2831853)) + smoothstep(0.68, 0.92, crust_n) * 0.35, 0.0, 1.0);
+let rock = params.crust_color * (0.7 + 0.6 * crust_n);
+o.base = clamp(mix(rock, params.lava_color * 0.35, hot), vec3f(0.0), vec3f(1.0));
+o.roughness = mix(clamp(0.78 + 0.18 * (1.0 - crust_n), 0.3, 0.98), 0.28, hot);
+o.metallic = 0.0;
+o.ao = mix(0.65 + 0.35 * crust_n, 1.0, hot);
+o.emission = params.lava_color * (hot * hot * params.glow_intensity);
+o.normal_tangent = oe_bump_height(crust_n * (1.0 - crack * 0.6), p.uv, 0.28);
+return o;"#
+                        .to_string(),
+                ),
+                description: Some(
+                    "Slow volcanic magma crust heave along world normals with glowing molten fissures."
+                        .to_string(),
+                ),
+                ..Default::default()
+            },
+        );
+    }
+
+    // 9. World Position Offset organic breathing membrane with translucent iridescent surface.
+    {
+        let mut params = BTreeMap::new();
+        params.insert(
+            "base_color".to_string(),
+            color_param("#9e3b5c", "Fleshy organic membrane interior albedo."),
+        );
+        params.insert(
+            "iridescent_color".to_string(),
+            color_param("#38d9c0", "Grazing-angle iridescent rim tint."),
+        );
+        params.insert(
+            "amplitude".to_string(),
+            scalar_param(0.14, 0.0, 1.0, "Radial breathing pulse displacement amplitude in metres."),
+        );
+        params.insert(
+            "rate".to_string(),
+            scalar_param(1.1, 0.05, 12.0, "Breathing cycle frequency in Hz."),
+        );
+        params.insert(
+            "vein_scale".to_string(),
+            scalar_param(4.0, 0.5, 32.0, "Cellular organic vein density."),
+        );
+        params.insert(
+            "base_opacity".to_string(),
+            scalar_param(0.55, 0.05, 1.0, "Center-facing translucent opacity floor."),
+        );
+        out.insert(
+            "breathing_membrane".to_string(),
+            MaterialAsset {
+                blend: BlendMode::Translucent,
+                two_sided: true,
+                roughness: Some(0.28),
+                metallic: Some(0.0),
+                opacity: Some(0.75),
+                max_displacement_m: Some(0.25),
+                params,
+                vertex: Some(
+                    r#"var o = oe_vertex(v);
+let cycle = v.seconds * params.rate * 6.2831853;
+let r = length(v.local_position);
+let breath = 0.5 + 0.5 * sin(cycle - r * 2.5);
+let organic = oe_noise3(v.local_position * 2.5 + vec3f(0.0, v.seconds * params.rate * 0.6, 0.0));
+let pulse = (breath * breath * 0.8 + (organic - 0.5) * 0.35) * params.amplitude;
+let nrm = normalize(v.normal + vec3f(0.0, 1e-6, 0.0));
+o.offset = nrm * pulse;
+return o;"#
+                        .to_string(),
+                ),
+                surface: Some(
+                    r#"var o = oe_surface(p);
+let rim = oe_fresnel(p.normal, p.view_dir, 2.4);
+let cell = oe_voronoi2(p.uv * params.vein_scale + vec2f(sin(p.seconds * params.rate) * 0.08, cos(p.seconds * params.rate) * 0.08));
+let vein = 1.0 - smoothstep(0.03, 0.16, cell.y);
+let pulse = 0.5 + 0.5 * sin(p.seconds * params.rate * 6.2831853);
+let flesh = params.base_color * (0.78 + 0.32 * (1.0 - vein)) * (0.9 + 0.15 * pulse);
+let col = mix(flesh, params.iridescent_color, clamp(rim * 0.85 + vein * 0.25, 0.0, 1.0));
+o.base = clamp(col, vec3f(0.0), vec3f(1.0));
+o.roughness = clamp(0.22 + 0.24 * vein, 0.08, 0.8);
+o.metallic = 0.0;
+o.coat_weight = 0.75;
+o.coat_roughness = 0.12;
+o.emission = params.iridescent_color * (rim * (0.2 + 0.35 * pulse));
+o.opacity = clamp(params.base_opacity + rim * 0.38 + vein * 0.15, 0.08, 0.98);
+o.normal_tangent = oe_bump_height(cell.x * 0.7 + (1.0 - vein) * 0.3, p.uv, 0.2);
+return o;"#
+                        .to_string(),
+                ),
+                description: Some(
+                    "Organic translucent pulsing membrane with radial normal displacement and iridescent Fresnel coat."
                         .to_string(),
                 ),
                 ..Default::default()

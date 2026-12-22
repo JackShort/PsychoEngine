@@ -547,6 +547,7 @@ fn metal_and_glow(y:f32)->u32{
     }
     /*OE_STREAM_VISUAL*/
     o.uv=v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw;
+    /*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     o.slab=slab;
     o.blend_v=v.color.r;
@@ -589,6 +590,7 @@ struct DepthPoint{
     let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var p=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_STREAM_DEPTH*/
+    /*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/
     let rtt_tag=instance.refs.x&0x00ffffffu;
     if f.rtt.x!=0u&&rtt_tag!=0u&&(rtt_tag==f.rtt.z||rtt_tag==f.rtt.w){return DepthPoint(vec4f(0.,0.,2.,1.));}
     return DepthPoint(f.clip*vec4f(p,1.));
@@ -616,7 +618,8 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
     let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
-    let swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
+    var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
+    /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
     return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),

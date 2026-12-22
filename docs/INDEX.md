@@ -80,7 +80,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |
 | [model-lod-advice.md](model-lod-advice.md) | Measure and choose startup coarse LOD budgets with `models.prepare`. |
 | [materials.md](materials.md) | Shared PBR material table, surface families (glass, skin, hair, foliage, coat, sheen), relief maps, and 60 Hz actor/per-slot `materials` overrides. |
-| [custom-materials.md](custom-materials.md) | First-class programmable Master Materials (`Material`), zero-compile `MaterialInstance`s, reusable WGSL `MaterialFunction`s, built-in `oe_*` stdlib, 60 Hz named params, and `material.bake` texture baking. |
+| [custom-materials.md](custom-materials.md) | First-class programmable Master Materials (`Material`) with WGSL `surface`/`mask` and World Position Offset `vertex` displacement (`maxDisplacementMeters`), per-Master BLAKE3-cached pipelines, zero-compile `MaterialInstance`s, reusable `MaterialFunction`s, 9 starter presets (incl. WPO), 60 Hz named params, and `material.bake`. |
 | [material-detail.md](material-detail.md) | Optional 1K and 2K material detail streaming (`settings.textureEdge`) for hero models and terrain. |
 | [graphics-memory.md](graphics-memory.md) | Separate memory pools for textures, geometry and shadows, and how the quality tier is chosen. |
 | [virtual-texturing.md](virtual-texturing.md) | On-demand GPU tile streaming for 4K material sources via virtual texturing. |

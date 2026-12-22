@@ -11,12 +11,16 @@ pub mod shader;
 pub mod bake;
 
 pub use shader::{
-    MAX_CUSTOM_MATERIALS, MAX_MATERIAL_FUNCTIONS, MAX_MATERIAL_PARAMS_VEC4, MAX_REPEAT_ITERATIONS,
-    ParamLayout, ParamSlot, apply_custom_materials, bake_shader_wgsl, has_programmable_materials,
-    layout_params, master_indices, pack_instance_params,
+    CompiledMasterShader, MAX_CUSTOM_MATERIALS, MAX_MATERIAL_FUNCTIONS, MAX_MATERIAL_PARAMS_VEC4,
+    MAX_REPEAT_ITERATIONS, MasterBindingUsage, ParamLayout, ParamSlot, apply_custom_materials,
+    apply_single_custom_material, bake_shader_wgsl, compile_master_shader,
+    has_programmable_materials, layout_params, master_indices, master_shader_fingerprint,
+    master_shader_fingerprint_parts, pack_instance_params,
 };
 #[cfg(feature = "compiler")]
-pub use shader::{validate_function, validate_material, validate_project_materials};
+pub use shader::{
+    is_function_vertex_safe, validate_function, validate_material, validate_project_materials,
+};
 #[cfg(feature = "compiler")]
 pub use bake::{BakeInputSurface, BakeOptions, BakedSurface, bake_material};
 
@@ -414,13 +418,27 @@ pub struct MaterialAsset {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mask: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertex: Option<String>,
+    #[serde(rename = "maxDisplacementMeters", skip_serializing_if = "Option::is_none")]
+    pub max_displacement_m: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
 impl MaterialAsset {
-    /// Returns `true` when this material defines a custom WGSL surface or mask body.
-    pub fn is_programmable(&self) -> bool {
+    /// Returns `true` when this material defines a custom WGSL `vertex` (WPO) hook.
+    pub fn has_vertex(&self) -> bool {
+        self.vertex.is_some()
+    }
+
+    /// Returns `true` when this material defines a custom WGSL `surface` or `mask` hook.
+    pub fn has_fragment(&self) -> bool {
         self.surface.is_some() || self.mask.is_some()
+    }
+
+    /// Returns `true` when this material defines any custom WGSL hook (`surface`, `mask`, or `vertex`).
+    pub fn is_programmable(&self) -> bool {
+        self.has_fragment() || self.has_vertex()
     }
 
     /// Collects all `"surface"` asset IDs referenced directly by `base_surface`
@@ -476,6 +494,8 @@ pub struct MaterialInstance {
     pub wetness: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeat: Option<f32>,
+    #[serde(default, rename = "maxDisplacementMeters", skip_serializing_if = "Option::is_none")]
+    pub max_displacement_m: Option<f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ParamValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,12 +523,21 @@ pub struct ResolvedMaterial<'a> {
     pub emission: Option<f32>,
     pub wetness: Option<f32>,
     pub repeat: Option<f32>,
+    pub max_displacement_m: Option<f32>,
     pub params: BTreeMap<String, ParamValue>,
 }
 
 impl ResolvedMaterial<'_> {
     pub fn is_programmable(&self) -> bool {
         self.master.is_programmable()
+    }
+
+    pub fn has_vertex(&self) -> bool {
+        self.master.has_vertex()
+    }
+
+    pub fn has_fragment(&self) -> bool {
+        self.master.has_fragment()
     }
 }
 
@@ -545,6 +574,7 @@ pub fn resolve<'a>(project: &'a Project, id: &str) -> Option<ResolvedMaterial<'a
             emission: master.emission,
             wetness: master.wetness,
             repeat: master.repeat,
+            max_displacement_m: master.max_displacement_m,
             params,
         });
     }
@@ -586,6 +616,7 @@ pub fn resolve<'a>(project: &'a Project, id: &str) -> Option<ResolvedMaterial<'a
             emission: inst.emission.or(master.emission),
             wetness: inst.wetness.or(master.wetness),
             repeat: inst.repeat.or(master.repeat),
+            max_displacement_m: inst.max_displacement_m.or(master.max_displacement_m),
             params,
         });
     }
@@ -921,6 +952,7 @@ fn validate_common_fields(
     emission: Option<f32>,
     wetness: Option<f32>,
     repeat: Option<f32>,
+    max_displacement_m: Option<f32>,
     surface_assets: &BTreeSet<&str>,
 ) -> Result<()> {
     if let Some(v) = cutoff
@@ -957,6 +989,13 @@ fn validate_common_fields(
         && !(0.001..=1024.0).contains(&v)
     {
         return Err(format!("{label}: repeat must be finite in [0.001, 1024]"));
+    }
+    if let Some(v) = max_displacement_m
+        && (!v.is_finite() || !(0.0..=64.0).contains(&v))
+    {
+        return Err(format!(
+            "{label}: maxDisplacementMeters must be finite in [0, 64]"
+        ));
     }
     if let Some(c) = color
         && !valid_color(c)
@@ -1055,7 +1094,6 @@ pub fn validate_structure(project: &Project) -> Result<()> {
     }
 
     // 2. Validate master materials and pairwise ID disjointness.
-    let mut programmable_count = 0usize;
     let mut total_param_vec4s = 0usize;
 
     for (id, mat) in &project.materials {
@@ -1072,14 +1110,6 @@ pub fn validate_structure(project: &Project) -> Result<()> {
                 "materials.{id}: ID collides with an existing materialInstance"
             ));
         }
-        if mat.is_programmable() {
-            programmable_count += 1;
-            if programmable_count > MAX_CUSTOM_MATERIALS {
-                return Err(format!(
-                    "at most {MAX_CUSTOM_MATERIALS} programmable materials per project"
-                ));
-            }
-        }
         let label = format!("materials.{id}");
         validate_common_fields(
             &label,
@@ -1093,6 +1123,7 @@ pub fn validate_structure(project: &Project) -> Result<()> {
             mat.emission,
             mat.wetness,
             mat.repeat,
+            mat.max_displacement_m,
             &surface_assets,
         )?;
         if mat.params.len() > MAX_PARAMS_PER_MATERIAL {
@@ -1157,6 +1188,9 @@ pub fn validate_structure(project: &Project) -> Result<()> {
         if let Some(src) = &mat.mask {
             validate_wgsl_source(&format!("{label}.mask"), src)?;
         }
+        if let Some(src) = &mat.vertex {
+            validate_wgsl_source(&format!("{label}.vertex"), src)?;
+        }
         total_param_vec4s = total_param_vec4s.saturating_add(packed_vec4_count(&mat.params));
     }
 
@@ -1189,6 +1223,7 @@ pub fn validate_structure(project: &Project) -> Result<()> {
             inst.emission,
             inst.wetness,
             inst.repeat,
+            inst.max_displacement_m,
             &surface_assets,
         )?;
         for (pname, val) in &inst.params {
@@ -1578,18 +1613,20 @@ mod tests {
         }
         assert!(validate_structure(&too_many_fns).is_err());
 
-        // 2. MAX_CUSTOM_MATERIALS (programmable) exceeded.
-        let mut too_many_prog = base.clone();
-        for i in 0..=MAX_CUSTOM_MATERIALS {
-            too_many_prog.materials.insert(
-                format!("prog_{i}"),
+        // 2. Phase 2 per-Master specialization lifts the old 64-master hard cap:
+        // >64 programmable masters pass structural validation (uniform table limit still enforced).
+        let mut many_prog = base.clone();
+        for i in 0..70 {
+            many_prog.materials.insert(
+                format!("prog_{i:02}"),
                 MaterialAsset {
                     surface: Some("return oe_surface(p);".into()),
                     ..Default::default()
                 },
             );
         }
-        assert!(validate_structure(&too_many_prog).is_err());
+        validate_structure(&many_prog).unwrap();
+        assert_eq!(master_indices(&many_prog).len(), 70);
 
         // 3. MAX_PARAMS_PER_MATERIAL (16) exceeded.
         let mut too_many_params = base.clone();
@@ -2068,6 +2105,140 @@ mod tests {
             let before = br.state.digest();
             assert!(br.step().is_err(), "expected error for {bad}");
             assert_eq!(br.state.digest(), before);
+        }
+    }
+
+    #[test]
+    fn wpo_schema_serde_resolution_and_validation() {
+        let mut p = crate::fixtures::example();
+
+        // Truth table for has_vertex / has_fragment / is_programmable.
+        let plain = MaterialAsset::default();
+        assert!(!plain.has_vertex() && !plain.has_fragment() && !plain.is_programmable());
+
+        let vert_only = MaterialAsset {
+            vertex: Some("return oe_vertex(v);".into()),
+            max_displacement_m: Some(1.25),
+            ..Default::default()
+        };
+        assert!(vert_only.has_vertex() && !vert_only.has_fragment() && vert_only.is_programmable());
+
+        let frag_only = MaterialAsset {
+            surface: Some("return oe_surface(p);".into()),
+            ..Default::default()
+        };
+        assert!(!frag_only.has_vertex() && frag_only.has_fragment() && frag_only.is_programmable());
+
+        let both = MaterialAsset {
+            surface: Some("return oe_surface(p);".into()),
+            vertex: Some("return oe_vertex(v);".into()),
+            max_displacement_m: Some(0.5),
+            ..Default::default()
+        };
+        assert!(both.has_vertex() && both.has_fragment() && both.is_programmable());
+
+        // Serde JSON key MUST be "maxDisplacementMeters" (NOT "maxDisplacementM") on both Asset and Instance.
+        let mat_val = serde_json::to_value(&vert_only).unwrap();
+        assert_eq!(mat_val["maxDisplacementMeters"], json!(1.25));
+        assert!(mat_val.get("maxDisplacementM").is_none());
+        let mat_rt: MaterialAsset = serde_json::from_value(mat_val).unwrap();
+        assert_eq!(mat_rt, vert_only);
+
+        let inst = MaterialInstance {
+            parent: "flag_master".into(),
+            max_displacement_m: Some(2.5),
+            ..Default::default()
+        };
+        let inst_val = serde_json::to_value(&inst).unwrap();
+        assert_eq!(inst_val["maxDisplacementMeters"], json!(2.5));
+        assert!(inst_val.get("maxDisplacementM").is_none());
+        let inst_rt: MaterialInstance = serde_json::from_value(inst_val).unwrap();
+        assert_eq!(inst_rt, inst);
+
+        // MaterialInstance must NEVER accept `vertex` (deny_unknown_fields).
+        let bad_inst_vertex: std::result::Result<MaterialInstance, _> = serde_json::from_value(json!({
+            "parent": "flag_master",
+            "vertex": "return oe_vertex(v);"
+        }));
+        assert!(bad_inst_vertex.is_err());
+
+        // Resolution merges inst.max_displacement_m.or(master.max_displacement_m).
+        p.materials.insert("flag_master".into(), vert_only.clone());
+        p.material_instances.insert("flag_override".into(), inst);
+        p.material_instances.insert(
+            "flag_inherit".into(),
+            MaterialInstance {
+                parent: "flag_master".into(),
+                ..Default::default()
+            },
+        );
+        validate_structure(&p).unwrap();
+
+        assert_eq!(resolve(&p, "flag_master").unwrap().max_displacement_m, Some(1.25));
+        assert_eq!(resolve(&p, "flag_override").unwrap().max_displacement_m, Some(2.5));
+        assert_eq!(resolve(&p, "flag_inherit").unwrap().max_displacement_m, Some(1.25));
+
+        // Boundary values [0.0, 64.0] pass.
+        for valid_d in [0.0, 0.001, 64.0] {
+            let mut ok_p = crate::fixtures::example();
+            ok_p.materials.insert(
+                "ok_d".into(),
+                MaterialAsset {
+                    max_displacement_m: Some(valid_d),
+                    ..Default::default()
+                },
+            );
+            validate_structure(&ok_p).unwrap();
+        }
+
+        // Out-of-range / non-finite maxDisplacementMeters rejected on both Master & Instance.
+        for bad_d in [-0.01, -10.0, 64.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_m = crate::fixtures::example();
+            bad_m.materials.insert(
+                "bad_d".into(),
+                MaterialAsset {
+                    max_displacement_m: Some(bad_d),
+                    ..Default::default()
+                },
+            );
+            let err = validate_structure(&bad_m).unwrap_err();
+            assert!(
+                err.contains("maxDisplacementMeters"),
+                "error should mention maxDisplacementMeters: {err}"
+            );
+
+            let mut bad_i = p.clone();
+            bad_i.material_instances.insert(
+                "bad_inst_d".into(),
+                MaterialInstance {
+                    parent: "flag_master".into(),
+                    max_displacement_m: Some(bad_d),
+                    ..Default::default()
+                },
+            );
+            let ierr = validate_structure(&bad_i).unwrap_err();
+            assert!(
+                ierr.contains("maxDisplacementMeters"),
+                "instance error should mention maxDisplacementMeters: {ierr}"
+            );
+        }
+
+        // Vertex WGSL structural guards (empty, '@', non-ASCII, oversized).
+        for bad_v in [
+            String::new(),
+            "@vertex fn bad() {}".into(),
+            "// π\nreturn oe_vertex(v);".into(),
+            " ".repeat(MAX_MATERIAL_SOURCE_BYTES + 1),
+        ] {
+            let mut bad_vp = crate::fixtures::example();
+            bad_vp.materials.insert(
+                "bad_v".into(),
+                MaterialAsset {
+                    vertex: Some(bad_v),
+                    ..Default::default()
+                },
+            );
+            assert!(validate_structure(&bad_vp).is_err());
         }
     }
 }

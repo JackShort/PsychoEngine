@@ -14,10 +14,10 @@ pub struct PreparedLevel {
     bind: SteadyBindings,
     detail_program: bool,
     rtt_program: bool,
-    custom_program: [u8; 32],
     /// The pipelines that `bind` has groups for. More can compile meanwhile.
     kinds: Kinds,
-    custom_spec: crate::materials::CustomShaderSpec,
+    custom_generation: u64,
+    custom_plan: custom_pipelines::CustomProjectPlan,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
     dust: ParticleGroups,
@@ -71,7 +71,7 @@ impl Renderer {
         }
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
-        let custom_spec = crate::materials::CustomShaderSpec::from_project(project);
+        let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Persistent {
             local:local_shadow::Atlas::new_with_edge(d,project,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
@@ -124,9 +124,9 @@ impl Renderer {
             bind,
             detail_program: p.detail,
             rtt_program: p.rtt,
-            custom_program: p.custom.fingerprint,
             kinds: p.held(),
-            custom_spec,
+            custom_generation: p.custom.generation(),
+            custom_plan,
             select,
             compose,
             dust,
@@ -242,47 +242,36 @@ impl Renderer {
         if !level.catalog {
             let bind_matches = level.detail_program == self.program.detail
                 && level.rtt_program == self.program.rtt
-                && level.custom_program == self.program.custom.fingerprint
-                && level.kinds == self.program.held();
+                && level.kinds == self.program.held()
+                && level.custom_generation == self.program.custom.generation();
             self.reconcile_surface_programs(
                 &game.project,
                 bind_matches.then_some(level.bind),
                 Some((level.select, level.dust)),
                 !bind_matches,
-            );
+            )
+            .map_err(err)?;
         } else {
-            let custom_changed = level.custom_spec.fingerprint != self.program.custom.fingerprint;
-            if custom_changed {
-                let p = &mut self.program;
-                p.surface = SurfacePrograms::new(
-                    &self.device,
-                    p.visuals.is_some(),
-                    p.graph.spec.as_ref(),
-                    &level.custom_spec,
-                    p.signals,
-                    p.forward,
-                    p.detail,
-                    p.rtt,
-                    p.held(),
-                );
-            }
-            self.bind = if !custom_changed
+            let env = self.program.env_key();
+            let custom_outcome = self.program.custom.reconcile_sync(
+                &self.device,
+                self.program.graph.spec.as_ref(),
+                env,
+                level.custom_plan,
+            );
+            let custom_changed = custom_outcome.active_changed;
+            let bind_matches = !custom_changed
                 && level.detail_program == self.program.detail
                 && level.rtt_program == self.program.rtt
-                && level.custom_program == self.program.custom.fingerprint
                 && level.kinds == self.program.held()
-            {
+                && level.custom_generation == self.program.custom.generation();
+            self.bind = if bind_matches {
                 level.bind
             } else {
                 SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer())
             };
             self.targets.select = level.select;
-            if !custom_changed
-                && level.detail_program == self.program.detail
-                && level.rtt_program == self.program.rtt
-                && level.custom_program == self.program.custom.fingerprint
-                && self.targets.clouds.active == self.steady.clouds.is_allocated()
-            {
+            if bind_matches && self.targets.clouds.active == self.steady.clouds.is_allocated() {
                 self.targets.compose = level.compose;
                 self.targets.dust = level.dust;
             } else {

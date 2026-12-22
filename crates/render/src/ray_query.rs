@@ -292,6 +292,40 @@ pub fn forward_module_and_build<T>(d: &w::Device, src: &str, build: impl Fn(&w::
     }
 }
 
+/// Compile a per-Master custom material shader module and build its pipelines,
+/// recording exact module compile timings and falling back to the software walk
+/// if fragment-stage ray queries fail on an adapter.
+pub fn custom_module_and_build<T>(
+    d: &w::Device,
+    label: &str,
+    src: &str,
+    want_ray_queries: bool,
+    disable_derivative_uniformity: bool,
+    build: impl Fn(&w::ShaderModule, crate::pipeline_batch::CompileRecord, bool) -> T,
+) -> T {
+    let walk = || {
+        let linked = crate::gpu::shader_source::link_custom(src, true, disable_derivative_uniformity);
+        let (module, rec) = crate::pipeline_batch::module_timed(d, label, linked);
+        build(&module, rec, false)
+    };
+    if !want_ray_queries || !forward_enabled(d) || forced(Step::Pipeline) {
+        return walk();
+    }
+    let linked = crate::gpu::shader_source::link_ray_query_custom(src, disable_derivative_uniformity);
+    let rq_label = format!("{label} (ray queries)");
+    let (result, failure) = caught(d, || {
+        let (module, rec) = crate::pipeline_batch::module_timed(d, &rq_label, linked);
+        build(&module, rec, true)
+    });
+    match failure {
+        None => result,
+        Some(_) => {
+            set_forward(d, false);
+            walk()
+        }
+    }
+}
+
 /// What a build reads and the structures do not keep.
 struct Staged {
     vertices: Option<w::Buffer>,

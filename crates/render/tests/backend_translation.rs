@@ -104,3 +104,134 @@ fn every_shader_translates_to_hlsl_and_spirv() {
     println!("{written} translations");
     assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[test]
+fn per_master_wpo_surface_mask_translates_to_hlsl_and_spirv() {
+    use naga::back::hlsl::ShaderModel as M;
+    use std::collections::BTreeMap;
+    use std::time::Instant;
+    use world::materials::{BlendMode, MaterialAsset, ParamKind, ParamSpec, ParamValue};
+
+    let mut project = world::fixtures::example();
+    project.materials.insert(
+        "wpo_full_master".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            max_displacement_m: Some(1.0),
+            params: BTreeMap::from([
+                (
+                    "amp".into(),
+                    ParamSpec {
+                        kind: ParamKind::Scalar,
+                        default: ParamValue::Scalar(0.35),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+                (
+                    "tex".into(),
+                    ParamSpec {
+                        kind: ParamKind::Surface,
+                        default: ParamValue::Text("stone".into()),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+            ]),
+            vertex: Some(
+                "var o = oe_vertex(v);\nlet w = sin(v.position.x * 2.0 + v.seconds * 3.0) * params.amp;\no.offset = vec3f(0.0, w, 0.0);\nreturn o;"
+                    .into(),
+            ),
+            mask: Some("return step(0.25, oe_fbm2(p.uv * 4.0, 3u));".into()),
+            surface: Some(
+                r#"var o = oe_surface(p);
+let s = oe_sample(params.tex, p.uv);
+let h = oe_fbm2(p.uv * 6.0, 3u);
+o.base = mix(s.base, vec3f(0.2, 0.7, 0.9), h);
+o.normal_tangent = oe_bump_height(h, p.uv, 0.4);
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+
+    let main_wpo = world::materials::apply_single_custom_material(&project, "wpo_full_master", &shader("main"))
+        .expect("apply_single_custom_material");
+    let main_wpo = materials::link_virtual(materials::link(main_wpo, true), true);
+    let code = shader_source::link_custom(&main_wpo, true, true);
+
+    let parse_start = Instant::now();
+    let module = naga::front::wgsl::parse_str(&code)
+        .unwrap_or_else(|e| panic!("per-master WPO parse failed:\n{}", e.emit_to_string(&code)));
+    let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("per-master WPO validation failed:\n{}", e.emit_to_string(&code)));
+    let parse_validate_ms = parse_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut hlsl_total_ms = 0.0_f64;
+    let mut spv_total_ms = 0.0_f64;
+    let mut failures = Vec::new();
+    let mut translated_eps = 0usize;
+
+    let target_entries = [
+        "visual",
+        "visual_depth",
+        "visual_near",
+        "visual_far",
+        "model_surface",
+        "transparent",
+        "coverage",
+        "id_coverage",
+        "visual_cutout",
+        "solid_depth",
+        "solid_coverage",
+    ];
+    for entry in &module.entry_points {
+        if !target_entries.contains(&entry.name.as_str()) {
+            continue;
+        }
+        let constants = naga::back::PipelineConstants::default();
+        let (proc_mod, proc_info) = naga::back::pipeline_constants::process_overrides(
+            &module,
+            &info,
+            Some((entry.stage, &entry.name)),
+            &constants,
+        )
+        .unwrap_or_else(|e| panic!("{} override: {e}", entry.name));
+        let (pm, pi) = (proc_mod.as_ref(), proc_info.as_ref());
+
+        let t0 = Instant::now();
+        let hlsl_opts = naga::back::hlsl::Options { shader_model: M::V6_0, ..Default::default() };
+        let hlsl_pipe = naga::back::hlsl::PipelineOptions {
+            entry_point: Some((entry.stage, entry.name.clone())),
+            multisampled: false,
+        };
+        let mut hlsl_out = String::new();
+        match naga::back::hlsl::Writer::new(&mut hlsl_out, &hlsl_opts, &hlsl_pipe).write(pm, pi, None) {
+            Ok(_) => hlsl_total_ms += t0.elapsed().as_secs_f64() * 1000.0,
+            Err(e) => failures.push(format!("{} HLSL SM6.0: {e}", entry.name)),
+        }
+
+        let t1 = Instant::now();
+        let spv_opts = naga::back::spv::Options { lang_version: (1, 0), ..Default::default() };
+        let spv_pipe = naga::back::spv::PipelineOptions {
+            shader_stage: entry.stage,
+            entry_point: entry.name.clone(),
+        };
+        match naga::back::spv::write_vec(pm, pi, &spv_opts, Some(&spv_pipe)) {
+            Ok(_) => spv_total_ms += t1.elapsed().as_secs_f64() * 1000.0,
+            Err(e) => failures.push(format!("{} SPIR-V 1.0: {e}", entry.name)),
+        }
+        translated_eps += 1;
+    }
+
+    assert_eq!(translated_eps, target_entries.len());
+    eprintln!(
+        "[per-master translation] wpo_full_master ({translated_eps} entry points): parse+validate={parse_validate_ms:.2} ms, HLSL SM6.0={hlsl_total_ms:.2} ms, SPIR-V 1.0={spv_total_ms:.2} ms"
+    );
+    assert!(failures.is_empty(), "{} failed:\n{}", failures.len(), failures.join("\n"));
+}

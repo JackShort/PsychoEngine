@@ -101,6 +101,8 @@ pub(super) struct Atlas {
 pub(super) struct Binding {
     fixed: BindGroup,
     models: Option<BindGroup>,
+    custom_opaque: std::collections::BTreeMap<u32, BindGroup>,
+    custom_cutout: std::collections::BTreeMap<u32, BindGroup>,
 }
 impl Binding {
     /// Groups for the near sun depth pipelines, which take their light
@@ -113,6 +115,44 @@ impl Binding {
         models: Option<&crate::visual::Visuals>,
         u: &Buffer,
     ) -> Self {
+        let mut custom_opaque = std::collections::BTreeMap::new();
+        let mut custom_cutout = std::collections::BTreeMap::new();
+        if let Some(m) = models {
+            for (master_id, active) in p.custom.active_iter() {
+                let mp = &active.programs;
+                let bu = mp.bindings;
+                if let Some(pipe) = mp.shadow_opaque(0) {
+                    let mut list = vec![
+                        buf(0, u),
+                        buf(14, &m.joints),
+                        buf(15, &m.instances),
+                        buf(26, &m.deltas),
+                    ];
+                    if bu.vertex_uses_params {
+                        list.push(buf(16, &r.custom_materials.buffer));
+                    }
+                    custom_opaque.insert(master_id, group(d, pipe, &list));
+                }
+                if let Some(pipe) = mp.shadow_cutout(0) {
+                    let mut list = vec![
+                        buf(0, u),
+                        sample(9, &p.tile),
+                        tex(10, &maps.maps[0]),
+                        buf(12, &maps.settings),
+                        buf(14, &m.joints),
+                        buf(15, &m.instances),
+                        buf(26, &m.deltas),
+                    ];
+                    if bu.mask_uses_orm {
+                        list.push(tex(11, &maps.maps[1]));
+                    }
+                    if bu.vertex_uses_params || bu.mask_uses_params {
+                        list.push(buf(16, &r.custom_materials.buffer));
+                    }
+                    custom_cutout.insert(master_id, super::material_group(d, p, maps, pipe, &list));
+                }
+            }
+        }
         Self {
             fixed: super::material_group(
                 d,p,maps,
@@ -125,7 +165,7 @@ impl Binding {
                 ],
             ),
             models: p.visuals.as_ref().zip(models).map(|(g, m)| {
-                let mut list = vec![
+                let list = [
                     buf(0, u),
                     sample(9, &p.tile),
                     tex(10, &maps.maps[0]),
@@ -134,14 +174,37 @@ impl Binding {
                     buf(15, &m.instances),
                     buf(26, &m.deltas),
                 ];
-                if p.custom.mask_needs_orm() {
-                    list.push(tex(11, &maps.maps[1]));
-                }
-                if p.custom.mask_needs_params() {
-                    list.push(buf(16, &r.custom_materials.buffer));
-                }
                 super::material_group(d, p, maps, &g.shadow[0], &list)
             }),
+            custom_opaque,
+            custom_cutout,
+        }
+    }
+    fn draw_custom_ranges(
+        &self,
+        pass: &mut w::RenderPass<'_>,
+        v: &crate::visual::Visuals,
+        p: &Programs,
+        draws: &[crate::visual::Draw],
+        ranges: &[crate::visual::CustomRange],
+    ) {
+        if ranges.is_empty() {
+            return;
+        }
+        v.bind_model_buffers(pass, false);
+        for range in ranges {
+            let Some(active) = p.custom.get(range.master) else { continue };
+            let pair = if range.masked {
+                active.programs.shadow_cutout(0).zip(self.custom_cutout.get(&range.master))
+            } else {
+                active.programs.shadow_opaque(0).zip(self.custom_opaque.get(&range.master))
+            };
+            let Some((pipe, bg)) = pair else { continue };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg, &[]);
+            for item in &draws[range.start..range.end] {
+                pass.draw_indexed(item.indices.clone(), 0, item.instances.clone());
+            }
         }
     }
     /// Terrain, instances and models for local light shadows.
@@ -156,9 +219,13 @@ impl Binding {
         }
         geo.instances.draw(pass, &geo.source, true);
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
-            pass.set_pipeline(&program.shadow[0]);
-            pass.set_bind_group(0, binding, &[]);
-            v.draw(pass, true, false);
+            let builtin = v.builtin_shadow_draws();
+            if !builtin.is_empty() {
+                pass.set_pipeline(&program.shadow[0]);
+                pass.set_bind_group(0, binding, &[]);
+                v.draw_slice(pass, builtin, false);
+            }
+            self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges());
         }
     }
     /// Static casters of one frustum-culled sun cascade (distant or detail).
@@ -175,9 +242,13 @@ impl Binding {
             geo.instances.draw_cascade(pass, &geo.source, cascade);
         }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
-            pass.set_pipeline(&program.shadow[0]);
-            pass.set_bind_group(0, binding, &[]);
-            v.draw_cascade(pass, cascade, false);
+            let builtin = v.builtin_cascade_draws(cascade, false);
+            if !builtin.is_empty() {
+                pass.set_pipeline(&program.shadow[0]);
+                pass.set_bind_group(0, binding, &[]);
+                v.draw_slice(pass, builtin, false);
+            }
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false));
         }
     }
     /// Dynamic casters of one frustum-culled sun cascade (distant or detail).
@@ -201,9 +272,13 @@ impl Binding {
             geo.instances.draw_cascade(pass, &geo.source, cascade);
         }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
-            pass.set_pipeline(&program.shadow[0]);
-            pass.set_bind_group(0, binding, &[]);
-            v.draw_cascade(pass, cascade, true);
+            let builtin = v.builtin_cascade_draws(cascade, true);
+            if !builtin.is_empty() {
+                pass.set_pipeline(&program.shadow[0]);
+                pass.set_bind_group(0, binding, &[]);
+                v.draw_slice(pass, builtin, false);
+            }
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true));
         }
     }
     /// Both static and dynamic casters of one frustum-culled sun cascade in one pass.
@@ -226,10 +301,16 @@ impl Binding {
             geo.instances.draw_cascade(pass, &geo.source, cascade);
         }
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
-            pass.set_pipeline(&program.shadow[0]);
-            pass.set_bind_group(0, binding, &[]);
-            v.draw_cascade(pass, cascade, false);
-            v.draw_cascade(pass, cascade, true);
+            let b_static = v.builtin_cascade_draws(cascade, false);
+            let b_dyn = v.builtin_cascade_draws(cascade, true);
+            if !b_static.is_empty() || !b_dyn.is_empty() {
+                pass.set_pipeline(&program.shadow[0]);
+                pass.set_bind_group(0, binding, &[]);
+                v.draw_slice(pass, b_static, false);
+                v.draw_slice(pass, b_dyn, false);
+            }
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false));
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true));
         }
     }
 }

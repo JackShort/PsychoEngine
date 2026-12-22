@@ -54,13 +54,13 @@ commands!{
  "sky.inspect" "read" "read" "revision? level? directions?:array roughness?:number profile? eye?:array seconds?:number" => "revision mode rows:array unavailable:array" "Inspect HDR sky lighting in linear RGB. Predict filtered reflection radiance and diffuse irradiance divided by pi for up to 128 directions. Procedural and constant skies accept profile (compact, standard or offline), eye [x,y,z] metres and seconds. Images report digest, yaw, mip costs and optional separate backgroundDetail. See guide lighting.";
  "gpu.inspect" "read" "read" "revision?" => "enabled:boolean graph:object analysis:object revision" "Read authored material, compute and linear post passes, named image dependencies and estimated memory and cost.";
  "gpu.install" "stage" "edit" "base graph?:object clear?:boolean" => "revision details:object" "Validate all GPU stages and atomically install the graph. Pass clear to remove it. An invalid stage preserves the previous revision.";
- "material.validate" "" "read" "session? revision? id? material?:object function?:object instance?:object functions?:object" => "valid:boolean kind? id? programmable?:boolean blend? operationsPerPixel?:integer paramLayout?:object" "Preflight a WGSL MaterialAsset, MaterialFunction, or MaterialInstance through Naga (standalone or against an open session's functions, materials and surfaces). See guide materials.";
- "material.presets" "" "read" "id? kind?" => "functions:object materials:object" "List or inspect built-in starter WGSL MaterialFunctions and programmable MaterialAsset presets ready to install with material.function and material.set. See guide materials.";
- "material.function" "stage" "edit" "base id function:object" => "revision details:object" "Define or update a reusable WGSL MaterialFunction and revalidate dependent materials through Naga. See guide materials.";
- "material.set" "stage" "edit" "base id material:object" => "revision details:object" "Define or update a first-class MaterialAsset (PBR or programmable WGSL surface/mask shader) with typed named parameters. See guide materials.";
- "material.instance" "stage" "edit" "base id instance:object" => "revision details:object" "Define or update a lightweight MaterialInstance overriding parent parameters or PBR properties without shader recompilation. See guide materials.";
+ "material.validate" "" "read" "session? revision? id? material?:object function?:object instance?:object functions?:object" => "valid:boolean kind? id? programmable?:boolean hasVertex?:boolean blend? operationsPerPixel?:integer operationsPerVertex?:integer maxDisplacementMeters?:number shaderFingerprint? vertexSafe?:boolean paramLayout?:object" "Preflight a WGSL MaterialAsset (surface, mask, vertex WPO, maxDisplacementMeters), MaterialFunction (with vertexSafe check), or MaterialInstance through Naga (standalone or by id/inline against an open session). See guide materials.";
+ "material.presets" "" "read" "id? kind?" => "functions:object materials:object" "List or inspect built-in starter WGSL MaterialFunctions and programmable MaterialAsset presets (including WPO presets wind_flag, magma_wave, breathing_membrane) ready to install with material.function and material.set. See guide materials.";
+ "material.function" "stage" "edit" "base id function:object" => "revision details:object" "Define or update a reusable WGSL MaterialFunction (reporting vertexSafe compatibility) and revalidate dependent materials through Naga. See guide materials.";
+ "material.set" "stage" "edit" "base id material:object" => "revision details:object" "Define or update a first-class MaterialAsset (PBR or programmable WGSL surface/mask/vertex WPO shader with optional maxDisplacementMeters, per-Master compiled pipeline, and BLAKE3 shaderFingerprint) with typed named parameters. See guide materials.";
+ "material.instance" "stage" "edit" "base id instance:object" => "revision details:object" "Define or update a lightweight MaterialInstance overriding parent parameters, maxDisplacementMeters, or PBR properties without shader recompilation. See guide materials.";
  "material.bake" "stage" "edit" "base id material edge?:integer time?:number wetness?:number tileScale?:number virtual?:boolean slot?:integer" => "revision details:object" "Bake a procedural MaterialAsset or MaterialInstance into a cooked static PBR surface asset (MAT1 pyramid + optional virtual pages) reusable on any Visual, terrain or model. See guide materials.";
- "material.inspect" "read" "read" "revision? id? kind?" => "revision materials?:object materialInstances?:object materialFunctions?:object resolved?:object paramLayout?:object surfaces?:array users?:array" "Inspect one material, materialInstance, or materialFunction (resolved params, vec4 packing layout, surface dependencies and scene/model/terrain users) or list all in the project.";
+ "material.inspect" "read" "read" "revision? id? kind?" => "revision materials?:object materialInstances?:object materialFunctions?:object resolved?:object paramLayout?:object hasVertex?:boolean maxDisplacementMeters?:number shaderFingerprint? vertexSafe?:boolean surfaces?:array users?:array" "Inspect one material, materialInstance, or materialFunction (resolved params, vec4 packing layout, hasVertex, maxDisplacementMeters, shaderFingerprint, vertexSafe, surface dependencies and scene/model/terrain users) or list all in the project.";
  "material.remove" "stage" "edit" "base id kind?" => "revision details:object" "Remove an unreferenced MaterialAsset, MaterialInstance, or MaterialFunction after checking dependent instances, materials, entities, terrain and models.";
  "ui.set" "stage" "edit" "base source:object" => "revision details:object" "Compile and stage portable Psychoscript JSX, CSS and a UI configuration. Use an empty source object to clear the interface.";
  "ui.read" "read" "read" "revision?" => "revision source:object" "Read versioned interface configuration, CSS and JSX. Missing interfaces have an empty source.";
@@ -424,7 +424,7 @@ impl Command{
         if matches!(self.name,"render.capture"|"render.sweep"){
             result["properties"]["backend"]=json!({"type":"string","enum":["auto","native","browser"],
                 "description":"Preview renderer backend. auto (default) uses the warm native desktop worker when psychoengine-player is available and falls back to browser otherwise."});
-            result["properties"]["candidate"]["description"]=json!("Zero-commit preview overrides: {scripts?, bindings?, state?, exposure?, materialInstances?, materialParams?}. Material overrides apply data/parameter changes only (no WGSL edits) on the zero-compile fast path.");
+            result["properties"]["candidate"]["description"]=json!("Zero-commit preview overrides: {scripts?, bindings?, state?, exposure?, materialInstances?, materialParams?}. Material overrides apply data/parameter/maxDisplacementMeters changes only (no WGSL surface/mask/vertex edits) on the zero-compile fast path.");
         }
         if matches!(self.name,"film.plan"|"film.preview"|"film.direct"){
             result["properties"]["pluginHistory"]=json!({"type":"string","enum":["ticks"],
@@ -598,8 +598,10 @@ pub fn search(a:&Value)->Result<Value>{
     {add(&["materials","models","gameplay","lighting","component.visual"])}
     if has(&["shader","shaders","wgsl","bump","normal","normals","noise","voronoi","fbm","brick",
         "cutout","masked","transparency","transparent","translucent","bake","baked","baking","triplanar",
-        "puddle","puddles","hologram","procedural","preset","presets","materialfunction","materialinstance","materialasset"])
-        || (has(&["material","materials"]) && has(&["custom","wgsl","shader","bake","preset","presets","function","functions","instance","instances","bump","noise","cutout","translucent","blend"]))
+        "puddle","puddles","hologram","procedural","preset","presets","materialfunction","materialinstance","materialasset",
+        "wpo","vertex","displacement","maxdisplacementmeters","deform","deforming","deformation",
+        "flag","magma","wave","membrane","cloth","pipeline","pipelines","fingerprint","blake3"])
+        || (has(&["material","materials"]) && has(&["custom","wgsl","shader","bake","preset","presets","function","functions","instance","instances","bump","noise","cutout","translucent","blend","wpo","vertex","displacement","deform","pipeline"]))
     {add(&["materials","material","wgsl","bake","presets"])}
     if has(&["visbuffer","vis","nanite","rasterizer","raster","subpixel"])
         || (has(&["visibility"]) && has(&["buffer","cluster","clusters","clustered","mesh","meshlet"]))
@@ -1185,5 +1187,42 @@ mod tests{
             assert!(cmd.validate(&json!({"session":"s_1","requestKey":"k","backend":"native","series":[]})).is_ok()
                 || op=="render.capture" && cmd.validate(&json!({"session":"s_1","requestKey":"k","backend":"browser"})).is_ok());
         }
+    }
+    #[test]
+    fn search_and_schemas_surface_phase2_wpo_materials(){
+        let hit=|q:&str,want:&str|{
+            let res=search(&json!({"query":q,"limit":15})).unwrap();
+            let names:Vec<&str>=res["matches"].as_array().unwrap().iter().filter_map(|m|m["name"].as_str()).collect();
+            assert!(names.contains(&want),"query {q:?} missing {want:?}; got {names:?}");
+        };
+        for q in ["wpo","vertex","displacement","deform","flag","magma","wave","membrane","cloth","pipeline"]{
+            hit(q,"materials");
+            hit(q,"material.set");
+        }
+        let mat_set=super::get("material.set").unwrap().describe();
+        let mat_props=&mat_set["inputSchema"]["properties"]["material"]["properties"];
+        assert!(mat_props["vertex"].is_object());
+        assert_eq!(mat_props["maxDisplacementMeters"]["minimum"],json!(0));
+        assert_eq!(mat_props["maxDisplacementMeters"]["maximum"],json!(64));
+
+        let mat_inst=super::get("material.instance").unwrap().describe();
+        let inst_props=&mat_inst["inputSchema"]["properties"]["instance"]["properties"];
+        assert_eq!(inst_props["maxDisplacementMeters"]["minimum"],json!(0));
+        assert_eq!(inst_props["maxDisplacementMeters"]["maximum"],json!(64));
+        assert!(inst_props.get("vertex").is_none());
+
+        let mat_val=super::get("material.validate").unwrap().describe();
+        let val_out=&mat_val["outputSchema"]["properties"];
+        for k in ["operationsPerVertex","hasVertex","maxDisplacementMeters","shaderFingerprint","vertexSafe"]{
+            assert!(val_out[k].is_object(),"material.validate outputSchema missing {k}");
+        }
+        let mat_insp=super::get("material.inspect").unwrap().describe();
+        let insp_out=&mat_insp["outputSchema"]["properties"];
+        for k in ["hasVertex","maxDisplacementMeters","shaderFingerprint","vertexSafe"]{
+            assert!(insp_out[k].is_object(),"material.inspect outputSchema missing {k}");
+        }
+        let rule=crate::topics::rule("material.shader").unwrap();
+        let expl=rule["explanation"].as_str().unwrap();
+        assert!(expl.contains("vertex")&&expl.contains("64-master"),"{expl}");
     }
 }

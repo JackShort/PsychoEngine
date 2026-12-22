@@ -31,20 +31,35 @@ pub(super) struct Modules {
 }
 pub(super) fn forward(
     graph: Option<&Graph>,
-    custom: Option<&crate::materials::CustomShaderSpec>,
     detail: bool,
     tiles: bool,
     rtt: bool,
 ) -> String {
     let src = include_str!("shaders/main.wgsl");
     let with_graph = graph.map_or_else(|| src.to_owned(), |g| g.apply_materials(src));
-    let with_custom = match custom {
-        Some(c) => c.apply(with_graph),
-        None => with_graph,
-    };
-    let linked = crate::materials::link(with_custom, detail);
+    let linked = crate::materials::link(with_graph, detail);
     let linked = crate::materials::link_virtual(linked, tiles);
     crate::materials::link_rtt(linked, rtt)
+}
+
+/// Deterministic BLAKE3 digest of the `world::graphics::Graph::materials`
+/// declarations baked into `main.wgsl` (excluding runtime `params` and screen
+/// `passes` which do not alter `main.wgsl`).
+pub(super) fn graph_materials_digest(graph: Option<&Graph>) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    if let Some(g) = graph {
+        h.update(&(g.materials.len() as u32).to_le_bytes());
+        for m in &g.materials {
+            h.update(&(m.id.len() as u32).to_le_bytes());
+            h.update(m.id.as_bytes());
+            h.update(&[u8::from(m.terrain)]);
+            h.update(&(m.source.len() as u32).to_le_bytes());
+            h.update(m.source.as_bytes());
+        }
+    } else {
+        h.update(&0u32.to_le_bytes());
+    }
+    *h.finalize().as_bytes()
 }
 
 /// Returns `true` when the shader-affecting parts of `world::graphics::Graph`
@@ -422,7 +437,7 @@ mod tests {
 
         // Compile forward shader with all 6 custom materials applied through Naga,
         // and assert exact Rust <-> WGSL Frame uniform layout match below 49,152 B.
-        let fwd_src = forward(Some(&graph), None, true, true, true);
+        let fwd_src = forward(Some(&graph), true, true, true);
         assert!(fwd_src.contains("f.material_ids[5]"));
         assert!(fwd_src.contains("f.material_params[5]"));
         let fwd_linked = crate::gpu::shader_source::link(&fwd_src, true);

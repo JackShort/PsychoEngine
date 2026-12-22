@@ -258,12 +258,29 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
         assert!(c.storage <= 8, "{v_entry}: {c:?}");
         assert!(list.iter().any(|(b, _)| *b == 15), "{v_entry} must read model_instances at @binding(15)");
     }
-    let (vr, _) = &all["forward+tiles/vis_resolve:Fragment"];
+    let (vr, vr_list) = &all["forward+tiles/vis_resolve:Fragment"];
     assert!(vr.sampled <= 15, "vis_resolve sampled: {vr:?}");
     assert!(vr.storage <= 6, "vis_resolve storage: {vr:?}");
     assert_eq!(vr.storage_textures, 0, "vis_resolve storage_textures: {vr:?}");
-    let (vr_rq, _) = &all["forward+tiles+rays/vis_resolve:Fragment"];
+    assert!(
+        !vr_list.iter().any(|(b, _)| *b == 16),
+        "base vis_resolve must have ZERO @binding(16): {vr_list:?}"
+    );
+    let (vr_rq, vr_rq_list) = &all["forward+tiles+rays/vis_resolve:Fragment"];
     assert!(vr_rq.sampled <= 15 && vr_rq.storage <= 7 && vr_rq.storage_textures == 0, "vis_resolve+rays: {vr_rq:?}");
+    assert!(
+        !vr_rq_list.iter().any(|(b, _)| *b == 16),
+        "base vis_resolve+rays must have ZERO @binding(16): {vr_rq_list:?}"
+    );
+    // Base `main.wgsl` across every entry point must contain ZERO `@binding(16)` (oe_mat_params).
+    for (name, (_, list)) in &all {
+        if name.starts_with("forward") || name.starts_with("live/") {
+            assert!(
+                !list.iter().any(|(b, _)| *b == 16),
+                "base shader entry {name} must NOT bind @binding(16): {list:?}"
+            );
+        }
+    }
     let (comp, _) = &all["image/compose:Fragment"];
     assert!(comp.sampled <= 12 && comp.storage <= 5 && comp.storage_textures == 0, "compose: {comp:?}");
     let (comp_lit, _) = &all["image/compose_lit:Fragment"];
@@ -334,48 +351,143 @@ fn forward_with_rtt_stays_within_portable_limits() {
     }
 }
 
-/// Programmable custom materials bind ONLY a single 32 KiB uniform buffer
-/// (`@group(0) @binding(16) oe_mat_params`) and ZERO storage buffers, keeping
-/// `vis_resolve` strictly at <= 6 storage buffers (<= 7 with `+rays`), keeping
-/// `oe_mat_params` well below the 49,152 B uniform headroom ceiling, and leaving
-/// `solid_depth`, `solid_coverage`, `cutout`, and `sky` with zero custom bindings.
+/// Phase 2 per-Master compiled shaders (`apply_single_custom_material` +
+/// `compile_master_shader`) keep every entry point within WebGPU's portable
+/// defaults, keep vertex stages at <= 2 uniforms, <= 3 storage buffers, and
+/// <= 7 vertex attribute locations (even with WPO + params), and match
+/// `MasterBindingUsage` 100% — including zero-param surface-only, vertex-only,
+/// and masked Masters.
 #[test]
 fn forward_with_custom_materials_stays_within_portable_limits() {
+    use std::collections::BTreeMap;
+    use world::materials::{BlendMode, MaterialAsset, ParamKind, ParamSpec, ParamValue};
+
     let mut project = world::fixtures::example();
     project.material_functions = world::materials::presets::starter_functions();
     project.materials = world::materials::presets::starter_materials();
 
-    let build_forward = |tiles: bool, rtt: bool, rays: bool| -> String {
-        let main = detail::link_custom(
-            include_str!("../src/shaders/main.wgsl").to_owned(),
-            Some(&project),
-        );
+    // 1. Full WPO + surface + mask + oe_sample Master with params.
+    project.materials.insert(
+        "full_wpo_surface_mask".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            max_displacement_m: Some(1.0),
+            params: BTreeMap::from([
+                (
+                    "amp".into(),
+                    ParamSpec {
+                        kind: ParamKind::Scalar,
+                        default: ParamValue::Scalar(0.35),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+                (
+                    "tex".into(),
+                    ParamSpec {
+                        kind: ParamKind::Surface,
+                        default: ParamValue::Text("stone".into()),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+            ]),
+            vertex: Some(
+                "var o = oe_vertex(v); o.offset = vec3f(0.0, sin(v.position.x + v.seconds) * params.amp, 0.0); return o;"
+                    .into(),
+            ),
+            mask: Some("return oe_sample(params.tex, p.uv).base.r;".into()),
+            surface: Some(
+                "var o = oe_surface(p); let s = oe_sample(params.tex, p.uv); o.base = s.base; return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    // 2. Zero-param surface-only Master.
+    project.materials.insert(
+        "zero_param_surface".into(),
+        MaterialAsset {
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.9, 0.2, 0.4); return o;".into()),
+            ..Default::default()
+        },
+    );
+    // 3. Zero-param vertex-only Master (WPO without any params or fragment hooks).
+    project.materials.insert(
+        "zero_param_vertex".into(),
+        MaterialAsset {
+            max_displacement_m: Some(0.5),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.25 * sin(v.seconds), 0.0); return o;".into()),
+            ..Default::default()
+        },
+    );
+    // 4. Zero-param masked Master.
+    project.materials.insert(
+        "zero_param_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            mask: Some("return select(0.0, 1.0, p.uv.x < 0.5);".into()),
+            ..Default::default()
+        },
+    );
+
+    let count_locations = |module: &naga::Module, ty: naga::Handle<naga::Type>, binding: Option<&naga::Binding>| -> usize {
+        if let Some(naga::Binding::Location { .. }) = binding {
+            return 1;
+        }
+        if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
+            return members
+                .iter()
+                .filter(|m| matches!(m.binding, Some(naga::Binding::Location { .. })))
+                .count();
+        }
+        0
+    };
+
+    let build_single = |master_id: &str, tiles: bool, rtt: bool, rays: bool| -> (world::materials::CompiledMasterShader, String) {
+        let compiled = world::materials::compile_master_shader(&project, master_id).unwrap();
+        let main = world::materials::apply_single_custom_material(
+            &project,
+            master_id,
+            include_str!("../src/shaders/main.wgsl"),
+        )
+        .unwrap();
         let main = detail::link(main, true);
         let main = detail::link_virtual(main, tiles);
         let main = detail::link_rtt(main, rtt);
         let src = lit(&[main.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"));
-        if rays {
+        let disable_deriv = compiled.has_surface || compiled.has_mask;
+        let full = if rays {
             let walk = "fn mesh_trace(o:vec3f";
             assert_eq!(src.matches(walk).count(), 1);
-            [
-                "enable wgpu_ray_query;",
-                "diagnostic(off, derivative_uniformity);",
-                &src.replace(walk, "fn mesh_trace_walk(o:vec3f"),
-                include_str!("../src/shaders/trace_native.wgsl"),
-            ]
-            .join("\n")
-        } else {
+            let mut parts = vec!["enable wgpu_ray_query;"];
+            if disable_deriv {
+                parts.push("diagnostic(off, derivative_uniformity);");
+            }
+            let replaced = src.replace(walk, "fn mesh_trace_walk(o:vec3f");
+            parts.push(&replaced);
+            parts.push(include_str!("../src/shaders/trace_native.wgsl"));
+            parts.join("\n")
+        } else if disable_deriv {
             ["diagnostic(off, derivative_uniformity);", &src].join("\n")
-        }
+        } else {
+            src
+        };
+        (compiled, full)
     };
 
+    // Check full WPO + surface + mask across all feature combinations (tiles/rtt/rays).
     for (label, tiles, rtt, rays) in [
-        ("forward+custom+tiles", true, false, false),
-        ("forward+custom+tiles+rtt", true, true, false),
-        ("forward+custom+tiles+rays", true, false, true),
-        ("forward+custom+tiles+rtt+rays", true, true, true),
+        ("per-master+wpo+tiles", true, false, false),
+        ("per-master+wpo+tiles+rtt", true, true, false),
+        ("per-master+wpo+tiles+rays", true, false, true),
+        ("per-master+wpo+tiles+rtt+rays", true, true, true),
     ] {
-        let src = build_forward(tiles, rtt, rays);
+        let (compiled, src) = build_single("full_wpo_surface_mask", tiles, rtt, rays);
         let entries = survey(label, &src);
         for (name, (c, _)) in &entries {
             assert!(c.sampled <= 16, "{name}: {c:?}");
@@ -388,58 +500,87 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 "{name} uniform exceeds 49,152 B headroom: {c:?}"
             );
         }
-
-        // Verify oe_mat_params is exactly 32,768 B uniform at @binding(16).
+        // Vertex budgets: uniforms <= 2, storage <= 3, vertex attribute locations <= 7.
+        let module = naga::front::wgsl::parse_str(&src).unwrap();
+        for v_entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
+            let (c, list) = &entries[&format!("{label}/{v_entry}:Vertex")];
+            assert!(c.uniforms <= 2, "{label}/{v_entry} vertex uniforms: {c:?}");
+            assert!(c.storage <= 3, "{label}/{v_entry} vertex storage: {c:?}");
+            assert_eq!(
+                list.iter().any(|(b, _)| *b == 16),
+                compiled.bindings.vertex_uses_params,
+                "{label}/{v_entry} @binding(16) mismatch: {list:?}"
+            );
+            let ep = module.entry_points.iter().find(|e| e.name == v_entry).unwrap();
+            let loc_count: usize = ep
+                .function
+                .arguments
+                .iter()
+                .map(|a| count_locations(&module, a.ty, a.binding.as_ref()))
+                .sum();
+            let max_locs = if v_entry == "visual" { 7 } else { 6 };
+            assert!(loc_count <= max_locs, "{label}/{v_entry} locations {loc_count} > {max_locs}");
+        }
+        // Verify exact @binding(16) size (32,768 B) and MasterBindingUsage match.
         for ep in [
             "surface:Fragment",
             "model_surface:Fragment",
             "deep_surface:Fragment",
             "living_surface:Fragment",
             "transparent:Fragment",
-            "vis_resolve:Fragment",
-            "coverage:Fragment",
-            "id_coverage:Fragment",
-            "visual_cutout:Fragment",
-            "diagnostic_shaded:Fragment",
         ] {
-            let key = format!("{label}/{ep}");
-            let (_, list) = &entries[&key];
-            let entry16 = list
+            let (_, list) = &entries[&format!("{label}/{ep}")];
+            let entry16 = list.iter().find(|(b, _)| *b == 16).unwrap();
+            assert_eq!(entry16.1, "oe_mat_params uniform 32768 B");
+        }
+        for ep in ["coverage:Fragment", "id_coverage:Fragment", "visual_cutout:Fragment"] {
+            let (_, list) = &entries[&format!("{label}/{ep}")];
+            assert_eq!(list.iter().any(|(b, _)| *b == 16), compiled.bindings.mask_uses_params);
+            assert_eq!(list.iter().any(|(b, _)| *b == 11), compiled.bindings.mask_uses_orm);
+        }
+    }
+
+    // Verify MasterBindingUsage matches reflected Naga bindings 100% across zero-param & starter masters.
+    for master_id in [
+        "zero_param_surface",
+        "zero_param_vertex",
+        "zero_param_masked",
+        "full_wpo_surface_mask",
+        "procedural_brick",
+        "mossy_rock",
+    ] {
+        let (compiled, src) = build_single(master_id, true, false, false);
+        let entries = survey(master_id, &src);
+        let has = |ep: &str, b: u32| {
+            entries[&format!("{master_id}/{ep}")]
+                .1
                 .iter()
-                .find(|(b, _)| *b == 16)
-                .unwrap_or_else(|| panic!("{key} should bind @binding(16) oe_mat_params: {list:?}"));
+                .any(|(n, _)| *n == b)
+        };
+        for v_ep in ["visual:Vertex", "visual_depth:Vertex", "visual_near:Vertex", "visual_far:Vertex"] {
             assert_eq!(
-                entry16.1, "oe_mat_params uniform 32768 B",
-                "{key} unexpected binding 16 description: {entry16:?}"
+                has(v_ep, 16),
+                compiled.bindings.vertex_uses_params,
+                "{master_id}/{v_ep} vertex @binding(16) mismatch with MasterBindingUsage"
             );
         }
-
-        // Critical storage buffer invariant on vis_resolve: ZERO storage buffers added!
-        let (vr, _) = &entries[&format!("{label}/vis_resolve:Fragment")];
-        let max_vis_storage = if rays { 7 } else { 6 };
-        assert!(
-            vr.storage <= max_vis_storage,
-            "{label}/vis_resolve storage count exceeded {max_vis_storage}: {vr:?}"
-        );
-        assert_eq!(vr.storage_textures, 0, "{label}/vis_resolve storage_textures: {vr:?}");
-        assert!(vr.uniforms <= 12, "{label}/vis_resolve uniforms: {vr:?}");
-
-        // Non-custom / early-Z depth passes must remain untouched (no @binding(16)).
-        for ep in [
-            "solid_coverage:Fragment",
-            "solid_depth:Fragment",
-            "cutout:Fragment",
-            "sky:Fragment",
-            "visual:Vertex",
-            "visual_depth:Vertex",
-            "visual_near:Vertex",
-            "scenery:Vertex",
-        ] {
-            let key = format!("{label}/{ep}");
-            let (_, list) = &entries[&key];
-            assert!(
-                !list.iter().any(|(b, _)| *b == 16),
-                "{key} must not bind @binding(16): {list:?}"
+        for s_ep in ["surface:Fragment", "model_surface:Fragment", "transparent:Fragment"] {
+            assert_eq!(
+                has(s_ep, 16),
+                compiled.bindings.surface_uses_params,
+                "{master_id}/{s_ep} surface @binding(16) mismatch with MasterBindingUsage"
+            );
+        }
+        for m_ep in ["coverage:Fragment", "id_coverage:Fragment", "visual_cutout:Fragment"] {
+            assert_eq!(
+                has(m_ep, 16),
+                compiled.bindings.mask_uses_params,
+                "{master_id}/{m_ep} mask @binding(16) mismatch with MasterBindingUsage"
+            );
+            assert_eq!(
+                has(m_ep, 11),
+                compiled.bindings.mask_uses_orm,
+                "{master_id}/{m_ep} mask @binding(11) mismatch with MasterBindingUsage"
             );
         }
     }

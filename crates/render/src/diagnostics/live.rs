@@ -142,22 +142,37 @@ impl<T: Clone + 'static> Later<T> {
 #[derive(Clone)]
 struct LiveStagePipelines {
     scenery: RenderPipeline,
+    custom_scenery: Option<(u32, RenderPipeline)>,
     models: Option<RenderPipeline>,
+    custom_models: std::collections::BTreeMap<u32, RenderPipeline>,
 }
 
 impl LiveStagePipelines {
     fn new(
         d: &Device,
         module: &w::ShaderModule,
+        custom_modules: &std::collections::BTreeMap<u32, w::ShaderModule>,
+        terrain_master: u32,
         fragment: &str,
         format: Format,
         depth: bool,
         has_models: bool,
     ) -> Self {
-        let build = |vs| raster(d, module, vs, Some(fragment), &[format], depth);
+        let build = |m: &w::ShaderModule, vs| raster(d, m, vs, Some(fragment), &[format], depth);
+        let custom_scenery = (terrain_master != 0)
+            .then(|| custom_modules.get(&terrain_master).map(|m| (terrain_master, build(m, "scenery"))))
+            .flatten();
+        let mut custom_models = std::collections::BTreeMap::new();
+        if has_models {
+            for (&master_id, m) in custom_modules {
+                custom_models.insert(master_id, build(m, "visual"));
+            }
+        }
         Self {
-            scenery: build("scenery"),
-            models: has_models.then(|| build("visual")),
+            scenery: build(module, "scenery"),
+            custom_scenery,
+            models: has_models.then(|| build(module, "visual")),
+            custom_models,
         }
     }
 }
@@ -192,9 +207,11 @@ pub(crate) struct LiveInspector {
     surface_format: Format,
     detail: bool,
     rtt: bool,
-    custom_fingerprint: [u8; 32],
+    custom_generation: u64,
+    terrain_master: u32,
     has_models: bool,
     diag_module: w::ShaderModule,
+    custom_diag_modules: std::collections::BTreeMap<u32, w::ShaderModule>,
     present_module: w::ShaderModule,
     filter_buf: Buffer,
     present_buf: Buffer,
@@ -267,7 +284,6 @@ impl LiveInspector {
         let has_models = r.program.visuals.is_some();
         let mut forward = super::super::graphics::forward(
             r.program.graph.spec.as_ref(),
-            Some(&r.program.custom),
             r.program.detail,
             r.program.signals.feedback,
             r.program.rtt,
@@ -275,16 +291,20 @@ impl LiveInspector {
         if r.program.signals.deformation {
             forward = world::extension_gpu::deformation::link(forward);
         }
+        let diag = include_str!("../shaders/diagnostic_live.wgsl");
         let diag_module = shader(
             d,
             "live diagnostic raster",
-            &[
-                forward.as_str(),
-                include_str!("../shaders/diagnostic_live.wgsl"),
-            ]
-            .join("\n"),
+            &[forward.as_str(), diag].join("\n"),
             true,
         );
+        let mut custom_diag_modules = std::collections::BTreeMap::new();
+        for (master_id, active) in r.program.custom.active_iter() {
+            let src = format!("{}\n{diag}", active.compiled.apply_to_main(&forward));
+            let disable_deriv = active.programs.has_surface || active.programs.has_mask;
+            let linked = crate::gpu::shader_source::link_custom(&src, true, disable_deriv);
+            custom_diag_modules.insert(master_id, module(d, "live diagnostic custom", linked));
+        }
         let present_module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("live diagnostic present"),
             source: w::ShaderSource::Wgsl(
@@ -320,9 +340,11 @@ impl LiveInspector {
             surface_format: r.config.format,
             detail: r.program.detail,
             rtt: r.program.rtt,
-            custom_fingerprint: r.program.custom.fingerprint,
+            custom_generation: r.program.custom.generation(),
+            terrain_master: r.steady.custom_materials.terrain_master_id,
             has_models,
             diag_module,
+            custom_diag_modules,
             present_module,
             filter_buf,
             present_buf,
@@ -367,8 +389,14 @@ impl LiveInspector {
     }
     /// The pipelines of one geometry pass.
     fn stage(&self, d: &Device, fragment: &'static str, format: Format, depth: bool) -> impl Fn() -> LiveStagePipelines + 'static {
-        let (d, module, models) = (d.clone(), self.diag_module.clone(), self.has_models);
-        move || LiveStagePipelines::new(&d, &module, fragment, format, depth, models)
+        let (d, module, custom_modules, terrain_master, models) = (
+            d.clone(),
+            self.diag_module.clone(),
+            self.custom_diag_modules.clone(),
+            self.terrain_master,
+            self.has_models,
+        );
+        move || LiveStagePipelines::new(&d, &module, &custom_modules, terrain_master, fragment, format, depth, models)
     }
 
     pub(crate) fn invalidate_geometry(&mut self) {
@@ -383,9 +411,11 @@ impl LiveInspector {
         kind: u8, // 0=sight, 1=shade, 2=wire, 3=cost
         extra: Option<(u32, &Buffer)>,
         cost_buf: Option<&Buffer>,
+        custom_usage: Option<world::materials::MasterBindingUsage>,
     ) -> BindGroup {
         let s = &r.steady;
         let p = &r.program;
+        let is_visual = extra.is_some();
         let mut list = vec![
             buf(0, &self.frame_buf),
             sample(9, &p.tile),
@@ -425,7 +455,9 @@ impl LiveInspector {
                     sample(34, &p.shadow_filter),
                     sample(23, &p.tile),
                 ]);
-                if p.custom.surface_needs_params() || p.custom.mask_needs_params() {
+                if let Some(bu) = custom_usage
+                    && (bu.surface_uses_params || bu.mask_uses_params || (is_visual && bu.vertex_uses_params))
+                {
                     list.push(buf(16, &s.custom_materials.buffer));
                 }
                 if p.rtt {
@@ -437,19 +469,23 @@ impl LiveInspector {
                 if let Some(storage) = cost_buf {
                     list.push(buf(25, storage));
                 }
-                if p.custom.mask_needs_orm() {
-                    list.push(tex(11, &s.materials.maps[1]));
-                }
-                if p.custom.mask_needs_params() {
-                    list.push(buf(16, &s.custom_materials.buffer));
+                if let Some(bu) = custom_usage {
+                    if bu.mask_uses_orm {
+                        list.push(tex(11, &s.materials.maps[1]));
+                    }
+                    if bu.mask_uses_params || (is_visual && bu.vertex_uses_params) {
+                        list.push(buf(16, &s.custom_materials.buffer));
+                    }
                 }
             }
             _ => {
-                if p.custom.mask_needs_orm() {
-                    list.push(tex(11, &s.materials.maps[1]));
-                }
-                if p.custom.mask_needs_params() {
-                    list.push(buf(16, &s.custom_materials.buffer));
+                if let Some(bu) = custom_usage {
+                    if bu.mask_uses_orm {
+                        list.push(tex(11, &s.materials.maps[1]));
+                    }
+                    if bu.mask_uses_params || (is_visual && bu.vertex_uses_params) {
+                        list.push(buf(16, &s.custom_materials.buffer));
+                    }
                 }
             }
         }
@@ -467,10 +503,30 @@ impl LiveInspector {
         cost_buf: Option<&Buffer>,
     ) {
         let geo = &r.steady.world;
-        let fixed_bg = self.bind_stage(r, &pipes.scenery, kind, None, cost_buf);
-        let models_bg = pipes.models.as_ref().zip(geo.visuals.as_ref()).map(|(p, v)| {
-            self.bind_stage(r, p, kind, Some((14, &v.joints)), cost_buf)
+        let fixed_bg = self.bind_stage(r, &pipes.scenery, kind, None, cost_buf, None);
+        let custom_fixed = pipes.custom_scenery.as_ref().and_then(|(tid, pipe)| {
+            let bu = r.program.custom.get(*tid)?.programs.bindings;
+            Some((pipe, self.bind_stage(r, pipe, kind, None, cost_buf, Some(bu))))
         });
+        let models_bg = pipes.models.as_ref().zip(geo.visuals.as_ref()).map(|(p, v)| {
+            self.bind_stage(r, p, kind, Some((14, &v.joints)), cost_buf, None)
+        });
+        let mut custom_model_bgs = std::collections::BTreeMap::new();
+        if let Some(v) = geo.visuals.as_ref() {
+            for (&master_id, pipe) in &pipes.custom_models {
+                if let Some(active) = r.program.custom.get(master_id) {
+                    let bg = self.bind_stage(
+                        r,
+                        pipe,
+                        kind,
+                        Some((14, &v.joints)),
+                        cost_buf,
+                        Some(active.programs.bindings),
+                    );
+                    custom_model_bgs.insert(master_id, bg);
+                }
+            }
+        }
 
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("live inspector geometry"),
@@ -478,23 +534,59 @@ impl LiveInspector {
             depth_stencil_attachment: with_depth.then(|| z_attach_scene(&self.depth.view)).flatten(),
             ..Default::default()
         });
-        pass.set_pipeline(&pipes.scenery);
-        pass.set_bind_group(0, &fixed_bg, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
         pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
         pass.set_index_buffer(geo.sorted.slice(..), w::IndexFormat::Uint32);
-        pass.draw_indexed_indirect(&geo.commands, 0);
-        geo.instances.draw(&mut pass, &geo.source, false);
+        if let Some((pipe, bg)) = custom_fixed.as_ref() {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw_indexed_indirect(&geo.commands, 0);
+            if geo.instances.count > 0 {
+                pass.set_pipeline(&pipes.scenery);
+                pass.set_bind_group(0, &fixed_bg, &[]);
+                geo.instances.draw(&mut pass, &geo.source, false);
+            }
+        } else {
+            pass.set_pipeline(&pipes.scenery);
+            pass.set_bind_group(0, &fixed_bg, &[]);
+            pass.draw_indexed_indirect(&geo.commands, 0);
+            geo.instances.draw(&mut pass, &geo.source, false);
+        }
         if let Some(((prog, bg), v)) = pipes
             .models
             .as_ref()
             .zip(models_bg.as_ref())
             .zip(geo.visuals.as_ref())
         {
-            pass.set_pipeline(prog);
-            pass.set_bind_group(0, bg, &[]);
-            v.draw(&mut pass, false, false);
-            v.draw(&mut pass, false, true);
+            if let Some(c) = &v.cuts {
+                pass.set_pipeline(prog);
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_vertex_buffer(0, v.vertices.slice(..));
+                c.draw(&mut pass, &v.instance_ids, 4, None);
+            }
+            v.bind_model_buffers(&mut pass, true);
+            let mut active_master: Option<u32> = None;
+            for (indices, copies, master) in v.submitted_with_masters() {
+                let eff = if master != 0
+                    && pipes.custom_models.contains_key(&master)
+                    && custom_model_bgs.contains_key(&master)
+                {
+                    master
+                } else {
+                    0
+                };
+                if active_master != Some(eff) {
+                    if eff == 0 {
+                        pass.set_pipeline(prog);
+                        pass.set_bind_group(0, bg, &[]);
+                    } else {
+                        pass.set_pipeline(&pipes.custom_models[&eff]);
+                        pass.set_bind_group(0, &custom_model_bgs[&eff], &[]);
+                    }
+                    active_master = Some(eff);
+                }
+                pass.draw_indexed(indices, 0, copies);
+            }
         }
     }
 
@@ -596,12 +688,28 @@ impl LiveInspector {
     fn draw_wireframe(&self, e: &mut w::CommandEncoder, r: &Renderer, wire_pipes: &LiveStagePipelines) {
         let Some(cache) = &self.wire_cache else { return };
         let geo = &r.steady.world;
-        let fixed_bg = self.bind_stage(r, &wire_pipes.scenery, 2, None, None);
+        let fixed_bg = self.bind_stage(r, &wire_pipes.scenery, 2, None, None, None);
         let models_bg = wire_pipes
             .models
             .as_ref()
             .zip(geo.visuals.as_ref())
-            .map(|(p, v)| self.bind_stage(r, p, 2, Some((14, &v.joints)), None));
+            .map(|(p, v)| self.bind_stage(r, p, 2, Some((14, &v.joints)), None, None));
+        let mut custom_model_bgs = std::collections::BTreeMap::new();
+        if let Some(v) = geo.visuals.as_ref() {
+            for (&master_id, pipe) in &wire_pipes.custom_models {
+                if let Some(active) = r.program.custom.get(master_id) {
+                    let bg = self.bind_stage(
+                        r,
+                        pipe,
+                        2,
+                        Some((14, &v.joints)),
+                        None,
+                        Some(active.programs.bindings),
+                    );
+                    custom_model_bgs.insert(master_id, bg);
+                }
+            }
+        }
 
         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("live inspector wireframe"),
@@ -632,13 +740,30 @@ impl LiveInspector {
             .zip(geo.visuals.as_ref())
             .zip(cache.models_edges.as_ref())
         {
-            pass.set_pipeline(prog);
-            pass.set_bind_group(0, bg, &[]);
             pass.set_vertex_buffer(0, v.vertices.slice(..));
             pass.set_vertex_buffer(1, v.instance_ids.slice(..));
             pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
-            for (span, copies) in v.submitted() {
+            let mut active_master: Option<u32> = None;
+            for (span, copies, master) in v.submitted_with_masters() {
                 if !span.is_empty() && !copies.is_empty() {
+                    let eff = if master != 0
+                        && wire_pipes.custom_models.contains_key(&master)
+                        && custom_model_bgs.contains_key(&master)
+                    {
+                        master
+                    } else {
+                        0
+                    };
+                    if active_master != Some(eff) {
+                        if eff == 0 {
+                            pass.set_pipeline(prog);
+                            pass.set_bind_group(0, bg, &[]);
+                        } else {
+                            pass.set_pipeline(&wire_pipes.custom_models[&eff]);
+                            pass.set_bind_group(0, &custom_model_bgs[&eff], &[]);
+                        }
+                        active_master = Some(eff);
+                    }
                     pass.draw_indexed(span.start * 2..span.end * 2, 0, copies);
                 }
             }
@@ -780,7 +905,8 @@ impl Renderer {
             l.surface_format != self.config.format
                 || l.detail != self.program.detail
                 || l.rtt != self.program.rtt
-                || l.custom_fingerprint != self.program.custom.fingerprint
+                || l.custom_generation != self.program.custom.generation()
+                || l.terrain_master != self.steady.custom_materials.terrain_master_id
                 || l.has_models != self.program.visuals.is_some()
         });
         if rebuild {

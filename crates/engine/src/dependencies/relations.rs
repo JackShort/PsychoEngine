@@ -157,6 +157,11 @@ impl Graph {
             );
             self.edge(&key, &file(&format!("material-functions/{id}.json")), "material function source");
             self.edge(&key, &shader, "WGSL helper body");
+            for callee in crate::materials::scan_wgsl_calls(&func.body) {
+                if callee != *id && p.material_functions.contains_key(&callee) {
+                    self.edge(&key, &format!("material-function:{callee}"), "calls material function");
+                }
+            }
         }
         for (id, mat) in &p.materials {
             let key = format!("material:{id}");
@@ -164,7 +169,13 @@ impl Graph {
                 key.clone(),
                 "material",
                 &fingerprint(mat),
-                json!({"blend": mat.blend, "programmable": mat.is_programmable(), "params": mat.params.len()}),
+                json!({
+                    "blend": mat.blend,
+                    "programmable": mat.is_programmable(),
+                    "hasVertex": mat.has_vertex(),
+                    "maxDisplacementMeters": mat.max_displacement_m,
+                    "params": mat.params.len(),
+                }),
             );
             self.edge("scene", &key, "project material");
             self.edge(&key, &file(&format!("materials/{id}.json")), "material definition");
@@ -176,7 +187,11 @@ impl Graph {
                     self.edge(&key, &asset(&surf), "material surface texture");
                 }
             }
-            for (reason, src) in [("surface shader", &mat.surface), ("mask shader", &mat.mask)] {
+            for (reason, call_reason, src) in [
+                ("surface shader", "surface shader calls material function", &mat.surface),
+                ("mask shader", "mask shader calls material function", &mat.mask),
+                ("vertex shader", "vertex shader calls material function", &mat.vertex),
+            ] {
                 if let Some(code) = src {
                     let shader = format!("wgsl:{}", digest(code.as_bytes()));
                     self.node(
@@ -186,6 +201,11 @@ impl Graph {
                         json!({"bytes": code.len()}),
                     );
                     self.edge(&key, &shader, reason);
+                    for fn_name in crate::materials::scan_wgsl_calls(code) {
+                        if p.material_functions.contains_key(&fn_name) {
+                            self.edge(&key, &format!("material-function:{fn_name}"), call_reason);
+                        }
+                    }
                 }
             }
         }
@@ -195,7 +215,11 @@ impl Graph {
                 key.clone(),
                 "materialInstance",
                 &fingerprint(inst),
-                json!({"parent": inst.parent, "overrides": inst.params.len()}),
+                json!({
+                    "parent": inst.parent,
+                    "overrides": inst.params.len(),
+                    "maxDisplacementMeters": inst.max_displacement_m,
+                }),
             );
             self.edge("scene", &key, "project material instance");
             self.edge(&key, &file(&format!("material-instances/{id}.json")), "material instance definition");
@@ -442,5 +466,120 @@ impl Graph {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Graph;
+    use crate::project;
+    use world::materials::{FnParam, MaterialAsset, MaterialFunction, WgslType};
+
+    #[test]
+    fn vertex_shader_and_vertex_only_material_function_edges_are_indexed() {
+        let mut p = project::template("blank").unwrap();
+        p.material_functions.insert(
+            "leaf_wave_core".into(),
+            MaterialFunction {
+                params: vec![FnParam {
+                    name: "t".into(),
+                    ty: WgslType::F32,
+                }],
+                returns: WgslType::F32,
+                body: "return sin(t);".into(),
+                description: None,
+            },
+        );
+        p.material_functions.insert(
+            "vertex_only_sway".into(),
+            MaterialFunction {
+                params: vec![FnParam {
+                    name: "x".into(),
+                    ty: WgslType::F32,
+                }],
+                returns: WgslType::F32,
+                body: "return leaf_wave_core(x * 2.0) * 0.25;".into(),
+                description: None,
+            },
+        );
+        p.material_functions.insert(
+            "unreferenced_helper".into(),
+            MaterialFunction {
+                params: vec![],
+                returns: WgslType::F32,
+                body: "return 1.0;".into(),
+                description: None,
+            },
+        );
+        p.materials.insert(
+            "wpo_banner".into(),
+            MaterialAsset {
+                max_displacement_m: Some(0.5),
+                // Intentionally leave `functions` empty to verify WGSL `vertex` body scanning
+                // catches the dependency even on direct call, and ignores commented calls.
+                vertex: Some(
+                    "// unreferenced_helper()\n/* unreferenced_helper() */\nvar o = oe_vertex(v);\no.offset = vec3f(0.0, vertex_only_sway(v.seconds), 0.0);\nreturn o;"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        );
+
+        let g = Graph::project(&p).unwrap();
+
+        // 1. material:wpo_banner has a `vertex shader` wgsl edge and hasVertex metadata.
+        assert_eq!(g.nodes["material:wpo_banner"]["hasVertex"], true);
+        assert_eq!(g.nodes["material:wpo_banner"]["maxDisplacementMeters"], 0.5);
+        let banner_inputs = &g.inputs["material:wpo_banner"];
+        assert!(
+            banner_inputs.iter().any(|(target, reason)| {
+                target.starts_with("wgsl:") && reason == "vertex shader"
+            }),
+            "missing vertex shader wgsl edge: {banner_inputs:?}"
+        );
+        assert!(
+            banner_inputs.iter().any(|(target, reason)| {
+                target == "material-function:vertex_only_sway"
+                    && reason == "vertex shader calls material function"
+            }),
+            "missing vertex-only function call edge: {banner_inputs:?}"
+        );
+
+        // 2. Walking users of `vertex_only_sway` finds `material:wpo_banner`.
+        let direct_users = g.walk("material-function:vertex_only_sway", true, 8).unwrap();
+        assert!(
+            direct_users
+                .iter()
+                .any(|row| row["id"] == "material:wpo_banner"),
+            "walk users of vertex_only_sway missed material:wpo_banner: {direct_users:?}"
+        );
+
+        // 3. Walking users of `leaf_wave_core` transitively finds both `vertex_only_sway` and `wpo_banner`.
+        let transitive_users = g.walk("material-function:leaf_wave_core", true, 8).unwrap();
+        let ids: Vec<&str> = transitive_users
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"material-function:vertex_only_sway"), "{ids:?}");
+        assert!(ids.contains(&"material:wpo_banner"), "{ids:?}");
+
+        // 4. Commented-out `unreferenced_helper()` does NOT create a spurious user edge.
+        let unused_users = g.walk("material-function:unreferenced_helper", true, 8).unwrap();
+        assert!(
+            !unused_users
+                .iter()
+                .any(|row| row["id"] == "material:wpo_banner"),
+            "commented-out call must not create edge: {unused_users:?}"
+        );
+
+        // 5. `materials::users_of` also catches vertex-only and transitive function usage.
+        assert!(
+            crate::materials::users_of(&p, "vertex_only_sway", "function")
+                .contains(&"material:wpo_banner".to_string())
+        );
+        assert!(
+            crate::materials::users_of(&p, "leaf_wave_core", "function")
+                .contains(&"materialFunction:vertex_only_sway".to_string())
+        );
     }
 }

@@ -6,11 +6,62 @@ use super::{MaterialAsset, MaterialFunction, ParamKind, ParamSpec, ParamValue, v
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Historical Phase 1 custom-material count constant (no longer enforced as a hard
+/// project limit since Phase 2 compiles each programmable Master Material individually).
 pub const MAX_CUSTOM_MATERIALS: usize = 64;
 pub const MAX_MATERIAL_PARAMS_VEC4: usize = 2048; // 32 KiB uniform buffer
 pub const MAX_MATERIAL_FUNCTIONS: usize = 128;
 pub const MAX_REPEAT_ITERATIONS: u32 = 64;
 pub const MATERIAL_STDLIB_WGSL: &str = include_str!("stdlib.wgsl");
+
+/// Static GPU resource bindings referenced by a single compiled Master Material.
+/// Used by `crates/render` to construct exact per-pass bind groups under
+/// `wgpu` auto-layout (`layout: None`) — including zero-param masters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MasterBindingUsage {
+    /// True when the vertex stage (`visual`, `visual_depth`, `model_shadow`) references `oe_mat_params` (`@binding(16)`).
+    pub vertex_uses_params: bool,
+    /// True when the fragment `surface` entry point references `oe_mat_params` (`@binding(16)`).
+    pub surface_uses_params: bool,
+    /// True when `coverage_test` / `visual_cutout` mask dispatch references `oe_mat_params` (`@binding(16)`).
+    pub mask_uses_params: bool,
+    /// True when `coverage_test` / `visual_cutout` mask dispatch references `materials_orm` (`@binding(11)`) via `oe_sample` / `oe_triplanar`.
+    pub mask_uses_orm: bool,
+}
+
+/// Self-contained per-Master WGSL shader specialization emitted by `compile_master_shader`.
+/// Contains zero `switch` statements and zero numeric `_{idx}` suffixes so pipelines can
+/// be cached and shared strictly by `fingerprint`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompiledMasterShader {
+    pub master_id: String,
+    pub fingerprint: [u8; 32],
+    pub has_surface: bool,
+    pub has_mask: bool,
+    pub has_vertex: bool,
+    pub bindings: MasterBindingUsage,
+    pub decls: String,
+    pub surface_dispatch: String,
+    pub mask_dispatch: String,
+    pub shadow_mask_dispatch: String,
+    pub vertex_visual_dispatch: String,
+    pub vertex_depth_dispatch: String,
+    pub vertex_shadow_dispatch: String,
+}
+
+impl CompiledMasterShader {
+    /// Injects all 7 custom-material WGSL markers into `main_wgsl`.
+    pub fn apply_to_main(&self, main_wgsl: &str) -> String {
+        main_wgsl
+            .replace("/*OE_CUSTOM_MATERIAL_DECLS*/", &self.decls)
+            .replace("/*OE_CUSTOM_MATERIAL_SURFACE*/", &self.surface_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_MASK*/", &self.mask_dispatch)
+            .replace("/*OE_CUSTOM_SHADOW_MASK*/", &self.shadow_mask_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", &self.vertex_visual_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
+    }
+}
 
 const UNBOUND_SURFACE_SLOT: u32 = 248;
 const MAX_REPEAT_NESTING: usize = 2;
@@ -161,7 +212,7 @@ pub fn master_indices(project: &crate::Project) -> BTreeMap<String, u32> {
 }
 
 /// Returns `true` when at least one `MaterialAsset` in `project.materials`
-/// defines a custom WGSL `surface` or `mask` hook.
+/// defines a custom WGSL `surface`, `mask`, or `vertex` hook.
 pub fn has_programmable_materials(project: &crate::Project) -> bool {
     project.materials.values().any(MaterialAsset::is_programmable)
 }
@@ -335,19 +386,24 @@ fn lane_swizzle(lane: u32, width: usize) -> &'static str {
     }
 }
 
-fn emit_params_struct(idx: u32, layout: &ParamLayout, with_unpacker: bool) -> String {
+fn emit_params_struct_named(
+    struct_name: &str,
+    unpacker_name: &str,
+    layout: &ParamLayout,
+    with_unpacker: bool,
+) -> String {
     let mut out = String::new();
     if layout.entries.is_empty() {
-        out.push_str(&format!("struct OEParams_{idx} {{ _unused: u32 }}\n"));
+        out.push_str(&format!("struct {struct_name} {{ _unused: u32 }}\n"));
         if with_unpacker {
             out.push_str(&format!(
-                "fn oe_unpack_params_{idx}(base: u32) -> OEParams_{idx} {{\n    let _b = base;\n    return OEParams_{idx}(0u);\n}}\n"
+                "fn {unpacker_name}(base: u32) -> {struct_name} {{\n    let _b = base;\n    return {struct_name}(0u);\n}}\n"
             ));
         }
         return out;
     }
 
-    out.push_str(&format!("struct OEParams_{idx} {{\n"));
+    out.push_str(&format!("struct {struct_name} {{\n"));
     for slot in &layout.entries {
         out.push_str(&format!(
             "    {}: {},\n",
@@ -360,14 +416,14 @@ fn emit_params_struct(idx: u32, layout: &ParamLayout, with_unpacker: bool) -> St
     if with_unpacker {
         let last_idx = (MAX_MATERIAL_PARAMS_VEC4 - 1) as u32;
         out.push_str(&format!(
-            "fn oe_unpack_params_{idx}(base: u32) -> OEParams_{idx} {{\n"
+            "fn {unpacker_name}(base: u32) -> {struct_name} {{\n"
         ));
         for row in 0..layout.vec4_count {
             out.push_str(&format!(
                 "    let oe_r{row} = oe_mat_params.data[min(base + {row}u, {last_idx}u)];\n"
             ));
         }
-        out.push_str(&format!("    return OEParams_{idx}(\n"));
+        out.push_str(&format!("    return {struct_name}(\n"));
         for slot in &layout.entries {
             let r = slot.vec4_index;
             let expr = match slot.kind {
@@ -386,6 +442,15 @@ fn emit_params_struct(idx: u32, layout: &ParamLayout, with_unpacker: bool) -> St
         out.push_str("    );\n}\n");
     }
     out
+}
+
+fn emit_params_struct(idx: u32, layout: &ParamLayout, with_unpacker: bool) -> String {
+    emit_params_struct_named(
+        &format!("OEParams_{idx}"),
+        &format!("oe_unpack_params_{idx}"),
+        layout,
+        with_unpacker,
+    )
 }
 
 fn emit_function_wgsl(name: &str, func: &MaterialFunction, expanded_body: &str) -> String {
@@ -520,8 +585,454 @@ fn topo_sort_functions<'a>(
     Ok(order)
 }
 
+/// Computes a deterministic BLAKE3 shader fingerprint for a single programmable
+/// `MaterialAsset` and its transitive `MaterialFunction` closure.
+///
+/// Returns `None` when `!mat.is_programmable()`. Excludes numeric master indices,
+/// `blend`, `cutoff`, `two_sided`, `unlit`, `max_displacement_m`, `base_surface`,
+/// `description`, parameter default values, `MaterialInstance`s, and unrelated
+/// materials or functions.
+pub fn master_shader_fingerprint_parts(
+    mat: &MaterialAsset,
+    all_fns: &BTreeMap<String, MaterialFunction>,
+) -> Option<[u8; 32]> {
+    if !mat.is_programmable() {
+        return None;
+    }
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"oe-master-shader-v2");
+
+    // 1. Transitive MaterialFunction closure of `mat.functions` in deterministic topo order.
+    let roots: BTreeSet<&str> = mat.functions.iter().map(String::as_str).collect();
+    let fn_order: Vec<&str> = topo_sort_functions(roots.iter().copied(), all_fns, None)
+        .unwrap_or_else(|_| roots.into_iter().collect());
+    h.update(&(fn_order.len() as u32).to_le_bytes());
+    for fn_name in fn_order {
+        h.update(b"fn:");
+        h.update(&(fn_name.len() as u32).to_le_bytes());
+        h.update(fn_name.as_bytes());
+        if let Some(func) = all_fns.get(fn_name) {
+            h.update(&[1u8]);
+            h.update(&(func.params.len() as u32).to_le_bytes());
+            for p in &func.params {
+                h.update(&(p.name.len() as u32).to_le_bytes());
+                h.update(p.name.as_bytes());
+                h.update(p.ty.wgsl().as_bytes());
+                h.update(b";");
+            }
+            h.update(func.returns.wgsl().as_bytes());
+            h.update(&(func.body.len() as u32).to_le_bytes());
+            h.update(func.body.as_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+    }
+
+    // 2. Deterministic parameter packing layout (excluding default values & descriptions).
+    let layout = layout_params(&mat.params);
+    h.update(&layout.vec4_count.to_le_bytes());
+    h.update(&(layout.entries.len() as u32).to_le_bytes());
+    for slot in &layout.entries {
+        h.update(&(slot.name.len() as u32).to_le_bytes());
+        h.update(slot.name.as_bytes());
+        let kind_tag: u8 = match slot.kind {
+            ParamKind::Scalar => 1,
+            ParamKind::Vec2 => 2,
+            ParamKind::Vec3 => 3,
+            ParamKind::Vec4 => 4,
+            ParamKind::Color => 5,
+            ParamKind::Surface => 6,
+        };
+        h.update(&[kind_tag]);
+        h.update(&slot.vec4_index.to_le_bytes());
+        h.update(&slot.lane.to_le_bytes());
+        h.update(&(slot.kind.lane_width() as u32).to_le_bytes());
+    }
+
+    // 3. Authored WGSL hooks (`surface`, `mask`, `vertex`).
+    for (tag, hook) in [
+        (b"surface:" as &[u8], &mat.surface),
+        (b"mask:", &mat.mask),
+        (b"vertex:", &mat.vertex),
+    ] {
+        h.update(tag);
+        if let Some(src) = hook {
+            h.update(&[1u8]);
+            h.update(&(src.len() as u32).to_le_bytes());
+            h.update(src.as_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+    }
+
+    Some(*h.finalize().as_bytes())
+}
+
+/// Computes the per-Master BLAKE3 shader fingerprint for `master_id` in `project`.
+/// Returns `None` if `master_id` is absent or not programmable.
+pub fn master_shader_fingerprint(project: &crate::Project, master_id: &str) -> Option<[u8; 32]> {
+    let mat = project.materials.get(master_id)?;
+    master_shader_fingerprint_parts(mat, &project.material_functions)
+}
+
+const VERTEX_VISUAL_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(o.p, shape.point, disp_n, o.uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        let _oe_wpo_out = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params);
+        var _oe_wpo_off = _oe_wpo_out.offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        o.p += _oe_wpo_off;
+        o.pos = f.clip * vec4f(o.p, 1.0);
+        if dot(_oe_wpo_out.normal_world, _oe_wpo_out.normal_world) > 1e-6 {
+            o.n = normalize(_oe_wpo_out.normal_world);
+        }
+        let _oe_wpo_old_in = VertexInput(old_p, shape.previous, old_disp_n, o.uv, v.color, old[3].xyz, f.view.w, f.weather.x, index);
+        let _oe_wpo_old_out = oe_custom_vertex(_oe_wpo_old_in, _oe_wpo_params);
+        var _oe_wpo_old_off = _oe_wpo_old_out.offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_old_len = length(_oe_wpo_old_off);
+            if _oe_wpo_old_len > _oe_wpo_max { _oe_wpo_old_off *= _oe_wpo_max / _oe_wpo_old_len; }
+        }
+        o.old = f.previous * vec4f(old_p + _oe_wpo_old_off, 1.0);
+    }"#;
+
+const VERTEX_DEPTH_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(p, point, disp_n, _oe_wpo_uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        p += _oe_wpo_off;
+    }"#;
+
+const VERTEX_SHADOW_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u) != 0u {
+        let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
+        let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
+        let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
+        let _oe_wpo_in = VertexInput(swayed, shape.point, disp_n, _oe_wpo_uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
+        if _oe_wpo_max > 0.0 {
+            let _oe_wpo_len = length(_oe_wpo_off);
+            if _oe_wpo_len > _oe_wpo_max { _oe_wpo_off *= _oe_wpo_max / _oe_wpo_len; }
+        }
+        swayed += _oe_wpo_off;
+    }"#;
+
+/// Compiles a single programmable Master Material (`master_id`) into lean,
+/// switch-free, unnumbered WGSL injections and exact `MasterBindingUsage`.
+pub fn compile_master_shader(
+    project: &crate::Project,
+    master_id: &str,
+) -> crate::Result<CompiledMasterShader> {
+    let mat = project
+        .materials
+        .get(master_id)
+        .ok_or_else(|| format!("unknown material {master_id:?}"))?;
+    if !mat.is_programmable() {
+        return Err(format!("material {master_id:?} is not programmable"));
+    }
+
+    for fn_name in &mat.functions {
+        if !project.material_functions.contains_key(fn_name) {
+            return Err(format!(
+                "material {master_id:?}: references unknown materialFunction {fn_name:?}"
+            ));
+        }
+    }
+
+    let fingerprint = master_shader_fingerprint_parts(mat, &project.material_functions)
+        .ok_or_else(|| format!("material {master_id:?} is not programmable"))?;
+
+    let has_surface = mat.surface.is_some();
+    let has_mask = mat.mask.is_some();
+    let has_vertex = mat.vertex.is_some();
+    let has_fragment = mat.has_fragment();
+
+    let expanded_surface = mat.surface.as_deref().map(expand_repeats).transpose()?;
+    let expanded_mask = mat.mask.as_deref().map(expand_repeats).transpose()?;
+    let expanded_vertex = mat.vertex.as_deref().map(expand_repeats).transpose()?;
+
+    // Determine transitive MaterialFunction closure in deterministic topo order.
+    // Vertex-only masters emit only vertex-reachable functions so fragment-only
+    // helpers are never pulled into a lean shader without `MAIN_SAMPLE_WGSL`.
+    let declared_roots: BTreeSet<&str> = mat.functions.iter().map(String::as_str).collect();
+    let fn_order: Vec<&str> = if has_fragment {
+        topo_sort_functions(
+            declared_roots.iter().copied(),
+            &project.material_functions,
+            None,
+        )?
+    } else if let Some(vsrc) = expanded_vertex.as_deref() {
+        let vtokens = scan_ident_tokens(vsrc);
+        let vroots = declared_roots
+            .iter()
+            .copied()
+            .filter(|name| vtokens.contains(*name));
+        topo_sort_functions(vroots, &project.material_functions, None)?
+    } else {
+        Vec::new()
+    };
+
+    let layout = layout_params(&mat.params);
+
+    // 1. Build /*OE_CUSTOM_MATERIAL_DECLS*/
+    let mut decls = String::new();
+    decls.push_str(&format!(
+        "struct OEMaterialParamTable {{ data: array<vec4f, {MAX_MATERIAL_PARAMS_VEC4}> }}\n"
+    ));
+    decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
+    decls.push_str(MATERIAL_STDLIB_WGSL);
+    decls.push('\n');
+    if has_fragment {
+        decls.push_str(MAIN_SAMPLE_WGSL);
+        decls.push_str(FRAGMENT_BUMP_AND_TRIPLANAR_WGSL);
+    }
+
+    for &fn_name in &fn_order {
+        let func = project
+            .material_functions
+            .get(fn_name)
+            .ok_or_else(|| format!("unknown materialFunction {fn_name:?}"))?;
+        let expanded = expand_repeats(&func.body)?;
+        decls.push_str(&emit_function_wgsl(fn_name, func, &expanded));
+    }
+
+    decls.push_str(&emit_params_struct_named(
+        "OEParams",
+        "oe_unpack_params",
+        &layout,
+        true,
+    ));
+
+    if let Some(expanded) = &expanded_surface {
+        decls.push_str(&format!(
+            "fn oe_custom_surface(p: MaterialInput, params: OEParams) -> MaterialOutput {{\n{expanded}\n}}\n"
+        ));
+    }
+    if let Some(expanded) = &expanded_mask {
+        decls.push_str(&format!(
+            "fn oe_custom_mask(p: MaterialInput, params: OEParams) -> f32 {{\n{expanded}\n}}\n"
+        ));
+    }
+    if let Some(expanded) = &expanded_vertex {
+        decls.push_str(&format!(
+            "fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput {{\n{expanded}\n}}\n"
+        ));
+    }
+
+    // 2. Build /*OE_CUSTOM_MATERIAL_SURFACE*/ (zero switch, direct call)
+    let surface_dispatch = if has_surface {
+        r#"    var oe_cm_id = v.custom_mat.x;
+    var oe_cm_base = v.custom_mat.y;
+    var oe_cm_flags = v.custom_mat.z;
+    if oe_cm_id == 0u && kind == 1u {
+        let oe_cm_hdr = oe_mat_params.data[0];
+        oe_cm_id = bitcast<u32>(oe_cm_hdr.x);
+        oe_cm_base = bitcast<u32>(oe_cm_hdr.y);
+        oe_cm_flags = bitcast<u32>(oe_cm_hdr.z);
+    }
+    if oe_cm_id != 0u {
+        let oe_cm_in = MaterialInput(
+            base,
+            n,
+            normalize(v.n + vec3f(1e-15)),
+            v.p,
+            uv,
+            V,
+            rough,
+            metal,
+            ao,
+            veil,
+            f.eye.w,
+            wetness,
+            v.albedo,
+        );
+        let oe_cm_out = oe_custom_surface(oe_cm_in, oe_unpack_params(oe_cm_base));
+        base = clamp(oe_cm_out.base, vec3f(0.0), vec3f(1.0));
+        rough = clamp(oe_cm_out.roughness, 0.04, 1.0);
+        metal = sat(oe_cm_out.metallic);
+        ao = sat(oe_cm_out.ao);
+        custom_emission += clamp(oe_cm_out.emission, vec3f(0.0), vec3f(64.0));
+        custom_alpha = sat(oe_cm_out.opacity);
+        if dot(oe_cm_out.normal_world, oe_cm_out.normal_world) > 1e-6 {
+            n = normalize(oe_cm_out.normal_world);
+        } else {
+            let oe_cm_nt = normalize(oe_cm_out.normal_tangent + vec3f(0.0, 0.0, 1e-6));
+            if dot(oe_cm_nt.xy, oe_cm_nt.xy) > 1e-8 {
+                n = cotangent(n, clamp(oe_cm_nt.xy, vec2f(-0.99), vec2f(0.99)), dx, dy, ds, dt);
+            }
+        }
+        if oe_cm_out.coat_weight >= 0.0 {
+            custom_coat.x = sat(oe_cm_out.coat_weight);
+        }
+        if oe_cm_out.coat_roughness >= 0.0 {
+            custom_coat.y = sat(oe_cm_out.coat_roughness);
+        }
+        if oe_cm_out.sheen_weight >= 0.0 {
+            custom_sheen.x = sat(oe_cm_out.sheen_weight);
+        }
+        if oe_cm_out.sheen_roughness >= 0.0 {
+            custom_sheen.y = sat(oe_cm_out.sheen_roughness);
+        }
+        if (oe_cm_flags & 4u) != 0u {
+            custom_emission += base;
+            base = vec3f(0.0);
+            rough = 1.0;
+            metal = 0.0;
+        }
+        if (oe_cm_flags & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
+    }"#
+        .to_string()
+    } else {
+        r#"    if v.custom_mat.x != 0u && (v.custom_mat.z & 1u) != 0u {
+        n = select(n, -n, dot(n, V) < 0.0);
+    }"#
+        .to_string()
+    };
+
+    // 3. Build /*OE_CUSTOM_MATERIAL_MASK*/ and /*OE_CUSTOM_SHADOW_MASK*/
+    let (mask_dispatch, shadow_mask_dispatch) = if has_mask || has_surface {
+        let mask_call = if has_mask {
+            "oe_custom_mask(oe_cm_in, oe_unpack_params(v.custom_mat.y))"
+        } else {
+            "oe_custom_surface(oe_cm_in, oe_unpack_params(v.custom_mat.y)).opacity"
+        };
+        let mask_d = format!(
+            r#"       if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {{
+           let oe_cm_gn = normalize(v.n + vec3f(1e-15));
+           let oe_cm_v = normalize(f.eye.xyz - v.p + vec3f(1e-15));
+           let oe_cm_in = MaterialInput(
+               v.albedo.rgb,
+               oe_cm_gn,
+               oe_cm_gn,
+               v.p,
+               v.uv,
+               oe_cm_v,
+               1.0 - f32(v.props.x & 255u) / 255.0,
+               f32(v.props.y & 255u) / 255.0,
+               1.0,
+               coverage,
+               f.eye.w,
+               f.storm.z * v.data.z,
+               v.albedo,
+           );
+           let oe_cm_alpha = {mask_call};
+           if oe_cm_alpha < v.dye.w {{ discard; }}
+       }}"#
+        );
+        let shadow_d = format!(
+            r#"    if (v.custom_mat.z & 2u) != 0u && v.custom_mat.x != 0u {{
+        let oe_cm_in = MaterialInput(
+            vec3f(1.0),
+            vec3f(0.0, 1.0, 0.0),
+            vec3f(0.0, 1.0, 0.0),
+            v.p,
+            v.uv,
+            normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
+            0.5,
+            0.0,
+            1.0,
+            coverage,
+            f.eye.w,
+            f.storm.z,
+            vec4f(1.0),
+        );
+        let oe_cm_alpha = {mask_call};
+        if oe_cm_alpha < v.opacity.y {{ discard; }}
+    }}"#
+        );
+        (mask_d, shadow_d)
+    } else {
+        (String::new(), String::new())
+    };
+
+    // 4. Build WPO vertex dispatches (only when `has_vertex`)
+    let (vertex_visual_dispatch, vertex_depth_dispatch, vertex_shadow_dispatch) = if has_vertex {
+        (
+            VERTEX_VISUAL_DISPATCH_WGSL.to_string(),
+            VERTEX_DEPTH_DISPATCH_WGSL.to_string(),
+            VERTEX_SHADOW_DISPATCH_WGSL.to_string(),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
+
+    // 5. Compute exact static resource bindings for wgpu auto-layout.
+    let mask_uses_orm = if let Some(hook_src) = mat.mask.as_deref().or(mat.surface.as_deref()) {
+        let emitted_set: BTreeSet<&str> = fn_order.iter().copied().collect();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: Vec<String> = scan_ident_tokens(hook_src).into_iter().collect();
+        let mut uses_orm = false;
+        while let Some(tok) = queue.pop() {
+            if tok == "oe_sample" || tok == "oe_triplanar" {
+                uses_orm = true;
+                break;
+            }
+            if emitted_set.contains(tok.as_str())
+                && let Some(func) = project.material_functions.get(&tok)
+                && visited.insert(tok)
+            {
+                let param_names: BTreeSet<&str> =
+                    func.params.iter().map(|p| p.name.as_str()).collect();
+                for t in scan_ident_tokens(&func.body) {
+                    if !param_names.contains(t.as_str()) {
+                        queue.push(t);
+                    }
+                }
+            }
+        }
+        uses_orm
+    } else {
+        false
+    };
+
+    let bindings = MasterBindingUsage {
+        vertex_uses_params: has_vertex && layout.vec4_count > 0,
+        surface_uses_params: has_surface,
+        mask_uses_params: (has_mask || has_surface) && layout.vec4_count > 0,
+        mask_uses_orm,
+    };
+
+    Ok(CompiledMasterShader {
+        master_id: master_id.to_string(),
+        fingerprint,
+        has_surface,
+        has_mask,
+        has_vertex,
+        bindings,
+        decls,
+        surface_dispatch,
+        mask_dispatch,
+        shadow_mask_dispatch,
+        vertex_visual_dispatch,
+        vertex_depth_dispatch,
+        vertex_shadow_dispatch,
+    })
+}
+
+/// Injects a single programmable Master Material (`master_id`) into `main_wgsl`.
+pub fn apply_single_custom_material(
+    project: &crate::Project,
+    master_id: &str,
+    main_wgsl: &str,
+) -> crate::Result<String> {
+    let compiled = compile_master_shader(project, master_id)?;
+    Ok(compiled.apply_to_main(main_wgsl))
+}
+
 /// Injects custom programmable material declarations, surface evaluation,
-/// coverage mask cutouts, and shadow cutouts into `main.wgsl`.
+/// coverage mask cutouts, and shadow cutouts into `main.wgsl` (legacy monolithic path).
 /// Returns `main_wgsl` unchanged when the project has zero programmable materials.
 pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> String {
     if !has_programmable_materials(project) {
@@ -744,6 +1255,9 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
         .replace("/*OE_CUSTOM_MATERIAL_SURFACE*/", &surface_dispatch)
         .replace("/*OE_CUSTOM_MATERIAL_MASK*/", &mask_dispatch)
         .replace("/*OE_CUSTOM_SHADOW_MASK*/", &shadow_mask_dispatch)
+        .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", "")
+        .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
+        .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
 }
 
 /// Generates a complete, self-contained WGSL module for baking a material
@@ -923,8 +1437,9 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 }
 "#;
 
-    const STDLIB_FNS: &[&str] = &[
+    const PURE_STDLIB_FNS: &[&str] = &[
         "oe_surface",
+        "oe_vertex",
         "oe_hash1",
         "oe_hash2",
         "oe_hash22",
@@ -945,24 +1460,46 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         "oe_fresnel",
         "oe_rotate_uv",
         "oe_remap",
-        "oe_bump_height",
-        "oe_sample",
-        "oe_triplanar",
     ];
+
+    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bump_height", "oe_sample", "oe_triplanar"];
 
     const MAX_USER_LOCALS: usize = 64;
     const MAX_BLOCK_DEPTH: usize = 16;
     const MAX_NESTED_LOOP_PRODUCT: u64 = 256;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ValidationStage {
+        Fragment,
+        Vertex { synthetic_entry: bool },
+    }
+
+    fn is_pure_stdlib_fn(name: &str) -> bool {
+        PURE_STDLIB_FNS.contains(&name)
+    }
+
     fn is_stdlib_fn(name: &str) -> bool {
-        STDLIB_FNS.contains(&name)
+        is_pure_stdlib_fn(name) || FRAGMENT_ONLY_STDLIB_FNS.contains(&name)
     }
 
     fn is_reserved_material_fn_name(name: &str) -> bool {
         is_stdlib_fn(name)
+            || name == "oe_unpack_params"
+            || name == "OEParams"
+            || name == "_oe_validate_vs"
             || name.starts_with("oe_custom_")
             || name.starts_with("oe_unpack_params_")
+            || name.starts_with("oe_zero_params_")
             || name.starts_with("OEParams_")
+    }
+
+    fn hex32(bytes: &[u8; 32]) -> String {
+        let mut s = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
     }
 
     fn check_source_ascii(label: &str, src: &str) -> crate::Result<()> {
@@ -1569,6 +2106,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         module: &naga::Module,
         func: &naga::Function,
         trusted_stdlib: bool,
+        allow_derivatives: bool,
         fn_costs: &BTreeMap<Handle<naga::Function>, u32>,
     ) -> crate::Result<u32> {
         if !trusted_stdlib && func.local_variables.len() > MAX_USER_LOCALS {
@@ -1594,7 +2132,15 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                 | E::Unary { .. }
                 | E::As { .. } => 1,
                 E::Access { .. } | E::Binary { .. } | E::Select { .. } | E::Relational { .. } => 2,
-                E::Derivative { .. } => 4,
+                E::Derivative { .. } => {
+                    if !trusted_stdlib && !allow_derivatives {
+                        return Err(
+                            "derivatives (dpdx/dpdy/fwidth) are not allowed in vertex shaders"
+                                .into(),
+                        );
+                    }
+                    4
+                }
                 E::Math { .. } => 8,
                 _ if trusted_stdlib => 4,
                 _ => {
@@ -1637,17 +2183,41 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     fn validate_isolated_module(
         source: &str,
         allowed_user_fns: &BTreeSet<String>,
+        stage: ValidationStage,
     ) -> crate::Result<BTreeMap<String, u32>> {
         let module = compile_naga(source)?;
 
-        if !module.global_variables.is_empty()
-            || !module.overrides.is_empty()
-            || !module.entry_points.is_empty()
-        {
+        if !module.global_variables.is_empty() || !module.overrides.is_empty() {
             return Err(
                 "material shader bodies must not declare global variables, bindings, overrides, or entry points"
                     .into(),
             );
+        }
+        match stage {
+            ValidationStage::Vertex {
+                synthetic_entry: true,
+            } => {
+                if module.entry_points.len() != 1
+                    || module.entry_points[0].stage != naga::ShaderStage::Vertex
+                    || module.entry_points[0].name != "_oe_validate_vs"
+                {
+                    return Err(
+                        "material shader bodies must not declare global variables, bindings, overrides, or entry points"
+                            .into(),
+                    );
+                }
+            }
+            ValidationStage::Fragment
+            | ValidationStage::Vertex {
+                synthetic_entry: false,
+            } => {
+                if !module.entry_points.is_empty() {
+                    return Err(
+                        "material shader bodies must not declare global variables, bindings, overrides, or entry points"
+                            .into(),
+                    );
+                }
+            }
         }
         if !module.constants.is_empty() {
             return Err(
@@ -1655,7 +2225,14 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             );
         }
 
-        let expected_count = STDLIB_FNS.len() + allowed_user_fns.len();
+        let (stdlib_count, allow_derivatives) = match stage {
+            ValidationStage::Fragment => (
+                PURE_STDLIB_FNS.len() + FRAGMENT_ONLY_STDLIB_FNS.len(),
+                true,
+            ),
+            ValidationStage::Vertex { .. } => (PURE_STDLIB_FNS.len(), false),
+        };
+        let expected_count = stdlib_count + allowed_user_fns.len();
         if module.functions.len() != expected_count {
             return Err(
                 "only the supplied function body is allowed; extra function declarations are forbidden"
@@ -1664,7 +2241,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         }
         for (_, func) in module.functions.iter() {
             let name = func.name.as_deref().unwrap_or("");
-            if !is_stdlib_fn(name) && !allowed_user_fns.contains(name) {
+            let is_allowed_stdlib = match stage {
+                ValidationStage::Fragment => is_stdlib_fn(name),
+                ValidationStage::Vertex { .. } => is_pure_stdlib_fn(name),
+            };
+            if !is_allowed_stdlib && !allowed_user_fns.contains(name) {
                 return Err(format!(
                     "unexpected function declaration {name:?} in material shader"
                 ));
@@ -1682,7 +2263,14 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
                 TypeInner::Struct { .. }
                     if matches!(
                         ty.name.as_deref(),
-                        Some("MaterialInput" | "MaterialOutput" | "OETexSample" | "OEParams_0")
+                        Some(
+                            "MaterialInput"
+                                | "MaterialOutput"
+                                | "OETexSample"
+                                | "VertexInput"
+                                | "VertexOutput"
+                                | "OEParams_0"
+                        )
                     ) => {}
                 _ => {
                     return Err(
@@ -1699,8 +2287,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         for h in order {
             let func = &module.functions[h];
             let name = func.name.as_deref().unwrap_or("");
-            let trusted = is_stdlib_fn(name);
-            let cost = validate_function_ir(&module, func, trusted, &fn_costs)
+            let trusted = match stage {
+                ValidationStage::Fragment => is_stdlib_fn(name),
+                ValidationStage::Vertex { .. } => is_pure_stdlib_fn(name),
+            };
+            let cost = validate_function_ir(&module, func, trusted, allow_derivatives, &fn_costs)
                 .map_err(|e| format!("{name}: {e}"))?;
             fn_costs.insert(h, cost);
             named_costs.insert(name.to_string(), cost);
@@ -1718,12 +2309,18 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         s
     }
 
-    /// Validates a single reusable `MaterialFunction` against the stdlib and its
-    /// transitive dependencies in `all_fns`, returning its estimated static op cost.
-    pub fn validate_function(
+    fn isolated_vertex_prelude() -> String {
+        let mut s = String::new();
+        s.push_str(MATERIAL_STDLIB_WGSL);
+        s.push('\n');
+        s
+    }
+
+    fn validate_function_for_stage(
         id: &str,
         f: &MaterialFunction,
         all_fns: &BTreeMap<String, MaterialFunction>,
+        stage: ValidationStage,
     ) -> crate::Result<u32> {
         if !valid_wgsl_ident(id) || is_reserved_material_fn_name(id) {
             return Err(format!(
@@ -1742,7 +2339,10 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         check_source_ascii(&format!("materialFunctions.{id}.body"), &f.body)?;
 
         let order = topo_sort_functions([id], all_fns, Some((id, f)))?;
-        let mut src = isolated_prelude();
+        let mut src = match stage {
+            ValidationStage::Fragment => isolated_prelude(),
+            ValidationStage::Vertex { .. } => isolated_vertex_prelude(),
+        };
         let mut allowed = BTreeSet::new();
         for fn_name in order {
             let def = if fn_name == id {
@@ -1758,12 +2358,41 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             allowed.insert(fn_name.to_string());
         }
 
-        let costs = validate_isolated_module(&src, &allowed)?;
+        let costs = validate_isolated_module(&src, &allowed, stage)?;
         Ok(*costs.get(id).unwrap_or(&0))
     }
 
+    /// Validates a single reusable `MaterialFunction` against the stdlib and its
+    /// transitive dependencies in `all_fns`, returning its estimated static op cost.
+    pub fn validate_function(
+        id: &str,
+        f: &MaterialFunction,
+        all_fns: &BTreeMap<String, MaterialFunction>,
+    ) -> crate::Result<u32> {
+        validate_function_for_stage(id, f, all_fns, ValidationStage::Fragment)
+    }
+
+    /// Returns `true` when `func` (and its transitive callees in `all_fns`) is valid
+    /// for vertex-stage WPO evaluation (pure stdlib only, zero screen-space derivatives
+    /// or fragment-only helpers).
+    pub fn is_function_vertex_safe(
+        id: &str,
+        func: &MaterialFunction,
+        all_fns: &BTreeMap<String, MaterialFunction>,
+    ) -> bool {
+        validate_function_for_stage(
+            id,
+            func,
+            all_fns,
+            ValidationStage::Vertex {
+                synthetic_entry: false,
+            },
+        )
+        .is_ok()
+    }
+
     /// Validates a single `MaterialAsset` (parameters, imported functions, `surface`,
-    /// and `mask` WGSL hooks) through Naga 31 and returns a JSON validation report.
+    /// `mask`, and `vertex` WGSL hooks) through Naga 31 and returns a JSON validation report.
     pub fn validate_material(
         id: &str,
         m: &MaterialAsset,
@@ -1778,14 +2407,20 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             }
         }
         if !m.is_programmable() {
-            return Ok(json!({
+            let mut report = json!({
                 "valid": true,
                 "id": id,
                 "programmable": false,
+                "hasVertex": false,
                 "blend": m.blend,
                 "operationsPerPixel": 0u32,
+                "operationsPerVertex": 0u32,
                 "paramLayout": param_layout,
-            }));
+            });
+            if let Some(d) = m.max_displacement_m {
+                report["maxDisplacementMeters"] = json!(d);
+            }
+            return Ok(report);
         }
 
         for fn_name in &m.functions {
@@ -1802,72 +2437,152 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             None,
         )?;
 
-        let mut src = isolated_prelude();
-        let mut allowed = BTreeSet::new();
+        let mut total_ops = 0u32;
+        if m.has_fragment() {
+            let mut src = isolated_prelude();
+            let mut allowed = BTreeSet::new();
 
-        for fn_name in fn_order {
-            let def = all_fns
-                .get(fn_name)
-                .ok_or_else(|| format!("unknown materialFunction {fn_name:?}"))?;
-            check_source_ascii(&format!("materialFunctions.{fn_name}.body"), &def.body)?;
-            let expanded = expand_repeats(&def.body)?;
-            src.push_str(&emit_function_wgsl(fn_name, def, &expanded));
-            allowed.insert(fn_name.to_string());
+            for &fn_name in &fn_order {
+                let def = all_fns
+                    .get(fn_name)
+                    .ok_or_else(|| format!("unknown materialFunction {fn_name:?}"))?;
+                check_source_ascii(&format!("materialFunctions.{fn_name}.body"), &def.body)?;
+                let expanded = expand_repeats(&def.body)?;
+                src.push_str(&emit_function_wgsl(fn_name, def, &expanded));
+                allowed.insert(fn_name.to_string());
+            }
+
+            src.push_str(&emit_params_struct(0, &param_layout, false));
+
+            if let Some(surface_src) = &m.surface {
+                check_source_ascii(&format!("materials.{id}.surface"), surface_src)?;
+                let expanded = expand_repeats(surface_src)?;
+                src.push_str(&format!(
+                    "fn oe_custom_surface_0(p: MaterialInput, params: OEParams_0) -> MaterialOutput {{\n{expanded}\n}}\n"
+                ));
+                allowed.insert("oe_custom_surface_0".to_string());
+            }
+            if let Some(mask_src) = &m.mask {
+                check_source_ascii(&format!("materials.{id}.mask"), mask_src)?;
+                let expanded = expand_repeats(mask_src)?;
+                src.push_str(&format!(
+                    "fn oe_custom_mask_0(p: MaterialInput, params: OEParams_0) -> f32 {{\n{expanded}\n}}\n"
+                ));
+                allowed.insert("oe_custom_mask_0".to_string());
+            }
+
+            let costs = validate_isolated_module(&src, &allowed, ValidationStage::Fragment)
+                .map_err(|e| format!("material {id}: {e}"))?;
+            let surface_ops = costs.get("oe_custom_surface_0").copied().unwrap_or(0);
+            let mask_ops = costs.get("oe_custom_mask_0").copied().unwrap_or(0);
+            total_ops = surface_ops.saturating_add(mask_ops);
         }
 
-        src.push_str(&emit_params_struct(0, &param_layout, false));
+        let mut vertex_ops = 0u32;
+        if let Some(vertex_src) = &m.vertex {
+            check_source_ascii(&format!("materials.{id}.vertex"), vertex_src)?;
+            let expanded_vertex = expand_repeats(vertex_src)?;
 
-        if let Some(surface_src) = &m.surface {
-            check_source_ascii(&format!("materials.{id}.surface"), surface_src)?;
-            let expanded = expand_repeats(surface_src)?;
-            src.push_str(&format!(
-                "fn oe_custom_surface_0(p: MaterialInput, params: OEParams_0) -> MaterialOutput {{\n{expanded}\n}}\n"
+            // Intersect comment-stripped tokens from `vertex` with `m.functions` so a
+            // material can safely import both a fragment bump helper and a pure vertex helper.
+            let vertex_tokens = scan_ident_tokens(&expanded_vertex);
+            let vertex_roots: BTreeSet<&str> = m
+                .functions
+                .iter()
+                .map(String::as_str)
+                .filter(|name| vertex_tokens.contains(*name))
+                .collect();
+            let vertex_fn_order = topo_sort_functions(vertex_roots, all_fns, None)?;
+
+            let mut vsrc = isolated_vertex_prelude();
+            let mut v_allowed = BTreeSet::new();
+            for fn_name in vertex_fn_order {
+                let def = all_fns
+                    .get(fn_name)
+                    .ok_or_else(|| format!("unknown materialFunction {fn_name:?}"))?;
+                check_source_ascii(&format!("materialFunctions.{fn_name}.body"), &def.body)?;
+                let expanded = expand_repeats(&def.body)?;
+                vsrc.push_str(&emit_function_wgsl(fn_name, def, &expanded));
+                v_allowed.insert(fn_name.to_string());
+            }
+
+            vsrc.push_str(&emit_params_struct(0, &param_layout, false));
+            vsrc.push_str(&format!(
+                "fn oe_custom_vertex_0(v: VertexInput, params: OEParams_0) -> VertexOutput {{\n{expanded_vertex}\n}}\n"
             ));
-            allowed.insert("oe_custom_surface_0".to_string());
-        }
-        if let Some(mask_src) = &m.mask {
-            check_source_ascii(&format!("materials.{id}.mask"), mask_src)?;
-            let expanded = expand_repeats(mask_src)?;
-            src.push_str(&format!(
-                "fn oe_custom_mask_0(p: MaterialInput, params: OEParams_0) -> f32 {{\n{expanded}\n}}\n"
-            ));
-            allowed.insert("oe_custom_mask_0".to_string());
+            v_allowed.insert("oe_custom_vertex_0".to_string());
+
+            vsrc.push_str(
+                r#"@vertex fn _oe_validate_vs() -> @builtin(position) vec4f {
+    let _v = VertexInput(vec3f(0.0), vec3f(0.0), vec3f(0.0, 1.0, 0.0), vec2f(0.0), vec4f(1.0), vec3f(0.0), 0.0, 0.0, 0u);
+    let _p = OEParams_0();
+    let _o = oe_custom_vertex_0(_v, _p);
+    return vec4f(_o.offset + _o.normal_world, 1.0);
+}
+"#,
+            );
+
+            let v_costs = validate_isolated_module(
+                &vsrc,
+                &v_allowed,
+                ValidationStage::Vertex {
+                    synthetic_entry: true,
+                },
+            )
+            .map_err(|e| format!("material {id} vertex: {e}"))?;
+            vertex_ops = v_costs.get("oe_custom_vertex_0").copied().unwrap_or(0);
         }
 
-        let costs = validate_isolated_module(&src, &allowed)
-            .map_err(|e| format!("material {id}: {e}"))?;
-        let surface_ops = costs.get("oe_custom_surface_0").copied().unwrap_or(0);
-        let mask_ops = costs.get("oe_custom_mask_0").copied().unwrap_or(0);
-        let total_ops = surface_ops.saturating_add(mask_ops);
-
-        Ok(json!({
+        let mut report = json!({
             "valid": true,
             "id": id,
             "programmable": true,
+            "hasVertex": m.has_vertex(),
             "blend": m.blend,
             "operationsPerPixel": total_ops,
+            "operationsPerVertex": vertex_ops,
             "paramLayout": param_layout,
-        }))
+        });
+        if let Some(d) = m.max_displacement_m {
+            report["maxDisplacementMeters"] = json!(d);
+        }
+        if let Some(fp) = master_shader_fingerprint_parts(m, all_fns) {
+            report["shaderFingerprint"] = json!(hex32(&fp));
+        }
+
+        Ok(report)
     }
 
     /// Validates all `material_functions`, `materials`, and `material_instances` in
-    /// `project`, and performs a full Naga linked compilation of `main.wgsl` when
-    /// any programmable material is present.
+    /// `project`, and performs per-Master Naga linked compilation against `main.wgsl`
+    /// for every programmable Master Material.
     pub fn validate_project_materials(project: &crate::Project) -> crate::Result<Value> {
         super::super::validate_structure(project)?;
 
         let mut fn_reports = BTreeMap::new();
         for (id, func) in &project.material_functions {
             let ops = validate_function(id, func, &project.material_functions)?;
-            fn_reports.insert(id.clone(), json!({ "valid": true, "operationsPerPixel": ops }));
+            let vertex_safe = is_function_vertex_safe(id, func, &project.material_functions);
+            fn_reports.insert(
+                id.clone(),
+                json!({
+                    "valid": true,
+                    "operationsPerPixel": ops,
+                    "vertexSafe": vertex_safe,
+                }),
+            );
         }
 
         let mut mat_reports = BTreeMap::new();
         let mut total_ops = 0u32;
+        let mut total_vertex_ops = 0u32;
         for (id, mat) in &project.materials {
             let report = validate_material(id, mat, &project.material_functions)?;
             if let Some(ops) = report.get("operationsPerPixel").and_then(Value::as_u64) {
                 total_ops = total_ops.saturating_add(ops as u32);
+            }
+            if let Some(vops) = report.get("operationsPerVertex").and_then(Value::as_u64) {
+                total_vertex_ops = total_vertex_ops.saturating_add(vops as u32);
             }
             mat_reports.insert(id.clone(), report);
         }
@@ -1877,13 +2592,34 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             let common = include_str!("../../../render/src/shaders/global.wgsl");
             let trace = include_str!("../../../render/src/shaders/trace.wgsl");
             let main_base = include_str!("../../../render/src/shaders/main.wgsl");
-            let mut linked_main = apply_custom_materials(project, main_base);
-            if let Some(gpu) = &project.game.gpu {
-                linked_main = gpu.apply_materials(&linked_main);
+            let mut validated_fps: BTreeSet<[u8; 32]> = BTreeSet::new();
+            for (master_id, mat) in &project.materials {
+                if !mat.is_programmable() {
+                    continue;
+                }
+                let compiled = compile_master_shader(project, master_id)?;
+                if !validated_fps.insert(compiled.fingerprint) {
+                    continue;
+                }
+                let mut linked_main = compiled.apply_to_main(main_base);
+                if let Some(gpu) = &project.game.gpu {
+                    linked_main = gpu.apply_materials(&linked_main);
+                }
+                let full_source = [
+                    "diagnostic(off, derivative_uniformity);",
+                    common,
+                    NATIVE_LOCAL,
+                    NATIVE_SUN,
+                    trace,
+                    &linked_main,
+                ]
+                .join("\n");
+                compile_naga(&full_source).map_err(|e| {
+                    format!(
+                        "linked main.wgsl custom material compilation failed for {master_id:?}: {e}"
+                    )
+                })?;
             }
-            let full_source = [common, NATIVE_LOCAL, NATIVE_SUN, trace, &linked_main].join("\n");
-            compile_naga(&full_source)
-                .map_err(|e| format!("linked main.wgsl custom material compilation failed: {e}"))?;
         }
 
         Ok(json!({
@@ -1892,19 +2628,21 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
             "materials": mat_reports,
             "programmableCount": master_indices(project).len(),
             "totalOperationsPerPixel": total_ops,
+            "totalOperationsPerVertex": total_vertex_ops,
         }))
     }
 }
 
 #[cfg(feature = "compiler")]
-pub use validator::{validate_function, validate_material, validate_project_materials};
+pub use validator::{
+    is_function_vertex_safe, validate_function, validate_material, validate_project_materials,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(feature = "compiler")]
     use crate::materials::presets::{starter_functions, starter_materials};
-    #[cfg(feature = "compiler")]
     use crate::materials::{BlendMode, FnParam, MaterialInstance, WgslType};
 
     #[test]
@@ -2284,10 +3022,11 @@ return o;"#
             },
         );
 
-        // Full project preflight (including linked main.wgsl through Naga 31!).
+        // Full project preflight (including per-Master linked main.wgsl through Naga 31!).
         let report = validate_project_materials(&project).unwrap();
         assert_eq!(report["valid"], true);
-        assert_eq!(report["programmableCount"], 6);
+        assert_eq!(report["programmableCount"], 9);
+        assert!(report["totalOperationsPerVertex"].as_u64().unwrap() > 0);
 
         // Every starter material AND the MaterialInstance generate valid Naga bake shaders.
         for target_id in [
@@ -2297,6 +3036,9 @@ return o;"#
             "animated_puddles",
             "hologram_energy",
             "foliage_cutout",
+            "wind_flag",
+            "magma_wave",
+            "breathing_membrane",
             "dark_brick",
         ] {
             let bake_wgsl = bake_shader_wgsl(&project, target_id).unwrap();
@@ -2405,5 +3147,774 @@ return o;"#
             description: None,
         };
         assert!(validate_function("oe_noise2", &stdlib_collision, &empty).is_err());
+        assert!(validate_function("oe_vertex", &stdlib_collision, &empty).is_err());
+    }
+
+    #[test]
+    fn master_shader_fingerprint_invariance_and_sensitivity() {
+        let mut p = crate::fixtures::example();
+        p.material_functions.insert(
+            "pure_wave".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "x".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return sin(x);".into(),
+                description: Some("initial description".into()),
+            },
+        );
+        p.material_functions.insert(
+            "unrelated_fn".into(),
+            MaterialFunction {
+                params: vec![],
+                returns: WgslType::F32,
+                body: "return 1.0;".into(),
+                description: None,
+            },
+        );
+
+        let mut zzz_params = BTreeMap::new();
+        zzz_params.insert(
+            "amp".into(),
+            ParamSpec {
+                kind: ParamKind::Scalar,
+                default: ParamValue::Scalar(0.25),
+                min: Some(0.0),
+                max: Some(1.0),
+                description: Some("amp".into()),
+            },
+        );
+        p.materials.insert(
+            "zzz".into(),
+            MaterialAsset {
+                blend: BlendMode::Opaque,
+                cutoff: Some(0.5),
+                two_sided: false,
+                unlit: false,
+                max_displacement_m: Some(0.5),
+                params: zzz_params,
+                functions: vec!["pure_wave".into()],
+                surface: Some("return oe_surface(p);".into()),
+                vertex: Some(
+                    "var o = oe_vertex(v);\no.offset = vec3f(0.0, pure_wave(v.seconds) * params.amp, 0.0);\nreturn o;"
+                        .into(),
+                ),
+                description: Some("zzz master".into()),
+                ..Default::default()
+            },
+        );
+        p.materials.insert("plain".into(), MaterialAsset::default());
+
+        assert!(master_shader_fingerprint(&p, "missing").is_none());
+        assert!(master_shader_fingerprint(&p, "plain").is_none());
+        let base_fp = master_shader_fingerprint(&p, "zzz").unwrap();
+
+        // 1. Inserting an earlier master "aaa" shifts master_indices("zzz") from 1 to 2,
+        //    but MUST NOT change "zzz"'s fingerprint!
+        let mut p_inv = p.clone();
+        p_inv.materials.insert(
+            "aaa".into(),
+            MaterialAsset {
+                surface: Some("var o = oe_surface(p); o.base = vec3f(1.0); return o;".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(master_indices(&p)["zzz"], 1);
+        assert_eq!(master_indices(&p_inv)["zzz"], 2);
+        assert_eq!(master_shader_fingerprint(&p_inv, "zzz").unwrap(), base_fp);
+
+        // 2. Modifying MaterialInstances, blend, cutoff, two_sided, unlit, max_displacement_m,
+        //    base_surface, description, param default/min/max/description, or unrelated function
+        //    MUST NOT change "zzz"'s fingerprint.
+        p_inv.material_instances.insert(
+            "zzz_inst".into(),
+            MaterialInstance {
+                parent: "zzz".into(),
+                params: BTreeMap::from([("amp".into(), ParamValue::Scalar(0.9))]),
+                ..Default::default()
+            },
+        );
+        {
+            let z = p_inv.materials.get_mut("zzz").unwrap();
+            z.blend = BlendMode::Translucent;
+            z.cutoff = Some(0.2);
+            z.two_sided = true;
+            z.unlit = true;
+            z.max_displacement_m = Some(3.0);
+            z.base_surface = Some("some_surf".into());
+            z.description = Some("changed desc".into());
+            let spec = z.params.get_mut("amp").unwrap();
+            spec.default = ParamValue::Scalar(0.8);
+            spec.min = Some(-1.0);
+            spec.max = Some(2.0);
+            spec.description = Some("changed param desc".into());
+        }
+        p_inv.material_functions.get_mut("pure_wave").unwrap().description =
+            Some("changed fn desc".into());
+        p_inv.material_functions.get_mut("unrelated_fn").unwrap().body = "return 2.0;".into();
+        assert_eq!(master_shader_fingerprint(&p_inv, "zzz").unwrap(), base_fp);
+
+        // 3. Modifying vertex, surface, mask, param layout, or imported function body MUST change it.
+        let mut p_vert = p.clone();
+        p_vert.materials.get_mut("zzz").unwrap().vertex = Some("return oe_vertex(v);".into());
+        assert_ne!(master_shader_fingerprint(&p_vert, "zzz").unwrap(), base_fp);
+
+        let mut p_surf = p.clone();
+        p_surf.materials.get_mut("zzz").unwrap().surface =
+            Some("var o = oe_surface(p); o.roughness = 0.2; return o;".into());
+        assert_ne!(master_shader_fingerprint(&p_surf, "zzz").unwrap(), base_fp);
+
+        let mut p_mask = p.clone();
+        p_mask.materials.get_mut("zzz").unwrap().mask = Some("return 0.5;".into());
+        assert_ne!(master_shader_fingerprint(&p_mask, "zzz").unwrap(), base_fp);
+
+        let mut p_fn = p.clone();
+        p_fn.material_functions.get_mut("pure_wave").unwrap().body = "return cos(x);".into();
+        assert_ne!(master_shader_fingerprint(&p_fn, "zzz").unwrap(), base_fp);
+
+        let mut p_param = p.clone();
+        p_param.materials.get_mut("zzz").unwrap().params.insert(
+            "freq".into(),
+            ParamSpec {
+                kind: ParamKind::Scalar,
+                default: ParamValue::Scalar(1.0),
+                min: None,
+                max: None,
+                description: None,
+            },
+        );
+        assert_ne!(master_shader_fingerprint(&p_param, "zzz").unwrap(), base_fp);
+    }
+
+    #[test]
+    fn seventy_programmable_masters_compile_individually_without_switch() {
+        let mut p = crate::fixtures::example();
+        p.material_functions.insert(
+            "unused_fn".into(),
+            MaterialFunction {
+                params: vec![],
+                returns: WgslType::F32,
+                body: "return 0.5;".into(),
+                description: None,
+            },
+        );
+        p.material_functions.insert(
+            "used_fn".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "t".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return 0.5 + 0.5 * sin(t);".into(),
+                description: None,
+            },
+        );
+
+        for i in 0..70 {
+            let mut params = BTreeMap::new();
+            params.insert(
+                "gain".into(),
+                ParamSpec {
+                    kind: ParamKind::Scalar,
+                    default: ParamValue::Scalar(0.1 + i as f32 * 0.01),
+                    min: Some(0.0),
+                    max: Some(2.0),
+                    description: None,
+                },
+            );
+            p.materials.insert(
+                format!("master_{i:02}"),
+                MaterialAsset {
+                    params,
+                    functions: if i == 69 { vec!["used_fn".into()] } else { vec![] },
+                    surface: Some(if i == 69 {
+                        "var o = oe_surface(p); o.base = vec3f(used_fn(p.seconds) * params.gain); return o;".into()
+                    } else {
+                        format!(
+                            "var o = oe_surface(p); o.base = vec3f(params.gain * {:.3}); return o;",
+                            (i + 1) as f32 * 0.01
+                        )
+                    }),
+                    ..Default::default()
+                },
+            );
+        }
+
+        crate::materials::validate_structure(&p).unwrap();
+        for i in 0..70 {
+            let id = format!("master_{i:02}");
+            let compiled = compile_master_shader(&p, &id).unwrap();
+            assert!(!compiled.decls.contains("switch "));
+            assert!(!compiled.surface_dispatch.contains("switch "));
+            assert!(!compiled.mask_dispatch.contains("switch "));
+            assert!(!compiled.shadow_mask_dispatch.contains("switch "));
+            assert!(compiled.decls.contains("struct OEParams "));
+            assert!(compiled.decls.contains("fn oe_unpack_params("));
+            assert!(compiled.decls.contains("fn oe_custom_surface("));
+            assert!(!compiled.decls.contains("OEParams_"));
+            assert!(!compiled.decls.contains("oe_unpack_params_"));
+            assert!(!compiled.decls.contains("oe_custom_surface_"));
+            assert!(!compiled.decls.contains("fn unused_fn("));
+            assert_eq!(compiled.decls.contains("fn used_fn("), i == 69);
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn vertex_validator_accepts_pure_wpo_and_mixed_functions_and_rejects_fragment_ops() {
+        let mut fns = BTreeMap::new();
+        fns.insert(
+            "pure_leaf".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "t".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return sin(t) * 0.5;".into(),
+                description: None,
+            },
+        );
+        fns.insert(
+            "pure_caller".into(),
+            MaterialFunction {
+                params: vec![
+                    FnParam { name: "p".into(), ty: WgslType::Vec3f },
+                    FnParam { name: "t".into(), ty: WgslType::F32 },
+                ],
+                returns: WgslType::F32,
+                body: "return pure_leaf(t + oe_noise3(p));".into(),
+                description: None,
+            },
+        );
+        fns.insert(
+            "frag_bump_helper".into(),
+            MaterialFunction {
+                params: vec![
+                    FnParam { name: "h".into(), ty: WgslType::F32 },
+                    FnParam { name: "uv".into(), ty: WgslType::Vec2f },
+                ],
+                returns: WgslType::Vec3f,
+                body: "return oe_bump_height(h, uv, 0.2);".into(),
+                description: None,
+            },
+        );
+        fns.insert(
+            "frag_deriv_helper".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "x".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return abs(dpdx(x)) + abs(dpdy(x));".into(),
+                description: None,
+            },
+        );
+        fns.insert(
+            "frag_transitive_helper".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "x".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return frag_deriv_helper(x);".into(),
+                description: None,
+            },
+        );
+        fns.insert(
+            "frag_sample_helper".into(),
+            MaterialFunction {
+                params: vec![
+                    FnParam { name: "slot".into(), ty: WgslType::U32 },
+                    FnParam { name: "uv".into(), ty: WgslType::Vec2f },
+                ],
+                returns: WgslType::F32,
+                body: "return oe_sample(slot, uv).base.r;".into(),
+                description: None,
+            },
+        );
+
+        // `is_function_vertex_safe` classifies pure vs fragment-only functions accurately.
+        assert!(is_function_vertex_safe("pure_leaf", &fns["pure_leaf"], &fns));
+        assert!(is_function_vertex_safe("pure_caller", &fns["pure_caller"], &fns));
+        assert!(!is_function_vertex_safe("frag_bump_helper", &fns["frag_bump_helper"], &fns));
+        assert!(!is_function_vertex_safe("frag_deriv_helper", &fns["frag_deriv_helper"], &fns));
+        assert!(!is_function_vertex_safe("frag_transitive_helper", &fns["frag_transitive_helper"], &fns));
+        assert!(!is_function_vertex_safe("frag_sample_helper", &fns["frag_sample_helper"], &fns));
+        let starters = starter_functions();
+        for (id, sf) in &starters {
+            assert!(
+                is_function_vertex_safe(id, sf, &starters),
+                "starter function {id} should be vertex-safe"
+            );
+        }
+
+        // 1. Accept pure math, oe_fbm3, oe_noise3, oe_vertex, bounded for, // oe:repeat,
+        //    pure MaterialFunction, and mixed fragment+vertex `m.functions`!
+        let mut params = BTreeMap::new();
+        params.insert(
+            "amp".into(),
+            ParamSpec {
+                kind: ParamKind::Scalar,
+                default: ParamValue::Scalar(0.2),
+                min: Some(0.0),
+                max: Some(1.0),
+                description: None,
+            },
+        );
+        let good_mixed = MaterialAsset {
+            params,
+            max_displacement_m: Some(0.75),
+            functions: vec!["pure_caller".into(), "frag_bump_helper".into()],
+            surface: Some(
+                r#"var o = oe_surface(p);
+let h = oe_fbm3(p.position, 3u);
+o.normal_tangent = frag_bump_helper(h, p.uv);
+return o;"#
+                    .into(),
+            ),
+            vertex: Some(
+                r#"var o = oe_vertex(v);
+var acc = pure_caller(v.position, v.seconds) + oe_fbm3(v.local_position, 3u) + oe_noise3(v.position);
+for (var i = 0u; i < 4u; i += 1u) {
+    acc += sin(f32(i) + v.seconds) * 0.05;
+}
+// oe:repeat 3 k
+acc += cos(f32(k) + v.uv.x) * 0.02;
+// oe:end
+o.offset = v.normal * (acc * params.amp);
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let report = validate_material("good_mixed", &good_mixed, &fns).unwrap();
+        assert_eq!(report["valid"], true);
+        assert_eq!(report["hasVertex"], true);
+        assert_eq!(report["maxDisplacementMeters"], 0.75);
+        assert!(report["operationsPerPixel"].as_u64().unwrap() > 0);
+        assert!(report["operationsPerVertex"].as_u64().unwrap() > 0);
+        assert_eq!(report["shaderFingerprint"].as_str().unwrap().len(), 64);
+
+        // Also validate project-level report reports `vertexSafe` on each function.
+        let mut proj = crate::fixtures::example();
+        proj.material_functions = fns.clone();
+        proj.materials.insert("good_mixed".into(), good_mixed);
+        let proj_report = validate_project_materials(&proj).unwrap();
+        assert_eq!(proj_report["functions"]["pure_caller"]["vertexSafe"], true);
+        assert_eq!(proj_report["functions"]["frag_bump_helper"]["vertexSafe"], false);
+        assert_eq!(proj_report["functions"]["frag_transitive_helper"]["vertexSafe"], false);
+
+        // Also validate vertex-only material reports operationsPerPixel == 0 and operationsPerVertex > 0.
+        let vert_only = MaterialAsset {
+            vertex: Some(
+                "var o = oe_vertex(v); o.offset = v.normal * sin(v.seconds); return o;".into(),
+            ),
+            ..Default::default()
+        };
+        let vo_report = validate_material("vert_only", &vert_only, &fns).unwrap();
+        assert_eq!(vo_report["hasVertex"], true);
+        assert_eq!(vo_report["operationsPerPixel"], 0);
+        assert!(vo_report["operationsPerVertex"].as_u64().unwrap() > 0);
+
+        // 2. Reject every forbidden fragment/unsafe construct in `vertex`.
+        let rejected_cases: &[(&str, Vec<String>, &str)] = &[
+            (
+                "dpdx",
+                vec![],
+                "var o = oe_vertex(v); o.offset = vec3f(dpdx(v.uv.x), 0.0, 0.0); return o;",
+            ),
+            (
+                "dpdy",
+                vec![],
+                "var o = oe_vertex(v); o.offset = vec3f(dpdy(v.uv.y), 0.0, 0.0); return o;",
+            ),
+            (
+                "fwidth",
+                vec![],
+                "var o = oe_vertex(v); o.offset = vec3f(fwidth(v.uv.x), 0.0, 0.0); return o;",
+            ),
+            (
+                "oe_bump_height",
+                vec![],
+                "var o = oe_vertex(v); o.normal_world = oe_bump_height(v.position.y, v.uv, 0.5); return o;",
+            ),
+            (
+                "oe_sample",
+                vec![],
+                "var o = oe_vertex(v); o.offset = oe_sample(0u, v.uv).base; return o;",
+            ),
+            (
+                "oe_triplanar",
+                vec![],
+                "var o = oe_vertex(v); o.offset = oe_triplanar(0u, v.position, v.normal, 1.0, 4.0).base; return o;",
+            ),
+            (
+                "discard",
+                vec![],
+                "if v.uv.x < 0.5 { discard; }\nreturn oe_vertex(v);",
+            ),
+            (
+                "unbounded_while",
+                vec![],
+                "var o = oe_vertex(v); var x = 0.0; while (x < v.uv.x) { x += 0.1; } o.offset = vec3f(x); return o;",
+            ),
+            (
+                "dynamic_for",
+                vec![],
+                "var o = oe_vertex(v); let n = u32(v.uv.x * 8.0); var s = 0.0; for (var i = 0u; i < n; i += 1u) { s += 0.1; } o.offset = vec3f(s); return o;",
+            ),
+            (
+                "frag_bump_fn_from_vertex",
+                vec!["frag_bump_helper".into()],
+                "var o = oe_vertex(v); o.normal_world = frag_bump_helper(v.position.y, v.uv); return o;",
+            ),
+            (
+                "frag_deriv_fn_from_vertex",
+                vec!["frag_deriv_helper".into()],
+                "var o = oe_vertex(v); o.offset = vec3f(frag_deriv_helper(v.uv.x), 0.0, 0.0); return o;",
+            ),
+            (
+                "frag_transitive_fn_from_vertex",
+                vec!["frag_transitive_helper".into()],
+                "var o = oe_vertex(v); o.offset = vec3f(frag_transitive_helper(v.uv.x), 0.0, 0.0); return o;",
+            ),
+            (
+                "frag_sample_fn_from_vertex",
+                vec!["frag_sample_helper".into()],
+                "var o = oe_vertex(v); o.offset = vec3f(frag_sample_helper(0u, v.uv), 0.0, 0.0); return o;",
+            ),
+            (
+                "brace_escape",
+                vec![],
+                "return oe_vertex(v);\n}\nfn sneaky() -> f32 { return 1.0; }\nfn dummy(v: VertexInput) -> VertexOutput { return oe_vertex(v);",
+            ),
+        ];
+        for (name, imports, body) in rejected_cases {
+            let bad = MaterialAsset {
+                functions: imports.clone(),
+                vertex: Some((*body).to_string()),
+                ..Default::default()
+            };
+            assert!(
+                validate_material(name, &bad, &fns).is_err(),
+                "vertex validator MUST reject case {name}"
+            );
+        }
+    }
+
+    #[cfg(feature = "compiler")]
+    #[test]
+    fn compiled_master_bindings_match_naga_entry_point_global_uses_exactly() {
+        use crate::extension_gpu::illumination::{NATIVE_LOCAL, NATIVE_SUN};
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let common = include_str!("../../../render/src/shaders/global.wgsl");
+        let trace = include_str!("../../../render/src/shaders/trace.wgsl");
+        let main_base = include_str!("../../../render/src/shaders/main.wgsl");
+
+        let mut project = crate::fixtures::example();
+        project.material_functions.insert(
+            "pure_wpo".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "t".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return sin(t) * 0.1;".into(),
+                description: None,
+            },
+        );
+        project.material_functions.insert(
+            "frag_bump".into(),
+            MaterialFunction {
+                params: vec![
+                    FnParam { name: "h".into(), ty: WgslType::F32 },
+                    FnParam { name: "uv".into(), ty: WgslType::Vec2f },
+                ],
+                returns: WgslType::Vec3f,
+                body: "return oe_bump_height(h, uv, 0.25);".into(),
+                description: None,
+            },
+        );
+        project.material_functions.insert(
+            "sample_alpha_fn".into(),
+            MaterialFunction {
+                params: vec![
+                    FnParam { name: "slot".into(), ty: WgslType::U32 },
+                    FnParam { name: "uv".into(), ty: WgslType::Vec2f },
+                ],
+                returns: WgslType::F32,
+                body: "return oe_sample(slot, uv).alpha;".into(),
+                description: None,
+            },
+        );
+
+        let one_scalar = BTreeMap::from([(
+            "gain".into(),
+            ParamSpec {
+                kind: ParamKind::Scalar,
+                default: ParamValue::Scalar(0.5),
+                min: Some(0.0),
+                max: Some(2.0),
+                description: None,
+            },
+        )]);
+        let one_surface = BTreeMap::from([(
+            "tex".into(),
+            ParamSpec {
+                kind: ParamKind::Surface,
+                default: ParamValue::Text(String::new()),
+                min: None,
+                max: None,
+                description: None,
+            },
+        )]);
+
+        // 1. Zero-param surface
+        project.materials.insert(
+            "m_zero_surface".into(),
+            MaterialAsset {
+                surface: Some("var o = oe_surface(p); o.base = vec3f(0.8, 0.2, 0.1); return o;".into()),
+                ..Default::default()
+            },
+        );
+        // 2. With-param surface (no oe_sample)
+        project.materials.insert(
+            "m_param_surface".into(),
+            MaterialAsset {
+                params: one_scalar.clone(),
+                surface: Some("var o = oe_surface(p); o.base = vec3f(params.gain); return o;".into()),
+                ..Default::default()
+            },
+        );
+        // 3. Zero-param vertex-only
+        project.materials.insert(
+            "m_zero_vertex".into(),
+            MaterialAsset {
+                vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, sin(v.seconds) * 0.1, 0.0); return o;".into()),
+                ..Default::default()
+            },
+        );
+        // 4. With-param vertex-only
+        project.materials.insert(
+            "m_param_vertex".into(),
+            MaterialAsset {
+                params: one_scalar.clone(),
+                vertex: Some("var o = oe_vertex(v); o.offset = v.normal * (sin(v.seconds) * params.gain); return o;".into()),
+                ..Default::default()
+            },
+        );
+        // 5. Mask-only without oe_sample (zero-param)
+        project.materials.insert(
+            "m_mask_no_sample".into(),
+            MaterialAsset {
+                blend: BlendMode::Masked,
+                mask: Some("/* oe_sample comment ignored */ return oe_checker(p.uv, 4.0);".into()),
+                ..Default::default()
+            },
+        );
+        // 6. Mask with oe_sample (via transitive MaterialFunction, with param)
+        project.materials.insert(
+            "m_mask_with_sample".into(),
+            MaterialAsset {
+                blend: BlendMode::Masked,
+                params: one_surface.clone(),
+                functions: vec!["sample_alpha_fn".into()],
+                mask: Some("return sample_alpha_fn(params.tex, p.uv);".into()),
+                ..Default::default()
+            },
+        );
+        // 7. Surface with oe_sample + separate mask WITHOUT oe_sample -> mask_uses_orm MUST be false!
+        project.materials.insert(
+            "m_surf_sample_mask_pure".into(),
+            MaterialAsset {
+                blend: BlendMode::Masked,
+                params: one_surface.clone(),
+                surface: Some("var o = oe_surface(p); o.base = oe_sample(params.tex, p.uv).base; return o;".into()),
+                mask: Some("return step(0.5, p.uv.x);".into()),
+                ..Default::default()
+            },
+        );
+        // 8. Full surface + mask + vertex (with params and mixed fragment+vertex MaterialFunctions!)
+        project.materials.insert(
+            "m_full_mixed".into(),
+            MaterialAsset {
+                blend: BlendMode::Masked,
+                max_displacement_m: Some(0.5),
+                params: one_scalar.clone(),
+                functions: vec!["pure_wpo".into(), "frag_bump".into()],
+                surface: Some(
+                    "var o = oe_surface(p); o.normal_tangent = frag_bump(oe_noise2(p.uv * 4.0), p.uv); o.base = vec3f(params.gain); return o;"
+                        .into(),
+                ),
+                mask: Some("return step(0.25, fract(p.uv.x * 4.0));".into()),
+                vertex: Some(
+                    "var o = oe_vertex(v); o.offset = v.normal * (pure_wpo(v.seconds) * params.gain); return o;"
+                        .into(),
+                ),
+                ..Default::default()
+            },
+        );
+
+        let expected_table: &[(&str, MasterBindingUsage)] = &[
+            (
+                "m_zero_surface",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: true,
+                    mask_uses_params: false,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_param_surface",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: true,
+                    mask_uses_params: true,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_zero_vertex",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: false,
+                    mask_uses_params: false,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_param_vertex",
+                MasterBindingUsage {
+                    vertex_uses_params: true,
+                    surface_uses_params: false,
+                    mask_uses_params: false,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_mask_no_sample",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: false,
+                    mask_uses_params: false,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_mask_with_sample",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: false,
+                    mask_uses_params: true,
+                    mask_uses_orm: true,
+                },
+            ),
+            (
+                "m_surf_sample_mask_pure",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: true,
+                    mask_uses_params: true,
+                    mask_uses_orm: false,
+                },
+            ),
+            (
+                "m_full_mixed",
+                MasterBindingUsage {
+                    vertex_uses_params: true,
+                    surface_uses_params: true,
+                    mask_uses_params: true,
+                    mask_uses_orm: false,
+                },
+            ),
+        ];
+
+        for &(master_id, expected_bindings) in expected_table {
+            let compiled = compile_master_shader(&project, master_id).unwrap();
+            assert_eq!(
+                compiled.bindings, expected_bindings,
+                "{master_id}: MasterBindingUsage mismatch"
+            );
+
+            // Vertex-only masters must stay lean (no oe_sample / oe_bump_height / oe_triplanar).
+            if !compiled.has_surface && !compiled.has_mask {
+                assert!(!compiled.decls.contains("fn oe_sample("));
+                assert!(!compiled.decls.contains("fn oe_bump_height("));
+                assert!(!compiled.decls.contains("fn oe_triplanar("));
+            }
+
+            let linked = apply_single_custom_material(&project, master_id, main_base).unwrap();
+            assert!(!linked.contains("/*OE_CUSTOM_MATERIAL_"));
+            assert!(!linked.contains("/*OE_CUSTOM_SHADOW_MASK*/"));
+
+            let full = [
+                "diagnostic(off, derivative_uniformity);",
+                common,
+                NATIVE_LOCAL,
+                NATIVE_SUN,
+                trace,
+                &linked,
+            ]
+            .join("\n");
+            let module = naga::front::wgsl::parse_str(&full)
+                .unwrap_or_else(|e| panic!("{master_id} parse failed:\n{}", e.emit_to_string(&full)));
+            let info = Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
+                .validate(&module)
+                .unwrap_or_else(|e| {
+                    panic!("{master_id} validate failed:\n{}", e.emit_to_string(&full))
+                });
+
+            let ep_uses = |ep_name: &str, global_name: &str| -> bool {
+                let ep_idx = module
+                    .entry_points
+                    .iter()
+                    .position(|ep| ep.name == ep_name)
+                    .unwrap_or_else(|| panic!("missing entry point {ep_name}"));
+                let ep_info = info.get_entry_point(ep_idx);
+                module
+                    .global_variables
+                    .iter()
+                    .find(|(_, gv)| gv.name.as_deref() == Some(global_name))
+                    .is_some_and(|(h, _)| !ep_info[h].is_empty())
+            };
+
+            // Vertex passes: visual, visual_depth, visual_near, visual_far
+            for ep in ["visual", "visual_depth", "visual_near", "visual_far"] {
+                assert_eq!(
+                    ep_uses(ep, "oe_mat_params"),
+                    compiled.bindings.vertex_uses_params,
+                    "{master_id}/{ep}: Naga oe_mat_params usage != vertex_uses_params"
+                );
+            }
+
+            // Fragment surface passes
+            for ep in [
+                "surface",
+                "model_surface",
+                "deep_surface",
+                "living_surface",
+                "transparent",
+                "vis_resolve",
+            ] {
+                assert_eq!(
+                    ep_uses(ep, "oe_mat_params"),
+                    compiled.bindings.surface_uses_params,
+                    "{master_id}/{ep}: Naga oe_mat_params usage != surface_uses_params"
+                );
+            }
+
+            // Coverage & shadow cutout passes
+            for ep in ["coverage", "id_coverage", "visual_cutout"] {
+                assert_eq!(
+                    ep_uses(ep, "oe_mat_params"),
+                    compiled.bindings.mask_uses_params,
+                    "{master_id}/{ep}: Naga oe_mat_params usage != mask_uses_params"
+                );
+                assert_eq!(
+                    ep_uses(ep, "materials_orm"),
+                    compiled.bindings.mask_uses_orm,
+                    "{master_id}/{ep}: Naga materials_orm usage != mask_uses_orm"
+                );
+            }
+
+            // Untouched non-custom passes must NEVER reference oe_mat_params
+            for ep in ["solid_coverage", "solid_depth", "cutout", "sky", "scenery"] {
+                assert!(
+                    !ep_uses(ep, "oe_mat_params"),
+                    "{master_id}/{ep} must never reference oe_mat_params"
+                );
+            }
+        }
     }
 }

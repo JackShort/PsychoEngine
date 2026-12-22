@@ -97,15 +97,29 @@ pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{
 }
 #[path="shader_source.rs"] pub(crate) mod shader_source;
 #[cfg(not(target_arch="wasm32"))]
-pub use crate::pipeline_batch::{module,render,compute};
+pub use crate::pipeline_batch::{CompileRecord,compute,module,render,render_timed};
 /// The browser's own calls group its pipelines, so nothing is grouped here.
 #[cfg(target_arch="wasm32")]
-pub use ungrouped::{module,render,compute};
+pub use ungrouped::{CompileRecord,compute,module,module_timed,render,render_timed};
 #[cfg(target_arch="wasm32")]
 mod ungrouped{
  use wgpu as w;
+ #[derive(Clone,Copy,Debug,Default,PartialEq)]
+ pub struct DxilStats{pub hits:u64,pub misses:u64,pub unsigned_skipped:u64,pub compile_ms:f64,pub read_ms:f64}
+ #[derive(Clone,Copy,Debug,Default,PartialEq)]
+ pub struct CompileRecord{pub elapsed_ms:f64,pub dxil:DxilStats}
  pub fn module(d:&w::Device,name:&str,code:String)->w::ShaderModule{d.create_shader_module(w::ShaderModuleDescriptor{label:Some(name),source:w::ShaderSource::Wgsl(code.into())})}
+ pub fn module_timed(d:&w::Device,name:&str,code:String)->(w::ShaderModule,CompileRecord){
+  let start=crate::timestamp();
+  let m=module(d,name,code);
+  (m,CompileRecord{elapsed_ms:(crate::timestamp()-start).max(0.),dxil:DxilStats::default()})
+ }
  pub fn render(d:&w::Device,m:&w::ShaderModule,_:String,make:impl Fn(&w::Device,&w::ShaderModule)->w::RenderPipeline)->w::RenderPipeline{make(d,m)}
+ pub fn render_timed(d:&w::Device,m:&w::ShaderModule,_:String,make:impl Fn(&w::Device,&w::ShaderModule)->w::RenderPipeline)->(w::RenderPipeline,CompileRecord){
+  let start=crate::timestamp();
+  let p=make(d,m);
+  (p,CompileRecord{elapsed_ms:(crate::timestamp()-start).max(0.),dxil:DxilStats::default()})
+ }
  pub fn compute(d:&w::Device,m:&w::ShaderModule,_:String,make:impl Fn(&w::Device,&w::ShaderModule)->w::ComputePipeline)->w::ComputePipeline{make(d,m)}
 }
 pub fn shader(d:&Device,name:&str,src:&str,lighting:bool)->ShaderModule{
@@ -133,13 +147,67 @@ const MODEL_INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
 pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{
  raster_with_constants(d,module,vs,fs,formats,depth,&[])
 }
+pub fn raster_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->(w::RenderPipeline,CompileRecord){
+ raster_with_constants_timed(d,module,vs,fs,formats,depth,&[])
+}
 pub fn forward_surface(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
  raster_with_constants(d,module,vs,Some(fs),formats,true,&features.constants())
 }
+pub fn forward_surface_timed(d:&Device,module:&ShaderModule,vs:&str,fs:&str,formats:&[F],features:ForwardFeatures)->(w::RenderPipeline,CompileRecord){
+ raster_with_constants_timed(d,module,vs,Some(fs),formats,true,&features.constants())
+}
+pub fn viewmodel_blend_timed(d:&Device,module:&ShaderModule,formats:&[F],features:ForwardFeatures)->(w::RenderPipeline,CompileRecord){
+ let recipe=format!("viewmodel transparent {formats:?} {:?}",features.constants());
+ let formats=formats.to_vec();
+ render_timed(d,module,recipe,move|d,module|viewmodel_blend_now(d,module,&formats,features))
+}
+pub fn viewmodel_blend(d:&Device,module:&ShaderModule,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
+ viewmodel_blend_timed(d,module,formats,features).0
+}
+fn viewmodel_blend_now(d:&Device,module:&ShaderModule,formats:&[F],features:ForwardFeatures)->w::RenderPipeline{
+ let buffers=[
+  Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
+  Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID}),
+ ];
+ let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
+  let blend=slot<2;
+  Some(w::ColorTargetState{
+   format,
+   blend:blend.then_some(w::BlendState::ALPHA_BLENDING),
+   write_mask:if blend{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::empty()},
+  })
+ }).collect();
+ let constants=features.constants();
+ d.create_render_pipeline(&w::RenderPipelineDescriptor{
+  label:Some("viewmodel transparent"),
+  layout:None,
+  vertex:w::VertexState{module,entry_point:Some("visual"),compilation_options:Default::default(),buffers:&buffers},
+  primitive:w::PrimitiveState{topology:w::PrimitiveTopology::TriangleList,cull_mode:None,..Default::default()},
+  depth_stencil:Some(w::DepthStencilState{
+   format:DEPTH,
+   depth_write_enabled:Some(false),
+   depth_compare:Some(w::CompareFunction::GreaterEqual),
+   stencil:Default::default(),
+   bias:Default::default(),
+  }),
+  multisample:Default::default(),
+  fragment:Some(w::FragmentState{
+   module,
+   entry_point:Some("transparent"),
+   compilation_options:w::PipelineCompilationOptions{constants:&constants,..Default::default()},
+   targets:&targets,
+  }),
+  multiview_mask:None,
+  cache:None,
+ })
+}
 fn raster_with_constants(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->w::RenderPipeline{
+ raster_with_constants_timed(d,module,vs,fs,formats,depth,constants).0
+}
+fn raster_with_constants_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&'static str,f64)])->(w::RenderPipeline,CompileRecord){
  let recipe=format!("{vs} {fs:?} {formats:?} {depth} {constants:?}");
  let (vs,fs,formats,constants)=(vs.to_owned(),fs.map(str::to_owned),formats.to_vec(),constants.to_vec());
- render(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))
+ render_timed(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))
 }
 fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
  let shadow=matches!(vs,"terrain_near"|"terrain_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");

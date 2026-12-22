@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn skin_light_takes_the_last_attachment_when_the_sample_has_room() {
-        let source = super::super::graphics::forward(None, None, true, false, false);
+        let source = super::super::graphics::forward(None, true, false, false);
         for mask in 0..8 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let wide = plain.with_skin(true);
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn tile_feedback_yields_to_signals_and_skin_and_links_a_valid_shader() {
-        let source = super::super::graphics::forward(None, None, true, true, false);
+        let source = super::super::graphics::forward(None, true, true, false);
         for mask in 0..16 {
             let plain = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() };
             let skin = plain.with_skin(mask & 8 != 0);
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn indirect_gbuf_fits_within_32_byte_sample_budget_and_links_valid_shader() {
-        let source = super::super::graphics::forward(None, None, true, true, false);
+        let source = super::super::graphics::forward(None, true, true, false);
         for mask in 0..32 {
             let base = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() }
                 .with_skin(mask & 8 != 0)
@@ -543,7 +543,7 @@ mod tests {
         ];
         for demand in cases {
             for rtt in [false, true] {
-                let src = super::super::graphics::forward(None, None, true, demand.feedback, rtt);
+                let src = super::super::graphics::forward(None, true, demand.feedback, rtt);
                 let linked = crate::gpu::shader_source::link(&demand.link(src), true);
                 let module = naga::front::wgsl::parse_str(&linked).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&linked)));
                 Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)

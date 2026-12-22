@@ -8,7 +8,7 @@ mod detail;
 mod link;
 mod pool;
 pub(crate) mod tiles;
-pub(crate) use custom::{CustomMaterials, CustomShaderSpec};
+pub(crate) use custom::CustomMaterials;
 pub(crate) use link::{link, link_rtt, link_virtual};
 pub struct Materials{
     detail: detail::Detail,

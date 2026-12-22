@@ -5,11 +5,11 @@
 //! zero-recompile parameter updates, and headless GPU material baking.
 
 use super::*;
-use crate::materials::custom::{CustomMaterials, CustomShaderSpec};
+use crate::materials::custom::CustomMaterials;
 use std::collections::BTreeMap;
 use world::materials::{
-    BlendMode, FnParam, MaterialAsset, MaterialFunction, MaterialInstance, ParamKind, ParamSpec,
-    ParamValue, WgslType,
+    BlendMode, FnParam, MasterBindingUsage, MaterialAsset, MaterialFunction, MaterialInstance,
+    ParamKind, ParamSpec, ParamValue, WgslType, compile_master_shader, master_indices,
 };
 use world::{MaterialOverride, Presentation};
 
@@ -146,16 +146,26 @@ struct TestLayer<'a> {
     orm: &'a [u8],
 }
 
-struct CustomGpuHarness {
-    d: wgpu::Device,
-    q: wgpu::Queue,
-    size: u32,
-    spec: CustomShaderSpec,
+struct HarnessMaster {
+    bindings: MasterBindingUsage,
     solid_depth_pipe: wgpu::RenderPipeline,
     coverage_pipe: wgpu::RenderPipeline,
     shadow_pipe: wgpu::RenderPipeline,
     model_pipe: wgpu::RenderPipeline,
     transparent_pipe: wgpu::RenderPipeline,
+    bind_solid_depth: wgpu::BindGroup,
+    bind_coverage: wgpu::BindGroup,
+    bind_shadow: wgpu::BindGroup,
+    bind_model: wgpu::BindGroup,
+    bind_transparent: wgpu::BindGroup,
+    bind_refract: wgpu::BindGroup,
+}
+
+struct CustomGpuHarness {
+    d: wgpu::Device,
+    q: wgpu::Queue,
+    size: u32,
+    masters: BTreeMap<u32, HarnessMaster>,
     color_tex: wgpu::Texture,
     motion_tex: wgpu::Texture,
     depth_tex: wgpu::Texture,
@@ -165,15 +175,10 @@ struct CustomGpuHarness {
     idx_buf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
     inst_ids: wgpu::Buffer,
-    bind_solid_depth: wgpu::BindGroup,
-    bind_coverage: wgpu::BindGroup,
-    bind_shadow: wgpu::BindGroup,
-    bind_model: wgpu::BindGroup,
-    bind_transparent: wgpu::BindGroup,
-    bind_refract: wgpu::BindGroup,
 }
 
 impl CustomGpuHarness {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         d: wgpu::Device,
         q: wgpu::Queue,
@@ -189,35 +194,11 @@ impl CustomGpuHarness {
         use crate::gpu::{buf, empty, group, sample, tex, upload};
         use wgpu as w;
 
-        let spec = CustomShaderSpec::from_project(project);
-        let raw_main = spec.apply(include_str!("shaders/main.wgsl").to_owned());
-        let src = crate::materials::link_virtual(crate::materials::link(raw_main, false), false);
-        let linked = crate::gpu::shader_source::link(&src, true);
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("custom material test shader"),
-            source: w::ShaderSource::Wgsl(linked.into()),
-        });
-
+        let base_main = crate::materials::link_virtual(
+            crate::materials::link(include_str!("shaders/main.wgsl").to_owned(), false),
+            false,
+        );
         let formats = [w::TextureFormat::Rgba16Float, w::TextureFormat::Rgba16Float];
-        let solid_depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
-        let coverage_pipe = crate::gpu::raster(&d, &module, "visual", Some("coverage"), &formats, true);
-        let shadow_pipe = crate::gpu::raster(&d, &module, "visual_near", Some("visual_cutout"), &[], true);
-        let model_pipe = crate::gpu::forward_surface(
-            &d,
-            &module,
-            "visual",
-            "model_surface",
-            &formats,
-            crate::gpu::ForwardFeatures::default(),
-        );
-        let transparent_pipe = crate::gpu::forward_surface(
-            &d,
-            &module,
-            "visual",
-            "transparent",
-            &formats,
-            crate::gpu::ForwardFeatures::default(),
-        );
 
         let mk_rt = |label: &str, format: w::TextureFormat, usage: w::TextureUsages| {
             d.create_texture(&w::TextureDescriptor {
@@ -395,87 +376,141 @@ impl CustomGpuHarness {
         let ids: Vec<u32> = (0..cap as u32).collect();
         let inst_ids = upload(&d, "cm ids", B::VERTEX, &ids);
 
-        let bind_solid_depth = group(
-            &d,
-            &solid_depth_pipe,
-            &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)],
-        );
-
-        let mk_mask = |pipe: &w::RenderPipeline| {
-            let mut list = vec![
-                buf(0, &frame_buf),
-                sample(9, &tile_sampler),
-                tex(10, &mat_rgb),
-                buf(12, &surfaces_buf),
-                buf(14, &joints_buf),
-                buf(15, &ibuf),
-                buf(26, &deltas_buf),
-            ];
-            if spec.mask_needs_orm() {
-                list.push(tex(11, &mat_orm));
-            }
-            if spec.mask_needs_params() {
-                list.push(buf(16, &custom.buffer));
-            }
-            group(&d, pipe, &list)
-        };
-        let bind_coverage = mk_mask(&coverage_pipe);
-        let bind_shadow = mk_mask(&shadow_pipe);
-
-        let mk_fwd = |pipe: &w::RenderPipeline| {
-            let mut list = vec![
-                buf(0, &frame_buf),
-                tex(39, &sun_pair),
-                sample(3, &shadow_sampler),
-                tex(37, &sun_distant),
-                buf(28, &lights_buf),
-                buf(29, &clusters_buf),
-                buf(6, &probes_buf),
-                tex(8, &noise_view),
-                sample(9, &tile_sampler),
-                tex(10, &mat_rgb),
-                tex(11, &mat_orm),
-                buf(12, &surfaces_buf),
-                buf(13, &nodes_buf),
-                tex(22, &sky_view),
-                sample(23, &tile_sampler),
-                tex(32, &local_rad),
-                tex(33, &local_depth),
-                buf(44, &lamp_book_buf),
-                tex(45, &light_profiles),
-                buf(46, &lamp_tables_buf),
-                tex(47, &cloud_shadow),
-                sample(34, &shadow_sampler),
-                buf(14, &joints_buf),
-                buf(15, &ibuf),
-                buf(26, &deltas_buf),
-            ];
-            if spec.surface_needs_params() {
-                list.push(buf(16, &custom.buffer));
-            }
-            group(&d, pipe, &list)
-        };
-        let bind_model = mk_fwd(&model_pipe);
-        let bind_transparent = mk_fwd(&transparent_pipe);
-
         let dummy_scene = make_1x1(w::TextureFormat::Rgba16Float, 1, None);
         let dummy_depth = make_1x1(crate::gpu::DEPTH, 1, None);
-        let bind_refract = d.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("cm refract"),
-            layout: &transparent_pipe.get_bind_group_layout(1),
-            entries: &[tex(0, &dummy_scene), tex(1, &dummy_depth), sample(2, &tile_sampler)],
-        });
+
+        let build_master = |label: &str, src: &str, disable_deriv: bool, bu: MasterBindingUsage| {
+            let linked = crate::gpu::shader_source::link_custom(src, true, disable_deriv);
+            let module = d.create_shader_module(w::ShaderModuleDescriptor {
+                label: Some(label),
+                source: w::ShaderSource::Wgsl(linked.into()),
+            });
+            let solid_depth_pipe = crate::gpu::raster(&d, &module, "visual_depth", Some("solid_depth"), &formats, true);
+            let coverage_pipe = crate::gpu::raster(&d, &module, "visual", Some("coverage"), &formats, true);
+            let shadow_pipe = crate::gpu::raster(&d, &module, "visual_near", Some("visual_cutout"), &[], true);
+            let model_pipe = crate::gpu::forward_surface(
+                &d,
+                &module,
+                "visual",
+                "model_surface",
+                &formats,
+                crate::gpu::ForwardFeatures::default(),
+            );
+            let transparent_pipe = crate::gpu::forward_surface(
+                &d,
+                &module,
+                "visual",
+                "transparent",
+                &formats,
+                crate::gpu::ForwardFeatures::default(),
+            );
+
+            let mut solid_depth_entries = vec![
+                buf(0, &frame_buf),
+                buf(14, &joints_buf),
+                buf(15, &ibuf),
+                buf(26, &deltas_buf),
+            ];
+            if bu.vertex_uses_params {
+                solid_depth_entries.push(buf(16, &custom.buffer));
+            }
+            let bind_solid_depth = group(&d, &solid_depth_pipe, &solid_depth_entries);
+
+            let mk_mask = |pipe: &w::RenderPipeline| {
+                let mut list = vec![
+                    buf(0, &frame_buf),
+                    sample(9, &tile_sampler),
+                    tex(10, &mat_rgb),
+                    buf(12, &surfaces_buf),
+                    buf(14, &joints_buf),
+                    buf(15, &ibuf),
+                    buf(26, &deltas_buf),
+                ];
+                if bu.mask_uses_orm {
+                    list.push(tex(11, &mat_orm));
+                }
+                if bu.vertex_uses_params || bu.mask_uses_params {
+                    list.push(buf(16, &custom.buffer));
+                }
+                group(&d, pipe, &list)
+            };
+            let bind_coverage = mk_mask(&coverage_pipe);
+            let bind_shadow = mk_mask(&shadow_pipe);
+
+            let mk_fwd = |pipe: &w::RenderPipeline| {
+                let mut list = vec![
+                    buf(0, &frame_buf),
+                    tex(39, &sun_pair),
+                    sample(3, &shadow_sampler),
+                    tex(37, &sun_distant),
+                    buf(28, &lights_buf),
+                    buf(29, &clusters_buf),
+                    buf(6, &probes_buf),
+                    tex(8, &noise_view),
+                    sample(9, &tile_sampler),
+                    tex(10, &mat_rgb),
+                    tex(11, &mat_orm),
+                    buf(12, &surfaces_buf),
+                    buf(13, &nodes_buf),
+                    tex(22, &sky_view),
+                    sample(23, &tile_sampler),
+                    tex(32, &local_rad),
+                    tex(33, &local_depth),
+                    buf(44, &lamp_book_buf),
+                    tex(45, &light_profiles),
+                    buf(46, &lamp_tables_buf),
+                    tex(47, &cloud_shadow),
+                    sample(34, &shadow_sampler),
+                    buf(14, &joints_buf),
+                    buf(15, &ibuf),
+                    buf(26, &deltas_buf),
+                ];
+                if bu.surface_uses_params || bu.vertex_uses_params {
+                    list.push(buf(16, &custom.buffer));
+                }
+                group(&d, pipe, &list)
+            };
+            let bind_model = mk_fwd(&model_pipe);
+            let bind_transparent = mk_fwd(&transparent_pipe);
+            let bind_refract = d.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("cm refract"),
+                layout: &transparent_pipe.get_bind_group_layout(1),
+                entries: &[tex(0, &dummy_scene), tex(1, &dummy_depth), sample(2, &tile_sampler)],
+            });
+
+            HarnessMaster {
+                bindings: bu,
+                solid_depth_pipe,
+                coverage_pipe,
+                shadow_pipe,
+                model_pipe,
+                transparent_pipe,
+                bind_solid_depth,
+                bind_coverage,
+                bind_shadow,
+                bind_model,
+                bind_transparent,
+                bind_refract,
+            }
+        };
+
+        let mut masters = BTreeMap::new();
+        masters.insert(0, build_master("cm base", &base_main, false, MasterBindingUsage::default()));
+        for (name, master_id) in master_indices(project) {
+            let compiled = compile_master_shader(project, &name).expect("compile_master_shader");
+            let src = compiled.apply_to_main(&base_main);
+            let disable_deriv = compiled.has_surface || compiled.has_mask;
+            masters.insert(
+                master_id,
+                build_master(&format!("cm {name}"), &src, disable_deriv, compiled.bindings),
+            );
+        }
 
         Self {
             d,
             q,
             size,
-            spec,
-            solid_depth_pipe,
-            coverage_pipe,
-            shadow_pipe,
-            model_pipe,
-            transparent_pipe,
+            masters,
             color_tex,
             motion_tex,
             depth_tex,
@@ -485,12 +520,6 @@ impl CustomGpuHarness {
             idx_buf,
             ibuf,
             inst_ids,
-            bind_solid_depth,
-            bind_coverage,
-            bind_shadow,
-            bind_model,
-            bind_transparent,
-            bind_refract,
         }
     }
 
@@ -501,9 +530,24 @@ impl CustomGpuHarness {
         sun_dir: Vec3,
         debug_mode: u32,
         instances: &[Object],
-        solid_draws: &[(Range<u32>, Range<u32>)],
-        masked_draws: &[(Range<u32>, Range<u32>)],
-        transparent_draws: &[(Range<u32>, Range<u32>)],
+        solid_draws: &[(Range<u32>, Range<u32>, u32)],
+        masked_draws: &[(Range<u32>, Range<u32>, u32)],
+        transparent_draws: &[(Range<u32>, Range<u32>, u32)],
+    ) -> Vec<[f32; 4]> {
+        self.render_scene_at(cam, sun_dir, debug_mode, 0.0, instances, solid_draws, masked_draws, transparent_draws)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_scene_at(
+        &self,
+        cam: &crate::rig::View,
+        sun_dir: Vec3,
+        debug_mode: u32,
+        seconds: f32,
+        instances: &[Object],
+        solid_draws: &[(Range<u32>, Range<u32>, u32)],
+        masked_draws: &[(Range<u32>, Range<u32>, u32)],
+        transparent_draws: &[(Range<u32>, Range<u32>, u32)],
     ) -> Vec<[f32; 4]> {
         use crate::gpu::empty;
         use std::sync::{Arc, Mutex};
@@ -513,8 +557,8 @@ impl CustomGpuHarness {
         let mut fr = crate::lighting::Frame::default();
         fr.clip = cam.clip;
         fr.previous = cam.clip;
-        fr.eye = cam.eye.extend(0.0);
-        fr.view = Vec3::NEG_Z.extend(0.0);
+        fr.eye = cam.eye.extend(seconds);
+        fr.view = Vec3::NEG_Z.extend(seconds);
         fr.screen = vec4(self.size as f32, self.size as f32, 1.0, 0.0);
         fr.lens = vec4(self.size as f32, 0.0, 0.0, 1.0);
         fr.sun = sun_dir.normalize().extend(1.0);
@@ -563,26 +607,28 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             if !solid_draws.is_empty() {
-                pass.set_pipeline(&self.solid_depth_pipe);
-                pass.set_bind_group(0, &self.bind_solid_depth, &[]);
                 pass.set_vertex_buffer(0, self.vbuf.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
-                for (idx, inst) in solid_draws {
+                for (idx, inst, master) in solid_draws {
+                    let hm = &self.masters[master];
+                    pass.set_pipeline(&hm.solid_depth_pipe);
+                    pass.set_bind_group(0, &hm.bind_solid_depth, &[]);
                     pass.draw_indexed(idx.clone(), 0, inst.clone());
                 }
             }
             if !masked_draws.is_empty() {
-                pass.set_pipeline(&self.coverage_pipe);
-                pass.set_bind_group(0, &self.bind_coverage, &[]);
                 pass.set_vertex_buffer(0, self.vbuf.slice(..));
                 pass.set_vertex_buffer(1, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
-                for (idx, inst) in masked_draws {
+                for (idx, inst, master) in masked_draws {
+                    let hm = &self.masters[master];
+                    pass.set_pipeline(&hm.coverage_pipe);
+                    pass.set_bind_group(0, &hm.bind_coverage, &[]);
                     pass.draw_indexed(idx.clone(), 0, inst.clone());
                 }
             }
         }
-        // Pass 2: Forward opaque + transparent shading.
+        // Pass 2: Forward opaque + transparent shading (per-Master pipelines).
         {
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("cm forward"),
@@ -608,23 +654,25 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             if !solid_draws.is_empty() || !masked_draws.is_empty() {
-                pass.set_pipeline(&self.model_pipe);
-                pass.set_bind_group(0, &self.bind_model, &[]);
                 pass.set_vertex_buffer(0, self.vbuf.slice(..));
                 pass.set_vertex_buffer(1, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
-                for (idx, inst) in solid_draws.iter().chain(masked_draws.iter()) {
+                for (idx, inst, master) in solid_draws.iter().chain(masked_draws.iter()) {
+                    let hm = &self.masters[master];
+                    pass.set_pipeline(&hm.model_pipe);
+                    pass.set_bind_group(0, &hm.bind_model, &[]);
                     pass.draw_indexed(idx.clone(), 0, inst.clone());
                 }
             }
             if !transparent_draws.is_empty() {
-                pass.set_pipeline(&self.transparent_pipe);
-                pass.set_bind_group(0, &self.bind_transparent, &[]);
-                pass.set_bind_group(1, &self.bind_refract, &[]);
                 pass.set_vertex_buffer(0, self.vbuf.slice(..));
                 pass.set_vertex_buffer(1, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
-                for (idx, inst) in transparent_draws {
+                for (idx, inst, master) in transparent_draws {
+                    let hm = &self.masters[master];
+                    pass.set_pipeline(&hm.transparent_pipe);
+                    pass.set_bind_group(0, &hm.bind_transparent, &[]);
+                    pass.set_bind_group(1, &hm.bind_refract, &[]);
                     pass.draw_indexed(idx.clone(), 0, inst.clone());
                 }
             }
@@ -690,7 +738,16 @@ impl CustomGpuHarness {
     fn render_shadow_depth(
         &self,
         instances: &[Object],
-        draws: &[(Range<u32>, Range<u32>)],
+        draws: &[(Range<u32>, Range<u32>, u32)],
+    ) -> Vec<f32> {
+        self.render_shadow_depth_at(0.0, instances, draws)
+    }
+
+    fn render_shadow_depth_at(
+        &self,
+        seconds: f32,
+        instances: &[Object],
+        draws: &[(Range<u32>, Range<u32>, u32)],
     ) -> Vec<f32> {
         use crate::gpu::empty;
         use std::sync::{Arc, Mutex};
@@ -702,6 +759,7 @@ impl CustomGpuHarness {
         let mut fr = crate::lighting::Frame::default();
         fr.sun_near = proj * view;
         fr.sun = vec4(0.0, 0.0, 1.0, 1.0);
+        fr.eye = vec4(0.0, 0.0, 5.0, seconds);
         self.q.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&fr));
         if !instances.is_empty() {
             self.q.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(instances));
@@ -720,11 +778,12 @@ impl CustomGpuHarness {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.shadow_pipe);
-            pass.set_bind_group(0, &self.bind_shadow, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
-            for (idx, inst) in draws {
+            for (idx, inst, master) in draws {
+                let hm = &self.masters[master];
+                pass.set_pipeline(&hm.shadow_pipe);
+                pass.set_bind_group(0, &hm.bind_shadow, &[]);
                 pass.draw_indexed(idx.clone(), 0, inst.clone());
             }
         }
@@ -808,12 +867,12 @@ fn push_quad(stream: &mut Stream, x0: f32, y0: f32, x1: f32, y1: f32, z: f32) ->
     piece
 }
 
-fn collect_draws(batch: &Batch, masked: Option<bool>) -> Vec<(Range<u32>, Range<u32>)> {
+fn collect_draws(batch: &Batch, masked: Option<bool>) -> Vec<(Range<u32>, Range<u32>, u32)> {
     batch
         .draws
         .iter()
         .filter(|d| masked.is_none_or(|m| d.masked == m))
-        .map(|d| (d.indices.clone(), d.instances.clone()))
+        .map(|d| (d.indices.clone(), d.instances.clone(), d.custom_master))
         .collect()
 }
 
@@ -1416,7 +1475,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
     let trans = collect_draws(&plan.transparent, None);
     assert_eq!(solid.len(), 1);
     assert_eq!(trans.len(), 2, "Translucent custom materials must route to transparent pass");
-    for (_, inst_range) in &trans {
+    for (_, inst_range, _) in &trans {
         assert_ne!(plan.instances[inst_range.start as usize].custom_mat[2] & 8, 0);
     }
 
@@ -1604,8 +1663,8 @@ return o;"#
         16,
     );
     assert!(
-        gpu.spec.mask_needs_orm(),
-        "material calling oe_sample without separate mask must set mask_needs_orm"
+        gpu.masters[&1].bindings.mask_uses_orm,
+        "material calling oe_sample without separate mask must set mask_uses_orm"
     );
 
     let solid = collect_draws(&plan.opaque, Some(false));
@@ -1921,4 +1980,908 @@ fn terrain_custom_material_header_and_materials_terrain_resolve_cleanly() {
     mats.terrain(&mut frame, project.game.terrain(), &project)
         .expect("procedural custom terrain ground material must not error");
     assert_eq!(frame.ground_layers[0][0], 0);
+}
+
+// =============================================================================
+// Phase 2 Live GPU Tests & Per-Master Compile-Time Benchmark
+// =============================================================================
+
+#[cfg(not(target_arch = "wasm32"))]
+fn headless_quad_fixture(
+    materials: BTreeMap<String, MaterialAsset>,
+    instances: BTreeMap<String, MaterialInstance>,
+    quads: &[(&str, [f32; 4], f32, &str)], // (entity_id, [x0,y0,x1,y1], z, material_id)
+) -> (Project, String, Vec<u8>, Vec<u8>) {
+    let mut stream = Stream::default();
+    let mut manifest = Manifest {
+        version: 1,
+        ..Default::default()
+    };
+    manifest.labels.insert(2000, "camera".into());
+    let mut entities = vec![json!({
+        "id": "camera",
+        "name": "Camera",
+        "components": {
+            "Transform": {"translation": [0, 0, 4]},
+            "Camera": {"target": [0, 0, 0], "fov": 50}
+        }
+    })];
+    for (idx, &(eid, [x0, y0, x1, y1], z, mat_id)) in quads.iter().enumerate() {
+        let piece = push_quad(&mut stream, x0, y0, x1, y1, z);
+        manifest.visuals.models.push(Model {
+            source: "quad".into(),
+            pieces: vec![piece],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(idx as u32);
+        manifest.labels.insert(2001 + idx as u32, eid.into());
+        entities.push(json!({
+            "id": eid,
+            "name": eid,
+            "components": {
+                "Transform": {"translation": [0, 0, 0]},
+                "Driver": {},
+                "Visual": {"kind": "model", "asset": "quad", "material": mat_id}
+            }
+        }));
+    }
+    let geo = art::scene::Geometry {
+        visuals: stream,
+        ..Default::default()
+    };
+    let (page, base) = geo.encode(0, "base.bin", 0);
+    manifest.pages.push(page);
+    let manifest_text = serde_json::to_string(&manifest).unwrap();
+
+    let mut project = world::fixtures::example();
+    project.game.requirements.clear();
+    project.kits.clear();
+    project.game.terrain = Some(world::Terrain::default());
+    project.game.play = Some(world::Play::default());
+    project.assets.insert(
+        "quad".into(),
+        serde_json::from_value(json!({
+            "format": "model",
+            "digest": "p2quad",
+            "source": "quad.glb",
+            "license": "fixture"
+        }))
+        .unwrap(),
+    );
+    project.materials = materials;
+    project.material_instances = instances;
+    project.scene = serde_json::from_value(json!({
+        "schema": 1,
+        "scene": project.game.scene,
+        "entities": entities,
+    }))
+    .unwrap();
+    let src = "return {step(f){return {state:{t:f.tick}}}}";
+    project.scripts.insert(project.game.rules.clone(), src.into());
+    let code = world::cook_rules(src).unwrap();
+    (project, manifest_text, base, code)
+}
+
+/// Phase 2A-1: WPO live GPU render test.
+/// Verifies:
+/// - Forward pass pixels visibly shift upward (+0.5m) vs un-displaced control
+/// - `visual_depth` (`solid_depth`) matches `visual` (`model_surface`) under `CompareFunction::Equal`
+/// - Shadow depth (`visual_near`) shifts identically with WPO displacement
+/// - Advancing `seconds` updates WPO displacement, moves rendered pixels & shadow, and invalidates shadow stamp
+/// - End-to-end `Renderer::open_headless` draws WPO cleanly without validation errors.
+#[test]
+fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_animates() {
+    let Some((d, q)) = request_test_device() else {
+        return;
+    };
+
+    let mut project = flat_project();
+    project.assets.insert(
+        "quad".into(),
+        serde_json::from_value(json!({
+            "format": "model",
+            "digest": "cmwpo",
+            "source": "quad.glb",
+            "license": "fixture"
+        }))
+        .unwrap(),
+    );
+    project.materials.insert(
+        "wpo_lift".into(),
+        MaterialAsset {
+            max_displacement_m: Some(1.0),
+            params: BTreeMap::from([("lift".into(), scalar_spec(0.5))]),
+            vertex: Some(
+                "var o = oe_vertex(v);\nlet dy = params.lift + 0.25 * sin(v.seconds * 3.14159265);\no.offset = vec3f(0.0, dy, 0.0);\nreturn o;"
+                    .into(),
+            ),
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.95, 0.15, 0.85); o.emission = o.base; return o;".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    project.materials.insert(
+        "static_ctrl".into(),
+        MaterialAsset {
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.15, 0.90, 0.30); o.emission = o.base; return o;".into(),
+            ),
+            ..Default::default()
+        },
+    );
+
+    let mut stream = Stream::default();
+    // Left quad = static control in y=[-0.35, 0.35]; Right quad = WPO-displaced quad at identical rest y=[-0.35, 0.35].
+    let ctrl_piece = push_quad(&mut stream, -0.85, -0.35, -0.15, 0.35, 0.0);
+    let wpo_piece = push_quad(&mut stream, 0.15, -0.35, 0.85, 0.35, 0.0);
+    let mut manifest = Manifest::default();
+    for (slot, piece) in [ctrl_piece, wpo_piece].into_iter().enumerate() {
+        manifest.visuals.models.push(Model {
+            source: "quad".into(),
+            pieces: vec![piece],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(slot as u32);
+    }
+    project.scene = serde_json::from_value(json!({
+        "schema": 1,
+        "scene": project.game.scene,
+        "entities": [
+            {"id": "ctrl", "name": "Ctrl", "components": {"Transform": {"translation": [0, 0, 0]}, "Visual": {"kind": "model", "asset": "quad", "material": "static_ctrl"}}},
+            {"id": "wpo", "name": "Wpo", "components": {"Transform": {"translation": [0, 0, 0]}, "Visual": {"kind": "model", "asset": "quad", "material": "wpo_lift"}}}
+        ]
+    }))
+    .unwrap();
+
+    let mut custom = CustomMaterials::new(&d, &project);
+    let state = init_state(&project);
+    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+
+    let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
+    plan.shadow_keys = Some(Vec::new());
+    let cam = ortho_camera();
+    plan.wind_clock = 0.0;
+    plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
+    custom.upload(&q);
+
+    // Verify WPO flag bit 4 (16), max_displacement in lane 3, and shadow routing.
+    let wpo_master_id = custom.master_ids["wpo_lift"];
+    let wpo_inst = plan
+        .instances
+        .iter()
+        .find(|o| o.custom_mat[0] == wpo_master_id)
+        .expect("wpo instance");
+    assert_ne!(wpo_inst.custom_mat[2] & 16, 0, "WPO has_vertex bit 4 must be set");
+    assert!((f32::from_bits(wpo_inst.custom_mat[3]) - 1.0).abs() < 1e-5, "maxDisplacementMeters must pack in custom_mat[3]");
+    assert_eq!(plan.shadow.custom_ranges.len(), 1, "WPO caster must route to custom shadow range");
+    assert_eq!(plan.shadow.custom_ranges[0].master, wpo_master_id);
+    assert!(!plan.shadow.custom_ranges[0].masked, "Opaque WPO caster must use depth-only shadow_opaque");
+    let stamp_t0 = plan.shadow_keys.as_ref().unwrap()[1].stamp;
+
+    let size = 64u32;
+    let white4 = [255u8; 4 * 4];
+    let orm4 = [128u8, 128, 200, 0].repeat(4);
+    let gpu = CustomGpuHarness::new(
+        d,
+        q,
+        &project,
+        &custom,
+        &stream.vertices,
+        &stream.indices,
+        size,
+        2,
+        &[TestLayer { rgb: &white4, orm: &orm4 }],
+        16,
+    );
+    let solid = collect_draws(&plan.opaque, Some(false));
+    let shadow_draws = collect_draws(&plan.shadow, None);
+
+    // Helper mapping world y in [-1, 1] -> pixel row (top = +1 -> y=0, bottom = -1 -> y=size-1).
+    let py_of = |wy: f32| (((1.0 - wy) * 0.5) * size as f32).clamp(0.0, (size - 1) as f32) as u32;
+    let x_ctrl = size / 4;     // x = -0.5
+    let x_wpo = size * 3 / 4;  // x = +0.5
+
+    // Frame 1 (seconds = 0.0 -> dy = +0.5 -> shifted y in [0.15, 0.85]).
+    let px_t0 = gpu.render_scene_at(&cam, Vec3::Z, 7, 0.0, &plan.instances, &solid, &[], &[]);
+    let ctrl_rest = gpu.px(&px_t0, x_ctrl, py_of(-0.20));
+    let ctrl_high = gpu.px(&px_t0, x_ctrl, py_of(0.55));
+    let wpo_rest_vacated = gpu.px(&px_t0, x_wpo, py_of(-0.20));
+    let wpo_shifted_hit = gpu.px(&px_t0, x_wpo, py_of(0.55));
+    assert!(ctrl_rest[1] > 0.7, "control quad must cover rest y=-0.20: {ctrl_rest:?}");
+    assert!(ctrl_high[1] < 0.01, "control quad must NOT cover y=+0.55: {ctrl_high:?}");
+    assert!(
+        wpo_rest_vacated[0] < 0.01 && wpo_rest_vacated[2] < 0.01,
+        "WPO quad must have shifted UP out of y=-0.20: {wpo_rest_vacated:?}"
+    );
+    assert!(
+        wpo_shifted_hit[0] > 0.85 && wpo_shifted_hit[2] > 0.75,
+        "WPO quad must render at shifted y=+0.55 and pass visual_depth CompareFunction::Equal: {wpo_shifted_hit:?}"
+    );
+
+    // Shadow depth at t = 0.0 must also shift upward to cover y = +0.55 and vacate y = -0.20.
+    let sh_t0 = gpu.render_shadow_depth_at(0.0, &plan.instances, &shadow_draws);
+    assert!(gpu.depth_px(&sh_t0, x_wpo, py_of(0.55)) < 0.99, "WPO shadow must cover shifted y=+0.55");
+    assert!((gpu.depth_px(&sh_t0, x_wpo, py_of(-0.20)) - 1.0).abs() < 1e-5, "WPO shadow must vacate y=-0.20");
+
+    // Frame 2 (seconds = 0.5 -> sin(pi/2)=1 -> dy = +0.75 -> shifted y in [0.40, 1.10]).
+    plan.wind_clock = 0.5;
+    plan.extract_with_custom(&manifest.visuals, &cam, 0.5, false, false, 32, None, Some(&mut custom), |_| None);
+    let stamp_t1 = plan.shadow_keys.as_ref().unwrap()[1].stamp;
+    assert_ne!(stamp_t0, stamp_t1, "advancing seconds must invalidate WPO shadow caster stamp");
+
+    let px_t1 = gpu.render_scene_at(&cam, Vec3::Z, 7, 0.5, &plan.instances, &solid, &[], &[]);
+    let wpo_mid_t0 = gpu.px(&px_t0, x_wpo, py_of(0.25));
+    let wpo_mid_t1 = gpu.px(&px_t1, x_wpo, py_of(0.25));
+    let wpo_top_t1 = gpu.px(&px_t1, x_wpo, py_of(0.90));
+    assert!(wpo_mid_t0[0] > 0.85, "at t=0.0 y=+0.25 must be inside [0.15,0.85]: {wpo_mid_t0:?}");
+    assert!(wpo_mid_t1[0] < 0.01, "at t=0.5 y=+0.25 must be vacated ([0.40,1.10]): {wpo_mid_t1:?}");
+    assert!(wpo_top_t1[0] > 0.85, "at t=0.5 y=+0.90 must be covered: {wpo_top_t1:?}");
+
+    let sh_t1 = gpu.render_shadow_depth_at(0.5, &plan.instances, &shadow_draws);
+    assert!((gpu.depth_px(&sh_t1, x_wpo, py_of(0.25)) - 1.0).abs() < 1e-5, "at t=0.5 shadow at y=+0.25 must vacate");
+    assert!(gpu.depth_px(&sh_t1, x_wpo, py_of(0.90)) < 0.99, "at t=0.5 shadow at y=+0.90 must be cast");
+
+    // End-to-end live Renderer check with WPO.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            project.materials.clone(),
+            BTreeMap::new(),
+            &[("wpo", [-0.6, -0.3, 0.6, 0.3], 0.0, "wpo_lift")],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let mut r = crate::Renderer::open_headless(
+            &game,
+            &manifest_text,
+            false,
+            64,
+            64,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+            crate::Level { base, coarse: None },
+        )
+        .unwrap();
+        assert!(r.draw(&game, r#"{"eye":[0,0.4,4],"target":[0,0.4,0],"fov":45,"seconds":0.0}"#).unwrap());
+        let img0 = crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, 64, 64)).unwrap();
+        assert!(r.draw(&game, r#"{"eye":[0,0.4,4],"target":[0,0.4,0],"fov":45,"seconds":0.5}"#).unwrap());
+        let img1 = crate::render::native::wait(Some(&r.device), r.linear_pixels(0, 0, 64, 64)).unwrap();
+        let diff: f32 = img0.iter().zip(&img1).map(|(a, b)| (a - b).abs()).sum();
+        assert!(diff > 5.0, "advancing seconds in full Renderer must visibly move WPO pixels (diff={diff})");
+    }
+}
+
+/// Phase 2A-2: Selective per-Master hot-reload, LRU 0 ms undo cache hit,
+/// parameter-only zero-compile fast path, and exact `report()["customMaterials"]` contract.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_selective_hot_reload_and_lru_undo_and_param_fast_path() {
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "master_a".into(),
+        MaterialAsset {
+            unlit: true,
+            params: BTreeMap::from([("tint".into(), color_spec("#ff2222"))]),
+            surface: Some("var o = oe_surface(p); o.base = params.tint; return o;".into()),
+            ..Default::default()
+        },
+    );
+    let master_b_orig = "var o = oe_surface(p); o.base = params.tint * 0.95; return o;".to_string();
+    mats.insert(
+        "master_b".into(),
+        MaterialAsset {
+            unlit: true,
+            params: BTreeMap::from([("tint".into(), color_spec("#2244ff"))]),
+            surface: Some(master_b_orig.clone()),
+            ..Default::default()
+        },
+    );
+    let mut insts = BTreeMap::new();
+    insts.insert(
+        "inst_a".into(),
+        MaterialInstance {
+            parent: "master_a".into(),
+            params: BTreeMap::from([("tint".into(), ParamValue::Text("#ff3333".into()))]),
+            ..Default::default()
+        },
+    );
+    insts.insert(
+        "inst_b".into(),
+        MaterialInstance {
+            parent: "master_b".into(),
+            params: BTreeMap::from([("tint".into(), ParamValue::Text("#2266ff".into()))]),
+            ..Default::default()
+        },
+    );
+
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        insts,
+        &[
+            ("left", [-1.2, -0.6, -0.1, 0.6], 0.0, "inst_a"),
+            ("right", [0.1, -0.6, 1.2, 0.6], 0.0, "inst_b"),
+        ],
+    );
+    let make_game = |p: &Project| crate::Game::new(&serde_json::to_string(p).unwrap(), &code).unwrap();
+    let g1 = make_game(&project);
+    let mut renderer = crate::Renderer::open_headless(
+        &g1,
+        &manifest_text,
+        false,
+        64,
+        48,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless");
+
+    let draw_opts = r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#;
+    assert!(renderer.draw(&g1, draw_opts).expect("initial draw"));
+
+    // Verify exact report()["customMaterials"] schema.
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    let cm = &rep["customMaterials"];
+    assert_eq!(cm["activeMasters"], 2);
+    assert_eq!(cm["cachedEntries"], 2);
+    assert!(cm["totalPipelines"].as_u64().unwrap() >= 2);
+    assert!(cm["masters"].as_array().unwrap().len() == 2);
+    for m in cm["masters"].as_array().unwrap() {
+        assert_eq!(m["digest"].as_str().unwrap().len(), 64);
+        assert!(m["pipelineCount"].as_u64().unwrap() >= 1);
+        assert!(m.get("hasSurface").is_some());
+        assert!(m.get("hasMask").is_some());
+        assert!(m.get("hasVertex").is_some());
+        assert!(m.get("maxDisplacementMeters").is_some());
+        assert!(m.get("compileMs").is_some());
+        assert!(m.get("cacheHit").is_some());
+        assert!(m.get("dxilHits").is_some());
+        assert!(m.get("dxilMisses").is_some());
+        assert!(m.get("dxilCompileMs").is_some());
+    }
+
+    // 1. Edit ONLY Master B's WGSL -> basePipelinesRebuilt=false, compiled=1, cached=1 (Master A hit!).
+    project.materials.get_mut("master_b").unwrap().surface =
+        Some("var o = oe_surface(p); o.base = params.tint * 0.5 + vec3f(0.0, 0.4, 0.0); return o;".into());
+    let g2 = make_game(&project);
+    let r_edit: Value = serde_json::from_str(
+        &renderer.replace_materials_now(&g2, &manifest_text, &[]).expect("edit master_b"),
+    )
+    .unwrap();
+    assert_eq!(r_edit["ok"], true);
+    assert_eq!(r_edit["basePipelinesRebuilt"], false);
+    assert_eq!(r_edit["pipelinesRebuilt"], true);
+    assert_eq!(r_edit["customMastersCompiled"], 1);
+    assert_eq!(r_edit["customMastersCached"], 1);
+    assert_eq!(r_edit["texturesReused"], true);
+    assert!(r_edit["customMaterials"]["cachedEntries"].as_u64().unwrap() == 3);
+    assert!(renderer.draw(&g2, draw_opts).expect("draw after edit"));
+
+    // 2. Revert Master B's WGSL -> 0 ms LRU undo cache hit (compiled=0, cached=2)!
+    project.materials.get_mut("master_b").unwrap().surface = Some(master_b_orig);
+    let g3 = make_game(&project);
+    let r_undo: Value = serde_json::from_str(
+        &renderer.replace_materials_now(&g3, &manifest_text, &[]).expect("revert master_b"),
+    )
+    .unwrap();
+    assert_eq!(r_undo["ok"], true);
+    assert_eq!(r_undo["basePipelinesRebuilt"], false);
+    assert_eq!(r_undo["pipelinesRebuilt"], false);
+    assert_eq!(r_undo["customMastersCompiled"], 0);
+    assert_eq!(r_undo["customMastersCached"], 2);
+    assert_eq!(r_undo["customCompileMs"].as_f64().unwrap(), 0.0);
+    assert!(renderer.draw(&g3, draw_opts).expect("draw after LRU undo"));
+
+    // 3. Edit ONLY a MaterialInstance param -> 0 compiles, uniform upload only!
+    project
+        .material_instances
+        .get_mut("inst_b")
+        .unwrap()
+        .params
+        .insert("tint".into(), ParamValue::Text("#00ff66".into()));
+    let g4 = make_game(&project);
+    let r_param: Value = serde_json::from_str(
+        &renderer.replace_materials_now(&g4, &manifest_text, &[]).expect("edit inst_b param"),
+    )
+    .unwrap();
+    assert_eq!(r_param["ok"], true);
+    assert_eq!(r_param["pipelinesRebuilt"], false);
+    assert_eq!(r_param["basePipelinesRebuilt"], false);
+    assert_eq!(r_param["customMastersCompiled"], 0);
+    assert_eq!(r_param["customMastersCached"], 2);
+    assert!(renderer.draw(&g4, draw_opts).expect("draw after param tweak"));
+}
+
+/// Phase 2A-3: Zero-param custom Masters (surface-only, vertex-only WPO,
+/// mask-only, and vertex+mask) compile and render with ZERO wgpu bind-group
+/// layout validation errors across normal, shadow, and ID passes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_zero_param_custom_masters_surface_vertex_and_masked() {
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "zp_surface".into(),
+        MaterialAsset {
+            unlit: true,
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.9, 0.2, 0.2); return o;".into()),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "zp_vertex".into(),
+        MaterialAsset {
+            max_displacement_m: Some(0.4),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.15 * sin(v.seconds + v.position.x), 0.0); return o;".into()),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "zp_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            mask: Some("return select(0.0, 1.0, p.uv.x < 0.5);".into()),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "zp_wpo_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            max_displacement_m: Some(0.4),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.1, 0.0); return o;".into()),
+            mask: Some("return select(0.0, 1.0, p.uv.y < 0.5);".into()),
+            ..Default::default()
+        },
+    );
+
+    let (project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("q0", [-1.4, -0.5, -0.8, 0.5], 0.0, "zp_surface"),
+            ("q1", [-0.6, -0.5, 0.0, 0.5], 0.0, "zp_vertex"),
+            ("q2", [0.1, -0.5, 0.7, 0.5], 0.0, "zp_masked"),
+            ("q3", [0.8, -0.5, 1.4, 0.5], 0.0, "zp_wpo_masked"),
+        ],
+    );
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        64,
+        48,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless zero-param masters");
+
+    // Normal lit + shadow pass
+    assert!(renderer.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#).expect("zero-param draw"));
+    // Object-ID debug pass (exercises coverage[1] / id_coverage on all zero-param masters!)
+    assert!(renderer.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"debug":4}"#).expect("zero-param id draw"));
+    // Wait on device to flush any async validation callback.
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    assert_eq!(rep["customMaterials"]["activeMasters"], 4);
+}
+
+/// Phase 2A-4: Back-to-front translucent interleaving across DIFFERENT custom
+/// translucent Masters (Red M1 behind Blue M2 behind Red M1).
+/// Proves transparent draws are strictly sorted back-to-front and NEVER grouped
+/// by `custom_master` out of depth order, and each Master binds its own `@group(1)` refract group.
+#[test]
+fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
+    let Some((d, q)) = request_test_device() else {
+        return;
+    };
+
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "trans_red".into(),
+        MaterialAsset {
+            blend: BlendMode::Translucent,
+            two_sided: true,
+            unlit: true,
+            surface: Some("var o = oe_surface(p); o.base = vec3f(1.0, 0.0, 0.0); o.opacity = 0.5; return o;".into()),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "trans_blue".into(),
+        MaterialAsset {
+            blend: BlendMode::Translucent,
+            two_sided: true,
+            unlit: true,
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.0, 0.0, 1.0); o.opacity = 0.5; return o;".into()),
+            ..Default::default()
+        },
+    );
+
+    let mut project = flat_project();
+    project.assets.insert(
+        "quad".into(),
+        serde_json::from_value(json!({
+            "format": "model",
+            "digest": "cmorder",
+            "source": "quad.glb",
+            "license": "fixture"
+        }))
+        .unwrap(),
+    );
+    project.materials = mats.clone();
+
+    let mut stream = Stream::default();
+    // 3 overlapping full quads: far red (-0.6), mid blue (0.0), near red (+0.6).
+    let q_far = push_quad(&mut stream, -0.8, -0.8, 0.8, 0.8, -0.6);
+    let q_mid = push_quad(&mut stream, -0.8, -0.8, 0.8, 0.8, 0.0);
+    let q_near = push_quad(&mut stream, -0.8, -0.8, 0.8, 0.8, 0.6);
+    let mut manifest = Manifest::default();
+    for (slot, piece) in [q_far, q_mid, q_near].into_iter().enumerate() {
+        manifest.visuals.models.push(Model {
+            source: "quad".into(),
+            pieces: vec![piece],
+            ..Default::default()
+        });
+        manifest.visuals.slots.push(slot as u32);
+    }
+    // Intentionally insert entities in non-sorted order (near, far, mid) to prove sorting works.
+    project.scene = serde_json::from_value(json!({
+        "schema": 1,
+        "scene": project.game.scene,
+        "entities": [
+            {"id": "near_red", "name": "NearRed", "components": {"Transform": {"translation": [0, 0, 0]}, "Visual": {"kind": "model", "asset": "quad", "material": "trans_red"}}},
+            {"id": "far_red", "name": "FarRed", "components": {"Transform": {"translation": [0, 0, 0]}, "Visual": {"kind": "model", "asset": "quad", "material": "trans_red"}}},
+            {"id": "mid_blue", "name": "MidBlue", "components": {"Transform": {"translation": [0, 0, 0]}, "Visual": {"kind": "model", "asset": "quad", "material": "trans_blue"}}}
+        ]
+    }))
+    .unwrap();
+    // Map slots cleanly: near_red -> slot 2 (+0.6), far_red -> slot 0 (-0.6), mid_blue -> slot 1 (0.0).
+    manifest.visuals.slots = vec![2, 0, 1];
+
+    let mut custom = CustomMaterials::new(&d, &project);
+    let state = init_state(&project);
+    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+
+    let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
+    let cam = ortho_camera();
+    plan.extract_with_custom(&manifest.visuals, &cam, 0.0, true, false, 32, None, Some(&mut custom), |_| None);
+    custom.upload(&q);
+
+    let red_id = custom.master_ids["trans_red"];
+    let blue_id = custom.master_ids["trans_blue"];
+    let trans = collect_draws(&plan.transparent, None);
+    let order: Vec<u32> = trans.iter().map(|d| d.2).collect();
+    assert_eq!(
+        order,
+        vec![red_id, blue_id, red_id],
+        "transparent batch MUST preserve strict back-to-front interleaved order [red, blue, red], never grouped!"
+    );
+
+    let size = 64u32;
+    let white4 = [255u8; 4 * 4];
+    let orm4 = [128u8, 128, 200, 0].repeat(4);
+    let gpu = CustomGpuHarness::new(
+        d,
+        q,
+        &project,
+        &custom,
+        &stream.vertices,
+        &stream.indices,
+        size,
+        2,
+        &[TestLayer { rgb: &white4, orm: &orm4 }],
+        16,
+    );
+    let pixels = gpu.render_scene(&cam, Vec3::Z, 0, &plan.instances, &[], &[], &trans);
+    let center = gpu.px(&pixels, size / 2, size / 2);
+    // Exact over-black compositing:
+    //   After Far Red (0.5): (0.5, 0, 0)
+    //   After Mid Blue (0.5): (0.25, 0, 0.5)
+    //   After Near Red (0.5): (0.625, 0, 0.25)
+    assert!(
+        (center[0] - 0.625).abs() < 0.06 && (center[2] - 0.25).abs() < 0.06 && center[0] > center[2] * 2.0,
+        "expected back-to-front composited RGB ~= (0.625, 0, 0.25), got {center:?}"
+    );
+
+    // Also verify end-to-end inside full `Renderer::open_headless` (testing per-Master @group(1) refract)!
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("far_red", [-1.2, -1.2, 1.2, 1.2], -0.6, "trans_red"),
+                ("mid_blue", [-1.2, -1.2, 1.2, 1.2], 0.0, "trans_blue"),
+                ("near_red", [-1.2, -1.2, 1.2, 1.2], 0.6, "trans_red"),
+            ],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let mut r = crate::Renderer::open_headless(
+            &game,
+            &manifest_text,
+            false,
+            64,
+            64,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+            crate::Level { base, coarse: None },
+        )
+        .unwrap();
+        assert!(r.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#).unwrap());
+        let rgb = crate::render::native::wait(Some(&r.device), r.linear_pixels(32, 32, 1, 1)).unwrap();
+        // Sky behind quads adds small neutral haze, but Red > Blue strongly (whereas wrong Red-then-Blue order gives Blue > Red).
+        assert!(
+            rgb[0] > rgb[2] + 0.25,
+            "full Renderer back-to-front translucent interleaving must keep Near Red dominating Blue: {rgb:?}"
+        );
+    }
+}
+
+/// Phase 2A-5: >64 distinct programmable Masters (68 Masters) compile and
+/// render cleanly with no 64-material cap.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_over_64_programmable_masters_supported_without_cap() {
+    let mut mats = BTreeMap::new();
+    for i in 0..68usize {
+        let r = format!("{:.3}", ((i % 17) as f32 + 1.0) / 18.0);
+        let g = format!("{:.3}", ((i / 17) as f32 + 1.0) / 5.0);
+        mats.insert(
+            format!("master_{i:02}"),
+            MaterialAsset {
+                unlit: true,
+                surface: Some(format!(
+                    "var o = oe_surface(p); o.base = vec3f({r}, {g}, 0.25); return o;"
+                )),
+                ..Default::default()
+            },
+        );
+    }
+    let (project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[("q", [-0.5, -0.5, 0.5, 0.5], 0.0, "master_67")],
+    );
+    assert_eq!(master_indices(&project).len(), 68);
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        32,
+        32,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless with 68 programmable masters");
+    assert!(renderer.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#).unwrap());
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    assert_eq!(rep["customMaterials"]["activeMasters"], 68);
+    assert_eq!(rep["customMaterials"]["masters"].as_array().unwrap().len(), 68);
+    let cm_runtime = CustomMaterials::new(&renderer.device, &project);
+    assert_eq!(cm_runtime.master_ids.len(), 68);
+}
+
+/// Phase 2A-6: Per-Master pipeline compile-time measurement benchmark.
+/// Measures cold vs warm cache hit across 1, 5, and 10 distinct Masters
+/// (covering opaque, masked, translucent, and WPO) on a real GPU device, plus
+/// selective 1-of-10 hot-reload and 0 ms LRU undo, printing exact ms/master and
+/// pipelines/master for Windows first-launch budgeting.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn measure_per_master_pipeline_compile_time() {
+    use std::time::Instant;
+
+    let make_archetype_master = |idx: usize, salt: usize| -> (String, MaterialAsset) {
+        let name = format!("bench_m{idx:02}");
+        let k = format!("{:.4}", (idx as f32 + 1.0) * 0.03 + (salt as f32) * 0.001);
+        let asset = match idx % 4 {
+            0 => MaterialAsset {
+                // Opaque surface-only (1 pipeline)
+                params: BTreeMap::from([("tint".into(), color_spec("#dd6644"))]),
+                surface: Some(format!(
+                    "var o = oe_surface(p); let n = oe_fbm2(p.uv * 4.0 + vec2f({k}), 3u); o.base = params.tint * (0.6 + 0.4 * n); return o;"
+                )),
+                ..Default::default()
+            },
+            1 => MaterialAsset {
+                // Masked (5 pipelines: solid, coverage[0..2], shadow_cutout[0..2])
+                blend: BlendMode::Masked,
+                cutoff: Some(0.5),
+                params: BTreeMap::from([("cut".into(), scalar_spec(0.4))]),
+                mask: Some(format!("return step(params.cut, oe_noise2(p.uv * 6.0 + vec2f({k})));")),
+                surface: Some(format!(
+                    "var o = oe_surface(p); o.base = vec3f(0.2, 0.75, 0.35 + {k}); return o;"
+                )),
+                ..Default::default()
+            },
+            2 => MaterialAsset {
+                // Translucent (1 pipeline: blend)
+                blend: BlendMode::Translucent,
+                two_sided: true,
+                params: BTreeMap::from([("alpha".into(), scalar_spec(0.5))]),
+                surface: Some(format!(
+                    "var o = oe_surface(p); o.base = vec3f(0.25 + {k}, 0.5, 0.95); o.opacity = params.alpha; return o;"
+                )),
+                ..Default::default()
+            },
+            _ => MaterialAsset {
+                // Opaque WPO (5 pipelines: solid, solid_coverage, coverage[1], shadow_opaque[0..2])
+                max_displacement_m: Some(0.5),
+                params: BTreeMap::from([("amp".into(), scalar_spec(0.2))]),
+                vertex: Some(format!(
+                    "var o = oe_vertex(v); o.offset = vec3f(0.0, sin(v.position.x * 2.0 + v.seconds + {k}) * params.amp, 0.0); return o;"
+                )),
+                surface: Some(format!(
+                    "var o = oe_surface(p); o.base = vec3f(0.8, 0.4 + {k}, 0.2); return o;"
+                )),
+                ..Default::default()
+            },
+        };
+        (name, asset)
+    };
+
+    // Open one warm headless Renderer (base pipelines already compiled) so we measure
+    // pure per-Master compilation via `replace_materials_now` cleanly.
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        BTreeMap::new(),
+        BTreeMap::new(),
+        &[("q", [-0.5, -0.5, 0.5, 0.5], 0.0, "bench_m00")],
+    );
+    // Start with 0 custom materials (remove material ref for initial open).
+    project.scene.entities[1].components.visual.as_mut().unwrap().material = None;
+    let make_game = |p: &Project| crate::Game::new(&serde_json::to_string(p).unwrap(), &code).unwrap();
+    let g0 = make_game(&project);
+    let mut renderer = crate::Renderer::open_headless(
+        &g0,
+        &manifest_text,
+        false,
+        64,
+        48,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless bench");
+    let dev_rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    let backend = dev_rep["device"]["backend"].as_str().unwrap_or("unknown");
+    let gpu_name = dev_rep["device"]["name"].as_str().unwrap_or("unknown");
+
+    eprintln!("\n=== Per-Master Pipeline Compile-Time Benchmark ({backend} / {gpu_name}) ===");
+    eprintln!(
+        "{:<24} {:>7} {:>9} {:>10} {:>10} {:>10} {:>8}",
+        "Scenario", "Masters", "Pipelines", "Wall (ms)", "ms/Master", "ms/Pipe", "Cached"
+    );
+
+    let mut salt = 1usize;
+    for count in [1usize, 5, 10] {
+        // Cold compile: brand-new WGSL fingerprints for all `count` Masters.
+        project.materials.clear();
+        for i in 0..count {
+            let (name, asset) = make_archetype_master(i, salt);
+            project.materials.insert(name, asset);
+        }
+        salt += 100;
+        let g_cold = make_game(&project);
+        let t0 = Instant::now();
+        let cold: Value = serde_json::from_str(
+            &renderer.replace_materials_now(&g_cold, &manifest_text, &[]).unwrap(),
+        )
+        .unwrap();
+        let wall_cold = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_pipes = cold["customMaterials"]["totalPipelines"].as_u64().unwrap() as usize;
+        assert_eq!(cold["basePipelinesRebuilt"], false);
+        assert_eq!(cold["customMastersCompiled"], count as u64);
+        assert_eq!(cold["customMastersCached"], 0);
+        eprintln!(
+            "{:<24} {:>7} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>8}",
+            format!("Cold ({count} masters)"),
+            count,
+            total_pipes,
+            wall_cold,
+            wall_cold / count as f64,
+            wall_cold / total_pipes.max(1) as f64,
+            0
+        );
+
+        // Warm cache hit: identical Masters reconciled again (0 ms).
+        let t1 = Instant::now();
+        let warm: Value = serde_json::from_str(
+            &renderer.replace_materials_now(&g_cold, &manifest_text, &[]).unwrap(),
+        )
+        .unwrap();
+        let wall_warm = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(warm["customMastersCompiled"], 0);
+        assert_eq!(warm["customMastersCached"], count as u64);
+        eprintln!(
+            "{:<24} {:>7} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>8}",
+            format!("Warm cache ({count})"),
+            count,
+            total_pipes,
+            wall_warm,
+            wall_warm / count as f64,
+            0.0,
+            count
+        );
+    }
+
+    // Selective 1-of-10 edit (WPO Master #3) + 0 ms LRU undo!
+    let prev_m3 = project.materials["bench_m03"].clone();
+    let (_, edited_m3) = make_archetype_master(3, salt + 999);
+    project.materials.insert("bench_m03".into(), edited_m3);
+    let g_edit = make_game(&project);
+    let t_edit = Instant::now();
+    let edit_res: Value = serde_json::from_str(
+        &renderer.replace_materials_now(&g_edit, &manifest_text, &[]).unwrap(),
+    )
+    .unwrap();
+    let wall_edit = t_edit.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(edit_res["basePipelinesRebuilt"], false);
+    assert_eq!(edit_res["customMastersCompiled"], 1);
+    assert_eq!(edit_res["customMastersCached"], 9);
+    let m3_pipes = edit_res["customMaterials"]["masters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "bench_m03")
+        .unwrap()["pipelineCount"]
+        .as_u64()
+        .unwrap() as usize;
+    eprintln!(
+        "{:<24} {:>7} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>8}",
+        "Hot-reload 1/10 (WPO)",
+        1,
+        m3_pipes,
+        wall_edit,
+        wall_edit,
+        wall_edit / m3_pipes.max(1) as f64,
+        9
+    );
+
+    // Undo WPO edit -> 0 ms LRU hit across all 10 Masters.
+    project.materials.insert("bench_m03".into(), prev_m3);
+    let g_undo = make_game(&project);
+    let t_undo = Instant::now();
+    let undo_res: Value = serde_json::from_str(
+        &renderer.replace_materials_now(&g_undo, &manifest_text, &[]).unwrap(),
+    )
+    .unwrap();
+    let wall_undo = t_undo.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(undo_res["customMastersCompiled"], 0);
+    assert_eq!(undo_res["customMastersCached"], 10);
+    assert_eq!(undo_res["customCompileMs"].as_f64().unwrap(), 0.0);
+    eprintln!(
+        "{:<24} {:>7} {:>9} {:>10.2} {:>10.2} {:>10.2} {:>8}",
+        "LRU undo 1/10 (0 ms)",
+        10,
+        undo_res["customMaterials"]["totalPipelines"].as_u64().unwrap(),
+        wall_undo,
+        0.0,
+        0.0,
+        10
+    );
+    eprintln!("================================================================================\n");
 }

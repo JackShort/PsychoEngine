@@ -10,9 +10,12 @@ const REFLECTION_BOXES: u32 = 4;
 const LOCAL_DEPTH: u32 = 8;
 const SKY_IMAGE: u32 = 16;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ForwardFeatures(u32);
 impl ForwardFeatures {
+    pub fn raw_mask(self) -> u32 {
+        self.0
+    }
     pub fn new(project: &Project, active_level: bool) -> Self {
         // Level projections replace terrain, lights and the environment
         // without rebuilding the forward pipelines. Check the active context

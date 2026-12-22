@@ -10,6 +10,7 @@ mod cinema;
 #[path="display_samples.rs"]mod display_samples;
 #[path="presentation.rs"]mod presentation;
 #[path="graphics.rs"]mod graphics;
+#[path="custom_pipelines.rs"]mod custom_pipelines;
 #[path="frame_graph.rs"]mod frame_graph;
 #[path="extensions.rs"]mod extensions;
 use frame_graph::{Journal,Pass};
@@ -106,65 +107,22 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFo
         Kind::Blend=>("visual","transparent"),
         // Alpha-blends RGB over the composed HDR target while preserving the
         // alpha distance channel untouched.
-        Kind::ViewmodelBlend=>return viewmodel_blend_pipeline(d,module,formats,features),
+        Kind::ViewmodelBlend=>return viewmodel_blend(d,module,formats,features),
         // Full-screen Visibility Buffer material + depth resolve pass.
         Kind::Resolve=>("fullscreen","vis_resolve"),
         Kind::Clouds=>unreachable!("clouds have a shader module of their own"),
     };
     forward_surface(d,module,vs,fs,formats,features)
 }
-fn viewmodel_blend_pipeline(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
-    let recipe=format!("viewmodel transparent {formats:?} {:?}",features.constants());
-    let formats=formats.to_vec();
-    render(d,module,recipe,move|d,module|viewmodel_blend_now(d,module,&formats,features))
-}
-fn viewmodel_blend_now(d:&Device,module:&w::ShaderModule,formats:&[TextureFormat],features:ForwardFeatures)->RenderPipeline{
-    const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
-    const INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
-    let buffers=[
-        Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),
-        Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&INSTANCE_ID}),
-    ];
-    let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
-        let blend=slot<2;
-        Some(w::ColorTargetState{
-            format,
-            blend:blend.then_some(w::BlendState::ALPHA_BLENDING),
-            write_mask:if blend{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::empty()},
-        })
-    }).collect();
-    let constants=features.constants();
-    d.create_render_pipeline(&w::RenderPipelineDescriptor{
-        label:Some("viewmodel transparent"),
-        layout:None,
-        vertex:w::VertexState{module,entry_point:Some("visual"),compilation_options:Default::default(),buffers:&buffers},
-        primitive:w::PrimitiveState{topology:w::PrimitiveTopology::TriangleList,cull_mode:None,..Default::default()},
-        depth_stencil:Some(w::DepthStencilState{
-            format:DEPTH,
-            depth_write_enabled:Some(false),
-            depth_compare:Some(w::CompareFunction::GreaterEqual),
-            stencil:Default::default(),
-            bias:Default::default(),
-        }),
-        multisample:Default::default(),
-        fragment:Some(w::FragmentState{
-            module,
-            entry_point:Some("transparent"),
-            compilation_options:w::PipelineCompilationOptions{constants:&constants,..Default::default()},
-            targets:&targets,
-        }),
-        multiview_mask:None,
-        cache:None,
-    })
-}
 #[path = "extensions/scene.rs"]
 mod opaque;
 // Surface pipelines are specialized from the material layout. An editor
 // swap introducing a new tier can replace this group alone.
+// Base `SurfacePrograms` contains ZERO custom Master Material WGSL, ZERO `@binding(16)`,
+// and NEVER rebuilds when custom Master Materials are added, edited, or removed.
 struct SurfacePrograms{
     detail:bool,
     rtt:bool,
-    custom:crate::materials::CustomShaderSpec,
     #[cfg_attr(target_arch="wasm32",allow(dead_code))]
     ray_queries:bool,
     visuals:Option<VisualPrograms>,
@@ -185,8 +143,8 @@ impl SurfacePrograms{
     held
  }
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
-    let src=signals.link(graphics::forward(spec,Some(custom),detail,signals.feedback,rtt));
+ fn new(d:&Device,models:bool,spec:Option<&world::graphics::Graph>,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
+    let src=signals.link(graphics::forward(spec,detail,signals.feedback,rtt));
     let attachments=signals.formats();
     let coverage_writes=signals.ids||signals.material_ids||signals.feedback;
     let build=|lighting:&w::ShaderModule|{
@@ -194,8 +152,8 @@ impl SurfacePrograms{
           models.then(||VisualPrograms{
               shadow:std::array::from_fn(|i|raster(d,lighting,["visual_near","visual_far"][i],Some("visual_cutout"),&[],true)),
               coverage:std::array::from_fn(|i|raster(d,lighting,"visual",Some(["coverage","id_coverage"][i]),attachments,true)),
-              solid_coverage:if coverage_writes{raster(d,lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,lighting,"visual_depth",Some("solid_depth"),attachments,true)},
-          }),
+               solid_coverage:if coverage_writes{raster(d,lighting,"visual",Some("solid_coverage"),attachments,true)}else{raster(d,lighting,"visual_depth",Some("solid_depth"),attachments,true)},
+           }),
           [raster(d,lighting,"terrain_near",Some("cutout"),&[],true),raster(d,lighting,"terrain_far",Some("cutout"),&[],true)],
           std::array::from_fn(|i|raster(d,lighting,"scenery",Some(if i==1{"id_coverage"}else{"coverage"}),attachments,true)),
           raster(d,lighting,"fullscreen",Some("sky"),attachments,true),
@@ -209,7 +167,7 @@ impl SurfacePrograms{
     #[cfg(target_arch="wasm32")]
     let ((visuals,fixed,coverage,sky,scenery,lighting,kinds),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
-    Self{detail,rtt,custom:custom.clone(),ray_queries,visuals,fixed,coverage,sky,scenery,lighting,kinds,gather}
+    Self{detail,rtt,ray_queries,visuals,fixed,coverage,sky,scenery,lighting,kinds,gather}
  }
 }
 impl std::ops::Deref for Programs{
@@ -218,6 +176,7 @@ impl std::ops::Deref for Programs{
 }
 struct Programs{
     surface:SurfacePrograms,
+    custom:custom_pipelines::CustomPipelineCache,
     forward:ForwardFeatures,
     signals:opaque::Demand,
     graph:graphics::Modules,
@@ -238,8 +197,18 @@ struct Programs{
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
 }
 impl Programs{
+ fn env_key(&self)->custom_pipelines::PipelineEnvKey{
+    custom_pipelines::PipelineEnvKey::new(
+        self.signals,
+        self.forward,
+        self.detail,
+        self.rtt,
+        self.surface.ray_queries,
+        graphics::graph_materials_digest(self.graph.spec.as_ref()),
+    )
+ }
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom:&crate::materials::CustomShaderSpec,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
@@ -249,8 +218,11 @@ impl Programs{
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
     let tile=d.create_sampler(&tile_sampler());
+    let surface=SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt,wanted);
+    let env=custom_pipelines::PipelineEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec));
+    let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
     Self{
-       surface:SurfacePrograms::new(d,models,spec,custom,signals,forward,detail,rtt,wanted),
+       surface,custom,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&emission_mod,"emit_particles"),simulate_stateful:crate::emission::StatefulPipelines::new(d,&emission_mod),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
@@ -338,12 +310,12 @@ impl ParticleLayer{
 }
 
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
-struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:crate::materials::CustomShaderSpec,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds}
+struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:custom_pipelines::CustomProjectPlan,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds}
 impl Recipe{
     fn build(&self,d:&Device)->Programs{
         #[cfg(not(target_arch="wasm32"))]
         if self.broken{cs(d,&module(d,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
-        Programs::new(d,self.format,self.models,self.graph.as_ref(),&self.custom,self.demand,self.forward,self.detail,self.rtt,self.wanted)
+        Programs::new(d,self.format,self.models,self.graph.as_ref(),self.custom.clone(),self.demand,self.forward,self.detail,self.rtt,self.wanted)
     }
 }
 const WATER_RECORDS_FALLBACK_BYTES:usize=4096;
@@ -353,16 +325,36 @@ struct Persistent{
     dome:super::dome::Dome,exposure:Buffer,
     fx:super::effects::Effects,materials:super::materials::Materials,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
 }
+struct CustomViewmodelBindings{
+    solid_coverage:Option<BindGroup>,
+    coverage:[Option<BindGroup>;2],
+    solid:Option<[BindGroup;2]>,
+    living:Option<[BindGroup;2]>,
+    deep:Option<[BindGroup;2]>,
+    blend:Option<[BindGroup;2]>,
+}
+struct CustomVisualBindings{
+    shadow_opaque:[Option<BindGroup>;2],
+    shadow_cutout:[Option<BindGroup>;2],
+    solid_coverage:Option<BindGroup>,
+    coverage:[Option<BindGroup>;2],
+    solid:Option<[BindGroup;2]>,
+    living:Option<[BindGroup;2]>,
+    deep:Option<[BindGroup;2]>,
+    blend:Option<[BindGroup;2]>,
+}
 struct ViewmodelBindings{
     pub(super) uniform:Buffer,
     coverage:[BindGroup;2],solid_coverage:BindGroup,
     kinds:KindBindings,
+    custom:std::collections::BTreeMap<u32,CustomViewmodelBindings>,
 }
 /// Bind groups belong to their pipeline, so each kind has them with it.
 type KindBindings=[Option<[BindGroup;2]>;Kind::ALL.len()];
 struct VisualBindings{
     shadow:[BindGroup;2],coverage:[BindGroup;2],solid_coverage:BindGroup,
     kinds:KindBindings,
+    custom:std::collections::BTreeMap<u32,CustomVisualBindings>,
     pub(super) viewmodel:Option<Box<ViewmodelBindings>>,
 }
 struct SteadyBindings{
@@ -371,6 +363,7 @@ struct SteadyBindings{
     fixed:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;2],gi:[BindGroup;2],
     scenery:[BindGroup;2],
     plugin_frame:[BindGroup;2],
+    custom_terrain:Option<(u32,[BindGroup;2])>,
 }
 fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials,pass:&RenderPipeline,entries:&[w::BindGroupEntry<'a>])->BindGroup {
     if !p.detail&&!p.signals.feedback{return group(d,pass,entries)}
@@ -406,7 +399,7 @@ impl SteadyBindings{
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
     });
-    let forward=|i:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>|{
+    let forward=|i:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>,uses_params:bool,rq:bool|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
             buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
@@ -417,10 +410,12 @@ impl SteadyBindings{
                 list.push(buf(26,&m.deltas));
             }
         }
-        if p.custom.surface_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
+        if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         #[cfg(not(target_arch="wasm32"))]
-        if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
+        if rq && let Some(h)=&t.hardware{list.extend(h.entries())}
+        #[cfg(target_arch="wasm32")]
+        let _=rq;
         material_group(d,p,maps,program,&list)
     };
     // Tile feedback reads textured decals from the cluster words. The ID
@@ -429,42 +424,92 @@ impl SteadyBindings{
     let coverage=std::array::from_fn(|i|{
         let mut bindings=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
         if i==0{bindings.extend(decals.clone())}
-        if p.custom.mask_needs_orm(){bindings.push(tex(11,&maps.maps[1]));}
-        if p.custom.mask_needs_params(){bindings.push(buf(16,&r.custom_materials.buffer));}
         material_group(d,p,maps,&p.coverage[i],&bindings)
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
-        let visibility=|uniform:&Buffer,pass:&RenderPipeline,feedback:bool|{
+        let visibility=|uniform:&Buffer,pass:&RenderPipeline,feedback:bool,mask_orm:bool,uses_params:bool|{
             let mut list=vec![buf(0,uniform),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if feedback{list.extend(decals.clone())}
-            if p.custom.mask_needs_orm(){list.push(tex(11,&maps.maps[1]));}
-            if p.custom.mask_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
+            if mask_orm{list.push(tex(11,&maps.maps[1]));}
+            if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
             material_group(d,p,maps,pass,&list)
         };
-        let make_solid_coverage=|uniform:&Buffer|{
+        let make_solid_coverage=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
             let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
             if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
-            group(d,&programs.solid_coverage,&list)
+            if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
+            group(d,pass,&list)
+        };
+        let make_shadow_opaque=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
+            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+            if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
+            group(d,pass,&list)
         };
         let surfaces=|uniform:&Buffer,drawn:&[Kind]|->KindBindings{
             Kind::ALL.map(|kind|p.kind(kind).filter(|_|drawn.contains(&kind))
-                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints))))))
+                .map(|program|std::array::from_fn(|i|forward(i,uniform,program,Some((14,&models.joints)),false,p.surface.ray_queries))))
         };
         let viewmodel=models.has_any_viewmodel().then(||{
             let vm_u=empty(d,"viewmodel view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
-            let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0));
-            let solid_coverage=make_solid_coverage(&vm_u);
+            let coverage=std::array::from_fn(|i|visibility(&vm_u,&programs.coverage[i],i==0,false,false));
+            let solid_coverage=make_solid_coverage(&vm_u,&programs.solid_coverage,false);
             let kinds=surfaces(&vm_u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::ViewmodelBlend]);
-            Box::new(ViewmodelBindings{uniform:vm_u,coverage,solid_coverage,kinds})
+            let mut custom=std::collections::BTreeMap::new();
+            for (master_id,active) in p.custom.active_iter(){
+                let mp=&active.programs;
+                let bu=mp.bindings;
+                let fwd_params=bu.surface_uses_params||bu.vertex_uses_params;
+                let cov_params=bu.vertex_uses_params||bu.mask_uses_params;
+                let rq=mp.ray_queries;
+                custom.insert(master_id,CustomViewmodelBindings{
+                    solid_coverage:mp.solid_coverage().map(|pipe|make_solid_coverage(&vm_u,pipe,bu.vertex_uses_params)),
+                    coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(&vm_u,pipe,i==0,bu.mask_uses_orm,cov_params))),
+                    solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                    living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                    deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                    blend:mp.viewmodel_blend().map(|pipe|std::array::from_fn(|i|forward(i,&vm_u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                });
+            }
+            Box::new(ViewmodelBindings{uniform:vm_u,coverage,solid_coverage,kinds,custom})
         });
+        let mut custom=std::collections::BTreeMap::new();
+        for (master_id,active) in p.custom.active_iter(){
+            let mp=&active.programs;
+            let bu=mp.bindings;
+            let fwd_params=bu.surface_uses_params||bu.vertex_uses_params;
+            let cov_params=bu.vertex_uses_params||bu.mask_uses_params;
+            let rq=mp.ray_queries;
+            custom.insert(master_id,CustomVisualBindings{
+                shadow_opaque:std::array::from_fn(|i|mp.shadow_opaque(i).map(|pipe|make_shadow_opaque(u,pipe,bu.vertex_uses_params))),
+                shadow_cutout:std::array::from_fn(|i|mp.shadow_cutout(i).map(|pipe|visibility(u,pipe,false,bu.mask_uses_orm,cov_params))),
+                solid_coverage:mp.solid_coverage().map(|pipe|make_solid_coverage(u,pipe,bu.vertex_uses_params)),
+                coverage:std::array::from_fn(|i|mp.coverage(i).map(|pipe|visibility(u,pipe,i==0,bu.mask_uses_orm,cov_params))),
+                solid:mp.solid().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                living:mp.living().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                deep:mp.deep().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+                blend:mp.blend().map(|pipe|std::array::from_fn(|i|forward(i,u,pipe,Some((14,&models.joints)),fwd_params,rq))),
+            });
+        }
         VisualBindings{
-            shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false)),
-            coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0)),
-            solid_coverage:make_solid_coverage(u),
+            shadow:std::array::from_fn(|i|visibility(u,&programs.shadow[i],false,false,false)),
+            coverage:std::array::from_fn(|i|visibility(u,&programs.coverage[i],i==0,false,false)),
+            solid_coverage:make_solid_coverage(u,&programs.solid_coverage,false),
             kinds:surfaces(u,&[Kind::Solid,Kind::Deep,Kind::Living,Kind::Blend]),
+            custom,
             viewmodel,
         }
     });
+    let custom_terrain={
+        let tid=r.custom_materials.terrain_master_id;
+        if tid!=0{
+            p.custom.get(tid).and_then(|active|{
+                let pipe=active.programs.terrain_scenery()?;
+                let uses_params=active.programs.bindings.surface_uses_params;
+                let rq=active.programs.ray_queries;
+                Some((tid,std::array::from_fn(|i|forward(i,u,pipe,None,uses_params,rq))))
+            })
+        }else{None}
+    };
     let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,water_records);
     let plugin_frame=std::array::from_fn(|i|{
         d.create_bind_group(&w::BindGroupDescriptor{
@@ -495,8 +540,9 @@ impl SteadyBindings{
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
          fixed:std::array::from_fn(|i|material_group(d,p,maps,&p.fixed[i],&[buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)])),
-         scenery:std::array::from_fn(|i|forward(i,u,&p.scenery,None)),
-         plugin_frame}
+         scenery:std::array::from_fn(|i|forward(i,u,&p.scenery,None,false,p.surface.ray_queries)),
+         plugin_frame,
+         custom_terrain}
  }
 }
 // The optional lens passes need full-size scratch only on first use.
@@ -552,6 +598,9 @@ struct Targets{
     /// Copy of the opaque scene that glass refracts, and the transparent
     /// pipeline's second group: with that copy and scene depth, or without.
     scene:Image,refract:Option<[BindGroup;2]>,viewmodel_refract:Option<BindGroup>,
+    custom_refract:std::collections::BTreeMap<u32,[BindGroup;2]>,
+    custom_viewmodel_refract:std::collections::BTreeMap<u32,BindGroup>,
+    pub(super) custom_generation:u64,
     /// Dedicated Reverse-Z depth target for first-person viewmodels, allocated
     /// lazily on views that actually draw viewmodels (zero bytes when unused).
     viewmodel_depth:Option<Image>,
@@ -608,7 +657,6 @@ impl Targets{
             buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
             tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter),tex(50,&gbuf0.view),tex(51,&gbuf1.view)];
-        if p.custom.surface_needs_params(){list.push(buf(16,&r.custom_materials.buffer));}
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
         #[cfg(not(target_arch="wasm32"))]
         if p.surface.ray_queries && let Some(h)=&t.hardware{list.extend(h.entries())}
@@ -634,6 +682,8 @@ impl Targets{
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     self.dust=Self::dust_group(d,p,r,&self.depth,&self.water);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
+    (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
+    self.custom_generation=p.custom.generation();
     self.rebind_models(d,p,r);
  }
  /// The software rasterizer's bindings read the model buffers directly.
@@ -678,6 +728,29 @@ impl Targets{
     (world.map(|program|[make("refraction scene",program,depth),make("refraction scene",program,&blank)]),
         held.map(|program|make("viewmodel transparent scene",program,&blank)))
  }
+ pub(super) fn custom_refract_groups(d:&Device,p:&Programs,scene:&Image,depth:&Image)->(std::collections::BTreeMap<u32,[BindGroup;2]>,std::collections::BTreeMap<u32,BindGroup>){
+    if p.custom.is_empty(){return Default::default()}
+    let mut world_map=std::collections::BTreeMap::new();
+    let mut vm_map=std::collections::BTreeMap::new();
+    let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("custom refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
+    let blank=Image::new(d,"custom no refraction depth",1,1,DEPTH);
+    let make=|layout:&w::BindGroupLayout,z:&Image|d.create_bind_group(&w::BindGroupDescriptor{
+        label:Some("custom refraction scene"),
+        layout,
+        entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)],
+    });
+    for (master_id,active) in p.custom.active_iter(){
+        if let Some(pipe)=active.programs.blend(){
+            let layout=pipe.get_bind_group_layout(1);
+            world_map.insert(master_id,[make(&layout,depth),make(&layout,&blank)]);
+        }
+        if let Some(pipe)=active.programs.viewmodel_blend(){
+            let layout=pipe.get_bind_group_layout(1);
+            vm_map.insert(master_id,make(&layout,&blank));
+        }
+    }
+    (world_map,vm_map)
+ }
  // Transparent surfaces without glass still need a valid binding, but
  // only visible glass needs a full-sized copy of the opaque scene.
  fn scene_copy(d:&Device,p:&Programs,scene_w:u32,scene_h:u32)->(Image,Vec<(w::TextureView,BindGroup)>){
@@ -695,6 +768,8 @@ impl Targets{
     if self.scene.width!=self.color.width||self.scene.height!=self.color.height{
         (self.scene,self.scene_levels)=Self::scene_copy(d,p,self.color.width,self.color.height);
         (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
+        (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
+        self.custom_generation=p.custom.generation();
     }
  }
  pub(super) fn ensure_viewmodel(&mut self,d:&Device){
@@ -758,6 +833,8 @@ impl Targets{
     let depth=Image::new(d,"depth",w,h,DEPTH);
     let (scene,scene_levels)=Self::scene_copy(d,p,1,1);
     let (refract,viewmodel_refract)=Self::refract_groups(d,p,&scene,&depth);
+    let (custom_refract,custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&scene,&depth);
+    let custom_generation=p.custom.generation();
     let viewmodel_depth=None;
     let hiz=Image::new(d,"visibility depth",w.div_ceil(8),h.div_ceil(8),TextureFormat::R32Float);
     let wide=Image::new(d,"coarse visibility depth",w.div_ceil(64),h.div_ceil(64),TextureFormat::R32Float);
@@ -803,7 +880,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial}
+    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -1144,8 +1221,9 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       transport.hardware=None;
       program.update=crate::ray_query::probe_pipeline(device);
       if program.surface.ray_queries{
-          let custom=program.custom.clone();
-          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),&custom,program.signals,program.forward,program.detail,program.rtt,program.held());
+          program.surface=SurfacePrograms::new(device,program.visuals.is_some(),program.graph.spec.as_ref(),program.signals,program.forward,program.detail,program.rtt,program.held());
+          let env=program.env_key();
+          program.custom.reconcile_env(device,program.graph.spec.as_ref(),env);
       }
       true
 }
@@ -1299,7 +1377,7 @@ impl Plan{
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
-      let custom=crate::materials::CustomShaderSpec::from_project(&game.project);
+      let custom=custom_pipelines::CustomProjectPlan::from_project(&game.project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,&game.project);
       wanted.add(Kind::Clouds,cloudy(&game.project,false));
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
@@ -1426,8 +1504,9 @@ impl Renderer{
       let next=p.signals.with_indirect(false).with_feedback(held).with_indirect(!self.compact);
       if p.signals.feedback||!next.feedback{return false}
       p.signals=next;
-      let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt,p.held());
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt,p.held());
+      let env=p.env_key();
+      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
@@ -1442,8 +1521,9 @@ impl Renderer{
       let p=&mut self.program;
       if p.signals.deformation||p.signals.presentation_sim||!self.steady.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()){return false}
       p.signals.presentation_sim=true;
-      let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,p.rtt,p.held());
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt,p.held());
+      let env=p.env_key();
+      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1456,8 +1536,9 @@ impl Renderer{
    pub(crate) fn admit_rtt(&mut self)->bool{
       let p=&mut self.program;
       if p.rtt||!self.steady.rtt.has_targets(){return false}
-      let custom=p.custom.clone();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,p.detail,true,p.held());
+      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,true,p.held());
+      let env=p.env_key();
+      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
       self.targets.rebind_steady(&self.device,&self.program,&self.steady);
       self.rebind_subs();
@@ -1498,8 +1579,9 @@ impl Renderer{
          if !self.program.detail {
             // A new level or live model replacement introduced detail.
             let p=&mut self.program;
-            let custom=p.custom.clone();
-            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),&custom,p.signals,p.forward,true,p.rtt,p.held());
+            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true,p.rtt,p.held());
+            let env=p.env_key();
+            p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
          }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
          self.targets.rebind_steady(&self.device,&self.program,&self.steady);
@@ -1580,6 +1662,7 @@ impl Renderer{
        report["memoryPools"]=self.pools_report(bytes);
        report["virtualTexture"]=self.virtual_report();
        report["renderTargets"]=self.rtt_report();
+       report["customMaterials"]=self.program.custom.report();
        report["output"]=self.output_mode.status(&self.config,self.clock.as_ref());
        let proxy_mesh_tracing=self.quality.has(quality::MESH_TRACING)&&r.transport.traced.tree>0;
        let shadow_modes=r.local.plan.shadow_modes_report(proxy_mesh_tracing);
@@ -1978,7 +2061,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,sun_position,&shadow_state,reset,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
-      if instances_reallocated{
+      let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
+      if instances_reallocated||custom_upgraded{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
           self.targets.rebind_steady(&self.device,&self.program,&self.steady);
           self.rebind_subs();
@@ -2373,6 +2457,158 @@ impl Renderer{
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter}
   }
+  fn ensure_drawn_custom_pipelines(&mut self,ids:bool)->bool{
+      if self.program.custom.is_empty(){return false}
+      let mut needs:std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>=Default::default();
+      let tid=self.steady.custom_materials.terrain_master_id;
+      if tid!=0&&self.program.custom.get(tid).is_some_and(|m|m.programs.has_surface){
+          needs.entry(tid).or_default().terrain_scenery=true;
+      }
+      if let Some(vis)=&self.steady.world.visuals{
+          let note_opaque=|range:&crate::visual::CustomRange,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
+              let Some(active)=self.program.custom.get(range.master)else{return};
+              let mp=&active.programs;
+              let entry=needs.entry(range.master).or_default();
+              match range.program{
+                  crate::visual::Program::Plain=>entry.solid=true,
+                  crate::visual::Program::Deep=>entry.deep=true,
+                  crate::visual::Program::Living=>entry.living=true,
+              }
+              if range.masked{
+                  if mp.has_vertex||mp.has_mask||mp.has_surface{entry.coverage_0=true;}
+              }else if mp.has_vertex{
+                  entry.solid_coverage=true;
+              }
+              if ids&&(mp.has_vertex||mp.has_mask||mp.has_surface){
+                  entry.coverage_1=true;
+              }
+          };
+          for range in vis.custom_opaque_ranges(){note_opaque(range,&mut needs);}
+          for range in vis.custom_viewmodel_opaque_ranges(){note_opaque(range,&mut needs);}
+          for draw in vis.transparent_draws_slice(){
+              if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
+                  let mp=&active.programs;
+                  let entry=needs.entry(draw.custom_master).or_default();
+                  entry.blend=true;
+                  if ids&&(mp.has_vertex||mp.has_mask||mp.has_surface){entry.coverage_1=true;}
+              }
+          }
+          for draw in vis.viewmodel_transparent_draws_slice(){
+              if draw.custom_master!=0&&let Some(active)=self.program.custom.get(draw.custom_master){
+                  let mp=&active.programs;
+                  let entry=needs.entry(draw.custom_master).or_default();
+                  entry.viewmodel_blend=true;
+                  if ids&&(mp.has_vertex||mp.has_mask||mp.has_surface){entry.coverage_1=true;}
+              }
+          }
+          let note_shadow=|range:&crate::visual::CustomRange,needs:&mut std::collections::BTreeMap<u32,custom_pipelines::MasterNeed>|{
+              let entry=needs.entry(range.master).or_default();
+              if range.masked{entry.shadow_cutout=true;}else{entry.shadow_opaque=true;}
+          };
+          for range in vis.custom_shadow_ranges(){note_shadow(range,&mut needs);}
+          for k in 0..crate::cascades::CASCADES{
+              for range in vis.custom_cascade_ranges(k,false){note_shadow(range,&mut needs);}
+              for range in vis.custom_cascade_ranges(k,true){note_shadow(range,&mut needs);}
+          }
+      }
+      let upgraded=self.program.custom.ensure_needs(&self.device,&needs);
+      let terrain_mismatch=self.bind.custom_terrain.as_ref().map_or(0,|(id,_)|*id)!=tid
+          &&tid!=0
+          &&self.program.custom.get(tid).is_some_and(|m|m.programs.terrain_scenery().is_some());
+      upgraded||terrain_mismatch
+  }
+  pub(super) fn record_scenery(&self,pass:&mut w::RenderPass<'_>,i:usize){
+      let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
+      pass.set_vertex_buffer(0,geo.fixed.slice(..));
+      pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
+      pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
+      if let Some((tid,terrain_bg))=&b.custom_terrain
+          &&let Some(pipe)=p.custom.get(*tid).and_then(|m|m.programs.terrain_scenery())
+      {
+          pass.set_pipeline(pipe);pass.set_bind_group(0,&terrain_bg[i],&[]);
+          pass.draw_indexed_indirect(&geo.commands,0);
+          if geo.instances.count>0{
+              pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
+              geo.instances.draw(pass,&geo.source,false);
+          }
+      }else{
+          pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
+          pass.draw_indexed_indirect(&geo.commands,0);
+          geo.instances.draw(pass,&geo.source,false);
+      }
+  }
+  pub(super) fn record_opaque_models(&self,pass:&mut w::RenderPass<'_>,i:usize){
+      let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
+      let Some(((m_vis,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
+      use crate::visual::Program;
+      for (program,kind) in Kind::OPAQUE{
+          if !m_vis.draws(program){continue}
+          let (Some(pipeline),Some(group))=(p.kind(kind),&bind.kinds[kind as usize]) else{continue};
+          pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
+          m_vis.draw_opaque(pass,program);
+      }
+      let custom_ranges=m_vis.custom_opaque_ranges();
+      if custom_ranges.is_empty(){return}
+      let draws=m_vis.opaque_draws_slice();
+      m_vis.bind_model_buffers(pass,true);
+      for range in custom_ranges{
+          let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
+          let (pipe,bg)=match range.program{
+              Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
+              Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
+              Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
+          };
+          let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
+          pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);
+          for item in &draws[range.start..range.end]{
+              pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+          }
+      }
+  }
+  pub(super) fn record_transparent_models(
+      &self,
+      pass:&mut w::RenderPass<'_>,
+      i:usize,
+      refract:bool,
+      base_scene:Option<&[BindGroup;2]>,
+      custom_scenes:&std::collections::BTreeMap<u32,[BindGroup;2]>,
+  ){
+      let p=&self.program;let geo=&self.steady.world;let b=&self.bind;
+      let Some(((m,_),bind))=geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref())else{return};
+      let draws=m.transparent_draws_slice();
+      if draws.is_empty(){return}
+      m.bind_model_buffers(pass,true);
+      let scene_idx=1-refract as usize;
+      let mut active_master:Option<u32>=None;
+      for draw in draws{
+          let eff=if draw.custom_master!=0
+              &&p.custom.get(draw.custom_master).and_then(|a|a.programs.blend()).is_some()
+              &&bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
+              &&custom_scenes.contains_key(&draw.custom_master)
+          {
+              draw.custom_master
+          }else{0};
+          if active_master!=Some(eff){
+              if eff==0{
+                  let (Some(pipe),Some(bg),Some(sc))=(p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],base_scene) else{
+                      continue;
+                  };
+                  pass.set_pipeline(pipe);
+                  pass.set_bind_group(0,&bg[i],&[]);
+                  pass.set_bind_group(1,&sc[scene_idx],&[]);
+              }else{
+                  let pipe=p.custom.get(eff).unwrap().programs.blend().unwrap();
+                  let bg=&bind.custom.get(&eff).unwrap().blend.as_ref().unwrap()[i];
+                  let sc=&custom_scenes[&eff][scene_idx];
+                  pass.set_pipeline(pipe);
+                  pass.set_bind_group(0,bg,&[]);
+                  pass.set_bind_group(1,sc,&[]);
+              }
+              active_master=Some(eff);
+          }
+          pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
+      }
+  }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
         let p=&self.program;let r=&self.steady;let b=&self.bind;
         let geo=&r.world;
@@ -2386,9 +2622,50 @@ impl Renderer{
         geo.instances.draw(pass,&geo.source,false);
         if let Some(((v,program),bind))=models{
             if ids{
-                pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&bind.coverage[1],&[]);
-                v.draw(pass,false,false);
-                v.draw(pass,false,true);
+                let mut cur:Option<u32>=None;
+                let mut set_id=|pass:&mut w::RenderPass<'_>,master:u32|{
+                    let eff=if master!=0
+                        &&p.custom.get(master).and_then(|a|a.programs.coverage(1)).is_some()
+                        &&bind.custom.get(&master).and_then(|cb|cb.coverage[1].as_ref()).is_some()
+                    {master}else{0};
+                    if cur!=Some(eff){
+                        if eff==0{
+                            pass.set_pipeline(&program.coverage[1]);
+                            pass.set_bind_group(0,&bind.coverage[1],&[]);
+                        }else{
+                            let pipe=p.custom.get(eff).unwrap().programs.coverage(1).unwrap();
+                            let bg=bind.custom.get(&eff).unwrap().coverage[1].as_ref().unwrap();
+                            pass.set_pipeline(pipe);
+                            pass.set_bind_group(0,bg,&[]);
+                        }
+                        cur=Some(eff);
+                    }
+                };
+                if let Some(c)=&v.cuts{
+                    set_id(pass,0);
+                    pass.set_vertex_buffer(0,v.vertices.slice(..));
+                    c.draw(pass,&v.instance_ids,4,None);
+                }
+                let opaque_draws=v.opaque_draws_slice();
+                let trans_draws=v.transparent_draws_slice();
+                if !opaque_draws.is_empty()||!trans_draws.is_empty(){
+                    v.bind_model_buffers(pass,true);
+                    let builtin=v.builtin_opaque_draws();
+                    if !builtin.is_empty(){
+                        set_id(pass,0);
+                        for item in builtin{pass.draw_indexed(item.indices.clone(),0,item.instances.clone());}
+                    }
+                    for range in v.custom_opaque_ranges(){
+                        set_id(pass,range.master);
+                        for item in &opaque_draws[range.start..range.end]{
+                            pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+                        }
+                    }
+                    for item in trans_draws{
+                        set_id(pass,item.custom_master);
+                        pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+                    }
+                }
             }else{
                 use crate::visual::Program;
                 let mut solid=None;
@@ -2413,6 +2690,28 @@ impl Renderer{
                             solid=Some(false);
                         }
                         v.draw_direct(pass,kind,true);
+                    }
+                }
+                let custom_ranges=v.custom_opaque_ranges();
+                if !custom_ranges.is_empty(){
+                    let draws=v.opaque_draws_slice();
+                    v.bind_model_buffers(pass,true);
+                    for range in custom_ranges{
+                        let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
+                        if range.masked{
+                            if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
+                                pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                            }else{
+                                pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
+                            }
+                        }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
+                            pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                        }else{
+                            pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+                        }
+                        for item in &draws[range.start..range.end]{
+                            pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+                        }
                     }
                 }
             }
@@ -2496,6 +2795,33 @@ impl Renderer{
     // shading. Restore GI from cold probes on the next radiance sample.
     if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
+    let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
+        if let Some(((v,program),bind))=models{
+            let builtin=v.builtin_cascade_draws(level,dynamic);
+            if !builtin.is_empty(){
+                pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
+                v.draw_slice(pass,builtin,false);
+            }
+            let custom_ranges=v.custom_cascade_ranges(level,dynamic);
+            if !custom_ranges.is_empty(){
+                let draws=v.cascade_draws_slice(level,dynamic);
+                v.bind_model_buffers(pass,false);
+                for range in custom_ranges{
+                    let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
+                    let pair=if range.masked{
+                        active.programs.shadow_cutout(level).zip(cbind.shadow_cutout[level].as_ref())
+                    }else{
+                        active.programs.shadow_opaque(level).zip(cbind.shadow_opaque[level].as_ref())
+                    };
+                    let Some((pipe,bg))=pair else{continue};
+                    pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                    for item in &draws[range.start..range.end]{
+                        pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+                    }
+                }
+            }
+        }
+    };
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
@@ -2503,10 +2829,7 @@ impl Renderer{
             if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
             geo.instances.draw_cascade(pass,&geo.source,level);
         }
-        if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-            v.draw_cascade(pass,level,false);
-        }
+        draw_models_cascade(pass,level,false);
     };
     let draw_pair_dynamic=|pass:&mut w::RenderPass<'_>,level:usize|{
         if r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
@@ -2515,10 +2838,7 @@ impl Renderer{
             if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
             geo.instances.draw_cascade(pass,&geo.source,level);
         }
-        if let Some(((v,program),bind))=models{
-            pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-            v.draw_cascade(pass,level,true);
-        }
+        draw_models_cascade(pass,level,true);
     };
     for level in 0..2{
         use crate::cascades::Action;
@@ -2535,11 +2855,8 @@ impl Renderer{
                     if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
                     geo.instances.draw_cascade(&mut pass,&geo.source,level);
                 }
-                if let Some(((v,program),bind))=models{
-                    pass.set_pipeline(&program.shadow[level]);pass.set_bind_group(0,&bind.shadow[level],&[]);
-                    v.draw_cascade(&mut pass,level,false);
-                    v.draw_cascade(&mut pass,level,true);
-                }
+                draw_models_cascade(&mut pass,level,false);
+                draw_models_cascade(&mut pass,level,true);
             }
             Action::BuildStaticAndCompose=>{
                 journal.add(Pass::Shadow(level));
@@ -2666,18 +2983,8 @@ impl Renderer{
             color_attachments:&v.forward_attachments(depth_cut,self.frame.shading[1]&1!=0,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !depth_cut{self.record_coverage(&mut pass,ids);}
         if !ids{
-        pass.set_pipeline(&p.scenery);pass.set_bind_group(0,&b.scenery[i],&[]);
-        pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));pass.set_index_buffer(geo.sorted.slice(..),w::IndexFormat::Uint32);
-        pass.draw_indexed_indirect(&geo.commands,0);
-        geo.instances.draw(&mut pass,&geo.source,false);
-        if let Some(((m_vis,_),bind))=models{
-            for (program,kind) in Kind::OPAQUE{
-                if !m_vis.draws(program){continue}
-                let (Some(pipeline),Some(group))=(p.kind(kind),&bind.kinds[kind as usize]) else{continue};
-                pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
-                m_vis.draw_opaque(&mut pass,program);
-            }
-        }
+        self.record_scenery(&mut pass,i);
+        self.record_opaque_models(&mut pass,i);
         if vis_active
             && let (Some(vis),Some(program))=(&v.vis,p.kind(Kind::Resolve))
         {
@@ -2694,7 +3001,7 @@ impl Renderer{
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
-        if let Some(((m,_),bind))=models{
+        if let Some(((m,_),_))=models{
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.
             let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
@@ -2727,11 +3034,7 @@ impl Renderer{
                     color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
             }
-            if let (true,Some(program),Some(group),Some(scene))=(m.has_transparent(),p.kind(Kind::Blend),&bind.kinds[Kind::Blend as usize],&v.refract){
-                pass.set_pipeline(program);pass.set_bind_group(0,&group[i],&[]);
-                pass.set_bind_group(1,&scene[1-refract as usize],&[]);
-                m.draw(&mut pass,false,true);
-            }
+            self.record_transparent_models(&mut pass,i,refract,v.refract.as_ref(),&v.custom_refract);
         }
         }
     }
@@ -2870,8 +3173,38 @@ impl Renderer{
         ..Default::default()
     });
     if ids{
-        pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&vm_bind.coverage[1],&[]);
-        models.draw_viewmodel_all(&mut pass);
+        let mut cur:Option<u32>=None;
+        let mut set_id=|pass:&mut w::RenderPass<'_>,master:u32|{
+            let eff=if master!=0
+                &&p.custom.get(master).and_then(|a|a.programs.coverage(1)).is_some()
+                &&vm_bind.custom.get(&master).and_then(|cb|cb.coverage[1].as_ref()).is_some()
+            {master}else{0};
+            if cur!=Some(eff){
+                if eff==0{
+                    pass.set_pipeline(&program.coverage[1]);pass.set_bind_group(0,&vm_bind.coverage[1],&[]);
+                }else{
+                    let pipe=p.custom.get(eff).unwrap().programs.coverage(1).unwrap();
+                    let bg=vm_bind.custom.get(&eff).unwrap().coverage[1].as_ref().unwrap();
+                    pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                }
+                cur=Some(eff);
+            }
+        };
+        models.bind_model_buffers(&mut pass,true);
+        let builtin=models.builtin_viewmodel_opaque_draws();
+        if !builtin.is_empty(){
+            set_id(&mut pass,0);
+            for item in builtin{pass.draw_indexed(item.indices.clone(),0,item.instances.clone());}
+        }
+        let vm_opaque=models.viewmodel_opaque_draws_slice();
+        for range in models.custom_viewmodel_opaque_ranges(){
+            set_id(&mut pass,range.master);
+            for item in &vm_opaque[range.start..range.end]{pass.draw_indexed(item.indices.clone(),0,item.instances.clone());}
+        }
+        for item in models.viewmodel_transparent_draws_slice(){
+            set_id(&mut pass,item.custom_master);
+            pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+        }
         return;
     }
     use crate::visual::Program;
@@ -2893,6 +3226,28 @@ impl Renderer{
             models.draw_viewmodel_direct(&mut pass,kind,true);
         }
     }
+    let vm_custom_ranges=models.custom_viewmodel_opaque_ranges();
+    if !vm_custom_ranges.is_empty(){
+        let draws=models.viewmodel_opaque_draws_slice();
+        models.bind_model_buffers(&mut pass,true);
+        for range in vm_custom_ranges{
+            let custom_pair=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master));
+            if range.masked{
+                if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
+                    pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                }else{
+                    pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&vm_bind.coverage[0],&[]);
+                }
+            }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
+                pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+            }else{
+                pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&vm_bind.solid_coverage,&[]);
+            }
+            for item in &draws[range.start..range.end]{
+                pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+            }
+        }
+    }
     // 2. Opaque viewmodel PBR shading (CompareFunction::Equal against viewmodel_depth).
     for (program,kind) in Kind::OPAQUE{
         if !models.uses_viewmodel(program){continue}
@@ -2900,14 +3255,54 @@ impl Renderer{
         pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
         models.draw_viewmodel_opaque(&mut pass,program);
     }
+    if !vm_custom_ranges.is_empty(){
+        let draws=models.viewmodel_opaque_draws_slice();
+        models.bind_model_buffers(&mut pass,true);
+        for range in vm_custom_ranges{
+            let Some((active,cbind))=p.custom.get(range.master).zip(vm_bind.custom.get(&range.master))else{continue};
+            let (pipe,bg)=match range.program{
+                Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
+                Program::Deep=>(active.programs.deep().or_else(||active.programs.solid()),cbind.deep.as_ref().or(cbind.solid.as_ref())),
+                Program::Living=>(active.programs.living().or_else(||active.programs.solid()),cbind.living.as_ref().or(cbind.solid.as_ref())),
+            };
+            let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
+            pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);
+            for item in &draws[range.start..range.end]{
+                pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
+            }
+        }
+    }
     // 3. Transparent viewmodel shading (read-only GreaterEqual against viewmodel_depth).
-    if models.has_viewmodel_transparent()
-        && let (Some(refract),Some(program),Some(group))=(&v.viewmodel_refract,p.kind(Kind::ViewmodelBlend),&vm_bind.kinds[Kind::ViewmodelBlend as usize])
-    {
-        pass.set_pipeline(program);
-        pass.set_bind_group(0,&group[i],&[]);
-        pass.set_bind_group(1,refract,&[]);
-        models.draw_viewmodel_transparent(&mut pass);
+    let vm_trans=models.viewmodel_transparent_draws_slice();
+    if !vm_trans.is_empty(){
+        models.bind_model_buffers(&mut pass,true);
+        let mut active_master:Option<u32>=None;
+        for draw in vm_trans{
+            let eff=if draw.custom_master!=0
+                &&p.custom.get(draw.custom_master).and_then(|a|a.programs.viewmodel_blend()).is_some()
+                &&vm_bind.custom.get(&draw.custom_master).and_then(|cb|cb.blend.as_ref()).is_some()
+                &&v.custom_viewmodel_refract.contains_key(&draw.custom_master)
+            {draw.custom_master}else{0};
+            if active_master!=Some(eff){
+                if eff==0{
+                    let (Some(pipe),Some(bg),Some(refract))=(p.kind(Kind::ViewmodelBlend),&vm_bind.kinds[Kind::ViewmodelBlend as usize],v.viewmodel_refract.as_ref()) else{
+                        continue;
+                    };
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0,&bg[i],&[]);
+                    pass.set_bind_group(1,refract,&[]);
+                }else{
+                    let pipe=p.custom.get(eff).unwrap().programs.viewmodel_blend().unwrap();
+                    let bg=&vm_bind.custom.get(&eff).unwrap().blend.as_ref().unwrap()[i];
+                    let sc=&v.custom_viewmodel_refract[&eff];
+                    pass.set_pipeline(pipe);
+                    pass.set_bind_group(0,bg,&[]);
+                    pass.set_bind_group(1,sc,&[]);
+                }
+                active_master=Some(eff);
+            }
+            pass.draw_indexed(draw.indices.clone(),0,draw.instances.clone());
+        }
     }
   }
 }

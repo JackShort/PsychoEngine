@@ -278,6 +278,8 @@ pub(super) struct RttSlot {
     pub scene: Image,
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
     pub refract: Option<[BindGroup; 2]>,
+    pub custom_refract: BTreeMap<u32, [BindGroup; 2]>,
+    pub custom_generation: u64,
     pub color: Image,
     pub motion: Image,
     pub depth: Image,
@@ -377,6 +379,8 @@ impl RttSlot {
         let depth = Image::new(d, "rtt depth", w, h, DEPTH);
         let (scene, scene_levels) = Targets::scene_copy(d, p, 1, 1);
         let refract = Targets::refract_groups(d, p, &scene, &depth).0;
+        let custom_refract = Targets::custom_refract_groups(d, p, &scene, &depth).0;
+        let custom_generation = p.custom.generation();
         let hiz = Image::new(
             d,
             "rtt visibility depth",
@@ -500,6 +504,8 @@ impl RttSlot {
             scene,
             scene_levels,
             refract,
+            custom_refract,
+            custom_generation,
             color,
             motion,
             depth,
@@ -539,6 +545,8 @@ impl RttSlot {
             (self.scene, self.scene_levels) =
                 Targets::scene_copy(d, p, self.color.width, self.color.height);
             self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
+            self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
+            self.custom_generation = p.custom.generation();
         }
     }
 
@@ -582,6 +590,8 @@ impl RttSlot {
         self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy);
         self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
+        self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
+        self.custom_generation = p.custom.generation();
         self.select = p.select.bind(d, u, &r.world, &self.hiz.view);
         self.contact_pass = group(
             d,
@@ -817,7 +827,9 @@ impl Renderer {
                     &self.steady.rtt.layer_mips(plan.slot)[0].0,
                 )));
             } else if let Some(s) = slot.as_mut()
-                && (s.stamp != stamp || s.clouds.active != self.steady.clouds.is_allocated())
+                && (s.stamp != stamp
+                    || s.custom_generation != self.program.custom.generation()
+                    || s.clouds.active != self.steady.clouds.is_allocated())
             {
                 s.rebind_steady(&self.device, &self.program, &self.steady, stamp.clone());
             }
@@ -1004,7 +1016,6 @@ impl Renderer {
         let r = &self.steady;
         let b = &self.bind;
         let geo = &r.world;
-        let models = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(b.visuals.as_ref());
         let cut_view = crate::lens::MAX_VIEWS + slot_idx;
         let domains = geo.cuts().count();
         let depth_cut = cluster_depth && domains != 0;
@@ -1110,31 +1121,13 @@ impl Renderer {
             if !depth_cut {
                 self.record_coverage(&mut pass, false);
             }
-            pass.set_pipeline(&p.scenery);
-            pass.set_bind_group(0, &b.scenery[probe_idx], &[]);
-            pass.set_vertex_buffer(0, geo.fixed.slice(..));
-            pass.set_vertex_buffer(1, geo.instances.buffer.slice(..));
-            pass.set_index_buffer(geo.sorted.slice(..), w::IndexFormat::Uint32);
-            pass.draw_indexed_indirect(&geo.commands, 0);
-            geo.instances.draw(&mut pass, &geo.source, false);
-            if let Some(((v, _), bind)) = models {
-                for (program, kind) in Kind::OPAQUE {
-                    if !v.draws(program) {
-                        continue;
-                    }
-                    let (Some(pipeline), Some(group)) = (p.kind(kind), &bind.kinds[kind as usize]) else {
-                        continue;
-                    };
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &group[probe_idx], &[]);
-                    v.draw_opaque(&mut pass, program);
-                }
-            }
+            self.record_scenery(&mut pass, probe_idx);
+            self.record_opaque_models(&mut pass, probe_idx);
             self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);
-            if let Some(((m, _), bind)) = models {
+            if let Some(m) = geo.visuals.as_ref().filter(|_| p.visuals.is_some() && b.visuals.is_some()) {
                 let refract = self.quality.has(quality::REFRACTION) && m.refractive();
                 let spread = p
                     .skin
@@ -1193,14 +1186,7 @@ impl Renderer {
                         ..Default::default()
                     });
                 }
-                if let (true, Some(program), Some(group), Some(scene)) =
-                    (m.has_transparent(), p.kind(Kind::Blend), &bind.kinds[Kind::Blend as usize], &slot.refract)
-                {
-                    pass.set_pipeline(program);
-                    pass.set_bind_group(0, &group[probe_idx], &[]);
-                    pass.set_bind_group(1, &scene[1 - refract as usize], &[]);
-                    m.draw(&mut pass, false, true);
-                }
+                self.record_transparent_models(&mut pass, probe_idx, refract, slot.refract.as_ref(), &slot.custom_refract);
             }
         }
         if !depth_cut {

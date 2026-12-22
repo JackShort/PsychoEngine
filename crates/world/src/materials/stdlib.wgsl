@@ -302,3 +302,24 @@ fn oe_remap(x: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) -> f32 {
     let t = clamp((x - in_lo) / safe, 0.0, 1.0);
     return mix(out_lo, out_hi, t);
 }
+
+struct VertexInput {
+    position: vec3f,
+    local_position: vec3f,
+    normal: vec3f,
+    uv: vec2f,
+    vertex_color: vec4f,
+    object_origin: vec3f,
+    seconds: f32,
+    wind: f32,
+    vertex_index: u32,
+}
+
+struct VertexOutput {
+    offset: vec3f,
+    normal_world: vec3f,
+}
+
+fn oe_vertex(v: VertexInput) -> VertexOutput {
+    return VertexOutput(vec3f(0.0), vec3f(0.0));
+}
