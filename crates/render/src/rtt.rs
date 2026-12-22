@@ -1692,6 +1692,7 @@ mod tests {
             response: Vec4,
             meta: [u32; 4],
             uv_xform: Vec4,
+            custom_mat: [u32; 4],
         }
         #[repr(C)]
         #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1883,6 +1884,7 @@ mod tests {
                 response: vec4(1.0, 0.0, 1.0, 0.0),
                 meta: [tag, 0, no_layer, meta3],
                 uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+                custom_mat: [0; 4],
             };
             q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 
