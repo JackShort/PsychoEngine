@@ -192,7 +192,7 @@ struct Programs{
     medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,simulate_stateful:crate::emission::StatefulPipelines,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
+    dust:RenderPipeline,compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
@@ -218,7 +218,7 @@ impl Programs{
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
        dust:raster(d,&fx,"particle",Some("dust"),&[HDR],false),
-       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
+       compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),sampler,shadow_filter,tile,
@@ -409,7 +409,7 @@ struct Targets{
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,ssgi_pass:[BindGroup;2],ssgi_filter:BindGroup,
-    compose:[BindGroup;2],compose_indirect:BindGroup,dust:BindGroup,taa:[BindGroup;2],
+    compose:[BindGroup;2],compose_indirect:BindGroup,dust:BindGroup,taa:[BindGroup;2],spatial:BindGroup,
     /// The skin filter's inputs: light on skin and scene depth.
     skin:Option<BindGroup>,
     /// Lazy Visibility Buffer targets for compute-rasterized small clusters.
@@ -611,10 +611,11 @@ impl Targets{
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);
     let compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&ssgi);
     let dust=Self::dust_group(d,p,r,&depth);
+    let spatial=group(d,&p.spatial,&[buf(0,u),tex(1,&custom.result(&water).view),sample(4,&p.sampler)]);
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,taa}
+    Self{signals,skin,vis:None,custom,clouds,scene,refract,viewmodel_refract,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,taa,spatial}
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -638,6 +639,7 @@ pub struct Renderer{
    pub(crate) debug_draw:crate::debug_draw::Pass,
    device_info:Value,program:Programs,extensions:extensions::Runtime,steady:Persistent,bind:SteadyBindings,targets:Targets,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
+   anti_aliasing:quality::AntiAliasing,
    journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
@@ -811,6 +813,10 @@ fn settle_ray_queries(device:&Device,program:&mut Programs,transport:&mut Transp
       true
 }
 impl Renderer{
+    /// Supported display resolves in default-first order.
+    pub const ANTI_ALIASING_MODES:[&'static str;3]=[
+        quality::AntiAliasing::Tsr.name(),quality::AntiAliasing::Fxaa.name(),quality::AntiAliasing::Off.name(),
+    ];
     pub(crate) fn arm_source(&self)->(&Manifest,[u32;4],u32){
         (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
     }
@@ -900,6 +906,7 @@ impl Renderer{
          #[cfg(target_arch="wasm32")]reference:Default::default(),
          #[cfg(target_arch="wasm32")]presented:Default::default(),output_mode,
          presentation:Default::default(),
+         anti_aliasing:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None})
    }
    fn background_rows(&mut self,data:&crate::shared::Packet,offset:u32)->JsResult<u32>{
@@ -1027,6 +1034,15 @@ impl Renderer{
       self.extensions.material_change();self.steady.local.plan.clear();self.steady.distant.invalidate();self.invalidate_live_inspector();
    }
    pub fn page(&mut self,id:u32,data:&[u8])->JsResult<()>{self.steady.world.install(&self.queue,id,data).map_err(err)?;self.steady.local.plan.clear();self.steady.distant.invalidate();Ok(())}
+   /// Select the display resolve for the next draw, independently of render
+   /// scale and the temporal setting on individual render-to-texture cameras.
+   /// Unrecognized values leave the current preference unchanged.
+   #[wasm_bindgen(js_name=setAntiAliasing)]
+   pub fn set_anti_aliasing(&mut self,mode:&str)->bool{
+       let Some(mode)=quality::AntiAliasing::parse(mode) else{return false};
+       self.anti_aliasing=mode;
+       true
+   }
    pub fn resize(&mut self,w:u32,h:u32,scale:f32,resolve_w:Option<u32>,resolve_h:Option<u32>){
        if self.film.is_some(){return}
        let display=display_dims(w,h);
@@ -1231,12 +1247,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // within that shot. Explicit cuts and all real-time resets still win.
       let pair=offline&&camera.film_previous;
       let cut=camera.cut||camera.debug!=last.settings[2]||camera.clear_gi||!pair&&(ticks<self.last_tick||sky.discontinuity(&last));
-      let reset=cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
+      // The display's old history may have no jitter or prior temporal
+      // accumulation. Reset all display views without cutting authored RTTs.
+      let display_cut=cut||(!offline&&self.anti_aliasing!=self.quality.anti_aliasing);
+      let reset=display_cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
       let jitter_phases=quality::tsr_jitter_phases(camera.scale);
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
-          else if camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
+          else if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
       let clip=tr(jitter.x,jitter.y,0.)*proj*view;
       let t=game.project.game.terrain();
       let sun=sky.sun;
@@ -1246,7 +1265,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shadows=self.steady.shadow[0].width;
       let center=vec3(anchor.x,anchor.y.clamp(-128.,256.),anchor.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
-      let quality=quality::Quality::new(self.compact,offline,&camera.shading,height);
+      let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
       if !offline{self.output_mode.refresh(&self.output);}
       let mut display_params=grade.compile().with_headroom(if offline{0.}else{self.output_mode.headroom(stereo)}).params;
@@ -1524,7 +1543,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       if lenses.len()>1&&let Some(display)=&display{
-          let shared=views::Shared{base:self.frame,cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
+          let shared=views::Shared{base:self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
       }
       if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,self.surface_white(),interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
@@ -1743,7 +1762,8 @@ impl Renderer{
       up["scale"]=json!((scale as f64*1000.).round()/1000.);
       up["active"]=json!(!self.quality.offline&&self.frame.settings[2]==0&&scale<0.99);
       up["rcasGain"]=json!((rcas_gain as f64*1000.).round()/1000.);
-      up["jitterPhases"]=json!(if self.quality.offline{1}else{quality::tsr_jitter_phases(scale)});
+      let jittered=self.quality.anti_aliasing.temporal()&&(self.frame.lens.y!=0.||self.frame.lens.z!=0.);
+      up["jitterPhases"]=json!(if jittered{quality::tsr_jitter_phases(scale)}else{1});
       report
   }
   fn record_coverage(&self,pass:&mut w::RenderPass<'_>,ids:bool){
@@ -2103,9 +2123,14 @@ impl Renderer{
         // Offline samples stay in scene-linear HDR. Never apply the player
         // reconstruction filter, auto-upscaling or approximate lens blur.
         let Some(display)=display else{return encoded};
-        journal.add(Pass::Temporal);
         encoded|=1<<7;
-        quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
+        if self.quality.anti_aliasing.temporal(){
+            journal.add(Pass::Temporal);
+            quad(e,"motion reprojection and upscale",&p.temporal,&v.taa[i],&v.history[i].view,render(7));
+        }else{
+            journal.add(Pass::Spatial);
+            quad(e,"spatial resolve",&p.spatial,&v.spatial,&v.history[i].view,render(7));
+        }
         let src_idx=if self.frame.motion_blur(){
             dispatch(e,"velocity tile max",&p.vel_tile,&v.post.vel_tile_bg[i],v.post.vel_tile.width,v.post.vel_tile.height,None);
             dispatch(e,"velocity neighbor max",&p.vel_neighbor,&v.post.vel_neighbor_bg,v.post.vel_max.width.div_ceil(8),v.post.vel_max.height.div_ceil(8),None);
@@ -2297,7 +2322,7 @@ impl Renderer{
         let data=self.color_region(x,y,width,height).await?;
         Ok(rgb16(&data,width,height))
     }
-    /// Actual resolved HDR after temporal filtering and upscaling, before
+    /// Actual resolved HDR after anti-aliasing and upscaling, before
     /// display effects or UI. No alternate draw and no camera replacement.
     #[wasm_bindgen(js_name = resolvedPixels)]
     pub async fn resolved_pixels(&self,x:u32,y:u32,width:u32,height:u32)->JsResult<Vec<f32>>{

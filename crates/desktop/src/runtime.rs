@@ -95,6 +95,9 @@ pub struct Size {
     pub resolve_width: u32,
     pub resolve_height: u32,
     pub scale: f64,
+    /// The main scene's resolve filter. Stored with the target dimensions
+    /// so device recovery and HDR output changes reapply the entire setup.
+    pub anti_aliasing: &'static str,
 }
 
 #[derive(Default)]
@@ -1893,6 +1896,7 @@ impl Runtime {
         }
         let mut resident = None;
         if let Some(r) = next.spatial() {
+            r.set_anti_aliasing(s.anti_aliasing);
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
             }
@@ -2523,15 +2527,21 @@ impl Runtime {
         if size == self.size {
             return;
         }
+        let change_filter = self.size.anti_aliasing != size.anti_aliasing;
         self.size = size;
         match &mut self.view {
-            Some(View::Spatial(r)) => r.resize(
-                size.width,
-                size.height,
-                size.scale as f32,
-                Some(size.resolve_width),
-                Some(size.resolve_height),
-            ),
+            Some(View::Spatial(r)) => {
+                if change_filter {
+                    r.set_anti_aliasing(size.anti_aliasing);
+                }
+                r.resize(
+                    size.width,
+                    size.height,
+                    size.scale as f32,
+                    Some(size.resolve_width),
+                    Some(size.resolve_height),
+                );
+            }
             Some(View::Planar(r)) => r.resize(size.width, size.height),
             None => {}
         }
@@ -2569,6 +2579,10 @@ impl Runtime {
                 self.carry -= steps as f64;
             }
         }
+        // A scripted inspection can follow a video preference immediately.
+        // Publish the actual renderer state with the first changed frame,
+        // leaving live resize and pacing measurements on their usual cadence.
+        let changed_display = self.render_when_occluded && self.size != size;
         self.resize(size);
         let tick = self.game.tick();
         let ended = self.game.ended();
@@ -2648,7 +2662,7 @@ impl Runtime {
         let view = self.view.as_mut().expect("renderer");
         // The first submitted frame of a resident world owns the new
         // lighting, geometry and memory figures.
-        if self.rebuild_level || args.sequence & 31 == 0 {
+        if self.rebuild_level || args.sequence & 31 == 0 || changed_display || (self.render_when_occluded && frame == 1) {
             self.rebuild_level = false;
             let level = self
                 .levels

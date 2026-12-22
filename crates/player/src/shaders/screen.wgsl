@@ -890,6 +890,45 @@ fn clip_aabb(aabb_min:vec3f,aabb_max:vec3f,q:vec3f)->vec3f{
     }
     return vec4f(min(c,vec3f(65504.)),1.);
 }
+// This pipeline only binds the current HDR image. Use bounded perceptual
+// luma to locate edges, keeping the filtered result in scene-linear light
+// for the lens, bloom and display passes that follow.
+const SHADE_FXAA:u32=67108864u;
+fn fxaa_luma(rgb:vec3f)->f32{
+    let y=max(0.,luma(rgb));
+    return sqrt(y/(1.+y));
+}
+fn spatial_rgb(uv:vec2f)->vec3f{
+    return max(vec3f(0.),textureSampleLevel(image,interpolate_color,uv,0.).rgb);
+}
+@fragment fn spatial_resolve(v:Quad)->@location(0) vec4f{
+    let uv=v.uv;
+    // The signed distance separates first-person meshes from the world.
+    // Never blur it or interpolate between the two depth conventions.
+    let pos=clamp(vec2i(uv*f.screen.xy),vec2i(0),vec2i(f.screen.xy)-vec2i(1));
+    var center=textureLoad(image,pos,0);
+    if any(f.screen.xy!=f.screen.zw){center=vec4f(spatial_rgb(uv),center.w);}
+    if (f.shading.x&SHADE_FXAA)==0u{return center;}
+    let px=1./f.screen.xy;
+    let nw=fxaa_luma(spatial_rgb(uv-px));
+    let ne=fxaa_luma(spatial_rgb(uv+vec2f(px.x,-px.y)));
+    let sw=fxaa_luma(spatial_rgb(uv+vec2f(-px.x,px.y)));
+    let se=fxaa_luma(spatial_rgb(uv+px));
+    let mid=fxaa_luma(center.rgb);
+    let lo=min(mid,min(min(nw,ne),min(sw,se)));
+    let hi=max(mid,max(max(nw,ne),max(sw,se)));
+    if hi-lo<max(.03125,hi*.125){return center;}
+
+    // FXAA directional search. Limit the span on near-axis edges and
+    // fall back to the inner taps when the wide pair crosses another edge.
+    let tangent=vec2f((sw+se)-(nw+ne),(nw+sw)-(ne+se));
+    let bias=max((nw+ne+sw+se)/32.,1./128.);
+    let span=clamp(tangent/(min(abs(tangent.x),abs(tangent.y))+bias),vec2f(-6.),vec2f(6.))*px;
+    let near=.5*(spatial_rgb(uv-span/6.)+spatial_rgb(uv+span/6.));
+    let wide=.5*near+.25*(spatial_rgb(uv-span*.5)+spatial_rgb(uv+span*.5));
+    let y=fxaa_luma(wide);
+    return vec4f(select(wide,near,y<lo||y>hi),center.w);
+}
 const SHADE_TSR_RCAS:u32=33554432u;
 fn tsr_lanczos2(x:f32)->f32{
     let ax=abs(x);

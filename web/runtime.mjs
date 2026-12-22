@@ -6,6 +6,7 @@ const send = (type, data = {}, transfer = []) => postMessage({type, ...data}, tr
 let g, renderer, output, wasm, source, manifest, scenery, base, width, height, resolveWidth, resolveHeight, quality, scale
 // Optional host overrides forwarded to Renderer.connect, such as {textures:'astc'}.
 let rendererOptions
+let antiAliasing='tsr'
 let timeline=null
 let humans, horses, coarseMaterials, skyMap, materialRequests=[]
 let controlKey=null, cutTick=-1, viewCutTick=-1, rttCutTick=-1, interfacePack=null, lastUiStatic=null, layout=null, remap={}
@@ -359,6 +360,8 @@ async function connect() {
   renderer = null
   const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions())
   if (generation !== loadGeneration) { next.free(); return }
+  // The display preference survives device loss and output/profile reconnects.
+  next.setAntiAliasing?.(antiAliasing)
   // Debug draw is off unless this export's manifest opted in.
   if(manifest.debugDraw===true)next.set_debug_draw?.(true)
   if(interfacePack){
@@ -464,6 +467,7 @@ async function start(data) {
   resolveHeight = data.resolveHeight
   quality = data.quality
   rendererOptions = data.renderer
+  antiAliasing = data.antiAliasing??'tsr'
   scale = data.scale
   // The required world response also detects gzip-only static hosting.
   // Verify its bytes against this build just like every other asset.
@@ -542,6 +546,7 @@ async function start(data) {
   const ready = now()
   const report = JSON.parse(renderer.report())
   send('ready',{embed:1,build:manifest.build,device:report.device,profile:quality,roster:manifest.counts,
+       renderFeatures:{spatial:!planar,antiAliasing:typeof renderer.setAntiAliasing==='function'},
        ...(interfacePack&&manifest.presentation?.startup?.waitForEarlyMaterials===true&&{earlyMaterials:earlyMaterials()}),
        metrics:{load:loaded-start,wasm:boot-loaded,graphics:ready-boot,total:ready-start,memory:wasm.memory.buffer.byteLength}})
 }
@@ -682,6 +687,15 @@ function syncSequence(op,status){
   if(finished||cues.length||markers.length||triggers.length)
     send('sequence',{frame,seconds,cues,markers,triggers,finished})
 }
+function configureTarget(data) {
+  if(data.antiAliasing!==undefined&&data.antiAliasing!==antiAliasing&&renderer.setAntiAliasing?.(data.antiAliasing)){
+    antiAliasing=data.antiAliasing
+  }
+  if (Math.abs(data.scale-scale)>.002 || width!==data.width || height!==data.height || resolveWidth!==data.resolveWidth || resolveHeight!==data.resolveHeight) {
+    width=data.width; height=data.height; resolveWidth=data.resolveWidth; resolveHeight=data.resolveHeight; scale=data.scale
+    renderer.resize(width,height,scale,resolveWidth,resolveHeight)
+  }
+}
 async function render(data) {
   if (!renderer || suspended) { send('skip'); return }
   const before = now()
@@ -711,10 +725,7 @@ async function render(data) {
       carry-=steps
     }
   }
-  if (Math.abs(data.scale-scale)>.002 || width!==data.width || height!==data.height || resolveWidth!==data.resolveWidth || resolveHeight!==data.resolveHeight) {
-    width=data.width; height=data.height; resolveWidth=data.resolveWidth; resolveHeight=data.resolveHeight; scale=data.scale
-    renderer.resize(width,height,scale,resolveWidth,resolveHeight)
-  }
+  configureTarget(data)
   const drawn = now()
   const sample=timeline?.sample
   const alpha=sample?.alpha??(rate && !levelHeld && !g.ended() ? Math.min(1,carry) : 1)
@@ -776,14 +787,14 @@ async function render(data) {
   const breakdown=renderer.cpu()
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
-  if(rebuildLevel||(data.sequence&31)===0){
+  if(rebuildLevel||data.reportDisplay||(data.sequence&31)===0){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
      const cpu=g.timings(),gpu=renderer.timings()
      const budgets = typeof g.budgetTelemetry === 'function' ? JSON.parse(g.budgetTelemetry()) : undefined
      send('statistics',{gpu,cpu,level:levels?source.game.scene:null,inheritedMaterials:snapshot.inheritedMaterials,renderer:snapshot.mode==='planar'?'planar':'spatial',plane:snapshot.plane,interface:snapshot.interface,bytes:snapshot.memoryEstimate,scalableTargetBytes:snapshot.scalableTargetBytes,gi:snapshot.lighting.bytes,lights:snapshot.localLights,pluginLights:snapshot.pluginLights,grade:snapshot.grade,optics:snapshot.optics,localShadows:snapshot.localShadows,localLightShadowModes:snapshot.localLightShadowModes,sunCascadeRefresh:snapshot.sunCascadeRefresh,opaqueTriangles:snapshot.opaqueTriangles,overdraw:snapshot.overdraw,timing:snapshot.timing,probes:snapshot.lighting,
-        internal:snapshot.internal,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
+        internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,cast:snapshot.cast.submitted,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
         ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])

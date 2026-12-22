@@ -173,7 +173,7 @@ impl Renderer{
             let reset=shared.cut||lens.cut||sub.generation==0||delta>8.;
             if reset{sub.generation=0}
             let optic=lens.optic(width,height);
-            let jitter=if camera.jitter&&camera.debug==0{halton(sub.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
+            let jitter=if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(sub.generation%8+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
             let clip=tr(jitter.x,jitter.y,0.)*optic.proj*optic.view;
             let (inv_clip,camera_dir)=crate::lens::inverse_clip_reverse_z(optic.view,optic.proj,jitter,eye,optic.near,optic.far);
             let clip_changed=(last.clip_planes.x-optic.near).abs()>1e-6||(last.clip_planes.y-optic.far).abs()>1e-4;

@@ -3,7 +3,7 @@
 import {PadHub,Haptics,ActionQueue,LookDelta,PlayCursor,XrInput} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
-import {Resolution,Cadence,shadowCacheBudget} from './resolution.mjs'
+import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
 import {phone,webgpuIssue,failureText,watchViewport,outputOptions,storeOutput,watchRange} from './support.mjs'
 import {Stereo,support as headsetSupport,anchorDiegetic} from './xr.mjs'
 const byId=s=>document.getElementById(s)
@@ -16,6 +16,10 @@ function preference(key){
 const preferred=preference('game.renderer.profile')
 const profile=['compact','standard','mobile'].includes(preferred)?preferred:phone()?'mobile':innerWidth<740||navigator.hardwareConcurrency<=4?'compact':'standard'
 const resolution=new Resolution(profile,Number(preference('game.renderer.resolution')))
+let outputResolution=outputPreference(preference('game.renderer.outputResolution'))
+const savedAA=preference('game.renderer.antiAliasing')
+let antiAliasing=ANTI_ALIASING_MODES.includes(savedAA)?savedAA:'tsr'
+let renderFeatures={},reportDisplay=false
 const shadowKey='game.renderer.shadowCacheMiB'
 let shadowLimit=shadowCacheBudget(preference(shadowKey))??'auto'
 export function setShadowCacheBudget(value){
@@ -150,14 +154,28 @@ function fatal(message){
   console.error(lastError)
 }
 function size(){
-  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight),low=profile!=='standard'
-  const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
-  const scene=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
-  const width=Math.round(w*ratio),height=Math.round(h*ratio)
-  const resolveWidth=Math.max(64,Math.round(w*scene)),resolveHeight=Math.max(48,Math.round(h*scene))
+  const w=Math.max(64,innerWidth),h=Math.max(48,innerHeight)
+  const {ratio,...grid}=sceneSize(w,h,devicePixelRatio,profile,outputResolution)
+  resolution.setResolveSize(grid.resolveWidth,grid.resolveHeight)
   const css=getComputedStyle(byId('platform'))
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
-  return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
+  return {...grid,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
+}
+function graphicsDisplay(){
+  if(!renderFeatures.spatial||stereo)return {}
+  return {outputResolution,outputResolutions:view.outputResolutions.slice(),outputSize:[view.resolveWidth,view.resolveHeight],
+    ...(renderFeatures.antiAliasing&&{antiAliasing,antiAliasingModes:ANTI_ALIASING_MODES})}
+}
+function setGraphics(name,mode){
+  const choices=graphicsDisplay()[name==='outputResolution'?'outputResolutions':'antiAliasingModes']
+  if(!choices?.includes(mode)){sample(errors,'Unavailable '+name+' mode',24);return}
+  if(name==='outputResolution'){
+    outputResolution=mode
+    view=size()
+  }else antiAliasing=mode
+  resetPresentation()
+  reportDisplay=true
+  try{localStorage.setItem('game.renderer.'+name,mode)}catch{}
 }
 // Drop device state and one-shot actions, but keep the interface's queued
 // records. A run boundary empties `pending` first.
@@ -416,6 +434,7 @@ function command(c,list){
     case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();break
     case 'windowMode':setWindowMode(d.mode,list);break
+    case 'outputResolution':case 'antiAliasing':setGraphics(c.name,d.mode);break
     case 'frameLimit':
       if(cadence.configure(d.hz,currentFrame())){
         try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
@@ -432,6 +451,7 @@ function command(c,list){
     case 'resolution':
       if(resolution.configure(d.scale,currentFrame())){
         view.scale=resolution.scale
+        reportDisplay=true
         try{localStorage.setItem('game.renderer.resolution',String(d.scale))}catch{}
       }
       break
@@ -755,6 +775,7 @@ function receive({data:d}){
    }
    case 'bindingError':bindingState={...bindingState,error:d.reason};break
    case 'ready':
+      renderFeatures=d.renderFeatures||{}
       startupGate=materialGate(presentation.startup,d.earlyMaterials)
       if(startupGate?.waiting)phase='loading'
       ready=true;latestMetrics=d.metrics;mark('game-load',{...d,seed:game?.seed});break
@@ -790,7 +811,7 @@ function receive({data:d}){
          const change=resolution.update(d,cadence.selected)
          if(change){view.scale=resolution.scale;mark('game-resolution',change)}
       }
-      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
+      mark('game-passes',d);telemetry={output:d.output,virtualTexture:d.virtualTexture,level:d.level,inheritedMaterials:d.inheritedMaterials,renderer:d.renderer,plane:d.plane,interface:d.interface,internal:d.internal,upscaling:d.upscaling,jitter:d.jitter,profile:d.profile,memory:d.bytes,sky:d.sky,lighting:d.gi,lights:d.lights,grade:d.grade,optics:d.optics,localShadows:d.localShadows,localLightShadowModes:d.localLightShadowModes,sunCascadeRefresh:d.sunCascadeRefresh,opaqueTriangles:d.opaqueTriangles,overdraw:d.overdraw,timing:d.timing,probes:d.probes,terrainLayers:d.terrainLayers,effects:d.effects,budgets:d.budgets,surfaceFamilies:d.visibility?.visuals?.surfaceFamilies,programs:d.programs,atmosphere:d.atmosphere,frame:d.frame,tick:d.tick};break
    }
    case 'snapshot':{
       d.tick??=d.hud.tick;d.selection=selection;d.camera=camera;d.nextId=nextId
@@ -932,16 +953,16 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,selected:selection,teams:game.armies,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,
     speed:active?speed:0,cut,rebuild:cut,time:time*.001,sequence,menu,deferDetail:!playable&&!loading,earlyOnly:loading,
     interface:uiPacket,
-    shadowCacheMiB:shadowLimit,gpuBudgetMiB:resolution.memoryBudget/1048576,
+    shadowCacheMiB:shadowLimit,gpuBudgetMiB:resolution.memoryBudget/1048576,antiAliasing:eyes?'tsr':antiAliasing,reportDisplay,
     ...(shading&&{shading}),
     stopAtTick:phase==='replay'?replayUntil:undefined,input:activeInput,pulse,selected:selection,camera:menu?menuCamera:camera,reducedMotion:settings.reducedMotion,...(eyes&&{stereo:eyes.eyes})}
- send('frame',args);cut=false
+ send('frame',args);cut=false;reportDisplay=false
  return sequence
 }
 // The worker draws at the headset layer's size, within the texture limit,
@@ -1000,7 +1021,7 @@ export function inspect(){
  const frames=intervals.slice().sort((a,b)=>a-b)
  const pct=p=>frames[Math.floor(p*frames.length)]||0
  return {game:game?.id,build,phase:document.body.dataset.phase,tick,hud,errors:[...errors],failure:lastError,
-    display:windowDisplay(),
+    display:{...windowDisplay(),...graphicsDisplay(),resolution:resolution.mode,scale:view?.scale},
     ...(startupGate&&{startup:{...startupGate.status}}),
     persistence,metrics:{load:latestMetrics,shadowCacheMiB:shadowLimit,resolution:resolution.report(),qualityRelief:resolution.relief.report(),cadence:cadence.report(),graphics:telemetry,recoveries:recoveries.slice(),levels:levelMetrics.slice(),frameMs:{p50:pct(.5),p95:pct(.95),count:frames.length},frames:sequence,presented:presented.at(-1)},
     camera:phase==='menu'||phase==='loading'?menuCamera:cameraArm?.resolved||camera||hud?.play?.camera,
@@ -1019,7 +1040,7 @@ try{
  worker.addEventListener('error',e=>fatal(e.message||'Runtime stopped'))
  actions()
  headsetSupport().then(s=>{xr={...xr,supported:s.immersive,binding:s.webgpuBinding}})
- send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale,renderer:outputOptions()},[canvas])
+ send('init',{canvas,build,width:view.width,height:view.height,resolveWidth:view.resolveWidth,resolveHeight:view.resolveHeight,quality:profile,scale:view.scale,antiAliasing,renderer:outputOptions()},[canvas])
  // Moving to a display with another range changes what auto presents.
  watchRange(output=>{if(output.output==='auto'&&ready){busy=true;send('output',{output})}})
  requestAnimationFrame(loop)

@@ -57,6 +57,36 @@ pub const WRINKLES: u32 = 1 << 24;
 /// (`scale < 0.99`, Film output). Strictly zero at native `scale >= 0.99` or
 /// debug/neutral/linear bypass modes.
 pub const TSR_RCAS: u32 = 1 << 25;
+/// Select the edge filter in the spatial resolve pipeline. This bit is
+/// ignored by the temporal pipeline used for independently authored RTTs.
+pub const FXAA: u32 = 1 << 26;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AntiAliasing {
+    #[default]
+    Tsr,
+    Fxaa,
+    Off,
+}
+
+impl AntiAliasing {
+    pub const ALL: [Self; 3] = [Self::Tsr, Self::Fxaa, Self::Off];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tsr => "tsr",
+            Self::Fxaa => "fxaa",
+            Self::Off => "off",
+        }
+    }
+    pub fn parse(mode: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == mode)
+    }
+    pub fn temporal(self) -> bool {
+        self == Self::Tsr
+    }
+}
+
 /// Number of Halton(2, 3) sub-pixel jitter phases for TSR.
 /// Upscaled frames (`scale < 0.95`) extend to 16 phases for full 2×2 resolve
 /// grid coverage at 50% scale; native frames keep 8 phases.
@@ -115,6 +145,7 @@ pub struct Overrides {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quality {
     pub features: u32,
+    pub anti_aliasing: AntiAliasing,
     /// World radius in metres, strength, slices, steps per side.
     pub occlusion: [f32; 4],
     /// Fade start and end in metres, largest footprint in internal pixels.
@@ -239,6 +270,7 @@ impl Quality {
         Self {
             cascades,
             features,
+            anti_aliasing: if offline { AntiAliasing::Off } else { AntiAliasing::Tsr },
             refraction: [taps, 0.005, 0.03, 0.75],
             offline,
             mesh,
@@ -249,6 +281,20 @@ impl Quality {
             occlusion: [radius, 1., slices, steps],
             occlusion_range: [80., 112., (reach * height).max(8.), 0.],
         }
+    }
+    /// Apply the display preference after the per-draw shading overrides.
+    /// Offline film samples retain their own subpixel offsets and integration.
+    pub fn with_anti_aliasing(mut self, mode: AntiAliasing) -> Self {
+        if !self.offline {
+            self.anti_aliasing = mode;
+            if !mode.temporal() {
+                self.features &= !TSR_RCAS;
+            }
+            if mode == AntiAliasing::Fxaa {
+                self.features |= FXAA;
+            }
+        }
+        self
     }
     pub fn has(&self, feature: u32) -> bool {
         self.features & feature != 0
@@ -313,9 +359,14 @@ impl Quality {
                 "appliesTo":"skin with wrinkle maps, each region as far as its blend shapes stretch or compress it"},
             "vertexTangents":{"enabled":self.has(VERTEX_TANGENTS),"bytesPerVertex":std::mem::size_of::<art::visual::ModelVertex>(),
                 "appliesTo":"normal maps and anisotropy of models whose vertices carry a tangent; screen gradients elsewhere"},
-            "upscaling":{"mode":if self.offline{"off"}else{"tsr"},"rcasEnabled":!self.offline&&self.has(TSR_RCAS),
-                "jitterPhasesNative":8,"jitterPhasesUpscale":16,
-                "appliesTo":"sub-native spatial resolve with Lanczos-2 / Blackman-Harris reconstruction, dilated velocity disocclusion rejection, and bounded RCAS sharpening"}})
+            "upscaling":{"mode":self.anti_aliasing.name(),"rcasEnabled":self.anti_aliasing.temporal()&&self.has(TSR_RCAS),
+                "jitterPhasesNative":if self.anti_aliasing.temporal(){8}else{1},"jitterPhasesUpscale":if self.anti_aliasing.temporal(){16}else{1},
+                "appliesTo":match self.anti_aliasing {
+                    AntiAliasing::Tsr => "sub-native spatial resolve with Lanczos-2 / Blackman-Harris reconstruction, dilated velocity disocclusion rejection, and bounded RCAS sharpening",
+                    AntiAliasing::Fxaa => "single-frame edge filtering with bilinear upscaling",
+                    AntiAliasing::Off if self.offline => "offline film samples bypass the display resolve",
+                    AntiAliasing::Off => "bilinear upscaling only when below native resolution",
+                }}})
     }
     fn parallax(&self) -> Value {
         let compact = self.compact;
@@ -446,6 +497,35 @@ mod tests {
         // Textured decals need decals.
         let plain: Overrides = serde_json::from_value(json!({"decals":false})).unwrap();
         assert_eq!(Quality::new(false, false, &plain, 720.).report()["decalMaps"]["enabled"], false);
+    }
+
+    #[test]
+    fn display_resolves_are_independent_of_scene_quality_and_film() {
+        use AntiAliasing::{Fxaa, Off, Tsr};
+        assert_eq!(crate::render::Renderer::ANTI_ALIASING_MODES, AntiAliasing::ALL.map(AntiAliasing::name));
+        assert_eq!(AntiAliasing::default(), Tsr);
+        for invalid in ["", "Tsr", "fxaa ", "none", "msaa"] {
+            assert_eq!(AntiAliasing::parse(invalid), None);
+        }
+        let screen = include_str!("shaders/screen.wgsl");
+        assert!(screen.contains(&format!("const SHADE_FXAA:u32={FXAA}u;")));
+        for compact in [true, false] {
+            let default = Quality::new(compact, false, &Overrides::default(), 720.);
+            let film = Quality::new(compact, true, &Overrides::default(), 720.);
+            for mode in [Tsr, Fxaa, Off] {
+                assert_eq!(AntiAliasing::parse(mode.name()), Some(mode));
+                assert_eq!(film.with_anti_aliasing(mode), film);
+                let q = default.with_anti_aliasing(mode);
+                assert_eq!(q.has(TSR_RCAS), mode == Tsr);
+                assert_eq!(q.has(FXAA), mode == Fxaa);
+                assert_eq!(q.features & !(TSR_RCAS | FXAA), default.features & !TSR_RCAS);
+                let up = &q.report()["upscaling"];
+                assert_eq!(up["mode"], mode.name());
+                assert_eq!(up["rcasEnabled"], mode == Tsr);
+                assert_eq!(up["jitterPhasesUpscale"], if mode == Tsr { 16 } else { 1 });
+                assert_eq!(up["jitterPhasesNative"], if mode == Tsr { 8 } else { 1 });
+            }
+        }
     }
 
     #[test]
@@ -612,6 +692,51 @@ mod tests {
             ..Default::default()
         });
         let uniform = gpu::empty(&d, "tsr frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+
+        // Spatial AA has no prior frame or motion bindings. Off must be an
+        // exact copy at native size, FXAA must soften a jagged diagonal, and
+        // neither may interpolate the signed viewmodel depth at half scale.
+        {
+            let pipe = gpu::screen(&d, &module, "spatial_resolve", HDR);
+            let src = Image::with_usage(&d, "spatial in", 32, 32, HDR, w::TextureUsages::COPY_DST);
+            let src_pixels: Vec<_> = (0..1024).map(|i| {
+                if i % 32 < i / 32 { [0.125, 0.125, 0.125, -0.25] } else { [2., 2., 2., 16.] }
+            }).collect();
+            write_hdr(&q, &src, &src_pixels);
+            let bg = gpu::group(&d, &pipe, &[
+                gpu::buf(0, &uniform), gpu::tex(1, &src.view), gpu::sample(4, &sampler),
+            ]);
+            let run = |n: u32, mode: AntiAliasing| {
+                let dst = Image::new(&d, "spatial out", n, n, HDR);
+                let f = Frame {
+                    screen: art::vec4(32., 32., n as f32, n as f32),
+                    shading: [Quality::new(false, false, &Overrides::default(), 32.).with_anti_aliasing(mode).features, 0, 0, 0],
+                    ..Default::default()
+                };
+                q.write_buffer(&uniform, 0, bytemuck::bytes_of(&f));
+                let mut enc = d.create_command_encoder(&Default::default());
+                gpu::quad(&mut enc, "spatial step", &pipe, &bg, &dst.view, None);
+                q.submit([enc.finish()]);
+                read_hdr(&d, &q, &dst)
+            };
+            let off = run(32, AntiAliasing::Off);
+            assert_eq!(off, src_pixels);
+            for n in [32usize, 64] {
+                let raw = run(n as u32, AntiAliasing::Off);
+                let filtered = run(n as u32, AntiAliasing::Fxaa);
+                let mut changed = 0;
+                for (i, (a, b)) in raw.iter().zip(&filtered).enumerate() {
+                    let (x, y) = (i % n, i / n);
+                    let source = src_pixels[(y * 32 / n) * 32 + x * 32 / n];
+                    assert_eq!((a[3], b[3]), (source[3], source[3]));
+                    assert!((0.124..=2.001).contains(&b[0]));
+                    if x.abs_diff(y) > 8 { assert_eq!(*b, source); }
+                    changed += usize::from((a[0] - b[0]).abs() > 0.01);
+                }
+                assert!(changed >= 20, "FXAA must filter the staircase at {n}px, changed {changed} pixels");
+                eprintln!("spatial resolve on {}: {n}px, {changed} filtered pixels", adapter.get_info().name);
+            }
+        }
 
         // Helper to run N frames of temporal resolve for a given (in_dim, out_dim).
         let run_temporal = |in_w: u32, in_h: u32, out_w: u32, out_h: u32, frames: &[(Frame, Vec<[f32; 4]>, Vec<[f32; 4]>)]| -> Vec<[f32; 4]> {

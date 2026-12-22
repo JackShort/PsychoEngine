@@ -11,6 +11,7 @@ use crate::input::{ActionQueue, Binding, Haptics, Pad, PadHub, round3};
 use crate::pacing::{Cadence, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, Runtime, Size};
 use crate::storage::{Saves, Store};
+use crate::video::Video;
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -243,6 +244,7 @@ pub struct Platform {
     data: PathBuf,
     build: String,
     profile: &'static str,
+    video: Video,
     resolution: Resolution,
     cadence: Cadence,
     game: Value,
@@ -321,21 +323,16 @@ pub struct Platform {
     last_swap: Value,
 }
 
-fn measure(window: &Window, compact: bool, scale: f64) -> View {
+fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resolution) -> View {
     let physical = window.inner_size();
     let factor = window.scale_factor().max(0.25);
     let (width, height) = (physical.width.max(64), physical.height.max(48));
     let (w, h) = ((width as f64 / factor).max(64.), (height as f64 / factor).max(48.));
     // The surface is the window's own pixels. Only the scene is capped.
-    let scene = factor.min(2.).min(if compact { 1280. } else { 1920. } / w).min(if compact { 960. } else { 1200. } / h);
+    let size = video.size([width, height], [w, h], factor, compact, resolution.scale);
+    resolution.set_resolve_size(size.resolve_width, size.resolve_height);
     View {
-        size: Size {
-            width,
-            height,
-            resolve_width: ((w * scene).round() as u32).max(64),
-            resolve_height: ((h * scene).round() as u32).max(48),
-            scale,
-        },
+        size,
         logical: [w, h],
         ratio: width as f64 / w,
     }
@@ -357,10 +354,11 @@ impl Platform {
             Some("standard") => false,
             _ => logical_width < 740. || cores <= 4,
         };
-        let number = |key: &str| store.get(key).and_then(|v| v.parse::<f64>().ok());
-        let resolution = Resolution::new(compact, number("game.renderer.resolution"));
-        let cadence = Cadence::new(compact, number("game.renderer.cadence"));
-        let view = measure(&window, compact, resolution.scale);
+        let remember = !options.scripted || options.data.is_some();
+        let video = Video::new(remember.then_some(&store));
+        let mut resolution = Resolution::new(compact, video.scale());
+        let cadence = Cadence::new(compact, store.get("game.renderer.cadence").and_then(|v| v.parse().ok()));
+        let view = measure(&window, compact, &video, &mut resolution);
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
         let (mut runtime, world) = Runtime::start(bundle, window.clone(), compact, size, &output, options.scripted, &mut progress)?;
@@ -409,11 +407,12 @@ impl Platform {
         hub.configure(&controls["players"], &mut ActionQueue::default());
         Ok(Self {
             runtime,
-            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), !options.scripted || options.data.is_some()),
+            display: Display::new(window.clone(), &store, options.window_mode.as_deref(), remember),
             store,
             data,
             build,
             profile: if compact { "compact" } else { "standard" },
+            video,
             resolution,
             cadence,
             hud: world.initial,
@@ -591,7 +590,7 @@ impl Platform {
         self.previous = 0.;
     }
     fn measure(&mut self) {
-        self.view = measure(&self.window, self.profile == "compact", self.resolution.scale);
+        self.view = measure(&self.window, self.profile == "compact", &self.video, &mut self.resolution);
     }
     fn viewport(&self) -> Value {
         let mut viewport = self.settings.clone();
@@ -738,8 +737,26 @@ impl Platform {
             "resolution" => {
                 if self.resolution.configure(&d["scale"], self.current_frame() as u32) {
                     self.view.size.scale = self.resolution.scale;
-                    let _ = self.store.set("game.renderer.resolution", &text(&d["scale"]));
+                    if let Err(error) = self.video.save_scale(&text(&d["scale"])) {
+                        self.note(error);
+                    }
                 }
+            }
+            "outputResolution" | "antiAliasing" => {
+                if self.runtime.planar {
+                    self.note("Spatial video settings unavailable");
+                    return;
+                }
+                let mode = d["mode"].as_str().unwrap_or_default();
+                let result = if name == "outputResolution" {
+                    self.video.output(mode, self.view.size)
+                } else {
+                    self.video.anti_aliasing(mode)
+                };
+                if let Err(error) = result {
+                    self.note(error);
+                }
+                self.resized();
             }
             "haptics" => {
                 self.haptics.enabled = d["enabled"] != false;
@@ -1387,7 +1404,7 @@ impl Platform {
                     self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
                         // The pass timings since the last report, what geometry drew and CPU times, for measurement scripts.
                         "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
-                        "internal":report["internal"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
+                        "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"device":report["device"],"frame":frame,"tick":tick,
                         "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
                         "meshTracing":report["shading"]["meshTracing"],"gpu":gpu,"output":report["output"]});
                 }
@@ -1470,6 +1487,9 @@ impl Platform {
             "persistence":self.persistence,"touch":false});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
+        }
+        if !self.runtime.planar {
+            self.video.describe(&mut model["display"], self.view.size);
         }
         if let Some(startup) = loading {
             model["loading"] = startup.progress();
@@ -1618,6 +1638,11 @@ impl Platform {
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
             "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":self.semantics},
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
+        if !self.runtime.planar {
+            self.video.describe(&mut report["display"], self.view.size);
+            report["display"]["resolution"] = self.resolution.mode();
+            report["display"]["scale"] = json!(self.view.size.scale);
+        }
         if let Some(startup) = &self.runtime.startup {
             report["startup"] = startup.report();
         }

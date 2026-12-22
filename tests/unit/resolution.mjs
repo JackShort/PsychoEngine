@@ -1,6 +1,44 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget,quantizeScale} from '../../web/resolution.mjs'
+import {Resolution,Cadence,QualityController,QUALITY_TIERS,shadowCacheBudget,quantizeScale,sceneSize,outputPreference} from '../../web/resolution.mjs'
+
+test('scene output preserves automatic profile sizing and native canvas dimensions',()=>{
+  for(const [w,h,dpr] of [[1536,960,2],[864,481,1.25],[412,930,3],[4096,3600,2],[1440,900,1]]){
+    for(const profile of ['standard','compact','mobile']){
+      const ratio=Math.min(dpr,2,3840/w,2160/h),low=profile!=='standard'
+      const oldScale=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
+      const auto=sceneSize(w,h,dpr,profile,'auto')
+      const native=sceneSize(w,h,dpr,profile,'native')
+      assert.deepEqual([auto.resolveWidth,auto.resolveHeight],[Math.round(w*oldScale),Math.round(h*oldScale)])
+      assert.deepEqual([auto.width,auto.height],[Math.round(w*ratio),Math.round(h*ratio)])
+      assert.deepEqual([native.resolveWidth,native.resolveHeight],[auto.width,auto.height])
+      for(const mode of auto.outputResolutions){
+        const shape=sceneSize(w,h,dpr,profile,mode)
+        assert.deepEqual([shape.width,shape.height,shape.ratio],[auto.width,auto.height,auto.ratio])
+        if(mode==='auto'||mode==='native')continue
+        assert(shape.resolveHeight<shape.height)
+        assert.equal(shape.resolveHeight,parseInt(mode,10))
+        assert.equal(shape.resolveWidth,Math.round(shape.width*shape.resolveHeight/shape.height))
+      }
+    }
+  }
+})
+
+test('output choices retain a saved preset while temporarily too small and reject malformed data',()=>{
+  for(const mode of [null,undefined,0,'2160','989p','WINDOWED','native ','720P','1080p-extra',{},['540p']]){
+    assert.equal(outputPreference(mode),'auto')
+  }
+  const grid=(w,h,mode)=>sceneSize(w,h,1,'standard',mode)
+  const large=grid(3840,2160,'1440p')
+  assert.deepEqual(large.outputResolutions,['auto','540p','720p','900p','1080p','1440p','native'])
+  assert.deepEqual([large.resolveWidth,large.resolveHeight],[2560,1440])
+  const small=grid(1200,720,'1440p')
+  assert.deepEqual(small.outputResolutions,['auto','540p','1440p','native'])
+  assert.deepEqual([small.resolveWidth,small.resolveHeight],[1200,720])
+  assert.deepEqual(grid(1200,720,'auto').outputResolutions,['auto','540p','native'])
+  assert.deepEqual(grid(7680,4320,'2160p').outputResolutions,[...large.outputResolutions.slice(0,-1),'2160p','native'])
+  assert.deepEqual(grid(320,240,'auto').outputResolutions,['auto','native'])
+})
 
 test('shadow cache distinguishes auto, disabled and fixed caps from bad preferences',()=>{
   for(const value of [null,undefined,'',-1,2.5,'px','00','1e4','0.3',Infinity,2**32,{},false])

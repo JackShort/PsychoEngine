@@ -573,5 +573,6 @@ fn measure(window: &Window, compact: bool) -> Size {
         resolve_width: ((w * scale).round() as u32).max(64),
         resolve_height: ((h * scale).round() as u32).max(48),
         scale: if compact { 0.8 } else { 0.94 },
+        anti_aliasing: "tsr",
     }
 }

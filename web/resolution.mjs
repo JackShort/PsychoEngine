@@ -2,6 +2,28 @@
 // optional shading relief in auto mode. Never change the projection, sampling
 // budget, population, clock or UI scale.
 const clamp=(v,min,max)=>Math.max(min,Math.min(max,v))
+export const ANTI_ALIASING_MODES=Object.freeze(['tsr','fxaa','off'])
+const heights=[540,720,900,1080,1440,2160]
+const outputs=['auto',...heights.map(h=>h+'p'),'native']
+export const outputPreference=value=>outputs.includes(value)?value:'auto'
+
+// The page and UI keep the full canvas. The scene resolves to a separate
+// pixel grid, with the existing profile budget in Auto. Render scale applies
+// *inside* this grid. Keep the saved choice through temporary resizes.
+export function sceneSize(w,h,pixelRatio,profile,mode){
+  const ratio=Math.min(pixelRatio||1,2,3840/w,2160/h)
+  const width=Math.round(w*ratio),height=Math.round(h*ratio)
+  const low=profile!=='standard'
+  const auto=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
+  const selected=outputPreference(mode)
+  const outputResolutions=outputs.filter(key=>key==='auto'||key==='native'||key===selected||parseInt(key,10)<height)
+  let resolveWidth=Math.round(w*auto),resolveHeight=Math.round(h*auto)
+  if(selected!=='auto'){
+    resolveHeight=selected==='native'?height:Math.min(height,parseInt(selected,10))
+    resolveWidth=Math.round(width*resolveHeight/height)
+  }
+  return {width,height,ratio,outputResolutions,resolveWidth:clamp(resolveWidth,64,width),resolveHeight:clamp(resolveHeight,48,height)}
+}
 // Quantize a spatial scale to clean even internal pixel dimensions so dynamic
 // TSR scaling never thrashes Targets on sub-step scale chatter.
 export function quantizeScale(scale,resolveWidth=0,resolveHeight=0,floor=.5,ceiling=1){

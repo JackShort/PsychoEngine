@@ -204,6 +204,8 @@ Press **F11** or **Alt+Enter** to toggle between a window and fullscreen. The sh
 
 Where the host only supports composited fullscreen, including Wayland, the shortcut uses borderless. The player saves the last successful change for the game under `game.renderer.windowMode`. The default is windowed. Use `--window-mode windowed` to recover from an unsuitable preference. A `--script` run ignores the saved mode and leaves it alone unless given its own `--data` directory.
 
+Spatial games can also offer [scene resolution, render scale and anti-aliasing](portable-ui.md#scene-resolution-render-scale-and-anti-aliasing). These apply both in a window and in fullscreen. The player remembers the preferences under `game.renderer.outputResolution`, `game.renderer.resolution` and `game.renderer.antiAliasing`. A script without a private data folder leaves the player's preferences alone.
+
 ## Checking parity
 
 Three checks share the replay and digest machinery the engine already has.

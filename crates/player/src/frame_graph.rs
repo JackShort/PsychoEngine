@@ -31,6 +31,7 @@ pub(super) enum Pass {
     Extensions,
     Program(usize),
     Temporal,
+    Spatial,
     Bloom,
     Present,
     Overlay,
@@ -497,6 +498,7 @@ impl Renderer {
                     &["current"],
                     &[],
                 ),
+                Pass::Spatial => out.stage("spatialResolve", "render", &[&final_scene], &["current"], &[]),
                 Pass::Bloom => out.stage("bloom", "compute", &["current"], &["bloom"], &[]),
                 Pass::Present => out.stage(
                     "transfer",

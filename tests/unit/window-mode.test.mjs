@@ -2,12 +2,105 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
+import {Resolution,ANTI_ALIASING_MODES,outputPreference,sceneSize} from '../../web/resolution.mjs'
 
 // Exercise the stock host's actual route → worker feedback → platform command
 // round trip, with stand-ins for DOM input, browser activation and the worker.
 const host=readFileSync(new URL('../../web/platform.mjs',import.meta.url),'utf8')
 const block=(a,b)=>host.slice(host.indexOf(a),host.indexOf(b,host.indexOf(a)))
 const settled=()=>new Promise(resolve=>setImmediate(resolve))
+
+// The browser host's saved settings, viewport, and platform command handler.
+function graphics(store){
+  const ctx={sceneSize,outputPreference,ANTI_ALIASING_MODES,profile:'compact',Resolution,
+    localStorage:store,innerWidth:960,innerHeight:600,devicePixelRatio:2,currentFrame:()=>0,stereo:null,
+    settings:{scale:1},resetPresentation(){},getComputedStyle:()=>({}),byId(){},
+    sample:(items,msg)=>items.push(msg),errors:[]}
+  const api=vm.runInNewContext([
+    block('function preference(','const preferred='),block('const resolution=new Resolution','const shadowKey='),
+    block('function size()','// Drop device state'),block('function command(','function pollDevices('),
+    `let view=size()
+    renderFeatures={spatial:true,antiAliasing:true}
+    ;({get view(){return view},read:graphicsDisplay,set:(name,data)=>command({kind:'platform',name,data}),
+      resize:()=>{view=size()},support:flags=>{renderFeatures=flags}})`
+  ].join('\n'),ctx)
+  return {api,ctx}
+}
+test('three independent graphics choices survive resize and relaunch with stable UI layout',()=>{
+  const saved=new Map(),storage={getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v)}
+  const {api,ctx}=graphics(storage)
+  assert.equal(api.read().antiAliasing,'tsr')
+  assert.deepEqual([...api.read().outputSize],[1280,800])
+  const viewport=api.view.viewport
+  api.set('resolution',{scale:.5})
+  api.set('outputResolution',{mode:'900p'})
+  api.set('antiAliasing',{mode:'fxaa'})
+  assert.deepEqual([...api.read().outputSize],[1440,900])
+  assert.deepEqual(api.view.viewport,viewport)
+  assert.equal(api.view.scale,.5)
+  assert.equal(api.read().antiAliasing,'fxaa')
+  assert.equal(ctx.errors.length,0)
+  ctx.innerHeight=300;ctx.innerWidth=480;api.resize()
+  assert.deepEqual([...api.read().outputSize],[960,600])
+  assert.equal(api.read().outputResolution,'900p')
+  assert.deepEqual([...api.read().outputResolutions],['auto','540p','900p','native'])
+  const reboot=graphics(storage).api,restored=reboot.read()
+  assert.equal(reboot.view.scale,.5)
+  assert.equal(restored.outputResolution,'900p')
+  assert.deepEqual([...restored.outputSize],[1440,900])
+  assert.equal(restored.antiAliasing,'fxaa')
+})
+
+test('graphics selections require a supported renderer and work without storage',()=>{
+  const fail=()=>{throw Error('Browser storage blocked')}
+  const {api,ctx}=graphics({setItem:fail,getItem:fail})
+  assert.equal(api.read().outputResolution,'auto')
+  assert.equal(api.read().antiAliasing,'tsr')
+  api.set('antiAliasing',{mode:'off'})
+  api.set('outputResolution',{mode:'native'})
+  api.set('antiAliasing',{mode:'unknown'})
+  api.set('outputResolution',{mode:'2160p'})
+  assert.equal(ctx.errors.length,2)
+  assert.equal(api.read().antiAliasing,'off')
+  assert.equal(api.read().outputResolution,'native')
+  ctx.stereo={}
+  assert.equal(api.read().outputResolutions,undefined)
+  ctx.stereo=null
+  api.support({spatial:true,antiAliasing:false})
+  assert.equal(api.read().antiAliasingModes,undefined)
+  assert(api.read().outputResolutions.includes('native'))
+  api.support({spatial:false})
+  assert.equal(api.read().outputResolutions,undefined)
+  api.set('outputResolution',{mode:'720p'})
+  assert.equal(ctx.errors.length,3)
+})
+
+test('the worker applies choices on connect, changes only requested targets, and restores after reconnect',async()=>{
+  const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
+  const block=(a,b)=>runtime.slice(runtime.indexOf(a),runtime.indexOf(b,runtime.indexOf(a)))
+  const calls=[],ctx={
+    output:{},g:{},scenery:{},base:null,humans:null,horses:null,manifest:{renderer:'spatial'},
+    reduced:()=>false,fixedProducts:true,connectOptions(){},loadGeneration:1,nextGeneration:()=>1,
+    held:new Set(),failed:new Set(),interfacePack:null,skyMap:null,coarseMaterials:null,
+    queueMaterials(){},discardArm(){},width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,
+    renderer:null,antiAliasing:'fxaa',
+    Renderer:{connect:async(...args)=>{
+      calls.push(['connect',...args.slice(7,10),...args.slice(11,13)])
+      return {free(){},resize(...args){calls.push(['resize',...args])},
+        setAntiAliasing(mode){calls.push(['aa',mode]);return true}}
+    }}
+  }
+  const api=vm.runInNewContext([block('async function connect()','function queueMaterials('),
+    block('function configureTarget(','async function render('),';({connect,configureTarget})'].join('\n'),ctx)
+  await api.connect()
+  const frame={width:1920,height:1200,scale:.5,resolveWidth:1440,resolveHeight:900,antiAliasing:'fxaa'}
+  api.configureTarget(frame)
+  api.configureTarget({...frame,antiAliasing:'off'})
+  api.configureTarget({...frame,antiAliasing:'off',resolveWidth:1152,resolveHeight:720})
+  await api.connect()
+  assert.deepEqual(calls,[['connect',1920,1200,.5,1440,900],['aa','fxaa'],['aa','off'],
+    ['resize',1920,1200,.5,1152,720],['connect',1920,1200,.5,1152,720],['aa','off']])
+})
 function player(){
   const listeners={},bind=(name,fn)=>{listeners[name]=fn}
   const root={requestFullscreen(){requests.push('enter');return transition}}

@@ -13,6 +13,7 @@ mod platform;
 mod route;
 mod runtime;
 mod storage;
+mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
 use input::{Pad, RumbleBatch};
