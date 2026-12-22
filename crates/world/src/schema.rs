@@ -50,6 +50,13 @@ pub struct Game {
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugin_configs:BTreeMap<String,serde_json::Value>,
     #[serde(default)] pub requirements:Vec<String>,
     #[serde(default)] pub description:String,
+    /// Every project saved while battles existed has a list of armies, empty in any other game.
+    /// It is read and dropped, or those projects couldn't be opened or edited any more.
+    #[serde(default,rename="armies",skip_serializing,deserialize_with="no_armies")]pub retired_armies:(),
+}
+fn no_armies<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<(),D::Error>{
+    if Vec::<serde::de::IgnoredAny>::deserialize(d)?.is_empty(){return Ok(())}
+    Err(serde::de::Error::custom("armies belong to the battle mode, which the engine no longer has"))
 }
 
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]

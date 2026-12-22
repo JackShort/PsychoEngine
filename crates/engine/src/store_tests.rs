@@ -94,6 +94,12 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
     let reloaded=project::read(&dir.0)?;
     assert_eq!(reloaded.game.name,"Disk");assert_eq!(reloaded.game.environment.fog,2.);
     assert_eq!(db.status(&a)?["dirty"],json!([]));
+    // A project saved while battles existed still opens, and its empty list of armies is dropped.
+    let game=read(&db.sql,&a.head)?.game;let mut old=serde_json::to_value(&game)?;
+    assert!(old.get("armies").is_none());old["armies"]=json!([]);
+    assert_eq!(serde_json::from_value::<world::Game>(old.clone())?,game);
+    old["armies"]=json!([{"id":"red"}]);
+    assert!(serde_json::from_value::<world::Game>(old).unwrap_err().to_string().contains("battle mode"));
     Ok(())
 }
 #[test]fn staged_branch_merge_and_revert()->Result<()>{
