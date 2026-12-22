@@ -1183,6 +1183,7 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady);
       self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
       self.extensions.targets_changed();
+      if let Some(film)=&mut self.film{film.rebind(&self.device,&self.targets);}
       true
    }
    /// A level or scene replacement that first introduces live presentation cloth
