@@ -158,7 +158,11 @@ try{
     await click('quiet')
     await wait(()=>report().phase==='playing'&&report().tick>=30)
     assert.equal((await page.evaluate(()=>report().audio)).running,false)
-    if(paused)await click('pause')
+    if(paused){
+      await click('pause')
+      // Both screens have a sound button. Wait for the paused one.
+      await wait(()=>report().ui.semantics.some(n=>n.id==='resume'))
+    }
     await click('sound')
     await wait(()=>report().audio.state==='running')
     if(paused)await click('resume')
