@@ -139,8 +139,11 @@ function size(){
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)
   return {width,height,resolveWidth,resolveHeight,scale:resolution.scale,viewport:{...settings,size:[w,h],pixelRatio:Math.max(.25,ratio),safeArea}}
 }
-function resetInput(uiEvents){
+// Drop device state and one-shot actions, but keep the interface's queued
+// records. A run boundary empties `pending` first.
+function resetInput(){
   input.clear();aim=[0,0];fingers.clear();pads.reset();xrInput.reset();sentControls=''
+  const {uiEvents}=pending
   pendingCount=uiEvents?.length||0
   pending=pendingCount?{uiEvents}:{}
 }
@@ -162,7 +165,8 @@ function change(next){
     // Start clears the old run before posting its asynchronous reset. Keep
     // data sent after that command, or by a paused menu, until a tick commits.
     // Held controls, one-shot actions and look deltas always reset.
-    resetInput(next==='playing'?pending.uiEvents:undefined)
+    if(next!=='playing')pending={}
+    resetInput()
     cut=true;previous=0
   }
 }
@@ -349,7 +353,7 @@ function command(c){
   switch(c.name){
     case 'start':case 'restart':
       cursor.set(cursorPreference||cursorDefault)
-      resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
+      pending={};resetInput();events.length=0;camera=d.camera?cameras[d.camera]:baseCamera;selection=[];speed=1;nextId=1
       send('reset',{id:'start',seed:d.seed??game.seed,seat:d.seat??(c.name==='restart'?hud.seat:0)});break
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
@@ -695,6 +699,8 @@ function receive({data:d}){
       resetPresentation(0);recovering=false;ready=true;busy=false;cut=true;previous=0;break
    case 'recovering':
       recovering=true;sample(recoveries,{event:'lost',tick:d.tick,frame:sequence},8)
+      // The lost frame's tick may have committed and delivered its records.
+      if(d.tick>tick)pending={}
       cursor.release();resetInput();ready=false;busy=false;break
    case 'error':fatal(d.reason);break
    case 'level':sample(levelMetrics,d,48);break
@@ -739,7 +745,7 @@ function receive({data:d}){
         selection=d.restoredView.selection||[]
         nextId=d.restoredView.nextId||d.nextId||nextId
         speed=1
-        resetInput()
+        pending={};resetInput()
       }
       tick=hud.tick;previous=0;cut=true
       change(d.id==='menu'?'menu':d.id==='replay'?'replay':'playing')

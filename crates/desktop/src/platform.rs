@@ -436,11 +436,13 @@ impl Platform {
             self.device(json!({"source":source,"kind":if down{"down"}else{"up"},"binding":binding.reference,"action":binding.id,"value":value,"owner":"game"}));
         }
     }
+    /// Drop device state and one-shot actions, but keep the interface's queued
+    /// records. A run boundary clears `pending` first.
     fn reset_input(&mut self) {
         self.input.clear();
         self.aim = [0.; 2];
-        self.pending.clear();
-        self.pending_count = 0;
+        self.pending.retain(|name, _| name == "uiEvents");
+        self.pending_count = self.pending.get("uiEvents").and_then(Value::as_array).map_or(0, |list| list.len() as u32);
         self.hub.reset();
         self.sent_controls.clear();
     }
@@ -486,12 +488,10 @@ impl Platform {
         self.mixer.scene(next, self.tick);
         // Start already discarded the previous run's input. Preserve only
         // records sent after start or by a paused menu, never device state.
-        let queued = if next == "playing" { self.pending.remove("uiEvents") } else { None };
-        self.reset_input();
-        if let Some(Value::Array(events)) = queued {
-            self.pending_count = events.len() as u32;
-            self.pending.insert("uiEvents".into(), Value::Array(events));
+        if next != "playing" {
+            self.pending.clear();
         }
+        self.reset_input();
         self.cut = true;
         self.previous = 0.;
     }
@@ -570,6 +570,7 @@ impl Platform {
             "start" | "restart" => {
                 let mode = self.cursor_preference.clone().unwrap_or_else(|| self.cursor_default.clone());
                 self.cursor.set(&mode);
+                self.pending.clear();
                 self.reset_input();
                 self.events.clear();
                 let named = d["camera"].as_str().filter(|id| !id.is_empty());
@@ -845,6 +846,7 @@ impl Platform {
                         self.selection = if load { item["selection"].as_array().into_iter().flatten().filter_map(|x| x.as_u64().map(|x| x as u32)).collect() } else { vec![] };
                         self.next_id = item["nextId"].as_u64().filter(|n| *n > 0).or(continued).unwrap_or(self.next_id);
                         self.speed = 1.;
+                        self.pending.clear();
                         self.reset_input();
                         self.entered(mode);
                     }
@@ -1358,6 +1360,10 @@ impl Platform {
                 let tick = self.tick;
                 sample(&mut self.recoveries, json!({"event":"lost","tick":tick,"frame":self.sequence}), 8);
                 self.cursor.release();
+                // The lost frame's tick may have committed and delivered its records.
+                if self.runtime.game.tick() > tick {
+                    self.pending.clear();
+                }
                 self.reset_input();
                 if !self.runtime.recover(&reason) {
                     return Err(reason);
