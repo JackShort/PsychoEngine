@@ -304,10 +304,10 @@ def build(args, tmp):
     for filename, text in generated.items():
         path = ROOT / filename
         if args.write:
-            path.write_text(text, encoding="utf-8")
+            path.write_text(text, encoding="utf-8", newline="\n")
         elif args.preview:
             preview = output / ("preview-" + filename)
-            preview.write_text(text, encoding="utf-8")
+            preview.write_text(text, encoding="utf-8", newline="\n")
             preview_paths[filename] = str(preview)
         elif not path.is_file() or path.read_text(encoding="utf-8") != text:
             raise ValueError(filename + " is out of date. Regenerate using --write")
