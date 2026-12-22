@@ -821,12 +821,30 @@ impl Renderer{
         (&self.steady.world.manifest,self.targets.dimensions(),self.steady.world.model_generation)
     }
 }
+/// The host's hook for compiling the startup pipelines together, since wgpu has
+/// no asynchronous pipeline call. See `pipelineBatch` in `web/runtime.mjs`.
+#[cfg(target_arch="wasm32")]
+#[wasm_bindgen]
+extern "C"{
+    pub type PipelineBatch;
+    /// Start compiling each pipeline that is created, and return stand-ins.
+    #[wasm_bindgen(method)]
+    fn collect(this:&PipelineBatch);
+    /// Restore the device's own calls and wait for the compiled pipelines.
+    #[wasm_bindgen(method)]
+    async fn compile(this:&PipelineBatch);
+    /// Return the compiled pipelines, in the same order.
+    #[wasm_bindgen(method)]
+    fn replay(this:&PipelineBatch);
+    #[wasm_bindgen(method)]
+    fn finish(this:&PipelineBatch);
+}
 #[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
 impl Renderer{
    #[wasm_bindgen(js_name=connect)]
-   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
-      Self::assemble(canvas,game,manifest_text,base,human,horse,compact,w,h,scale,fixed_products,resolve_w,resolve_h,options).await
+   pub async fn connect(canvas:web_sys::OffscreenCanvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
+      Self::assemble(canvas,game,manifest_text,base,human,horse,compact,w,h,scale,fixed_products,resolve_w,resolve_h,options,pipelines).await
    }
    #[wasm_bindgen(js_name=backgroundSlice)]
    pub fn background_slice(&mut self,data:&js_sys::Uint8Array,offset:u32)->JsResult<u32>{self.background_rows(data,offset)}
@@ -837,7 +855,7 @@ impl Renderer{
 }
 impl Renderer{
    #[allow(clippy::too_many_arguments)]
-   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>)->JsResult<Renderer>{
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,human:Vec<u8>,horse:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,#[cfg(target_arch="wasm32")]pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
       let options=ConnectOptions::parse(options)?;
       let tier=if options.tier.is_none()&&!compact&&game.project.game.budgets.is_some(){
          crate::tier::Tier::from_render_tier(game.project.budgets().rendering.tier)
@@ -865,8 +883,21 @@ impl Renderer{
       let demand=opaque::Demand::new(&game.project,fixed).map_err(err)?.with_presentation_sim(has_pres_sim).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
          .with_indirect(!compact);
+      let build=||Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail,rtt);
+      // Browsers compile pipelines created one by one in sequence, which can
+      // hold the first visit for most of a minute. Build once to compile them
+      // all together, then again to take the results.
+      #[cfg(target_arch="wasm32")]
+      if let Some(batch)=&pipelines{
+         batch.collect();
+         drop(build());
+         batch.compile().await;
+         batch.replay();
+      }
       #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let mut program=Programs::new(&device,config.format,!manifest.visuals.is_empty()||switching,graph,demand,forward,detail,rtt);
+      let mut program=build();
+      #[cfg(target_arch="wasm32")]
+      if let Some(batch)=&pipelines{batch.finish()}
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       let shadow_size=render_budgets.sun_shadow;

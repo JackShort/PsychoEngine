@@ -81,12 +81,12 @@ test('renumbering import slots preserves priority and stable ties',()=>{
 })
 test('connection and device recovery query the new coarse map before dispatch',async()=>{
   const materials=[{slot:19,flags:3},{slot:81,flags:16},{slot:7,flags:32,detailEdge:1024}]
-  const begin=runtime.indexOf('async function connect()')
+  const begin=runtime.indexOf('function pipelineBatch(')
   assert(begin>=0&&begin<start)
   for(const quality of ['compact','mobile','standard']){
     const connected=[]
     const context={
-      quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
+      self:{},quality,rendererOptions:undefined,manifest:{renderer:'spatial'},scenery:{materials},materialRequests:[],mustRefresh:false,
       nextGeneration:()=>1,loadGeneration:1,held:new Set(),failed:new Set(),complete:[],
       output:{},g:{},base:null,humans:null,horses:null,coarseMaterials:{19:64,81:256,7:64},
       width:640,height:360,resolveWidth:undefined,resolveHeight:undefined,scale:1,renderer:null,interfacePack:null,skyMap:null,
@@ -105,9 +105,9 @@ test('connection and device recovery query the new coarse map before dispatch',a
     await run.connect()
     const packets=()=>Array.from(run.requests(),p=>[p.slot,p.edge])
     assert.deepEqual(packets(),quality==='standard'?[[19,512],[81,512],[7,512],[7,1024]]:[[19,256],[7,256]])
-    // The compact flag, then the trailing options: only Mobile names a tier.
+    // The compact flag, then the options: only Mobile names a tier.
     assert.equal(connected[0][6],quality!=='standard')
-    assert.equal(connected[0].at(-1),quality==='mobile'?'{"tier":"mobile"}':undefined)
+    assert.equal(connected[0][13],quality==='mobile'?'{"tier":"mobile"}':undefined)
     // The lost device's upgraded layers must not suppress the fresh downloads.
     context.renderer.materials({19:512,81:512,7:1024})
     const initial=packets()
@@ -132,4 +132,39 @@ test('only a Standard world with a matching base requests a background, includin
     reset()
     assert.equal(context.backgroundRequest,false)
   }
+})
+test('startup pipelines compile together and come back in creation order',async()=>{
+  const begin=runtime.indexOf('function pipelineBatch('),end=runtime.indexOf('async function connect()')
+  const batchFor=vm.runInNewContext(runtime.slice(begin,end)+';pipelineBatch',{self:{}})
+  const pending=[],sync=[]
+  const proto={
+    createRenderPipeline(d){sync.push(d.label);return 'sync '+d.label},
+    createComputePipeline(d){sync.push(d.label);return 'sync '+d.label},
+    createRenderPipelineAsync:d=>new Promise((yes,no)=>pending.push({d,yes,no})),
+    createComputePipelineAsync:d=>new Promise((yes,no)=>pending.push({d,yes,no}))
+  }
+  const own=[proto.createRenderPipeline,proto.createComputePipeline],restored=()=>
+    assert.deepEqual([proto.createRenderPipeline,proto.createComputePipeline],own)
+  const device=Object.create(proto),build=()=>[device.createRenderPipeline({label:'sky'}),
+    device.createComputePipeline({label:'cull'}),device.createRenderPipeline({label:'bad'})]
+  const batch=batchFor(proto)
+  batch.collect()
+  build()
+  // Every compilation starts before any has finished, none of them in sequence.
+  assert.deepEqual(pending.map(p=>p.d.label),['sky','cull','bad'])
+  const compiled=batch.compile()
+  restored()
+  pending[2].no(Error('invalid shader'))
+  pending[1].yes('cull ready');pending[0].yes('sky ready')
+  await compiled
+  assert.deepEqual(sync,[])
+  // The failed pipeline is created again, so the renderer still sees its error.
+  batch.replay()
+  assert.deepEqual(build(),['sky ready','cull ready','sync bad'])
+  // A pipeline the first pass did not make is an ordinary one.
+  assert.equal(device.createComputePipeline({label:'late'}),'sync late')
+  batch.finish()
+  restored()
+  // Without asynchronous creation the renderer builds as before.
+  assert.equal(batchFor({createRenderPipeline(){},createComputePipeline(){}}),undefined)
 })

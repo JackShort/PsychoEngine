@@ -349,6 +349,36 @@ async function navigate(mutate,beforeCommit){
   if(timeline){g.sequence_clear();timeline=null}
   changed()
 }
+// Compile the renderer's startup pipelines together. Created one at a time,
+// they compile in sequence whenever the system's shader cache cannot help.
+// The renderer builds twice: the first pass starts every compilation, and the
+// second receives the results in the same order. A pipeline that failed is
+// created the ordinary way, so its error reaches the renderer as before.
+function pipelineBatch(proto=self.GPUDevice?.prototype){
+  const calls=['createRenderPipeline','createComputePipeline']
+  if(!calls.every(call=>proto?.[call+'Async']))return
+  const own=calls.map(call=>proto[call]),jobs=[]
+  const install=make=>calls.forEach((call,i)=>{proto[call]=make(call,own[i])})
+  const finish=()=>install((call,create)=>create)
+  let done=[]
+  return {
+    collect(){
+      install(call=>function(desc){
+        jobs.push(this[call+'Async'](desc).then(pipeline=>({call,label:desc.label,pipeline}),()=>null))
+        return {}
+      })
+    },
+    async compile(){finish();done=await Promise.all(jobs)},
+    replay(){
+      let next=0
+      install((call,create)=>function(desc){
+        const job=done[next++]
+        return job?.call===call&&job.label===desc.label?job.pipeline:create.call(this,desc)
+      })
+    },
+    finish
+  }
+}
 async function connect() {
   const generation = nextGeneration()
   held.clear()
@@ -358,7 +388,7 @@ async function connect() {
   discardArm()
   renderer?.free()
   renderer = null
-  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions())
+  const next = manifest.renderer==='planar'?await PlanarRenderer.connect(output,reduced(),width,height):await Renderer.connect(output,g,JSON.stringify(scenery),base,humans,horses,reduced(),width,height,scale,fixedProducts,resolveWidth,resolveHeight,connectOptions(),pipelineBatch())
   if (generation !== loadGeneration) { next.free(); return }
   // The display preference survives device loss and output/profile reconnects.
   next.setAntiAliasing?.(antiAliasing)
