@@ -37,7 +37,7 @@ impl Sub{
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.particles.iter().flat_map(|v|v.images())).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{
@@ -200,6 +200,7 @@ impl Renderer{
             let view=View{eye,clip,px:optic.px,compact:self.compact};
             r.fx.prepare(t,&self.queue,&game.run,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects);
             r.fx.simulation.prepare(&self.queue,&game.run.state,camera.seconds,alpha,shared.effects,r.fx.count);
+            if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
             r.world.rewind(&self.queue);
             self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
             let vm_enabled=crate::lens::viewmodel_enabled(n+1,lens.viewmodel,camera.viewmodel,shared.stereo);
@@ -261,7 +262,7 @@ impl Renderer{
     pub async fn view_pixels(&self,view:u32,resolved:bool)->JsResult<Vec<f32>>{
         let targets=self.view_targets(view as usize)?;
         if self.frames==0||self.film.is_some(){return Err(err("expected a presented game frame"))}
-        let image=if resolved{&targets.history[((self.frames-1)%2)as usize]}else{&targets.color};
+        let image=if resolved{&targets.history[targets.shown.get()]}else{&targets.color};
         let data=self.hdr_region(image,0,0,image.width,image.height).await?;
         Ok(rgb16(&data,image.width,image.height))
     }

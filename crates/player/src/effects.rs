@@ -59,6 +59,10 @@ impl Effects{
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
         Self{simulation,buffer,count:0,sources,mounts,data:Vec::with_capacity(capacity),recent:0,dropped:0,emitted:0,decals:0,capacity}
     }
+    /// Marks on the ground. They come first in the buffer.
+    pub fn marks(&self)->u32{self.decals as u32}
+    pub fn sprites(&self)->u32{self.count+self.simulation.count}
+    pub fn airborne(&self)->bool{self.sprites()>self.marks()}
     pub fn bytes(&self)->usize{self.buffer.size()as usize+self.simulation.bytes()}
     pub fn report(&self,clock:Option<&crate::timing::Timer>)->Value{
         json!({"active":self.count,"budget":self.capacity,"culled":self.emitted-self.data.len()-self.dropped,"drops":self.dropped,

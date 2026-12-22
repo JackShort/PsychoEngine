@@ -298,7 +298,8 @@ pub(super) struct RttSlot {
     pub indirect_fallback: Option<Image>,
     pub ssgi_dummy: Image,
     pub compose_indirect: BindGroup,
-    pub dust: BindGroup,
+    pub dust: ParticleGroups,
+    pub particles: Option<ParticleLayer>,
     pub history: Option<[Image; 2]>,
     pub taa: Option<[BindGroup; 2]>,
     pub blit_water: BindGroup,
@@ -455,7 +456,7 @@ impl RttSlot {
             .expect("rtt indirect gbuf or fallback")
             .view;
         let compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &ssgi_dummy);
-        let dust = Targets::dust_group(d, p, r, &depth);
+        let dust = Targets::dust_group(d, p, r, &depth, &water);
         let blit_water = group(
             d,
             &p.rtt_blit,
@@ -518,6 +519,7 @@ impl RttSlot {
             ssgi_dummy,
             compose_indirect,
             dust,
+            particles: None,
             history,
             taa,
             blit_water,
@@ -578,7 +580,7 @@ impl RttSlot {
             .expect("rtt indirect gbuf or fallback")
             .view;
         self.compose_indirect = Targets::compose_indirect_group(d, p, indirect_view, &self.ssgi_dummy);
-        self.dust = Targets::dust_group(d, p, r, &self.depth);
+        self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.select = p.select.bind(d, u, &r.world, &self.hiz.view);
         self.contact_pass = group(
@@ -610,6 +612,7 @@ impl RttSlot {
         .into_iter()
         .chain(self.signals.iter())
         .chain(self.history.iter().flatten())
+        .chain(self.particles.iter().flat_map(|v| v.images()))
         .map(|i| i.bytes)
         .sum();
         base + self.clouds.bytes
@@ -946,6 +949,14 @@ impl Renderer {
                 );
                 r.fx.simulation
                     .prepare(&self.queue, posed, camera.seconds, alpha, effects, r.fx.count);
+                if r.fx.airborne()
+                    && slot.particles.is_none()
+                    && let Some(history) = &slot.history
+                {
+                    let u = &r.uniform;
+                    let layer = ParticleLayer::new(&self.device, &self.program, u, &slot.motion, history);
+                    slot.particles = Some(layer);
+                }
                 r.world.rewind(&self.queue);
                 self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
                 if t.hydrology.is_some() && !self.extensions.replaces_water {
@@ -1230,6 +1241,7 @@ impl Renderer {
         if f.cloud_ctrl[0] != 0 {
             slot.clouds.record(e, &p.clouds, cloud_idx, None);
         }
+        let layer = slot.particles.as_ref().and_then(|v| v.drawn(r.fx.airborne()));
         {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("rtt compose"),
@@ -1241,10 +1253,10 @@ impl Renderer {
             pass.set_bind_group(0, &slot.compose[probe_idx][cloud_idx], &[]);
             pass.set_bind_group(1, &slot.compose_indirect, &[]);
             pass.draw(0..3, 0..1);
-            let sprites = r.fx.count + r.fx.simulation.count;
+            let sprites = if layer.is_some() { r.fx.marks() } else { r.fx.sprites() };
             if sprites > 0 {
-                pass.set_pipeline(p.particles(&self.device, r));
-                pass.set_bind_group(0, &slot.dust, &[]);
+                pass.set_pipeline(&p.particles(&self.device, r).scene);
+                pass.set_bind_group(0, &slot.dust.scene, &[]);
                 pass.draw(0..6, 0..sprites);
             }
         }
@@ -1253,11 +1265,14 @@ impl Renderer {
         {
             let h = slot.history_idx;
             quad(e, "rtt temporal", &p.temporal, &taa[h], &history[h].view, None);
+            let shown = layer.map_or(h, |layer| {
+                layer.record(e, &self.device, p, r, &slot.dust, history, h)
+            });
             quad(
                 e,
                 "rtt blit",
                 &p.rtt_blit,
-                &blit_taa[h],
+                &blit_taa[shown],
                 r.rtt.layer_mip0(slot_idx),
                 None,
             );
