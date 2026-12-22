@@ -110,7 +110,7 @@ fn fnv_bytes(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn cut_key(cut: &Inertialize, speed: f32, node_count: usize) -> u64 {
+fn cut_key(cut: &Inertialize, speed: f32, looping: bool, node_count: usize) -> u64 {
     fn feed(hash: &mut u64, cut: &Inertialize) {
         fnv_bytes(hash, &cut.serial.to_le_bytes());
         fnv_bytes(hash, &cut.duration.to_bits().to_le_bytes());
@@ -136,18 +136,22 @@ fn cut_key(cut: &Inertialize, speed: f32, node_count: usize) -> u64 {
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     fnv_bytes(&mut hash, &speed.to_bits().to_le_bytes());
+    fnv_bytes(&mut hash, &[looping as u8]);
     fnv_bytes(&mut hash, &(node_count as u32).to_le_bytes());
     feed(&mut hash, cut);
     hash
 }
 
 impl Rig {
+    /// A track in Presentation units does not know whether its part loops, so
+    /// `looping` says that, unless locomotion has chosen it for each clip.
     fn sample_cut_list(
         &self,
         keys: &[Key],
         samples: &[CutSample],
         dt_offset: f32,
         speed: f32,
+        looping: bool,
         local: &mut Vec<Local>,
         morphs: &mut MorphWeights,
         scratch: &mut Vec<Local>,
@@ -159,9 +163,10 @@ impl Rig {
                 continue;
             }
             let index = s.clip.as_deref().and_then(|c| self.clip_index(c));
+            let looping = s.looping && (looping || !s.scaled);
             let time = if s.scaled {
                 let sec = s.seconds + dt_offset * s.rate;
-                self.clock(index, sec, speed, s.looping)
+                self.clock(index, sec, speed, looping)
             } else {
                 s.seconds + dt_offset * s.rate
             };
@@ -171,7 +176,7 @@ impl Rig {
                 std::mem::swap(local, scratch);
                 std::mem::swap(morphs, scratch_morphs);
             }
-            self.locals(keys, index, time, s.looping, local, morphs);
+            self.locals(keys, index, time, looping, local, morphs);
             if let Some(w) = share {
                 for (from, to) in scratch.iter().zip(local.iter_mut()) {
                     *to = from.mix(*to, w);
@@ -195,6 +200,7 @@ impl Rig {
         keys: &[Key],
         cut: &Inertialize,
         speed: f32,
+        looping: bool,
     ) -> (Vec<NodeOffset>, BTreeMap<usize, Vec<(f32, f32)>>) {
         let dt = 1. / crate::HZ as f32;
         let hz = crate::HZ as f32;
@@ -209,14 +215,14 @@ impl Rig {
         let mut scratch = Vec::with_capacity(self.nodes.len());
         let mut scratch_m = MorphWeights::new();
 
-        self.sample_cut_list(keys, &cut.from, 0., speed, &mut from_now, &mut m_from_now, &mut scratch, &mut scratch_m);
-        self.sample_cut_list(keys, &cut.from, -dt, speed, &mut from_prev, &mut m_from_prev, &mut scratch, &mut scratch_m);
-        self.sample_cut_list(keys, &cut.to, 0., speed, &mut to_now, &mut m_to_now, &mut scratch, &mut scratch_m);
-        self.sample_cut_list(keys, &cut.to, dt, speed, &mut to_next, &mut m_to_next, &mut scratch, &mut scratch_m);
+        self.sample_cut_list(keys, &cut.from, 0., speed, looping, &mut from_now, &mut m_from_now, &mut scratch, &mut scratch_m);
+        self.sample_cut_list(keys, &cut.from, -dt, speed, looping, &mut from_prev, &mut m_from_prev, &mut scratch, &mut scratch_m);
+        self.sample_cut_list(keys, &cut.to, 0., speed, looping, &mut to_now, &mut m_to_now, &mut scratch, &mut scratch_m);
+        self.sample_cut_list(keys, &cut.to, dt, speed, looping, &mut to_next, &mut m_to_next, &mut scratch, &mut scratch_m);
 
         // If interrupted mid-decay, include the residual offset & velocity of the prior cut!
         let prior = cut.prior.as_deref().map(|p| {
-            let (p_nodes, p_morphs) = self.build_cut_offsets(keys, p, speed);
+            let (p_nodes, p_morphs) = self.build_cut_offsets(keys, p, speed, looping);
             (p.elapsed, p.duration, p_nodes, p_morphs)
         });
 
@@ -303,15 +309,16 @@ impl Rig {
         keys: &[Key],
         cut: &Inertialize,
         speed: f32,
+        looping: bool,
         out: &mut Pose,
         stats: &mut PoseStats,
     ) {
         if !(cut.duration > 0.) || cut.elapsed >= cut.duration {
             return;
         }
-        let key = cut_key(cut, speed, self.nodes.len());
+        let key = cut_key(cut, speed, looping, self.nodes.len());
         if out.inertial_cache.key != key || out.inertial_cache.nodes.len() != self.nodes.len() {
-            let (nodes, morphs) = self.build_cut_offsets(keys, cut, speed);
+            let (nodes, morphs) = self.build_cut_offsets(keys, cut, speed, looping);
             out.inertial_cache = InertialCache { key, nodes, morphs };
         }
         let elapsed = cut.elapsed.max(0.);
@@ -429,5 +436,29 @@ mod tests {
         anim.inertialize.as_mut().unwrap().elapsed = 0.25;
         rig.controlled(&keys, Playback { clip: Some(1), seconds: 0.25, speed: 1., looping: true, animation: Some(&anim), model: Mat4::IDENTITY }, &mut continuous);
         assert!((continuous.local[0].translation[0] - 4.75).abs() < 1e-5);
+
+        // A switch that starts the clip at any time, in the same command or the next, also begins
+        // on the pose that was showing. That includes a one-shot clip that has passed its end.
+        let mut show = |p: &crate::Presentation, looping| {
+            let clip = rig.clip_index(p.clip.as_deref().unwrap());
+            let animation = p.animation.as_ref();
+            rig.controlled(&keys, Playback { clip, seconds: p.seconds, speed: 1., looping, animation, model: Mat4::IDENTITY }, &mut continuous);
+            continuous.local[0].translation[0]
+        };
+        for (looping, from) in [(true, 0.4), (true, 1.3), (false, 0.4), (false, 1.3)] {
+            for (seek, apart) in [(0., false), (0.43, false), (0.43, true), (0.9, false)] {
+                let mut p = crate::Presentation { clip: Some("a".into()), seconds: from, ..Default::default() };
+                let before = show(&p, looping);
+                for (clip, seek) in [("b", seek), ("a", 0.7)] {
+                    let fade = serde_json::from_str(r#"{"fade":0.12,"fadeMode":"inertialize","rate":0}"#).unwrap();
+                    p.animate(Some(clip.into()), (!apart).then_some(seek), Some(fade)).unwrap();
+                    if apart {
+                        p.animate(None, Some(seek), None).unwrap();
+                    }
+                    let now = show(&p, looping);
+                    assert!((now - before).abs() < 1e-5, "{clip} at {seek} from {from}, {looping}: {before} to {now}");
+                }
+            }
+        }
     }
 }

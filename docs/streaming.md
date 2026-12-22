@@ -145,3 +145,19 @@ CHROMIUM=/usr/bin/chromium python3 -B tests/e2e/levels_stream.py --engine target
 The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p world --features compiler --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
 
 `tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
+
+### Offline film capture
+
+A streamed film resolves every region against the shared scenery graph. Its
+named visits still define camera cuts and history boundaries. For each sample
+the film worker queries the replay's live set and the **sample camera** before
+drawing, installs the requested catalog pages and cells from the verified
+export, then checks residency again. Missing, damaged or incomplete packages
+stop the job. No simulation tick or extra rendered frame is needed to warm
+the cell feed. Normal real-time streaming remains asynchronous.
+
+Use the current film renderer (with `cellWantsAt`) when rendering an older
+streamed release. An incompatible embedded renderer falls back to the local
+film client. The plan pins that client and the stream loader. Regenerate a plan
+after a renderer change. Ordinary non-streamed level catalogs retain their
+per-level asset paths and their original loader.

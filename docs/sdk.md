@@ -84,7 +84,15 @@ The words are free in strings, template text, JSX text, attribute values and com
 - A quoted property key, such as `x["Date"]`, `{"random": 1}` or `x["ran" + "dom"]`.
 - A string that is exactly `constructor`, `prototype` or `__proto__`, since it could be used as a key. Longer text that contains the word is accepted, and so is the word alone between interface tags, as in `<text>prototype</text>`.
 
-Write names without `\u` escapes. Built-in prototypes and constructors, such as `Object` and `Array`, are read-only, so a script cannot add to or replace their members. An object can still override what it inherits.
+Write names without `\u` escapes. `require` is refused too, unless the script declares its own.
+
+### Where a script can keep values
+
+Keep every value that must last beyond the tick in `f.state`, binding state or components. Seek, replay, save and load restore those and nothing else. So that nothing else can last by accident:
+
+- Built-ins are read-only: `Math`, `JSON`, `Object`, `Array`, their prototypes and methods, and every other global. `Math.clamp = ...` is refused with its file, line and column. A write that the compiler cannot follow, such as one through a function argument, stops the script with `object is not extensible` or `read only`. Put helpers in a `const` or in a library: `const clamp = (x, a, b) => Math.min(b, Math.max(a, x))`. An object can still override what it inherits.
+- Tagged templates are refused, except `String.raw`, because each one passes its function the same array every time.
+- `useLibrary` runs a library again on every call when it could keep something. It reuses one frozen copy only for plain data, and for libraries of `const` and `function` declarations that write to neither. While such a library loads, it may call its own functions and the usual array, string, `Math`, `JSON` and `Object` methods, but may not make closures, iterators, regular expressions, class instances or accessors. A library that does still works. It is only slower.
 
 ### Composable Scene Graph (`sdk.sceneGraph`)
 

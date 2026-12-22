@@ -118,7 +118,7 @@ impl Changes {
 fn image_runner(p: &Plan) -> String {
     let renderer = &p.renderer;
     let hashes = &renderer["sha256"];
-    world::fingerprint(&(
+    let base = world::fingerprint(&(
         &p.engine,
         &p.seal,
         &p.state_hash,
@@ -129,7 +129,11 @@ fn image_runner(p: &Plan) -> String {
         &hashes["tests/runtime/harness.mjs"],
         &hashes["tests/runtime/cinema-worker.mjs"],
         &hashes["tests/runtime/cinema-runtime.mjs"],
-    ))
+    ));
+    match hashes.get("web/levels.mjs") {
+        Some(stream) => world::fingerprint(&(&base, stream)),
+        None => base,
+    }
 }
 fn mix_runner(src: &Source) -> Result<String> {
     let p = &src.plan;

@@ -5,15 +5,17 @@
 //! `${}` and lowered JSX expressions are covered and quoted text and comments
 //! are free. Text only matters where it can act as a name: as a property key,
 //! or as one of the names that lead from any value to objects the VM shares.
-//! A key assembled at run time cannot be seen here, so those shared objects
-//! are also made read-only before the script runs.
+//! A key assembled at run time cannot be seen here, so everything the VM
+//! shares between calls is also made read-only before the script runs. Writes
+//! to it that can be seen are refused with their place.
 
 use super::Source;
 use crate::Result;
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{BinaryOperator, ComputedMemberExpression, Expression, PropertyKey};
+use oxc_ast::{AstKind, ast::*};
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{Kind, ParseOptions, Parser, config::TokensParserConfig};
+use oxc_semantic::{Semantic, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType};
 
 const FORBIDDEN: &[&str] = &[
@@ -62,31 +64,49 @@ fn words(text: &str) -> impl DoubleEndedIterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
 }
 
-/// Freeze every built-in prototype and its constructor. Runs once when the
-/// module loads, on one line so that script line numbers stay the same. An
-/// object can still override what it inherits from a frozen prototype.
-pub(super) const READ_ONLY_BUILTINS: &str = "for(let value of [{},[],'',0,false,0n,/./,()=>{},\
-function*(){},(function*(){})(),[].values().map(x=>x),Iterator.from({next(){}}),Promise.resolve(),\
-AggregateError([]),TypeError(),RangeError(),SyntaxError(),ReferenceError(),EvalError(),URIError(),\
-new Map,new Set,new WeakMap,new WeakSet,new URL('a:b'),new URLSearchParams,new Headers,\
-new TextEncoder,new TextDecoder,Buffer.from(''),new ArrayBuffer(1),new DataView(new ArrayBuffer(1)),\
-new Int8Array,new Uint8ClampedArray,new Int16Array,new Uint16Array,new Int32Array,new Uint32Array,\
-new Float16Array,new Float32Array,new Float64Array,new BigInt64Array,new BigUint64Array])\
-while((value=Object.getPrototypeOf(value))!==null)Object.freeze(Object.freeze(value).constructor);";
+/// Everything the VM shares between calls: its globals, what they reach, the
+/// prototypes that only syntax reaches, and the engine's own functions.
+const SHARED_VALUES: &str = "function*(){},(function*(){})(),[].values(),[].values().map(x=>x),\
+Iterator.from({next(){}}),''[Symbol.iterator](),'a'.matchAll(/a/g),new Map().keys(),new Set().keys(),\
+new URLSearchParams().keys(),new Headers().keys(),Promise.resolve(),\
+__engineTelemetry,__engineScene,__engineWorld,__engineFreeze,__engineUiRead,__engineUiWrite";
+/// Globals that are not objects, or that `check` keeps out of reach.
+const NOT_LOCKED: &[&str] = &["undefined", "NaN", "Infinity", "require", "Date", "console", "crypto"];
 
-/// Check `script`, which starts at `head` in `source`. That has already compiled.
-pub(super) fn check(script: &(impl Source + ?Sized), source: &str, head: usize) -> Result<()> {
+/// Make all of it read-only, so that a script can keep no value there. Runs
+/// once when the module loads, on one line so that script line numbers stay
+/// the same. An object can still override what it inherits. Most built-ins are
+/// functions with nothing but a name and a length, which need no walk.
+pub(super) fn lock_builtins() -> String {
+    let globals: Vec<_> = psychoscript::global_names().iter().filter(|n| !NOT_LOCKED.contains(n)).copied().collect();
+    format!(
+        "{{const all=[{},{SHARED_VALUES}],seen=new Set(all),\
+add=v=>{{if((typeof v==='function'||typeof v==='object'&&v!==null)&&!seen.has(v)){{seen.add(v);all.push(v)}}}};\
+for(const o of all){{Object.freeze(o);add(Object.getPrototypeOf(o));const names=Object.getOwnPropertyNames(o);\
+if(typeof o!=='function'||names.length>2)for(const k of names.concat(Object.getOwnPropertySymbols(o))){{\
+const d=Object.getOwnPropertyDescriptor(o,k);add(d.value);add(d.get);add(d.set)}}}}}}",
+        globals.join(",")
+    )
+}
+
+/// Run a walk over a syntax tree of `source` with room for its deepest nesting.
+pub(crate) fn with_stack<T: Send>(source: &str, f: impl FnOnce() -> T + Send) -> Result<T> {
     // The compiler's own allowance: at most 65536 levels, by build profile.
     let level = if cfg!(debug_assertions) { 16 << 10 } else { 1 << 10 };
     let stack = source.len().min(1 << 16) * level + (1 << 20);
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(stack)
-            .spawn_scoped(s, || parse_and_check(script, source, head))
+            .spawn_scoped(s, f)
             .map_err(|e| format!("gameplay name check: {e}"))?
             .join()
-            .map_err(|_| "gameplay name check failed".to_string())?
+            .map_err(|_| "gameplay name check failed".to_string())
     })
+}
+
+/// Check `script`, which starts at `head` in `source`. That has already compiled.
+pub(super) fn check(script: &(impl Source + ?Sized), source: &str, head: usize) -> Result<()> {
+    with_stack(source, || parse_and_check(script, source, head))?
 }
 
 fn parse_and_check(script: &(impl Source + ?Sized), source: &str, head: usize) -> Result<()> {
@@ -133,27 +153,87 @@ fn parse_and_check(script: &(impl Source + ?Sized), source: &str, head: usize) -
     if parsed.fatal_error || parsed.diagnostics.errors().next().is_some() {
         return Err("unsupported gameplay syntax".into());
     }
-    let mut quoted = Quoted { shown: &|at| script.shown((at as usize).wrapping_sub(head)), first: None };
-    quoted.visit_program(&parsed.program);
-    quoted.first.map_or(Ok(()), |(at, what)| Err(refused(script, at as usize - head, &what)))
+    let semantic = SemanticBuilder::new().with_build_nodes(true).build(&parsed.program).semantic;
+    let shown = |at| script.shown((at as usize).wrapping_sub(head));
+    let mut uses = Uses { shown: &shown, semantic: &semantic, first: None };
+    uses.visit_program(&parsed.program);
+    let Some((at, refusal)) = uses.first else {
+        return Ok(());
+    };
+    let at = at as usize - head;
+    Err(match refusal {
+        Refusal::Name(what) => refused(script, at, &what),
+        Refusal::State(what) => script.locate(at).map_or_else(String::new, |v| v + " ") + &what,
+    })
 }
 
-struct Quoted<'s> {
-    shown: &'s dyn Fn(u32) -> bool,
-    /// The first text refused as a name, and where it starts.
-    first: Option<(u32, String)>,
+enum Refusal {
+    Name(String),
+    /// The whole message.
+    State(String),
 }
-impl Quoted<'_> {
+struct Uses<'s, 'a> {
+    shown: &'s dyn Fn(u32) -> bool,
+    semantic: &'s Semantic<'a>,
+    /// The first refused use, and where it starts.
+    first: Option<(u32, Refusal)>,
+}
+impl<'a> Uses<'_, 'a> {
     fn refuse(&mut self, e: &Expression<'_>, names: &[&str], place: &str) {
-        if self.first.is_none()
-            && let Some(text) = constant(e, LONGEST)
+        if let Some(text) = constant(e, LONGEST)
             && names.contains(&text.as_str())
         {
-            self.first = Some((e.span().start, format!("{text} as {place}")));
+            self.report(e.span().start, Refusal::Name(format!("{text} as {place}")));
+        }
+    }
+    fn report(&mut self, at: u32, refusal: Refusal) {
+        self.first.get_or_insert((at, refusal));
+    }
+    /// What a write to `object` would change, when that is a built-in.
+    fn change(&mut self, at: u32, object: &Expression<'a>, key: Option<&str>) {
+        if let Some(name) = self.builtin(object, 8) {
+            let name = key.map_or(name.clone(), |k| format!("{name}.{k}"));
+            self.report(at, Refusal::State(format!(
+                "cannot change {name}: built-ins are read-only, since a value kept there is lost on seek, \
+                 replay and load. Put helpers in a const or a library, and values that change in state"
+            )));
+        }
+    }
+    fn write(&mut self, at: u32, target: &MemberExpression<'a>) {
+        let key = target.static_property_name();
+        self.change(at, target.object(), key.as_ref().and_then(|k| k.as_str()));
+    }
+    /// The name of the built-in that `e` is, through constants. The VM stops
+    /// the writes that this cannot see.
+    fn builtin(&self, e: &Expression<'a>, depth: usize) -> Option<String> {
+        let depth = depth.checked_sub(1)?;
+        match e {
+            Expression::Identifier(id) => {
+                let scoping = self.semantic.scoping();
+                let Some(symbol) = scoping.get_reference(id.reference_id()).symbol_id() else {
+                    return psychoscript::global_names().contains(&id.name.as_str()).then(|| id.name.to_string());
+                };
+                match self.semantic.symbol_declaration(symbol).kind() {
+                    AstKind::VariableDeclarator(v) if scoping.symbol_flags(symbol).is_const_variable() => {
+                        v.id.is_binding_identifier().then_some(())?;
+                        self.builtin(v.init.as_ref()?, depth)
+                    }
+                    _ => None,
+                }
+            }
+            Expression::StaticMemberExpression(m) => {
+                let object = match &m.object {
+                    Expression::ArrayExpression(_) => "Array".into(),
+                    Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => "String".into(),
+                    object => self.builtin(object, depth)?,
+                };
+                Some(format!("{object}.{}", m.property.name))
+            }
+            _ => None,
         }
     }
 }
-impl<'a> Visit<'a> for Quoted<'_> {
+impl<'a> Visit<'a> for Uses<'_, 'a> {
     fn visit_expression(&mut self, e: &Expression<'a>) {
         // A script can read shown text back and use it as a key, but no more
         // than one assembled at run time, which leads nowhere.
@@ -171,6 +251,51 @@ impl<'a> Visit<'a> for Quoted<'_> {
             self.refuse(e, FORBIDDEN, "a quoted key");
         }
         walk::walk_property_key(self, key);
+    }
+    /// The VM's own `require` hands out any global by name, and objects that
+    /// live as long as the VM. A script may still declare the name.
+    fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
+        if id.name == "require" && self.semantic.is_reference_to_global_variable(id) {
+            self.report(id.span.start, Refusal::Name("require".into()));
+        }
+    }
+    /// Each tagged template passes its function the same array every time.
+    fn visit_tagged_template_expression(&mut self, t: &TaggedTemplateExpression<'a>) {
+        if self.builtin(&t.tag, 8).as_deref() != Some("String.raw") {
+            self.report(t.span.start, Refusal::State(
+                "cannot use a tagged template other than String.raw: call the function with the text instead".into(),
+            ));
+        }
+        walk::walk_tagged_template_expression(self, t);
+    }
+    fn visit_assignment_expression(&mut self, e: &AssignmentExpression<'a>) {
+        if let Some(target) = e.left.as_member_expression() {
+            self.write(e.span.start, target);
+        }
+        walk::walk_assignment_expression(self, e);
+    }
+    fn visit_update_expression(&mut self, e: &UpdateExpression<'a>) {
+        if let Some(target) = e.argument.as_member_expression() {
+            self.write(e.span.start, target);
+        }
+        walk::walk_update_expression(self, e);
+    }
+    fn visit_unary_expression(&mut self, e: &UnaryExpression<'a>) {
+        if e.operator == UnaryOperator::Delete
+            && let Some(target) = e.argument.as_member_expression()
+        {
+            self.write(e.span.start, target);
+        }
+        walk::walk_unary_expression(self, e);
+    }
+    fn visit_call_expression(&mut self, e: &CallExpression<'a>) {
+        if let Some(object) = e.arguments.first().and_then(Argument::as_expression)
+            && let Some("Object.assign" | "Object.defineProperty" | "Object.defineProperties" | "Object.setPrototypeOf") =
+                self.builtin(&e.callee, 8).as_deref()
+        {
+            self.change(e.span.start, object, None);
+        }
+        walk::walk_call_expression(self, e);
     }
 }
 

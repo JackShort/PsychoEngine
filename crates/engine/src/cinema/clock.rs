@@ -8,6 +8,8 @@ use timeline::{BUSES, Shot};
 
 #[path="sound.rs"]
 mod sound;
+#[path="sustained.rs"]
+mod sustained;
 #[path="occlusion.rs"]
 mod occlusion;
 
@@ -1006,6 +1008,11 @@ impl Director<'_> {
                 "pitch":cue.pitch,"at":cue.at,"caption":cue.caption,"sample":self.seq.sample(cue.frame)+u64::from(cue.offset_samples.unwrap_or(0))}));
         }
         sound::schedule(self.seq,&windows,&self.take.events,&mut events)?;
+        let bank = occlusion::bank(self.p, &self.seq.audio)?;
+        let streams = bank.as_ref().filter(|b| b.has_streams());
+        if let Some(b) = streams {
+            sustained::schedule(self.seq, &windows, b, &self.take.events, &mut events)?;
+        }
         let mut ranked: BTreeMap<u64, Vec<(f64, Value)>> = BTreeMap::new();
         let mut distinct = BTreeSet::new();
         let foot = &self.seq.audio["footsteps"];
@@ -1031,7 +1038,7 @@ impl Director<'_> {
                 Some((sample, frame.min(eyes.len() - 1)))
             };
             for e in &self.take.events {
-                if e.data.get("cursor").is_some(){continue}
+                if e.data.get("cursor").is_some() || streams.is_some_and(|b| sustained::owns(b, &e.data)) {continue}
                 let Some((sample, _)) = map(e.tick) else {
                     continue;
                 };
@@ -1099,7 +1106,7 @@ impl Director<'_> {
         events.sort_by_key(|e| e["sample"].as_u64());
         // Under graphMix.spatial occlusion, name the positional clips and
         // measure them. Any other bank leaves this input exactly as it was.
-        let acoustics = occlusion::measure(self, &mut events, &windows, &eyes)?;
+        let acoustics = occlusion::measure(self, bank.as_ref(), &mut events, &windows, &eyes)?;
         let mut mix = json!({"op":"mix","events":events,"listeners":listeners,"audio":self.seq.audio,
             "footfalls":{"candidates":foot_count,"scheduled":heard},"samples":stop-origin,"offset":origin});
         if let Some((rows, report)) = acoustics {

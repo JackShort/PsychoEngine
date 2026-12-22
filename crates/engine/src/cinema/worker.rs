@@ -9,6 +9,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Only validated replay progress during startup can renew the worker's
+/// inactivity deadline. Readback, masks, mixing and the final report still
+/// use their original protocol. Each new browser verifies the whole take.
+fn verification(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
+    let Some(value) = data.get("verifiedTick") else {
+        return Ok(None);
+    };
+    let tick = value.as_u64().context("invalid film verification tick")?;
+    let hashes = message["tickHashes"].as_array().context("unexpected film verification")?;
+    ensure!(
+        message["op"] == "start"
+            && data.get("ok").is_none()
+            && tick > previous
+            && tick < hashes.len() as u64
+            && message["recording"]["ticks"].as_u64().is_some_and(|n| tick <= n)
+            && data["digest"].is_string()
+            && hashes[tick as usize] == data["digest"],
+        "invalid film verification at tick {tick}"
+    );
+    Ok(Some(tick))
+}
+
 pub(super) struct Worker {
     process: Child,
     results: mpsc::Receiver<String>,
@@ -125,12 +147,24 @@ impl Worker {
         serde_json::to_writer(&mut *stdin, message)?;
         stdin.write_all(b"\n")?;
         stdin.flush()?;
-        let begin = Instant::now();
+        let mut last_progress = Instant::now();
+        let mut verified = 0;
         loop {
-            match self.results.recv_timeout(Duration::from_secs(2)) {
+            let result = self.results.recv_timeout(Duration::from_secs(2));
+            ensure!(
+                last_progress.elapsed() < Duration::from_secs(1800),
+                "film operation timed out after verification tick {verified}"
+            );
+            match result {
                 Ok(line) => {
                     let data: Value =
                         serde_json::from_str(&line).context("invalid film worker reply")?;
+                    if let Some(tick) = verification(message, &data, verified)? {
+                        check()?;
+                        verified = tick;
+                        last_progress = Instant::now();
+                        continue;
+                    }
                     ensure!(
                         data["ok"] == true,
                         "WebGPU film worker: {}",
@@ -141,13 +175,7 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!(
                     "film worker closed. Check Playwright, the selected browser and device memory"
                 ),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    ensure!(
-                        begin.elapsed() < Duration::from_secs(1800),
-                        "film operation timed out"
-                    );
-                    check()?;
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => check()?,
             }
         }
     }
@@ -207,5 +235,32 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
         let _ = fs::remove_dir_all(&self.work);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_requires_a_new_checked_tick_of_this_take() {
+        let request = json!({"op":"start", "recording":{"ticks":2}, "tickHashes":["a","b","c"]});
+        let progress = json!({"verifiedTick":1, "digest":"b"});
+        assert_eq!(verification(&request, &progress, 0).unwrap(), Some(1));
+        assert_eq!(verification(&request, &json!({"verifiedTick":2,"digest":"c"}), 1).unwrap(), Some(2));
+        assert_eq!(verification(&request, &json!({"ok":true,"report":{}}), 2).unwrap(), None);
+        assert!(verification(&request, &progress, 1).is_err());
+        assert!(verification(&request, &progress, 2).is_err());
+        assert!(verification(&json!({"op":"plane"}), &progress, 0).is_err());
+        for invalid in [
+            json!({"verifiedTick":1,"digest":"c"}),
+            json!({"verifiedTick":0,"digest":"a"}),
+            json!({"verifiedTick":3,"digest":"c"}),
+            json!({"verifiedTick":1,"digest":"b","ok":true}),
+            json!({"verifiedTick":-1,"digest":"c"}),
+            json!({"verifiedTick":1}),
+        ] {
+            assert!(verification(&request, &invalid, 0).is_err(), "{invalid}");
+        }
     }
 }

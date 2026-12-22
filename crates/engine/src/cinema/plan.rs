@@ -307,8 +307,12 @@ pub(super) fn app(db: &Db, build: &str) -> Result<(PathBuf, Project, Vec<u8>, St
 pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
     let app = project::local(dir, &format!("app-{build}"))?;
     let home = crate::project::canonical(pack::root())?;
+    let streamed = app.join("levels.json").is_file()
+        && !serde_json::from_slice::<Value>(&fs::read(project::local(&app, "levels.json")?)?)?["stream"].is_null();
     let has_api = |folder: &Path| -> bool {
-        fs::read_to_string(folder.join("player.js")).is_ok_and(|s| s.contains("filmStart("))
+        fs::read_to_string(folder.join("player.js")).is_ok_and(|s| {
+            s.contains("filmStart(") && (!streamed || s.contains("cellWantsAt("))
+        })
     };
     let path = if let Some(manual) = std::env::var_os("ENGINE_CINEMA_CLIENT") {
         crate::project::canonical(manual)?
@@ -333,6 +337,10 @@ pub(super) fn client(dir: &Path, build: &str) -> Result<(PathBuf, Value)> {
         "tests/runtime/cinema-worker.mjs",
         "tests/runtime/cinema-mix.mjs",
     ] {
+        hashes[file] = json!(pack::sha(&fs::read(project::local(&home, file)?)?));
+    }
+    if streamed {
+        let file = "web/levels.mjs";
         hashes[file] = json!(pack::sha(&fs::read(project::local(&home, file)?)?));
     }
     let source = if path == app { "embedded" } else { "engine" };

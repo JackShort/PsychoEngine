@@ -15,6 +15,7 @@ const MATERIAL_COUNT=248u;
 const MODEL_LAYER_END=64u+MATERIAL_COUNT;
 const RTT_FIRST=MATERIAL_COUNT+1u;
 const RTT_END=RTT_FIRST+4u;
+const RTT_REACTIVE:vec2f=vec2f(.64,1.);
 struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
 @group(0) @binding(12) var<uniform> surfaces:LayerTable;
 /*OE_MATERIAL_DETAIL*/
@@ -2208,6 +2209,7 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
    }
    var glow=vec3f(0.);
+   var picture_change=0.;
    if model_slot&&!lightmapped{
        if glow_slot<RTT_FIRST{
            glow=v.dye.xyz;
@@ -2282,9 +2284,12 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
    // A steady light keeps its history like any other surface. Only one that
-   // is changing, a camera feed or a glowing decal has to follow at once.
+   // is changing, a camera feed or a glowing decal has to follow at once. The
+   // motion of a feed's surface says nothing of the picture on it, so where the
+   // picture has just changed, almost all of the history goes.
    let live_glow=((v.props.y&256u)!=0u&&luma(glow)>.25)||luma(painted_glow)>.25;
-   let reactive=max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&(live_glow||(glow_slot>=RTT_FIRST&&glow_slot<RTT_END)))),select(bend_stir(v.p),0.,is_viewmodel));
+   let reactive=max(max(select(.0,.64,organic||cloth||kind==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
+      select(0.,mix(RTT_REACTIVE.x,RTT_REACTIVE.y,picture_change),model_slot&&glow_slot>=RTT_FIRST&&glow_slot<RTT_END));
    var o:Pixel;
    // Diffuse light on skin near enough to filter, as the filter will see it
    // through the air. Everything else leaves the mark of no skin.

@@ -14,6 +14,8 @@
 //! scratch attachment (e.g. `m.nodes = routes()`) with zero reconstruction
 //! cost and zero possibility of cross-call mutation leaks.
 
+#[cfg(any(feature = "compiler", test))]
+mod load;
 use psychoscript::{HostCtx, HostFunction, Val};
 use std::collections::HashSet;
 
@@ -30,32 +32,18 @@ pub(crate) fn deep_freeze<'a>(cx: &mut HostCtx<'a>, root: Val<'a>) {
         if !seen.insert(id) {
             continue;
         }
-        if let Some(len) = cx.array_len(v) {
-            for i in 0..len {
-                if let Ok(elem) = cx.get_index(v, i as u32)
-                    && cx.object_id(elem).is_some()
-                {
-                    stack.push(elem);
-                }
-            }
-        } else {
-            let mut props = Vec::new();
-            let _ = cx.for_each_own(v, |_k, prop| {
-                props.push(prop);
-                Ok(())
-            });
-            for prop in props {
-                if cx.object_id(prop).is_some() {
-                    stack.push(prop);
-                }
-            }
-            // Not enumerable, but it would keep state between calls.
-            if cx.type_of(v) == "function"
-                && let Ok(prototype) = cx.get(v, "prototype")
-            {
-                stack.push(prototype);
-            }
+        let mut props = Vec::new();
+        let _ = cx.for_each_own(v, |_k, prop| {
+            props.push(prop);
+            Ok(())
+        });
+        // Not enumerable, but it would keep state between calls.
+        if cx.type_of(v) == "function"
+            && let Ok(prototype) = cx.get(v, "prototype")
+        {
+            props.push(prototype);
         }
+        stack.append(&mut props);
         cx.freeze(v);
     }
 }
@@ -74,12 +62,12 @@ pub(crate) enum LibraryKind {
     /// `return <valid RFC 8259 JSON>` — parsed once natively via `JSON.parse`
     /// and deep-frozen.
     JsonData(String),
-    /// Verified stateless module with immutable top-level `const` bindings and
-    /// pure functions. `return_offset` is the byte index of the single
+    /// Verified stateless module with immutable top-level bindings, `const` or
+    /// `function`, and pure functions. `return_offset` is the byte index of the single
     /// top-level `return` statement so `__engineFreeze(...)` statements can be
     /// injected immediately before it.
     Stateless {
-        const_bindings: Vec<String>,
+        bindings: Vec<String>,
         return_offset: usize,
     },
     /// Potentially stateful or side-effectful — keep fresh factory per call.
@@ -97,7 +85,7 @@ pub(crate) fn emit_arm(text: &mut crate::Program, id: &str, file: &str, script: 
             ));
         }
         LibraryKind::Stateless {
-            const_bindings,
+            bindings,
             return_offset,
         } => {
             let (head, tail) = script.split_at(return_offset);
@@ -107,7 +95,7 @@ pub(crate) fn emit_arm(text: &mut crate::Program, id: &str, file: &str, script: 
             text.open(file, script);
             text.copy(head, 0);
             text.push_str("\n");
-            for name in &const_bindings {
+            for name in &bindings {
                 text.push_str(&format!("__engineFreeze({name});"));
             }
             text.push_str("\n");
@@ -222,7 +210,10 @@ pub(crate) fn classify(script: &str) -> LibraryKind {
     if let Some(json_text) = extract_pure_json_return(script) {
         return LibraryKind::JsonData(json_text);
     }
-    classify_stateless(script, false)
+    match classify_stateless(script, false) {
+        LibraryKind::Stateless { .. } if load::may_keep_state(script) => LibraryKind::Stateful,
+        kind => kind,
+    }
 }
 
 /// Detect `return <valid RFC 8259 JSON literal>` with optional comments,
@@ -679,10 +670,10 @@ fn classify_stateless(script: &str, allow_freeze_calls: bool) -> LibraryKind {
     }
 
     // Pass 1: Walk top-level statements and collect:
-    // - `const_bindings`: all module-level `const` variable names
+    // - `bindings`: all module-level `const` and `function` names
     // - `fn_ranges`: token index ranges of all function bodies (function decls/exprs & arrows)
     // - `return_offset`: exact byte offset of the single top-level `return`
-    let mut const_bindings: Vec<String> = Vec::new();
+    let mut bindings: Vec<String> = Vec::new();
     let mut const_set: HashSet<&str> = HashSet::new();
     let mut fn_ranges: Vec<(usize, usize)> = Vec::new();
     let mut top_return: Option<usize> = None;
@@ -704,9 +695,10 @@ fn classify_stateless(script: &str, allow_freeze_calls: bool) -> LibraryKind {
             }
             // Top-level `function name(...) { ... }`
             TokKind::Ident("function") => {
-                let Some(TokKind::Ident(_name)) = tokens.get(i + 1).map(|t| t.kind) else {
+                let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| t.kind) else {
                     return LibraryKind::Stateful;
                 };
+                bindings.push(name.to_owned());
                 let Some(p_close) =
                     find_matching_close(&tokens, i + 2, TokKind::LParen, TokKind::RParen)
                 else {
@@ -729,7 +721,7 @@ fn classify_stateless(script: &str, allow_freeze_calls: bool) -> LibraryKind {
                         return LibraryKind::Stateful;
                     };
                     if const_set.insert(name) {
-                        const_bindings.push(name.to_owned());
+                        bindings.push(name.to_owned());
                     }
                     i += 1;
                     if tokens.get(i).map(|t| t.kind) != Some(TokKind::Assign) {
@@ -864,7 +856,7 @@ fn classify_stateless(script: &str, allow_freeze_calls: bool) -> LibraryKind {
     }
 
     LibraryKind::Stateless {
-        const_bindings,
+        bindings,
         return_offset,
     }
 }
@@ -1377,6 +1369,72 @@ mod tests {
             r.state.play.as_ref().unwrap().state["out"],
             json!([1, 2, 1])
         );
+    }
+
+    /// Every library here would count up on a cached instance.
+    #[test]
+    fn libraries_keep_nothing_between_ticks() {
+        let root = r#"return {step(f){
+            let v; try { v=useLibrary("rules").inc() } catch(e) { v="refused" }
+            return {state:{out:[...(f.state.out??[]),v]}}
+        }}"#;
+        for lib in [
+            "function f(){}\nfunction inc(){f.n=(f.n||0)+1;return f.n}\nreturn {inc}",
+            "function f(){}\nfunction inc(){const g=f;g.n=(g.n||0)+1;return g.n}\nreturn {inc}",
+            "function f(){return 0}\nfunction inc(){const n=f()+1;f=()=>n;return n}\nreturn {inc}",
+            "function f(){return 0}\nfunction inc(){const n=f()+1;[f]=[()=>n];return n}\nreturn {inc}",
+            "const next=(()=>{let n=0;return ()=>++n})()\nreturn {inc(){return next()}}",
+            "function make(){const s={n:0};return ()=>{s.n++;return s.n}}\nconst next=make()\nreturn {inc(){return next()}}",
+            "function make(){let n=0;return {inc(){return ++n}}}\nreturn make()",
+            "const makers={a(){let n=0;return ()=>++n}}\nconst next=[0].map(makers.a)\nreturn {inc(){return next[0]()}}",
+            "const t=[0].map(n=>()=>++n)\nreturn {inc(){return t[0]()}}",
+            "function make(){let n=0;return ()=>++n}\nconst t={}\nfor(const k of [make])t.a=k()\nreturn {inc(){return t.a()}}",
+            "const g=(function*(){let i=1;while(true)yield i++})()\nreturn {inc(){return g.next().value}}",
+            "const it=[1,2,3,4,5].values()\nreturn {inc(){return it.next().value}}",
+            "const r=/a/g\nreturn {inc(){r.test('aaaaa');return r.lastIndex}}",
+            "const o={get v(){return 1}}\nreturn {inc(){const g=Object.getOwnPropertyDescriptor(o,'v').get;g.n=(g.n||0)+1;return g.n}}",
+            "const o={[Symbol.iterator]:{n:0}}\nreturn {inc(){return ++o[Symbol.iterator].n}}",
+            "return {inc:function g(){g.n=(g.n||0)+1;return g.n}}",
+            "const t={}\nfor(let i=0;i<1;i++)t.a=()=>++i\nreturn {inc(){return t.a()}}",
+            "const t={}\nfor(const o of [{n:0}])t.a=()=>++o.n\nreturn {inc(){return t.a()}}",
+            "const t={}\n{let n=0;t.a=()=>++n}\nreturn {inc(){return t.a()}}",
+            "const t={}\nif(true){const o={n:0};t.a=()=>++o.n}\nreturn {inc(){return t.a()}}",
+            "const f=()=>1\nf.cfg={n:0}\nreturn {inc(){const c=f.cfg;return ++c.n}}",
+            "const f=()=>1\nObject.assign(f,{cfg:{n:0}})\nreturn {inc(){const c=f.cfg;return ++c.n}}",
+            "function f(){}\nf.cfg=[{n:0}]\nreturn {inc(){const [c]=f.cfg;return ++c.n}}",
+            "const a=[1]\na.x={n:0}\nreturn {inc(){const c=a.x;return ++c.n}}",
+            "const o={f(){}}\nreturn {inc(){const g=o.f;g.n=(g.n||0)+1;return g.n}}",
+            "const a=[1]\nfor(const k of ['x'])a[k]={n:0}\nreturn {inc(){const c=a.x;return ++c.n}}",
+            "const o={map:[].keys,length:9}\nconst it=o.map()\nreturn {inc(){return it.next().value}}",
+            "const d=Object.defineProperty,o={}\nconst x=d(o,'h',{value:{n:0}})\nreturn {inc(){const c=o.h;return ++c.n}}",
+            "const o={f:()=>1}\nreturn {inc(){const p=o.f;return Object.assign(p,{n:(p.n||0)+1}).n}}",
+        ] {
+            let p = project_with_lib(root, "rules", lib);
+            let code = cook_rules(&sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+            let mut r = Run::new(&p, &code, 1, 0).unwrap();
+            for _ in 0..3 {
+                r.step().unwrap();
+            }
+            let out = &r.state.play.as_ref().unwrap().state["out"];
+            assert!(out[0] == out[1] && out[1] == out[2], "{lib}: {out}");
+        }
+        // A library may still write to its own functions. It starts afresh each time.
+        let p = project_with_lib(root, "rules", "function f(){}\nfunction inc(){f.n=(f.n||0)+1;return f.n}\nreturn {inc}");
+        let code = cook_rules(&sdk::link(&p, &p.scripts[&p.game.rules]).unwrap()).unwrap();
+        let mut r = Run::new(&p, &code, 1, 0).unwrap();
+        r.step().unwrap();
+        r.step().unwrap();
+        assert_eq!(r.state.play.as_ref().unwrap().state["out"], json!([1, 1]));
+        // Tables built from plain data while loading keep their cached instance.
+        for lib in [
+            "const p=v=>[v[0],0,v[1]]\nconst W=[[1,2]]\nconst T={}\nfor(const w of W)T[w[0]]={at:p(w),all:W.map(p)}\nfunction pick(a){return a.filter(x=>x)}\nreturn {T,pick}",
+            "const A=Object.freeze([1,2].map(x=>x*2)),B=Math.max(...A)\nreturn {A,B,f(x){return [x].map(y=>y+B)}}",
+            include_str!("../../../../kits/saves/slots.psy"),
+            include_str!("../../../../kits/quest/rules.psy"),
+            include_str!("../../../../kits/inventory/rules.psy"),
+        ] {
+            assert!(matches!(classify(lib), LibraryKind::Stateless { .. }), "{lib}");
+        }
     }
 
     #[test]

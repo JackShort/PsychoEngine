@@ -314,7 +314,7 @@ Model scale must be uniform, and bone scale is never driven. Entity-level ragdol
 
 ## Inertialization transitions
 
-Setting `mode:"inertialize"` on a graph transition or `enter` request, `transitionMode:"inertialize"` on `animation.locomotion` (motion matching), or `fadeMode:"inertialize"` on plain clip changes replaces two-pose crossfading with velocity-preserving C² quintic inertialization.
+Setting `mode:"inertialize"` on a graph transition or `enter` request, `transitionMode:"inertialize"` on `animation.locomotion` (motion matching), or `fadeMode:"inertialize"` on plain clip changes replaces two-pose crossfading with velocity-preserving C² quintic inertialization. A plain clip change can set `seconds` in the same tick, and the blend then leads to that time in the new clip.
 
 At the cut tick the simulation records the outgoing and incoming cut-boundary clip descriptors (`serial`, `elapsed`, `duration`, `from`, `to`, and up to two chained `prior` cuts for rapid interruptions). After the cut, only the destination clip evaluates each frame. The evaluator computes the initial local translation, rotation (via portable `glam` log/exp axis-angle maps), scale and morph offsets plus velocities once per cut boundary, caches them keyed by the cut signature, and decays them smoothly to zero over `duration` with zero overshoot on approach. Because the cut boundary and elapsed time live in serializable actor state, seeking, restoring snapshots and native vs WebAssembly runs produce bit-identical poses.
 

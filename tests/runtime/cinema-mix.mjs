@@ -81,12 +81,15 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
     // Movement updates an existing stream voice, just like live playback.
     // It has no cue and must not count as a new scheduled voice.
     if(event.parameter!=null||event.stop!=null||event.move!=null){
-      m.graphs?.play(null,event,when(event.sample))
+      m.graphs?.play(null,event,when(event.sample),event.sourceElapsed)
       continue
     }
     if(event.cursor){
       if(!(event.untilSample>event.sample&&event.untilSample<=offset+samples))throw Error('invalid cursor interval '+event.id)
       m.cursorVoice(event.cursor,when(event.sample),when(event.untilSample),event.rates)
+    }else if(event.sourceElapsed!=null){
+      // Rejoin a live graph at the verified sample position across a cut.
+      m.graphs.play(event.cue,event,when(event.sample),event.sourceElapsed)
     }else m.play(event.cue,event,when(event.sample))
     if(m.scheduled!==n+1)throw Error('unresolved cue '+event.cue+' at sample '+event.sample)
     const item=m.history.at(-1)

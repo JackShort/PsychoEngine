@@ -7,9 +7,21 @@ impl Game {
         let Some(level) = self.run.active_level() else {
             return Ok(());
         };
-        if self.project.scene.scene != level.id || world::levels::config(&self.project).is_some() {
-            self.project = self.run.level_presentation(&level.id).map_err(err)?;
+        // The shared presentation for a streamed level retains its catalogue.
+        // Only the level name and immutable world identify it. Entering a new
+        // live cell changes the region renderer, not this project.
+        let source = self.run.stream_world();
+        if self.project.scene.scene == level.id {
+            if let Some(world) = source.as_ref() {
+                if std::ptr::eq(self.shell_source.as_ptr(), std::sync::Arc::as_ptr(world)) {
+                    return Ok(());
+                }
+            } else if world::levels::config(&self.project).is_none() {
+                return Ok(());
+            }
         }
+        self.project = self.run.level_presentation(&level.id).map_err(err)?;
+        self.shell_source = source.as_ref().map(std::sync::Arc::downgrade).unwrap_or_default();
         Ok(())
     }
 }
@@ -135,6 +147,7 @@ impl Game {
             renderer_epoch:crate::scene_epoch(),
             base_revision:self.base_revision.clone(),
             project: self.project.clone(),
+            shell_source: self.shell_source.clone(),
             run,
             metrics: Vec::new(),
             monitoring: self.monitoring,
@@ -142,5 +155,62 @@ impl Game {
             preview_params: self.preview_params.clone(),
             sequence: self.sequence.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scene(label: &str) -> Game {
+        let source = r#"return {step(f){
+          if(f.tick===4)return {level:{to:"east",carry:{entities:["hero"],camera:true}}}
+          return {state:{age:f.tick}}
+        }}"#;
+        let project = json!({
+            "game":{"schema":1,"id":"atlas","name":"Atlas","scene":"zone","seed":1,"tickLimit":400,
+                "armies":[],"rules":"main","terrain":{"form":"flat","water":"dry"},"environment":{},
+                "play":{"state":{},"physics":{"gravity":[0,0,0]},
+                    "levels":{"version":1,"initial":"start","shared":["camera","hero"],"leadTicks":2,
+                        "scenes":{"start":{},"east":{}},
+                        "cells":{"size":32,"origins":{"start":[0,0,0],"east":[8,0,0]},
+                            "focus":"hero","stream":{"extent":{"min":[-2,0,-2],"max":[10,0,2]}}}
+                    }}},
+            "scene":{"schema":1,"scene":"zone","entities":[
+                {"id":"camera","name":label,"components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
+                {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
+                    "Body":{"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
+            ]},
+            "scripts":{"main":source}
+        });
+        Game::new(&project.to_string(), &world::cook_rules(source).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn presentation_reuses_only_the_matching_world_and_level() {
+        let mut game = scene("First");
+        let original = game.project.scene.entities.as_ptr();
+        assert_eq!(game.project.scene.scene, "start");
+        assert!(world::levels::config(&game.project).is_some());
+        game.advance_profiled(1).unwrap();
+        game.advance(1).unwrap();
+        assert_eq!(original, game.project.scene.entities.as_ptr());
+        let mut cursor = game.navigation_copy().unwrap();
+        let copy = cursor.project.scene.entities.as_ptr();
+        cursor.advance(1).unwrap();
+        assert_eq!(copy, cursor.project.scene.entities.as_ptr());
+        game.advance(7).unwrap();
+        assert_eq!(game.project.scene.scene, "east");
+        let save = game.save();
+        game.seek(2).unwrap();
+        assert_eq!(game.project.scene.scene, "start");
+        game.restore(&save).unwrap();
+        assert_eq!(game.project.scene.scene, "east");
+        game.reset(1, 0).unwrap();
+        assert_eq!(game.project.scene.scene, "start");
+        // Equal level names in another catalogue must never share a shell.
+        game.run = scene("Second").run;
+        game.sync_level().unwrap();
+        assert_eq!(game.project.scene.entities[0].name, "Second");
     }
 }

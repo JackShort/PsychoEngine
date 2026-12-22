@@ -418,11 +418,21 @@ impl State {
 
  /// All fallible script calls and input planning precede the commit barrier.
  pub fn step(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
+    self.do_step(commands,nav,rules,temp,false)
+ }
+ /// Only for a private copy owned by a level transaction. On any error
+ /// the caller must discard it. Public step keeps its original write set.
+ pub(crate) fn step_staged(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
+    self.do_step(commands,nav,rules,temp,true)
+ }
+ fn do_step(&mut self,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch,staged:bool)->Result<Step>{
     if self.result.is_some(){return Err("match_finished".into())}
     if let Some(trace)=temp.trace.as_mut(){trace.orders.clear();trace.contributions.clear();}
     temp.elapsed=[0.;7];
     temp.measure(0);
-    if self.play.is_some(){return self.script_tick(commands,nav,rules,temp)}
+    if let Some(play)=if staged{self.play.take()}else{self.play.clone()}{
+        return self.script_tick(play,commands,nav,rules,temp)
+    }
     if self.passive.is_some(){return self.passive_tick(commands,nav,rules,temp)}
     self.controller_tick(commands,nav,rules,temp)
  }

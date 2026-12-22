@@ -467,7 +467,7 @@ impl Rig {
             .and_then(|g| g.inertialize.as_deref())
             .or(a.inertialize.as_deref());
         if let Some(cut) = inertial {
-            self.apply_inertialize(keys, cut, speed, out, &mut stats);
+            self.apply_inertialize(keys, cut, speed, gait.is_some() || sample.looping, out, &mut stats);
         }
         for layer in &a.layers {
             if layer.weight <= 0. {

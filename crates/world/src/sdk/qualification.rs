@@ -271,6 +271,34 @@ fn a_refused_name_is_reported_where_its_author_wrote_it() {
     assert!(error.contains("SyntaxError") && !error.contains("identifier"), "{error}");
 }
 
+#[test]
+fn a_write_to_a_built_in_is_refused_with_its_place_and_name() {
+    for (body, name) in [
+        ("Math.clamp=(x)=>x", "Math.clamp"),
+        ("Math['clamp']=1", "Math.clamp"),
+        ("Math.n++", "Math.n"),
+        ("Math.max.n??=1", "Math.max.n"),
+        ("delete Math.max", "Math.max"),
+        ("[].push.n=1", "Array.push.n"),
+        ("''.at.n=1", "String.at.n"),
+        ("const M=Math,x=M.max;x.n=1", "Math.max.n"),
+        ("Object.assign(Math,{a:1})", "Math"),
+        ("Object.defineProperty(JSON,'a',{})", "JSON"),
+    ] {
+        let error = cook_rules(&format!("// é\nreturn {{step(f){{{body}}}}}")).unwrap_err();
+        assert!(error.starts_with("line 2:") && error.contains(&format!("cannot change {name}: ")), "{body}: {error}");
+    }
+    let error = cook_rules("return {step(){return {v:(s=>s)`a`}}}").unwrap_err();
+    assert!(error.starts_with("line 1:26 cannot use a tagged template"), "{error}");
+    let error = cook_rules("return {step(){return {v:require('Math')}}}").unwrap_err();
+    assert!(error.starts_with("line 1:26 unsupported gameplay identifier require"), "{error}");
+    // The same words for a script's own values.
+    let source = "function require(x){return x}\nreturn {step(){const Math={},o={max:{}};Math.n=1;o.max.n=2;o.require=3;\
+        const a=[1];a.n=4;const m=new Map;m.k=5;return {v:[Math.n,o.max.n,require(o.require),a.n,m.k,String.raw`\\d`]}}}";
+    let out = Rules::new(&cook_rules(source).unwrap()).unwrap().frame(&json!({})).unwrap();
+    assert_eq!(out["v"], json!([1, 2, 3, 4, 5, "\\d"]));
+}
+
 /// No reading of the source can see these keys, so they must lead nowhere.
 #[test]
 fn a_key_assembled_at_run_time_cannot_reach_shared_state() {
@@ -297,6 +325,17 @@ fn a_key_assembled_at_run_time_cannot_reach_shared_state() {
         let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
         let error = Rules::new(&code).unwrap().frame(&json!({"go":true})).unwrap_err();
         assert!(error.contains(reason), "{body}: {error}");
+    }
+    // The same for what plain names reach, through a value the check cannot follow.
+    for target in [
+        "Math", "Math.max", "JSON.stringify", "isNaN", "[].push", "[].values().next", "new Map().get", "''.at",
+        "Object.getOwnPropertyDescriptor(Object.getPrototypeOf(new Map()),'size').get", "Math[Symbol.toStringTag]||Math",
+        "[][Symbol.iterator]", "(function*(){})().next", "Error", "String.raw", "__engineScene", "__engineUiRead",
+    ] {
+        let source = format!("return {{step(f){{if(!f.go)return{{}};const o=[{target}][0];o.n=(o.n||0)+1;return {{v:o.n}}}}}}");
+        let code = cook_rules(&source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        let error = Rules::new(&code).unwrap().frame(&json!({"go":true})).unwrap_err();
+        assert!(error.contains("not extensible"), "{target}: {error}");
     }
     // Overriding what an object inherits still works.
     let source = "return {step(){const e=Error('m');e.name='Mine';const o={};o.toString=()=>'own';\
