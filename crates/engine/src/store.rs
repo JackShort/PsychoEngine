@@ -1,5 +1,5 @@
 //! Local, journal-first authoring. Process restarts share the same WAL and idempotency receipts.
-use super::{change,project,source,error::{Args,fault,id,page}};
+use super::{change,pieces,project,source,error::{Args,fault,id,page}};
 use rusqlite::{Connection,OptionalExtension,Transaction,TransactionBehavior,params};
 use anyhow::{Result,ensure,Context};
 use std::{fs,path::{Path,PathBuf},time::{Duration,SystemTime,UNIX_EPOCH},collections::BTreeSet};
@@ -47,22 +47,21 @@ pub fn event(db:&Connection,kind:&str,actor:&str,data:&Value)->Result<i64>{
     db.execute("insert into events(kind,who,data,created) values(?,?,?,?)",params![kind,actor,data.to_string(),now()])?;
     Ok(db.last_insert_rowid())
 }
-fn tree_id(db:&Connection,p:&Project)->Result<String>{
-    let bytes=serde_json::to_vec(p)?;
-    let hash=digest(&bytes);
-    db.execute("insert or ignore into trees values(?,?)",params![hash,bytes])?;
-    Ok(hash)
+/// A project as the journal records it: its JSON text and the digest of that.
+struct Tree{digest:String,text:Vec<u8>}
+impl Tree{
+    fn new(p:&Project)->Result<Self>{let text=serde_json::to_vec(p)?;Ok(Self{digest:digest(&text),text})}
 }
-fn revision(db:&Connection,actor:&str,msg:&str,p:&Project,parent:Option<&str>,merge:Option<&str>)->Result<String>{
-    let tree=tree_id(db,p)?;
+fn revision(db:&Connection,actor:&str,msg:&str,tree:&Tree,parent:Option<&str>,merge:Option<&str>)->Result<String>{
+    pieces::store(db,&tree.digest,&tree.text)?;let tree=&tree.digest;
     let rev=if parent.is_none(){format!("r_{}",&tree[..32])}else{token(db,"r")?};
     db.execute("insert into revisions(id,tree,parent,merged,actor,message,created) values(?,?,?,?,?,?,?)",params![rev,tree,parent,merge,actor,msg,now()])?;
     Ok(rev)
 }
 pub fn read(db:&Connection,rev:&str)->Result<Project>{
-    let bytes:Vec<u8>=db.query_row("select bytes from trees t join revisions r on r.tree=t.digest where r.id=?",[rev],|r|r.get(0))
+    let tree:String=db.query_row("select tree from revisions where id=?",[rev],|r|r.get(0))
       .optional()?.with_context(||format!("unknown revision {rev}"))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(serde_json::from_slice(&pieces::load(db,&tree)?)?)
 }
 pub fn head(db:&Connection,name:&str)->Result<String>{
     db.query_row("select head from branches where name=?",[name],|r|r.get(0)).optional()?.with_context(||format!("unknown branch {name}"))
@@ -104,7 +103,7 @@ impl Db {
         let mut sql=Connection::open(project::local(&root,".engine/journal.sqlite")?)?;
         sql.busy_timeout(Duration::from_secs(12))?;
         let version:i64=sql.pragma_query_value(None,"user_version",|r|r.get(0))?;
-        ensure!((0..=3).contains(&version),"unknown journal format {version}");
+        ensure!((0..=pieces::FORMAT).contains(&version),"journal format {version} is newer than this engine. Open the project with the engine that saved it, or a later one");
         if version<3{sql.execute_batch(include_str!("storage.sql"))?}
         else{sql.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;}
         let tx=sql.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -114,7 +113,7 @@ impl Db {
             let p=project::read(&root)?;
             crate::assets::archive(&root,&p)?;
             source::clean(&files,&source::inspect(&root)?)?;
-            let rev=revision(&tx,actor,"Imported local project",&p,None,None)?;
+            let rev=revision(&tx,actor,"Imported local project",&Tree::new(&p)?,None,None)?;
             tx.execute("insert into branches(name,head) values('main',?)",[&rev])?;
             tx.execute("insert into checkout(id,revision,files) values(1,?,?)",params![rev,serde_json::to_string(&files)?])?;
             event(&tx,"project.initialized",actor,&json!({"revision":rev,"branch":"main"}))?;
@@ -235,12 +234,12 @@ pub(crate) fn ancestor(db:&Connection,ours:&str,theirs:&str)->Result<String>{
     }
     anyhow::bail!("unrelated histories")
 }
-fn publish(db:&Connection,s:&Session,base:&str,merged:Option<&str>,p:&Project,msg:&str)->Result<Value>{
+fn publish(db:&Connection,s:&Session,base:&str,merged:Option<&str>,tree:&Tree,msg:&str)->Result<Value>{
     ensure!(msg.len()<=400,"commit message exceeds 400 bytes");
-    let rev=revision(db,&s.actor,msg,p,Some(base),merged)?;
+    let rev=revision(db,&s.actor,msg,tree,Some(base),merged)?;
     let n=db.execute("update branches set head=? where name=? and head=?",params![rev,s.branch,base])?;
     ensure!(n==1,"stale branch head");
-    let mut out=json!({"branch":s.branch,"revision":rev,"base":base,"merged":merged,"tree":fingerprint(p)});
+    let mut out=json!({"branch":s.branch,"revision":rev,"base":base,"merged":merged,"tree":tree.digest});
     out["sequence"]=json!(event(db,"revision.committed",&s.actor,&out)?);
     Ok(out)
 }
@@ -278,27 +277,27 @@ impl Db{
             "tx.commit"=>{
                 ensure!(!staged,"cannot restage a commit");
                 let k=a.text("stageId")?;
-                let (data,m):(Vec<u8>,Option<String>)=self.sql.query_row("select bytes,merged from trees t join stages s on t.digest=s.tree where id=? and session=? and base=?",params![k,s.id,base],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("unknown or stale stage for this session")?;
-                p=serde_json::from_slice(&data)?;merged=m;json!({"stageId":k})
+                let (tree,m):(String,Option<String>)=self.sql.query_row("select tree,merged from stages where id=? and session=? and base=?",params![k,s.id,base],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("unknown or stale stage for this session")?;
+                p=serde_json::from_slice(&pieces::load(&self.sql,&tree)?)?;merged=m;json!({"stageId":k})
             },
             _=>apply(&mut p)?
         };
         project::validate(&p)?;
-        let rows=change::diff(&original,&p)?;
+        let rows=change::diff(&original,&p)?;let tree=Tree::new(&p)?;
         let mut result=json!({"base":base,"changes":rows.len(),"diff":rows.iter().take(16).collect::<Vec<_>>(),
-            "truncated":rows.len()>16,"invalidated":change::invalidated(&original,&p,&rows)?,"entities":p.scene.entities.len(),"details":details,"tree":fingerprint(&p)});
+            "truncated":rows.len()>16,"invalidated":change::invalidated(&original,&p,&rows)?,"entities":p.scene.entities.len(),"details":details,"tree":tree.digest});
         if preview{result["dryRun"]=json!(true);return Ok(result)}
         once(&self.sql,&s.actor,op,a,|db|{
             expected(db,s,a)?;
             if staged{
-                let tree=tree_id(db,&p)?;let stage=token(db,"st")?;
-                db.execute("insert into stages values(?,?,?,?,?,?)",params![stage,s.id,tree,base,merged,now()])?;
+                pieces::store(db,&tree.digest,&tree.text)?;let stage=token(db,"st")?;
+                db.execute("insert into stages values(?,?,?,?,?,?)",params![stage,s.id,tree.digest,base,merged,now()])?;
                 result["stageId"]=json!(stage);
                 event(db,"transaction.staged",&s.actor,&json!({"stageId":stage,"session":s.id,"base":base}))?;
             }else if rows.is_empty()&&merged.is_none(){
                 result["revision"]=json!(base);result["unchanged"]=json!(true)
             }else{
-                let commit=publish(db,s,&base,merged.as_deref(),&p,a.opt("message").unwrap_or(op))?;
+                let commit=publish(db,s,&base,merged.as_deref(),&tree,a.opt("message").unwrap_or(op))?;
                 result.as_object_mut().unwrap().extend(commit.as_object().unwrap().clone());
             }
             Ok(result)
@@ -328,9 +327,9 @@ impl Db{
             if a.flag("dryRun"){result["dryRun"]=json!(true);return Ok(result)}
             // Disk represents the external branch, not necessarily the merged tree.
             // Record it as such so sync will still materialize outstanding journal edits.
-            let external=if p==original{rev}else{revision(db,&s.actor,"External source snapshot",&p,Some(&rev),None)?};
+            let external=if p==original{rev}else{revision(db,&s.actor,"External source snapshot",&Tree::new(&p)?,Some(&rev),None)?};
             if candidate!=prior{
-                let result2=publish(db,s,&base,Some(&external),&candidate,a.opt("message").unwrap_or("workspace.import"))?;
+                let result2=publish(db,s,&base,Some(&external),&Tree::new(&candidate)?,a.opt("message").unwrap_or("workspace.import"))?;
                 result.as_object_mut().unwrap().extend(result2.as_object().unwrap().clone());
             }
             let synced=if candidate==p{result.text("revision")?}else{external.as_str()};
@@ -339,6 +338,22 @@ impl Db{
             Ok(result)
         };
         if a.flag("dryRun"){task(&self.sql)}else{once(&self.sql,&s.actor,"workspace.import",a,task)}
+    }
+    /// Rewrite the trees that older engines saved whole, and give the freed
+    /// space back. Interrupted, it keeps what it has done and can run again.
+    pub fn compact(&self,s:&Session,a:&Value)->Result<Value>{
+        let op="workspace.compact";
+        if let Some(old)=receipt(&self.sql,&s.actor,op,request(a)?,a)?{return Ok(old)}
+        check_active(&self.sql,s)?;
+        let bytes=||->Result<u64>{["journal.sqlite","journal.sqlite-wal"].iter().map(|f|{
+            let path=project::local(&self.root,&format!(".engine/{f}"))?;
+            Ok(if path.exists(){fs::metadata(path)?.len()}else{0})
+        }).sum()};
+        let before=bytes()?;let trees=pieces::convert(&self.sql)?;
+        self.sql.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+            .context("the journal is in use, so its free space stays in the file. Run workspace.compact again with a new requestKey")?;
+        let after=bytes()?;
+        once(&self.sql,&s.actor,op,a,|_|Ok(json!({"trees":trees,"bytesBefore":before,"bytesAfter":after})))
     }
     pub fn sync(&self,s:&Session,a:&Value)->Result<Value>{
         ensure!(s.branch=="main","only main owns these files");

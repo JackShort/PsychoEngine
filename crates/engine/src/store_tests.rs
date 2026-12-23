@@ -47,7 +47,7 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
     let request=json!({"base":a.head,"key":"crash"});
     let err=once(&db.sql,&a.actor,"test",&request,|sql|{
         let p=read(sql,&a.head)?;
-        publish(sql,&a,&a.head,None,&p,"uncommitted")?;
+        publish(sql,&a,&a.head,None,&Tree::new(&p)?,"uncommitted")?;
         anyhow::bail!("simulated interruption")
     });
     assert!(err.is_err());assert_eq!(head(&db.sql,"main")?,a.head);
@@ -119,6 +119,47 @@ fn edit(db:&Db,s:&Session,a:&Value,v:f32)->Result<Value>{
     let closed=db.close(&b,&json!({"key":"close"}))?;
     assert_eq!(closed,db.close(&b,&json!({"key":"close"}))?);
     assert!(db.session("bea",&b.id)?.require("read").is_err());
+    Ok(())
+}
+#[test]fn large_projects_share_their_pieces_and_old_journals_shrink()->Result<()>{
+    let dir=Temp::new()?;let db=Db::open(&dir.0,"ada")?;let mut s=session(&db,"ada","main")?;
+    let version=|db:&Db|db.sql.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0));
+    // Small projects keep the format that older engines read.
+    s.head=edit(&db,&s,&json!({"base":s.head,"key":"small"}),1.)?.text("revision")?.into();
+    assert_eq!(version(&db)?,3);
+    let stored=|db:&Db,table:&str|db.sql.query_row(&format!("select coalesce(sum(length(bytes)),0) from {table}"),[],|r|r.get::<_,i64>(0));
+    let grow=db.edit(&s,"test",&json!({"base":s.head,"key":"grow"}),|p|{
+        for i in 0..6000{
+            let name=format!("copy_{i}");let tags=[world::digest(name.as_bytes())];
+            p.scene.entities.push(serde_json::from_value(json!({"id":name,"name":name,"tags":tags,"components":{"Transform":{"translation":[i,0,0]}}}))?);
+        }
+        Ok(json!({}))
+    })?;
+    assert_eq!(version(&db)?,pieces::FORMAT);
+    let whole=serde_json::to_vec(&read(&db.sql,grow.text("revision")?)?)?;
+    assert_eq!(grow["tree"],digest(&whole));assert!(whole.len()>1_000_000,"{}",whole.len());
+    let (trees,cuts)=(stored(&db,"trees")?,stored(&db,"pieces")?);
+    let mut head=grow.text("revision")?.to_string();
+    for i in 0..4{
+        head=db.edit(&s,"test",&json!({"base":head,"key":format!("step{i}")}),|p|{p.scene.entities[1000*i+9].name="Moved".into();Ok(json!({}))})?.text("revision")?.into();
+    }
+    let new=stored(&db,"trees")?-trees+stored(&db,"pieces")?-cuts;
+    assert!(new<cuts/2,"four steps added {new} bytes to {cuts}");
+    // As an older engine saved it: every tree whole.
+    let texts=db.sql.prepare("select digest from trees")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for digest in &texts{db.sql.execute("update trees set bytes=? where digest=?",params![pieces::load(&db.sql,digest)?,digest])?;}
+    db.sql.execute_batch("drop table pieces; pragma user_version=3;")?;
+    drop(db);let db=Db::open(&dir.0,"ada")?;
+    assert_eq!(serde_json::to_vec(&read(&db.sql,grow.text("revision")?)?)?,whole);assert_eq!(version(&db)?,3);
+    let history=db.history(&db.session("ada",&s.id)?,&json!({}))?;
+    let args=json!({"key":"compact"});let small=db.compact(&s,&args)?;
+    assert_eq!(small["trees"],5);assert_eq!(small,db.compact(&s,&args)?);
+    assert!(small["bytesAfter"].as_u64()<small["bytesBefore"].as_u64().map(|n|n/2),"{small}");
+    for digest in &texts{assert_eq!(*digest,world::digest(&pieces::load(&db.sql,digest)?));}
+    assert_eq!(history,db.history(&db.session("ada",&s.id)?,&json!({}))?);
+    // An engine that doesn't know the format says so.
+    db.sql.execute_batch("pragma user_version=5;")?;drop(db);
+    assert!(Db::open(&dir.0,"ada").err().unwrap().to_string().contains("newer than this engine"));
     Ok(())
 }
 #[test]fn author_program_reuses_context_and_completed_calls()->Result<()>{

@@ -1,4 +1,5 @@
 -- One DB per project. All authored records are immutable blobs keyed by BLAKE3.
+-- pieces.rs adds a table for large trees and sets format 4 when it first needs it.
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;

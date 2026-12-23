@@ -197,6 +197,7 @@ impl Service{
             "events.read"=>db.events(&a),
             "workspace.status"=>db.status(&s),
             "workspace.import"=>db.import(&s,&a),
+            "workspace.compact"=>db.compact(&s,&a),
             "workspace.sync"=>db.sync(&s,&a),
             "render.capture"|"render.export"|"render.sweep"|"render.close"=>crate::preview::dispatch(&db,&s,op,&a),
             "script.submit"=>crate::jobs::submit_script(&db,&s,&a,self),

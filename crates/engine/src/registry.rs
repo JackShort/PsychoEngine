@@ -86,6 +86,7 @@ commands!{
  "events.read" "read" "read" "after?:integer limit?:integer" => "rows:array after:integer" "Resume a sequenced project change feed.";
  "workspace.status" "read" "read" "" => "revision head disk dirty:array" "Compare the checked-out revision and its source files on disk.";
  "workspace.sync" "commit" "checkout" "base requestKey" => "revision paths:array" "Materialize main with byte-level external change checks. Resume a pending sync by base.";
+ "workspace.compact" "commit" "checkout" "requestKey" => "trees:integer bytesBefore:integer bytesAfter:integer" "Shrink the journal of a project that an older engine saved. Every revision stays readable. An engine older than this one can't open the journal afterwards.";
  "workspace.import" "commit" "checkout" "base disk dryRun?:boolean message? requestKey?" => "revision changes:integer" "Preview or merge external edits against the last synchronized snapshot.";
  "project.inspect" "read" "read" "revision?" => "game:object entities:integer revision" "Summarize project, scenes, scripts, kits, materials, routes and simulation settings.";
  "project.validate" "read" "read" "revision?" => "revision verdict issues:array" "Validate project references, geometry inputs and scripts.";
