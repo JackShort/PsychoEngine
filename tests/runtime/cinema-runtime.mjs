@@ -83,8 +83,7 @@ async function seek(sample){
   const sky=!!header.environment.sky?.asset
   if(finishCells){
     // A new named region is a cut in the replay, but its root resources
-    // are shared. Never replace the shell or retain old history across it.
-    cache=undefined
+    // are shared. Never replace the shell.
     active={...active,level,levelSince,sky}
     return true
   }
@@ -97,7 +96,6 @@ async function seek(sample){
   ])
   const prepared=await r.prepareLevel(g,level,raw,base,coarse,panorama)
   r.commitLevel(g,prepared)
-  cache=undefined
   active={level,levelSince,sky,...await finish(graph,prefix,sky)}
   return true
 }
@@ -108,10 +106,8 @@ export async function send(bytes){
 }
 export async function start(config,onVerified){
   settings=config
-  timeline=config.pluginHistory
-  cache=run=undefined
+  run=undefined
   paths.clear()
-  workerSteps=0
   module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const [world,orders,meta,base,runtime]=await Promise.all([
     read('world.json',true),read('orders.psbc'),read('scenery.json',true),
@@ -137,9 +133,6 @@ export async function start(config,onVerified){
   if(active)Object.assign(active,residency)
   if(typeof r.filmStart!=='function')throw Error('build a WebGPU client with offline film support')
   r.filmStart(shadows)
-  if(timeline&&(r.filmHistoryVersion?.()!==1||timeline.version!==1||
-      timeline.cameras.length!==timeline.ticks||timeline.ticks>tickHashes.length))
-    throw Error('rebuild with a matching plugin history timeline')
   const report=JSON.parse(r.report())
   if(report.internal.some((n,i)=>n!==[width,height,width,height][i]))throw Error('requested resolution unavailable')
   // Replay every tick, including ticks outside the shutter windows. Rendering
@@ -170,7 +163,6 @@ export async function start(config,onVerified){
   if(JSON.parse(g.save()).integrity!==recording.integrity)throw Error('input ledger hash mismatch')
   return {device:report.device,verifiedTicks:tickHashes.length,finalState:g.digest(),
     width,height,...residency,...(levels?{levels:cuts}:{}),
-    ...(timeline?{pluginHistory:{version:1,key:timeline.key,ticks:timeline.ticks}}:{}),
     actors:graph.actors||[],shadows,sky:report.sky,resources:report.allocations,
     wasmBytes:wasm.memory.buffer.byteLength,gpuBytes:JSON.parse(r.report()).memoryEstimate}
 }
@@ -183,134 +175,6 @@ async function irradiance(){
   }
   if(!Number.isFinite(sum))throw Error('invalid irradiance field')
   return {valid:n,mean:n?sum/n:0}
-}
-
-// Mutable GPU storage is not part of an authoritative gameplay save. Build
-// it once per canonical tick, then borrow immutable snapshots for samples.
-// Do this before an entire exposure so a scene-dependent compute dispatch
-// never overwrites the GI or motion pair of a presentation sample.
-let timeline,cache,workerSteps=0
-function historyReport(){
-  return {version:1,key:timeline.key,ticks:0,sceneDraws:0,computeOnly:0,hits:0,saves:0,restores:0,
-    copyBytes:0,peakBytes:0,seconds:0,levels:[]}
-}
-function historyTransfer(mode,tick,slot,report){
-  if(mode==='save'){
-    r.filmHistorySave(g,timeline.key,slot)
-    cache.rows[slot]={tick,used:++cache.clock,anchor:cache.anchors.has(tick)}
-    report.saves++
-  }else{
-    r.filmHistoryRestore(g,timeline.key,slot)
-    cache.rows[slot].used=++cache.clock
-    report.restores++
-  }
-  report.copyBytes+=cache.info.checkpointBytes
-}
-// A long reverse shot cannot afford a complete replay for every missing
-// predecessor. With m free slots and d traversals the binomial schedule
-// covers C(m+d,d)-1 ticks. Split off the shorter d-1 prefix now, retain
-// its final tick, and use m-1 slots for the suffix. Keep sparse anchors
-// for unrelated seeks and never evict a tick in the current exposure.
-function historySplits(previous,goal,requested){
-  const splits=new Set()
-  if(goal-previous<2)return splits
-  let start=previous, room=cache.info.slots-requested.size+1
-  for(const row of cache.rows)
-    if(!requested.has(row.tick)&&(row.tick<=previous||row.anchor))room--
-  for(const tick of cache.anchors){
-    if(tick<=previous||tick>=goal)continue
-    start=Math.max(start,tick)
-    if(!requested.has(tick))room--
-  }
-  while(room>1&&start+1<goal){
-    let depth=0,size=1
-    while(size<=goal-start){depth++;size=size*(room+depth)/depth}
-    start+=size*depth/(room+depth)
-    splits.add(start)
-    room--
-  }
-  return splits
-}
-async function historyPrepare(group,report){
-  const started=performance.now()
-  const first=group[0], from=first.levelSince??0
-  if(!cache||cache.info.from!==from){
-    await seek(first)
-    const info=JSON.parse(r.filmHistoryStart(g,timeline.key))
-    if(info.version!==1||info.key!==timeline.key||info.from!==from)
-      throw Error('stale GPU history worker')
-    // Spread at most a quarter of the slots over this level visit. A long
-    // backward seek can start near its destination instead of at tick zero.
-    const anchors=new Set(),count=Math.floor(info.slots/4)
-    const end=settings.levels?.find(row=>row.tick>from)?.tick??timeline.ticks
-    for(let i=1;i<=count;i++)anchors.add(from+Math.floor((end-from)*i/(count+1)))
-    cache={info,rows:[],clock:0,anchors}
-  }
-  const {info,rows}=cache
-  if(!report.levels.some(v=>v.from===from))report.levels.push({...info,level:first.level??null})
-  if(!info.resources)return
-  const requested=new Set(group.map(s=>s.tick))
-  if(requested.size>info.slots)
-    throw Error('exposure needs '+requested.size+' GPU history slots, only '+info.slots+' fit. Shorten the shutter or reduce mutable storage')
-  const rowAt=tick=>{
-    const row=timeline.cameras[tick]
-    if(!row||row.tick!==tick||row.level!==first.level||(row.levelSince??0)!==from)
-      throw Error('wrong scene for GPU history at tick '+tick)
-    return row
-  }
-  const slotFor=tick=>rows.findIndex(v=>v.tick===tick)
-  const save=(tick,goal)=>{
-    // Keep this exposure pinned. Other slots retain both recent samples
-    // and occasional earlier anchors for reverse playback and revisits.
-    let slot=rows.length
-    if(slot>=info.slots){
-      slot=-1
-      const rank=row=>(row.anchor?2:0)+(row.tick<=goal?1:0)
-      for(const [i,v] of rows.entries()){
-        if(requested.has(v.tick))continue
-        if(slot<0||rank(v)<rank(rows[slot])||(rank(v)===rank(rows[slot])&&v.used<rows[slot].used))slot=i
-      }
-    }
-    if(slot<0)throw Error('no free film history slot')
-    historyTransfer('save',tick,slot,report)
-  }
-  let cursor=-1
-  for(const tick of [...requested].sort((a,b)=>a-b)){
-    rowAt(tick)
-    if(slotFor(tick)>=0){report.hits++;continue}
-    let previous=from-1
-    for(const row of rows)if(row.tick<tick)previous=Math.max(previous,row.tick)
-    if(previous>=from&&previous!==cursor){
-      await seek(rowAt(previous))
-      historyTransfer('restore',previous,slotFor(previous),report)
-    }
-    const splits=historySplits(previous,tick,requested)
-    for(let t=previous+1;t<=tick;t++){
-      if(++workerSteps>timeline.maxSteps)
-        throw Error('film plugin history exceeded '+timeline.maxSteps+' canonical updates in one worker. Split the take or shorten reverse shots')
-      const row=rowAt(t)
-      await seek(row)
-      r.filmHistoryStep(g,timeline.key,JSON.stringify({...row.camera,cut:true,clearGi:true,
-        scale:1,jitter:false,gi:0,rays:timeline.rays,debug:0,audit:false}),row.cut)
-      report.ticks++
-      if(info.sceneDraw)report.sceneDraws++;else report.computeOnly++
-      cursor=t
-      if(t===tick||cache.anchors.has(t)||splits.has(t))save(t,tick)
-      if((workerSteps&7)===0){await r.filmPixels(0,1);finished()}
-    }
-  }
-  report.peakBytes=Math.max(report.peakBytes,rows.length*info.checkpointBytes)
-  if(cursor>=0)await r.filmPixels(0,1)
-  report.seconds+=(performance.now()-started)/1000
-}
-function historyUse(sample,report){
-  if(!cache||cache.info.from!==(sample.levelSince??0))throw Error('film history level changed')
-  if(!cache.info.resources)return
-  const slot=cache.rows.findIndex(v=>v.tick===sample.tick)
-  if(slot<0)throw Error('missing canonical GPU checkpoint at tick '+sample.tick)
-  const started=performance.now()
-  historyTransfer('restore',sample.tick,slot,report)
-  report.seconds+=(performance.now()-started)/1000
 }
 
 // Cloth, hair, ribbons and the droplets that particles leave depend on where
@@ -391,13 +255,11 @@ async function loadTiles(group){
   settled=undefined
   if(!r.filmTilesOpen)throw Error('This player cannot film virtual textures. Build the project again.')
   const prefix=levels&&!finishCells?levels.scenes[group[0].level]:''
-  const scratch=timeline&&historyReport()
   const start=performance.now()
   let frames=0,pages=0
   r.filmTilesOpen()
   for(const sample of group){
     await seek(sample)
-    if(scratch)historyUse(sample,scratch)
     if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,tilesOnly:true,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
       throw Error('GPU sample lost at tick '+sample.tick)
     r.filmTiles(!frames,++frames===group.length)
@@ -419,9 +281,7 @@ async function loadTiles(group){
 }
 
 export async function plane(message){
-  const {channel,debug,samples,previous,warmup,measure,pluginHistory}=message
-  if(timeline?.key!==pluginHistory?.key)throw Error('mismatched plane history schedule')
-  const history=timeline&&historyReport()
+  const {channel,debug,samples,previous,warmup,measure}=message
   const {width,height,tileSize,rays,tickHashes}=settings
   const start=performance.now()
   const simulation={ticks:0,seconds:0}
@@ -436,7 +296,6 @@ export async function plane(message){
       if(visits.at(-1)?.levelSince!==active.levelSince)visits.push({...active,tick})
     }
     const options={...camera,filmRun:run,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
-    if(history)historyUse(sample,history)
     if(!r.draw(g,JSON.stringify(options)))throw Error('GPU sample lost at tick '+tick)
     draws++
   }
@@ -448,7 +307,6 @@ export async function plane(message){
       while(end<samples.length&&!samples[end].reset)end++
       const group=samples.slice(n,end)
       const poses=channel==='motion'&&previous?[...group,previous]:group
-      if(history)await historyPrepare(poses,history)
       if(!await simulate(poses,message,simulation))return {lead:true}
       const report=await loadTiles(group)
       if(report)virtualTiles.push(report)
@@ -493,7 +351,6 @@ export async function plane(message){
     await send(bytes)
   }
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
-    ...(history?{pluginHistory:history}:{}),
     ...(run?{simulation}:{}),
     ...(virtualTiles.length?{virtualTiles}:{}),
     lighting:report.lighting,irradiance:{initial:firstLight,resolved:lastLight},
@@ -511,15 +368,12 @@ export async function interface_(message){
   const {width,height,rays,tileSize}=settings
   host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
     presentation:JSON.parse(await read('manifest.json',true)).presentation})
-  const history=timeline&&historyReport()
-  if(history)await historyPrepare([sample],history)
   await host.advance(sample.tick,tick=>{
     if(g.seek(tick)!==tick||g.digest()!==settings.tickHashes[tick])throw Error('interface replay mismatch at tick '+tick)
   },()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}
   if(!await simulate([sample],message,simulation))return {lead:true}
   await seek(sample)
-  if(history)historyUse(sample,history)
   if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
     throw Error('GPU sample lost at tick '+sample.tick)
   const pixels=await host.pixels(sample.camera.alpha??1)
@@ -543,15 +397,12 @@ export async function masks(message){
   const {camera:sample,tags}=message
   const {camera}=sample
   const {width,height,rays,tileSize}=settings
-  const history=timeline&&historyReport()
-  if(history)await historyPrepare([sample],history)
   if(!await simulate([sample],message,{ticks:0,seconds:0}))return {lead:true}
   await loadTiles([sample])
   await seek(sample)
   let draws=0
   const readIds=async(min,max)=>{
     const opts={...camera,filmRun:run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:4,mask:[min,max,0,0]}
-    if(history)historyUse(sample,history)
     if(!r.draw(g,JSON.stringify(opts)))throw Error('lost mask sample')
     const ids=await r.objectIds()
     if(ids.length!==width*height)throw Error('incomplete ID buffer')
@@ -582,5 +433,5 @@ export async function masks(message){
       await send(new Uint8Array(output.buffer,start*4,Math.min(width*tileSize,output.length-start)*4))
     }
   }
-  return {masks:tags.length,draws,...(levels?{visit:active}:{}),...(history?{pluginHistory:history}:{})}
+  return {masks:tags.length,draws,...(levels?{visit:active}:{})}
 }

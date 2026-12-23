@@ -108,7 +108,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer pluginHistory? warmup?:integer rays?:integer shadows?:integer passes?:array interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer",
+            signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer",
             result: "plan build action job? state? videoPath? audioPath? imagePath? previews?:array thumbnails?:array estimate:object",
             summary: "Direct a still, preview, estimate or render. Automatically build, replay, verify and deliver. Pass fromPreview to promote a preview. See guide directing.",
             handler: dispatch_handler("film.direct"),
@@ -118,7 +118,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer pluginHistory? warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
+            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
             result: "plan build fingerprint manifest",
             summary: "Pin a build, deterministic replay, timeline, render graph and output settings for offline rendering.",
             handler: dispatch_handler("film.plan"),
@@ -128,7 +128,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer pluginHistory? warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
+            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
             result: "plan build fingerprint manifest artifact? errors?:array",
             summary: "Render selected frames or a low-resolution sequence and return a numbered sheet with composition and visibility measurements.",
             handler: dispatch_handler("film.preview"),
@@ -281,11 +281,6 @@ impl AuthorPlugin for CinemaPlugin {
 
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
         if matches!(name, "film.plan" | "film.preview" | "film.direct") {
-            schema["properties"]["pluginHistory"] = json!({
-                "type": "string",
-                "enum": ["ticks"],
-                "description": "For older players only, set through ENGINE_CINEMA_CLIENT. Replays plugin GPU history at committed ticks before each exposure. Current players refuse it. Their cloth, hair, ribbons and droplets need no option."
-            });
             let seed = &mut schema["properties"]["samplingSeed"];
             seed["maximum"] = json!(u32::MAX);
             seed["description"] = json!("Lock camera jitter across takes for the same shot ID and absolute frame. Omit to derive it from recording integrity.");
@@ -318,14 +313,12 @@ mod tests {
             "type": "object",
             "properties": {
                 "sequence": {},
-                "pluginHistory": {"type": "string"},
                 "samplingSeed": {"type": "integer", "minimum": 0},
                 "focusTolerancePx": {"type": "number"},
                 "measures": {"type": "array"}
             }
         });
         plugin.enrich_input_schema("film.plan", &mut plan_schema);
-        assert_eq!(plan_schema["properties"]["pluginHistory"]["enum"], json!(["ticks"]));
         assert_eq!(plan_schema["properties"]["samplingSeed"]["maximum"], json!(u32::MAX));
         assert!(plan_schema["properties"]["sequence"]["properties"]["shots"].is_object());
         assert_eq!(plan_schema["properties"]["focusTolerancePx"]["minimum"], json!(0.01));
@@ -336,7 +329,6 @@ mod tests {
                 "sequence": {},
                 "shots": {"type": "array"},
                 "stabilization": {"type": "object"},
-                "pluginHistory": {"type": "string"},
                 "samplingSeed": {"type": "integer", "minimum": 0},
                 "focusTolerancePx": {"type": "number"},
                 "measures": {"type": "array"}

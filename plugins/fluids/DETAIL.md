@@ -85,7 +85,7 @@ The region's `material` still sets density, viscosity, damping, tint, absorption
 - **Camera cuts** keep the simulation.
 - **Skipped ticks.** Gaps of up to 12 ticks keep the simulation and still release the exact amount of liquid. The motion itself advances by at most three ticks per drawn frame.
 - **Seeks, restores and lost devices.** The detailed state is never saved. After a longer jump, a rewind, a restore or a new device, the layer starts again from the committed state. A liquid returns at once with the right volume and shape. Smoke returns in its coarse shape, and flames need about a second to build up again.
-- **Film.** Pass `pluginHistory: "ticks"` to `film.plan`, `film.preview` or `film.direct`. Frames then repeat exactly on one device, in any order. Without it, each frame starts from the committed state and shows no developed flames or splashes.
+- **Film.** A film does not run the detailed layer on the way to a frame. The layer starts from the committed state there, so flames and splashes are not developed.
 - **Split screen.** The engine draws only one view per frame while a plugin with its own render passes is on. It refuses a `views` request with two entries. This is not specific to the detailed layer.
 
 ## Cost

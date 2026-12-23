@@ -249,19 +249,11 @@ impl Checks {
             report.inspect(dir, &name, &row["files"][&name], Ok(()));
         }
         if manifest["plan"] == id {
-            let history = s.planes().filter(|name| *name != "interface").all(|name| {
-                let reported = row["reports"][name].get("pluginHistory");
-                match (&s.plugin_history,reported) {
-                    (None,None)=>true,
-                    (Some(expected),Some(entry))=>entry["key"]==expected.key && entry["version"]==expected.version,
-                    _=>false,
-                }
-            });
             report.inspect(
                 dir,
                 &frame_path(i),
                 &manifest["receipts"][i.to_string()],
-                if history {Ok(())} else {Err(anyhow::anyhow!("missing or mismatched plugin history receipt"))},
+                Ok(()),
             );
         }
         report.frames = usize::from(report.failures == 0);
@@ -400,9 +392,6 @@ pub(super) fn verify_with_heartbeat(
         && manifest["take"] == p.recording.integrity
         && manifest["samplingSeed"] == json!(s.sampling_seed)
         && manifest["settings"]["samplingSeed"] == json!(s.sampling_seed)
-        && manifest["settings"]["pluginHistory"] == json!(s.plugin_history)
-        && manifest["device"]["pluginHistory"] == s.plugin_history.as_ref().map_or(Value::Null, |h|
-            json!({"version":h.version,"key":h.key,"ticks":h.ticks}))
         && (manifest["sampling"] == sampling::source(s.sampling_seed)
             || s.sampling_seed.is_none() && manifest.get("sampling").is_none())
         && manifest["events"] == p.event_hash
@@ -423,10 +412,9 @@ pub(super) fn verify_with_heartbeat(
         issues.push(json!({"path":"manifest.json","reason":"incomplete or incompatible manifest"}));
     }
     let valid = failures == 0 && frames == s.frames.len();
-    let mut result=json!({"plan":id,"valid":valid,"complete":valid,"manifest":format!("{}/manifest.json",plan::root(id)),"build":p.build,
+    let result=json!({"plan":id,"valid":valid,"complete":valid,"manifest":format!("{}/manifest.json",plan::root(id)),"build":p.build,
         "frames":frames,"expectedFrames":s.frames.len(),"expectedSamples":if s.has("wav"){samples}else{0},"audio":manifest["audio"],
         "samplingSeed":s.sampling_seed,"sampling":sampling::source(s.sampling_seed),
         "checked":checked,"bytes":bytes,"verificationWorkers":threads,"failures":failures,"issues":issues,"artifact":manifest["artifact"]});
-    if let Some(policy)=&s.plugin_history {result["pluginHistory"]=json!(policy);}
     Ok(result)
 }

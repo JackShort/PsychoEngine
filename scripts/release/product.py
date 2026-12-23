@@ -29,7 +29,7 @@ RUNTIME = "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure
 DOCUMENTS = """
 animation-bindings atmosphere audio-loops audio authoring-tools blender-lightmaps browser-runtime camera-arm camera-collision
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
-cinema-levels cinema-lighting cinema-motion cinema-plugin-history cinema cloth clustered-geometry near-support
+cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry near-support
 compound continuous-audio controller-extensions convex deformation delivery
 dependencies district embed environment fab foliage forward-lighting gameplay-recording
 geometry gpu-order gpu-signals grading graphics install instrumentation kits

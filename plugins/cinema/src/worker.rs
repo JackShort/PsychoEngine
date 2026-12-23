@@ -60,7 +60,6 @@ pub(super) struct Worker {
     batch: u64,
     pub readback_bytes: u64,
     pub batches: u32,
-    pub history: history::Usage,
     /// The level at hand has cloth, hair, ribbons or droplets.
     simulates: bool,
     told: lead::Told,
@@ -96,7 +95,6 @@ impl Worker {
             batch: 0,
             readback_bytes: 0,
             batches: 1,
-            history: history::Usage::default(),
             simulates: false,
             told: lead::Told::default(),
         })
@@ -184,11 +182,6 @@ impl Worker {
         if message["op"] == "start" {
             self.setup = Some((message.clone(), report.clone()));
         } else {
-            if report["lead"] != true && matches!(message["op"].as_str(),Some("plane"|"masks"))
-                && let Some((setup,_))=&self.setup
-                && let Some(policy)=setup.get("pluginHistory") {
-                self.history.observe(policy,&report["pluginHistory"])?;
-            }
             let size = fs::metadata(project::local(&self.work, "readback.bin")?)?.len();
             self.readback_bytes += size;
             self.batch += size;

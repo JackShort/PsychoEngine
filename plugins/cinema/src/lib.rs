@@ -31,7 +31,6 @@ mod depth_of_field;
 mod diagnostics;
 mod direct;
 mod framing;
-mod history;
 mod inspection;
 mod lead;
 mod levels;

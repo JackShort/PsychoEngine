@@ -1081,9 +1081,6 @@ impl Director<'_> {
         }
         let mut command=json!({"op":"plane","channel":name,"debug":debug,"samples":samples,"previous":previous,
             "warmup":if integrate{settings.warmup}else{0},"measure":name=="beauty"});
-        if let Some(history)=&settings.plugin_history {
-            command["pluginHistory"]=json!({"version":history.version,"key":history.key});
-        }
         if name=="beauty" {
             // The film host applies color after shutter integration. Keep
             // it in the receipt without expanding the old game camera ABI.

@@ -175,8 +175,8 @@ fn pe_api_registers_all_eleven_plugins_without_command_collisions() {
     // Cinema schema & example enrichments propagate through pe describe.
     let film_direct = call(&tmp.0, None, "describe", Some(json!({"name": "film.direct"})));
     assert_eq!(
-        film_direct["inputSchema"]["properties"]["pluginHistory"]["enum"],
-        json!(["ticks"])
+        film_direct["inputSchema"]["properties"]["samplingSeed"]["maximum"],
+        json!(u32::MAX)
     );
     assert_eq!(film_direct["examples"][0]["action"], json!("still"));
 

@@ -76,11 +76,65 @@ impl Told {
     }
 }
 
+struct Span {
+    shot: usize,
+    frames: [f64; 2],
+    times: [f64; 2],
+}
+impl Span {
+    fn distance(&self, t: f64) -> f64 {
+        let [a, b] = self.times;
+        (t - t.clamp(a.min(b), a.max(b))).abs()
+    }
+    fn frame(&self, seq: &Sequence, t: f64) -> f64 {
+        let [a, b] = self.times;
+        let [mut lo, mut hi] = self.frames;
+        if a == b || (t - a) * (b - a) <= 0. {
+            return lo - 0.5;
+        }
+        if (t - b) * (b - a) >= 0. {
+            return hi - 0.5;
+        }
+        let shot = &seq.shots[self.shot];
+        for _ in 0..54 {
+            let mid = (lo + hi) * 0.5;
+            if (shot.time(seq, mid) < t) == (a < b) {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        (lo + hi) * 0.5 - 0.5
+    }
+}
+
+fn spans(seq: &Sequence) -> Vec<Span> {
+    let mut spans = vec![];
+    for (shot, s) in seq.shots.iter().enumerate() {
+        for pair in s.history_keys().windows(2) {
+            let frames = [pair[0], pair[1]];
+            spans.push(Span {
+                shot,
+                frames,
+                times: frames.map(|v| s.time(seq, v)),
+            });
+        }
+    }
+    spans
+}
+
+/// The frame at which a shot shows the take's time `t`, on its first visit. Its
+/// ends hold.
+fn visit(seq: &Sequence, shot: usize, t: f64) -> f64 {
+    let spans = spans(seq).into_iter().filter(|s| s.shot == shot);
+    spans.min_by(|a, b| a.distance(t).total_cmp(&b.distance(t))).map_or(0., |s| s.frame(seq, t))
+}
+
 /// One tick with the directed poses, weather and camera that the shot has then.
 /// Before and after the shot, its first or last frame holds.
 fn row(d: &Director, index: usize, tick: u32) -> Result<Value> {
     let shot = &d.seq.shots[index];
-    let frame = history::visit(d.seq, index, f64::from(tick));
+    let frame = visit(d.seq, index, f64::from(tick));
     let mut row = match d.history_camera(shot, frame, tick) {
         Ok(camera) => camera.central(),
         // What the shot follows may not exist yet. Nothing is directed then.
@@ -110,7 +164,31 @@ fn row(d: &Director, index: usize, tick: u32) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sequence(options: Value) -> Sequence {
+        let mut shot = json!({"id":"test","range":[0,6]});
+        shot.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        serde_json::from_value(json!({"version":1,"fps":[60,1],"shots":[shot]})).unwrap()
+    }
     #[test]
+    fn reverse_held_and_ramped_visits() {
+        let seq = sequence(json!({"speed":-1,"startTick":6}));
+        let list = spans(&seq);
+        assert_eq!(list[0].frame(&seq, 6.), -0.5);
+        assert!((list[0].frame(&seq, 2.) - 3.5).abs() < 1e-9);
+        assert_eq!(list[0].frame(&seq, -1.), 5.5);
+        let seq = sequence(json!({"speed":0,"startTick":2}));
+        assert_eq!(spans(&seq)[0].frame(&seq, 2.), -0.5);
+        let seq = sequence(
+            json!({"tracks":{"speed":{"keys":[{"frame":0,"value":1.},{"frame":6,"value":-1.}]}}}),
+        );
+        let list = spans(&seq);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].distance(1.), 0.);
+        assert_eq!(list[1].distance(1.), 0.);
+        assert!(list[0].frame(&seq, 1.) < list[1].frame(&seq, 1.));
+    }    #[test]
     fn a_run_depends_on_the_shot_and_the_frame_alone() {
         // Every frame of a shot of ordinary length shares one run.
         assert_eq!(start(2000, 2000, 0), 1520);

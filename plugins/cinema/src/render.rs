@@ -37,7 +37,6 @@ pub(super) fn pinned_take(db:&Db, app:&Path, plan: &Plan, p: &Project, code: &[u
 pub(super) fn attest(
     worker: &mut worker::Worker,
     plan: &Plan,
-    p: &Project,
     take: &Take,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<Value> {
@@ -50,20 +49,9 @@ pub(super) fn attest(
         .iter()
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let mut request=json!({"op":"start","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
+    let request=json!({"op":"start","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
         "rays":s.rays,"tileSize":s.tile_size,"recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes()});
-    if let Some(expected)=&s.plugin_history {
-        let d=Director{p,seq:&plan.sequence,take,width:s.width,height:s.height};
-        let (policy, cameras)=history::schedule(&d,&plan.build,s.shadows)?;
-        ensure!(&policy==expected,"canonical GPU history schedule changed, make a new plan");
-        request["pluginHistory"]=json!(policy);
-        request["pluginHistory"]["cameras"]=Value::Array(cameras);
-    }
     let device=worker.request(&request,check)?;
-    if let Some(policy)=&s.plugin_history {
-        ensure!(device["pluginHistory"]==json!({"version":policy.version,"key":policy.key,"ticks":policy.ticks}),
-            "worker did not accept the GPU history schedule");
-    }
     ensure!(
         device["verifiedTicks"] == take.hashes.len()
             && device["finalState"] == take.recording.digest
@@ -194,7 +182,7 @@ pub(super) fn execute_detailed(
     let mut receipts = json!({});
     progress.stage("start")?;
     let mut worker = worker::Worker::new(db, &app, &client)?;
-    let device = attest(&mut worker, plan, &p, &take, &mut || progress.pulse())?;
+    let device = attest(&mut worker, plan, &take, &mut || progress.pulse())?;
     let ids = records::ids(&p, &app, &plan.build, &take)?;
     files["ids.json"] = json_file(&dir, "ids.json", &ids)?;
     files["states.json"] = json_file(
@@ -354,9 +342,8 @@ pub(super) fn execute_detailed(
         receipts[frame.to_string()] = receipt;
         progress.committed(index + 1)?;
     }
-    let mut profile = json!({"readbackBytes":worker.readback_bytes,"browserBatches":worker.batches,
+    let profile = json!({"readbackBytes":worker.readback_bytes,"browserBatches":worker.batches,
         "peakGpuBytesEstimate":peak_gpu,"peakWasmBytes":peak_wasm,"seconds":start.elapsed().as_secs_f64()});
-    if s.plugin_history.is_some() { profile["pluginHistory"]=json!(worker.history); }
     drop(worker);
     progress.finalize()?;
     let mut review = inspection::report(

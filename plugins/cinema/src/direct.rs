@@ -229,7 +229,6 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
     for k in [
         "temporal",
         "samplingSeed",
-        "pluginHistory",
         "spatial",
         "warmup",
         "rays",
@@ -278,11 +277,6 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
         );
         let p = plan::read(db, id)?;
         ensure!(p.settings.preview, "fromPreview needs a film preview plan");
-        if a.get("pluginHistory").is_some() {
-            ensure!(p.settings.plugin_history.is_some() && a["pluginHistory"]=="ticks",
-                "promotion must preserve the preview pluginHistory mode");
-        }
-        if p.settings.plugin_history.is_some() {input["pluginHistory"]=json!("ticks");}
         if let Some(requested) = sampling::parse(a)? {
             ensure!(
                 p.settings.sampling_seed == Some(requested),

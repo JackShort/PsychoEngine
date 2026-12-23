@@ -225,7 +225,7 @@ pub(super) fn read(db: &Db, session: &Session, args: &Value) -> Result<Value> {
                 let run = || -> Result<Value> {
                     let (client, _) = runner?;
                     let mut worker = worker::Worker::new(db, app, &client)?;
-                    render::attest(&mut worker, &plan, world, &take, &mut || {
+                    render::attest(&mut worker, &plan, &take, &mut || {
                         store::check_active(&db.sql, session)
                     })
                 };
