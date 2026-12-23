@@ -386,6 +386,12 @@ pub trait AuthorPlugin: Send + Sync + 'static {
     fn patch_op(&self, _op: &str, _step: &Value, _project: &mut Project) -> Option<Result<()>> {
         None
     }
+
+    /// Optional hook to enrich a command's JSON input schema (e.g., enum/range/description details).
+    fn enrich_input_schema(&self, _name: &str, _schema: &mut Value) {}
+
+    /// Optional hook to enrich a command's example payload in `describe`.
+    fn enrich_example(&self, _name: &str, _example: &mut Value) {}
 }
 
 /// Returns `true` when `plugin_id` is enabled in `project.game.plugin_configs`.
@@ -516,6 +522,20 @@ impl AuthorPluginRegistry {
             }
         }
         None
+    }
+
+    /// Invoke [`AuthorPlugin::enrich_input_schema`] across all registered author plugins.
+    pub fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
+        for plugin in self.plugins.values() {
+            plugin.enrich_input_schema(name, schema);
+        }
+    }
+
+    /// Invoke [`AuthorPlugin::enrich_example`] across all registered author plugins.
+    pub fn enrich_example(&self, name: &str, example: &mut Value) {
+        for plugin in self.plugins.values() {
+            plugin.enrich_example(name, example);
+        }
     }
 }
 

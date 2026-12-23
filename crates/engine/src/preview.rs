@@ -443,7 +443,7 @@ fn close_all(db: &Db, s: &Session, detach: bool) -> Result<Value> {
     }
     Ok(json!({"closed": closed_any}))
 }
-pub(crate) fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String> {
+pub fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String> {
     if let Some(b) = a.opt("build") {
         return Ok(b.into());
     }
@@ -982,7 +982,7 @@ fn produce_with(
         if audio {
             let wav_bytes = fs::read(scratch.0.join("mix.wav"))
                 .context("preview worker did not produce mix.wav")?;
-            crate::cinema::validate_wav(&wav_bytes, audio_samples)?;
+            crate::clip::validate_wav(&wav_bytes, audio_samples)?;
             let audio_meta = json!({
                 "operation": op,
                 "build": build,
@@ -1003,9 +1003,9 @@ fn produce_with(
         let encoding_now = json!({"phase":"encode","completed":frames,"total":frames});
         watch(&encoding_now)?;
         let (mut most, mut moved) = (0, Instant::now());
-        let mut encoding = crate::cinema::encode_clip(
+        let mut encoding = crate::clip::encode_clip(
             db,
-            &crate::cinema::ClipSpec {
+            &crate::clip::ClipSpec {
                 input_dir: &scratch.0,
                 format: &clip_format,
                 adapter: None,

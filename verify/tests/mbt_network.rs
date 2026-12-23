@@ -3,7 +3,7 @@
 //! deterministic rollback convergence to the authoritative server digest.
 #![deny(clippy::all)]
 
-use engine::network::test_hooks::ScriptedRoom;
+use pe_network::test_hooks::ScriptedRoom;
 use proptest::prelude::*;
 use psychoengine_verify::{fault_code, planted_bug};
 use serde_json::json;

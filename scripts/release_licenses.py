@@ -39,6 +39,8 @@ WORKSPACE_MANIFESTS = {
     "pe-vehicles": "plugins/vehicles/Cargo.toml",
     "pe-destruction": "plugins/destruction/Cargo.toml",
     "pe-crowds": "plugins/crowds/Cargo.toml",
+    "pe-network": "plugins/network/Cargo.toml",
+    "pe-cinema": "plugins/cinema/Cargo.toml",
 }
 WORKSPACE = set(WORKSPACE_MANIFESTS)
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"

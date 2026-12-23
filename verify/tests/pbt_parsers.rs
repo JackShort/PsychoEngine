@@ -5,9 +5,9 @@
 use engine::{
     ktx,
     model::pipeline::convert_for_test,
-    network::test_hooks::feed_ws_chunks,
     transport::protocol::{REQUEST_LIMIT, frame},
 };
+use pe_network::test_hooks::feed_ws_chunks;
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};
 use std::io::Cursor;

@@ -1,0 +1,708 @@
+#![deny(clippy::all)]
+//! End-to-end integration tests for `pe build --custom` / `pe build.custom`.
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pe-custom-build-int-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self(root.canonicalize().unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn engine_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap()
+}
+
+fn pe_cmd(state_root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_engine"));
+    cmd.env("ENGINE_HOME", engine_root())
+        .env("ENGINE_STATE", state_root.join("state"))
+        .env_remove("ENGINE_SOCKET")
+        .env_remove("ENGINE_SESSION");
+    cmd
+}
+
+fn run_pe_raw(state_root: &Path, args: &[&str]) -> Output {
+    pe_cmd(state_root).args(args).output().unwrap()
+}
+
+fn run_pe_ok(state_root: &Path, args: &[&str]) -> Value {
+    let out = run_pe_raw(state_root, args);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "pe {args:?} failed (status {:?})\nstdout: {stdout}\nstderr: {stderr}",
+        out.status.code()
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("pe {args:?} returned non-JSON: {e}\nstdout: {stdout}"))
+}
+
+fn run_pe_err(state_root: &Path, args: &[&str]) -> Value {
+    let out = run_pe_raw(state_root, args);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "expected pe {args:?} to fail, but succeeded\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("pe {args:?} failure returned non-JSON: {e}\nstdout: {stdout}"))
+}
+
+fn sha256_file(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap();
+    format!("{:x}", Sha256::digest(&bytes))
+}
+
+fn create_synthetic_sim_plugin(dir: &Path, crate_name: &str, plugin_id: &str) {
+    let world_path = engine_root().join("crates/world");
+    let world_toml = serde_json::to_string(&world_path.to_string_lossy()).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "{crate_name}"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+world = {{ path = {world_toml} }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        format!(
+            r#"use std::any::Any;
+use world::plugin::{{InitCtx, PluginId, PluginState, SimPlugin, register_global_sim_plugin}};
+
+#[derive(Clone, Default)]
+struct CustomState {{
+    ticks: u32,
+}}
+
+impl PluginState for CustomState {{
+    fn as_any(&self) -> &dyn Any {{
+        self
+    }}
+    fn as_any_mut(&mut self) -> &mut dyn Any {{
+        self
+    }}
+    fn clone_box(&self) -> Box<dyn PluginState> {{
+        Box::new(self.clone())
+    }}
+    fn snapshot(&self) -> Vec<u8> {{
+        self.ticks.to_le_bytes().to_vec()
+    }}
+    fn restore(&mut self, bytes: &[u8]) -> world::Result<()> {{
+        if bytes.len() != 4 {{
+            return Err("invalid snapshot length".into());
+        }}
+        self.ticks = u32::from_le_bytes(bytes.try_into().unwrap());
+        Ok(())
+    }}
+}}
+
+pub struct CustomSimPlugin;
+
+impl SimPlugin for CustomSimPlugin {{
+    fn id(&self) -> PluginId {{
+        "{plugin_id}"
+    }}
+    fn init(&self, _ctx: &InitCtx<'_>) -> world::Result<Box<dyn PluginState>> {{
+        Ok(Box::new(CustomState::default()))
+    }}
+}}
+
+pub fn register_all() {{
+    register_global_sim_plugin(CustomSimPlugin);
+}}
+"#
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn auto_detects_enabled_project_plugins_and_excludes_disabled() {
+    let tmp = TempDir::new("autodetect");
+    let project_dir = tmp.0.join("game");
+    let out_dir = tmp.0.join("custom-web");
+
+    // Create a real project using `pe project.create`.
+    let create_args = json!({
+        "path": project_dir,
+        "template": "blank",
+        "id": "harbour_custom",
+        "requestKey": "create-1"
+    })
+    .to_string();
+    let created = run_pe_ok(&tmp.0, &["project.create", &create_args]);
+    assert!(
+        created["revision"].is_string() && project_dir.join("game.json").is_file(),
+        "unexpected project.create response: {created}"
+    );
+
+    // Configure ocean + atmosphere enabled, and vfx + cloth explicitly disabled.
+    let game_json_path = project_dir.join("game.json");
+    let mut game_doc: Value =
+        serde_json::from_str(&fs::read_to_string(&game_json_path).unwrap()).unwrap();
+    game_doc["pluginConfigs"] = json!({
+        "ocean": {},
+        "atmosphere": { "enabled": true },
+        "vfx": false,
+        "cloth": { "enabled": false }
+    });
+    fs::write(
+        &game_json_path,
+        serde_json::to_string_pretty(&game_doc).unwrap(),
+    )
+    .unwrap();
+
+    // Generate custom web target using auto-detection from project directory.
+    let res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            project_dir.to_str().unwrap(),
+            "--target",
+            "web",
+            "--output",
+            out_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["schema"], json!(1));
+    assert_eq!(res["target"], json!("web"));
+    assert_eq!(res["projectId"], json!("harbour_custom"));
+    assert_eq!(res["selectionMode"], json!("project"));
+    // Deterministic topological order: atmosphere before ocean; vfx and cloth excluded.
+    assert_eq!(res["firstPartyPlugins"], json!(["atmosphere", "ocean"]));
+    assert_eq!(res["thirdPartyPlugins"], json!([]));
+    assert_eq!(res["lockfileCopied"], json!(true));
+    assert_eq!(res["compiled"], json!(false));
+
+    assert!(out_dir.join("Cargo.lock").is_file());
+
+    let cargo_toml = fs::read_to_string(out_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains("[workspace]"));
+    assert!(cargo_toml.contains("crate-type = [\"cdylib\", \"rlib\"]"));
+    assert!(cargo_toml.contains("pe-atmosphere = {"));
+    assert!(cargo_toml.contains("pe-ocean = {"));
+    assert!(cargo_toml.contains("features = [\"render\"]"));
+    assert!(cargo_toml.contains("[profile.web]"));
+    assert!(cargo_toml.contains("opt-level = \"z\""));
+    assert!(cargo_toml.contains("lto = true"));
+    assert!(cargo_toml.contains("codegen-units = 1"));
+    assert!(!cargo_toml.contains("pe-vfx"));
+    assert!(!cargo_toml.contains("pe-cloth"));
+    assert!(!cargo_toml.contains("pe-crowds"));
+    assert!(!cargo_toml.contains("crates/engine"));
+
+    let lib_rs = fs::read_to_string(out_dir.join("src/lib.rs")).unwrap();
+    let atmo_pos = lib_rs
+        .find("pe_atmosphere::register_all();")
+        .expect("atmosphere registration missing");
+    let ocean_pos = lib_rs
+        .find("pe_ocean::register_all();")
+        .expect("ocean registration missing");
+    assert!(
+        atmo_pos < ocean_pos,
+        "atmosphere must be registered before ocean:\n{lib_rs}"
+    );
+    assert!(!lib_rs.contains("pe_vfx"));
+    assert!(!lib_rs.contains("pe_cloth"));
+
+    let manifest_raw = fs::read_to_string(out_dir.join("custom-build.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["schema"], json!(1));
+    assert_eq!(manifest["target"], json!("web"));
+    assert_eq!(manifest["projectId"], json!("harbour_custom"));
+    assert_eq!(
+        manifest["files"]["Cargo.toml"],
+        json!(sha256_file(&out_dir.join("Cargo.toml")))
+    );
+    assert_eq!(
+        manifest["files"]["src/lib.rs"],
+        json!(sha256_file(&out_dir.join("src/lib.rs")))
+    );
+
+    // Determinism check: regenerating with --force produces byte-identical outputs.
+    let before_cargo = cargo_toml;
+    let before_lib = lib_rs;
+    let before_manifest = manifest_raw;
+    run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            project_dir.to_str().unwrap(),
+            "--target",
+            "web",
+            "--output",
+            out_dir.to_str().unwrap(),
+            "--force",
+        ],
+    );
+    assert_eq!(fs::read_to_string(out_dir.join("Cargo.toml")).unwrap(), before_cargo);
+    assert_eq!(fs::read_to_string(out_dir.join("src/lib.rs")).unwrap(), before_lib);
+    assert_eq!(
+        fs::read_to_string(out_dir.join("custom-build.json")).unwrap(),
+        before_manifest
+    );
+
+    // Implicit "." project detection when PROJECT_DIR is omitted and cwd has game.json.
+    let cwd_out = tmp.0.join("cwd-web");
+    let cwd_cmd = pe_cmd(&tmp.0)
+        .current_dir(&project_dir)
+        .args([
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            cwd_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cwd_cmd.status.success(),
+        "implicit cwd build failed: {}",
+        String::from_utf8_lossy(&cwd_cmd.stderr)
+    );
+    let cwd_res: Value = serde_json::from_slice(&cwd_cmd.stdout).unwrap();
+    assert_eq!(cwd_res["projectId"], json!("harbour_custom"));
+    assert_eq!(cwd_res["firstPartyPlugins"], json!(["atmosphere", "ocean"]));
+}
+
+#[test]
+fn no_plugins_minimal_web_and_dotted_json_targets() {
+    let tmp = TempDir::new("minimal");
+    let web_out = tmp.0.join("minimal-web");
+    let pe_out = tmp.0.join("minimal-pe");
+
+    // Standalone zero-plugin web target (no project directory).
+    let res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            web_out.to_str().unwrap(),
+            "--no-plugins",
+        ],
+    );
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["selectionMode"], json!("none"));
+    assert_eq!(res["firstPartyPlugins"], json!([]));
+    assert_eq!(res["thirdPartyPlugins"], json!([]));
+    assert!(res["projectId"].is_null());
+
+    let web_toml = fs::read_to_string(web_out.join("Cargo.toml")).unwrap();
+    // Verify ZERO first-party `pe-*` dependencies and ZERO `engine` dependency!
+    for line in web_toml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("pe-") && trimmed.contains('=') {
+            panic!("minimal --no-plugins web target must not depend on first-party plugins: {line}");
+        }
+    }
+    assert!(!web_toml.contains("crates/engine"));
+    assert!(web_toml.contains("crates/render"));
+    assert!(web_toml.contains("crates/world"));
+    assert!(web_toml.contains("crates/art"));
+    assert!(web_toml.contains("crates/interface"));
+    assert!(web_toml.contains("wasm-bindgen = \"0.2\""));
+
+    let web_lib = fs::read_to_string(web_out.join("src/lib.rs")).unwrap();
+    assert!(!web_lib.contains("::register_all()"));
+    assert!(web_lib.contains("pub fn register_plugins()"));
+
+    // Dotted `pe build.custom` with JSON arguments for `pe` target.
+    let pe_args = json!({
+        "target": "pe",
+        "output": pe_out,
+        "plugins": ["animation", "ocean"]
+    })
+    .to_string();
+    let pe_res = run_pe_ok(&tmp.0, &["build.custom", &pe_args]);
+    assert_eq!(pe_res["ok"], json!(true));
+    assert_eq!(pe_res["target"], json!("pe"));
+    assert_eq!(
+        pe_res["firstPartyPlugins"],
+        json!(["character-animation", "ocean"])
+    );
+    let pe_toml = fs::read_to_string(pe_out.join("Cargo.toml")).unwrap();
+    assert!(pe_toml.contains("crates/engine"));
+    assert!(pe_toml.contains("features = [\"compiler\"]"));
+    assert!(pe_toml.contains("pe-animation = {"));
+    assert!(pe_toml.contains("pe-ocean = {"));
+    assert!(pe_toml.contains("features = [\"author\"]"));
+    assert!(!pe_toml.contains("crates/render"));
+    assert!(!pe_toml.contains("wgpu"));
+
+    // `--all-plugins` includes every target-supported first-party plugin with zero duplicates.
+    let all_out = tmp.0.join("all-web");
+    let all_res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            all_out.to_str().unwrap(),
+            "--all-plugins",
+        ],
+    );
+    assert_eq!(all_res["selectionMode"], json!("all"));
+    let all_plugins: Vec<&str> = all_res["firstPartyPlugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(all_plugins.len(), 11);
+    let atmo_idx = all_plugins.iter().position(|&p| p == "atmosphere").unwrap();
+    let ocean_idx = all_plugins.iter().position(|&p| p == "ocean").unwrap();
+    let vfx_idx = all_plugins.iter().position(|&p| p == "vfx").unwrap();
+    let anim_idx = all_plugins
+        .iter()
+        .position(|&p| p == "character-animation")
+        .unwrap();
+    let cloth_idx = all_plugins.iter().position(|&p| p == "cloth").unwrap();
+    let crowds_idx = all_plugins.iter().position(|&p| p == "crowds").unwrap();
+    assert!(atmo_idx < ocean_idx && ocean_idx < vfx_idx);
+    assert!(anim_idx < cloth_idx && anim_idx < crowds_idx && ocean_idx < crowds_idx);
+}
+
+#[test]
+fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
+    let tmp = TempDir::new("third-party-compile");
+    let ext_crate = tmp.0.join("my_custom_plugin");
+    create_synthetic_sim_plugin(&ext_crate, "my_custom_plugin", "my_custom_plugin");
+
+    let add_spec = format!("my_custom_plugin={}", ext_crate.display());
+
+    // 1. Generate AND offline-compile a custom `desktop` binary with `atmosphere` + third-party `my_custom_plugin`.
+    let desktop_out = tmp.0.join("custom-desktop");
+    let compiled = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "desktop",
+            "--output",
+            desktop_out.to_str().unwrap(),
+            "--plugins",
+            "atmosphere",
+            "--add-plugin",
+            &add_spec,
+            "--compile",
+            "--offline",
+        ],
+    );
+    assert_eq!(compiled["ok"], json!(true));
+    assert_eq!(compiled["compiled"], json!(true));
+    assert_eq!(compiled["firstPartyPlugins"], json!(["atmosphere"]));
+    assert_eq!(compiled["thirdPartyPlugins"], json!(["my_custom_plugin"]));
+    assert_eq!(compiled["build"]["offline"], json!(true));
+    assert_eq!(compiled["build"]["profile"], json!("dev"));
+
+    let artifact_path = PathBuf::from(compiled["build"]["artifact"].as_str().unwrap());
+    let artifact_bytes = compiled["build"]["artifactBytes"].as_u64().unwrap();
+    assert!(
+        artifact_path.is_file(),
+        "compiled desktop binary missing at {}",
+        artifact_path.display()
+    );
+    assert!(artifact_bytes > 0, "compiled binary must be non-empty");
+
+    // Execute the freshly compiled custom desktop binary and verify it registers
+    // ONLY `atmosphere` + `my_custom_plugin` (and zero unused first-party plugins!).
+    let bin_out = Command::new(&artifact_path).output().unwrap();
+    assert!(
+        bin_out.status.success(),
+        "compiled custom desktop binary failed: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let runtime_info: Value = serde_json::from_slice(&bin_out.stdout).unwrap();
+    assert_eq!(runtime_info["target"], json!("desktop"));
+    assert_eq!(runtime_info["ready"], json!(true));
+    let sim_ids: Vec<&str> = runtime_info["simPlugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        sim_ids.contains(&"atmosphere") && sim_ids.contains(&"my_custom_plugin"),
+        "expected atmosphere + my_custom_plugin in simPlugins, got {sim_ids:?}"
+    );
+    assert!(
+        !sim_ids.contains(&"ocean") && !sim_ids.contains(&"vfx"),
+        "unused plugins leaked into custom target: {sim_ids:?}"
+    );
+    let render_ids: Vec<&str> = runtime_info["renderPlugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(render_ids, vec!["atmosphere"]);
+
+    // 2. Generate a custom `web` crate with `--no-plugins` + `my_custom_plugin` and verify
+    //    it passes `cargo check --offline --target wasm32-unknown-unknown` cleanly!
+    let web_out = tmp.0.join("custom-web-ext");
+    let web_res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            web_out.to_str().unwrap(),
+            "--no-plugins",
+            "--add-plugin",
+            &add_spec,
+        ],
+    );
+    assert_eq!(web_res["ok"], json!(true));
+    assert_eq!(web_res["firstPartyPlugins"], json!([]));
+    assert_eq!(web_res["thirdPartyPlugins"], json!(["my_custom_plugin"]));
+
+    let mut check_web = Command::new("cargo");
+    check_web
+        .current_dir(&web_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["check", "--offline", "--target", "wasm32-unknown-unknown"]);
+    let web_check_out = check_web.output().unwrap();
+    assert!(
+        web_check_out.status.success(),
+        "offline wasm32 cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&web_check_out.stdout),
+        String::from_utf8_lossy(&web_check_out.stderr)
+    );
+
+    // 3. Generate a custom `pe` crate with `ocean` + `my_custom_plugin` and verify
+    //    it passes `cargo check --offline` cleanly with zero `render`/`wgpu` deps!
+    let pe_out = tmp.0.join("custom-pe-ext");
+    run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "pe",
+            "--output",
+            pe_out.to_str().unwrap(),
+            "--plugins",
+            "ocean",
+            "--add-plugin",
+            &add_spec,
+        ],
+    );
+    let mut check_pe = Command::new("cargo");
+    check_pe
+        .current_dir(&pe_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["check", "--offline"]);
+    let pe_check_out = check_pe.output().unwrap();
+    assert!(
+        pe_check_out.status.success(),
+        "offline pe cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pe_check_out.stdout),
+        String::from_utf8_lossy(&pe_check_out.stderr)
+    );
+}
+
+#[test]
+fn validation_errors_and_force_overwrite_behavior() {
+    let tmp = TempDir::new("errors");
+    let valid_ext = tmp.0.join("valid_ext");
+    create_synthetic_sim_plugin(&valid_ext, "valid_ext", "valid_ext");
+
+    // 1. Invalid plugin ID rejected.
+    let out1 = tmp.0.join("err-invalid-id");
+    let err = run_pe_err(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            out1.to_str().unwrap(),
+            "--plugins",
+            "ocean,does-not-exist",
+        ],
+    );
+    assert!(
+        err.to_string().contains("unknown plugin ID"),
+        "expected unknown plugin ID error, got {err}"
+    );
+
+    // 2. Duplicate third-party crate rejected.
+    let out2 = tmp.0.join("err-dup");
+    let spec = format!("valid_ext={}", valid_ext.display());
+    let err = run_pe_err(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            out2.to_str().unwrap(),
+            "--no-plugins",
+            "--add-plugin",
+            &spec,
+            "--add-plugin",
+            &spec,
+        ],
+    );
+    assert!(
+        err.to_string().contains("duplicate"),
+        "expected duplicate crate error, got {err}"
+    );
+
+    // 3. Missing Cargo.toml in external plugin directory rejected.
+    let missing_manifest_dir = tmp.0.join("no_cargo_toml");
+    fs::create_dir_all(&missing_manifest_dir).unwrap();
+    let bad_spec = format!("missing_ext={}", missing_manifest_dir.display());
+    let out3 = tmp.0.join("err-missing-toml");
+    let err = run_pe_err(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            out3.to_str().unwrap(),
+            "--no-plugins",
+            "--add-plugin",
+            &bad_spec,
+        ],
+    );
+    assert!(
+        err.to_string().contains("Cargo.toml"),
+        "expected missing Cargo.toml error, got {err}"
+    );
+
+    // 4. Path traversal in --add-plugin rejected.
+    let traversal_spec = format!("bad_ext={}/../valid_ext", missing_manifest_dir.display());
+    let out4 = tmp.0.join("err-traversal");
+    let err = run_pe_err(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            out4.to_str().unwrap(),
+            "--no-plugins",
+            "--add-plugin",
+            &traversal_spec,
+        ],
+    );
+    assert!(
+        err.to_string().contains("path traversal"),
+        "expected path traversal error, got {err}"
+    );
+
+    // 5. Non-empty output directory refused without --force, succeeds with --force,
+    //    and cleans stale entry point when switching targets.
+    let occupied = tmp.0.join("occupied");
+    fs::create_dir_all(&occupied).unwrap();
+    fs::write(occupied.join("sentinel.txt"), "keep").unwrap();
+
+    let err = run_pe_err(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            occupied.to_str().unwrap(),
+            "--no-plugins",
+        ],
+    );
+    assert!(
+        err.to_string().contains("--force"),
+        "expected --force guidance, got {err}"
+    );
+    assert!(!occupied.join("Cargo.toml").exists());
+
+    // Now pass --force: succeeds and writes src/lib.rs.
+    let forced_web = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            occupied.to_str().unwrap(),
+            "--no-plugins",
+            "--force",
+        ],
+    );
+    assert_eq!(forced_web["ok"], json!(true));
+    assert!(occupied.join("src/lib.rs").is_file());
+    assert!(!occupied.join("src/main.rs").exists());
+
+    // Switch target to desktop with --force: replaces src/lib.rs with src/main.rs cleanly.
+    let forced_desktop = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "desktop",
+            "--output",
+            occupied.to_str().unwrap(),
+            "--no-plugins",
+            "--force",
+        ],
+    );
+    assert_eq!(forced_desktop["ok"], json!(true));
+    assert!(occupied.join("src/main.rs").is_file());
+    assert!(!occupied.join("src/lib.rs").exists());
+}

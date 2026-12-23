@@ -600,6 +600,8 @@ fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
         "vehicles",
         "destruction",
         "crowds",
+        "network",
+        "cinema",
     ] {
         newest_source_in(home, &home.join("plugins").join(plugin), &mut all_newest);
     }

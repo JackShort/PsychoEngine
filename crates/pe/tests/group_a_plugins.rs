@@ -137,6 +137,15 @@ fn pe_api_registers_all_eleven_plugins_without_command_collisions() {
         "crowds.describe",
         "crowds.configure",
         "crowds.clear",
+        "network.open",
+        "network.services",
+        "network.listen",
+        "network.standby",
+        "sequence.create",
+        "film.direct",
+        "film.plan",
+        "film.render",
+        "view.arm",
     ];
     for op in required_ops {
         assert!(
@@ -144,6 +153,32 @@ fn pe_api_registers_all_eleven_plugins_without_command_collisions() {
             "pe api missing compiled plugin command {op}"
         );
     }
+
+    // Search surfaces compiled pe-cinema and pe-network commands end-to-end.
+    for (query, want) in [
+        ("timeline", "sequence.create"),
+        ("projected prediction", "network.open"),
+    ] {
+        let res = call(&tmp.0, None, "search", Some(json!({"query": query, "limit": 20})));
+        let names: Vec<&str> = res["matches"]
+            .as_array()
+            .expect("matches array")
+            .iter()
+            .filter_map(|m| m["name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&want),
+            "pe search {query:?} missing {want:?}; got {names:?}"
+        );
+    }
+
+    // Cinema schema & example enrichments propagate through pe describe.
+    let film_direct = call(&tmp.0, None, "describe", Some(json!({"name": "film.direct"})));
+    assert_eq!(
+        film_direct["inputSchema"]["properties"]["pluginHistory"]["enum"],
+        json!(["ticks"])
+    );
+    assert_eq!(film_direct["examples"][0]["action"], json!("still"));
 
     // Every plugin's sessionless `.describe` runs natively via Rust without Wasm.
     for op in [

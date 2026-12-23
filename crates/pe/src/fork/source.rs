@@ -80,6 +80,8 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "plugins/vehicles",
         "plugins/destruction",
         "plugins/crowds",
+        "plugins/network",
+        "plugins/cinema",
         "assets/favicons/icon-512.png",
         "scripts",
         "tools/forks",

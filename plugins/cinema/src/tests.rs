@@ -1,0 +1,261 @@
+use super::*;
+
+fn sequence() -> Sequence {
+    serde_json::from_value(json!({"version":1,"fps":[30000,1001],"sensorMm":36,
+        "shots":[{"id":"a","range":[0,10],"camera":"camera"},
+                 {"id":"b","range":[10,18],"camera":"camera"}]}))
+    .unwrap()
+}
+#[test]
+fn rational_boundaries_never_accumulate_audio_rounding() {
+    let mut seq = sequence();
+    let mut total = 0;
+    for i in 0..18_000 {
+        let width = seq.sample(i + 1) - seq.sample(i);
+        assert!([1601, 1602].contains(&width));
+        total += width;
+    }
+    assert_eq!(total, 28_828_800);
+    assert_eq!(total, seq.sample(18_000));
+    assert_eq!(
+        seq.sample(163) - seq.sample(117),
+        seq.sample(163) - seq.sample(118) + seq.sample(118) - seq.sample(117)
+    );
+    seq.fps = [24000, 1001];
+    assert_eq!(seq.sample(4), 8008);
+    seq.fps = [24, 1];
+    assert_eq!(seq.sample(576), 1_152_000);
+    assert_eq!(sheet::timecode(364, seq.fps), "00:00:15:04");
+}
+#[test]
+fn cuts_half_open_and_explicit_dissolve_weights() {
+    let p = project::template("blank").unwrap();
+    let mut seq = sequence();
+    seq.validate(&p).unwrap();
+    assert_eq!(seq.views(9)[0].0.id, "a");
+    assert_eq!(seq.views(10)[0].0.id, "b");
+    assert!(seq.views(18).is_empty());
+    seq.shots[1].range[0] = 8;
+    assert!(seq.validate(&p).is_err());
+    seq.shots[1].dissolve = 2;
+    seq.validate(&p).unwrap();
+    assert_eq!(
+        seq.views(8).iter().map(|v| v.1).collect::<Vec<_>>(),
+        [0.75, 0.25]
+    );
+    assert_eq!(
+        seq.views(9).iter().map(|v| v.1).collect::<Vec<_>>(),
+        [0.25, 0.75]
+    );
+    seq.shots[1].speed = 0.;
+    assert!(seq.validate(&p).is_err());
+    seq.shots[1].mute_events = true;
+    seq.validate(&p).unwrap();
+    assert_eq!(seq.shots[1].time(&seq, 9.), seq.shots[1].time(&seq, 15.));
+}
+#[test]
+fn cubic_deltas_keys_and_shortest_rotations() {
+    let track: timeline::Track = serde_json::from_value(json!({"interpolation":"cubic","keys":[
+        {"frame":0,"value":1,"outTangent":1},{"frame":4,"value":5,"inTangent":1}],
+        "additive":[{"weight":0.25,"keys":[{"frame":0,"value":4}]}]}))
+    .unwrap();
+    assert_eq!(track.value(-1.).x, 2.);
+    assert_eq!(track.value(1.).x, 3.);
+    assert_eq!(track.value(4.).x, 6.);
+    let spin: timeline::Track = serde_json::from_value(json!({"keys":[
+        {"frame":0,"value":[0,0,0,1]},{"frame":4,"value":[0,0,0,-1]}]}))
+    .unwrap();
+    assert_eq!(spin.value(2.).w.abs(), 1.);
+}
+#[test]
+fn preview_sampling_preserves_order_without_mixing_holes() {
+    let seq = sequence();
+    let a = json!({"frames":[15,8,15,13],"width":320,"height":180});
+    let s = Settings::new(&a, &seq, true).unwrap();
+    assert_eq!(s.frames, [8, 13, 15]);
+    assert_eq!(s.selection, [15, 8, 15, 13]);
+    assert!(!s.has("wav"));
+    let mut a = a;
+    a["outputs"] = json!(["png", "wav"]);
+    assert!(Settings::new(&a, &seq, false).is_err());
+    let (_, frames) = plan::select(&seq, &json!({"shot":"b","stride":3}), true).unwrap();
+    assert_eq!(frames, [10, 13, 16]);
+    assert!(plan::select(&seq, &json!({"stride":0}), true).is_err());
+    assert!(plan::select(&seq, &json!({"range":[5,2]}), true).is_err());
+}
+#[test]
+fn pcm_and_display_encodings_are_readable() {
+    let wave = media::wav(&[[0., -1.], [1., 0.5]]).unwrap();
+    media::validate_wav(&wave, 2).unwrap();
+    assert_eq!(wave.len(), 52);
+    assert_eq!(&wave[44..], &[0, 0, 0, 128, 255, 127, 0, 64]);
+    assert!(media::validate_wav(&wave, 3).is_err());
+    assert!(media::validate_wav(&wave[..40], 2).is_err());
+    let look = media::Look::from_sample(&json!({"views":[{"weight":1,"camera":{"exposure":1}}]})).unwrap();
+    let png = media::display(8, 4, &[[0.2, 0.1, 0.05, 1.]; 32], look, None).unwrap();
+    let image = engine::image::Image::decode(&png).unwrap();
+    assert_eq!((image.w, image.h), (8, 4));
+    assert!(image.pixels.iter().all(|p| p[0] > p[1] && p[1] > p[2]));
+}
+#[test]
+fn settings_validate_structure_and_allow_high_end_mastering() {
+    let seq = sequence();
+    for args in [
+        json!({"width":32}),
+        json!({"width":65}),
+        json!({"tileSize":0}),
+        json!({"spatial":0}),
+        json!({"temporal":0}),
+        json!({"passes":["depth","depth"]}),
+        json!({"contactSheet":{"columns":0}}),
+        json!({"contactSheet":{"overlays":["unknown"]}}),
+        json!({"shadows":3000}),
+    ] {
+        assert!(Settings::new(&args, &seq, false).is_err(), "{args}");
+    }
+    for args in [
+        json!({"width":4096,"height":2304}),
+        json!({"spatial":32,"temporal":32}),
+        json!({"contactSheet":{"columns":9}}),
+        json!({"shadows":8192}),
+    ] {
+        assert!(Settings::new(&args, &seq, false).is_ok(), "{args}");
+    }
+}
+fn ramp(rate: Value, muted: bool) -> Sequence {
+    serde_json::from_value(json!({"version":1,"fps":[24,1],"shots":[
+        {"id":"ramp","camera":"camera","range":[0,8],"muteEvents":muted,"tracks":{"speed":rate}}
+    ]}))
+    .unwrap()
+}
+#[test]
+fn shutter_times_and_pcm_share_one_inverse_rate_map() {
+    let p = project::template("blank").unwrap();
+    let seq = ramp(
+        json!({"keys":[{"frame":0,"value":0.5},{"frame":8,"value":1.5}]}),
+        false,
+    );
+    seq.validate(&p).unwrap();
+    let s = &seq.shots[0];
+    assert_eq!(seq.take_end(), 20);
+    for i in 0..=512 {
+        let x = i as f64 / 64.;
+        let t = s.time(&seq, x);
+        assert!((t - seq.ticks(0.5 * x + x * x / 16.)).abs() < 1e-12);
+        assert!((s.event_time(&seq, t) - seq.ticks(x)).abs() < 1e-11);
+    }
+    let layered = ramp(
+        json!({"interpolation":"cubic","keys":[
+        {"frame":0,"value":1.0,"outTangent":0.2},{"frame":8,"value":1.6,"inTangent":-0.25}],
+        "additive":[{"weight":0.7,"keys":[{"frame":0,"value":0.0},{"frame":3,"value":0.5},
+        {"frame":4,"value":1.2,"interpolation":"hold"},{"frame":6,"value":-0.3}]}]}),
+        false,
+    );
+    layered.validate(&p).unwrap();
+    let s = &layered.shots[0];
+    for i in 0..256 {
+        let frame = (i as f64 + 0.5) / 32.;
+        let h = 0.00001;
+        let velocity =
+            (s.time(&layered, frame + h) - s.time(&layered, frame - h)) / layered.ticks(2. * h);
+        assert!((velocity - s.number("speed", frame, 0.)).abs() < 1e-7);
+        assert!(
+            (s.event_time(&layered, s.time(&layered, frame)) - layered.ticks(frame)).abs() < 1e-10
+        );
+    }
+}
+#[test]
+fn reversal_coverage_includes_interior_extrema() {
+    let p = project::template("blank").unwrap();
+    let rate = json!({"keys":[{"frame":0,"value":1.0},{"frame":8,"value":-1.0}]});
+    assert!(ramp(rate.clone(), false).validate(&p).is_err());
+    let seq = ramp(rate, true);
+    seq.validate(&p).unwrap();
+    assert_eq!(seq.take_end(), 5);
+    assert_eq!(seq.shots[0].time(&seq, 8.), 0.);
+    let under = ramp(
+        json!({"keys":[{"frame":0,"value":-1.0},{"frame":8,"value":1.0}]}),
+        true,
+    );
+    assert!(under.validate(&p).is_err());
+    let fast = ramp(
+        json!({"interpolation":"cubic","keys":[{"frame":0,"value":1.0,"outTangent":7.},
+        {"frame":8,"value":1.0,"inTangent":-7.}]}),
+        true,
+    );
+    assert!(fast.validate(&p).is_err());
+}
+#[test]
+fn grade_layers_dissolve_in_linear_display_space() {
+    use world::grading::{Grade,srgb};
+    let p = project::template("blank").unwrap();
+    let mut seq = sequence();
+    let shot = &mut seq.shots[0];
+    shot.grade = Some(Grade::default());
+    shot.tracks.insert("grade.whiteBalance".into(),
+        serde_json::from_value(json!([1,0.75,0.95])).unwrap());
+    shot.tracks.insert("grade.stops".into(),
+        serde_json::from_value(json!({"keys":[{"frame":0,"value":-1},{"frame":9,"value":1}]})).unwrap());
+    seq.validate(&p).unwrap();
+    seq.shots[0].tracks.insert("grade.gamma".into(),
+        serde_json::from_value(json!([1,1,1])).unwrap());
+    assert!(seq.validate(&p).is_err());
+    let shot = |gain, weight|json!({"weight":weight,"camera":{"exposure":1,
+            "grade":{"curve":"linear","gain":gain,"vignette":0,"sharpen":0,"bloom":0,"grain":0}}});
+    let look = media::Look::from_sample(&json!({"views":[
+        shot([1,0,0],0.75),shot([0,1,1],0.25)]})).unwrap();
+    let png = media::display(16,8,&[[0.5,0.5,0.5,1.];128], look, None).unwrap();
+    let image=engine::image::Image::decode(&png).unwrap();
+    let channel=|x| (srgb(x)*255.).round() as u8;
+    let expected=[channel(0.375),channel(0.125),channel(0.125)];
+    assert!(image.pixels.iter().all(|p|p[..3]==expected));
+    assert!(media::Look::from_sample(&json!({"views":[shot([1,0,0],0.25)]})).is_err());
+}
+#[test]
+fn shot_param_tracks_validate_and_match_realtime_sequence() {
+    let mut p = project::template("blank").unwrap();
+    p.game.play.as_mut().unwrap().params.insert(
+        "fuse.progress".into(),
+        serde_json::from_value(json!({"type":"number","default":0.0,"min":0.0,"max":1.0,"slot":0})).unwrap(),
+    );
+    let raw = json!({
+        "version": 1,
+        "title": "Shared Shot",
+        "fps": [24, 1],
+        "sensorMm": 36,
+        "aspect": [16, 9],
+        "shots": [{
+            "id": "hold",
+            "range": [0, 24],
+            "startTick": 0,
+            "speed": 0,
+            "muteEvents": true,
+            "tracks": {
+                "eye": {"interpolation":"linear","keys":[{"frame":0,"value":[0,2,6]},{"frame":24,"value":[6,2,6]}]},
+                "target": [0, 1, 0],
+                "focalMm": 35
+            },
+            "params": {
+                "fuse.progress": {"interpolation":"linear","keys":[{"frame":0,"value":0.0},{"frame":24,"value":1.0}]}
+            }
+        }]
+    });
+    let seq: timeline::Sequence = serde_json::from_value(raw.clone()).unwrap();
+    seq.validate(&p).unwrap();
+
+    // Same authored JSON loads and matches in world::sequence::SequencePlayer!
+    let rt_seq: world::sequence::Sequence = serde_json::from_value(raw).unwrap();
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    let rt_player = world::sequence::SequencePlayer::load(&p, rt_seq).unwrap();
+    let rt_sample = rt_player.evaluate(&p, &run, 12.0).unwrap();
+
+    let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+    let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+    let film_sample = director.describe(12).unwrap();
+    let film_cam = &film_sample["views"][0]["camera"];
+    assert!((film_cam["eye"][0].as_f64().unwrap() - f64::from(rt_sample.camera.eye[0])).abs() < 1e-4);
+    assert!((film_cam["fov"].as_f64().unwrap() - f64::from(rt_sample.camera.fov)).abs() < 1e-3);
+    assert!((film_cam["params"]["fuse.progress"].as_f64().unwrap() - 0.5).abs() < 1e-5);
+    assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
+}

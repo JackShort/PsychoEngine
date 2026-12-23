@@ -18,7 +18,7 @@ fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
     serde_json::from_reader(std::io::BufReader::new(file))
         .with_context(||format!("parse {}",path.display()))
 }
-pub(crate) fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
+pub fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
     let path=local(root,"world.json")?;
     ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid world file");
     scene_data(&path)

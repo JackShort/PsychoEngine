@@ -3,6 +3,7 @@ use engine::{desktop,error::{self,Args},jobs,mcp::Bridge,pack,project,registry::
 use serde_json::{Value,json};
 use std::{fs,io::{self,Write},path::{Path,PathBuf},env};
 
+mod custom_build;
 mod fork;
 mod installation;
 
@@ -41,6 +42,7 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe proxy --bind ADDR --coordinator  Run a Layer 2 edge replication WebSocket proxy
   pe fab.accept --session ID          Record a human's Fab decision locally
   pe fork <init|status|build|verify|compare|pin|rollback|run> --path DIR
+  pe build --custom [project] --target <web|desktop|pe> --output DIR [--plugins IDS] [--add-plugin CRATE=PATH] [--compile] [--release]
   pe api                                Export the command schemas and script declarations
   pe doctor                             Verify the active runtime and report missing dependencies
   pe version                            Report SDK and API versions
@@ -101,26 +103,30 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     }
     if raw.first().is_some_and(|x|x=="__network"){
         ensure!(raw.len()==1,"invalid network worker");
-        engine::network::serve()?;return Ok(None)
+        pe_network::serve()?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="relay"){
-        engine::network::run_relay_cli(&raw[1..])?;return Ok(None)
+        pe_network::run_relay_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="host"){
         *op="host".to_owned();
-        engine::network::run_host_cli(&raw[1..])?;return Ok(None)
+        pe_network::run_host_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="mesh"){
         *op="mesh".to_owned();
-        engine::network::run_mesh_cli(&raw[1..])?;return Ok(None)
+        pe_network::run_mesh_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="proxy"){
         *op="proxy".to_owned();
-        engine::network::run_proxy_cli(&raw[1..])?;return Ok(None)
+        pe_network::run_proxy_cli(&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");
         jobs::worker(Path::new(&raw[1]),&raw[2],&raw[3],&raw[4],&raw[5])?;return Ok(None)
+    }
+    if custom_build::is_invocation(&raw){
+        *op="build.custom".to_owned();
+        return custom_build::execute_cli(&raw,pretty);
     }
     let mut client=Client{service:Service::local(),socket:env::var_os("ENGINE_SOCKET").map(PathBuf::from)};
     let parsed=match registry::parse_cli(raw,op,pretty)?{
@@ -308,6 +314,8 @@ fn register_plugins(){
     pe_vehicles::register_all();
     pe_destruction::register_all();
     pe_crowds::register_all();
+    pe_network::register_all();
+    pe_cinema::register_all();
 }
 
 fn main(){

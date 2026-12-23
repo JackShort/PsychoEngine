@@ -148,8 +148,8 @@ fn assert_structured_error(op: &str, err: &anyhow::Error) -> Value {
 #[test]
 fn registry_metadata_hygiene_and_uniqueness() {
     assert!(
-        registry::COMMANDS.len() > 200,
-        "expected full command registry, got {}",
+        registry::COMMANDS.len() > 150,
+        "expected full core command registry, got {}",
         registry::COMMANDS.len()
     );
 

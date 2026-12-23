@@ -3,7 +3,35 @@ use crate::{assets,desktop,error::{self,Args},pack,project,store::{self,Db,Sessi
 use anyhow::{Context,Result,ensure};
 use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
-use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::mpsc,collections::BTreeMap};
+use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::{Arc,OnceLock,RwLock,mpsc},collections::BTreeMap};
+
+/// Optional background film-job handler registered by the compiled `pe-cinema` plugin.
+pub trait FilmJobHandler: Send + Sync + 'static {
+    fn lookup(&self, db: &Db, s: &Session, id: &str) -> Result<Value>;
+    fn run_detailed(
+        &self,
+        db: &Db,
+        s: &Session,
+        id: &str,
+        delivery: &Value,
+        report: &mut dyn FnMut(&Value) -> Result<()>,
+    ) -> Result<Value>;
+}
+
+fn film_handler_store() -> &'static RwLock<Option<Arc<dyn FilmJobHandler>>> {
+    static HANDLER: OnceLock<RwLock<Option<Arc<dyn FilmJobHandler>>>> = OnceLock::new();
+    HANDLER.get_or_init(|| RwLock::new(None))
+}
+
+/// Register the compiled `pe-cinema` background job handler (idempotent).
+pub fn register_film_handler<H: FilmJobHandler>(handler: H) {
+    let mut slot = film_handler_store().write().expect("film job handler lock");
+    *slot = Some(Arc::new(handler));
+}
+
+fn film_handler() -> Option<Arc<dyn FilmJobHandler>> {
+    film_handler_store().read().expect("film job handler lock").clone()
+}
 
 const LEASE:i64=9;
 
@@ -55,11 +83,11 @@ fn plan(db:&Db,rev:&str)->Result<Value>{
 }
 // Preflight offers a read-only snapshot of these same admission checks.
 // Only the transaction in queue reserves a slot.
-pub(crate) fn queue_full(sql:&rusqlite::Connection,s:&Session)->Result<bool>{
+pub fn queue_full(sql:&rusqlite::Connection,s:&Session)->Result<bool>{
     let count:i64=sql.query_row("select count(*) from jobs j join sessions s on s.id=j.session where s.actor=? and j.state in ('queued','running') and j.updated>?",params![s.actor,now()-LEASE],|r|r.get(0))?;
     Ok(count>=2)
 }
-pub(crate) fn film_busy(sql:&rusqlite::Connection,plan:&str)->Result<bool>{
+pub fn film_busy(sql:&rusqlite::Connection,plan:&str)->Result<bool>{
     let busy:bool=sql.query_row("select exists(select 1 from jobs where operation in ('film.render','film.resume') and state in ('queued','running') and json_extract(args,'$.plan')=?)",[plan],|r|r.get(0))?;
     Ok(busy)
 }
@@ -68,7 +96,11 @@ fn queue(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let movie=op.starts_with("film.");
     let inputs=if movie{
         let id=a.text("plan")?;
-        let meta=crate::cinema::lookup(db,s,id)?;
+        let meta=if let Some(handler)=film_handler(){
+            handler.lookup(db,s,id)?
+        }else{
+            anyhow::bail!("film rendering requires the pe-cinema plugin")
+        };
         ensure!(meta.text("plan")?==id,"film plan identifier mismatch");
         json!({"plan":id,"revision":meta.text("revision")?,"build":meta.text("build")?,"fingerprint":meta.text("fingerprint")?,"delivery":a["delivery"]})
     }else{
@@ -249,7 +281,8 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
             ensure!(active,"render cancelled or superseded");Ok(())
         };
         let result=if capture{crate::preview::background(db,s,&plan["request"],&mut report)?}
-            else{crate::cinema::run_detailed(db,s,plan.text("plan")?,&plan["delivery"],report)?};
+            else if let Some(handler)=film_handler(){handler.run_detailed(db,s,plan.text("plan")?,&plan["delivery"],&mut report)?}
+            else{anyhow::bail!("film rendering requires the pe-cinema plugin")};
         let tx=transaction(&db.sql)?;
         store::check_active(&tx,s)?;
         let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",

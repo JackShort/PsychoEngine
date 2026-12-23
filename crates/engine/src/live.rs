@@ -523,8 +523,8 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
             for chunk in raw.chunks_exact(4) {
                 floats.push(f32::from_le_bytes(chunk.try_into().unwrap()));
             }
-            let wav_bytes = crate::cinema::resample_stereo_wav(&floats, rate, audio_samples)?;
-            crate::cinema::validate_wav(&wav_bytes, audio_samples)?;
+            let wav_bytes = crate::clip::resample_stereo_wav(&floats, rate, audio_samples)?;
+            crate::clip::validate_wav(&wav_bytes, audio_samples)?;
             fs::write(scratch.0.join("mix.wav"), &wav_bytes)?;
             let audio_meta = json!({
                 "source": "live Web Audio game mix",
@@ -561,9 +561,9 @@ fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> 
     ensure!(enc_w >= 64 && enc_h >= 64, "live frame too small to encode");
     let clip_file = format!("delivery.{}", clip.format);
     let clip_dest = scratch.0.join(&clip_file);
-    let mut encoding = crate::cinema::encode_clip(
+    let mut encoding = crate::clip::encode_clip(
         db,
-        &crate::cinema::ClipSpec {
+        &crate::clip::ClipSpec {
             input_dir: &scratch.0,
             format: clip.format,
             adapter: None,

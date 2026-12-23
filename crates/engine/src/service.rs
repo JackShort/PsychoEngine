@@ -6,6 +6,7 @@ use serde_json::{Value,json};
 use std::{fs,path::{Path,PathBuf},sync::Arc};
 use world::Project;
 pub const GRANTS:&[&str]=&["read","stage","commit","execute","acquire","native"];
+pub const MAX_NETWORK_SEATS:usize=64;
 #[derive(Clone)]
 pub struct Service{
     pub actor:String,
@@ -148,7 +149,7 @@ impl Service{
             }
             "capabilities"=>return Ok(json!({"actor":self.actor,"grants":self.allowed,"schema":&*registry::DIGEST,"version":crate::VERSION,
                 "protocol":world::ENGINE_API,"commands":registry::all_commands().len(),"language":"Psychoscript 0.10.0","targets":["webgpu","headless"],
-                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":crate::network::MAX_SEATS},
+                "limits":{"callsPerProgram":128,"programHeapMiB":64,"authoring":program::profiles(),"ticks":world::MAX_TICKS,"scriptedTicks":world::MAX_PLAY_TICKS,"networkSeats":MAX_NETWORK_SEATS},
                 "externalAcquisition":self.allowed.iter().any(|c|c=="acquire"),"publishing":false})),
             "sdk.types"=>return Ok(json!({"schema":&*registry::DIGEST,"declarations":registry::types()})),
             "schema.describe"=>{
@@ -209,9 +210,6 @@ impl Service{
             "fab.policy"=>Ok(crate::fab::policy(&db.root,&s.actor)),
             "fab.sources"|"fab.contents"=>crate::fab::inventory(&db.root,op,&a),
             "fab.files"|"fab.acquire"=>crate::fab::dispatch(&db,&s,op,&a),
-            _ if op.starts_with("network.")=>crate::network::dispatch(&db,&s,op,&a),
-            "film.render"|"film.resume"=>crate::jobs::dispatch(&db,&s,op,&a),
-            _ if op.starts_with("sequence.")||op.starts_with("film.")=>crate::cinema::dispatch(&db,&s,op,&a),
             "branch.fork"=>db.fork(&s,&a),
             "branch.list"=>db.branches(),
             "revision.list"=>db.history(&s,&a),
@@ -255,7 +253,6 @@ impl Service{
                 })
             },
             _ if op.starts_with("job.")||op.starts_with("build.")||op=="export.web"||op=="export.native"||op=="publish.plan"=>crate::jobs::dispatch(&db,&s,op,&a),
-            "view.arm"=>crate::cinema::camera_arm(&db,&a),
             _ if cmd.effect=="test"||matches!(op,"artifact.list"|"artifact.read"|"evidence.pin"|"view.compare"|"view.records"|"view.buffer"|"material.measure"|"profile.compare")=>crate::evidence::dispatch(&db,&s,op,&a),
             _=>{
                 let rev=a.opt("revision").unwrap_or(&s.head);

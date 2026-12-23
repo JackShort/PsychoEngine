@@ -231,7 +231,7 @@ pub fn manage(action: &str) -> Result<Value> {
     }
     Ok(runtime.report)
 }
-pub(crate) fn command() -> Result<Command> {
+pub fn command() -> Result<Command> {
     Ok(Runtime::load(Action::Launch)?.command())
 }
 

@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Mode {
+pub enum Mode {
     /// In the picture, as the player shows it.
     Composite,
     /// Beside a clean picture, with alpha.
@@ -15,7 +15,7 @@ pub(crate) enum Mode {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(crate) struct Interface {
+pub struct Interface {
     pub mode: Mode,
     /// What `ui.game.phase` reports.
     #[serde(default = "playing")]
@@ -37,7 +37,7 @@ const VIEWPORT: [&str; 8] =
     ["scale", "textScale", "safeArea", "theme", "locale", "variables", "contrast", "reducedMotion"];
 
 /// Read the `interface` option of a capture or film of `[width, height]`.
-pub(crate) fn parse(raw: Option<&Value>, [width, height]: [u32; 2]) -> Result<Option<Interface>> {
+pub fn parse(raw: Option<&Value>, [width, height]: [u32; 2]) -> Result<Option<Interface>> {
     let given = match raw {
         None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
         Some(Value::Bool(true)) => json!({"mode":"composite"}),
@@ -70,7 +70,7 @@ pub(crate) fn parse(raw: Option<&Value>, [width, height]: [u32; 2]) -> Result<Op
 
 /// A PNG of a layer whose colour is multiplied by its alpha, both 0 to 255.
 /// PNG stores colour undivided, in 16 bits here so nothing is lost.
-pub(crate) fn png(width: u32, height: u32, layer: impl Iterator<Item = [u8; 4]>) -> Result<Vec<u8>> {
+pub fn png(width: u32, height: u32, layer: impl Iterator<Item = [u8; 4]>) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity((width * height * 8) as usize);
     for [r, g, b, a] in layer {
         for c in [r, g, b] {
@@ -90,7 +90,7 @@ pub(crate) fn png(width: u32, height: u32, layer: impl Iterator<Item = [u8; 4]>)
 }
 
 /// Lay such a PNG over the encoded RGB pixels of a picture of the same size.
-pub(crate) fn blend(rgb: &mut [u8], layer: &[u8]) -> Result<()> {
+pub fn blend(rgb: &mut [u8], layer: &[u8]) -> Result<()> {
     let mut reader = png::Decoder::new(std::io::Cursor::new(layer)).read_info()?;
     let mut data = vec![0; reader.output_buffer_size().context("oversized interface layer")?];
     let info = reader.next_frame(&mut data)?;

@@ -1,4 +1,4 @@
-use engine::network::mesh::soak::{SoakConfig, run_multi_process_soak};
+use pe_network::mesh::soak::{SoakConfig, run_multi_process_soak};
 use std::path::PathBuf;
 
 #[test]
