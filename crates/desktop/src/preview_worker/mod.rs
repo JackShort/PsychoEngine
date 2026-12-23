@@ -340,10 +340,27 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
 
     #[cfg(unix)]
-    fn connect_local(dir: &Path) -> std::os::unix::net::UnixStream {
+    type Client = std::os::unix::net::UnixStream;
+    /// Reads block, and end with the worker's side of the pipe.
+    #[cfg(windows)]
+    type Client = fs::File;
+
+    #[cfg(unix)]
+    fn try_connect(dir: &Path) -> std::io::Result<Client> {
+        let client = Client::connect(dir.join("gpu"))?;
+        client.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(client)
+    }
+    #[cfg(windows)]
+    fn try_connect(dir: &Path) -> std::io::Result<Client> {
+        let id = fs::read_to_string(dir.join("gpu"))?;
+        fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\psychoengine-{id}"))
+    }
+
+    fn connect_local(dir: &Path) -> Client {
         let start = Instant::now();
         loop {
-            if let Ok(s) = std::os::unix::net::UnixStream::connect(dir.join("gpu")) {
+            if let Ok(s) = try_connect(dir) {
                 return s;
             }
             assert!(
@@ -354,9 +371,51 @@ mod tests {
         }
     }
 
+    /// The folder that `browser::ipc::directory` in the engine uses.
+    fn temp() -> PathBuf {
+        if cfg!(unix) { "/tmp".into() } else { std::env::temp_dir() }
+    }
+
+    /// Only this user may open the endpoint.
     #[cfg(unix)]
+    fn assert_private(dir: &Path, _: &Client) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("gpu")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    #[cfg(windows)]
+    fn assert_private(_: &Path, client: &Client) {
+        use std::{os::windows::io::AsRawHandle, ptr};
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
+                    SE_KERNEL_OBJECT,
+                },
+                DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+            },
+        };
+        let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let (mut descriptor, mut raw, mut length) = (ptr::null_mut(), ptr::null_mut::<u16>(), 0);
+        // SAFETY: both results are allocated by the system and freed once, after the copy.
+        let text = unsafe {
+            let handle = client.as_raw_handle();
+            let none = ptr::null_mut;
+            assert_eq!(GetSecurityInfo(handle, SE_KERNEL_OBJECT, what, none(), none(), ptr::null_mut(), ptr::null_mut(), &mut descriptor), 0);
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what, &mut raw, &mut length), 0);
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(raw, length as usize));
+            LocalFree(raw.cast());
+            LocalFree(descriptor);
+            text
+        };
+        // One entry, for the owner, and nothing inherited.
+        let text = text.trim_end_matches('\0');
+        let (owner, access) = text.strip_prefix("O:").and_then(|t| t.split_once("D:")).unwrap();
+        assert_eq!(access, format!("P(A;;FA;;;{owner})"));
+    }
+
     fn temp_channel_dir(label: &str) -> (PathBuf, String) {
-        use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::AtomicU64;
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let name = format!(
@@ -364,17 +423,18 @@ mod tests {
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
-        let dir = PathBuf::from("/tmp").join(&name);
+        let dir = temp().join(&name);
         let _ = fs::remove_dir_all(&dir);
-        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        #[allow(unused_mut)]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir).unwrap();
         (dir, name)
     }
 
-    #[cfg(unix)]
     #[test]
     fn ipc_roundtrip_channel_rejection_heartbeats_and_clean_close() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (dir, channel) = temp_channel_dir("rt");
         let server_dir = dir.clone();
         let cfg = WorkerConfig {
@@ -403,10 +463,9 @@ mod tests {
             .unwrap();
         });
 
-        // 1. Socket permissions must be 0600.
+        // 1. Only the current user may connect.
         let mut s_bad = connect_local(&dir);
-        let mode = fs::metadata(dir.join("gpu")).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_private(&dir, &s_bad);
 
         // 2. Wrong channel is rejected by closing the connection without reply.
         writeln!(s_bad, "{}", json!({"channel": "wrong-channel", "tag": 1})).unwrap();
@@ -416,7 +475,6 @@ mod tests {
 
         // 3. Valid request emits monotonic heartbeat `steps` and then final reply.
         let mut s = connect_local(&dir);
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         writeln!(s, "{}", json!({"channel": channel, "tag": "ok"})).unwrap();
         let mut reader = BufReader::new(s);
         let mut heartbeats = Vec::new();
@@ -457,11 +515,10 @@ mod tests {
         assert!(!dir.exists(), "channel dir must be removed on close");
     }
 
-    #[cfg(unix)]
     #[test]
     fn disconnect_cancels_active_capture_and_removes_work_dir() {
         let (dir, channel) = temp_channel_dir("cancel");
-        let work_dir = PathBuf::from("/tmp").join(format!("pe-pw-work-{}", std::process::id()));
+        let work_dir = temp().join(format!("pe-pw-work-{}", std::process::id()));
         let _ = fs::remove_dir_all(&work_dir);
         fs::create_dir_all(&work_dir).unwrap();
         fs::write(work_dir.join("partial.png"), b"partial").unwrap();
@@ -525,7 +582,6 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn idle_watchdog_shuts_down_and_cleans_up_automatically() {
         let (dir, _channel) = temp_channel_dir("idle");
@@ -545,5 +601,55 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(3));
         assert!(!dir.join("gpu").exists());
         assert!(!dir.exists());
+    }
+
+    /// A worker that answers at once, and would stay for 30 seconds.
+    fn echo_worker(dir: &Path) -> thread::JoinHandle<()> {
+        let dir = dir.to_path_buf();
+        let cfg = WorkerConfig { idle_timeout: Duration::from_secs(30), heartbeat_interval: Duration::from_secs(1) };
+        thread::spawn(move || {
+            run_with_config(&dir, cfg, || {
+                |req: &Value, _: &AtomicBool, _: &ProgressTracker| Ok(json!({"echo": req["tag"]}))
+            })
+            .unwrap()
+        })
+    }
+    fn ends_soon(worker: thread::JoinHandle<()>) {
+        let start = Instant::now();
+        while !worker.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5), "the worker never heard the close");
+            thread::sleep(Duration::from_millis(10));
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn clients_that_leave_at_once_do_not_block_the_next_one() {
+        let (dir, channel) = temp_channel_dir("leave");
+        let worker = echo_worker(&dir);
+        for _ in 0..20 {
+            drop(connect_local(&dir));
+        }
+        let mut s = connect_local(&dir);
+        writeln!(s, "{}", json!({"channel": channel, "tag": "next"})).unwrap();
+        let mut line = String::new();
+        BufReader::new(s).read_line(&mut line).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["echo"], "next");
+        writeln!(connect_local(&dir), "{}", json!({"channel": channel, "close": true})).unwrap();
+        ends_soon(worker);
+    }
+
+    /// The engine does not wait for an answer when a session ends.
+    #[test]
+    fn a_detached_close_is_heard_after_its_client_has_left() {
+        for _ in 0..5 {
+            let (dir, channel) = temp_channel_dir("detach");
+            let worker = echo_worker(&dir);
+            let mut s = connect_local(&dir);
+            s.write_all(format!("{}\n", json!({"channel": channel, "close": true, "detach": true})).as_bytes()).unwrap();
+            drop(s);
+            ends_soon(worker);
+            assert!(!dir.exists());
+        }
     }
 }

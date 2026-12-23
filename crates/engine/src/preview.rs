@@ -1545,10 +1545,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn preview_workers_isolate_backends_and_render_close_closes_all() -> Result<()> {
-        use std::os::unix::net::UnixListener;
+        use crate::browser::ipc::Listener;
         use std::sync::{Arc, Mutex};
 
         let template = project::template("blank")?;
@@ -1561,7 +1560,7 @@ mod tests {
             let key = store::token(&db.sql, tag)?;
             let dir = crate::browser::ipc::directory(&key);
             store::private_dir(&dir)?;
-            let listener = UnixListener::bind(dir.join("gpu"))?;
+            let listener = Listener::bind(dir.join("gpu"))?;
             let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
             let seen_bg = Arc::clone(&seen);
             let handle = thread::spawn(move || {
@@ -1694,10 +1693,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn produce_with_native_worker_sends_fingerprints_and_surfaces_metadata() -> Result<()> {
-        use std::os::unix::net::UnixListener;
+        use crate::browser::ipc::Listener;
         use std::sync::{Arc, Mutex};
 
         let template = project::template("blank")?;
@@ -1710,7 +1708,7 @@ mod tests {
         let sock_dir = crate::browser::ipc::directory(&key);
         store::private_dir(&sock_dir)?;
         let _sock_guard = Scratch(sock_dir.clone());
-        let listener = UnixListener::bind(sock_dir.join("gpu"))?;
+        let listener = Listener::bind(sock_dir.join("gpu"))?;
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let req_bg = Arc::clone(&requests);
 
@@ -1816,10 +1814,9 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn produce_with_candidate_material_params_updates_materials_fingerprint_only() -> Result<()> {
-        use std::os::unix::net::UnixListener;
+        use crate::browser::ipc::Listener;
         use std::sync::{Arc, Mutex};
 
         let mut p = project::template("blank")?;
@@ -1857,7 +1854,7 @@ mod tests {
         let sock_dir = crate::browser::ipc::directory(&key);
         store::private_dir(&sock_dir)?;
         let _sock_guard = Scratch(sock_dir.clone());
-        let listener = UnixListener::bind(sock_dir.join("gpu"))?;
+        let listener = Listener::bind(sock_dir.join("gpu"))?;
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         let req_bg = Arc::clone(&requests);
 

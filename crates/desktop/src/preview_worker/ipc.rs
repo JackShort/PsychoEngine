@@ -456,7 +456,9 @@ mod platform {
                 if code(&err, ERROR_PIPE_LISTENING) {
                     return Ok(None);
                 }
-                if !code(&err, ERROR_PIPE_CONNECTED) {
+                // A client may already have left. What it wrote can still be
+                // read, and only a new instance lets the next client in.
+                if !code(&err, ERROR_PIPE_CONNECTED) && !code(&err, ERROR_NO_DATA) {
                     return Err(err);
                 }
             }
@@ -580,12 +582,7 @@ mod platform {
                         thread::sleep(Duration::from_millis(4));
                     }
                     Ok(n) => written += n,
-                    Err(e) if code(&e, ERROR_NO_DATA) => {
-                        if start.elapsed() >= timeout {
-                            return Err(io::Error::from(io::ErrorKind::TimedOut));
-                        }
-                        thread::sleep(Duration::from_millis(4));
-                    }
+                    // `ERROR_NO_DATA` here means that the client has left.
                     Err(e) => return Err(e),
                 }
             }

@@ -15,6 +15,7 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Every script in `tests/manifest.json` | Passed, except those [listed below](#not-run-on-windows). |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
 | `tests/e2e/live-play-edit.test.mjs` | Passed. It had failed while a debug view still compiled its shaders inside one frame. They now compile off the frame. |
+| Preview worker | Its tests now run on named pipes too: access for the current user only, cancelling, closing and the idle limit. They showed that a client that left at once, as a session does when it ends, locked every later one out for up to three minutes. Two captures at the same moment could also start a second worker. Both are fixed. |
 | Killed export | An export was killed while it cooked, with a second one cooking beside it. The next export removed the folder that the killed one had left in the temp folder and kept the other. |
 | Window modes | Windowed, borderless and exclusive fullscreen, 540p, 720p and native output, TSR, FXAA and no anti-aliasing, and a changed key all took effect, and all came back on the next start. |
 | Clipboard | Its unit tests pass. The player calls Windows itself and starts no helper program, so there is none to stop. |
