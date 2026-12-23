@@ -28,6 +28,8 @@ Named cells come from `cells.origins` and `scenes`, up to 4,096. `extent` adds i
 
 With `assign:true`, a root without an owner tag belongs to the cell that contains its authored position, measured in the frame of the opening cell. Roots listed in `shared` stay shared. A stamp places copies of a prefab in every cell of its `cells` box, or the whole world. `count` of 1–64 copies are kept with probability `chance`, at least `margin` metres inside the cell and `spacing` apart. Six attempts are made per copy. `scale` gives a uniform range, `yaw` a random heading and `lift` a height above ground. `skipInitial` leaves the opening cell clear. Placement is a pure hash of the cell address, `seed` and stamp ID, so the same cell always gets the same copies. A copy's ID is `{stamp}.{cell}.{n}`. Authored IDs may not take this form. Stamped content adds no rows to `world.json`.
 
+A shared root belongs to no cell. It is always loaded and stands where it was authored, in the frame of the opening cell and on its ground. It keeps that place in the world when the [frame](#floating-frame) moves, together with its children and their models, bodies, colliders, lights, emitters, decals, bend volumes and NPC spots. For this the engine gives every shared root with something visible, a light or a spot in its tree a pose, as if it had a `Driver` with `receive:false`, so each takes one of the `simulation.sdkSlots` in a project with `play.sdk`. The walk mesh is made from cells alone. Name a shared static body in `play.navigation.blockers`, so that routes lead around it. Leave still scenery to the cells unless it has to be seen or heard from anywhere. The export refuses a shared `Prop`, which is part of the level's fixed mesh and can't move. Use a `Visual` for it.
+
 ## Live set
 
 At the end of every committed tick, the engine reads the focus positions: `cells.focus` (or the camera eye) first, then each `stream.focus` actor. A cell qualifies if its box lies within `load` metres of a focus. A live cell stays live until it is more than `release` metres from every focus. `load` defaults to one cell size and `release` to `load` plus a quarter cell. Distances run to the nearest point of the cell box in three dimensions.
@@ -42,7 +44,7 @@ Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parke
 
 ## Floating frame
 
-The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject and navigation follower moves by the same whole number of cells in one step. The camera cuts. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
+The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject, `RenderTarget` camera and navigation follower moves by the same whole number of cells in one step. The camera cuts. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
 
 Scripts see frame coordinates. Hold far destinations as a cell and local position, such as a [navigation](navigation.md) `cell` goal, rather than as frame metres, which change at a rebase.
 
@@ -115,6 +117,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
 - A `Light` on an entity in a cell does not shine. Put lamps in the shared scene.
+- Plugins don't hear of a moving frame. Places they keep themselves, such as a fluid region, the destination of a crowd or a zone of `audio`, hold the old numbers after a `level.rebased` event and lie elsewhere in the world. What they read from an actor every tick is right.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 
 ## Measurements

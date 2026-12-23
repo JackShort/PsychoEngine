@@ -28,6 +28,8 @@ pub struct World {
     layers: [i32; 2],
     roots: Map<Cell, Vec<Root>>,
     pub(super) shared: Vec<usize>,
+    /// Shared roots that would have no pose, although their tree holds something that has a place.
+    pub(super) scenery: Set<usize>,
     homes: Map<String, Cell>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
@@ -54,6 +56,16 @@ impl std::fmt::Debug for World {
 pub(super) fn actor(e: &Entity) -> bool {
     let c = &e.components;
     c.driver.is_some() || c.body.is_some() || !c.plugin_data.is_empty()
+}
+/// True for anything a player can see or hear at its place, or an NPC can use there.
+fn placed(e: &crate::Components) -> bool {
+    e.visual.is_some()
+        || e.light.is_some()
+        || e.emitter.is_some()
+        || e.decal.is_some()
+        || e.bend_volume.is_some()
+        || e.render_target.is_some()
+        || e.spot.is_some()
 }
 /// True for anything that can leave its authored cell.
 pub(super) fn mobile(e: &crate::Components) -> bool {
@@ -98,6 +110,7 @@ impl World {
             tiles: grid.terrain.unwrap_or_default(),
             roots: Map::new(),
             shared: vec![],
+            scenery: Set::new(),
             homes: Map::new(),
             stamped: stream.stamps.iter().map(|s| s.id.clone()).collect(),
             cache: Mutex::new(Map::new()),
@@ -127,7 +140,12 @@ impl World {
                 return Err(format!("{}: authored IDs cannot use a stamp's ID pattern", e.id));
             }
             let Some(owner) = &layout.owners[&e.id] else {
-                world.shared.extend(tree(i));
+                let members = tree(i);
+                let posed = actor(e) || (sg && members.len() > 1);
+                if !posed && members.iter().any(|&k| placed(&entities[k].components)) {
+                    world.scenery.insert(i);
+                }
+                world.shared.extend(members);
                 continue;
             };
             let (cell, local) = match layout.placed.get(&e.id) {
@@ -154,6 +172,21 @@ impl World {
     }
     pub fn size(&self) -> u32 {
         self.grid.size
+    }
+    /// Move the discs of shared `Collider`s to where they stand in a frame that has moved by `shift`.
+    pub(crate) fn place_shared_discs(&self, nav: &mut crate::Navigation, shift: [f32; 3]) {
+        let p = &self.project;
+        // Only the queries of a scripted runtime read discs next to a walk mesh.
+        if p.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
+            return;
+        }
+        let all = self.shared.iter().map(|&i| &p.scene.entities[i]);
+        let ours = all.filter(|e| e.components.collider.is_some()).collect::<Vec<_>>();
+        for discs in [&mut nav.solids, &mut nav.sensors] {
+            discs.retain(|d| ours.iter().all(|e| e.id != d.id));
+        }
+        let at = |e: &Entity| std::array::from_fn(|i| p.position(e)[i] + shift[i]);
+        nav.add_discs(ours.iter().map(|&e| (e, at(e))));
     }
     /// Address of a named or implicit cell.
     pub fn cell(&self, name: &str) -> Option<Cell> {

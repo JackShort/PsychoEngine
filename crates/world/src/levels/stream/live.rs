@@ -230,6 +230,11 @@ impl Arcade {
             add(&mut view.target);
             view.cut = true;
         }
+        for target in self.render_targets.values_mut().chain(self.previous_render_targets.values_mut()) {
+            add(&mut target.eye);
+            add(&mut target.target);
+            target.cut = true;
+        }
         for trail in self.emitter_trails.values_mut().chain(self.emission.trails_mut()) {
             for sample in &mut trail.samples {
                 add(&mut sample.position);

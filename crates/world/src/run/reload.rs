@@ -185,7 +185,9 @@ impl Run{
         let mut effective=next_project.clone();
         if pose_mode==PoseMode::BakeSettled{
             if let Some(host)=self.state.play.as_ref(){
+                let own=crate::arcade::scene_graph_actor_ids(&effective);
                 for entity in &mut effective.scene.entities{
+                    if !own.contains(&entity.id){continue}
                     if let Some(body)=host.physics.pose(&entity.id){
                         entity.components.transform.translation=body.translation;
                         entity.components.transform.rotation=body.rotation;
@@ -336,7 +338,10 @@ impl Run{
         let eps=1e-4f32;
         let diff3=|a:[f32;3],b:[f32;3]|(0..3).any(|i|(a[i]-b[i]).abs()>eps);
         let diff4=|a:[f32;4],b:[f32;4]|(0..4).any(|i|(a[i]-b[i]).abs()>eps);
+        // Shared scenery of a streamed world has a pose too, but nothing there to settle.
+        let own=crate::arcade::scene_graph_actor_ids(&self.template);
         for entity in &self.template.scene.entities{
+            if !own.contains(&entity.id){continue}
             let authored=&entity.components.transform;
             let (tr,rot,sc)=if let Some(body)=host.physics.pose(&entity.id){
                 (body.translation,body.rotation,authored.scale)

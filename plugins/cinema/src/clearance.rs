@@ -7,6 +7,7 @@ use framing::{Box3, View};
 use glam::{DVec3, Vec3};
 use std::collections::BTreeSet;
 use timeline::Shot;
+use world::visual::placement::Anchor;
 
 mod mesh;
 mod arm;
@@ -188,22 +189,9 @@ impl Scene {
             {
                 continue;
             }
-            if p.game.play.is_some() {
-                let mut current = e;
-                let mut driven = false;
-                for _ in 0..=32 {
-                    if current.components.driver.is_some() || current.components.body.is_some() {
-                        driven = true;
-                        break;
-                    }
-                    let Some(next) = current.parent.as_ref().and_then(|id| p.by_id(id)) else {
-                        break;
-                    };
-                    current = next;
-                }
-                if driven {
-                    continue;
-                }
+            // Whatever follows a pose is among the moving obstacles.
+            if p.game.play.is_some() && Anchor::new(p, e).map_err(anyhow::Error::msg)?.controller.is_some() {
+                continue;
             }
             if let Some((bounds, _)) = Box3::entity(e) {
                 let pose = Pose::matrix(art::scene::entity_matrix(p, e));

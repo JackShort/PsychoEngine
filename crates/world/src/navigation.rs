@@ -60,15 +60,17 @@ impl Navigation {
         let ground=Clearance::bake(&p.game,water.as_deref()).map(std::sync::Arc::new);
         let stage=p.game.play.as_ref().map(|_|std::sync::Arc::new(crate::Stage::from_project_with_plugins(p,plugins)));
         let mut nav=Self{ground,stage,..Default::default()};
-        for e in &p.scene.entities{
-            if let Some(c)=&e.components.collider{
-                let [x,_,z]=p.position(e);
-                if x.abs()>110.||z.abs()>110.{continue}
-                let d=Disc{id:e.id.clone(),center:Pos::metres(x,z),radius:(c.radius*100.).round()as i32};
-                if c.sensor{nav.sensors.push(d)}else{nav.solids.push(d)}
-            }
+        nav.add_discs(p.scene.entities.iter().map(|e|(e,p.position(e))));nav
+    }
+    /// Add the disc of each entity with a `Collider` at the position given with it.
+    pub(crate) fn add_discs<'a>(&mut self,entities:impl Iterator<Item=(&'a crate::Entity,[f32;3])>){
+        for (e,[x,_,z]) in entities{
+            let Some(c)=&e.components.collider else{continue};
+            if x.abs()>110.||z.abs()>110.{continue}
+            let d=Disc{id:e.id.clone(),center:Pos::metres(x,z),radius:(c.radius*100.).round()as i32};
+            if c.sensor{self.sensors.push(d)}else{self.solids.push(d)}
         }
-        nav.solids.sort_by(|a,b|a.id.cmp(&b.id));nav.sensors.sort_by(|a,b|a.id.cmp(&b.id));nav
+        self.solids.sort_by(|a,b|a.id.cmp(&b.id));self.sensors.sort_by(|a,b|a.id.cmp(&b.id));
     }
     pub fn includes(&self,p:Pos,r:i32)->bool{
         p.inside()&&self.ground.as_ref().is_none_or(|g|g.allows(p,r))

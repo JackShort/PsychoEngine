@@ -165,7 +165,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     let mut p = world::fixtures::example();
     p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
     p.game.play = Some(serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
-        "version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],"scenes":{"start":{}},
+        "version":1,"initial":"start","shared":["camera","hero","sign"],"references":["hero"],"scenes":{"start":{}},
         "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
             "terrain":{"segments":16,"seed":9,"relief":0.6,"ridges":6},
             "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,
@@ -181,7 +181,8 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     p.scene.entities = serde_json::from_value(json!([
         {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
         {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
-            "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
+            "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}},
+        {"id":"sign","name":"Sign","components":{"Transform":{"translation":[6,2,-5]},"Visual":{"kind":"box"}}}
     ]))
     .unwrap();
     p.scripts = BTreeMap::from([(p.game.rules.clone(), source.to_string())]);
@@ -195,7 +196,11 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         triangle(&mut manifest, &mut stream, key.split('/').next().unwrap());
         manifest.visuals.cells.insert(key, CellModel { slot: slot as u32, places });
     }
+    manifest.visuals.slots = vec![manifest.visuals.models.len() as u32];
+    triangle(&mut manifest, &mut stream, "box");
+    let sign = run.state.play.as_ref().unwrap().poses["sign"].translation;
     let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+    assert!(!planner.roots.iter().any(|r| r.movable));
     planner.cells.limit_pieces(1 << 20);
     let room = |p: &Planner| p.cells.report(p.roots.len())["free"].as_u64().unwrap();
     let whole = room(&planner);
@@ -218,13 +223,17 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         }
         // Hidden parts take no room, and whatever leaves gives its room back.
         let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
-        assert_eq!(room(&planner) + parts, whole);
+        assert_eq!(room(&planner) + parts - 1, whole);
         left += usize::from(cells::leaving(live, run.state.tick).next().is_some());
         let poses = &run.state.play.as_ref().unwrap().poses;
         planner.extract(&manifest.visuals, &view, 0., tick == 0, false, 4096, None, |id| poses.get(id).cloned());
         assert_eq!(planner.stats.submitted as u64, parts, "tick {tick}");
-        // A change of the frame origin is not motion.
-        for i in &planner.instances {
+        // What the cells share stays at its place in the world.
+        let wanted = Vec3::from_array(sign) + Vec3::from_array(run.frame_shift());
+        let shared = |i: &&Object| vec3(i.current[0].w, i.current[1].w, i.current[2].w).abs_diff_eq(wanted, 1e-3);
+        assert!(planner.instances.iter().any(|i| shared(&i)), "tick {tick}: {wanted}");
+        // A change of the frame origin is not motion. The camera cut that comes with it resets the shared scene.
+        for i in planner.instances.iter().filter(|i| !shared(i)) {
             for (a, b) in i.current.iter().zip(&i.previous) {
                 assert!(a.abs_diff_eq(*b, 0.01), "tick {tick} shifted {shifted}: {a} {b}");
             }

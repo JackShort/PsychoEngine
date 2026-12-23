@@ -27,6 +27,10 @@ pub(super) fn matching_navigation(
             return Ok(None);
         }
         let mut nav = levels::stream::Region::build(&region.world, live, None)?.1;
+        if let Some(opened) = region.world.cell(&active.id) {
+            let shift = levels::stream::offset(opened, live.origin, region.world.size());
+            region.world.place_shared_discs(&mut nav, shift.map(|v| v as f32));
+        }
         if let Some(stage) = nav.stage.as_mut() {
             std::sync::Arc::make_mut(stage).native_plugins = plugins;
         }
@@ -50,6 +54,15 @@ impl Run {
     }
     pub fn stream_region(&self) -> Option<std::sync::Arc<levels::stream::Region>> {
         self.nav.stage.as_ref()?.level.as_ref()?.stream.clone()
+    }
+    /// How far a streamed level's frame has moved since it opened, in metres. A place given in the
+    /// opening frame, like that of a scene camera, is this far away in the current one.
+    pub fn frame_shift(&self) -> [f32; 3] {
+        let moved = || {
+            let (world, level) = (self.stream_world()?, self.active_level()?);
+            Some(levels::stream::offset(world.cell(&level.id)?, level.stream.as_ref()?.origin, world.size()))
+        };
+        moved().unwrap_or_default().map(|v| v as f32)
     }
     pub fn active_level(&self) -> Option<&Active> {
         self.state.play.as_ref()?.level.as_ref()

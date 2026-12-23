@@ -23,7 +23,16 @@ fn transform(t: [f32; 3], q: [f32; 4], s: [f32; 3]) -> Mat4 {
 
 impl Anchor {
     pub fn new(p: &Project, entity: &Entity) -> Result<Self, String> {
-        Self::resolve(entity, |id| p.by_id(id), |x, z| p.game.terrain().height(x, z))
+        let mut anchor = Self::resolve(entity, |id| p.by_id(id), |x, z| p.game.terrain().height(x, z))?;
+        // What the cells of a streamed world share follows its root, which moves along with the frame origin.
+        if anchor.controller.is_none() && crate::levels::stream::enabled(p) {
+            let mut root = entity;
+            while let Some(parent) = root.parent.as_deref().and_then(|id| p.by_id(id)) {
+                root = parent;
+            }
+            anchor.controller = crate::levels::stream::shares(p, &root.id).then(|| root.id.clone());
+        }
+        Ok(anchor)
     }
     /// The same walk over any set of entities, for the trees of one cell.
     pub fn resolve<'a>(

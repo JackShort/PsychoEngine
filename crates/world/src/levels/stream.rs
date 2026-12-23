@@ -256,6 +256,11 @@ pub fn enabled(p: &Project) -> bool {
     config(p).and_then(|c| c.cells.as_ref()).is_some_and(|g| g.stream.is_some())
 }
 
+/// Whether every cell of a streamed world shares this root.
+pub fn shares(p: &Project, root: &str) -> bool {
+    enabled(p) && config(p).is_some_and(|c| c.shared.iter().any(|id| id == root))
+}
+
 /// Wall-clock milliseconds for inspection only. Never enters a state.
 pub fn now_ms() -> f64 {
     #[cfg(not(target_arch = "wasm32"))]

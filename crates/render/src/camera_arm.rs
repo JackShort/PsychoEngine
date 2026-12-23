@@ -365,6 +365,9 @@ impl CameraController {
         let mut hit = ray
             .physical(physics, game.project.game.terrain())
             .map_err(err)?;
+        if let Ok(index) = &mut self.geometry {
+            index.shift = Vec3::from_array(game.run.frame_shift());
+        }
         let coverage = self
             .geometry
             .as_ref()

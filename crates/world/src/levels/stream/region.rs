@@ -59,7 +59,18 @@ fn collect_entities(w: &World, live: &Live) -> Result<(Vec<crate::Entity>, usize
     let size = w.size();
     let cells = live.cells();
     let skip = live.absent.iter().cloned().collect::<Set<_>>();
-    let mut entities = w.shared.iter().map(|&i| p.scene.entities[i].clone()).collect::<Vec<_>>();
+    let mut entities = w
+        .shared
+        .iter()
+        .map(|&i| {
+            let mut e = p.scene.entities[i].clone();
+            // Only a pose moves along when the frame origin moves, so shared scenery needs one too.
+            if w.scenery.contains(&i) {
+                e.components.driver = Some(crate::Driver { receive: Some(false), ..Default::default() });
+            }
+            e
+        })
+        .collect::<Vec<_>>();
     if let Some(index) = entities.iter().position(|e| e.components.camera.is_some()) {
         entities[..=index].rotate_right(1)
     }

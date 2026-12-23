@@ -151,6 +151,9 @@ pub(super) fn cook_with_threshold(
     let w = open(p)?;
     let paged = is_paged(&w, threshold);
     let (shell, looks) = dressed(&w, c)?;
+    if let Some(e) = shell.scene.entities.iter().find(|e| e.components.prop.is_some()) {
+        bail!("{}: every cell shares this Prop, but a Prop is part of the level's fixed mesh and would jump when the frame origin moves. Give the entity a Visual instead", e.id)
+    }
     project::cook_scope_with(&shell, Some(&looks), root, dir).context("cook streamed shell")?;
     fs::create_dir_all(dir.join("stream/pages"))?;
     fs::create_dir_all(dir.join("stream/manifests"))?;
@@ -735,6 +738,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("must not inline"), "{err}");
+
+        // A shared Prop could not follow the frame origin.
+        let mut fixed = p.clone();
+        fixed.scene.entities.iter_mut().find(|e| e.id == "hero").unwrap().components.prop = Some(world::Prop::default());
+        let err = cook_with_threshold(&fixed, levels::config(&fixed).unwrap(), &root, &out, threshold).unwrap_err().to_string();
+        assert!(err.contains("hero: every cell shares this Prop"), "{err}");
 
         // Tampering with a bundled cell fails bundle & cell verification.
         let bpath = out.join("stream/bundles/p0_0_0.json");

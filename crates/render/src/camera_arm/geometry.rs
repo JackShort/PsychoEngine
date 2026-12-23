@@ -89,6 +89,8 @@ pub(super) struct Index {
     faces: usize,
     skipped_dynamic: usize,
     skipped_scatter: usize,
+    /// How far the frame of a streamed level has moved since the triangles were placed.
+    pub(super) shift: Vec3,
 }
 
 #[derive(Default, serde::Serialize)]
@@ -160,6 +162,8 @@ impl Index {
         blocks: usize,
         tests: usize,
     ) -> Coverage {
+        // The triangles stand in the frame that the level opened in.
+        let ray = &Cast { eye: ray.eye - self.shift, target: ray.target - self.shift, ..*ray };
         let mut coverage = Coverage {
             instances: self.instances.len(),
             stored_faces: self.faces,
@@ -344,7 +348,9 @@ impl Index {
             };
             let root = placement::Anchor::new(p, e)?;
             let visible = root.visible && !sensor(e);
-            let driven = root.controller.is_some() && p.game.play.is_some();
+            // Shared scenery of a streamed world has a controller as well, but only moves with the frame.
+            let actor = |id: &str| p.by_id(id).is_some_and(|e| e.components.driver.is_some() || e.components.body.is_some());
+            let driven = root.controller.as_deref().is_some_and(actor) && p.game.play.is_some();
             visuals.visit(&e.id, visual, root.fallback, visible, driven)?;
         }
         if visuals.cursor.next().is_some() {

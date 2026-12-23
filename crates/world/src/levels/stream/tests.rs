@@ -907,3 +907,88 @@ fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
     let said = p.validate().unwrap_err();
     assert!(format!("{said:?}").contains("empty Driver"), "{said:?}");
 }
+
+/// Scenery that no cell owns keeps its place in the world, with everything that hangs on it.
+#[test]
+fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
+    let still = json!([
+        {"id":"board","name":"Board","components":{"Transform":{"translation":[8,2,-6]},"Visual":{"kind":"box","size":[4,4,1]},
+            "Emitter":{"kind":"smoke","rate":20,"color":"#ffffff","simulation":{}}}},
+        {"id":"nest","name":"Nest","components":{"Transform":{"translation":[-9,0,-6],"rotation":[0,0.70710677,0,0.70710677]}}},
+        {"id":"lamp","name":"Lamp","parent":"nest","components":{"Transform":{"translation":[0,3,1]},
+            "Light":{"color":"#ffffff","lumens":900,"radius":8},"Visual":{"kind":"sphere"}}},
+        {"id":"cctv","name":"Monitor","components":{"Transform":{"translation":[2,5,3]},"RenderTarget":{"target":[8,2,-6]}}},
+        {"id":"block","name":"Block","components":{"Transform":{"translation":[12,20,9]},
+            "Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,1,1]}}}},
+        {"id":"rack","name":"Rack","components":{"Transform":{"translation":[4,20,9]}}},
+        {"id":"shelf","name":"Shelf","parent":"rack","components":{"Transform":{"translation":[2,0,0]},
+            "Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,1,1]}}}},
+        {"id":"bollard","name":"Bollard","components":{"Transform":{"translation":[12,0,-9]},"Collider":{"radius":1}}},
+        {"id":"pivot","name":"Empty","components":{"Transform":{"translation":[5,0,5]}}}
+    ]);
+    let src = "return {step(f){return {state:{seen:Object.keys(f.actors).filter(k=>k!='hero'&&!k.includes('.')).join()}}}}";
+    let mut p = world(src, [0, 0, 0], 40, 32, [40., 0., 7.]);
+    for e in serde_json::from_value::<Vec<crate::Entity>>(still).unwrap() {
+        if e.parent.is_none() {
+            p.game.play.as_mut().unwrap().levels.as_mut().unwrap().shared.push(e.id.clone());
+        }
+        p.scene.entities.push(e);
+    }
+    p.validate().unwrap();
+    let mut r = run(&p);
+    // An empty root has nothing to show, and the script sees no more actors than before.
+    let game = |r: &Run| r.state.play.clone().unwrap();
+    assert!(!game(&r).poses.contains_key("pivot"));
+    let place = |r: &Run, at: [f32; 3]| Address::new(live(r).origin, at, 32).unwrap();
+    let (posts, eye) = (["board", "nest", "cctv"], |r: &Run| game(r).render_targets["cctv"].clone());
+    let opened = posts.map(|id| place(&r, game(&r).poses[id].translation));
+    let monitor = eye(&r);
+    // Bodies without a model, on a root and on a child, and the disc of a Collider.
+    let solid = ["block", "shelf"];
+    let bodies = solid.map(|id| place(&r, game(&r).physics.pose(id).unwrap().translation));
+    let blocked = |r: &Run| {
+        let [x, _, z] = r.frame_shift();
+        let at = |dx: f32| crate::Pos::metres(12. + x + dx, -9. + z);
+        at(0.).inside().then(|| (r.nav.sight(at(-3.), at(3.), ""), r.nav.sight(at(4.), at(6.), "")))
+    };
+    assert_eq!(blocked(&r), Some((false, true)));
+    let mut halfway = None;
+    for tick in 1..=600 {
+        r.step().unwrap();
+        let g = game(&r);
+        for (id, home) in posts.iter().zip(&opened) {
+            assert_eq!(place(&r, g.poses[*id].translation), *home, "{id} at tick {tick}");
+            assert_eq!(g.previous[*id].translation, g.poses[*id].translation, "{id} at tick {tick}");
+        }
+        for (id, home) in solid.iter().zip(&bodies) {
+            assert_eq!(place(&r, g.physics.pose(id).unwrap().translation), *home, "{id} at tick {tick}");
+        }
+        assert!(blocked(&r).is_none_or(|v| v == (false, true)), "bollard at tick {tick}");
+        let shift = glam::Vec3::from_array(r.frame_shift());
+        let now = eye(&r);
+        assert_eq!(glam::Vec3::from_array(now.eye), glam::Vec3::from_array(monitor.eye) + shift);
+        assert_eq!(glam::Vec3::from_array(now.target), glam::Vec3::from_array(monitor.target) + shift);
+        if tick == 300 {
+            halfway = Some((r.state.digest(), live(&r).origin));
+        }
+    }
+    let (digest, origin) = halfway.unwrap();
+    assert!(live(&r).rebases >= 5 && origin != [0; 3] && live(&r).origin != origin);
+    assert_eq!(r.state.play.as_ref().unwrap().state["seen"], "");
+    let stage = r.nav.stage.clone().unwrap();
+    assert_eq!(stage.emitters[0].mount_actor.as_deref(), Some("board"));
+    // Models in a tree follow its root, in the frame it was authored in and in any other.
+    let w = r.stream_world().unwrap();
+    let shell = region::shell(&w, "start").unwrap();
+    let anchor = |id: &str| crate::visual::placement::Anchor::new(&shell, shell.by_id(id).unwrap()).unwrap();
+    assert_eq!(anchor("lamp").controller.as_deref(), Some("nest"));
+    let nest = r.state.presentation("nest", 1.).unwrap();
+    let lamp = crate::visual::placement::driven(&nest, anchor("lamp").relative).w_axis.truncate();
+    let ground = w.ground([0; 3], 3).unwrap().height(-9., -6.);
+    let wanted = glam::vec3(-8., 3. + ground, -6.) + glam::Vec3::from_array(r.frame_shift());
+    assert!(lamp.abs_diff_eq(wanted, 1e-3), "{lamp} {wanted}");
+    // A live edit that settles poses leaves scenery alone, and a seek returns to the same state.
+    assert!(r.settled_pose_ops().iter().all(|op| !posts.contains(&op["entity"].as_str().unwrap())));
+    r.seek(300).unwrap();
+    assert_eq!((r.state.digest(), live(&r).origin), (digest, origin));
+}
