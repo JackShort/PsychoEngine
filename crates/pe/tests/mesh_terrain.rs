@@ -769,3 +769,427 @@ fn volumetric_cave_arch_and_overhang_navigates_and_renders_natively() {
         "volumetric terrain capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
     );
 }
+
+#[test]
+fn coastal_island_constraints_pcg_coupling_and_topo_inspect() {
+    let tmp = TempDir::new("phase4-coastal-island");
+    let project_dir = tmp.0.join("coastal_island");
+    let player = player_bin();
+
+    let created = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "project.create",
+        json!({ "path": project_dir, "template": "blank", "requestKey": "create-p4" }),
+    );
+    let rev0 = created["revision"].as_str().unwrap().to_string();
+    let opened = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "session.open",
+        json!({ "project": project_dir, "requestKey": "open-p4" }),
+    );
+    let sid = opened["session"].as_str().unwrap().to_string();
+    let _guard = SessionGuard {
+        state_root: tmp.0.clone(),
+        player_bin: player.clone(),
+        session: sid.clone(),
+    };
+
+    let patched = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "scene.patch",
+        json!({
+            "base": rev0,
+            "requestKey": "setup-p4",
+            "ops": [
+                { "op": "terrain.configure", "value": { "form": "void", "water": "dry" } },
+                { "op": "game.set", "field": "environment.sun", "value": [0.58, 0.66, 0.48] },
+                { "op": "game.set", "field": "environment.sunStrength", "value": 3.6 },
+                { "op": "create", "id": "cam_island", "components": {
+                    "Transform": { "translation": [-96, 86, 132] },
+                    "Camera": { "fov": 48, "nearMeters": 0.3, "farMeters": 600, "target": [0, 14, 0] }
+                }}
+            ]
+        }),
+    );
+    let rev1 = patched["revision"].as_str().unwrap().to_string();
+
+    let built = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.build",
+        json!({
+            "base": rev1,
+            "requestKey": "island-p4",
+            "spec": {
+                "id": "coastal_island",
+                "seed": 42,
+                "bounds": { "min": [-128, -128], "max": [128, 128], "minY": -24, "maxY": 120 },
+                "partitionSize": 64,
+                "resolution": "author",
+                "materials": [
+                    { "id": "meadow", "color": "#4f7c3c", "roughness": 0.90, "triplanarMeters": 4.0, "walkable": true },
+                    { "id": "cliff_rock", "color": "#645f59", "roughness": 0.84, "triplanarMeters": 6.0, "walkable": false },
+                    { "id": "gravel", "color": "#a8987e", "roughness": 0.90, "triplanarMeters": 3.0, "walkable": true },
+                    { "id": "river_sand", "color": "#c9b385", "roughness": 0.88, "triplanarMeters": 3.5, "walkable": true },
+                    { "id": "cave_floor", "color": "#58514a", "roughness": 0.86, "triplanarMeters": 3.0, "walkable": true }
+                ],
+                "regions": [
+                    {
+                        "id": "watchtower_ridge",
+                        "shape": { "type": "circle", "center": [0, -28], "radius": 13 },
+                        "falloff": 8
+                    },
+                    {
+                        "id": "harbor_village",
+                        "shape": { "type": "circle", "center": [-44, 46], "radius": 14 },
+                        "falloff": 8
+                    },
+                    {
+                        "id": "east_bluff",
+                        "shape": { "type": "circle", "center": [48, 22], "radius": 24 },
+                        "falloff": 10
+                    }
+                ],
+                "modifiers": [
+                    { "kind": "landform", "primitive": "island", "amplitude": 46, "wavelength": 150, "octaves": 4, "offsetY": 2 },
+                    { "kind": "landform", "primitive": "ridged", "blend": "add", "amplitude": 12, "wavelength": 72, "octaves": 3 },
+                    {
+                        "kind": "erosion",
+                        "iterations": 48,
+                        "hydraulic": {
+                            "enabled": true,
+                            "rainRate": 0.02,
+                            "evaporation": 0.02,
+                            "sedimentCapacity": 1.4,
+                            "erosionRate": 0.3,
+                            "depositionRate": 0.25,
+                            "bedrockDepth": 10.0,
+                            "strataStrength": 0.25
+                        },
+                        "thermal": {
+                            "enabled": true,
+                            "talusAngleDeg": 37.0,
+                            "rate": 0.25,
+                            "crumble": 0.1
+                        }
+                    },
+                    {
+                        "kind": "pad",
+                        "id": "harbor_pad",
+                        "region": "harbor_village",
+                        "skirtSlopeDeg": 28,
+                        "material": "gravel"
+                    },
+                    {
+                        "kind": "pad",
+                        "id": "watchtower_pad",
+                        "region": "watchtower_ridge",
+                        "skirtSlopeDeg": 30,
+                        "material": "gravel"
+                    },
+                    {
+                        "kind": "road",
+                        "id": "switchback_road",
+                        "from": "harbor_pad",
+                        "to": "watchtower_pad",
+                        "width": 5.0,
+                        "maxGrade": 0.09,
+                        "autoSwitchback": true,
+                        "bankSlopeDeg": 36,
+                        "material": "gravel",
+                        "clearanceMargin": 2.5
+                    },
+                    {
+                        "kind": "river",
+                        "id": "island_river",
+                        "source": {
+                            "mode": "spline",
+                            "points": [[-10, -14], [-8, 14], [4, 42], [18, 76], [28, 108]]
+                        },
+                        "width": 6.0,
+                        "depth": 2.2,
+                        "bankSlopeDeg": 32,
+                        "monotonic": true,
+                        "bedMaterial": "river_sand",
+                        "bankMaterial": "river_sand"
+                    },
+                    {
+                        "kind": "cave",
+                        "id": "smuggler_cave",
+                        "points": [[24, 10, 12], [44, 10, 18], [66, 10, 24]],
+                        "radius": 4.2,
+                        "radii": [4.6, 3.6, 4.6],
+                        "floorFlatness": 0.85,
+                        "roughnessAmplitude": 0.12,
+                        "wallMaterial": "cliff_rock",
+                        "floorMaterial": "cave_floor"
+                    },
+                    {
+                        "kind": "weights",
+                        "rules": [
+                            { "material": "meadow", "strength": 1.0, "maxSlopeDeg": 30 },
+                            { "material": "cliff_rock", "strength": 1.0, "minSlopeDeg": 35 },
+                            { "material": "cliff_rock", "strength": 0.9, "minWear": 0.4 },
+                            { "material": "river_sand", "strength": 0.85, "minWetness": 0.75, "maxSlopeDeg": 22 },
+                            { "material": "cliff_rock", "strength": 1.0, "caveInterior": true, "ceiling": true }
+                        ]
+                    }
+                ]
+            }
+        }),
+    );
+    let rev2 = built["revision"].as_str().unwrap().to_string();
+    let details = &built["details"];
+    assert_eq!(details["cooked"], json!(true));
+    assert_eq!(details["partitionCount"], json!(16));
+
+    // Verify self-solving gameplay constraint reports returned on build.
+    let constraints = &details["constraints"];
+    let pads = constraints["pads"].as_array().expect("pad reports");
+    assert_eq!(pads.len(), 2, "expected 2 pads: {constraints}");
+    for pad in pads {
+        assert!(
+            pad["maxInteriorSlopeDeg"].as_f64().unwrap() <= 2.5,
+            "pad should be flat inside: {pad}"
+        );
+    }
+    let roads = constraints["roads"].as_array().expect("road reports");
+    assert_eq!(roads.len(), 1);
+    assert_eq!(
+        roads[0]["compliant"],
+        json!(true),
+        "auto-switchback road must stay within maxGrade=0.09: {}",
+        roads[0]
+    );
+    assert!(
+        roads[0]["maxGradeObserved"].as_f64().unwrap() <= 0.095,
+        "road maxGradeObserved exceeded limit: {}",
+        roads[0]
+    );
+    let rivers = constraints["rivers"].as_array().expect("river reports");
+    assert_eq!(rivers.len(), 1);
+    assert_eq!(rivers[0]["monotonicVerified"], json!(true));
+    assert!(
+        rivers[0]["waterSurface"].as_array().unwrap().len() >= 10,
+        "expected exported river waterSurface polyline"
+    );
+
+    // Inspect terrain with annotated 2x2 Composite topographic PNG, named sightline,
+    // and cross-section elevation profile!
+    let inspected = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.inspect",
+        json!({
+            "revision": rev2,
+            "id": "coastal_island",
+            "topo": true,
+            "topoMode": "composite",
+            "topoSize": 512,
+            "contourInterval": 4.0,
+            "minCaveHeadroom": 2.2,
+            "sightlines": [
+                {
+                    "name": "watchtower_to_harbor",
+                    "from": "watchtower_pad",
+                    "to": "harbor_pad",
+                    "eyeHeight": 6.0
+                }
+            ],
+            "profiles": [
+                {
+                    "name": "ridge_to_harbor",
+                    "from": "watchtower_pad",
+                    "to": "harbor_pad",
+                    "steps": 48
+                }
+            ]
+        }),
+    );
+    assert_eq!(
+        inspected["audit"]["ok"],
+        json!(true),
+        "coastal island audit should pass cleanly: {}",
+        inspected["audit"]
+    );
+    assert_eq!(inspected["profiles"].as_array().unwrap().len(), 1);
+    let topo_path = PathBuf::from(
+        inspected["topoPath"]
+            .as_str()
+            .expect("terrain.inspect topoPath"),
+    );
+    assert!(topo_path.is_file(), "topo PNG must exist at {}", topo_path.display());
+    if let Ok(copy_to) = std::env::var("PE_TERRAIN_SAVE_PHASE4_TOPO") {
+        let _ = fs::copy(&topo_path, copy_to);
+    }
+    let (tw, th, tmean, tstd) = image_stats(&topo_path);
+    assert_eq!((tw, th), (512, 512));
+    assert!(
+        tmean > 0.05 && tmean < 0.95 && tstd > 0.05,
+        "topo PNG looks blank/flat: mean={tmean:.3}, stddev={tstd:.3}"
+    );
+
+    // Verify `scene.audit` seamlessly runs the `pe-terrain` check via AuthorPlugin!
+    let scene_audit = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "scene.audit",
+        json!({
+            "revision": rev2,
+            "checks": ["terrain"]
+        }),
+    );
+    assert_eq!(
+        scene_audit["ok"],
+        json!(true),
+        "scene.audit terrain check failed: {scene_audit}"
+    );
+    assert_eq!(scene_audit["summary"]["terrainIssues"], json!(0));
+    assert_eq!(scene_audit["checks"]["terrain"]["count"], json!(1));
+
+    // Verify 3D terrain <-> pe-pcg coupling via `geometry.scatter`:
+    // 1) Outdoor meadow biome scatter avoiding the carved switchback road corridor
+    // 2) Cave interior floor scatter (`surfaceMode: "caveFloor"`, `caveInterior: true`)
+    // 3) Cave ceiling stalactite scatter (`surfaceMode: "ceiling"`, `caveInterior: true`)
+    let scattered = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "geometry.scatter",
+        json!({
+            "revision": rev2,
+            "items": [
+                {
+                    "state": { "seed": 11 },
+                    "bounds": [-90, -80, 70, 80],
+                    "count": 80,
+                    "spacing": 4.0,
+                    "surfaceMode": "top",
+                    "terrainMaterial": "meadow",
+                    "maxSlopeDegrees": 32,
+                    "avoidRoads": true
+                },
+                {
+                    "state": { "seed": 22 },
+                    "bounds": [28, 12, 60, 26],
+                    "count": 24,
+                    "spacing": 1.2,
+                    "surfaceMode": "caveFloor",
+                    "caveInterior": true,
+                    "maxSlopeDegrees": 40
+                },
+                {
+                    "state": { "seed": 33 },
+                    "bounds": [28, 12, 60, 26],
+                    "count": 24,
+                    "spacing": 1.2,
+                    "surfaceMode": "ceiling",
+                    "caveInterior": true,
+                    "alignNormal": true
+                }
+            ],
+            "slice": { "offset": 0, "limit": 64 }
+        }),
+    );
+    let scatter_rows = scattered["rows"].as_array().expect("scatter rows");
+    assert_eq!(scatter_rows.len(), 3);
+    let meadow_count = scatter_rows[0]["accepted"].as_u64().unwrap_or(0);
+    let cave_floor_count = scatter_rows[1]["accepted"].as_u64().unwrap_or(0);
+    let cave_ceil_count = scatter_rows[2]["accepted"].as_u64().unwrap_or(0);
+    assert!(
+        meadow_count >= 10,
+        "expected >=10 meadow scatter placements on 3D mesh terrain, got: {}",
+        scatter_rows[0]
+    );
+    assert!(
+        cave_floor_count >= 3,
+        "expected >=3 cave floor scatter placements inside 3D smuggler_cave, got: {}",
+        scatter_rows[1]
+    );
+    assert!(
+        cave_ceil_count >= 3,
+        "expected >=3 cave ceiling scatter placements inside 3D smuggler_cave, got: {}",
+        scatter_rows[2]
+    );
+
+    // Verify none of the meadow placements landed on the road corridor!
+    let meadow_pts: Vec<Value> = scatter_rows[0]["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(32)
+        .map(|p| json!([p["transform"]["translation"][0], p["transform"]["translation"][2]]))
+        .collect();
+    let road_check = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.sample3d",
+        json!({
+            "revision": rev2,
+            "id": "coastal_island",
+            "points": meadow_pts
+        }),
+    );
+    for sample in road_check["samples"].as_array().unwrap() {
+        assert!(
+            sample["roadMask"].as_f64().unwrap_or(0.0) <= 0.25,
+            "meadow scatter with avoidRoads:true placed an instance on the road: {sample}"
+        );
+    }
+
+    // Verify cave ceiling placements are inverted (oriented hanging downward).
+    for p in scatter_rows[2]["placements"].as_array().unwrap().iter().take(8) {
+        let r = p["transform"]["rotation"].as_array().unwrap();
+        let qx = r[0].as_f64().unwrap();
+        let qz = r[2].as_f64().unwrap();
+        let up_y = 1.0 - 2.0 * (qx * qx + qz * qz);
+        assert!(
+            up_y < -0.25,
+            "ceiling scatter placement should align local +Y downward, got up_y={up_y:.3} in {p}"
+        );
+    }
+
+    // Native Metal GPU 3D overview render of the full coastal island!
+    let cap = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "render.capture",
+        json!({
+            "revision": rev2,
+            "camera": "cam_island",
+            "resolution": [640, 360],
+            "profile": "standard",
+            "backend": "native",
+            "requestKey": "p4-cap-1"
+        }),
+    );
+    assert_eq!(cap["backend"], json!("native"));
+    let img_path = PathBuf::from(cap["previews"][0].as_str().expect("preview path"));
+    if let Ok(copy_to) = std::env::var("PE_TERRAIN_SAVE_PHASE4_PREVIEW") {
+        let _ = fs::copy(&img_path, copy_to);
+    }
+    let (w, h, mean, stddev) = image_stats(&img_path);
+    eprintln!(
+        "Phase 4 coastal island: render={} ({w}x{h}, mean={mean:.3}, std={stddev:.3}), topo={} ({tw}x{th}), switchbacks={}, maxGrade={:.4}, scatter=[meadow={meadow_count}, caveFloor={cave_floor_count}, caveCeil={cave_ceil_count}]",
+        img_path.display(),
+        topo_path.display(),
+        roads[0]["switchbackCount"],
+        roads[0]["maxGradeObserved"].as_f64().unwrap_or(0.0),
+    );
+    assert_eq!((w, h), (640, 360));
+    assert!(
+        mean > 0.05 && mean < 0.95 && stddev > 0.04,
+        "Phase 4 island capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
+    );
+}

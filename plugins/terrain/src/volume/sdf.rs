@@ -380,6 +380,31 @@ impl CompiledVolumeModifiers {
         if hi > lo { (lo, hi) } else { (lo, lo + 1.0) }
     }
 
+    /// Returns `true` if any compiled 3D modifier overlaps `(x, z)` within `pad` metres.
+    pub fn affects_xz(&self, x: f32, z: f32, pad: f32) -> bool {
+        let lo = [x, z];
+        let hi = [x, z];
+        let p = pad.max(0.0);
+        for op in &self.ops {
+            let overlaps = match op {
+                CompiledVolumeOp::Cave(c) => c.active_aabb.overlaps_xz(lo, hi, p),
+                CompiledVolumeOp::Arch(a) => a.active_aabb.overlaps_xz(lo, hi, p),
+                CompiledVolumeOp::Overhang(o) => o.active_aabb.overlaps_xz(lo, hi, p),
+                CompiledVolumeOp::Boolean(b) => b.active_aabb.overlaps_xz(lo, hi, p),
+                CompiledVolumeOp::Noise3d(n) => match n.region_xz_aabb {
+                    Some((rlo, rhi)) => {
+                        x >= rlo[0] - p && x <= rhi[0] + p && z >= rlo[1] - p && z <= rhi[1] + p
+                    }
+                    None => true,
+                },
+            };
+            if overlaps {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns `true` if any compiled 3D modifier's active bounds (expanded by `margin`)
     /// contain world point `p`.
     pub fn is_3d_active_at(&self, p: Vec3, margin: f32) -> bool {

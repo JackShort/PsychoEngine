@@ -36,7 +36,7 @@ pub use polygon::{Join, Polygon, PolygonResult};
 mod random;
 pub use random::{Distribution, Draws, RandomRequest, RandomState, RandomStream};
 mod scatter;
-pub use scatter::{Placement, Rejections, Scatter, ScatterResult};
+pub use scatter::{Placement, Rejections, Scatter, ScatterResult, SurfaceMode};
 mod sweep;
 pub use curve::{ArcTable, Curve, CurveKind, CurveSample, Sampling};
 pub use sweep::{Junction, Repeat, Sweep, Swept};

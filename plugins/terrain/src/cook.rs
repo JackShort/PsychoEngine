@@ -372,6 +372,7 @@ pub fn receipt_json(receipt: &CookReceipt) -> Value {
         "erosionBackend": receipt.evaluation.erosion_backend,
         "cacheHitPrefix": receipt.evaluation.cache_hit_prefix,
         "erosionPasses": receipt.evaluation.erosion_passes,
+        "constraints": receipt.evaluation.constraints,
         "partitions": receipt.partitions,
     })
 }

@@ -43,11 +43,23 @@ pub struct FieldSnapshot {
     pub sky_occlusion: Vec<f32>,
     pub material_count: usize,
     pub weights: Vec<f32>,
+    #[serde(default)]
+    pub road_mask: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint_state: Option<crate::constraints::ConstraintState>,
 }
 
 impl FieldSnapshot {
     /// Capture a deep snapshot of `field`.
     pub fn from_field(field: &TerrainField) -> Self {
+        Self::from_field_with_state(field, None)
+    }
+
+    /// Capture a deep snapshot of `field` together with optional constraint solver state.
+    pub fn from_field_with_state(
+        field: &TerrainField,
+        constraint_state: Option<&crate::constraints::ConstraintState>,
+    ) -> Self {
         Self {
             bounds: field.bounds,
             cols: field.cols,
@@ -66,11 +78,19 @@ impl FieldSnapshot {
             sky_occlusion: field.sky_occlusion.clone(),
             material_count: field.material_count,
             weights: field.weights.clone(),
+            road_mask: field.road_mask.clone(),
+            constraint_state: constraint_state.cloned(),
         }
     }
 
     /// Reconstruct a mutable [`TerrainField`] by cloning this snapshot.
     pub fn to_field(&self) -> TerrainField {
+        let len = self.cols * self.rows;
+        let road_mask = if self.road_mask.len() == len {
+            self.road_mask.clone()
+        } else {
+            vec![0.0; len]
+        };
         TerrainField {
             bounds: self.bounds,
             cols: self.cols,
@@ -89,11 +109,18 @@ impl FieldSnapshot {
             sky_occlusion: self.sky_occlusion.clone(),
             material_count: self.material_count,
             weights: self.weights.clone(),
+            road_mask,
         }
     }
 
     /// Consume this snapshot into a [`TerrainField`] without cloning buffers.
     pub fn into_field(self) -> TerrainField {
+        let len = self.cols * self.rows;
+        let road_mask = if self.road_mask.len() == len {
+            self.road_mask
+        } else {
+            vec![0.0; len]
+        };
         TerrainField {
             bounds: self.bounds,
             cols: self.cols,
@@ -112,6 +139,7 @@ impl FieldSnapshot {
             sky_occlusion: self.sky_occlusion,
             material_count: self.material_count,
             weights: self.weights,
+            road_mask,
         }
     }
 
@@ -245,6 +273,16 @@ impl ErosionStageCache {
         self.insert(digest, FieldSnapshot::from_field(field));
     }
 
+    /// Snapshot and cache `field` together with [`crate::constraints::ConstraintState`] under `digest`.
+    pub fn insert_field_with_state(
+        &self,
+        digest: impl Into<String>,
+        field: &TerrainField,
+        state: &crate::constraints::ConstraintState,
+    ) {
+        self.insert(digest, FieldSnapshot::from_field_with_state(field, Some(state)));
+    }
+
     /// Look up a cached snapshot by BLAKE3 `digest`, updating its LRU timestamp.
     pub fn get(&self, digest: &str) -> Option<Arc<FieldSnapshot>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -271,6 +309,16 @@ impl ErosionStageCache {
     /// `0` if only `digests.base` matched, or `stage_idx + 1` if `digests.stages[stage_idx]`
     /// matched.
     pub fn lookup_longest_prefix(&self, digests: &PrefixDigests) -> Option<(usize, TerrainField)> {
+        self.lookup_longest_prefix_with_state(digests)
+            .map(|(prefix, field, _)| (prefix, field))
+    }
+
+    /// Find the longest cached modifier prefix matching `digests`, returning any
+    /// cached [`crate::constraints::ConstraintState`] alongside the reconstructed field.
+    pub fn lookup_longest_prefix_with_state(
+        &self,
+        digests: &PrefixDigests,
+    ) -> Option<(usize, TerrainField, Option<crate::constraints::ConstraintState>)> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         for idx in (0..digests.stages.len()).rev() {
@@ -284,7 +332,7 @@ impl ErosionStageCache {
                     Arc::clone(&entry.snapshot)
                 };
                 drop(guard);
-                return Some((idx + 1, snap.to_field()));
+                return Some((idx + 1, snap.to_field(), snap.constraint_state.clone()));
             }
         }
 
@@ -297,7 +345,7 @@ impl ErosionStageCache {
                 Arc::clone(&entry.snapshot)
             };
             drop(guard);
-            return Some((0, snap.to_field()));
+            return Some((0, snap.to_field(), snap.constraint_state.clone()));
         }
 
         guard.misses += 1;

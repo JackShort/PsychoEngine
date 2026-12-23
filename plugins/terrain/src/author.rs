@@ -84,6 +84,66 @@ fn remove_handler() -> CommandHandler {
     })
 }
 
+fn resolve_inspect_anchor(
+    val: &Value,
+    spec: &TerrainSpec,
+    eval: &crate::field::EvaluateReport,
+) -> Result<[f32; 2]> {
+    if let Some(name) = val.as_str() {
+        if let Some(pad) = eval.constraints.pads.iter().find(|p| p.id == name) {
+            return Ok(pad.center);
+        }
+        if let Some(region) = spec.region(name) {
+            return Ok(region.shape.center_xz());
+        }
+        anyhow::bail!("unknown terrain anchor {name:?}: not found in pads or regions");
+    }
+    let arr = val
+        .as_array()
+        .context("anchor must be a [x, z] coordinate pair or a named region/pad id")?;
+    ensure!(arr.len() == 2, "anchor coordinates must be [x, z]");
+    let x = arr[0].as_f64().context("x must be a number")? as f32;
+    let z = arr[1].as_f64().context("z must be a number")? as f32;
+    ensure!(x.is_finite() && z.is_finite(), "anchor coordinates must be finite");
+    Ok([x, z])
+}
+
+fn run_terrain_audit(
+    spec: &TerrainSpec,
+    field: &crate::field::TerrainField,
+    eval: &crate::field::EvaluateReport,
+    compiled_vol: Option<&crate::volume::CompiledVolumeModifiers>,
+    sightlines: &[crate::inspect::SightlineQuery],
+    min_cave_headroom: f32,
+) -> crate::inspect::TerrainAudit {
+    let road_checks: Vec<(String, f32, f32, Vec<[f32; 2]>)> = eval
+        .constraints
+        .roads
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                r.max_grade_observed,
+                r.max_grade_allowed,
+                r.centerline.iter().map(|p| [p[0], p[2]]).collect(),
+            )
+        })
+        .collect();
+    let river_monotonic: Vec<(String, bool)> = eval
+        .constraints
+        .rivers
+        .iter()
+        .map(|r| (r.id.clone(), r.monotonic_verified))
+        .collect();
+    let input = crate::inspect::AuditInput {
+        road_checks: &road_checks,
+        river_monotonic: &river_monotonic,
+        sightlines,
+        min_cave_headroom_m: min_cave_headroom,
+    };
+    crate::inspect::audit_terrain(spec, field, compiled_vol, &input)
+}
+
 fn inspect_handler() -> CommandHandler {
     Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
         let (rev, project) = ctx.read_project(args.opt("revision"))?;
@@ -91,14 +151,169 @@ fn inspect_handler() -> CommandHandler {
             let stored = store::read(&project, id)?
                 .with_context(|| format!("unknown mesh terrain {id:?}"))?;
             let plan = TerrainPlan::build(&stored.spec, Some(&stored.digests));
-            return Ok(json!({
+            let (field, eval) = crate::field::TerrainField::evaluate_stack(
+                &stored.spec,
+                Some(crate::erosion::global_stage_cache()),
+                None,
+            )?;
+            let compiled_vol = stored
+                .spec
+                .has_volumetric_3d()
+                .then(|| crate::volume::CompiledVolumeModifiers::compile(&stored.spec));
+
+            let mut sightlines = Vec::new();
+            if let Some(arr) = args.get("sightlines").and_then(Value::as_array) {
+                ensure!(arr.len() <= 64, "at most 64 sightlines per inspect request");
+                for (i, item) in arr.iter().enumerate() {
+                    let name = item
+                        .opt("name")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("sightline_{i}"));
+                    let from = resolve_inspect_anchor(
+                        item.get("from").context("sightline requires `from`")?,
+                        &stored.spec,
+                        &eval,
+                    )?;
+                    let to = resolve_inspect_anchor(
+                        item.get("to").context("sightline requires `to`")?,
+                        &stored.spec,
+                        &eval,
+                    )?;
+                    let eye_height = item["eyeHeight"]
+                        .as_f64()
+                        .unwrap_or(crate::inspect::DEFAULT_EYE_HEIGHT_M as f64)
+                        as f32;
+                    sightlines.push(crate::inspect::SightlineQuery {
+                        name,
+                        from,
+                        to,
+                        eye_height,
+                    });
+                }
+            }
+
+            let mut profiles = Vec::new();
+            if let Some(arr) = args.get("profiles").and_then(Value::as_array) {
+                ensure!(arr.len() <= 32, "at most 32 profiles per inspect request");
+                for (i, item) in arr.iter().enumerate() {
+                    let name = item
+                        .opt("name")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("profile_{i}"));
+                    let from = resolve_inspect_anchor(
+                        item.get("from").context("profile requires `from`")?,
+                        &stored.spec,
+                        &eval,
+                    )?;
+                    let to = resolve_inspect_anchor(
+                        item.get("to").context("profile requires `to`")?,
+                        &stored.spec,
+                        &eval,
+                    )?;
+                    let eye_height = item["eyeHeight"]
+                        .as_f64()
+                        .unwrap_or(crate::inspect::DEFAULT_EYE_HEIGHT_M as f64)
+                        as f32;
+                    let steps = item["steps"].as_u64().unwrap_or(64) as usize;
+                    profiles.push(crate::inspect::sample_profile(
+                        &stored.spec,
+                        &field,
+                        compiled_vol.as_ref(),
+                        &name,
+                        from,
+                        to,
+                        eye_height,
+                        steps,
+                    ));
+                }
+            }
+
+            let min_cave_headroom = args["minCaveHeadroom"]
+                .as_f64()
+                .unwrap_or(crate::inspect::DEFAULT_MIN_CAVE_HEADROOM_M as f64)
+                as f32;
+            let audit = run_terrain_audit(
+                &stored.spec,
+                &field,
+                &eval,
+                compiled_vol.as_ref(),
+                &sightlines,
+                min_cave_headroom,
+            );
+
+            let want_topo = args.flag("topo") || args.opt("topoMode").is_some();
+            let mut out = json!({
                 "revision": rev,
                 "id": stored.spec.id,
                 "spec": stored.spec,
                 "plan": plan,
                 "partitionEntities": stored.partition_entities,
                 "partitionAssets": stored.partition_assets,
-            }));
+                "constraints": eval.constraints,
+                "audit": audit,
+                "profiles": profiles,
+            });
+
+            if want_topo {
+                let mode: crate::inspect::TopoMode = match args.get("topoMode") {
+                    Some(v) => serde_json::from_value(v.clone())
+                        .context("invalid topoMode; expected composite, relief, slope, flow, wear, sediment, talus, wetness, or skyOcclusion")?,
+                    None => crate::inspect::TopoMode::Composite,
+                };
+                let size = args["topoSize"]
+                    .as_u64()
+                    .unwrap_or(crate::inspect::DEFAULT_TOPO_SIZE as u64)
+                    as u32;
+                let contour_interval = args["contourInterval"].as_f64().unwrap_or(5.0) as f32;
+                let overlay = crate::inspect::TopoOverlay {
+                    road_paths: eval
+                        .constraints
+                        .roads
+                        .iter()
+                        .map(|r| r.centerline.iter().map(|p| [p[0], p[2]]).collect())
+                        .collect(),
+                    river_paths: eval
+                        .constraints
+                        .rivers
+                        .iter()
+                        .flat_map(|r| {
+                            if !r.channels.is_empty() {
+                                r.channels
+                                    .iter()
+                                    .map(|ch| ch.iter().map(|p| [p[0], p[2]]).collect())
+                                    .collect::<Vec<_>>()
+                            } else {
+                                vec![r.water_surface.iter().map(|p| [p[0], p[2]]).collect()]
+                            }
+                        })
+                        .collect(),
+                    violation_points: audit.violation_points(),
+                };
+                let png = crate::inspect::render_topo_png(
+                    &stored.spec,
+                    &field,
+                    mode,
+                    size,
+                    contour_interval,
+                    &overlay,
+                )?;
+                let mode_tag = serde_json::to_value(mode)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "composite".into());
+                let short_hash = &stored.digests.final_digest[..stored.digests.final_digest.len().min(12)];
+                let preview_dir = ctx.root()?.join(".engine").join("previews");
+                std::fs::create_dir_all(&preview_dir)?;
+                let file_name = format!("terrain_{}_{}_{}.png", stored.spec.id, mode_tag, short_hash);
+                let out_path = preview_dir.join(file_name);
+                engine::project::atomic(&out_path, &png)?;
+                let path_str = out_path.to_string_lossy().into_owned();
+                out["topoMode"] = json!(mode);
+                out["topoPath"] = json!(path_str);
+                out["previews"] = json!([out["topoPath"].clone()]);
+            }
+
+            return Ok(out);
         }
         let ids = store::list(&project);
         let mut items = Vec::with_capacity(ids.len());
@@ -179,6 +394,14 @@ fn sample3d_handler() -> CommandHandler {
                 "curvature": curvature,
                 "dominantMaterial": dominant,
                 "layers": layer_map,
+                "roadMask": field.sample_road_mask(x, z),
+                "regions": stored
+                    .spec
+                    .regions
+                    .iter()
+                    .filter(|r| crate::field::region_signed_distance(&r.shape, x, z) <= 0.0)
+                    .map(|r| r.id.as_str())
+                    .collect::<Vec<_>>(),
                 "masks": {
                     "flow": masks.flow,
                     "wear": masks.wear,
@@ -254,9 +477,9 @@ pub fn command_defs() -> Vec<CommandDef> {
             domain: "terrain",
             grant: "read",
             effect: "read",
-            signature: "revision? id? topo?:boolean profiles?:array",
-            result: "revision id? spec?:object plan?:object terrains?:array",
-            summary: "Inspect authored Partitioned 3D Mesh Terrain specs, partition budgets, modifier prefix digests, and (in later phases) annotated topographic maps, route grade profiles, and gameplay invariant checks.",
+            signature: "revision? id? topo?:boolean topoMode? topoSize?:integer contourInterval?:number sightlines?:array profiles?:array minCaveHeadroom?:number",
+            result: "revision id? spec?:object plan?:object constraints?:object audit?:object profiles?:array topoPath? previews?:array terrains?:array",
+            summary: "Inspect authored Partitioned 3D Mesh Terrain specs, constraint telemetry, gameplay invariant audits (pad flatness, road grade compliance, river monotonicity, cave headroom, 3D sightlines), cross-section profiles, and annotated topographic PNG maps.",
             handler: inspect_handler(),
         },
         CommandDef {
@@ -302,6 +525,63 @@ impl AuthorPlugin for TerrainPlugin {
         cook::cook_pending(root, project)
     }
 
+    fn audit_check(
+        &self,
+        check: &str,
+        project: &Project,
+        args: &Value,
+    ) -> Option<Result<Value>> {
+        if check != "terrain" {
+            return None;
+        }
+        Some((|| {
+            let ids = store::list(project);
+            let min_cave_headroom = args
+                .get("terrain")
+                .and_then(|t| t["minCaveHeadroom"].as_f64())
+                .unwrap_or(crate::inspect::DEFAULT_MIN_CAVE_HEADROOM_M as f64)
+                as f32;
+            let mut results = Vec::with_capacity(ids.len());
+            let mut all_ok = true;
+            for id in ids {
+                let Some(stored) = store::read(project, &id)? else {
+                    continue;
+                };
+                let (field, eval) = crate::field::TerrainField::evaluate_stack(
+                    &stored.spec,
+                    Some(crate::erosion::global_stage_cache()),
+                    None,
+                )?;
+                let compiled_vol = stored
+                    .spec
+                    .has_volumetric_3d()
+                    .then(|| crate::volume::CompiledVolumeModifiers::compile(&stored.spec));
+                let audit = run_terrain_audit(
+                    &stored.spec,
+                    &field,
+                    &eval,
+                    compiled_vol.as_ref(),
+                    &[],
+                    min_cave_headroom,
+                );
+                if !audit.ok {
+                    all_ok = false;
+                }
+                results.push(json!({
+                    "id": stored.spec.id,
+                    "ok": audit.ok,
+                    "constraints": eval.constraints,
+                    "audit": audit,
+                }));
+            }
+            Ok(json!({
+                "ok": all_ok,
+                "count": results.len(),
+                "terrains": results,
+            }))
+        })())
+    }
+
     fn patch_op_value(
         &self,
         op: &str,
@@ -327,6 +607,60 @@ impl AuthorPlugin for TerrainPlugin {
     }
 
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
+        if name == "terrain.inspect"
+            && let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        {
+            props.insert(
+                "topoMode".to_string(),
+                json!({
+                    "type": "string",
+                    "enum": ["composite", "relief", "slope", "flow", "wear", "sediment", "talus", "wetness", "skyOcclusion"],
+                    "description": "Topographic map rendering mode (default: composite 2x2 sheet)."
+                }),
+            );
+            props.insert(
+                "topoSize".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": 128,
+                    "maximum": 1024,
+                    "description": "Output square PNG edge length in pixels (default: 512)."
+                }),
+            );
+            props.insert(
+                "contourInterval".to_string(),
+                json!({
+                    "type": "number",
+                    "minimum": 0.5,
+                    "description": "Contour line spacing in metres (default: 5.0)."
+                }),
+            );
+            props.insert(
+                "sightlines".to_string(),
+                json!({
+                    "type": "array",
+                    "maxItems": 64,
+                    "description": "Landmark sightline queries: [{name?, from: [x,z]|regionOrPadId, to: [x,z]|regionOrPadId, eyeHeight?}]."
+                }),
+            );
+            props.insert(
+                "profiles".to_string(),
+                json!({
+                    "type": "array",
+                    "maxItems": 32,
+                    "description": "Cross-section elevation profiles: [{name?, from: [x,z]|regionOrPadId, to: [x,z]|regionOrPadId, eyeHeight?, steps?}]."
+                }),
+            );
+            props.insert(
+                "minCaveHeadroom".to_string(),
+                json!({
+                    "type": "number",
+                    "minimum": 0.5,
+                    "description": "Minimum required floor-to-ceiling vertical clearance inside caves in metres (default: 2.2)."
+                }),
+            );
+            return;
+        }
         if matches!(name, "terrain.build" | "terrain.plan")
             && let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
         {
@@ -383,6 +717,12 @@ impl AuthorPlugin for TerrainPlugin {
             }
             "terrain.remove" => {
                 example["id"] = json!("main_island");
+            }
+            "terrain.inspect" => {
+                example["id"] = json!("main_island");
+                example["topo"] = json!(true);
+                example["topoMode"] = json!("composite");
+                example["contourInterval"] = json!(5.0);
             }
             _ => {}
         }

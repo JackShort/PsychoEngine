@@ -9,13 +9,16 @@
 
 pub mod author;
 pub mod cache;
+pub mod constraints;
 pub mod cook;
 pub mod erosion;
 pub mod field;
+pub mod inspect;
 pub mod material;
 pub mod partition;
 pub mod schema;
 pub mod store;
+pub mod surface_host;
 pub mod volume;
 
 /// Zero-sized plugin descriptor implementing `engine::plugin::AuthorPlugin`.
@@ -27,9 +30,10 @@ pub fn register_author() {
     engine::plugin::register_global_author_plugin(TerrainPlugin);
 }
 
-/// Register all `pe-terrain` plugin facets (`TerrainPlugin`).
+/// Register all `pe-terrain` plugin facets (`TerrainPlugin` + `TerrainSurfaceBridge`).
 pub fn register_all() {
     register_author();
+    surface_host::register();
 }
 
 #[cfg(test)]

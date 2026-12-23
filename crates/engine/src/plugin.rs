@@ -427,6 +427,16 @@ pub trait AuthorPlugin: Send + Sync + 'static {
         None
     }
 
+    /// Optional hook to run a plugin-owned `scene.audit` check (for example `"terrain"`).
+    fn audit_check(
+        &self,
+        _check: &str,
+        _project: &Project,
+        _args: &Value,
+    ) -> Option<Result<Value>> {
+        None
+    }
+
     /// Optional hook to enrich a command's JSON input schema (e.g., enum/range/description details).
     fn enrich_input_schema(&self, _name: &str, _schema: &mut Value) {}
 
@@ -622,6 +632,21 @@ impl AuthorPluginRegistry {
         for plugin in self.plugins.values() {
             if let Some(val) = plugin.stale_collision_fits(project) {
                 return Some(val);
+            }
+        }
+        None
+    }
+
+    /// Dispatch a plugin-owned `scene.audit` check (such as `"terrain"`).
+    pub fn audit_check(
+        &self,
+        check: &str,
+        project: &Project,
+        args: &Value,
+    ) -> Option<Result<Value>> {
+        for plugin in self.plugins.values() {
+            if let Some(res) = plugin.audit_check(check, project, args) {
+                return Some(res);
             }
         }
         None

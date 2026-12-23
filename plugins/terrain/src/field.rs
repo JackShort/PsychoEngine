@@ -62,15 +62,18 @@ pub struct TerrainField {
     pub material_count: usize,
     /// Flat per-cell normalized material weights (`cell * material_count + mat_idx`).
     pub weights: Vec<f32>,
+    /// Per-cell road corridor exclusion mask (`0..=1`, populated by `Road` constraint modifiers).
+    pub road_mask: Vec<f32>,
 }
 
-/// Summary of modifier-stack evaluation (cache hits and erosion pass telemetry).
+/// Summary of modifier-stack evaluation (cache hits, erosion telemetry, and constraint reports).
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EvaluateReport {
     pub cache_hit_prefix: usize,
     pub erosion_backend: String,
     pub erosion_passes: Vec<crate::erosion::ErosionStats>,
+    pub constraints: crate::constraints::ConstraintReport,
 }
 
 impl TerrainField {
@@ -111,12 +114,13 @@ impl TerrainField {
             sky_occlusion: vec![0.0; len],
             material_count,
             weights: vec![0.0; len * material_count],
+            road_mask: vec![0.0; len],
         })
     }
 
-    /// Evaluate the landform, erosion, physical mask, weight, and paint stages of
-    /// `spec` in exact stack order, optionally leveraging `cache` (BLAKE3 prefix reuse)
-    /// and a headless GPU erosion callback.
+    /// Evaluate the landform, erosion, gameplay constraint (`Pad`/`Road`/`River`/`Lake`),
+    /// physical mask, weight, and paint stages of `spec` in exact stack order, optionally
+    /// leveraging `cache` (BLAKE3 prefix reuse) and a headless GPU erosion callback.
     pub fn evaluate_stack(
         spec: &TerrainSpec,
         cache: Option<&crate::erosion::ErosionStageCache>,
@@ -132,10 +136,12 @@ impl TerrainField {
             cache_hit_prefix: 0,
             erosion_backend: "none".to_string(),
             erosion_passes: Vec::new(),
+            constraints: crate::constraints::ConstraintReport::default(),
         };
 
-        let mut field = if let Some(c) = cache
-            && let Some((prefix_len, snap)) = c.lookup_longest_prefix(&digests)
+        let (mut field, mut constraint_state) = if let Some(c) = cache
+            && let Some((prefix_len, snap, saved_constraints)) =
+                c.lookup_longest_prefix_with_state(&digests)
         {
             report.cache_hit_prefix = prefix_len;
             if spec.modifiers[..prefix_len]
@@ -144,9 +150,13 @@ impl TerrainField {
             {
                 report.erosion_backend = "cached".to_string();
             }
-            snap
+            let state = saved_constraints
+                .unwrap_or_else(|| crate::constraints::ConstraintState::for_field(&snap));
+            (snap, state)
         } else {
-            Self::allocate(spec)?
+            let f = Self::allocate(spec)?;
+            let state = crate::constraints::ConstraintState::for_field(&f);
+            (f, state)
         };
 
         let bounds = field.bounds;
@@ -170,7 +180,7 @@ impl TerrainField {
                     if let Some(c) = cache {
                         field.recompute_derivatives();
                         height_dirty = false;
-                        c.insert_field(&digests.stages[idx], &field);
+                        c.insert_field_with_state(&digests.stages[idx], &field, &constraint_state);
                     }
                 }
                 TerrainModifier::Erosion(er) => {
@@ -189,7 +199,44 @@ impl TerrainField {
                     report.erosion_passes.push(stats);
                     derived_masks = true;
                     if let Some(c) = cache {
-                        c.insert_field(&digests.stages[idx], &field);
+                        c.insert_field_with_state(&digests.stages[idx], &field, &constraint_state);
+                    }
+                }
+                TerrainModifier::Pad(_)
+                | TerrainModifier::Road(_)
+                | TerrainModifier::River(_)
+                | TerrainModifier::Lake(_) => {
+                    if height_dirty {
+                        field.recompute_derivatives();
+                    }
+                    // Ensure hydrological flow accumulation is populated before AutoFlow rivers.
+                    if !derived_masks
+                        && matches!(
+                            modifier,
+                            TerrainModifier::River(r)
+                                if matches!(r.source, crate::schema::RiverSource::AutoFlow { .. })
+                        )
+                    {
+                        crate::erosion::derive_physical_masks(&mut field, None);
+                        derived_masks = true;
+                    }
+                    crate::constraints::apply_constraint_modifier(
+                        &mut field,
+                        spec,
+                        modifier,
+                        &mut constraint_state,
+                    )?;
+                    for h in &mut field.heights {
+                        *h = h.clamp(bounds.min_y, bounds.max_y);
+                    }
+                    field.recompute_derivatives();
+                    height_dirty = false;
+                    constraint_state.ensure_mask_len(field.len());
+                    field
+                        .road_mask
+                        .copy_from_slice(&constraint_state.road_exclusion_mask);
+                    if let Some(c) = cache {
+                        c.insert_field_with_state(&digests.stages[idx], &field, &constraint_state);
                     }
                 }
                 _ => {}
@@ -205,7 +252,19 @@ impl TerrainField {
         if !derived_masks {
             crate::erosion::derive_physical_masks(&mut field, None);
         }
-        field.evaluate_weights(spec);
+        constraint_state.ensure_mask_len(field.len());
+        if field.road_mask.len() != field.len() {
+            field.road_mask.resize(field.len(), 0.0);
+        }
+        for (dst, &src) in field
+            .road_mask
+            .iter_mut()
+            .zip(constraint_state.road_exclusion_mask.iter())
+        {
+            *dst = dst.max(src);
+        }
+        field.evaluate_weights_with_constraints(spec, &constraint_state);
+        report.constraints = constraint_state.report;
         Ok((field, report))
     }
 
@@ -343,6 +402,17 @@ impl TerrainField {
     /// Evaluate baseline material weights followed by all `Weights` and `Paint`
     /// modifiers in stack order, normalizing weights to sum to `1.0` per cell.
     pub fn evaluate_weights(&mut self, spec: &TerrainSpec) {
+        self.evaluate_weights_with_constraints(spec, &crate::constraints::ConstraintState::default());
+    }
+
+    /// Evaluate baseline material weights, `Weights` biome rules, constraint
+    /// material stamps (`Pad`/`Road`/`River`/`Lake`), and explicit `Paint` strokes,
+    /// normalizing weights to sum to `1.0` per cell.
+    pub fn evaluate_weights_with_constraints(
+        &mut self,
+        spec: &TerrainSpec,
+        constraints: &crate::constraints::ConstraintState,
+    ) {
         let len = self.len();
         let mat_count = self.material_count;
         if len == 0 || mat_count == 0 {
@@ -374,10 +444,18 @@ impl TerrainField {
         }
 
         for modifier in &spec.modifiers {
-            match modifier {
-                TerrainModifier::Weights(w) => self.apply_weights(spec, w),
-                TerrainModifier::Paint(p) => self.apply_paint(spec, p),
-                _ => {}
+            if let TerrainModifier::Weights(w) = modifier {
+                self.apply_weights(spec, w);
+            }
+        }
+
+        if !constraints.material_stamps.is_empty() {
+            constraints.reapply_materials(self);
+        }
+
+        for modifier in &spec.modifiers {
+            if let TerrainModifier::Paint(p) = modifier {
+                self.apply_paint(spec, p);
             }
         }
 
@@ -553,6 +631,23 @@ impl TerrainField {
                 tz,
             ),
         }
+    }
+
+    /// Bilinearly sample the road corridor exclusion mask (`0..=1`) at world `(x, z)`.
+    pub fn sample_road_mask(&self, x: f32, z: f32) -> f32 {
+        if self.road_mask.len() != self.len() || self.is_empty() {
+            return 0.0;
+        }
+        let (i00, i10, i01, i11, tx, tz) = self.bilinear_indices(x, z);
+        bilerp(
+            self.road_mask[i00],
+            self.road_mask[i10],
+            self.road_mask[i01],
+            self.road_mask[i11],
+            tx,
+            tz,
+        )
+        .clamp(0.0, 1.0)
     }
 
     #[inline]
