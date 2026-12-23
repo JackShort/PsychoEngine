@@ -58,8 +58,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Smaller rendering items
 
-- **Ribbon and spark length** follows the frame rate. *Owner: Claude (Mac), in progress.* A ribbon stores one point per drawn frame (`t_base` in `simulate_particles` in `emission.wgsl`), so it is twice as long at 30 frames per second as at 60. Sparks use `max(frame_dt, .016)` there. Make both follow time. *Small.*
-- **Hair gets softer at a low frame rate.** *Owner: Claude (Mac), in progress.* A strand pulled along at 3 m/s trails at 8.3°, 6.3° and 5.0° at 30, 60 and 120 frames per second, because `shape_w` counts per substep and `substeps` per frame. It is in `HairStrandGroomSim::step` in `gpu_sim.rs` and in `xpbd_solve_hair_chains` in `sim_xpbd.wgsl`. Hair also flutters a little differently in films. *Small.*
+- **Live cloth is expensive on the graphics card.** *Owner: Claude (Mac), in progress.* Eight capes of 392 triangles take about 7 ms at 60 frames per second and 14 ms at 30 on an M2 Max, nearly all of it gaps between small dispatches: 80 of the 83 in a substep solve one small batch of constraints each (`cloth_passes` in `plugins/cloth/src/xpbd/mod.rs`). *Medium.*
 - **Mirrors after everything stops** *Owner: Claude (Mac), in progress.* still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
@@ -202,7 +201,7 @@ What a solution needs, read from the code and not tried:
 
 ## Tests
 
-- **Scripts for the old plugin runtime.** 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.*
+- **Scripts for the old plugin runtime.** 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
 
 ## Not checked yet
 
