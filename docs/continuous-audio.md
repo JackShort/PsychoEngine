@@ -108,6 +108,8 @@ The controlled interruption test ran the actual Wasm bank and worklet at 44.1, 4
 
 A continuous sound lasts through a pause. The mixer also follows named starts, stops, moves and parameters while nothing can be heard: sound turned off, no user gesture yet, or a hidden page. No audio context opens for this. When sound comes on during play, each sound still active starts with its usual fade, with file readers and oscillators where they would have been by that tick. Readers and oscillators assume the current value of a parameter that changes their speed. Filters, delays, reverbs and noise start fresh. One-shot cues missed in the meantime never play late. A new run, the menu or a result forgets the tracked sounds. After a load or a seek the mixer goes through the game's earlier events again: each sound active at that tick joins the same way and the others stop. One-shot cues from before that tick stay silent, and those after it play, even if they have been heard before. `inspect().sustained` lists the tracked sounds. The native player does the same, and also rejoins this way after a pause.
 
+Browsers start sound only after a click, tap or key press. A menu's own sound switch works too, although its command comes back from the worker once the click is over. Chromium allows that at any time after the first click. The WebKit of Safari 27.2 allows it for about 5 seconds after each one: measured with a page that asks for sound 30 ms to 6 s after a real click. Should a browser be stricter, sound starts with the next click.
+
 ## Operational limits and verification
 
 - Use named starts for sustained sound. Automatic ambient and music beds, clip playback cursors and random seeking require finite sources.

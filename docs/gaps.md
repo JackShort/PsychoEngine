@@ -157,7 +157,6 @@ What a solution needs, read from the code and not tried:
 
 ## Sound
 
-- **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 
 ## Startup and long frames
