@@ -302,6 +302,20 @@ Outside the repair the same scenes cost 64–95 µs a tick with 32 followers and
 
 The larger share of a repair tick is followers planning again through the changed area, which the shared `expansionsPerTick` budget bounds. These are wall-clock readings from one machine, not guarantees.
 
+### Large landscapes
+
+The cost of a bake follows the number of cells. These are one `navigation.inspect` each, bake included, on `tests/fixtures/highland.psy`, a landscape of 4,096 m with almost every cell walkable. Processor time was read on a busy machine.
+
+| Side of `bounds` | `cell` | Cells | Processor time | Peak memory |
+| --- | --- | --- | --- | --- |
+| 256 m | 0.5 m | 0.26 million | 0.9 s | 0.17 GB |
+| 512 m | 0.5 m | 1.0 million | 3.5 s | 0.6 GB |
+| 1,024 m | 0.5 m | 4.2 million | 14 s | 2.1 GB |
+| 4,096 m | 4 m | 1.0 million | 13 s | 0.8 GB |
+| 4,096 m | 2 m | 4.2 million | 29 s | 2.6 GB |
+
+At the default cell of 0.5 m the whole landscape would have 67 million cells, or more than 30 GB at this rate, so it was not tried. Set `bounds` to the part that agents walk on, choose larger cells for open country, or use a streamed world, which bakes one cell at a time.
+
 ## Streamed worlds
 
 In a [streamed world](streaming.md), each cell bakes its own walk tile in its own frame. The bake covers the cell plus a margin of `radius + padding` and two columns, with the ground and static bodies of the eight neighbouring cells, and keeps the spans inside the cell. An edge that leaves the cell keeps its target column and floor height. A live region joins the tiles of its cells into one layer, offsets them into the frame and resolves each seam edge against the neighbouring tile within 2 cm of height. Merging then builds polygons and portals across the whole region, so a path crosses cell boundaries without a break. `navigation.cell` must divide the cell size into 4–256 columns. A region may hold up to 262,144 spans. Tiles are pure functions of the catalogue, cached per cell and warmed with cell content. The `bounds` of `play.navigation` are ignored. Links, blockers, generated jumps, drops and climbs, and fly or swim profiles are not supported yet. Validation rejects them. Runtime repair has nothing to do in a tiled region, because tiles keep no baked body poses.

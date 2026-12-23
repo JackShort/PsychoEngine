@@ -185,5 +185,3 @@ What a solution needs, read from the code and not tried:
 **Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
 
 **Controllers.** Recording between the players was checked with scripted controllers, not real ones.
-
-**Navigation.** The time and size of a walk mesh over a whole landscape of 4 km. So far routes were checked close to the holes of `tests/fixtures/highland.psy`.
