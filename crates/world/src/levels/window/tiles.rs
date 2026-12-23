@@ -46,6 +46,9 @@ pub struct Patch {
     /// Cells per edge of the patch: 3 for a level window, more for a region.
     #[serde(skip_serializing_if = "three")]
     pub span: u32,
+    /// Metres that the layer of these cells lies above the frame that asks for heights.
+    #[serde(skip)]
+    pub lift: f32,
     /// Graphics uses the originating tile's colors, even outside the central
     /// cell. Trails are sampled to the same spacing as collision and meshes.
     #[serde(skip)]
@@ -213,6 +216,7 @@ impl Tiles {
             max_gap: 0.,
             owners,
             span,
+            lift: 0.,
             colors,
             trails: None,
         };
@@ -358,7 +362,8 @@ impl Patch {
         }
     }
     pub(crate) fn height(&self, field: &HeightField, x: f32, z: f32) -> f32 {
-        self.sample(x, z, |i| f32::from(field.cm[i])) * 0.01
+        let height = self.sample(x, z, |i| f32::from(field.cm[i])) * 0.01;
+        if self.lift == 0. { height } else { height + self.lift }
     }
     pub(crate) fn road(&self, x: f32, z: f32) -> f32 {
         self.trails.as_ref().map_or(255., |trail| {

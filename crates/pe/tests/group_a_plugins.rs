@@ -443,6 +443,64 @@ fn a_script_sees_the_same_sea_after_a_resume() {
     }
 }
 
+/// The bed of the sea is the same whichever cells are live, and in whichever layer the origin is.
+#[test]
+fn a_streamed_sea_keeps_its_bed() {
+    register_all_group_a();
+    let source = r#"return { step(f) {
+        const o = f.level.stream.origin.map(c => c * 16), at = f.actors.courier?.translation, bed = []
+        if (at) for (let i = 0; i < 24; i++) {
+            const r = 4 + 2.4 * i, p = [at[0] + r * Math.cos(i * 2.4), -o[1], at[2] + r * Math.sin(i * 2.4)]
+            const w = f.plugin("ocean").sample({ point: p })
+            bed.push(w.wet ? w.height - w.waterDepth + o[1] : null)
+        }
+        return { state: { bed } }
+    } }"#;
+    let fly = |stream: Value| {
+        let mut p = engine::project::template("blank").unwrap();
+        p.game.plugin_configs.insert("ocean".into(), json!({"spectral": {"level": 0, "wind": [2, 0], "fetch": 2000, "seed": 7}}));
+        p.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry", "elevation": -4})).unwrap());
+        p.scene.entities.push(serde_json::from_value(json!({"id": "courier", "name": "Courier", "components": {
+            "Transform": {"translation": [0, 2, 0]},
+            "Body": {"sensor": true, "terrain": false, "gravityScale": 0, "linearDamping": 0, "canSleep": false,
+                "velocity": [12, 6, 5], "shape": {"type": "sphere", "radius": 0.4}}}})).unwrap());
+        let shared: Vec<_> = p.scene.entities.iter().map(|e| e.id.clone()).collect();
+        let play = p.game.play.get_or_insert_default();
+        play.sdk = Some(serde_json::from_value(json!({"version": 1})).unwrap());
+        play.levels = Some(serde_json::from_value(json!({"version": 1, "initial": "start", "shared": shared, "references": ["courier"],
+            "scenes": {"start": {}}, "cells": {"size": 16, "origins": {"start": [0, 0, 0]}, "focus": "courier",
+            "terrain": {"segments": 8, "relief": 6, "ridges": 0}, "stream": stream}})).unwrap());
+        p.scripts.insert(p.game.rules.clone(), source.into());
+        engine::project::validate(&p).unwrap();
+        let module = engine::project::compile(&p).unwrap();
+        let mut run = engine::project::run(&p, &module, 3, world::PLAYER_NONE).unwrap();
+        let mut beds = vec![];
+        for _ in 0..480 {
+            run.step().unwrap();
+            beds.push(run.state.play.as_ref().unwrap().state["bed"].as_array().unwrap().clone());
+        }
+        (beds, run.frame_shift())
+    };
+    let extent = json!({"min": [-12, 0, -12], "max": [23, 0, 12]});
+    let (near, shift) = fly(json!({"extent": extent}));
+    let (wide, still) = fly(json!({"extent": extent, "load": 64, "recenter": 8}));
+    assert!(still == [0.; 3] && shift.iter().all(|v| *v < 0.), "{shift:?}");
+    let mut wet = 0;
+    for (tick, (a, b)) in near.iter().zip(&wide).enumerate() {
+        for (i, (a, b)) in a.iter().zip(b).enumerate() {
+            // A wave decides whether a point at the waterline is wet.
+            if let (Some(a), Some(b)) = (a.as_f64(), b.as_f64()) {
+                assert!((a - b).abs() < 0.02, "tick {tick}, point {i}: the bed is at {a} and not at {b}");
+                wet += 1;
+            } else {
+                let bed = a.as_f64().or(b.as_f64());
+                assert!(bed.is_none_or(|v| v > -1.), "tick {tick}, point {i}: {a} {b}");
+            }
+        }
+    }
+    assert!(wet > 4000, "{wet}");
+}
+
 // Each `plugins/<id>/tests/cases.json` holds small scenes with the answers that the plugin must give.
 // A game script makes the calls, so a case covers the whole way from a script to the plugin and back.
 // Commands go out at the tick of the call. Queries read the state that the tick before left.

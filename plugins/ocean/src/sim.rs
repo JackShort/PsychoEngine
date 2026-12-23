@@ -138,8 +138,11 @@ pub struct OceanState {
     pub hull_packet: hydro::Packet,
     pub hull_owners: Vec<String>,
     pub compiled_hydrology: CompiledHydrology,
+    /// The ground under the sea.
     pub terrain_snapshot: Terrain,
     pub terrain_digest: String,
+    /// The ground of the live cells, for lakes and rivers, if the sea needs another.
+    pub live_ground: Option<Terrain>,
 }
 
 impl OceanState {
@@ -243,6 +246,7 @@ impl OceanState {
             compiled_hydrology,
             terrain_snapshot,
             terrain_digest,
+            live_ground: None,
         };
         state.rebuild_derived(physics);
         Ok(state)
@@ -356,13 +360,36 @@ impl OceanState {
         self.compiled_hydrology.wakes = wakes;
     }
 
-    /// Keep up with the ground of a streamed world, which comes and goes with its cells.
-    fn follow(&mut self, ctx: &TickCtx<'_>) {
-        let Some(region) = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
-            return;
+    /// Take the ground as it is now. That of a streamed world comes and goes with its cells: it
+    /// ends with the live ones, and it is that of the layer the frame's origin is in. The sea
+    /// belongs to the layer that the level opened in, and its shore reaches farther.
+    fn take_ground(&mut self, stage: &world::Stage) -> Result<()> {
+        let Some(region) = stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
+            self.terrain_snapshot = stage.terrain.clone();
+            return Ok(());
         };
-        // The ground of a region follows from these two.
-        self.terrain_digest = format!("{:?}+{}", region.origin, region.span);
+        let (world, origin) = (&region.world, region.origin);
+        let size = world.grid.size as f32;
+        let layer = origin[1] + (self.frame[1] / size).round() as i32;
+        let live = region.cells.iter().map(|c| c[0].abs_diff(origin[0]).max(c[2].abs_diff(origin[2])));
+        let near = world.stream.recenter() + (shelf::SIGHT / size).ceil() as u32;
+        let reach = live.fold(near, u32::max);
+        if !self.spectral_active || layer == origin[1] && region.span / 2 >= reach {
+            self.terrain_snapshot = stage.terrain.clone();
+            self.terrain_digest = format!("{origin:?}+{}", region.span);
+            self.live_ground = None;
+            return Ok(());
+        }
+        let digest = format!("{origin:?}+{layer}+{reach}");
+        if self.terrain_digest != digest {
+            self.terrain_snapshot = world.ground_of(origin, layer, reach)?;
+            self.terrain_digest = digest;
+        }
+        self.live_ground = Some(stage.terrain.clone());
+        Ok(())
+    }
+    fn live_ground(&self) -> &Terrain {
+        self.live_ground.as_ref().unwrap_or(&self.terrain_snapshot)
     }
 
     /// Take the decks, the wakes and the hulls from the bodies as they are now. Answers with the
@@ -556,7 +583,7 @@ impl WaterField for OceanState {
         if !self.spectral_active && !self.compiled_hydrology.configured {
             return self
                 .compiled_hydrology
-                .for_body(&self.terrain_snapshot, point.xz(), seconds, owner, deck_pose)
+                .for_body(self.live_ground(), point.xz(), seconds, owner, deck_pose)
                 .map(|s| bounded_to_sample(&s));
         }
 
@@ -589,7 +616,7 @@ impl WaterField for OceanState {
         if self.compiled_hydrology.configured {
             best = self
                 .compiled_hydrology
-                .rest_height(&self.terrain_snapshot, x, z);
+                .rest_height(self.live_ground(), x, z);
         }
         if self.spectral_active {
             let h = self.spectral.level;
@@ -604,18 +631,18 @@ impl WaterField for OceanState {
         if !self.compiled_hydrology.configured && !self.spectral_active {
             return self
                 .compiled_hydrology
-                .rest_height(&self.terrain_snapshot, x, z);
+                .rest_height(self.live_ground(), x, z);
         }
         best
     }
 
     fn bank(&self, x: f32, z: f32) -> f32 {
         if !self.compiled_hydrology.configured && !self.spectral_active {
-            return self.compiled_hydrology.bank(&self.terrain_snapshot, x, z);
+            return self.compiled_hydrology.bank(self.live_ground(), x, z);
         }
         let mut best = 1000.0f32;
         if self.compiled_hydrology.configured {
-            best = best.min(self.compiled_hydrology.bank(&self.terrain_snapshot, x, z));
+            best = best.min(self.compiled_hydrology.bank(self.live_ground(), x, z));
         }
         if self.spectral_active {
             let h = self.spectral.level;
@@ -634,12 +661,12 @@ impl WaterField for OceanState {
         if !self.compiled_hydrology.configured && !self.spectral_active {
             return self
                 .compiled_hydrology
-                .sand_fraction(&self.terrain_snapshot, x, z, height, noise);
+                .sand_fraction(self.live_ground(), x, z, height, noise);
         }
         let mut best = 0.0f32;
         if self.compiled_hydrology.configured {
             best = best.max(self.compiled_hydrology.sand_fraction(
-                &self.terrain_snapshot,
+                self.live_ground(),
                 x,
                 z,
                 height,
@@ -1271,7 +1298,7 @@ impl SimPlugin for OceanPlugin {
             .ok_or("invalid OceanState")?;
         ocean.tick = ctx.tick;
         ocean.water_y = ctx.stage.water_y;
-        ocean.terrain_snapshot = ctx.stage.terrain.clone();
+        ocean.take_ground(ctx.stage)?;
         let seconds = ctx.tick as f32 / world::HZ as f32;
 
         // 1. Update bounded hydrology dry decks & cosmetic wakes.
@@ -1297,8 +1324,6 @@ impl SimPlugin for OceanPlugin {
         if ocean.hulls.len() > MAX_HULLS {
             return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));
         }
-
-        ocean.follow(ctx);
 
         // Refresh rock world positions from physics / presentation poses.
         for (id, rock) in ocean.rocks.iter_mut() {
@@ -1352,7 +1377,7 @@ impl SimPlugin for OceanPlugin {
         let sea_copy = ocean.sea_packet.clone();
         let basis_copy = ocean.basis;
         let trail_copy = ocean.trail.clone();
-        let terrain_ref = &ctx.stage.terrain;
+        let terrain_ref = &ocean.terrain_snapshot;
         let hydrology_ref = &ocean.compiled_hydrology;
 
         let (hulls_packet, owners) = hydro::step(
@@ -1426,7 +1451,7 @@ impl SimPlugin for OceanPlugin {
             .as_any_mut()
             .downcast_mut::<OceanState>()
             .ok_or("invalid OceanState")?;
-        ocean.terrain_snapshot = stage.terrain.clone();
+        ocean.take_ground(stage)?;
         ocean.read_bodies(&stage.terrain, physics, ocean.tick);
         ocean.rebuild_sea_packet();
         Ok(())

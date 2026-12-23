@@ -11,6 +11,10 @@ pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// How far from the middle of the detailed water its ground is looked up: 64 m on the grid, the
+/// 14 m that a wave came over, and some spare.
+pub const SIGHT: f32 = 82.0;
+
 fn terrain_bed(terrain: &Terrain, level: f32, x: f32, z: f32) -> f32 {
     terrain.ground(x, z).unwrap_or(level - 10_000.0)
 }

@@ -158,6 +158,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
 - A lamp in a cell shines only while the cell is live. Beyond that, only the emission of a stand-in shows where it is. Raise `load` to see lamps from farther away, or put a landmark in the shared scene.
 - Surf, shoaling waves, wakes and the thin water on a beach exist within 64 m of the frame origin only. Farther away the sea has its open waves, in the picture as for what floats. When the origin moves, the shore changes with it.
+- The sea belongs to the layer in which the level opens. Its shore follows the ground of that layer, also of cells that aren't live, and also while the origin is in another layer.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 
 ## Measurements
