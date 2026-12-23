@@ -33,6 +33,9 @@ impl Sub{
     pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent){
         self.targets.rebind_models(d,p,r);
     }
+    pub(super) fn ensure_custom_gbuf(&mut self,d:&Device,p:&Programs,r:&Persistent){
+        self.targets.ensure_custom_gbuf(d,p,r);
+    }
     pub(super) fn ensure_viewmodel(&mut self,d:&Device){
         self.targets.ensure_viewmodel(d);
     }
@@ -41,7 +44,7 @@ impl Sub{
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.particles.iter().flat_map(|v|v.images())).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.particles.iter().flat_map(|v|v.images())).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+t.custom_gbuf.as_ref().map_or(0,|c|c.bytes)+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{

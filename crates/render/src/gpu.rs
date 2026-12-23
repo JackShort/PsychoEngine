@@ -97,7 +97,7 @@ pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{
 }
 #[path="shader_source.rs"] pub(crate) mod shader_source;
 #[cfg(not(target_arch="wasm32"))]
-pub use crate::pipeline_batch::{CompileRecord,compute,module,render,render_timed};
+pub use crate::pipeline_batch::{CompileRecord,compute,module,module_timed,render,render_timed};
 /// The browser's own calls group its pipelines, so nothing is grouped here.
 #[cfg(target_arch="wasm32")]
 pub use ungrouped::{CompileRecord,compute,module,module_timed,render,render_timed};
@@ -214,6 +214,8 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  let layer=fs==Some("dust_layer");let particles=layer||fs==Some("dust");
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");
+ let custom_resolve=fs==Some("custom_resolve");
+ let custom_gbuf=fs==Some("custom_gbuf_model");
  let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID})];
@@ -225,8 +227,10 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
      // normals. Transparency cannot blend over or replace either signal.
      // Visibility buffer resolve writes color, motion, and all active signals
      // when a SW-rasterized pixel passes the Reverse-Z Greater depth test.
+     // Deferred custom resolve writes color, motion, normals, scatter, and
+     // indirect while preserving R32Uint coverage tags (`ColorWrites::empty()`).
      let hides=layer&&slot==1;
-     let writes=if depth_only{false}else if vis_resolve{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded};
+     let writes=if depth_only{false}else if vis_resolve||custom_gbuf{true}else if slot<2{!prepass}else if format==F::R32Uint{prepass}else{shaded||custom_resolve};
      // The opaque colour's alpha holds the share that ambient occlusion may
      // darken. A blended surface scales it by what it lets through, so the
      // composite darkens only the opaque light seen behind it.
@@ -241,8 +245,8 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
    vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs=="visual"{&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
    primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
-   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(vis_resolve||(!sky&&!shaded&&!transparent)),
-     depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if vis_resolve{w::CompareFunction::Greater}else if shaded{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
+   depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(vis_resolve||(!sky&&!shaded&&!transparent&&!custom_resolve&&!custom_gbuf)),
+     depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if vis_resolve{w::CompareFunction::Greater}else if custom_resolve{w::CompareFunction::Always}else if shaded||custom_gbuf{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
      bias:if shadow{w::DepthBiasState{constant:2,slope_scale:1.1,clamp:0.}}else{Default::default()}}),
    multisample:Default::default(),fragment:fs.map(|name|w::FragmentState{module,entry_point:Some(name),compilation_options:w::PipelineCompilationOptions{constants,..Default::default()},targets:&targets}),
    multiview_mask:None,cache:None

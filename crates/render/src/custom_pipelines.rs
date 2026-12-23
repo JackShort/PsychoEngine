@@ -1,11 +1,19 @@
-//! Per-Master compiled render pipelines with BLAKE3 caching (bounded LRU),
-//! minimal pass specialization, lazy runtime upgrades, parallel native
-//! compilation, async wasm32 `PipelineBatch` integration, and compile-time
-//! + DXIL disk-cache telemetry.
+//! Phase 3 two-module split per-Master compiled render pipelines with BLAKE3
+//! caching (bounded LRU), minimal pass specialization, lazy runtime upgrades,
+//! parallel native compilation, async wasm32 `PipelineBatch` integration, and
+//! compile-time + DXIL disk-cache telemetry.
+//!
+//! Opaque and masked `Program::Plain` custom Masters compile ONLY the lean
+//! lighting-free `custom_gbuf.wgsl` module (`GbufMasterPrograms`) and NEVER
+//! touch `main.wgsl`. Forward-only Masters (translucent, viewmodel opaque,
+//! `Program::Deep`/`Living`, terrain, or non-deferred slab/lightmap/RTT
+//! fallback) compile `ForwardMasterPrograms` from `main.wgsl` only when needed.
 
 use super::{graphics, opaque};
+use crate::custom_gbuf::CUSTOM_GBUF_FORMATS;
 use crate::gpu::{
-    CompileRecord, ForwardFeatures, forward_surface_timed, raster_timed, viewmodel_blend_timed,
+    CompileRecord, ForwardFeatures, forward_surface_timed, module_timed, raster_timed,
+    viewmodel_blend_timed,
 };
 use serde_json::{Value, json};
 use std::{
@@ -18,14 +26,75 @@ use world::materials::{
     resolve,
 };
 
-/// Maximum cached compiled `MasterPrograms` entries retained in the LRU so
-/// undo/redo of a Master WGSL edit resolves as a 0 ms cache hit.
+/// Maximum cached compiled entries retained per LRU (`gbuf_lru` and
+/// `forward_lru`) so undo/redo of a Master WGSL edit resolves as a 0 ms hit.
 const LRU_CAPACITY: usize = 96;
 
-/// Every render-environment parameter baked into `main.wgsl` and its forward
-/// pipelines. Changing any field produces a distinct BLAKE3 cache key.
+/// Maps `opaque::Demand` to the exact 6-bit index (`0..64`) matching
+/// `opaque::Demand::formats()`.
+pub(super) fn signals_mask(s: opaque::Demand) -> usize {
+    s.normals as usize
+        | ((s.ids as usize) << 1)
+        | ((s.material_ids as usize) << 2)
+        | ((s.feedback as usize) << 3)
+        | ((s.scatter as usize) << 4)
+        | ((s.indirect as usize) << 5)
+}
+
+/// Environment key for lean lighting-free `custom_gbuf.wgsl` modules.
+/// Explicitly EXCLUDES `ForwardFeatures`, `ray_queries`, `rtt`,
+/// `signals.scatter`, `signals.indirect`, and `signals.normals` (unless
+/// `normals` shifts an active `R32Uint` coverage output location).
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct PipelineEnvKey {
+pub(super) struct GbufEnvKey {
+    pub detail: bool,
+    pub feedback: bool,
+    pub ids: bool,
+    pub material_ids: bool,
+    pub normals_offset: bool,
+    pub has_deform: bool,
+    pub has_pres_sim: bool,
+    pub graph_digest: [u8; 32],
+}
+
+impl GbufEnvKey {
+    fn gbuf_demand(&self) -> opaque::Demand {
+        opaque::Demand {
+            normals: self.normals_offset,
+            ids: self.ids,
+            material_ids: self.material_ids,
+            deformation: self.has_deform,
+            presentation_sim: self.has_pres_sim,
+            fixed_products: false,
+            scatter: false,
+            feedback: self.feedback,
+            indirect: false,
+        }
+    }
+
+    pub fn cache_key(&self, master_fingerprint: [u8; 32]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"oe-master-gbuf-v3");
+        h.update(&master_fingerprint);
+        let bits: u8 = u8::from(self.detail)
+            | (u8::from(self.feedback) << 1)
+            | (u8::from(self.ids) << 2)
+            | (u8::from(self.material_ids) << 3)
+            | (u8::from(self.normals_offset) << 4)
+            | (u8::from(self.has_deform) << 5)
+            | (u8::from(self.has_pres_sim) << 6);
+        h.update(&[bits]);
+        h.update(&self.graph_digest);
+        *h.finalize().as_bytes()
+    }
+}
+
+/// Every render-environment parameter baked into `main.wgsl` and its forward
+/// pipelines. Changing any field produces a distinct BLAKE3 cache key for
+/// `ForwardMasterPrograms`, while `GbufMasterPrograms` remains invariant under
+/// `ForwardFeatures`, `ray_queries`, `rtt`, `scatter`, and `indirect`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ForwardEnvKey {
     pub signals: opaque::Demand,
     pub forward: ForwardFeatures,
     pub detail: bool,
@@ -34,7 +103,7 @@ pub(super) struct PipelineEnvKey {
     pub graph_digest: [u8; 32],
 }
 
-impl PipelineEnvKey {
+impl ForwardEnvKey {
     pub fn new(
         signals: opaque::Demand,
         forward: ForwardFeatures,
@@ -51,6 +120,24 @@ impl PipelineEnvKey {
             ray_queries,
             graph_digest,
         }
+    }
+
+    pub fn gbuf_key(&self) -> GbufEnvKey {
+        let s = &self.signals;
+        GbufEnvKey {
+            detail: self.detail,
+            feedback: s.feedback,
+            ids: s.ids,
+            material_ids: s.material_ids,
+            normals_offset: s.normals && (s.ids || s.material_ids || s.feedback),
+            has_deform: s.deformation,
+            has_pres_sim: s.presentation_sim,
+            graph_digest: self.graph_digest,
+        }
+    }
+
+    pub fn signals_mask(&self) -> usize {
+        signals_mask(self.signals)
     }
 
     fn feed_blake3(&self, h: &mut blake3::Hasher) {
@@ -82,34 +169,55 @@ impl PipelineEnvKey {
     }
 }
 
-/// Minimal set of render pipelines required by a single programmable Master.
+/// Pipelines compiled from the lean `custom_gbuf.wgsl` module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct MasterNeed {
-    pub solid: bool,
-    pub deep: bool,
-    pub living: bool,
-    pub blend: bool,
-    pub viewmodel_blend: bool,
+pub(super) struct GbufNeed {
+    pub gbuf_model: bool,
     pub solid_coverage: bool,
     pub coverage_0: bool,
     pub coverage_1: bool,
     pub shadow_opaque: bool,
     pub shadow_cutout: bool,
+}
+
+impl GbufNeed {
+    pub fn is_empty(&self) -> bool {
+        !(self.gbuf_model
+            || self.solid_coverage
+            || self.coverage_0
+            || self.coverage_1
+            || self.shadow_opaque
+            || self.shadow_cutout)
+    }
+
+    pub fn union_with(&mut self, other: Self) {
+        self.gbuf_model |= other.gbuf_model;
+        self.solid_coverage |= other.solid_coverage;
+        self.coverage_0 |= other.coverage_0;
+        self.coverage_1 |= other.coverage_1;
+        self.shadow_opaque |= other.shadow_opaque;
+        self.shadow_cutout |= other.shadow_cutout;
+    }
+}
+
+/// Pipelines compiled from the full `main.wgsl` forward lighting module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ForwardNeed {
+    pub solid: bool,
+    pub deep: bool,
+    pub living: bool,
+    pub blend: bool,
+    pub viewmodel_blend: bool,
     pub terrain_scenery: bool,
 }
 
-impl MasterNeed {
+impl ForwardNeed {
     pub fn is_empty(&self) -> bool {
         !(self.solid
             || self.deep
             || self.living
             || self.blend
             || self.viewmodel_blend
-            || self.solid_coverage
-            || self.coverage_0
-            || self.coverage_1
-            || self.shadow_opaque
-            || self.shadow_cutout
             || self.terrain_scenery)
     }
 
@@ -119,13 +227,15 @@ impl MasterNeed {
         self.living |= other.living;
         self.blend |= other.blend;
         self.viewmodel_blend |= other.viewmodel_blend;
-        self.solid_coverage |= other.solid_coverage;
-        self.coverage_0 |= other.coverage_0;
-        self.coverage_1 |= other.coverage_1;
-        self.shadow_opaque |= other.shadow_opaque;
-        self.shadow_cutout |= other.shadow_cutout;
         self.terrain_scenery |= other.terrain_scenery;
     }
+}
+
+/// Combined minimal set of render pipelines required by a programmable Master.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MasterNeed {
+    pub gbuf: GbufNeed,
+    pub forward: ForwardNeed,
 }
 
 /// Owned, `Send + Sync` per-Master compilation specification extracted from
@@ -146,34 +256,40 @@ pub(super) struct CustomProjectPlan {
     pub masters: Vec<MasterSpec>,
 }
 
-fn collect_viewmodel_materials(
+fn collect_entity_materials(
     v: &world::Visual,
     in_viewmodel: bool,
     project: &world::Project,
     vm_masters: &mut HashSet<String>,
+    world_masters: &mut HashSet<String>,
 ) {
     let vm = in_viewmodel || v.viewmodel;
-    if vm {
+    {
+        let dst: &mut HashSet<String> = if vm { vm_masters } else { world_masters };
         if let Some(id) = v.material.as_deref()
             && let Some(r) = resolve(project, id)
             && r.is_programmable()
         {
-            vm_masters.insert(r.master_id.to_owned());
+            dst.insert(r.master_id.to_owned());
         }
         for id in v.materials.values() {
             if let Some(r) = resolve(project, id)
                 && r.is_programmable()
             {
-                vm_masters.insert(r.master_id.to_owned());
+                dst.insert(r.master_id.to_owned());
             }
         }
     }
     for child in &v.parts {
-        collect_viewmodel_materials(child, vm, project, vm_masters);
+        collect_entity_materials(child, vm, project, vm_masters, world_masters);
     }
 }
 
 impl CustomProjectPlan {
+    pub fn has_deferred(&self) -> bool {
+        self.masters.iter().any(|m| m.need.gbuf.gbuf_model)
+    }
+
     pub fn from_project(project: &world::Project) -> Result<Self, String> {
         let indices = master_indices(project);
         if indices.is_empty() {
@@ -190,9 +306,10 @@ impl CustomProjectPlan {
             .map(|r| r.master_id.to_owned());
 
         let mut vm_masters: HashSet<String> = HashSet::new();
+        let mut world_masters: HashSet<String> = HashSet::new();
         for entity in &project.scene.entities {
             if let Some(v) = &entity.components.visual {
-                collect_viewmodel_materials(v, false, project, &mut vm_masters);
+                collect_entity_materials(v, false, project, &mut vm_masters, &mut world_masters);
             }
         }
 
@@ -202,52 +319,74 @@ impl CustomProjectPlan {
                 continue;
             };
             let compiled = compile_master_shader(project, &id)?;
-            let mut any_opaque = mat.blend == BlendMode::Opaque;
-            let mut any_masked = mat.blend == BlendMode::Masked;
-            let mut any_translucent = mat.blend == BlendMode::Translucent;
+            let mut any_opaque = false;
+            let mut any_masked = false;
+            let mut any_translucent = false;
+            let mut any_plain_deferred = false;
+            let mut any_plain_forward = false;
             let mut any_deep = false;
             let mut any_living = false;
 
-            let mut note_shading = |shading: Option<world::shading::Shading>| {
+            let mut note_variant = |blend: BlendMode, shading: Option<world::shading::Shading>| {
+                match blend {
+                    BlendMode::Opaque => any_opaque = true,
+                    BlendMode::Masked => any_masked = true,
+                    BlendMode::Translucent => {
+                        any_translucent = true;
+                        return;
+                    }
+                }
                 if let Some(s) = shading {
                     match crate::visual::Program::of(s.family as usize, false) {
                         crate::visual::Program::Deep => any_deep = true,
                         crate::visual::Program::Living => any_living = true,
-                        crate::visual::Program::Plain => {}
+                        crate::visual::Program::Plain => {
+                            let non_deferred = crate::visual::has_non_deferred_slab(s)
+                                || (s.family == world::shading::Family::Glass && s.weight > 0.0);
+                            if non_deferred {
+                                any_plain_forward = true;
+                            } else {
+                                any_plain_deferred = true;
+                            }
+                        }
                     }
+                } else {
+                    any_plain_deferred = true;
                 }
             };
-            note_shading(mat.shading);
 
+            note_variant(mat.blend, mat.shading);
             for inst in project.material_instances.values() {
                 if inst.parent != id {
                     continue;
                 }
-                match inst.blend.unwrap_or(mat.blend) {
-                    BlendMode::Opaque => any_opaque = true,
-                    BlendMode::Masked => any_masked = true,
-                    BlendMode::Translucent => any_translucent = true,
-                }
-                note_shading(inst.shading.or(mat.shading));
+                note_variant(inst.blend.unwrap_or(mat.blend), inst.shading.or(mat.shading));
             }
 
             let any_terrain = terrain_master.as_deref() == Some(id.as_str());
-            let any_viewmodel_translucent = any_translucent && vm_masters.contains(&id);
+            let in_vm = vm_masters.contains(&id);
+            let in_world = world_masters.contains(&id);
+            let any_opaque_or_masked = any_opaque || any_masked;
             let has_vertex = compiled.has_vertex;
             let has_surface = compiled.has_surface;
 
             let need = MasterNeed {
-                solid: any_opaque || any_masked,
-                deep: any_deep && (any_opaque || any_masked),
-                living: any_living && (any_opaque || any_masked),
-                blend: any_translucent,
-                viewmodel_blend: any_viewmodel_translucent,
-                solid_coverage: has_vertex && any_opaque,
-                coverage_0: any_masked,
-                coverage_1: any_masked || has_vertex,
-                shadow_opaque: has_vertex && any_opaque,
-                shadow_cutout: any_masked || (has_vertex && any_translucent),
-                terrain_scenery: any_terrain && has_surface,
+                gbuf: GbufNeed {
+                    gbuf_model: any_plain_deferred && (!in_vm || in_world),
+                    solid_coverage: has_vertex && any_opaque,
+                    coverage_0: any_masked,
+                    coverage_1: any_masked || has_vertex,
+                    shadow_opaque: has_vertex && any_opaque,
+                    shadow_cutout: any_masked || (has_vertex && any_translucent),
+                },
+                forward: ForwardNeed {
+                    solid: any_plain_forward || (in_vm && any_plain_deferred),
+                    deep: any_deep && any_opaque_or_masked,
+                    living: any_living && any_opaque_or_masked,
+                    blend: any_translucent,
+                    viewmodel_blend: any_translucent && in_vm,
+                    terrain_scenery: any_terrain && has_surface,
+                },
             };
 
             masters.push(MasterSpec {
@@ -288,23 +427,140 @@ impl MasterTelemetry {
     }
 }
 
-/// Compiled shader module and minimal render pipelines for a single programmable
-/// Master Material, keyed by `BLAKE3("oe-master-pipeline-v2" || fp || env)`.
-pub(super) struct MasterPrograms {
+/// Format-specific coverage pipelines for a `GbufMasterPrograms` entry,
+/// indexed by `signals_mask` (`0..64`) so `gbuf_model` and shadow pipelines
+/// never recompile when `signals.scatter` / `signals.indirect` change.
+struct GbufCoverageVariant {
+    solid_coverage: OnceLock<RenderPipeline>,
+    coverage: [OnceLock<RenderPipeline>; 2],
+}
+
+impl GbufCoverageVariant {
+    fn new() -> Self {
+        Self {
+            solid_coverage: OnceLock::new(),
+            coverage: [OnceLock::new(), OnceLock::new()],
+        }
+    }
+
+    fn count(&self) -> usize {
+        usize::from(self.solid_coverage.get().is_some())
+            + usize::from(self.coverage[0].get().is_some())
+            + usize::from(self.coverage[1].get().is_some())
+    }
+}
+
+/// Lean lighting-free shader module (`custom_gbuf.wgsl`) and thin G-buffer,
+/// coverage, and shadow pipelines for one Master Material, keyed by
+/// `BLAKE3("oe-master-gbuf-v3" || fp || gbuf_env)`.
+pub(super) struct GbufMasterPrograms {
     #[allow(dead_code)]
     pub master_name: String,
     pub digest: [u8; 32],
-    pub has_surface: bool,
-    pub has_mask: bool,
-    pub has_vertex: bool,
-    pub bindings: MasterBindingUsage,
+    pub module: w::ShaderModule,
+    gbuf_model: OnceLock<RenderPipeline>,
+    shadow_opaque: [OnceLock<RenderPipeline>; 2],
+    shadow_cutout: [OnceLock<RenderPipeline>; 2],
+    coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 64]>,
+    telemetry: Mutex<MasterTelemetry>,
+}
+
+impl GbufMasterPrograms {
+    pub fn gbuf_model(&self) -> Option<&RenderPipeline> {
+        self.gbuf_model.get()
+    }
+    pub fn solid_coverage(&self, mask: usize) -> Option<&RenderPipeline> {
+        self.coverage_variants[mask]
+            .get()
+            .and_then(|v| v.solid_coverage.get())
+    }
+    pub fn coverage(&self, mask: usize, idx: usize) -> Option<&RenderPipeline> {
+        self.coverage_variants[mask]
+            .get()
+            .and_then(|v| v.coverage[idx].get())
+    }
+    pub fn shadow_opaque(&self, level: usize) -> Option<&RenderPipeline> {
+        self.shadow_opaque[level].get()
+    }
+    pub fn shadow_cutout(&self, level: usize) -> Option<&RenderPipeline> {
+        self.shadow_cutout[level].get()
+    }
+
+    pub fn pipeline_count(&self, mask: usize) -> usize {
+        usize::from(self.gbuf_model.get().is_some())
+            + usize::from(self.shadow_opaque[0].get().is_some())
+            + usize::from(self.shadow_opaque[1].get().is_some())
+            + usize::from(self.shadow_cutout[0].get().is_some())
+            + usize::from(self.shadow_cutout[1].get().is_some())
+            + self.coverage_variants[mask].get().map_or(0, GbufCoverageVariant::count)
+    }
+
+    pub fn current_need(&self, mask: usize) -> GbufNeed {
+        GbufNeed {
+            gbuf_model: self.gbuf_model.get().is_some(),
+            solid_coverage: self.solid_coverage(mask).is_some(),
+            coverage_0: self.coverage(mask, 0).is_some(),
+            coverage_1: self.coverage(mask, 1).is_some(),
+            shadow_opaque: self.shadow_opaque[0].get().is_some(),
+            shadow_cutout: self.shadow_cutout[0].get().is_some(),
+        }
+    }
+
+    pub fn missing(&self, need: GbufNeed, mask: usize) -> GbufNeed {
+        GbufNeed {
+            gbuf_model: need.gbuf_model && self.gbuf_model.get().is_none(),
+            solid_coverage: need.solid_coverage && self.solid_coverage(mask).is_none(),
+            coverage_0: need.coverage_0 && self.coverage(mask, 0).is_none(),
+            coverage_1: need.coverage_1 && self.coverage(mask, 1).is_none(),
+            shadow_opaque: need.shadow_opaque
+                && (self.shadow_opaque[0].get().is_none() || self.shadow_opaque[1].get().is_none()),
+            shadow_cutout: need.shadow_cutout
+                && (self.shadow_cutout[0].get().is_none() || self.shadow_cutout[1].get().is_none()),
+        }
+    }
+
+    pub fn telemetry(&self) -> MasterTelemetry {
+        *self.telemetry.lock().unwrap()
+    }
+
+    fn install_built(&self, built: BuiltGbufPipelines) {
+        if let Some(p) = built.gbuf_model {
+            let _ = self.gbuf_model.set(p);
+        }
+        if built.solid_coverage.is_some() || built.coverage_0.is_some() || built.coverage_1.is_some() {
+            let var = self.coverage_variants[built.signals_mask].get_or_init(GbufCoverageVariant::new);
+            if let Some(p) = built.solid_coverage {
+                let _ = var.solid_coverage.set(p);
+            }
+            if let Some(p) = built.coverage_0 {
+                let _ = var.coverage[0].set(p);
+            }
+            if let Some(p) = built.coverage_1 {
+                let _ = var.coverage[1].set(p);
+            }
+        }
+        if let Some([p0, p1]) = built.shadow_opaque {
+            let _ = self.shadow_opaque[0].set(p0);
+            let _ = self.shadow_opaque[1].set(p1);
+        }
+        if let Some([p0, p1]) = built.shadow_cutout {
+            let _ = self.shadow_cutout[0].set(p0);
+            let _ = self.shadow_cutout[1].set(p1);
+        }
+        self.telemetry.lock().unwrap().merge(built.telemetry);
+    }
+}
+
+/// Full forward lighting shader module (`main.wgsl`) and forward-only
+/// pipelines for one Master Material, keyed by
+/// `BLAKE3("oe-master-pipeline-v2" || fp || fwd_env)`.
+pub(super) struct ForwardMasterPrograms {
+    #[allow(dead_code)]
+    pub master_name: String,
+    pub digest: [u8; 32],
     pub ray_queries: bool,
     pub module: w::ShaderModule,
     solid: OnceLock<RenderPipeline>,
-    solid_coverage: OnceLock<RenderPipeline>,
-    coverage: [OnceLock<RenderPipeline>; 2],
-    shadow_opaque: [OnceLock<RenderPipeline>; 2],
-    shadow_cutout: [OnceLock<RenderPipeline>; 2],
     blend: OnceLock<RenderPipeline>,
     viewmodel_blend: OnceLock<RenderPipeline>,
     deep: OnceLock<RenderPipeline>,
@@ -313,21 +569,9 @@ pub(super) struct MasterPrograms {
     telemetry: Mutex<MasterTelemetry>,
 }
 
-impl MasterPrograms {
+impl ForwardMasterPrograms {
     pub fn solid(&self) -> Option<&RenderPipeline> {
         self.solid.get()
-    }
-    pub fn solid_coverage(&self) -> Option<&RenderPipeline> {
-        self.solid_coverage.get()
-    }
-    pub fn coverage(&self, idx: usize) -> Option<&RenderPipeline> {
-        self.coverage[idx].get()
-    }
-    pub fn shadow_opaque(&self, level: usize) -> Option<&RenderPipeline> {
-        self.shadow_opaque[level].get()
-    }
-    pub fn shadow_cutout(&self, level: usize) -> Option<&RenderPipeline> {
-        self.shadow_cutout[level].get()
     }
     pub fn blend(&self) -> Option<&RenderPipeline> {
         self.blend.get()
@@ -347,13 +591,6 @@ impl MasterPrograms {
 
     pub fn pipeline_count(&self) -> usize {
         usize::from(self.solid.get().is_some())
-            + usize::from(self.solid_coverage.get().is_some())
-            + usize::from(self.coverage[0].get().is_some())
-            + usize::from(self.coverage[1].get().is_some())
-            + usize::from(self.shadow_opaque[0].get().is_some())
-            + usize::from(self.shadow_opaque[1].get().is_some())
-            + usize::from(self.shadow_cutout[0].get().is_some())
-            + usize::from(self.shadow_cutout[1].get().is_some())
             + usize::from(self.blend.get().is_some())
             + usize::from(self.viewmodel_blend.get().is_some())
             + usize::from(self.deep.get().is_some())
@@ -361,36 +598,24 @@ impl MasterPrograms {
             + usize::from(self.terrain_scenery.get().is_some())
     }
 
-    pub fn current_need(&self) -> MasterNeed {
-        MasterNeed {
+    pub fn current_need(&self) -> ForwardNeed {
+        ForwardNeed {
             solid: self.solid.get().is_some(),
             deep: self.deep.get().is_some(),
             living: self.living.get().is_some(),
             blend: self.blend.get().is_some(),
             viewmodel_blend: self.viewmodel_blend.get().is_some(),
-            solid_coverage: self.solid_coverage.get().is_some(),
-            coverage_0: self.coverage[0].get().is_some(),
-            coverage_1: self.coverage[1].get().is_some(),
-            shadow_opaque: self.shadow_opaque[0].get().is_some(),
-            shadow_cutout: self.shadow_cutout[0].get().is_some(),
             terrain_scenery: self.terrain_scenery.get().is_some(),
         }
     }
 
-    pub fn missing(&self, need: MasterNeed) -> MasterNeed {
-        MasterNeed {
+    pub fn missing(&self, need: ForwardNeed) -> ForwardNeed {
+        ForwardNeed {
             solid: need.solid && self.solid.get().is_none(),
             deep: need.deep && self.deep.get().is_none(),
             living: need.living && self.living.get().is_none(),
             blend: need.blend && self.blend.get().is_none(),
             viewmodel_blend: need.viewmodel_blend && self.viewmodel_blend.get().is_none(),
-            solid_coverage: need.solid_coverage && self.solid_coverage.get().is_none(),
-            coverage_0: need.coverage_0 && self.coverage[0].get().is_none(),
-            coverage_1: need.coverage_1 && self.coverage[1].get().is_none(),
-            shadow_opaque: need.shadow_opaque
-                && (self.shadow_opaque[0].get().is_none() || self.shadow_opaque[1].get().is_none()),
-            shadow_cutout: need.shadow_cutout
-                && (self.shadow_cutout[0].get().is_none() || self.shadow_cutout[1].get().is_none()),
             terrain_scenery: need.terrain_scenery && self.terrain_scenery.get().is_none(),
         }
     }
@@ -399,26 +624,9 @@ impl MasterPrograms {
         *self.telemetry.lock().unwrap()
     }
 
-    fn install_built(&self, built: BuiltPipelines) {
+    fn install_built(&self, built: BuiltForwardPipelines) {
         if let Some(p) = built.solid {
             let _ = self.solid.set(p);
-        }
-        if let Some(p) = built.solid_coverage {
-            let _ = self.solid_coverage.set(p);
-        }
-        if let Some(p) = built.coverage_0 {
-            let _ = self.coverage[0].set(p);
-        }
-        if let Some(p) = built.coverage_1 {
-            let _ = self.coverage[1].set(p);
-        }
-        if let Some([p0, p1]) = built.shadow_opaque {
-            let _ = self.shadow_opaque[0].set(p0);
-            let _ = self.shadow_opaque[1].set(p1);
-        }
-        if let Some([p0, p1]) = built.shadow_cutout {
-            let _ = self.shadow_cutout[0].set(p0);
-            let _ = self.shadow_cutout[1].set(p1);
         }
         if let Some(p) = built.blend {
             let _ = self.blend.set(p);
@@ -439,15 +647,143 @@ impl MasterPrograms {
     }
 }
 
+/// Active view of a programmable Master Material combining its optional lean
+/// G-buffer programs (`custom_gbuf.wgsl`) and optional forward programs (`main.wgsl`).
+pub(super) struct MasterPrograms {
+    pub has_surface: bool,
+    pub has_mask: bool,
+    pub has_vertex: bool,
+    pub bindings: MasterBindingUsage,
+    pub signals_mask: usize,
+    pub gbuf: Option<Arc<GbufMasterPrograms>>,
+    pub forward: Option<Arc<ForwardMasterPrograms>>,
+}
+
+impl MasterPrograms {
+    pub fn gbuf_model(&self) -> Option<&RenderPipeline> {
+        self.gbuf.as_deref().and_then(GbufMasterPrograms::gbuf_model)
+    }
+    pub fn solid(&self) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(ForwardMasterPrograms::solid)
+    }
+    pub fn solid_coverage(&self) -> Option<&RenderPipeline> {
+        self.gbuf
+            .as_ref()
+            .and_then(|g| g.solid_coverage(self.signals_mask))
+    }
+    pub fn coverage(&self, idx: usize) -> Option<&RenderPipeline> {
+        self.gbuf
+            .as_ref()
+            .and_then(|g| g.coverage(self.signals_mask, idx))
+    }
+    pub fn shadow_opaque(&self, level: usize) -> Option<&RenderPipeline> {
+        self.gbuf.as_ref().and_then(|g| g.shadow_opaque(level))
+    }
+    pub fn shadow_cutout(&self, level: usize) -> Option<&RenderPipeline> {
+        self.gbuf.as_ref().and_then(|g| g.shadow_cutout(level))
+    }
+    pub fn blend(&self) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(ForwardMasterPrograms::blend)
+    }
+    pub fn viewmodel_blend(&self) -> Option<&RenderPipeline> {
+        self.forward
+            .as_deref()
+            .and_then(ForwardMasterPrograms::viewmodel_blend)
+    }
+    pub fn deep(&self) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(ForwardMasterPrograms::deep)
+    }
+    pub fn living(&self) -> Option<&RenderPipeline> {
+        self.forward.as_deref().and_then(ForwardMasterPrograms::living)
+    }
+    pub fn terrain_scenery(&self) -> Option<&RenderPipeline> {
+        self.forward
+            .as_deref()
+            .and_then(ForwardMasterPrograms::terrain_scenery)
+    }
+    pub fn ray_queries(&self) -> bool {
+        self.forward.as_ref().is_some_and(|f| f.ray_queries)
+    }
+
+    pub fn gbuf_pipeline_count(&self) -> usize {
+        self.gbuf
+            .as_ref()
+            .map_or(0, |g| g.pipeline_count(self.signals_mask))
+    }
+
+    pub fn forward_pipeline_count(&self) -> usize {
+        self.forward
+            .as_deref()
+            .map_or(0, ForwardMasterPrograms::pipeline_count)
+    }
+
+    pub fn pipeline_count(&self) -> usize {
+        self.gbuf_pipeline_count() + self.forward_pipeline_count()
+    }
+
+    pub fn path(&self) -> &'static str {
+        match (self.gbuf_pipeline_count() > 0, self.forward_pipeline_count() > 0) {
+            (true, false) => "deferred",
+            (false, true) => "forward",
+            (true, true) => "hybrid",
+            (false, false) => "none",
+        }
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        match (&self.gbuf, &self.forward) {
+            (Some(g), None) => g.digest,
+            (None, Some(f)) => f.digest,
+            (Some(g), Some(f)) => {
+                let mut h = blake3::Hasher::new();
+                h.update(&g.digest);
+                h.update(&f.digest);
+                *h.finalize().as_bytes()
+            }
+            (None, None) => [0u8; 32],
+        }
+    }
+
+    pub fn current_need(&self) -> MasterNeed {
+        MasterNeed {
+            gbuf: self
+                .gbuf
+                .as_ref()
+                .map_or_default(|g| g.current_need(self.signals_mask)),
+            forward: self
+                .forward
+                .as_deref()
+                .map_or_default(ForwardMasterPrograms::current_need),
+        }
+    }
+
+    pub fn telemetry(&self) -> MasterTelemetry {
+        let mut tel = MasterTelemetry::default();
+        if let Some(g) = &self.gbuf {
+            tel.merge(g.telemetry());
+        }
+        if let Some(f) = &self.forward {
+            tel.merge(f.telemetry());
+        }
+        tel
+    }
+}
+
 /// Value container returned from two-pass `pipeline_batch::together_timed` /
 /// `PipelineBatch` closures so Pass 1 stand-ins are never written to `OnceLock`.
-struct BuiltPipelines {
-    solid: Option<RenderPipeline>,
+struct BuiltGbufPipelines {
+    signals_mask: usize,
+    gbuf_model: Option<RenderPipeline>,
     solid_coverage: Option<RenderPipeline>,
     coverage_0: Option<RenderPipeline>,
     coverage_1: Option<RenderPipeline>,
     shadow_opaque: Option<[RenderPipeline; 2]>,
     shadow_cutout: Option<[RenderPipeline; 2]>,
+    telemetry: MasterTelemetry,
+}
+
+struct BuiltForwardPipelines {
+    solid: Option<RenderPipeline>,
     blend: Option<RenderPipeline>,
     viewmodel_blend: Option<RenderPipeline>,
     deep: Option<RenderPipeline>,
@@ -456,31 +792,25 @@ struct BuiltPipelines {
     telemetry: MasterTelemetry,
 }
 
-fn build_pipelines(
+fn build_gbuf_pipelines(
     d: &Device,
     module: &w::ShaderModule,
-    env: &PipelineEnvKey,
-    need: MasterNeed,
-) -> BuiltPipelines {
-    let attachments = env.signals.formats();
-    let coverage_writes = env.signals.ids || env.signals.material_ids || env.signals.feedback;
+    signals: opaque::Demand,
+    need: GbufNeed,
+) -> BuiltGbufPipelines {
+    let attachments = signals.formats();
+    let coverage_writes = signals.ids || signals.material_ids || signals.feedback;
     let mut telemetry = MasterTelemetry::default();
 
-    let solid = need.solid.then(|| {
-        let (p, rec) =
-            forward_surface_timed(d, module, "visual", "model_surface", attachments, env.forward);
-        telemetry.add_record(rec);
-        p
-    });
-    let deep = need.deep.then(|| {
-        let (p, rec) =
-            forward_surface_timed(d, module, "visual", "deep_surface", attachments, env.forward);
-        telemetry.add_record(rec);
-        p
-    });
-    let living = need.living.then(|| {
-        let (p, rec) =
-            forward_surface_timed(d, module, "visual", "living_surface", attachments, env.forward);
+    let gbuf_model = need.gbuf_model.then(|| {
+        let (p, rec) = raster_timed(
+            d,
+            module,
+            "visual",
+            Some("custom_gbuf_model"),
+            &CUSTOM_GBUF_FORMATS,
+            true,
+        );
         telemetry.add_record(rec);
         p
     });
@@ -518,6 +848,46 @@ fn build_pipelines(
         telemetry.add_record(r1);
         [p0, p1]
     });
+
+    BuiltGbufPipelines {
+        signals_mask: signals_mask(signals),
+        gbuf_model,
+        solid_coverage,
+        coverage_0,
+        coverage_1,
+        shadow_opaque,
+        shadow_cutout,
+        telemetry,
+    }
+}
+
+fn build_forward_pipelines(
+    d: &Device,
+    module: &w::ShaderModule,
+    env: &ForwardEnvKey,
+    need: ForwardNeed,
+) -> BuiltForwardPipelines {
+    let attachments = env.signals.formats();
+    let mut telemetry = MasterTelemetry::default();
+
+    let solid = need.solid.then(|| {
+        let (p, rec) =
+            forward_surface_timed(d, module, "visual", "model_surface", attachments, env.forward);
+        telemetry.add_record(rec);
+        p
+    });
+    let deep = need.deep.then(|| {
+        let (p, rec) =
+            forward_surface_timed(d, module, "visual", "deep_surface", attachments, env.forward);
+        telemetry.add_record(rec);
+        p
+    });
+    let living = need.living.then(|| {
+        let (p, rec) =
+            forward_surface_timed(d, module, "visual", "living_surface", attachments, env.forward);
+        telemetry.add_record(rec);
+        p
+    });
     let blend = need.blend.then(|| {
         let (p, rec) =
             forward_surface_timed(d, module, "visual", "transparent", attachments, env.forward);
@@ -536,13 +906,8 @@ fn build_pipelines(
         p
     });
 
-    BuiltPipelines {
+    BuiltForwardPipelines {
         solid,
-        solid_coverage,
-        coverage_0,
-        coverage_1,
-        shadow_opaque,
-        shadow_cutout,
         blend,
         viewmodel_blend,
         deep,
@@ -552,34 +917,46 @@ fn build_pipelines(
     }
 }
 
-struct BuiltMaster {
+struct BuiltGbufMaster {
     digest: [u8; 32],
     master_name: String,
-    has_surface: bool,
-    has_mask: bool,
-    has_vertex: bool,
-    bindings: MasterBindingUsage,
-    ray_queries: bool,
     module: w::ShaderModule,
-    pipelines: BuiltPipelines,
+    pipelines: BuiltGbufPipelines,
 }
 
-impl BuiltMaster {
-    fn into_arc(self) -> Arc<MasterPrograms> {
-        let progs = MasterPrograms {
+impl BuiltGbufMaster {
+    fn into_arc(self) -> Arc<GbufMasterPrograms> {
+        let progs = GbufMasterPrograms {
             master_name: self.master_name,
             digest: self.digest,
-            has_surface: self.has_surface,
-            has_mask: self.has_mask,
-            has_vertex: self.has_vertex,
-            bindings: self.bindings,
+            module: self.module,
+            gbuf_model: OnceLock::new(),
+            shadow_opaque: [OnceLock::new(), OnceLock::new()],
+            shadow_cutout: [OnceLock::new(), OnceLock::new()],
+            coverage_variants: Box::new(std::array::from_fn(|_| OnceLock::new())),
+            telemetry: Mutex::new(MasterTelemetry::default()),
+        };
+        progs.install_built(self.pipelines);
+        Arc::new(progs)
+    }
+}
+
+struct BuiltForwardMaster {
+    digest: [u8; 32],
+    master_name: String,
+    ray_queries: bool,
+    module: w::ShaderModule,
+    pipelines: BuiltForwardPipelines,
+}
+
+impl BuiltForwardMaster {
+    fn into_arc(self) -> Arc<ForwardMasterPrograms> {
+        let progs = ForwardMasterPrograms {
+            master_name: self.master_name,
+            digest: self.digest,
             ray_queries: self.ray_queries,
             module: self.module,
             solid: OnceLock::new(),
-            solid_coverage: OnceLock::new(),
-            coverage: [OnceLock::new(), OnceLock::new()],
-            shadow_opaque: [OnceLock::new(), OnceLock::new()],
-            shadow_cutout: [OnceLock::new(), OnceLock::new()],
             blend: OnceLock::new(),
             viewmodel_blend: OnceLock::new(),
             deep: OnceLock::new(),
@@ -592,32 +969,72 @@ impl BuiltMaster {
     }
 }
 
-struct MissTask {
+struct GbufMissTask {
     digest: [u8; 32],
     master_name: String,
     src: String,
-    has_surface: bool,
-    has_mask: bool,
-    has_vertex: bool,
-    bindings: MasterBindingUsage,
-    need: MasterNeed,
+    disable_deriv: bool,
+    need: GbufNeed,
 }
 
-struct UpgradeTask {
+struct GbufUpgradeTask {
     digest: [u8; 32],
-    existing: Arc<MasterPrograms>,
-    missing: MasterNeed,
+    existing: Arc<GbufMasterPrograms>,
+    missing: GbufNeed,
+}
+
+struct ForwardMissTask {
+    digest: [u8; 32],
+    master_name: String,
+    src: String,
+    disable_deriv: bool,
+    need: ForwardNeed,
+}
+
+struct ForwardUpgradeTask {
+    digest: [u8; 32],
+    existing: Arc<ForwardMasterPrograms>,
+    missing: ForwardNeed,
+}
+
+struct CompileBatchOutput {
+    gbuf_masters: Vec<BuiltGbufMaster>,
+    gbuf_upgrades: Vec<([u8; 32], BuiltGbufPipelines)>,
+    fwd_masters: Vec<BuiltForwardMaster>,
+    fwd_upgrades: Vec<([u8; 32], BuiltForwardPipelines)>,
 }
 
 fn compile_tasks(
     d: &Device,
-    env: &PipelineEnvKey,
-    misses: &[MissTask],
-    upgrades: &[UpgradeTask],
-) -> (Vec<BuiltMaster>, Vec<([u8; 32], BuiltPipelines)>) {
-    let mut built_masters = Vec::with_capacity(misses.len());
-    for task in misses {
-        let disable_deriv = task.has_surface || task.has_mask;
+    env: &ForwardEnvKey,
+    gbuf_misses: &[GbufMissTask],
+    gbuf_upgrades: &[GbufUpgradeTask],
+    fwd_misses: &[ForwardMissTask],
+    fwd_upgrades: &[ForwardUpgradeTask],
+) -> CompileBatchOutput {
+    let mut gbuf_masters = Vec::with_capacity(gbuf_misses.len());
+    for task in gbuf_misses {
+        let label = format!("custom gbuf {}", task.master_name);
+        let linked = crate::gpu::shader_source::link_custom_gbuf(&task.src, task.disable_deriv);
+        let (module, mod_rec) = module_timed(d, &label, linked);
+        let mut pipelines = build_gbuf_pipelines(d, &module, env.signals, task.need);
+        pipelines.telemetry.add_record(mod_rec);
+        gbuf_masters.push(BuiltGbufMaster {
+            digest: task.digest,
+            master_name: task.master_name.clone(),
+            module,
+            pipelines,
+        });
+    }
+
+    let mut gbuf_up = Vec::with_capacity(gbuf_upgrades.len());
+    for up in gbuf_upgrades {
+        let built = build_gbuf_pipelines(d, &up.existing.module, env.signals, up.missing);
+        gbuf_up.push((up.digest, built));
+    }
+
+    let mut fwd_masters = Vec::with_capacity(fwd_misses.len());
+    for task in fwd_misses {
         let label = format!("custom material {}", task.master_name);
         #[cfg(not(target_arch = "wasm32"))]
         let (module, ray_queries, pipelines) = crate::ray_query::custom_module_and_build(
@@ -625,41 +1042,42 @@ fn compile_tasks(
             &label,
             &task.src,
             env.ray_queries,
-            disable_deriv,
+            task.disable_deriv,
             |module, mod_rec, rq| {
-                let mut built = build_pipelines(d, module, env, task.need);
+                let mut built = build_forward_pipelines(d, module, env, task.need);
                 built.telemetry.add_record(mod_rec);
                 (module.clone(), rq, built)
             },
         );
         #[cfg(target_arch = "wasm32")]
         let (module, ray_queries, pipelines) = {
-            let linked = crate::gpu::shader_source::link_custom(&task.src, true, disable_deriv);
-            let (module, mod_rec) = crate::gpu::module_timed(d, &label, linked);
-            let mut built = build_pipelines(d, &module, env, task.need);
+            let linked = crate::gpu::shader_source::link_custom(&task.src, true, task.disable_deriv);
+            let (module, mod_rec) = module_timed(d, &label, linked);
+            let mut built = build_forward_pipelines(d, &module, env, task.need);
             built.telemetry.add_record(mod_rec);
             (module, false, built)
         };
-        built_masters.push(BuiltMaster {
+        fwd_masters.push(BuiltForwardMaster {
             digest: task.digest,
             master_name: task.master_name.clone(),
-            has_surface: task.has_surface,
-            has_mask: task.has_mask,
-            has_vertex: task.has_vertex,
-            bindings: task.bindings,
             ray_queries,
             module,
             pipelines,
         });
     }
 
-    let mut built_upgrades = Vec::with_capacity(upgrades.len());
-    for up in upgrades {
-        let built = build_pipelines(d, &up.existing.module, env, up.missing);
-        built_upgrades.push((up.digest, built));
+    let mut fwd_up = Vec::with_capacity(fwd_upgrades.len());
+    for up in fwd_upgrades {
+        let built = build_forward_pipelines(d, &up.existing.module, env, up.missing);
+        fwd_up.push((up.digest, built));
     }
 
-    (built_masters, built_upgrades)
+    CompileBatchOutput {
+        gbuf_masters,
+        gbuf_upgrades: gbuf_up,
+        fwd_masters,
+        fwd_upgrades: fwd_up,
+    }
 }
 
 pub(super) struct ActiveMaster {
@@ -669,7 +1087,7 @@ pub(super) struct ActiveMaster {
     pub max_displacement_m: f32,
     pub cache_hit: bool,
     pub compiled: CompiledMasterShader,
-    pub programs: Arc<MasterPrograms>,
+    pub programs: MasterPrograms,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -681,8 +1099,9 @@ pub(super) struct CustomReconcileOutcome {
 }
 
 pub(super) struct CustomPipelineCache {
-    env: PipelineEnvKey,
-    lru: HashMap<[u8; 32], (Arc<MasterPrograms>, u64)>,
+    env: ForwardEnvKey,
+    gbuf_lru: HashMap<[u8; 32], (Arc<GbufMasterPrograms>, u64)>,
+    forward_lru: HashMap<[u8; 32], (Arc<ForwardMasterPrograms>, u64)>,
     use_clock: u64,
     active: BTreeMap<u32, ActiveMaster>,
     generation: u64,
@@ -693,24 +1112,38 @@ pub(super) struct CustomPipelineCache {
 }
 
 struct PreparedReconcile {
-    env: PipelineEnvKey,
+    env: ForwardEnvKey,
     plan: CustomProjectPlan,
-    digests: Vec<[u8; 32]>,
-    misses: Vec<MissTask>,
-    upgrades: Vec<UpgradeTask>,
-    compiled_digests: HashSet<[u8; 32]>,
+    gbuf_digests: Vec<Option<[u8; 32]>>,
+    fwd_digests: Vec<Option<[u8; 32]>>,
+    gbuf_misses: Vec<GbufMissTask>,
+    gbuf_upgrades: Vec<GbufUpgradeTask>,
+    fwd_misses: Vec<ForwardMissTask>,
+    fwd_upgrades: Vec<ForwardUpgradeTask>,
+    compiled_gbuf: HashSet<[u8; 32]>,
+    compiled_fwd: HashSet<[u8; 32]>,
+}
+
+impl PreparedReconcile {
+    fn has_work(&self) -> bool {
+        !(self.gbuf_misses.is_empty()
+            && self.gbuf_upgrades.is_empty()
+            && self.fwd_misses.is_empty()
+            && self.fwd_upgrades.is_empty())
+    }
 }
 
 impl CustomPipelineCache {
     pub fn new(
         d: &Device,
         graph: Option<&world::graphics::Graph>,
-        env: PipelineEnvKey,
+        env: ForwardEnvKey,
         plan: CustomProjectPlan,
     ) -> Self {
         let mut cache = Self {
             env,
-            lru: HashMap::new(),
+            gbuf_lru: HashMap::new(),
+            forward_lru: HashMap::new(),
             use_clock: 0,
             active: BTreeMap::new(),
             generation: 0,
@@ -739,66 +1172,132 @@ impl CustomPipelineCache {
         self.active.is_empty()
     }
 
+    pub fn deferred_opaque_masters(&self) -> usize {
+        self.active
+            .values()
+            .filter(|m| m.programs.gbuf_model().is_some())
+            .count()
+    }
+
     fn prepare_reconcile(
         &self,
         graph: Option<&world::graphics::Graph>,
-        env: PipelineEnvKey,
+        env: ForwardEnvKey,
         plan: CustomProjectPlan,
     ) -> PreparedReconcile {
-        let digests: Vec<[u8; 32]> = plan
-            .masters
-            .iter()
-            .map(|spec| env.cache_key(spec.compiled.fingerprint))
-            .collect();
+        let gbuf_env = env.gbuf_key();
+        let mask = env.signals_mask();
 
-        let mut miss_index: HashMap<[u8; 32], usize> = HashMap::new();
-        let mut upgrade_index: HashMap<[u8; 32], usize> = HashMap::new();
-        let mut misses: Vec<MissTask> = Vec::new();
-        let mut upgrades: Vec<UpgradeTask> = Vec::new();
-        let mut compiled_digests: HashSet<[u8; 32]> = HashSet::new();
+        let mut gbuf_digests = Vec::with_capacity(plan.masters.len());
+        let mut fwd_digests = Vec::with_capacity(plan.masters.len());
+        let mut gbuf_miss_idx: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut gbuf_up_idx: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut fwd_miss_idx: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut fwd_up_idx: HashMap<[u8; 32], usize> = HashMap::new();
+
+        let mut gbuf_misses: Vec<GbufMissTask> = Vec::new();
+        let mut gbuf_upgrades: Vec<GbufUpgradeTask> = Vec::new();
+        let mut fwd_misses: Vec<ForwardMissTask> = Vec::new();
+        let mut fwd_upgrades: Vec<ForwardUpgradeTask> = Vec::new();
+        let mut compiled_gbuf: HashSet<[u8; 32]> = HashSet::new();
+        let mut compiled_fwd: HashSet<[u8; 32]> = HashSet::new();
+
+        let mut base_gbuf: Option<String> = None;
         let mut base_main: Option<String> = None;
 
-        for (spec, &digest) in plan.masters.iter().zip(&digests) {
-            if let Some((existing, _)) = self.lru.get(&digest) {
-                let missing = existing.missing(spec.need);
-                if !missing.is_empty() {
-                    compiled_digests.insert(digest);
-                    if let Some(&idx) = upgrade_index.get(&digest) {
-                        upgrades[idx].missing.union_with(missing);
+        for spec in &plan.masters {
+            let disable_deriv = spec.compiled.has_surface || spec.compiled.has_mask;
+
+            // 1. Lean G-buffer / coverage / shadow module (`custom_gbuf.wgsl`)
+            if spec.need.gbuf.is_empty() {
+                gbuf_digests.push(None);
+            } else {
+                let gd = gbuf_env.cache_key(spec.compiled.fingerprint);
+                gbuf_digests.push(Some(gd));
+                if let Some((existing, _)) = self.gbuf_lru.get(&gd) {
+                    let missing = existing.missing(spec.need.gbuf, mask);
+                    if !missing.is_empty() {
+                        compiled_gbuf.insert(gd);
+                        if let Some(&idx) = gbuf_up_idx.get(&gd) {
+                            gbuf_upgrades[idx].missing.union_with(missing);
+                        } else {
+                            gbuf_up_idx.insert(gd, gbuf_upgrades.len());
+                            gbuf_upgrades.push(GbufUpgradeTask {
+                                digest: gd,
+                                existing: existing.clone(),
+                                missing,
+                            });
+                        }
+                    }
+                } else {
+                    compiled_gbuf.insert(gd);
+                    if let Some(&idx) = gbuf_miss_idx.get(&gd) {
+                        gbuf_misses[idx].need.union_with(spec.need.gbuf);
                     } else {
-                        upgrade_index.insert(digest, upgrades.len());
-                        upgrades.push(UpgradeTask {
-                            digest,
-                            existing: existing.clone(),
-                            missing,
+                        let host = base_gbuf.get_or_insert_with(|| {
+                            gbuf_env.gbuf_demand().link(graphics::custom_gbuf(
+                                graph,
+                                gbuf_env.detail,
+                                gbuf_env.feedback,
+                            ))
+                        });
+                        let src = spec.compiled.apply_to_main(host);
+                        gbuf_miss_idx.insert(gd, gbuf_misses.len());
+                        gbuf_misses.push(GbufMissTask {
+                            digest: gd,
+                            master_name: spec.id.clone(),
+                            src,
+                            disable_deriv,
+                            need: spec.need.gbuf,
                         });
                     }
                 }
+            }
+
+            // 2. Full forward lighting module (`main.wgsl`) — ONLY if needed!
+            if spec.need.forward.is_empty() {
+                fwd_digests.push(None);
             } else {
-                compiled_digests.insert(digest);
-                if let Some(&idx) = miss_index.get(&digest) {
-                    misses[idx].need.union_with(spec.need);
+                let fd = env.cache_key(spec.compiled.fingerprint);
+                fwd_digests.push(Some(fd));
+                if let Some((existing, _)) = self.forward_lru.get(&fd) {
+                    let missing = existing.missing(spec.need.forward);
+                    if !missing.is_empty() {
+                        compiled_fwd.insert(fd);
+                        if let Some(&idx) = fwd_up_idx.get(&fd) {
+                            fwd_upgrades[idx].missing.union_with(missing);
+                        } else {
+                            fwd_up_idx.insert(fd, fwd_upgrades.len());
+                            fwd_upgrades.push(ForwardUpgradeTask {
+                                digest: fd,
+                                existing: existing.clone(),
+                                missing,
+                            });
+                        }
+                    }
                 } else {
-                    let main = base_main.get_or_insert_with(|| {
-                        env.signals.link(graphics::forward(
-                            graph,
-                            env.detail,
-                            env.signals.feedback,
-                            env.rtt,
-                        ))
-                    });
-                    let src = spec.compiled.apply_to_main(main);
-                    miss_index.insert(digest, misses.len());
-                    misses.push(MissTask {
-                        digest,
-                        master_name: spec.id.clone(),
-                        src,
-                        has_surface: spec.compiled.has_surface,
-                        has_mask: spec.compiled.has_mask,
-                        has_vertex: spec.compiled.has_vertex,
-                        bindings: spec.compiled.bindings,
-                        need: spec.need,
-                    });
+                    compiled_fwd.insert(fd);
+                    if let Some(&idx) = fwd_miss_idx.get(&fd) {
+                        fwd_misses[idx].need.union_with(spec.need.forward);
+                    } else {
+                        let main = base_main.get_or_insert_with(|| {
+                            env.signals.link(graphics::forward(
+                                graph,
+                                env.detail,
+                                env.signals.feedback,
+                                env.rtt,
+                            ))
+                        });
+                        let src = spec.compiled.apply_to_main(main);
+                        fwd_miss_idx.insert(fd, fwd_misses.len());
+                        fwd_misses.push(ForwardMissTask {
+                            digest: fd,
+                            master_name: spec.id.clone(),
+                            src,
+                            disable_deriv,
+                            need: spec.need.forward,
+                        });
+                    }
                 }
             }
         }
@@ -806,43 +1305,62 @@ impl CustomPipelineCache {
         PreparedReconcile {
             env,
             plan,
-            digests,
-            misses,
-            upgrades,
-            compiled_digests,
+            gbuf_digests,
+            fwd_digests,
+            gbuf_misses,
+            gbuf_upgrades,
+            fwd_misses,
+            fwd_upgrades,
+            compiled_gbuf,
+            compiled_fwd,
         }
     }
 
     fn finish_reconcile(
         &mut self,
         prep: PreparedReconcile,
-        built_masters: Vec<BuiltMaster>,
-        built_upgrades: Vec<([u8; 32], BuiltPipelines)>,
+        out: CompileBatchOutput,
         wall_ms: f64,
     ) -> CustomReconcileOutcome {
         self.env = prep.env;
-        let had_compile = !built_masters.is_empty() || !built_upgrades.is_empty();
+        let mask = prep.env.signals_mask();
+        let had_compile = !(out.gbuf_masters.is_empty()
+            && out.gbuf_upgrades.is_empty()
+            && out.fwd_masters.is_empty()
+            && out.fwd_upgrades.is_empty());
 
         let mut max_master_ms = 0.0_f64;
-        for bm in built_masters {
+        for bm in out.gbuf_masters {
             let digest = bm.digest;
             let arc = bm.into_arc();
             max_master_ms = max_master_ms.max(arc.telemetry().compile_ms);
             self.use_clock = self.use_clock.saturating_add(1);
-            self.lru.insert(digest, (arc, self.use_clock));
+            self.gbuf_lru.insert(digest, (arc, self.use_clock));
         }
-        for (digest, built) in built_upgrades {
+        for (digest, built) in out.gbuf_upgrades {
             max_master_ms = max_master_ms.max(built.telemetry.compile_ms);
-            if let Some((existing, stamp)) = self.lru.get_mut(&digest) {
+            if let Some((existing, stamp)) = self.gbuf_lru.get_mut(&digest) {
+                existing.install_built(built);
+                self.use_clock = self.use_clock.saturating_add(1);
+                *stamp = self.use_clock;
+            }
+        }
+        for bm in out.fwd_masters {
+            let digest = bm.digest;
+            let arc = bm.into_arc();
+            max_master_ms = max_master_ms.max(arc.telemetry().compile_ms);
+            self.use_clock = self.use_clock.saturating_add(1);
+            self.forward_lru.insert(digest, (arc, self.use_clock));
+        }
+        for (digest, built) in out.fwd_upgrades {
+            max_master_ms = max_master_ms.max(built.telemetry.compile_ms);
+            if let Some((existing, stamp)) = self.forward_lru.get_mut(&digest) {
                 existing.install_built(built);
                 self.use_clock = self.use_clock.saturating_add(1);
                 *stamp = self.use_clock;
             }
         }
 
-        // Inside an outer startup `try_together`, nested `together_timed` only
-        // measures Pass 2 lookup time (~0.01 ms) while worker compiles already
-        // recorded exact per-master durations in `CompileRecord`.
         let effective_wall_ms = if !had_compile {
             0.0
         } else if wall_ms < 0.5 && max_master_ms > 1.0 {
@@ -854,21 +1372,56 @@ impl CustomPipelineCache {
         let mut compiled_count = 0u64;
         let mut cached_count = 0u64;
         let mut next_active: BTreeMap<u32, ActiveMaster> = BTreeMap::new();
-        let mut active_digests: HashSet<[u8; 32]> = HashSet::new();
+        let mut active_gbuf: HashSet<[u8; 32]> = HashSet::new();
+        let mut active_fwd: HashSet<[u8; 32]> = HashSet::new();
 
-        for (spec, digest) in prep.plan.masters.into_iter().zip(prep.digests) {
-            let Some((programs, stamp)) = self.lru.get_mut(&digest) else {
-                continue;
-            };
-            self.use_clock = self.use_clock.saturating_add(1);
-            *stamp = self.use_clock;
-            let cache_hit = !prep.compiled_digests.contains(&digest);
+        for ((spec, gd_opt), fd_opt) in prep
+            .plan
+            .masters
+            .into_iter()
+            .zip(prep.gbuf_digests)
+            .zip(prep.fwd_digests)
+        {
+            let mut gbuf_arc = None;
+            let mut did_compile = false;
+            if let Some(gd) = gd_opt {
+                if let Some((progs, stamp)) = self.gbuf_lru.get_mut(&gd) {
+                    self.use_clock = self.use_clock.saturating_add(1);
+                    *stamp = self.use_clock;
+                    gbuf_arc = Some(progs.clone());
+                    active_gbuf.insert(gd);
+                    if prep.compiled_gbuf.contains(&gd) {
+                        did_compile = true;
+                    }
+                }
+            }
+            let mut fwd_arc = None;
+            if let Some(fd) = fd_opt {
+                if let Some((progs, stamp)) = self.forward_lru.get_mut(&fd) {
+                    self.use_clock = self.use_clock.saturating_add(1);
+                    *stamp = self.use_clock;
+                    fwd_arc = Some(progs.clone());
+                    active_fwd.insert(fd);
+                    if prep.compiled_fwd.contains(&fd) {
+                        did_compile = true;
+                    }
+                }
+            }
+            let cache_hit = !did_compile;
             if cache_hit {
                 cached_count += 1;
             } else {
                 compiled_count += 1;
             }
-            active_digests.insert(digest);
+            let programs = MasterPrograms {
+                has_surface: spec.compiled.has_surface,
+                has_mask: spec.compiled.has_mask,
+                has_vertex: spec.compiled.has_vertex,
+                bindings: spec.compiled.bindings,
+                signals_mask: mask,
+                gbuf: gbuf_arc,
+                forward: fwd_arc,
+            };
             next_active.insert(
                 spec.master_id,
                 ActiveMaster {
@@ -878,7 +1431,7 @@ impl CustomPipelineCache {
                     max_displacement_m: spec.max_displacement_m,
                     cache_hit,
                     compiled: spec.compiled,
-                    programs: programs.clone(),
+                    programs,
                 },
             );
         }
@@ -887,7 +1440,8 @@ impl CustomPipelineCache {
             || next_active.len() != self.active.len()
             || next_active.iter().any(|(id, next)| {
                 self.active.get(id).is_none_or(|prev| {
-                    prev.programs.digest != next.programs.digest
+                    prev.programs.digest() != next.programs.digest()
+                        || prev.programs.signals_mask != next.programs.signals_mask
                         || prev.programs.pipeline_count() != next.programs.pipeline_count()
                 })
             });
@@ -896,7 +1450,8 @@ impl CustomPipelineCache {
         if active_changed {
             self.generation = self.generation.saturating_add(1);
         }
-        self.evict_lru(&active_digests);
+        Self::evict_lru(&mut self.gbuf_lru, &active_gbuf);
+        Self::evict_lru(&mut self.forward_lru, &active_fwd);
 
         self.cache_hits = self.cache_hits.saturating_add(cached_count);
         self.cache_misses = self.cache_misses.saturating_add(compiled_count);
@@ -911,16 +1466,15 @@ impl CustomPipelineCache {
         }
     }
 
-    fn evict_lru(&mut self, pinned: &HashSet<[u8; 32]>) {
-        while self.lru.len() > LRU_CAPACITY {
-            let victim = self
-                .lru
+    fn evict_lru<T>(lru: &mut HashMap<[u8; 32], (Arc<T>, u64)>, pinned: &HashSet<[u8; 32]>) {
+        while lru.len() > LRU_CAPACITY {
+            let victim = lru
                 .iter()
                 .filter(|(k, _)| !pinned.contains(*k))
                 .min_by_key(|(_, (_, stamp))| *stamp)
                 .map(|(k, _)| *k);
             let Some(key) = victim else { break };
-            self.lru.remove(&key);
+            lru.remove(&key);
         }
     }
 
@@ -928,25 +1482,47 @@ impl CustomPipelineCache {
         &mut self,
         d: &Device,
         graph: Option<&world::graphics::Graph>,
-        env: PipelineEnvKey,
+        env: ForwardEnvKey,
         plan: CustomProjectPlan,
     ) -> CustomReconcileOutcome {
         let prep = self.prepare_reconcile(graph, env, plan);
-        if prep.misses.is_empty() && prep.upgrades.is_empty() {
-            return self.finish_reconcile(prep, vec![], vec![], 0.0);
+        if !prep.has_work() {
+            return self.finish_reconcile(
+                prep,
+                CompileBatchOutput {
+                    gbuf_masters: vec![],
+                    gbuf_upgrades: vec![],
+                    fwd_masters: vec![],
+                    fwd_upgrades: vec![],
+                },
+                0.0,
+            );
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let ((built_masters, built_upgrades), wall_ms) = crate::pipeline_batch::together_timed(
-            d,
-            || compile_tasks(d, &prep.env, &prep.misses, &prep.upgrades),
-        );
+        let (out, wall_ms) = crate::pipeline_batch::together_timed(d, || {
+            compile_tasks(
+                d,
+                &prep.env,
+                &prep.gbuf_misses,
+                &prep.gbuf_upgrades,
+                &prep.fwd_misses,
+                &prep.fwd_upgrades,
+            )
+        });
         #[cfg(target_arch = "wasm32")]
-        let ((built_masters, built_upgrades), wall_ms) = {
+        let (out, wall_ms) = {
             let start = crate::timestamp();
-            let res = compile_tasks(d, &prep.env, &prep.misses, &prep.upgrades);
+            let res = compile_tasks(
+                d,
+                &prep.env,
+                &prep.gbuf_misses,
+                &prep.gbuf_upgrades,
+                &prep.fwd_misses,
+                &prep.fwd_upgrades,
+            );
             (res, (crate::timestamp() - start).max(0.0))
         };
-        self.finish_reconcile(prep, built_masters, built_upgrades, wall_ms)
+        self.finish_reconcile(prep, out, wall_ms)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -955,44 +1531,81 @@ impl CustomPipelineCache {
         d: &Device,
         pipelines: Option<&super::PipelineBatch>,
         graph: Option<&world::graphics::Graph>,
-        env: PipelineEnvKey,
+        env: ForwardEnvKey,
         plan: CustomProjectPlan,
     ) -> CustomReconcileOutcome {
         let prep = self.prepare_reconcile(graph, env, plan);
-        if prep.misses.is_empty() && prep.upgrades.is_empty() {
-            return self.finish_reconcile(prep, vec![], vec![], 0.0);
+        if !prep.has_work() {
+            return self.finish_reconcile(
+                prep,
+                CompileBatchOutput {
+                    gbuf_masters: vec![],
+                    gbuf_upgrades: vec![],
+                    fwd_masters: vec![],
+                    fwd_upgrades: vec![],
+                },
+                0.0,
+            );
         }
         let start = crate::timestamp();
-        let (built_masters, built_upgrades) = if let Some(host) = pipelines {
+        let out = if let Some(host) = pipelines {
             let batch = host.again();
             batch.collect();
-            drop(compile_tasks(d, &prep.env, &prep.misses, &prep.upgrades));
+            drop(compile_tasks(
+                d,
+                &prep.env,
+                &prep.gbuf_misses,
+                &prep.gbuf_upgrades,
+                &prep.fwd_misses,
+                &prep.fwd_upgrades,
+            ));
             batch.compile().await;
             batch.replay();
-            let res = compile_tasks(d, &prep.env, &prep.misses, &prep.upgrades);
+            let res = compile_tasks(
+                d,
+                &prep.env,
+                &prep.gbuf_misses,
+                &prep.gbuf_upgrades,
+                &prep.fwd_misses,
+                &prep.fwd_upgrades,
+            );
             batch.finish();
             res
         } else {
-            compile_tasks(d, &prep.env, &prep.misses, &prep.upgrades)
+            compile_tasks(
+                d,
+                &prep.env,
+                &prep.gbuf_misses,
+                &prep.gbuf_upgrades,
+                &prep.fwd_misses,
+                &prep.fwd_upgrades,
+            )
         };
         let wall_ms = (crate::timestamp() - start).max(0.0);
-        self.finish_reconcile(prep, built_masters, built_upgrades, wall_ms)
+        self.finish_reconcile(prep, out, wall_ms)
     }
 
     /// Re-reconciles currently active Masters after a base render-environment
-    /// change (`signals`, `detail`, `rtt`, `ray_queries`, or `graph` changed).
+    /// change (`signals`, `forward`, `detail`, `rtt`, `ray_queries`, or `graph`).
+    /// Cached deferred Masters whose `GbufEnvKey` did not change resolve as
+    /// 0 ms cache hits with `compiled == 0`.
     pub fn reconcile_env(
         &mut self,
         d: &Device,
         graph: Option<&world::graphics::Graph>,
-        next_env: PipelineEnvKey,
-    ) -> bool {
+        next_env: ForwardEnvKey,
+    ) -> CustomReconcileOutcome {
         if self.env == next_env {
-            return false;
+            return CustomReconcileOutcome {
+                compiled: 0,
+                cached: self.active.len() as u64,
+                compile_ms: 0.0,
+                active_changed: false,
+            };
         }
-        self.env = next_env;
         if self.active.is_empty() {
-            return false;
+            self.env = next_env;
+            return CustomReconcileOutcome::default();
         }
         let plan = CustomProjectPlan {
             masters: self
@@ -1008,68 +1621,239 @@ impl CustomPipelineCache {
                 })
                 .collect(),
         };
-        self.reconcile_sync(d, graph, next_env, plan).active_changed
+        self.reconcile_sync(d, graph, next_env, plan)
     }
 
     /// Ensures every pipeline needed by the current frame's actual draws exists
-    /// (handling dynamic runtime fades of opaque custom actors into transparent,
-    /// dynamic `deep`/`living`/`viewmodel_blend` upgrades, or debug ID passes).
-    /// Returns `true` if any lazy pipeline was compiled and bindings must refresh.
-    pub fn ensure_needs(&mut self, d: &Device, needs: &BTreeMap<u32, MasterNeed>) -> bool {
+    /// (handling dynamic runtime fades of deferred opaque actors into translucent,
+    /// dynamic viewmodel / non-deferred slab / `deep` / `living` upgrades, or
+    /// debug ID passes). Returns `true` if any lazy pipeline was compiled or
+    /// attached and bindings must refresh.
+    pub fn ensure_needs(
+        &mut self,
+        d: &Device,
+        graph: Option<&world::graphics::Graph>,
+        needs: &BTreeMap<u32, MasterNeed>,
+    ) -> bool {
         if needs.is_empty() || self.active.is_empty() {
             return false;
         }
-        let mut upgrades: Vec<UpgradeTask> = Vec::new();
-        let mut upgrade_index: HashMap<[u8; 32], usize> = HashMap::new();
+        let env = self.env;
+        let gbuf_env = env.gbuf_key();
+        let mask = env.signals_mask();
+
+        let mut gbuf_misses: Vec<GbufMissTask> = Vec::new();
+        let mut gbuf_miss_idx: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut gbuf_upgrades: Vec<GbufUpgradeTask> = Vec::new();
+        let mut gbuf_up_idx: HashMap<[u8; 32], usize> = HashMap::new();
+
+        let mut fwd_misses: Vec<ForwardMissTask> = Vec::new();
+        let mut fwd_miss_idx: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut fwd_upgrades: Vec<ForwardUpgradeTask> = Vec::new();
+        let mut fwd_up_idx: HashMap<[u8; 32], usize> = HashMap::new();
+
+        let mut attach_gbuf: Vec<(u32, [u8; 32])> = Vec::new();
+        let mut attach_fwd: Vec<(u32, [u8; 32])> = Vec::new();
+
+        let mut base_gbuf: Option<String> = None;
+        let mut base_main: Option<String> = None;
+
         for (&master_id, &need) in needs {
             let Some(active) = self.active.get(&master_id) else {
                 continue;
             };
-            let missing = active.programs.missing(need);
-            if missing.is_empty() {
-                continue;
+            let disable_deriv = active.compiled.has_surface || active.compiled.has_mask;
+
+            if !need.gbuf.is_empty() {
+                let gd = gbuf_env.cache_key(active.compiled.fingerprint);
+                if let Some(existing) = active
+                    .programs
+                    .gbuf
+                    .as_ref()
+                    .or_else(|| self.gbuf_lru.get(&gd).map(|(p, _)| p))
+                {
+                    if active.programs.gbuf.is_none() {
+                        attach_gbuf.push((master_id, gd));
+                    }
+                    let missing = existing.missing(need.gbuf, mask);
+                    if !missing.is_empty() {
+                        if let Some(&idx) = gbuf_up_idx.get(&gd) {
+                            gbuf_upgrades[idx].missing.union_with(missing);
+                        } else {
+                            gbuf_up_idx.insert(gd, gbuf_upgrades.len());
+                            gbuf_upgrades.push(GbufUpgradeTask {
+                                digest: gd,
+                                existing: existing.clone(),
+                                missing,
+                            });
+                        }
+                    }
+                } else {
+                    attach_gbuf.push((master_id, gd));
+                    if let Some(&idx) = gbuf_miss_idx.get(&gd) {
+                        gbuf_misses[idx].need.union_with(need.gbuf);
+                    } else {
+                        let host = base_gbuf.get_or_insert_with(|| {
+                            gbuf_env.gbuf_demand().link(graphics::custom_gbuf(
+                                graph,
+                                gbuf_env.detail,
+                                gbuf_env.feedback,
+                            ))
+                        });
+                        let src = active.compiled.apply_to_main(host);
+                        gbuf_miss_idx.insert(gd, gbuf_misses.len());
+                        gbuf_misses.push(GbufMissTask {
+                            digest: gd,
+                            master_name: active.id.clone(),
+                            src,
+                            disable_deriv,
+                            need: need.gbuf,
+                        });
+                    }
+                }
             }
-            let digest = active.programs.digest;
-            if let Some(&idx) = upgrade_index.get(&digest) {
-                upgrades[idx].missing.union_with(missing);
-            } else {
-                upgrade_index.insert(digest, upgrades.len());
-                upgrades.push(UpgradeTask {
-                    digest,
-                    existing: active.programs.clone(),
-                    missing,
-                });
+
+            if !need.forward.is_empty() {
+                let fd = env.cache_key(active.compiled.fingerprint);
+                if let Some(existing) = active
+                    .programs
+                    .forward
+                    .as_ref()
+                    .or_else(|| self.forward_lru.get(&fd).map(|(p, _)| p))
+                {
+                    if active.programs.forward.is_none() {
+                        attach_fwd.push((master_id, fd));
+                    }
+                    let missing = existing.missing(need.forward);
+                    if !missing.is_empty() {
+                        if let Some(&idx) = fwd_up_idx.get(&fd) {
+                            fwd_upgrades[idx].missing.union_with(missing);
+                        } else {
+                            fwd_up_idx.insert(fd, fwd_upgrades.len());
+                            fwd_upgrades.push(ForwardUpgradeTask {
+                                digest: fd,
+                                existing: existing.clone(),
+                                missing,
+                            });
+                        }
+                    }
+                } else {
+                    attach_fwd.push((master_id, fd));
+                    if let Some(&idx) = fwd_miss_idx.get(&fd) {
+                        fwd_misses[idx].need.union_with(need.forward);
+                    } else {
+                        let main = base_main.get_or_insert_with(|| {
+                            env.signals.link(graphics::forward(
+                                graph,
+                                env.detail,
+                                env.signals.feedback,
+                                env.rtt,
+                            ))
+                        });
+                        let src = active.compiled.apply_to_main(main);
+                        fwd_miss_idx.insert(fd, fwd_misses.len());
+                        fwd_misses.push(ForwardMissTask {
+                            digest: fd,
+                            master_name: active.id.clone(),
+                            src,
+                            disable_deriv,
+                            need: need.forward,
+                        });
+                    }
+                }
             }
         }
-        if upgrades.is_empty() {
+
+        let has_compile = !(gbuf_misses.is_empty()
+            && gbuf_upgrades.is_empty()
+            && fwd_misses.is_empty()
+            && fwd_upgrades.is_empty());
+        if !has_compile && attach_gbuf.is_empty() && attach_fwd.is_empty() {
             return false;
         }
-        let env = self.env;
-        #[cfg(not(target_arch = "wasm32"))]
-        let ((_, built_upgrades), wall_ms) =
-            crate::pipeline_batch::together_timed(d, || compile_tasks(d, &env, &[], &upgrades));
-        #[cfg(target_arch = "wasm32")]
-        let ((_, built_upgrades), wall_ms) = {
-            let start = crate::timestamp();
-            let res = compile_tasks(d, &env, &[], &upgrades);
-            (res, (crate::timestamp() - start).max(0.0))
-        };
-        for (digest, built) in built_upgrades {
-            if let Some((existing, _)) = self.lru.get(&digest) {
-                existing.install_built(built);
+
+        if has_compile {
+            #[cfg(not(target_arch = "wasm32"))]
+            let (out, wall_ms) = crate::pipeline_batch::together_timed(d, || {
+                compile_tasks(
+                    d,
+                    &env,
+                    &gbuf_misses,
+                    &gbuf_upgrades,
+                    &fwd_misses,
+                    &fwd_upgrades,
+                )
+            });
+            #[cfg(target_arch = "wasm32")]
+            let (out, wall_ms) = {
+                let start = crate::timestamp();
+                let res = compile_tasks(
+                    d,
+                    &env,
+                    &gbuf_misses,
+                    &gbuf_upgrades,
+                    &fwd_misses,
+                    &fwd_upgrades,
+                );
+                (res, (crate::timestamp() - start).max(0.0))
+            };
+            for bm in out.gbuf_masters {
+                let digest = bm.digest;
+                self.use_clock = self.use_clock.saturating_add(1);
+                self.gbuf_lru.insert(digest, (bm.into_arc(), self.use_clock));
+            }
+            for (digest, built) in out.gbuf_upgrades {
+                if let Some((existing, stamp)) = self.gbuf_lru.get_mut(&digest) {
+                    existing.install_built(built);
+                    self.use_clock = self.use_clock.saturating_add(1);
+                    *stamp = self.use_clock;
+                }
+            }
+            for bm in out.fwd_masters {
+                let digest = bm.digest;
+                self.use_clock = self.use_clock.saturating_add(1);
+                self.forward_lru.insert(digest, (bm.into_arc(), self.use_clock));
+            }
+            for (digest, built) in out.fwd_upgrades {
+                if let Some((existing, stamp)) = self.forward_lru.get_mut(&digest) {
+                    existing.install_built(built);
+                    self.use_clock = self.use_clock.saturating_add(1);
+                    *stamp = self.use_clock;
+                }
+            }
+            self.total_compile_ms += wall_ms;
+        }
+
+        for (master_id, gd) in attach_gbuf {
+            if let Some((progs, stamp)) = self.gbuf_lru.get_mut(&gd)
+                && let Some(active) = self.active.get_mut(&master_id)
+            {
+                self.use_clock = self.use_clock.saturating_add(1);
+                *stamp = self.use_clock;
+                active.programs.gbuf = Some(progs.clone());
             }
         }
+        for (master_id, fd) in attach_fwd {
+            if let Some((progs, stamp)) = self.forward_lru.get_mut(&fd)
+                && let Some(active) = self.active.get_mut(&master_id)
+            {
+                self.use_clock = self.use_clock.saturating_add(1);
+                *stamp = self.use_clock;
+                active.programs.forward = Some(progs.clone());
+            }
+        }
+
         self.generation = self.generation.saturating_add(1);
-        self.total_compile_ms += wall_ms;
         true
     }
 
-    pub fn report(&self) -> Value {
+    pub fn report(&self, deferred_resolve_ready: bool) -> Value {
         let total_pipelines: usize = self
             .active
             .values()
             .map(|m| m.programs.pipeline_count())
             .sum();
+        let deferred_opaque_masters = self.deferred_opaque_masters();
 
         #[cfg(not(target_arch = "wasm32"))]
         let dxil_cache = crate::pipeline_batch::dxil_global_stats().map(|s| {
@@ -1094,16 +1878,21 @@ impl CustomPipelineCache {
                     BlendMode::Masked => "masked",
                     BlendMode::Translucent => "translucent",
                 };
+                let gbuf_pipelines = m.programs.gbuf_pipeline_count();
+                let forward_pipelines = m.programs.forward_pipeline_count();
                 json!({
                     "id": m.id,
                     "masterId": m.master_id,
-                    "digest": hex32(&m.programs.digest),
+                    "digest": hex32(&m.programs.digest()),
                     "blend": blend,
+                    "path": m.programs.path(),
+                    "gbufPipelines": gbuf_pipelines,
+                    "forwardPipelines": forward_pipelines,
                     "hasSurface": m.programs.has_surface,
                     "hasMask": m.programs.has_mask,
                     "hasVertex": m.programs.has_vertex,
                     "maxDisplacementMeters": m.max_displacement_m,
-                    "pipelineCount": m.programs.pipeline_count(),
+                    "pipelineCount": gbuf_pipelines + forward_pipelines,
                     "compileMs": tel.compile_ms,
                     "cacheHit": m.cache_hit,
                     "dxilHits": tel.dxil_hits,
@@ -1115,7 +1904,9 @@ impl CustomPipelineCache {
 
         json!({
             "activeMasters": self.active.len(),
-            "cachedEntries": self.lru.len(),
+            "deferredOpaqueMasters": deferred_opaque_masters,
+            "deferredResolveReady": deferred_resolve_ready,
+            "cachedEntries": self.gbuf_lru.len() + self.forward_lru.len(),
             "totalPipelines": total_pipelines,
             "cacheHits": self.cache_hits,
             "cacheMisses": self.cache_misses,

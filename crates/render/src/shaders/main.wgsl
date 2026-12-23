@@ -1436,6 +1436,7 @@ struct SurfaceState{
    base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32,
    allow_light:bool, layer:Coating,
    canopy:bool, organic:bool, cloth:bool, body:bool, fibre_strand:bool, flesh:bool,
+   unlit:bool,
    veil:f32, detail:Detail,
    custom_emission:vec3f, repaint:vec3f, painted_glow:vec3f,
    cavity:f32, relief:f32, skin_reach:f32,
@@ -1762,9 +1763,10 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    var custom_coat=vec2f(-1.);
    var custom_sheen=vec2f(-1.);
    var custom_emission=vec3f(0.);
+   var custom_unlit=false;
    // authored surface evaluation
    /*OE_CUSTOM_MATERIAL_SURFACE*/
-   if f.storm.w>.0001{
+   if !custom_unlit&&f.storm.w>.0001{
        let grain=noise(v.p.xz*4.2+v.p.y*.92);
        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
        let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
@@ -1783,27 +1785,34 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        n=select(n,-n,!fibre_strand&&dot(n,V)<0.);
        gn=select(gn,-gn,!fibre_strand&&dot(gn,V)<0.);
    }
-   if layer.family==2u{
-       rough=mix(rough,layer.rough,layer.weight);
-       metal*=1.-layer.weight;
+   if v.custom_mat.x!=0u&&(v.custom_mat.z&1u)!=0u{
+       gn=select(gn,-gn,dot(gn,V)<0.);
    }
-   if layer.family==6u{
-       metal*=1.-layer.weight;
-       rough=max(rough,.51*layer.weight);
+   if !custom_unlit{
+       if layer.family==2u{
+           rough=mix(rough,layer.rough,layer.weight);
+           metal*=1.-layer.weight;
+       }
+       if layer.family==6u{
+           metal*=1.-layer.weight;
+           rough=max(rough,.51*layer.weight);
+       }
    }
    // Decals paint the surface before any light reaches it. Baked indirect
    // light holds the unpainted colour, so it takes the same change. A lamp
    // mesh keeps its own glow.
    var repaint=vec3f(1.);
    var painted_glow=vec3f(0.);
-   if allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u{
+   if !custom_unlit&&allow_light&&built!=15u&&layer.family!=2u&&f.decal.w!=0u{
        let paint=decals(v.p,gn,n,base,rough,dx,dy);
        repaint=paint.base/max(base,vec3f(.02));
        base=paint.base;rough=paint.rough;metal=metal*(1.-paint.cover)+paint.metal;
        n=paint.normal;painted_glow=paint.glow;
    }
-   base*=1.-.19*wetness;
-   rough=mix(rough,max(.118,rough*.384),wetness);
+   if !custom_unlit{
+       base*=1.-.19*wetness;
+       rough=mix(rough,max(.118,rough*.384),wetness);
+   }
    // Tokuyoshi-Kaplanyan geometric specular anti-aliasing: widen effective
    // specular roughness by screen-space normal variance while keeping `rough`
    // exact for material diagnostics.
@@ -1832,7 +1841,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
            cavity*=held.metal;
        }
    }
-   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach,custom_alpha,custom_coat,custom_sheen);
+   return SurfaceState(V,dist,kind,n,gn,macro_n,base,ao,rough,metal,wetness,allow_light,layer,canopy,organic,cloth,body,fibre_strand,flesh,custom_unlit,veil,detail,custom_emission,repaint,painted_glow,cavity,relief,skin_reach,custom_alpha,custom_coat,custom_sheen);
 }
 // Estevez & Kulla (2017) Charlie micro-fibre sheen NDF + smooth visibility
 // and analytic directional albedo matching `world::shading::SheenSlab`.
@@ -1858,18 +1867,457 @@ fn charlie_brdf(n:vec3f,v:vec3f,l:vec3f,rough:f32)->f32{
     let vis=.25/max(.05,nv+nl-nv*nl);
     return min(4.,d*vis*nl);
 }
-fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
-   let V=s.V;let dist=s.dist;let kind=s.kind;
+// Material-texture-free lighting inputs shared between forward shading
+// (`finish_surface_lighting`) and deferred custom-material resolve
+// (`custom_resolve`). Keeping all material-table, tile-cache, instance, and
+// RTT reads outside `shade_lit_surface` guarantees `custom_resolve` binds
+// strictly 4 storage buffers (5 with `+rays`), 9 sampled textures, 3 samplers,
+// and 3 uniforms.
+struct LitInput{
+   pos_xy:vec2f, pos_w:f32,
+   p:vec3f, V:vec3f, dist:f32,
+   n:vec3f, gn:vec3f, macro_n:vec3f,
+   base:vec3f, ao:f32, rough:f32, metal:f32, wetness:f32, spec_var:f32,
+   kind:u32, allow_light:bool, unlit:bool, canopy:bool, organic:bool, cloth:bool,
+   body:bool, fibre_strand:bool, flesh:bool, layer:Coating,
+   emission:vec3f, lightmapped:bool, baked_indirect:vec3f, rtt_screen:bool,
+   sheen_w:f32, sheen_r:f32, sheen_col:vec3f,
+   has_coat:bool, coat_w:f32, coat_r_base:f32, coat_f0:f32, coat_tint:vec3f,
+   coat_n:vec3f, coat_var:f32, coat_is_cornea:bool,
+   vel:vec2f, reactive:f32,
+   shadow_factor:f32, detail_axis:vec4f, detail_iris:f32,
+   cavity:f32, relief:f32, skin_reach:f32,
+   flow:vec3f, veil:f32, dye_w:f32, entity_odd:bool,
+   body_dye:vec3f, body_data:vec2f,
+   dx:vec3f, dy:vec3f, ds:vec2f, dt:vec2f, bend_x:vec3f, bend_y:vec3f,
+}
+fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
+   let p=s.p;let V=s.V;let dist=s.dist;let kind=s.kind;
    let built=select(kind,0u,model_slot);
    let n=s.n;let gn=s.gn;let macro_n=s.macro_n;
    let base=s.base;let ao=s.ao;let rough=s.rough;let metal=s.metal;let wetness=s.wetness;
    let allow_light=s.allow_light;let layer=s.layer;
-   let canopy=s.canopy;let organic=s.organic;let cloth=s.cloth;let body=s.body;let fibre_strand=s.fibre_strand;let flesh=s.flesh;
-   let veil=s.veil;let detail=s.detail;
-   let custom_emission=s.custom_emission;let repaint=s.repaint;let painted_glow=s.painted_glow;
-   let cavity=s.cavity;let relief=s.relief;let skin_reach=s.skin_reach;
-   let spread=min(2.*spec_var,.18)+relief;
-   let spec_rough=sqrt(clamp(rough*rough+spread,.0016,1.));
+   let canopy=s.canopy;let organic=s.organic;let cloth=s.cloth;let body=s.body;
+   let fibre_strand=s.fibre_strand;let flesh=s.flesh;
+   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
+   var c:vec3f;
+   var color_alpha:f32;
+   var reflection=0.;
+   var scatter=vec4f(0.);
+   var indirect_packed=vec4u(0u);
+   if s.unlit{
+       // True unlit short-circuit: skip sun, local lamps, DDGI, IBL, traced
+       // environment, clearcoat, sheen, and SSAO ambient share.
+       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
+       c=s.emission;
+       if f.settings.z==0u{
+           c=clamp(mix(horizon(-V),c,through),vec3f(0.),vec3f(65000.));
+       }else{
+           switch f.settings.z{
+               case 1u,2u,3u,6u,8u,17u,19u,20u,21u,24u:{c=vec3f(0.);}
+               case 5u:{c=.5+.5*n;}
+               case 7u:{c=base;}
+               case 9u:{c=p+vec3f(96.);}
+               case 10u:{c=s.emission;}
+               case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
+               case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+               case 14u:{c=n;}
+               case 15u:{c=vec3f(rough,metal,ao);}
+               case 18u:{c=vec3f(1.,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+               case 22u:{c=vec3f(.04);}
+               case 23u:{c=vec3f(rough,metal,0.);}
+               default:{}
+           }
+           c=min(c,vec3f(65000.));
+       }
+       color_alpha=select(0.,-max(.001,dist),is_viewmodel);
+   }else{
+       let spread=min(2.*s.spec_var,.18)+s.relief;
+       let spec_rough=sqrt(clamp(rough*rough+spread,.0016,1.));
+       // Gather first so sun, shadow and local light results need not stay
+       // live across the eight probe taps.
+       var bounce=vec3f(.296,.321,.351);
+       // Fold I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for
+       // first-order probe irradiance. This also broadens tap selection
+       // on thin foliage, with one gather for both sides.
+       let diffuse_n=select(macro_n,n*((1.-.56)/(1.+.56)),canopy);
+       // The probe light a glossy lobe gathers, read from the same taps about
+       // the lobe's dominant direction, which leans from the mirror towards
+       // the normal as the lobe widens (Lagarde and de Rousiers 2014).
+       // An anisotropic lobe reflects about a normal bent toward its stretch.
+       let lobe_alpha=spec_rough*spec_rough;
+       let lobe_n=select(n,lobe_normal_about(n,V,spec_rough,s.detail_axis),deep&&s.detail_axis.w>0.);
+       let gather_n=normalize(mix(n,reflect(-V,lobe_n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
+       var toward=bounce;
+       if s.lightmapped{
+           bounce=s.baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
+           toward=bounce;
+       }else if allow_light{
+           if f.settings.w!=3u{
+               // Beyond the probe volume use the directional sky instead of
+               // smearing the lighting at the last cell over distant objects.
+               let cell=(p-f.grid0.xyz)/grid_spacing(0u);
+               let edge=min(cell,vec3f(f.dims0.xyz)-1.-cell);
+               let outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
+               if outside>=1.{
+                   // Once fully outside both grids the clamped field has zero
+                   // weight. Avoid reading 8 neighboring probes per fragment.
+                   bounce=environment_diffuse(diffuse_n);
+                   toward=environment_diffuse(gather_n);
+               }else{
+                   let pair=indirect_pair(p,diffuse_n,gather_n);
+                   bounce=pair.n;
+                   toward=pair.r;
+                   if outside>.0{
+                       bounce=mix(bounce,environment_diffuse(diffuse_n),outside);
+                       toward=mix(toward,environment_diffuse(gather_n),outside);
+                   }
+               }
+           }else{
+               let pair=indirect_pair(p,diffuse_n,gather_n);
+               bounce=pair.n;
+               toward=pair.r;
+           }
+       }
+       let hair=living&&layer.family==4u;
+       let ndl=dot(n,f.sun.xyz);
+       let sun=scene_sun(p);
+       let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
+       var skin:Flesh;
+       var near=0.;
+       var skin_level=0.;
+       var skin_px=0.;
+       if flesh{
+           skin_level=max(1.,round(layer.weight*s.skin_reach*7.));
+           let shape=SKIN_SHAPE*(skin_level/7.);
+           skin_px=shape.x*f.lens.x*s.pos_w;
+           near=skin_near(skin_px);
+           // The rest of the scattering is shaded here: the profile over the
+           // radius the surface curves at, on normals smoothed as far as each
+           // colour travels.
+           let far=1.-near;
+           let curve=sqrt((dot(s.bend_x,s.bend_x)+dot(s.bend_y,s.bend_y))/max(1e-12,dot(s.dx,s.dx)+dot(s.dy,s.dy)));
+           let soft=vec3f(.85,.35,.25)*far;
+           skin.red=normalize(mix(macro_n,gn,soft.x));
+           skin.green=normalize(mix(macro_n,gn,soft.y));
+           skin.blue=normalize(mix(macro_n,gn,soft.z));
+           skin.k=min(shape*curve,vec3f(1.))*far;
+           skin.depth=s.flow.x;
+           skin.thin=skin_through(skin.depth,shape);
+           skin.back=gn;
+       }
+       let trans=select(0.,.29,organic||cloth||built==11u);
+       // Reflection and transmission integrate opposite hemispheres. Approximate
+       // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
+       let leaf_dot=dot(n,V);
+       var lambert=vec3f(sat(ndl)+trans*sat(-ndl));
+       if canopy{
+           let facing=smoothstep(-.49,.49,leaf_dot);
+           let front=sat((.19+ndl)*(1./1.19));
+           let back=sat((.19-ndl)*(1./1.19));
+           let forward=sq(sq(sat(.5-.5*dot(f.sun.xyz,V))));
+           let through=vec3f(.96,1.,.64)*(.52+.47*forward);
+           lambert=vec3f(mix(back,front,facing))+through*mix(front,back,facing);
+       }
+       // The sun reaches the far side of an ear unless something else shades
+       // that side. The near side's own shadow says nothing of it, so thin skin
+       // asks twice, through the one lookup the shader holds.
+       var crossing=vec3f(0.);
+       if flesh{
+           lambert=flesh_diffuse(skin,f.sun.xyz);
+           crossing=flesh_through(skin,f.sun.xyz);
+       }
+       let lit_behind=crossing.x>.002;
+       var shades=vec2f(1.);
+       if allow_light{
+           let sides=select(1u,2u,lit_behind);
+           for(var side=0u;side<sides;side++){
+               let far=side==1u;
+               shades[side]=umbra(select(p,p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,s.pos_xy);
+           }
+       }
+       let shade=shades.x*s.shadow_factor;
+       let backlit=select(vec3f(0.),crossing*shades.y,lit_behind);
+       var f0=mix(vec3f(.039+.039*wetness),base,metal);
+       if layer.family==2u||layer.family==3u||layer.family==4u{
+           f0=mix(f0,vec3f(layer.reflectance),layer.weight);
+       }
+       var tight=spec_rough;
+       var broad=spec_rough;
+       var strand=vec3f(0.,1.,0.);
+       var thin=1.;
+       if hair{
+           strand=fibre_axis(n,gn,s.flow,s.dx,s.dy,s.ds,s.dt);
+           // Wisps and the rim let light through. A dense card facing the viewer holds it.
+           // Small mips keep alpha within one test level of the test, so measure
+           // density on that span and every mip reads alike.
+           let dense=sat((s.veil-s.dye_w)/max(.02,min(s.dye_w,1.-s.dye_w)));
+           thin=sat(.2+.8*max(1.-dense*dense*(3.-2.*dense),sq(1.-sat(dot(gn,V)))));
+           // A strand always faces the eye and has no painted density.
+           if s.dye_w<0.{thin=.55;}
+       }else if flesh{
+           tight=sqrt(clamp(sq(.75*rough)+spread,.0016,1.));
+           broad=sqrt(clamp(sq(1.3*rough)+spread,.0016,1.));
+       }
+       if deep{lobe_axis=s.detail_axis;}
+       let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
+       let has_coat=s.has_coat;
+       let coat_w=s.coat_w;
+       let coat_r_base=s.coat_r_base;
+       let coat_f0=s.coat_f0;
+       let coat_tint=s.coat_tint;
+       let coat_n=s.coat_n;
+       let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*s.coat_var,.18),.0016,1.));
+       // The coat walks the lamps again, through the one call the shader holds.
+       var tress:Tress;
+       var coat_lamps=vec3f(0.);
+       let axis_weight=lobe_axis.w;
+       for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
+           let top=slab==1u;
+           if top{lobe_axis.w=0.;}
+           let slab_rough=select(spec_rough,coat_r,top);
+           var under=layer;
+           if top{under=Coating(1u,coat_w,coat_r_base,coat_f0);}
+           let got=lamp_light(p,select(n,coat_n,top),gn,V,select(f0,vec3f(coat_f0),top),slab_rough,select(0u,layer.family,(flesh||hair)&&!top),
+               skin,select(tight,coat_r,top),select(broad,coat_r,top),strand,base,under,select(thin,1.,top),
+               select(0.,base_irrad*sat(slab_rough*2.),f.settings.z==0u),s.pos_xy);
+           if top{coat_lamps=got.surface.glossy;}else{tress=got;}
+       }
+       lobe_axis.w=axis_weight;
+       let local=tress.surface;
+       let diffuse=base*(1.-metal*.698);
+       var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
+       var gi=select(diffuse*bounce*ao,s.baked_indirect,s.lightmapped);
+       var diffuse_tint=diffuse*ao;
+       if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);diffuse_tint*=vec3f(1.)+vec3f(.52,.56,.43);}
+       // A fibre mirrors the view into a cone around itself, not across a surface.
+       // The cone's direction nearest the normal stands for the part a card sees.
+       let slope=dot(V,strand);
+       let mirror=select(reflect(-V,n),n*sqrt(max(0.,1.-slope*slope))-strand*slope,hair);
+       let reflected=select(mirror,reflect(-V,lobe_normal(n,V,spec_rough)),deep&&lobe_axis.w>0.);
+       let nv=sat(select(leaf_dot,abs(leaf_dot),canopy||fibre_strand));
+       var distant=vec3f(0.);
+       if f.sky.x>.5{distant=environment_lobe(reflected,spec_rough);}
+       else{distant=sky_light(reflected);}
+       // Without the prefiltered sky the probes stand for all of the
+       // environment: they hold the sky they see. With it, its sharper detail
+       // shows where the sky is open.
+       let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
+       var env_ref=toward;
+       var split=lobe_albedo(nv,spec_rough,f0);
+       if f.sky.w>.5{
+           env_ref=mix(toward,distant,sky_visibility);
+           split=environment_brdf(nv,spec_rough,f0);
+       }
+       // A traced hit replaces the box-projected probes. A miss keeps them.
+       // An iris drops this reflection for its cornea's, so it traces no ray.
+       var trace_rough=spec_rough;
+       if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
+       let coat_nv=sat(dot(coat_n,V));
+       let coat_mirror=reflect(-V,coat_n);
+       let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
+       // The coat reflects the room again, through the same lookup.
+       var local_env=vec4f(0.);
+       var coat_env=vec4f(0.);
+       for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
+           let top=slab==1u;
+           let toward_env=select(reflected,coat_mirror,top);
+           let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,s.coat_is_cornea),top);
+           let hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share);
+           let got=hit+local_environment(p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
+           if top{coat_env=got;}else{local_env=got;}
+       }
+       let far_env=env_ref;
+       env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
+       var sunlit_gloss=gloss_lobe(n,V,f.sun.xyz,f0,spec_rough);
+       if flesh{sunlit_gloss=gloss_pair(n,V,f.sun.xyz,f0,tight,broad);}
+       let brdf=local.glossy+sunlit_gloss*sun*shade;
+       let spec_scale=select(1.,.244+wetness*.648,built==1u||organic);
+       // Reflected sky, probe, and traced environment light, kept apart from
+       // lamp and sun highlights so the composite can cleanly replace specular
+       // on SSR hits without darkening diffuse or double-adding traced light.
+       var spec_weight=split*ao*spec_scale;
+       var ambient_spec=spec_weight*env_ref;
+       var spec=brdf*spec_scale+ambient_spec;
+       // Composable Substrate vertical slab composition:
+       //   Stage 1: Base slab family (Glass, Skin, Hair, legacy Fabric, Standard/Foliage)
+       //   Stage 2: Optional fuzz / sheen slab (`SheenSlab`) attenuating base energy-conservingly
+       //   Stage 3: Optional top clearcoat slab (`CoatSlab`, Eye cornea, or legacy Clearcoat)
+       //            attenuating (base + sheen) by `(1 - w * F_coat) * mix(1, tint, w)`
+       if model_slot&&layer.family==2u{
+           // The transparent pipeline uses straight alpha. Preserve the
+           // reflected lobe as the destination shows through at grazing angles.
+           let pane=pane_alpha(layer,abs(dot(gn,V)));
+           direct*=1.-.86*layer.weight;
+           gi*=1.-.76*layer.weight;
+           diffuse_tint*=1.-.76*layer.weight;
+           spec/=max(.035,pane);
+           ambient_spec/=max(.035,pane);
+           spec_weight/=max(.035,pane);
+       }else if flesh{
+           // Skin uses the surface roughness for both lobes. The layer's width
+           // slot holds their strength, including the sky and local probes.
+           let reflection_k=s.cavity*layer.rough;
+           spec*=reflection_k;
+           ambient_spec*=reflection_k;
+           spec_weight*=reflection_k;
+       }
+       if hair{
+           // Every light gets its own highlights, shadow and falloff. The share
+           // of the layer weight replaces the surface response with the fibre.
+           let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
+           let sunlit=sun*shade;
+           let body_lit=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
+           // The ring of mirror directions is wide, so the environment lobe that
+           // the surface path already gathered stands in for it.
+           let across=sqrt(max(0.,1.-sq(dot(V,strand))));
+           let grazing=layer.reflectance+(1.-layer.reflectance)*pow(1.-across,5.);
+           let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
+           let around_weight=ao*(vec3f(grazing)+inner);
+           let around=env_ref*around_weight;
+           direct=mix(direct,body_lit,layer.weight);
+           spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
+           ambient_spec=mix(ambient_spec,around,layer.weight);
+           spec_weight=mix(spec_weight,around_weight,layer.weight);
+       }else if layer.family==5u{
+           // Grazing-angle fabric sheen and a soft diffuse terminator.
+           let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
+           spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
+           ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
+           spec_weight=spec_weight*(1.-.5*layer.weight);
+           direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
+       }
+       // Stage 2: Composable Charlie fuzz / sheen slab (`SheenSlab`).
+       let sheen_w=s.sheen_w;
+       let sheen_r=s.sheen_r;
+       let sheen_col=s.sheen_col;
+       if sheen_w>0.{
+           let e_sheen=sheen_albedo(nv,sheen_r);
+           let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
+           let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
+           direct*=sheen_t;
+           gi*=sheen_t;
+           diffuse_tint*=sheen_t;
+           spec*=sheen_t;
+           ambient_spec*=sheen_t;
+           spec_weight*=sheen_t;
+           let charlie_sun=charlie_brdf(n,V,f.sun.xyz,sheen_r)*sun*shade;
+           let local_sheen=local.diffuse*(e_sheen*.31831);
+           let sheen_gi_w=sheen_col*(sheen_w*e_sheen*ao);
+           spec+=sheen_col*(sheen_w*(charlie_sun+local_sheen));
+           gi+=sheen_gi_w*bounce;
+           diffuse_tint+=sheen_gi_w;
+       }
+       // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
+       // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
+       if s.coat_is_cornea{
+           spec*=1.-s.detail_iris;
+           ambient_spec*=1.-s.detail_iris;
+           spec_weight*=1.-s.detail_iris;
+       }
+       if has_coat{
+           lobe_axis.w=0.;
+           let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
+           var sky_coat=far_env;
+           if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
+           sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
+           var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
+           if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat_f0));}
+           let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
+           let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
+           direct*=beneath;
+           gi*=beneath;
+           diffuse_tint*=beneath;
+           spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
+           ambient_spec=ambient_spec*beneath+coat_env_spec;
+           spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
+       }
+       if s.rtt_screen{
+           direct=vec3f(0.);
+           gi=vec3f(0.);
+       }
+       c=direct+gi+spec+s.emission;
+       if body{
+          let rim=pow(1.-nv,2.);
+          c+=base*.049+s.body_dye*(.014+s.body_data.x*rim*.327*smoothstep(5.,14.,dist));
+          c+=s.body_data.y*(.1+.9*rim)*vec3f(.088,.043,.014);
+       }
+       if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
+       // Same blend as atmosphere(). The transmittance also scales the share
+       // of the final pixel that screen-space ambient occlusion may darken.
+       // Viewmodels draw after world composition and skip world aerial fog washout.
+       let through=select(aerial_transmittance(f.eye.xyz,p,dist),1.,is_viewmodel);
+       c=mix(horizon(-V),c,through);
+       var ambient_share=1.;
+       if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
+       switch f.settings.z{
+          case 1u:{c=direct;}
+          case 2u:{c=gi;}
+          case 3u:{c=spec;}
+          case 5u:{c=.5+.5*n;}
+          case 6u:{c=vec3f(shade);}
+          case 7u:{c=base;}
+          case 8u:{c=bounce;}
+          case 9u:{c=p+vec3f(96.);}
+          case 10u:{c=s.emission;}
+          case 11u:{c=vec3f(s.pos_w); if s.pos_w>0.{c=vec3f(1./s.pos_w);}}
+          case 13u:{c=atmosphere(p,vec3f(0.),-V,dist);}
+          case 14u:{c=n;}
+          case 15u:{c=vec3f(rough,metal,ao);}
+          case 17u:{c=local_env.rgb;}
+          case 18u:{c=vec3f(shade,cloud_shadow(p),aerial_transmittance(f.eye.xyz,p,dist));}
+          // Skin alone: how thin the body is under it, the share of its
+          // scattering the screen filter would take, and how far that reaches.
+          case 19u:{
+             c=vec3f(0.);
+             if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
+          }
+          // For the path-traced reference (diagnostics/reference.rs): reflected
+          // sky, probe and traced light before occlusion, lamp irradiance, and
+          // the reflectance and lobe it traces from.
+          case 20u:{c=split*env_ref;}
+          case 21u:{c=local.diffuse;}
+          case 22u:{c=f0;}
+          case 23u:{c=vec3f(spec_rough,metal,0.);}
+          // One where the reference's surface model holds: no coat, glass,
+          // skin, hair, sheen, foliage, bake or scaled reflection. Then the
+          // share of the reflection that traced hits and box probes replace.
+          case 24u:{
+             let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
+             let modelled=!(layered||canopy||organic||body||s.lightmapped||spec_scale!=1.||built==15u);
+             c=vec3f(select(0.,1.,modelled),local_env.a,0.);
+          }
+          default:{}
+       }
+       // Diffuse light on skin near enough to filter, as the filter will see it
+       // through the air. Everything else leaves the mark of no skin.
+       if near>0.&&f.settings.z==0u{
+           scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),s.entity_odd));
+       }
+       let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
+       // In the viewmodel pass, write negative camera distance into alpha so TAA
+       // velocity dilation, motion blur, and world DoF cleanly separate held
+       // equipment from world geometry without touching the world depth buffer.
+       color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
+       c=min(c,vec3f(ceiling));
+       // Screen reflections are sharp. Rough models use the prefiltered sky.
+       reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
+       if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
+       if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
+       if flesh{reflection*=layer.rough;}
+       let gi_ok=allow_light&&!s.lightmapped&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
+   }
+   var o:Pixel;
+   o.color=vec4f(c,color_alpha);
+   o.motion=vec4f(s.vel,s.reactive,reflection);
+   /*OE_NORMAL_OUT*/
+   /*OE_SCATTER_OUT*/
+   /*OE_INDIRECT_OUT*/
+   return o;
+}
+fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,deep:bool,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f,bend_x:vec3f,bend_y:vec3f,spec_var:f32)->Pixel{
+   let built=select(s.kind,0u,model_slot);
    // Static UV2 lightmaps carry baked indirect diffuse light in the emissive slot
    // (flag bit 128). Skip redundant live diffuse probe GI so static lightmaps and
    // dynamic GI probes compose without double-lighting.
@@ -1878,348 +2326,12 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
    var baked_indirect=vec3f(0.);
    if lightmapped{
-       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*repaint;
-   }
-   // Gather first so sun, shadow and local light results need not stay
-   // live across the eight probe taps.
-   var bounce=vec3f(.296,.321,.351);
-   // Fold I(n) + t I(-n) into (1+t) I(n (1-t)/(1+t)) for
-   // first-order probe irradiance. This also broadens tap selection
-   // on thin foliage, with one gather for both sides.
-   let diffuse_n=select(macro_n,n*((1.-.56)/(1.+.56)),canopy);
-   // The probe light a glossy lobe gathers, read from the same taps about
-   // the lobe's dominant direction, which leans from the mirror towards
-   // the normal as the lobe widens (Lagarde and de Rousiers 2014).
-   // An anisotropic lobe reflects about a normal bent toward its stretch.
-   let lobe_alpha=spec_rough*spec_rough;
-   let lobe_n=select(n,lobe_normal_about(n,V,spec_rough,detail.axis),deep&&detail.axis.w>0.);
-   let gather_n=normalize(mix(n,reflect(-V,lobe_n),(1.-lobe_alpha)*(sqrt(1.-lobe_alpha)+lobe_alpha)));
-   var toward=bounce;
-   if lightmapped{
-       bounce=baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
-       toward=bounce;
-   }else if allow_light{
-       if f.settings.w!=3u{
-           // Beyond the probe volume use the directional sky instead of
-           // smearing the lighting at the last cell over distant objects.
-           let cell=(v.p-f.grid0.xyz)/grid_spacing(0u);
-           let edge=min(cell,vec3f(f.dims0.xyz)-1.-cell);
-           let outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
-           if outside>=1.{
-               // Once fully outside both grids the clamped field has zero
-               // weight. Avoid reading 8 neighboring probes per fragment.
-               bounce=environment_diffuse(diffuse_n);
-               toward=environment_diffuse(gather_n);
-           }else{
-               let pair=indirect_pair(v.p,diffuse_n,gather_n);
-               bounce=pair.n;
-               toward=pair.r;
-               if outside>.0{
-                   bounce=mix(bounce,environment_diffuse(diffuse_n),outside);
-                   toward=mix(toward,environment_diffuse(gather_n),outside);
-               }
-           }
-       }else{
-           let pair=indirect_pair(v.p,diffuse_n,gather_n);
-           bounce=pair.n;
-           toward=pair.r;
-       }
-   }
-   let hair=living&&layer.family==4u;
-   let ndl=dot(n,f.sun.xyz);
-   let sun=scene_sun(v.p);
-   let shadow_n=select(macro_n,n*clamp(ndl*5.,-1.,1.),canopy||hair);
-   var skin:Flesh;
-   var near=0.;
-   var skin_level=0.;
-   var skin_px=0.;
-   if flesh{
-       skin_level=max(1.,round(layer.weight*skin_reach*7.));
-       let shape=SKIN_SHAPE*(skin_level/7.);
-       skin_px=shape.x*f.lens.x*v.pos.w;
-       near=skin_near(skin_px);
-       // The rest of the scattering is shaded here: the profile over the
-       // radius the surface curves at, on normals smoothed as far as each
-       // colour travels.
-       let far=1.-near;
-       let curve=sqrt((dot(bend_x,bend_x)+dot(bend_y,bend_y))/max(1e-12,dot(dx,dx)+dot(dy,dy)));
-       let soft=vec3f(.85,.35,.25)*far;
-       skin.red=normalize(mix(macro_n,gn,soft.x));
-       skin.green=normalize(mix(macro_n,gn,soft.y));
-       skin.blue=normalize(mix(macro_n,gn,soft.z));
-       skin.k=min(shape*curve,vec3f(1.))*far;
-       skin.depth=v.flow.x;
-       skin.thin=skin_through(skin.depth,shape);
-       skin.back=gn;
-   }
-   let trans=select(0.,.29,organic||cloth||built==11u);
-   // Reflection and transmission integrate opposite hemispheres. Approximate
-   // the broad lobe with wrapped cosines and a narrow forward-scatter peak.
-   let leaf_dot=dot(n,V);
-   var lambert=vec3f(sat(ndl)+trans*sat(-ndl));
-   if canopy{
-       let facing=smoothstep(-.49,.49,leaf_dot);
-       let front=sat((.19+ndl)*(1./1.19));
-       let back=sat((.19-ndl)*(1./1.19));
-       let forward=sq(sq(sat(.5-.5*dot(f.sun.xyz,V))));
-       let through=vec3f(.96,1.,.64)*(.52+.47*forward);
-       lambert=vec3f(mix(back,front,facing))+through*mix(front,back,facing);
-   }
-   // The sun reaches the far side of an ear unless something else shades
-   // that side. The near side's own shadow says nothing of it, so thin skin
-   // asks twice, through the one lookup the shader holds.
-   var crossing=vec3f(0.);
-   if flesh{
-       lambert=flesh_diffuse(skin,f.sun.xyz);
-       crossing=flesh_through(skin,f.sun.xyz);
-   }
-   let lit_behind=crossing.x>.002;
-   var shades=vec2f(1.);
-   if allow_light{
-       let sides=select(1u,2u,lit_behind);
-       for(var side=0u;side<sides;side++){
-           let far=side==1u;
-           shades[side]=umbra(select(v.p,v.p-gn*skin.depth,far),select(shadow_n,-gn,far),!far,v.pos.xy);
-       }
-   }
-   let shade=shades.x*detail.shadow;
-   let backlit=select(vec3f(0.),crossing*shades.y,lit_behind);
-   var f0=mix(vec3f(.039+.039*wetness),base,metal);
-   if layer.family==2u||layer.family==3u||layer.family==4u{
-       f0=mix(f0,vec3f(layer.reflectance),layer.weight);
-   }
-   var tight=spec_rough;
-   var broad=spec_rough;
-   var strand=vec3f(0.,1.,0.);
-   var thin=1.;
-   if hair{
-       strand=fibre_axis(n,gn,v.flow,dx,dy,ds,dt);
-       // Wisps and the rim let light through. A dense card facing the viewer holds it.
-       // Small mips keep alpha within one test level of the test, so measure
-       // density on that span and every mip reads alike.
-       let dense=sat((veil-v.dye.w)/max(.02,min(v.dye.w,1.-v.dye.w)));
-       thin=sat(.2+.8*max(1.-dense*dense*(3.-2.*dense),sq(1.-sat(dot(gn,V)))));
-       // A strand always faces the eye and has no painted density.
-       if v.dye.w<0.{thin=.55;}
-   }else if flesh{
-       tight=sqrt(clamp(sq(.75*rough)+spread,.0016,1.));
-       broad=sqrt(clamp(sq(1.3*rough)+spread,.0016,1.));
-   }
-   if deep{lobe_axis=detail.axis;}
-   let base_irrad=luma(sun*(shade*lambert+backlit))+luma(bounce*ao)*PI;
-   // The top dielectric coat (Eye cornea, explicit `CoatSlab` over any base
-   // family, or legacy `Family::Clearcoat`), composited as stage 3 below.
-   var has_coat=false;
-   var coat_w=0.;
-   var coat_r_base=.18;
-   var coat_f0=.04;
-   var coat_tint=vec3f(1.);
-   var coat_n=n;
-   var coat_var=spec_var;
-   if detail.cornea>0.{
-       has_coat=true;
-       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
-       coat_w=detail.cornea;
-       coat_r_base=.02;
-       coat_f0=layer.reflectance;
-       coat_n=gn;
-   }else if model_slot&&((v.slab.x&255u)>0u){
-       has_coat=true;
-       coat_w=f32(v.slab.x&255u)*(1./255.);
-       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
-       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
-       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
-       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
-       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
-       coat_n=normalize(mix(gn,n,n_scale)+vec3f(1e-20));
-       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
-   }else if model_slot&&layer.family==1u{
-       has_coat=true;
-       coat_w=layer.weight;
-       coat_r_base=layer.rough;
-       coat_f0=layer.reflectance;
-   }
-   let coat_r=sqrt(clamp(coat_r_base*coat_r_base+min(2.*coat_var,.18),.0016,1.));
-   // The coat walks the lamps again, through the one call the shader holds.
-   var tress:Tress;
-   var coat_lamps=vec3f(0.);
-   let axis_weight=lobe_axis.w;
-   for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
-       let top=slab==1u;
-       if top{lobe_axis.w=0.;}
-       let slab_rough=select(spec_rough,coat_r,top);
-       var under=layer;
-       if top{under=Coating(1u,coat_w,coat_r_base,coat_f0);}
-       let got=lamp_light(v.p,select(n,coat_n,top),gn,V,select(f0,vec3f(coat_f0),top),slab_rough,select(0u,layer.family,(flesh||hair)&&!top),
-           skin,select(tight,coat_r,top),select(broad,coat_r,top),strand,base,under,select(thin,1.,top),
-           select(0.,base_irrad*sat(slab_rough*2.),f.settings.z==0u),v.pos.xy);
-       if top{coat_lamps=got.surface.glossy;}else{tress=got;}
-   }
-   lobe_axis.w=axis_weight;
-   let local=tress.surface;
-   let diffuse=base*(1.-metal*.698);
-   var direct=diffuse*(sun*(shade*lambert+backlit)+local.diffuse)*.31831;
-   var gi=select(diffuse*bounce*ao,baked_indirect,lightmapped);
-   var diffuse_tint=diffuse*ao;
-   if canopy{gi*=vec3f(1.)+vec3f(.52,.56,.43);diffuse_tint*=vec3f(1.)+vec3f(.52,.56,.43);}
-   // A fibre mirrors the view into a cone around itself, not across a surface.
-   // The cone's direction nearest the normal stands for the part a card sees.
-   let slope=dot(V,strand);
-   let mirror=select(reflect(-V,n),n*sqrt(max(0.,1.-slope*slope))-strand*slope,hair);
-   let reflected=select(mirror,reflect(-V,lobe_normal(n,V,spec_rough)),deep&&lobe_axis.w>0.);let nv=sat(select(leaf_dot,abs(leaf_dot),canopy||fibre_strand));
-   var distant=vec3f(0.);
-   if f.sky.x>.5{distant=environment_lobe(reflected,spec_rough);}
-   else{distant=sky_light(reflected);}
-   // Without the prefiltered sky the probes stand for all of the
-   // environment: they hold the sky they see. With it, its sharper detail
-   // shows where the sky is open.
-   let sky_visibility=select(sat(.18+reflected.y*.897),1.,f.trail.w>.5&&f.sky.w>.5);
-   var env_ref=toward;
-   var split=lobe_albedo(nv,spec_rough,f0);
-   if f.sky.w>.5{
-       env_ref=mix(toward,distant,sky_visibility);
-       split=environment_brdf(nv,spec_rough,f0);
-   }
-   // A traced hit replaces the box-projected probes. A miss keeps them.
-   // An iris drops this reflection for its cornea's, so it traces no ray.
-   // One traced ray stands for a narrow lobe. An anisotropic lobe is as
-   // wide along its stretch as gloss_lobe makes it, so the trace fades for
-   // it as for a rough one and the probes give its reflection. One ray
-   // there, nearly the same for a whole column of the surface, catches a
-   // small bright source in scattered pixels at full strength.
-   var trace_rough=spec_rough;
-   if deep&&lobe_axis.w>0.{trace_rough=sqrt(mix(max(.034,spec_rough*spec_rough),1.,lobe_axis.w*lobe_axis.w));}
-   let coat_nv=sat(dot(coat_n,V));
-   let coat_mirror=reflect(-V,coat_n);
-   let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
-   // The coat reflects the room again, through the same lookup.
-   var local_env=vec4f(0.);
-   var coat_env=vec4f(0.);
-   for(var slab=0u;slab<select(1u,2u,has_coat);slab++){
-       let top=slab==1u;
-       let toward_env=select(reflected,coat_mirror,top);
-       let share=select(max(split.x,max(split.y,split.z))*(1.-detail.iris),select(coat_f*coat_w,1.,detail.cornea>0.),top);
-       let hit=traced_environment(v.p,gn,toward_env,select(trace_rough,coat_r,top),v.pos.xy,share);
-       let got=hit+local_environment(v.p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
-       if top{coat_env=got;}else{local_env=got;}
-   }
-   let far_env=env_ref;
-   env_ref=env_ref*(1.-local_env.a)+local_env.rgb;
-   var sunlit_gloss=gloss_lobe(n,V,f.sun.xyz,f0,spec_rough);
-   if flesh{sunlit_gloss=gloss_pair(n,V,f.sun.xyz,f0,tight,broad);}
-   let brdf=local.glossy+sunlit_gloss*sun*shade;
-   let spec_scale=select(1.,.244+wetness*.648,built==1u||organic);
-   // Reflected sky, probe, and traced environment light, kept apart from
-   // lamp and sun highlights so the composite can cleanly replace specular
-   // on SSR hits without darkening diffuse or double-adding traced light.
-   var spec_weight=split*ao*spec_scale;
-   var ambient_spec=spec_weight*env_ref;
-   var spec=brdf*spec_scale+ambient_spec;
-   // Composable Substrate vertical slab composition:
-   //   Stage 1: Base slab family (Glass, Skin, Hair, legacy Fabric, Standard/Foliage)
-   //   Stage 2: Optional fuzz / sheen slab (`SheenSlab`) attenuating base energy-conservingly
-   //   Stage 3: Optional top clearcoat slab (`CoatSlab`, Eye cornea, or legacy Clearcoat)
-   //            attenuating (base + sheen) by `(1 - w * F_coat) * mix(1, tint, w)`
-   if model_slot&&layer.family==2u{
-       // The transparent pipeline uses straight alpha. Preserve the
-       // reflected lobe as the destination shows through at grazing angles.
-       let pane=pane_alpha(layer,abs(dot(normalize(v.n+vec3f(1e-15)),V)));
-       direct*=1.-.86*layer.weight;
-       gi*=1.-.76*layer.weight;
-       diffuse_tint*=1.-.76*layer.weight;
-       spec/=max(.035,pane);
-       ambient_spec/=max(.035,pane);
-       spec_weight/=max(.035,pane);
-   }else if flesh{
-       // Skin uses the surface roughness for both lobes. The layer's width
-       // slot holds their strength, including the sky and local probes.
-       let reflection=cavity*layer.rough;
-       spec*=reflection;
-       ambient_spec*=reflection;
-       spec_weight*=reflection;
-   }
-   if hair{
-       // Every light gets its own highlights, shadow and falloff. The share
-       // of the layer weight replaces the surface response with the fibre.
-       let lit=fibre(strand,V,f.sun.xyz,base,layer.reflectance,layer.rough,thin);
-       let sunlit=sun*shade;
-       let body=base*.31831*(sunlit*lit.body*sat((ndl+.35)/1.35)+tress.body);
-       // The ring of mirror directions is wide, so the environment lobe that
-       // the surface path already gathered stands in for it.
-       let across=sqrt(max(0.,1.-sq(dot(V,strand))));
-       let grazing=layer.reflectance+(1.-layer.reflectance)*pow(1.-across,5.);
-       let inner=.065*pow(max(base,vec3f(.0001)),vec3f(.8));
-       let around_weight=ao*(vec3f(grazing)+inner);
-       let around=env_ref*around_weight;
-       direct=mix(direct,body,layer.weight);
-       spec=mix(spec,sunlit*(lit.front*fibre_side(ndl)+lit.through)+tress.gloss+around,layer.weight);
-       ambient_spec=mix(ambient_spec,around,layer.weight);
-       spec_weight=mix(spec_weight,around_weight,layer.weight);
-   }else if layer.family==5u{
-       // Grazing-angle fabric sheen and a soft diffuse terminator.
-       let sheen=sqrt(max(vec3f(0.),base))*pow(1.-nv,3.)*(.12+.31*layer.rough);
-       spec=spec*(1.-.5*layer.weight)+layer.weight*sheen*(bounce+sun*shade*sat(ndl)+local.diffuse);
-       ambient_spec=ambient_spec*(1.-.5*layer.weight)+layer.weight*sheen*bounce;
-       spec_weight=spec_weight*(1.-.5*layer.weight);
-       direct+=layer.weight*diffuse*sun*shade*.31831*(sat((ndl+.19)/1.19)-sat(ndl));
-   }
-   // Stage 2: Composable Charlie fuzz / sheen slab (`SheenSlab`).
-   let slab_sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
-   var sheen_w=slab_sheen_w;
-   var sheen_r=select(.5,f32((v.slab.y>>8u)&255u)*(1./255.),slab_sheen_w>0.);
-   let sheen_col=select(vec3f(1.),unpack_slab_rgb5(v.slab.w>>17u),slab_sheen_w>0.);
-   if s.custom_sheen.x>=0.{sheen_w=sat(s.custom_sheen.x);}
-   if s.custom_sheen.y>=0.{sheen_r=sat(s.custom_sheen.y);}
-   if sheen_w>0.{
-       let e_sheen=sheen_albedo(nv,sheen_r);
-       let max_sc=max(sheen_col.r,max(sheen_col.g,sheen_col.b));
-       let sheen_t=sat(1.-sheen_w*max_sc*e_sheen);
-       direct*=sheen_t;
-       gi*=sheen_t;
-       diffuse_tint*=sheen_t;
-       spec*=sheen_t;
-       ambient_spec*=sheen_t;
-       spec_weight*=sheen_t;
-       let charlie_sun=charlie_brdf(n,V,f.sun.xyz,sheen_r)*sun*shade;
-       let local_sheen=local.diffuse*(e_sheen*.31831);
-       let sheen_gi_w=sheen_col*(sheen_w*e_sheen*ao);
-       spec+=sheen_col*(sheen_w*(charlie_sun+local_sheen));
-       gi+=sheen_gi_w*bounce;
-       diffuse_tint+=sheen_gi_w;
-   }
-   // Stage 3: Composable top dielectric clearcoat slab (Eye cornea, explicit
-   // `CoatSlab` over any base family, or legacy `Family::Clearcoat`).
-   if detail.cornea>0.{
-       spec*=1.-detail.iris;
-       ambient_spec*=1.-detail.iris;
-       spec_weight*=1.-detail.iris;
-   }
-   if s.custom_coat.x>=0.{
-       coat_w=sat(s.custom_coat.x);
-       has_coat=coat_w>.001;
-   }
-   if s.custom_coat.y>=0.{
-       coat_r_base=sat(s.custom_coat.y);
-   }
-   if has_coat{
-       lobe_axis.w=0.;
-       let beneath=(1.-coat_w*coat_f)*mix(vec3f(1.),coat_tint,coat_w);
-       var sky_coat=far_env;
-       if f.sky.x>.5{sky_coat=environment_lobe(coat_mirror,coat_r);}
-       sky_coat=sky_coat*(1.-coat_env.a)+coat_env.rgb;
-       var coat_weight=lobe_albedo(coat_nv,coat_r,vec3f(coat_f0));
-       if f.sky.w>.5{coat_weight=environment_brdf(coat_nv,coat_r,vec3f(coat_f0));}
-       let highlight=specular(coat_n,V,f.sun.xyz,vec3f(coat_f0),coat_r)*sun*shade;
-       let coat_env_spec=coat_w*sky_coat*coat_weight*ao;
-       direct*=beneath;
-       gi*=beneath;
-       diffuse_tint*=beneath;
-       spec=spec*beneath+coat_w*(highlight+coat_lamps)+coat_env_spec;
-       ambient_spec=ambient_spec*beneath+coat_env_spec;
-       spec_weight=spec_weight*beneath+coat_w*coat_weight*ao;
+       baked_indirect=v.dye.xyz*baked(glow_slot,v.uv,max(length(ds),length(dt))).base*s.repaint;
    }
    var glow=vec3f(0.);
    var picture_change=0.;
+   var direct=vec3f(1.);
+   var gi=vec3f(1.);
    if model_slot&&!lightmapped{
        if glow_slot<RTT_FIRST{
            glow=v.dye.xyz;
@@ -2229,102 +2341,89 @@ fn finish_surface_lighting(v:Varying,s:SurfaceState,model_slot:bool,living:bool,
        }
        /*OE_RTT_SAMPLE*/
    }
+   let rtt_screen=direct.x<.5;
    if built==15u{
        var power=1.;
        if v.props.w!=0u{
            power=0.;
            if v.props.w<=f.counts.z{power=sat(lights[v.props.w-1u].color_watts.w);}
        }
-       glow=base*3.61*power;
+       glow=s.base*3.61*power;
    }
-   glow+=painted_glow;
-   var c=direct+gi+spec+glow+custom_emission;
-   if body{
-      let rim=pow(1.-nv,2.);
-      c+=base*.049+v.dye.rgb*(.014+v.data.z*rim*.327*smoothstep(5.,14.,dist));
-      c+=v.data.w*(.1+.9*rim)*vec3f(.088,.043,.014);
+   let glow_base=glow+s.painted_glow;
+   let emission=glow_base+s.custom_emission;
+   let slab_sheen_w=select(0.,f32(v.slab.y&255u)*(1./255.),model_slot);
+   var sheen_w=slab_sheen_w;
+   var sheen_r=select(.5,f32((v.slab.y>>8u)&255u)*(1./255.),slab_sheen_w>0.);
+   let sheen_col=select(vec3f(1.),unpack_slab_rgb5(v.slab.w>>17u),slab_sheen_w>0.);
+   if s.custom_sheen.x>=0.{sheen_w=sat(s.custom_sheen.x);}
+   if s.custom_sheen.y>=0.{sheen_r=sat(s.custom_sheen.y);}
+   var has_coat=false;
+   var coat_w=0.;
+   var coat_r_base=.18;
+   var coat_f0=.04;
+   var coat_tint=vec3f(1.);
+   var coat_n=s.n;
+   var coat_var=spec_var;
+   let coat_is_cornea=s.detail.cornea>0.;
+   if coat_is_cornea{
+       has_coat=true;
+       coat_var=.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y));
+       coat_w=s.detail.cornea;
+       coat_r_base=.02;
+       coat_f0=s.layer.reflectance;
+       coat_n=s.gn;
+   }else if model_slot&&((v.slab.x&255u)>0u){
+       has_coat=true;
+       coat_w=f32(v.slab.x&255u)*(1./255.);
+       coat_r_base=f32((v.slab.x>>8u)&255u)*(1./255.);
+       let coat_ior=1.+1.5*f32((v.slab.x>>16u)&255u)*(1./255.);
+       coat_f0=sq((coat_ior-1.)/(coat_ior+1.));
+       let n_scale=f32((v.slab.x>>24u)&255u)*(1./255.);
+       coat_tint=unpack_slab_rgb5(v.slab.y>>16u);
+       coat_n=normalize(mix(s.gn,s.n,n_scale)+vec3f(1e-20));
+       coat_var=mix(.25*(dot(bend_x,bend_x)+dot(bend_y,bend_y)),spec_var,n_scale);
+   }else if model_slot&&s.layer.family==1u{
+       has_coat=true;
+       coat_w=s.layer.weight;
+       coat_r_base=s.layer.rough;
+       coat_f0=s.layer.reflectance;
    }
-   if organic&&!canopy{c+=base*sun*.032*sat(dot(-f.sun.xyz,V));}
-   // Same blend as atmosphere(). The transmittance also scales the share
-   // of the final pixel that screen-space ambient occlusion may darken.
-   // Viewmodels draw after world composition and skip world aerial fog washout.
-   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
-   let through=select(aerial_transmittance(f.eye.xyz,v.p,dist),1.,is_viewmodel);
-   c=mix(horizon(-V),c,through);
-   var ambient_share=1.;
-   if f.settings.z==0u{ambient_share=sat(through*luma(gi+ambient_spec)/max(1e-6,luma(c)));}
-   switch f.settings.z{
-      case 1u:{c=direct;}
-      case 2u:{c=gi;}
-      case 3u:{c=spec;}
-      case 5u:{c=.5+.5*n;}
-      case 6u:{c=vec3f(shade);}
-      case 7u:{c=base;}
-      case 8u:{c=bounce;}
-      case 9u:{c=v.p+vec3f(96.);}
-      case 10u:{c=glow;}
-      case 11u:{c=vec3f(v.pos.w); if v.pos.w>0.{c=vec3f(1./v.pos.w);}}
-      case 13u:{c=atmosphere(v.p,vec3f(0.),-V,dist);}
-      case 14u:{c=n;}
-      case 15u:{c=vec3f(rough,metal,ao);}
-      case 17u:{c=local_env.rgb;}
-      case 18u:{c=vec3f(shade,cloud_shadow(v.p),aerial_transmittance(f.eye.xyz,v.p,dist));}
-      // Skin alone: how thin the body is under it, the share of its
-      // scattering the screen filter would take, and how far that reaches.
-      case 19u:{
-         c=vec3f(0.);
-         if flesh{c=vec3f(sat(1.-log2(max(skin.depth,.0005)/.0005)/7.),smoothstep(SKIN_NEAR.x,SKIN_NEAR.y,2.5*skin_px),sat(2.5*skin_px/8.));}
-      }
-      // For the path-traced reference (diagnostics/reference.rs): reflected
-      // sky, probe and traced light before occlusion, lamp irradiance, and
-      // the reflectance and lobe it traces from.
-      case 20u:{c=split*env_ref;}
-      case 21u:{c=local.diffuse;}
-      case 22u:{c=f0;}
-      case 23u:{c=vec3f(spec_rough,metal,0.);}
-      // One where the reference's surface model holds: no coat, glass,
-      // skin, hair, sheen, foliage, bake or scaled reflection. Then the
-      // share of the reflection that traced hits and box probes replace.
-      case 24u:{
-         let layered=has_coat||sheen_w>0.||layer.family==2u||layer.family==5u||flesh||hair;
-         let modelled=!(layered||canopy||organic||body||lightmapped||spec_scale!=1.||built==15u);
-         c=vec3f(select(0.,1.,modelled),local_env.a,0.);
-      }
-      default:{}
+   if s.custom_coat.x>=0.{
+       coat_w=sat(s.custom_coat.x);
+       has_coat=coat_w>.001;
+   }
+   if s.custom_coat.y>=0.{
+       coat_r_base=sat(s.custom_coat.y);
    }
    let velocity=v.pos.xy/f.screen.xy-uv_for(v.old);
+   let is_viewmodel=(f.shading.y&SHADE_VIEWMODEL)!=0u;
    // A steady light keeps its history like any other surface. Only one that
    // is changing, a camera feed or a glowing decal has to follow at once. The
    // motion of a feed's surface says nothing of the picture on it, so where the
    // picture has just changed, almost all of the history goes.
-   let live_glow=((v.props.y&256u)!=0u&&luma(glow)>.25)||luma(painted_glow)>.25;
-   let reactive=max(max(select(.0,.64,organic||cloth||built==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
+   let live_glow=((v.props.y&256u)!=0u&&luma(glow_base)>.25)||luma(s.painted_glow)>.25;
+   let reactive=max(max(select(.0,.64,s.organic||s.cloth||built==15u||(model_slot&&live_glow)),select(bend_stir(v.p),0.,is_viewmodel)),
       select(0.,mix(RTT_REACTIVE.x,RTT_REACTIVE.y,picture_change),model_slot&&glow_slot>=RTT_FIRST&&glow_slot<RTT_END));
-   var o:Pixel;
-   // Diffuse light on skin near enough to filter, as the filter will see it
-   // through the air. Everything else leaves the mark of no skin.
-   var scatter=vec4f(0.);
-   if near>0.&&f.settings.z==0u{
-       scatter=vec4f((direct+gi)*through,skin_pack(skin_level,luma(diffuse),(u32(v.data.x)&1u)==1u));
-   }
-   let ceiling=select(select(36.,256.,f.settings.z==9u),65504.,f.aux.x<0.||f.settings.z>=20u);
-   // In the viewmodel pass, write negative camera distance into alpha so TAA
-   // velocity dilation, motion blur, and world DoF cleanly separate held
-   // equipment from world geometry without touching the world depth buffer.
-   let color_alpha=select(ambient_share,-max(.001,dist),is_viewmodel);
-   o.color=vec4f(min(c,vec3f(ceiling)),color_alpha);
-   // Screen reflections are sharp. Rough models use the prefiltered sky.
-   var reflection=select(.0,sat(.71-rough)+metal*.24,built==1u||built==6u||built==19u);
-   if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
-   if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
-   if flesh{reflection*=layer.rough;}
-   o.motion=vec4f(velocity,reactive,reflection);
-   /*OE_NORMAL_OUT*/
-   /*OE_SCATTER_OUT*/
-   let gi_ok=allow_light&&!lightmapped&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
-   let indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
-   /*OE_INDIRECT_OUT*/
-   return o;
+   let lit=LitInput(
+       v.pos.xy, v.pos.w,
+       v.p, s.V, s.dist,
+       s.n, s.gn, s.macro_n,
+       s.base, s.ao, s.rough, s.metal, s.wetness, spec_var,
+       s.kind, s.allow_light, s.unlit, s.canopy, s.organic, s.cloth,
+       s.body, s.fibre_strand, s.flesh, s.layer,
+       emission, lightmapped, baked_indirect, rtt_screen,
+       sheen_w, sheen_r, sheen_col,
+       has_coat, coat_w, coat_r_base, coat_f0, coat_tint,
+       coat_n, coat_var, coat_is_cornea,
+       velocity, reactive,
+       s.detail.shadow, s.detail.axis, s.detail.iris,
+       s.cavity, s.relief, s.skin_reach,
+       v.flow, s.veil, v.dye.w, (u32(v.data.x)&1u)==1u,
+       v.dye.rgb, v.data.zw,
+       dx, dy, ds, dt, bend_x, bend_y,
+   );
+   return shade_lit_surface(lit,model_slot,living,deep);
 }
 fn shade_surface(v:Varying,model_slot:bool,living:bool,deep:bool)->Pixel{
    let dx=dpdx(v.p);let dy=dpdy(v.p);let ds=dpdx(v.uv);let dt=dpdy(v.uv);
@@ -2352,14 +2451,72 @@ fn shade_vis_surface(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->Pixel{
 // with hardware geometry, motion vectors, and every forward shading/signal path.
 @group(0) @binding(50) var vis_gbuf0:texture_2d<u32>;
 @group(0) @binding(51) var vis_gbuf1:texture_2d<u32>;
-fn vis_oct_decode(e:vec2f)->vec3f{
-   var v=vec3f(e.xy,1.-abs(e.x)-abs(e.y));
-   if v.z<0.{
-       let s=select(vec2f(-1.),vec2f(1.),v.xy>=vec2f(0.));
-       let folded=(1.-abs(v.yx))*s;
-       v=vec3f(folded.x,folded.y,v.z);
-   }
-   return normalize(v+vec3f(0.,1e-20,0.));
+// Phase 3 thin G-buffer deferred resolve for opaque/masked programmable custom
+// materials. Reuses `vis_gbuf0`/`vis_gbuf1` (@50/@51) and calls the shared
+// `shade_lit_surface(...)` lighting path with zero material-texture or RTT
+// bindings.
+@fragment fn custom_resolve(q:Quad)->Pixel{
+   let px=vec2i(q.pos.xy);
+   let g0=textureLoad(vis_gbuf0,px,0);
+   if g0.x==0u{discard;}
+   let g1=textureLoad(vis_gbuf1,px,0);
+   let z=bitcast<f32>(g0.x);
+   let axial=camera_axial(z);
+   let ray=camera_ray(q.uv);
+   let dir=ray*axial;
+   let p=f.eye.xyz+dir;
+   let dist=length(dir);
+   let V=-dir/max(.001,dist);
+   let n=vis_oct_decode(unpack2x16snorm(g0.y));
+   let base_ao=unpack4x8unorm(g0.z);
+   let base=base_ao.rgb*base_ao.rgb;
+   let ao=base_ao.a;
+   let rmvw=unpack4x8unorm(g0.w);
+   let rough=rmvw.x;
+   let metal=rmvw.y;
+   let spec_var=rmvw.z*.09;
+   let wetness=rmvw.w;
+   let vel=unpack2x16float(g1.x);
+   let emission=unpack_rgb9e5(g1.y);
+   let cs=unpack4x8unorm(g1.z);
+   let gn=unpack_oct2x8(g1.w&0xffffu);
+   let reactive=f32((g1.w>>16u)&255u)*(1./255.);
+   let flags=g1.w>>24u;
+   let unlit=(flags&CGBUF_UNLIT)!=0u;
+   let canopy=(flags&CGBUF_CANOPY)!=0u;
+   let organic=(flags&CGBUF_ORGANIC)!=0u;
+   let allow_light=(flags&CGBUF_ALLOW_LIGHT)!=0u;
+   let has_coat=(flags&CGBUF_HAS_COAT)!=0u;
+   let has_sheen=(flags&CGBUF_HAS_SHEEN)!=0u;
+   let is_fabric=(flags&CGBUF_FABRIC)!=0u;
+   let cloth=(flags&CGBUF_CLOTH)!=0u;
+   let coat_w=select(0.,cs.x,has_coat);
+   let coat_r_base=cs.y;
+   let sheen_w=select(0.,cs.z,has_sheen);
+   let sheen_r=select(.5,cs.w,has_sheen);
+   let fabric_w=select(cs.z,1.,has_sheen);
+   let fabric_r=select(cs.w,rough,has_sheen);
+   var layer=Coating(0u,0.,0.,.04);
+   if is_fabric{layer=Coating(5u,fabric_w,fabric_r,.04);}
+   let lit=LitInput(
+       q.pos.xy, 1./max(axial,1e-5),
+       p, V, dist,
+       n, gn, n,
+       base, ao, rough, metal, wetness, spec_var,
+       64u, allow_light, unlit, canopy, organic, cloth,
+       false, false, false, layer,
+       emission, false, vec3f(0.), false,
+       sheen_w, sheen_r, vec3f(1.),
+       has_coat, coat_w, coat_r_base, .04, vec3f(1.),
+       n, spec_var, false,
+       vel, reactive,
+       1., vec4f(0.), 0.,
+       1., 0., 1.,
+       vec3f(0.), 1., 0., false,
+       vec3f(0.), vec2f(0.),
+       vec3f(0.), vec3f(0.), vec2f(0.), vec2f(0.), vec3f(0.), vec3f(0.),
+   );
+   return shade_lit_surface(lit,true,false,false);
 }
 struct VisPixel{
    @location(0) color:vec4f,

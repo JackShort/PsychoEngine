@@ -397,6 +397,75 @@ fn unpack_indirect_gbuf(raw:vec4u)->IndirectSample{
         valid,
     );
 }
+// Shared octahedral normal and RGB9E5 HDR packing helpers for visibility buffer
+// and Phase 3 thin G-buffer deferred custom-material shading.
+fn oct_sign(v:vec2f)->vec2f{
+    return select(vec2f(-1.),vec2f(1.),v>=vec2f(0.));
+}
+fn oct_encode(n_in:vec3f)->vec2f{
+    let n=normalize(n_in+vec3f(0.,1e-20,0.));
+    var p=n.xy*(1./(abs(n.x)+abs(n.y)+abs(n.z)));
+    if n.z<0.{
+        p=(1.-abs(p.yx))*oct_sign(p);
+    }
+    return clamp(p,vec2f(-1.),vec2f(1.));
+}
+fn vis_oct_decode(e:vec2f)->vec3f{
+    var v=vec3f(e.xy,1.-abs(e.x)-abs(e.y));
+    if v.z<0.{
+        let s=select(vec2f(-1.),vec2f(1.),v.xy>=vec2f(0.));
+        let folded=(1.-abs(v.yx))*s;
+        v=vec3f(folded.x,folded.y,v.z);
+    }
+    return normalize(v+vec3f(0.,1e-20,0.));
+}
+// Explicit bit-packing helpers for Phase 3 thin G-buffer MRT outputs.
+// Avoids Metal AGX compiler register-clobbering miscompilation observed when
+// multiple `pack4x8unorm`/`pack2x16snorm`/`pack4x8snorm` intrinsics feed dual
+// `Rgba32Uint` MRT outputs in the same fragment entry point.
+fn pack_u4x8(v:vec4f)->u32{
+    let q=vec4u(round(clamp(v,vec4f(0.),vec4f(1.))*255.));
+    return q.x|(q.y<<8u)|(q.z<<16u)|(q.w<<24u);
+}
+fn pack_s2x16(v:vec2f)->u32{
+    let q=vec2i(round(clamp(v,vec2f(-1.),vec2f(1.))*32767.));
+    return (u32(q.x)&0xffffu)|((u32(q.y)&0xffffu)<<16u);
+}
+fn pack_oct2x8(n:vec3f)->u32{
+    let q=vec2i(round(clamp(oct_encode(n),vec2f(-1.),vec2f(1.))*127.));
+    return (u32(q.x)&255u)|((u32(q.y)&255u)<<8u);
+}
+fn unpack_oct2x8(bits:u32)->vec3f{
+    return vis_oct_decode(unpack4x8snorm(bits&0xffffu).xy);
+}
+fn pack_rgb9e5(rgb_in:vec3f)->u32{
+    let c=clamp(rgb_in,vec3f(0.),vec3f(65408.));
+    let max_c=max(c.r,max(c.g,c.b));
+    if max_c<1e-7{return 0u;}
+    var exp_shared=clamp(i32(floor(log2(max_c)))+16,0,31);
+    var denom=exp2(f32(exp_shared-24));
+    if round(max_c/denom)>=512.&&exp_shared<31{
+        exp_shared+=1;
+        denom*=2.;
+    }
+    let r=min(u32(round(c.r/denom)),511u);
+    let g=min(u32(round(c.g/denom)),511u);
+    let b=min(u32(round(c.b/denom)),511u);
+    return r|(g<<9u)|(b<<18u)|(u32(exp_shared)<<27u);
+}
+fn unpack_rgb9e5(packed:u32)->vec3f{
+    let exp_shared=i32(packed>>27u);
+    let scale=exp2(f32(exp_shared-24));
+    return vec3f(f32(packed&511u),f32((packed>>9u)&511u),f32((packed>>18u)&511u))*scale;
+}
+const CGBUF_UNLIT:u32=1u;
+const CGBUF_CANOPY:u32=2u;
+const CGBUF_ORGANIC:u32=4u;
+const CGBUF_ALLOW_LIGHT:u32=8u;
+const CGBUF_HAS_COAT:u32=16u;
+const CGBUF_HAS_SHEEN:u32=32u;
+const CGBUF_FABRIC:u32=64u;
+const CGBUF_CLOTH:u32=128u;
 struct Quad {
   @builtin(position) pos:vec4f,
   @location(0) uv:vec2f,

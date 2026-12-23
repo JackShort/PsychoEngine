@@ -990,7 +990,7 @@ fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let make = |start, program, masked, distance, tag: u32| {
         let mut object = Object::zeroed();
         object.meta[0] = tag;
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0 }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false }
     };
     let mut batch = Batch::default();
     batch.pending.extend([

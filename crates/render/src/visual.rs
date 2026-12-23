@@ -791,8 +791,40 @@ pub(crate) struct CustomRange {
     pub master: u32,
     pub program: Program,
     pub masked: bool,
+    pub deferred: bool,
     pub start: usize,
     pub end: usize,
+}
+
+/// Returns `true` when `shading` uses a composable Substrate feature that is
+/// not packed into the 256-bit thin custom G-buffer (tinted sheen/coat slabs,
+/// non-default clearcoat IOR, reduced coat normal scale, or procedural layer
+/// blend masks), routing the piece to the forward `solid` fallback.
+pub(crate) fn has_non_deferred_slab(shading: world::shading::Shading) -> bool {
+    if shading.blend_mask.is_some() {
+        return true;
+    }
+    if shading.family == world::shading::Family::Clearcoat
+        && shading.weight > 0.0
+        && (shading.ior - 1.5).abs() > 1e-3
+    {
+        return true;
+    }
+    if let Some(c) = shading.coat.filter(|c| c.weight > 0.0) {
+        if (c.ior - 1.5).abs() > 1e-3
+            || c.tint
+                .is_some_and(|t| t[0] < 0.999 || t[1] < 0.999 || t[2] < 0.999)
+            || c.normal_scale.is_some_and(|s| s < 0.999)
+        {
+            return true;
+        }
+    }
+    if let Some(s) = shading.sheen.filter(|s| s.weight > 0.0) {
+        if s.color[0] < 0.999 || s.color[1] < 0.999 || s.color[2] < 0.999 {
+            return true;
+        }
+    }
+    false
 }
 /// The forward programs that draw opaque model pieces, in drawing order.
 /// Each holds only the shading its pieces need: one that held all of it
@@ -828,6 +860,8 @@ struct Pending {
     /// Whether the piece can discard fragments in the coverage prepass
     /// (alpha cutoff, hair strands, or low-alpha vertex colours).
     masked: bool,
+    /// Whether this custom opaque draw is eligible for the Phase 3 thin G-buffer pass.
+    deferred: bool,
     /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
     custom_master: u32,
 }
@@ -840,9 +874,10 @@ struct Batch {
     /// Where built-in opaque draws of each program begin within `0..builtin_end`.
     /// Each program's draws end where the next one's begin; the last ends at `builtin_end`.
     starts: [usize; 3],
-    /// Contiguous ranges within `builtin_end..draws.len()` grouped by
-    /// `(master, program, masked)` for custom Master Material pipelines.
+    /// Contiguous ranges within `builtin_end..draws.len()` partitioned with
+    /// deferred ranges in `0..custom_gbuf_end` and forward ranges in `custom_gbuf_end..`.
     custom_ranges: Vec<CustomRange>,
+    custom_gbuf_end: usize,
 }
 impl Batch {
     fn clear(&mut self) {
@@ -851,12 +886,14 @@ impl Batch {
         self.builtin_end = 0;
         self.starts = [0; 3];
         self.custom_ranges.clear();
+        self.custom_gbuf_end = 0;
     }
     fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
         self.builtin_end = 0;
         self.starts = [0; 3];
         self.custom_ranges.clear();
+        self.custom_gbuf_end = 0;
         if transparent {
             // Sort strictly back-to-front by distance; merge ONLY adjacent draws
             // that share both mesh range and custom_master so transparent custom
@@ -883,40 +920,42 @@ impl Batch {
             self.starts = [0, self.draws.len(), self.draws.len()];
             return;
         }
-        // Partition built-in (`custom_master == 0`) first, then per-Master groups.
-        // Within each `(custom_master, program, masked)`, group identical index ranges
-        // so different `MaterialInstance`s of the same Master merge into 1 instanced draw,
-        // ordered front-to-back by nearest distance.
+        // Partition built-in (`custom_master == 0`) first, then deferred custom
+        // ranges (`deferred == true`), then forward custom ranges (`deferred == false`).
+        // Within each `(deferred, custom_master, program, masked)`, group identical
+        // index ranges so different `MaterialInstance`s of the same Master merge
+        // into 1 instanced draw, ordered front-to-back by nearest distance.
         self.pending.sort_unstable_by(|a, b| {
-            (a.custom_master, a.program, a.masked, a.start)
-                .cmp(&(b.custom_master, b.program, b.masked, b.start))
+            (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
+                .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
         });
-        let mut groups: Vec<(u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
+        let mut groups: Vec<(bool, u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
             let p = &self.pending[i];
             let mut end = i + 1;
             while end < self.pending.len()
                 && self.pending[end].custom_master == p.custom_master
+                && self.pending[end].deferred == p.deferred
                 && self.pending[end].program == p.program
                 && self.pending[end].masked == p.masked
                 && self.pending[end].start == p.start
             {
                 end += 1;
             }
-            groups.push((p.custom_master, p.program, p.masked, p.distance, p.start, p.count, i, end));
+            groups.push((p.deferred, p.custom_master, p.program, p.masked, p.distance, p.start, p.count, i, end));
             i = end;
         }
         groups.sort_unstable_by(|a, b| {
-            (a.0, a.1, a.2)
-                .cmp(&(b.0, b.1, b.2))
-                .then_with(|| a.3.total_cmp(&b.3))
-                .then_with(|| a.4.cmp(&b.4))
+            (a.1 != 0, !a.0, a.1, a.2, a.3)
+                .cmp(&(b.1 != 0, !b.0, b.1, b.2, b.3))
+                .then_with(|| a.4.total_cmp(&b.4))
+                .then_with(|| a.5.cmp(&b.5))
         });
         let mut program = Program::Plain;
         let mut finished_builtin = false;
-        for (master, prog, masked, _, first_index, count, begin, end) in groups {
+        for (deferred, master, prog, masked, _, first_index, count, begin, end) in groups {
             if master == 0 {
                 if prog != program {
                     for p in program as usize + 1..=prog as usize {
@@ -945,6 +984,7 @@ impl Batch {
             if master != 0 {
                 if let Some(last) = self.custom_ranges.last_mut()
                     && last.master == master
+                    && last.deferred == deferred
                     && last.program == prog
                     && last.masked == masked
                     && last.end == draw_idx
@@ -955,12 +995,14 @@ impl Batch {
                         master,
                         program: prog,
                         masked,
+                        deferred,
                         start: draw_idx,
                         end: draw_idx + 1,
                     });
                 }
             }
         }
+        self.custom_gbuf_end = self.custom_ranges.iter().take_while(|r| r.deferred).count();
         if !finished_builtin {
             self.builtin_end = self.draws.len();
             for p in program as usize + 1..3 {
@@ -1106,6 +1148,8 @@ struct Planner {
     relief: [Option<u32>; material::MAX_LAYERS],
     /// Per colour map slot, the slot of its secondary layered material (`layerMap`).
     second_layer: [Option<u32>; material::MAX_LAYERS],
+    /// Per layer slot, whether the layer carries a baked UV2 lightmap (flag bit 128).
+    lightmapped: [bool; material::MAX_LAYERS],
     /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
     rtt_slots: BTreeMap<String, u32>,
     /// Manifest surface asset ID -> layer slot (used when resolving dynamic `ParamKind::Surface` overrides).
@@ -1212,7 +1256,13 @@ impl Planner {
         let mut coverage = [1.; material::MAX_LAYERS];
         let mut relief = [None; material::MAX_LAYERS];
         let mut second_layer = [None; material::MAX_LAYERS];
+        let mut lightmapped = [false; material::MAX_LAYERS];
         for layer in &manifest.materials {
+            if (layer.flags & 128) != 0
+                && let Some(dst) = lightmapped.get_mut(layer.slot as usize)
+            {
+                *dst = true;
+            }
             if let Some(r) = layer.relief {
                 if !manifest.materials.iter().any(|m| m.slot == r) {
                     return Err(format!("missing relief layer {r}"));
@@ -1351,12 +1401,21 @@ impl Planner {
             bends_moving: false,
             relief,
             second_layer,
+            lightmapped,
             rtt_slots: rtt_slots.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
             surface_slots: manifest.materials.iter().map(|m| (m.id.clone(), m.slot)).collect(),
         })
     }
 
     fn refresh_materials(&mut self, project: &Project, manifest: &Manifest) -> Result<(), String> {
+        self.lightmapped = [false; material::MAX_LAYERS];
+        for layer in &manifest.materials {
+            if (layer.flags & 128) != 0
+                && let Some(dst) = self.lightmapped.get_mut(layer.slot as usize)
+            {
+                *dst = true;
+            }
+        }
         self.surface_slots = manifest
             .materials
             .iter()
@@ -2373,6 +2432,21 @@ impl Planner {
                     };
                     if piece_visible {
                         let program = Program::of(shading.family as usize, relief.is_some());
+                        let has_lightmap = response
+                            .emissive_map
+                            .is_some_and(|slot| self.lightmapped.get(slot as usize).copied().unwrap_or(false));
+                        let has_second_layer = response
+                            .texture
+                            .and_then(|slot| self.second_layer.get(slot as usize).copied().flatten())
+                            .is_some();
+                        let deferred_eligible = custom_mat[0] != 0
+                            && !part.viewmodel
+                            && program == Program::Plain
+                            && !has_non_deferred_slab(shading)
+                            && !has_lightmap
+                            && eff_rtt_slot.is_none()
+                            && !has_second_layer
+                            && !(shading.family == world::shading::Family::Glass && shading.weight > 0.0);
                         let item = Pending {
                             start,
                             count,
@@ -2380,6 +2454,7 @@ impl Planner {
                             object,
                             program,
                             masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
+                            deferred: deferred_eligible,
                             custom_master: custom_mat[0],
                         };
                         self.stats.families[shading.family as usize] += 1;
@@ -2520,6 +2595,7 @@ impl Planner {
                             object,
                             program: Program::Plain,
                             masked: shadow_masked,
+                            deferred: false,
                             custom_master: shadow_master,
                         });
                         if sun_frustums.is_none() {
@@ -2611,6 +2687,7 @@ impl Planner {
                                 object,
                                 program: Program::Plain,
                                 masked: shadow_masked,
+                                deferred: false,
                                 custom_master: shadow_master,
                             };
                             if piece_dynamic {
@@ -3666,6 +3743,15 @@ impl Visuals {
     pub(crate) fn custom_opaque_ranges(&self) -> &[CustomRange] {
         &self.planner.opaque.custom_ranges
     }
+    pub(crate) fn custom_gbuf_ranges(&self) -> &[CustomRange] {
+        &self.planner.opaque.custom_ranges[..self.planner.opaque.custom_gbuf_end]
+    }
+    pub(crate) fn custom_forward_opaque_ranges(&self) -> &[CustomRange] {
+        &self.planner.opaque.custom_ranges[self.planner.opaque.custom_gbuf_end..]
+    }
+    pub(crate) fn has_custom_gbuf_draws(&self) -> bool {
+        self.planner.opaque.custom_gbuf_end > 0
+    }
     pub(crate) fn transparent_draws_slice(&self) -> &[Draw] {
         &self.planner.transparent.draws
     }
@@ -3961,6 +4047,7 @@ mod strand_tests {
             object: Object::zeroed(),
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
+            deferred: false,
             custom_master: 0,
         };
         let mut batch = Batch::default();
@@ -3984,7 +4071,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, custom_master: 0 };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, deferred: false, custom_master: 0 };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),

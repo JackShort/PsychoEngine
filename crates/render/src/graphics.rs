@@ -42,6 +42,15 @@ pub(super) fn forward(
     crate::materials::link_rtt(linked, rtt)
 }
 
+/// Lean lighting-free thin G-buffer shader host for Phase 3 deferred opaque
+/// and masked custom Master Materials (zero RTT, zero lighting).
+pub(super) fn custom_gbuf(graph: Option<&Graph>, detail: bool, tiles: bool) -> String {
+    let src = crate::gpu::shader_source::CUSTOM_GBUF;
+    let with_graph = graph.map_or_else(|| src.to_owned(), |g| g.apply_materials(src));
+    let linked = crate::materials::link(with_graph, detail);
+    crate::materials::link_virtual(linked, tiles)
+}
+
 /// Deterministic BLAKE3 digest of the `world::graphics::Graph::materials`
 /// declarations baked into `main.wgsl` (excluding runtime `params` and screen
 /// `passes` which do not alter `main.wgsl`).

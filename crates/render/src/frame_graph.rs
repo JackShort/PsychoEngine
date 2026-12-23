@@ -17,6 +17,7 @@ pub(super) enum Pass {
     Depth,
     Refine,
     VisRaster,
+    CustomGbuf,
     Forward,
     Subsurface,
     Refraction,
@@ -64,6 +65,9 @@ impl Journal {
     pub fn has_visbuffer(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::VisRaster))
     }
+    pub fn has_custom_gbuf(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::CustomGbuf))
+    }
     pub fn add(&mut self, pass: Pass) {
         if self.used < self.order.len() {
             self.order[self.used] = pass;
@@ -102,6 +106,20 @@ impl Layout {
     pub(super) fn image(&mut self, key: &str, img: &Image, persistent: bool) {
         self.resources.push(json!({"id":key,"physical":img.name,"extent":[img.width,img.height],
            "samples":1,"layers":img.texture.depth_or_array_layers(),"format":format!("{:?}",img.texture.format()),"bytes":img.bytes,"persistent":persistent}))
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn raw_image(
+        &mut self,
+        key: &str,
+        physical: &str,
+        width: u32,
+        height: u32,
+        format: w::TextureFormat,
+        bytes: usize,
+        persistent: bool,
+    ) {
+        self.resources.push(json!({"id":key,"physical":physical,"extent":[width,height],
+           "samples":1,"layers":1,"format":format!("{format:?}"),"bytes":bytes,"persistent":persistent}))
     }
     pub(super) fn stage(&mut self, name: &str, kind: &str, reads: &[&str], writes: &[&str], buffers: &[&str]) {
         self.stages
@@ -253,6 +271,29 @@ impl Renderer {
             out.image("visGbuf0", &vis.gbuf0, false);
             out.image("visGbuf1", &vis.gbuf1, false);
         }
+        if self.journal.has_custom_gbuf()
+            && let Some(cg) = &t.custom_gbuf
+        {
+            let layer_bytes = cg.bytes / 2;
+            out.raw_image(
+                "customGbuf0",
+                "custom material gbuf0",
+                cg.size.0,
+                cg.size.1,
+                w::TextureFormat::Rgba32Uint,
+                layer_bytes,
+                false,
+            );
+            out.raw_image(
+                "customGbuf1",
+                "custom material gbuf1",
+                cg.size.0,
+                cg.size.1,
+                w::TextureFormat::Rgba32Uint,
+                layer_bytes,
+                false,
+            );
+        }
         out.image("pyramid", &t.hiz, true);
         for map in t.signals.iter() {
             out.image(map.name, map, false);
@@ -376,6 +417,13 @@ impl Renderer {
                     &["visGbuf0", "visGbuf1"],
                     &["sw cluster queue", "vis depth", "vis payload", "model geometry"],
                 ),
+                Pass::CustomGbuf => out.stage(
+                    "customGbuf",
+                    "render",
+                    &["depth"],
+                    &["customGbuf0", "customGbuf1"],
+                    &["draw lists", "materials", "custom material params", "poses"],
+                ),
                 Pass::Forward => {
                     let ids = matches!(self.frame.settings[2], 4 | 12);
                     let mut inputs = if ids { vec![] } else { illumination.clone() };
@@ -384,6 +432,10 @@ impl Renderer {
                     }
                     if !ids && self.frame.rtt[1] != 0 && self.steady.rtt.is_allocated() {
                         inputs.push("rttTargets")
+                    }
+                    if !ids && self.journal.has_custom_gbuf() {
+                        inputs.push("customGbuf0");
+                        inputs.push("customGbuf1");
                     }
                     if !ids && self.journal.has_visbuffer() {
                         inputs.push("visGbuf0");

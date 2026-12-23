@@ -884,6 +884,7 @@ pub fn compile_master_shader(
             custom_sheen.y = sat(oe_cm_out.sheen_roughness);
         }
         if (oe_cm_flags & 4u) != 0u {
+            custom_unlit = true;
             custom_emission += base;
             base = vec3f(0.0);
             rough = 1.0;
@@ -895,8 +896,17 @@ pub fn compile_master_shader(
     }"#
         .to_string()
     } else {
-        r#"    if v.custom_mat.x != 0u && (v.custom_mat.z & 1u) != 0u {
-        n = select(n, -n, dot(n, V) < 0.0);
+        r#"    if v.custom_mat.x != 0u {
+        if (v.custom_mat.z & 4u) != 0u {
+            custom_unlit = true;
+            custom_emission += base;
+            base = vec3f(0.0);
+            rough = 1.0;
+            metal = 0.0;
+        }
+        if (v.custom_mat.z & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
     }"#
         .to_string()
     };
@@ -1178,6 +1188,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
                 custom_sheen.y = sat(oe_cm_out.sheen_roughness);
             }}
             if (oe_cm_flags & 4u) != 0u {{
+                custom_unlit = true;
                 custom_emission += base;
                 base = vec3f(0.0);
                 rough = 1.0;
@@ -1190,8 +1201,17 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
     }}"#
         )
     } else {
-        r#"    if v.custom_mat.x != 0u && (v.custom_mat.z & 1u) != 0u {
-        n = select(n, -n, dot(n, V) < 0.0);
+        r#"    if v.custom_mat.x != 0u {
+        if (v.custom_mat.z & 4u) != 0u {
+            custom_unlit = true;
+            custom_emission += base;
+            base = vec3f(0.0);
+            rough = 1.0;
+            metal = 0.0;
+        }
+        if (v.custom_mat.z & 1u) != 0u {
+            n = select(n, -n, dot(n, V) < 0.0);
+        }
     }"#
         .to_string()
     };

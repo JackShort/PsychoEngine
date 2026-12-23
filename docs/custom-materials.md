@@ -1,6 +1,6 @@
 # Custom programmable materials
 
-PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in forward PBR shading, World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
+PsychoEngine provides first-class **Master Materials** (`Material`), zero-compile **Material Instances** (`MaterialInstance`), and reusable WGSL **Material Functions** (`MaterialFunction`) stored directly in the project (`materials`, `materialInstances`, `materialFunctions`). Authored materials participate natively in PBR shading (opaque and masked Masters via a decoupled 32 B/sample thin G-buffer + unified lighting pass; translucent, `Deep`/`Living`, and specialized surfaces via lazy forward shading), World Position Offset (`vertex`) displacement, clearcoat/sheen slabs, shadows, alpha cutouts, translucency, virtual textures, and deterministic 60 Hz gameplay overrides — and static procedural materials can be baked directly into standard texture assets with `material.bake`.
 
 Run `pe guide materials` for a quick interactive summary, or `pe describe material.<op>` for exact JSON schemas. For built-in PBR surface families (`clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`), relief maps, and per-actor overrides, see [Surface response](materials.md). For full-screen compute and linear post-processing chains, see [Author a WebGPU pass](graphics.md).
 
@@ -14,7 +14,7 @@ Run `pe guide materials` for a quick interactive summary, or `pe describe materi
 
 - **Pairwise disjoint IDs:** IDs across `materials`, `materialInstances`, and imported `"surface"` assets in `assets` must be unique and non-colliding.
 - **Pure-data PBR materials:** A `Material` without `surface`, `mask`, or `vertex` is a pure-data PBR material. It compiles zero WGSL, adds zero shader cost, and renders through base `main.wgsl` directly.
-- **Per-Master compilation (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. The legacy 64 programmable Master Material cap is lifted; active instances share the 32 KiB (`2,048` `vec4f`) uniform parameter table.
+- **Per-Master compilation & decoupled opaque G-buffer (lifted 64-master cap):** Each unique programmable Master Material compiles its own lean `ShaderModule` and minimal `RenderPipeline` subset cached by BLAKE3 `shaderFingerprint`. Opaque and masked Masters compile only the lighting-free `custom_gbuf.wgsl` thin G-buffer shader and share a single unified `custom_resolve` lighting pass; translucent/`Deep`/`Living` Masters compile forward pipelines lazily on demand. The legacy 64 programmable Master Material cap is lifted; active instances share the 32 KiB (`2,048` `vec4f`) uniform parameter table.
 - **Deterministic identifiers:** Function names and material parameter names must be valid non-reserved ASCII WGSL identifiers (`[A-Za-z_][A-Za-z0-9_]*`, up to 64 chars, not `_`, not starting with `__`, not a WGSL keyword/predeclared type, and not colliding with `oe_*` stdlib or internal prefixes).
 
 ## Authoring commands
@@ -113,7 +113,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | `blend` | `"opaque" \| "masked" \| "translucent"` | `"opaque"` | Pipeline routing and alpha-cutout mode. |
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
 | `twoSided` | `bool` | `false` | Disables back-face culling and flips shading normals on back faces. |
-| `unlit` | `bool` | `false` | Routes `o.base` into additive emission and disables diffuse/specular lighting (`base = 0`, `roughness = 1`, `metallic = 0`). |
+| `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
 | `color` | `#RRGGBB` | none | Base albedo color multiplier. |
@@ -374,7 +374,7 @@ struct OETexSample {
 
 ### World Position Offset (`vertex` & `maxDisplacementMeters`)
 
-Set `vertex` on a Master `Material` to displace mesh vertices in world space across forward rendering, depth prepass, and shadow passes. Every `vertex` body runs inside `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput`. Start every `vertex` body with `var o = oe_vertex(v);` (which initializes `offset = vec3f(0.0)` and `normal_world = vec3f(0.0)`). A Master Material can define `vertex` alone (keeping standard PBR fragment shading) or combine `vertex` with `surface` / `mask`.
+Set `vertex` on a Master `Material` to displace mesh vertices in world space across thin G-buffer and forward rendering, depth prepass, and shadow passes. Every `vertex` body runs inside `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput`. Start every `vertex` body with `var o = oe_vertex(v);` (which initializes `offset = vec3f(0.0)` and `normal_world = vec3f(0.0)`). A Master Material can define `vertex` alone (keeping standard PBR fragment shading) or combine `vertex` with `surface` / `mask`.
 
 ```wgsl
 struct VertexInput {
@@ -396,7 +396,7 @@ struct VertexOutput {
 ```
 
 - **Bounds & GPU clamping (`maxDisplacementMeters`):** Valid in `[0.0, 64.0]` on `Material` and overridable on `MaterialInstance` and preview `candidate.materialInstances` (zero recompile). When `> 0.0`, the vertex shader clamps `length(o.offset)` to `maxDisplacementMeters` (preserving direction) and the CPU inflates frustum and shadow culling bounds by the same margin so displaced vertices never pop out of view or clip shadows. Always set `maxDisplacementMeters` to at least your maximum expected displacement when authoring `vertex` WPO.
-- **Exact TAA velocity vectors:** The forward `visual` vertex pass automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors for TAA and motion blur without ghosting.
+- **Exact TAA velocity vectors:** The `visual` vertex pass (both thin G-buffer and forward) automatically evaluates `oe_custom_vertex` twice — once for the current frame and once for the previous frame (using previous transform/morph state and previous-frame `seconds`, with identical `maxDisplacementMeters` clamping) — producing exact per-vertex motion vectors (packed into `gbuf1.x` as FP16 velocity for deferred opaque Masters) for TAA and motion blur without ghosting.
 - **Depth prepass parity:** `visual_depth` applies the exact same `oe_custom_vertex` displacement algebra so the main forward pass matches the depth prepass under `Equal` depth testing cleanly.
 - **Shadows & dynamic cache invalidation:** Shadow caster vertex passes (`visual_near`, `visual_far`, and local shadow atlas passes) run the same WPO offset so displaced silhouettes cast accurate animated shadows, and active WPO objects automatically invalidate dynamic shadow caches so stale shadows never linger.
 - **Vertex-stage constraints:** `vertex` hooks may call only `Both`-stage `oe_*` helpers and `vertexSafe` `MaterialFunction`s. Fragment-only helpers (`oe_sample`, `oe_triplanar`, `oe_bump_height`), screen-space derivatives (`dpdx`, `dpdy`, `fwidth`), `discard`, and texture sampling are rejected at validation time. A Master Material can still list both fragment-only helpers (used in `surface`/`mask`) and pure helpers (used in `vertex`) in `functions` — vertex validation only pulls functions transitively referenced by `vertex`.
@@ -568,26 +568,55 @@ All 4 starter functions are pure (`vertexSafe: true`) and usable in both fragmen
 | `magma_wave` | `opaque`, `vertex` WPO (`maxDisplacementMeters: 0.35`) | — | `crust_color`, `lava_color`, `amplitude`, `scale`, `speed`, `glow_intensity` | Slow volcanic magma crust heave along world normals with glowing molten Voronoi fissures. |
 | `breathing_membrane` | `translucent`, `twoSided`, `vertex` WPO (`maxDisplacementMeters: 0.25`) | — | `base_color`, `iridescent_color`, `amplitude`, `rate`, `vein_scale`, `base_opacity` | Organic translucent pulsing membrane with radial normal displacement and iridescent Fresnel coat. |
 
-## Per-Master compiled pipelines, caching & compile telemetry
+## Pipeline architecture, thin G-buffer & compile telemetry
 
-Programmable materials compile through a per-Master pipeline cache designed for fast live iteration and zero overhead on standard scenes:
+Programmable materials compile through a decoupled material/lighting pipeline and per-Master BLAKE3 cache designed for fast live iteration, zero forward/deferred visual drift, and zero overhead on standard scenes:
+
+### Decoupled opaque thin G-buffer + unified lighting pass
+
+- **Lean lighting-free opaque Master shaders (`custom_gbuf.wgsl`):** Standard opaque and masked programmable Master Materials (`blend: "opaque" | "masked"`, `Program::Plain` — including `Standard`, `Clearcoat`, `Foliage`, `Fabric`, `unlit`, clearcoat/sheen slabs, bump/triplanar, decals, snow, and WPO `vertex` displacement) compile ONLY the lean lighting-free material shader `custom_gbuf.wgsl` (~758 lines vs ~2,793 lines plus lighting, shadow, GI, and ray-query includes in `main.wgsl` — **~2.5× fewer WGSL lines and ~4–6× faster shader compilation** per Master Material).
+- **Lighting-environment invariance:** Per-Master opaque G-buffer pipelines are completely invariant to lighting and environment toggles (`ForwardFeatures`, `ray_queries`, `rtt`, `signals.{normals, scatter, indirect}`), so enabling ray-traced reflections, live RTT cameras, or scene signal buffers never recompiles opaque custom Masters.
+- **Thin G-buffer layout (100% core WebGPU, 0 extra features, lazy 0 B VRAM when unused):** Allocated lazily only when opaque/masked custom Masters are drawn, packing all material channels into **2 × `Rgba32Uint` = 32 B/sample** (256 bits/sample, strictly within WebGPU's baseline `max_color_attachment_bytes_per_sample = 32` limit):
+
+  | Target | Channel | Packing & contents |
+  | --- | --- | --- |
+  | `gbuf0` (`@location(0)`) | `.x` | Reverse-Z depth bits (`0u` = empty pixel sentinel, eliminating depth read/write hazards so resolve runs directly inside `Pass::Forward`). |
+  | | `.y` | 2×16-bit signed octahedral world shading normal `n`. |
+  | | `.z` | Perceptual linear `sqrt(base)` RGB8 + `ao`8. |
+  | | `.w` | `rough`8 / `metal`8 / Tokuyoshi-Kaplanyan `spec_var`8 / `wetness`8. |
+  | `gbuf1` (`@location(1)`) | `.x` | FP16 screen-space velocity (exact WPO, skinned, and camera motion). |
+  | | `.y` | IEEE shared-exponent RGB9E5 HDR emission (`[0, 65408]`). |
+  | | `.z` | `coat_weight`8 / `coat_roughness`8 / `sheen_weight`8 / `sheen_roughness`8. |
+  | | `.w` | 2×8-bit signed octahedral geometric normal `gn` (bits `0..15`) \| `reactive`8 (bits `16..23`) \| 8 material flags (bits `24..31`: `CGBUF_UNLIT`, `CGBUF_CANOPY`, `CGBUF_ORGANIC`, `CGBUF_ALLOW_LIGHT`, `CGBUF_HAS_COAT`, `CGBUF_HAS_SHEEN`, `CGBUF_FABRIC`, `CGBUF_CLOTH`). |
+
+- **Unified lighting pass (`@fragment fn custom_resolve` in `main.wgsl`):** Compiled **once** per lighting environment and shared across every opaque/masked custom Master Material. Runs inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)` / `@binding(51)` (`vis_gbuf0` / `vis_gbuf1`, 0 new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers) and calling the exact shared `shade_lit_surface(...)` PBR lighting math (sun and local shadows, DDGI, IBL, native ray-traced reflections, clearcoat, Charlie sheen, aerial fog, indirect G-buffer output for SSGI/SSR, and diagnostic debug views — **zero forward/deferred visual drift**).
+  - Verified bindings: `custom_resolve` binds **4 storage buffers (5 with `+rays`)**, **9 sampled textures**, **3 samplers**, and **3 uniforms**; `custom_gbuf_model` binds **1 storage (2 with virtual tiles)**, **3 sampled (6 with detail+virtual)**, **1 sampler (2 with virtual)**, and **2–4 uniforms**. See [Binding budget](binding-budget.md).
+- **True `unlit: true` parity:** Both deferred (`CGBUF_UNLIT`) and forward (`custom_unlit`) paths short-circuit before snow accumulation, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen evaluation — eliminating dielectric Fresnel specular leak and outputting pure emission + aerial fog.
+- **Lazy forward fallback only when needed:** Forward `main.wgsl` pipelines are compiled lazily on demand only for custom surfaces that require forward evaluation: translucent Masters (`blend: "translucent"`), `Deep` / `Living` families (`skin`, `hair`, `eye`, relief POM), first-person viewmodels, terrain ground custom masters, and rare tinted-slab, UV2 lightmapped, or live RTT pieces.
+
+### Per-Master caching, hot-reload & compile telemetry
 
 - **Zero overhead on base `main.wgsl`:** Base `main.wgsl` contains zero custom shader code and never rebuilds when custom materials are added, edited, or removed.
-- **Lean per-Master shaders & pipelines:** Each unique programmable Master Material compiles its own switch-free `ShaderModule` and only the minimal `RenderPipeline` subset it actually uses (e.g., forward/depth/shadow/cutout/translucent variants matching its hooks and exact auto-layout bindings).
+- **Minimal per-Master pipelines:** Each unique programmable Master Material compiles its own switch-free `ShaderModule` and only the minimal `RenderPipeline` subset it actually uses (e.g., thin G-buffer, depth/shadow/cutout, or lazy forward/translucent variants matching its hooks and exact auto-layout bindings).
 - **BLAKE3 `shaderFingerprint` caching & selective hot-reload:** Compiled Master modules and pipelines are keyed by their 64-hex-char BLAKE3 `shaderFingerprint` (computed over the transitive `MaterialFunction` closure, parameter packing layout, and `surface`/`mask`/`vertex` bodies — excluding default values, `MaterialInstance`s, blend/cull flags, `maxDisplacementMeters`, and unrelated materials):
   - Editing Master B never recompiles Master A or base `main.wgsl`.
   - Undoing a WGSL edit hits the in-memory LRU cache in **0 ms**.
   - Editing `MaterialInstance` fields, named parameters, or `maxDisplacementMeters` (including preview `candidate` sweeps) performs a zero-compile uniform upload only.
-- **Compile telemetry for performance budgeting:** Inspect `renderer.report()["customMaterials"]` (or live swap / headless `load_scene` status replies) to budget shader compilation and verify cache hits:
+- **Compile & path telemetry for performance budgeting:** Inspect `renderer.report()["customMaterials"]` (or live swap / headless `load_scene` status replies) to budget shader compilation, inspect deferred vs forward routing, and verify cache hits:
 
-| Telemetry field | Meaning |
-| --- | --- |
-| `pipelinesRebuilt` | `true` if any GPU render pipeline (base or custom) was compiled during the load or swap. |
-| `basePipelinesRebuilt` | `true` only if base `main.wgsl` pipelines rebuilt (`false` on custom-material-only edits). |
-| `customMastersCompiled` | Number of unique programmable Master Materials freshly compiled (cache misses). |
-| `customMastersCached` | Number of programmable Master Materials reused directly from the BLAKE3 fingerprint cache (0 ms hits). |
-| `customCompileMs` | Wall-clock milliseconds spent compiling custom Master shader modules and pipelines. |
-| `dxilCache` | Windows Direct3D 12 first-launch DXIL disk-cache telemetry (hits, misses, unsigned skipped blobs, compile/read timings; folder controlled by `PSYCHOENGINE_SHADER_CACHE`). |
+| Telemetry field | Scope | Meaning |
+| --- | --- | --- |
+| `pipelinesRebuilt` | top-level | `true` if any GPU render pipeline (base or custom) was compiled during the load or swap. |
+| `basePipelinesRebuilt` | top-level | `true` only if base `main.wgsl` pipelines rebuilt (`false` on custom-material-only edits). |
+| `customMastersCompiled` | top-level | Number of unique programmable Master Materials freshly compiled (cache misses). |
+| `customMastersCached` | top-level | Number of programmable Master Materials reused directly from the BLAKE3 fingerprint cache (0 ms hits). |
+| `customCompileMs` | top-level | Wall-clock milliseconds spent compiling custom Master shader modules and pipelines. |
+| `deferredOpaqueMasters` | top-level | Number of active programmable Master Materials compiled onto the decoupled thin G-buffer path. |
+| `deferredResolveReady` | top-level | `true` when the shared unified `custom_resolve` lighting pipeline is compiled and ready for the active environment. |
+| `dxilCache` | top-level | Windows Direct3D 12 first-launch DXIL disk-cache telemetry (hits, misses, unsigned skipped blobs, compile/read timings; folder controlled by `PSYCHOENGINE_SHADER_CACHE`). |
+| `path` | per-master | Routing mode for this Master: `"deferred"` (thin G-buffer only), `"forward"` (forward `main.wgsl` only), or `"hybrid"` (both, e.g., an opaque Master also used on a viewmodel, lightmapped/RTT piece, or translucent instance). |
+| `gbufPipelines` | per-master | Number of lean `custom_gbuf.wgsl` thin G-buffer pipelines compiled for this Master. |
+| `forwardPipelines` | per-master | Number of forward `main.wgsl` pipelines compiled lazily for this Master (`0` for pure deferred opaque/masked Masters). |
 
 ## Budgets and WebGPU portability
 
@@ -599,6 +628,7 @@ Programmable materials compile through a per-Master pipeline cache designed for 
 | Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
 | `maxDisplacementMeters` | `0.0..=64.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
 | Uniform parameter table | **32 KiB** (`2,048` `vec4f` rows) | Bound as one uniform buffer at `@group(0) @binding(16)` (`OEMaterialParamTable`) shared across masters, instances, and 60 Hz updates. |
-| Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
+| Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |
+| Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers (`custom_resolve+rays` at **5/8**) and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
 | Per-body WGSL source size | **16 KiB** (`16,384` bytes) | Expanded `// oe:repeat` limit: `256 KiB`. |
 | Baseline overhead when unused | **0** | Base `main.wgsl` is always unmodified with zero custom shader, binding, or digest overhead. |

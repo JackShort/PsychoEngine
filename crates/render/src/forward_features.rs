@@ -16,6 +16,10 @@ impl ForwardFeatures {
     pub fn raw_mask(self) -> u32 {
         self.0
     }
+    #[cfg(test)]
+    pub fn from_raw_mask(mask: u32) -> Self {
+        Self(mask)
+    }
     pub fn new(project: &Project, active_level: bool) -> Self {
         // Level projections replace terrain, lights and the environment
         // without rebuilding the forward pipelines. Check the active context

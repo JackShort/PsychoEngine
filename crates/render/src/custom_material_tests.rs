@@ -2885,3 +2885,482 @@ fn measure_per_master_pipeline_compile_time() {
     );
     eprintln!("================================================================================\n");
 }
+
+/// Phase 3A-1: Live deferred thin G-buffer (`2 × Rgba32Uint` = 32 B/sample) +
+/// unified `custom_resolve` rendering across opaque PBR (albedo + bump + coat +
+/// sheen + emission), masked cutout, WPO displacement, and true `unlit: true`
+/// zero-specular parity (black unlit stays truly dark under bright sun/sky,
+/// emissive unlit renders exact unshaded color).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_phase3_deferred_gbuf_pbr_masked_wpo_and_unlit_zero_specular_parity() {
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "p3_pbr".into(),
+        MaterialAsset {
+            surface: Some(
+                r#"var o = oe_surface(p);
+o.base = vec3f(0.85, 0.22, 0.14);
+o.roughness = 0.25;
+o.metallic = 0.0;
+o.coat_weight = 0.9;
+o.coat_roughness = 0.08;
+o.sheen_weight = 0.4;
+o.sheen_roughness = 0.5;
+o.normal_tangent = oe_bump_height(sin(p.uv.x * 12.56637), p.uv, 0.55);
+o.emission = vec3f(0.06, 0.01, 0.01);
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "p3_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            two_sided: true,
+            mask: Some("return select(0.0, 1.0, p.uv.x < 0.5);".into()),
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.12, 0.85, 0.22); o.emission = vec3f(0.12, 0.85, 0.22); return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "p3_wpo".into(),
+        MaterialAsset {
+            max_displacement_m: Some(1.0),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.55, 0.0); return o;".into()),
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.15, 0.35, 0.95); o.emission = vec3f(0.15, 0.35, 0.95); return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "p3_unlit_black".into(),
+        MaterialAsset {
+            unlit: true,
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.0); o.emission = vec3f(0.0); o.roughness = 0.05; return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    mats.insert(
+        "p3_unlit_emissive".into(),
+        MaterialAsset {
+            unlit: true,
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.0); o.emission = vec3f(0.92, 0.61, 0.14); return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+
+    // Arrange 5 columns across x in [-2.0, 2.0] above the y=0 terrain plane, viewed from z = 4.5.
+    let (project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("q_pbr", [-2.0, 0.20, -1.3, 1.20], 0.0, "p3_pbr"),
+            ("q_mask", [-1.15, 0.20, -0.45, 1.20], 0.0, "p3_masked"),
+            ("q_wpo", [-0.30, 0.15, 0.35, 0.75], 0.0, "p3_wpo"),
+            ("q_black", [0.50, 0.20, 1.20, 1.20], 0.0, "p3_unlit_black"),
+            ("q_emit", [1.35, 0.20, 2.05, 1.20], 0.0, "p3_unlit_emissive"),
+        ],
+    );
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let w = 160u32;
+    let h = 96u32;
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        w,
+        h,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless phase3 deferred");
+
+    // Draw lit frame with bright sun pointing straight at the quads.
+    let cam_opts = r#"{"eye":[0,0.70,4.5],"target":[0,0.70,0],"fov":50,"sun":[0.2,0.5,0.85]}"#;
+    assert!(renderer.draw(&game, cam_opts).expect("phase3 lit draw"));
+
+    // 1. Verify Phase 3 report()["customMaterials"], frame_graph(), and VRAM accounting.
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    let cm = &rep["customMaterials"];
+    assert_eq!(cm["activeMasters"], 5);
+    assert_eq!(cm["deferredOpaqueMasters"], 5);
+    assert_eq!(cm["deferredResolveReady"], true);
+    for m in cm["masters"].as_array().unwrap() {
+        assert_eq!(
+            m["path"], "deferred",
+            "opaque/masked Plain custom master {} must use deferred path: {m}",
+            m["id"]
+        );
+        assert!(m["gbufPipelines"].as_u64().unwrap() >= 1, "expected gbuf pipelines: {m}");
+        assert_eq!(
+            m["forwardPipelines"], 0,
+            "deferred master {} must compile ZERO forward main.wgsl pipelines: {m}",
+            m["id"]
+        );
+        assert_eq!(m["pipelineCount"], m["gbufPipelines"]);
+    }
+    let fg: Value = serde_json::from_str(&renderer.frame_graph()).unwrap();
+    let stages = fg["stages"].as_array().unwrap();
+    assert!(
+        stages.iter().any(|p| p["name"] == "customGbuf"),
+        "frame_graph must record Pass::CustomGbuf: {stages:?}"
+    );
+    let textures = fg["textures"].as_array().unwrap();
+    assert!(
+        textures.iter().any(|r| r["id"] == "customGbuf0")
+            && textures.iter().any(|r| r["id"] == "customGbuf1"),
+        "frame_graph must declare customGbuf0 and customGbuf1 textures: {textures:?}"
+    );
+    let allocs = rep["allocations"].as_array().unwrap();
+    let cg_alloc = allocs
+        .iter()
+        .find(|a| a["id"] == "customGbuf")
+        .expect("allocations must report customGbuf");
+    assert_eq!(
+        cg_alloc["bytes"].as_u64().unwrap(),
+        u64::from(w) * u64::from(h) * 32,
+        "customGbuf must account for exact 32 B/sample"
+    );
+
+    // 2. Read back linear HDR pixels and project world points to pixel coords.
+    let px = crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(0, 0, w, h)).unwrap();
+    let mat = renderer.matrix();
+    let clip = Mat4::from_cols_slice(&mat);
+    let project_px = |wx: f32, wy: f32| -> (usize, usize) {
+        let p = clip * vec4(wx, wy, 0.0, 1.0);
+        let ndc = p.truncate() / p.w;
+        let u = (ndc.x * 0.5 + 0.5).clamp(0.0, 0.9999);
+        let v = (0.5 - ndc.y * 0.5).clamp(0.0, 0.9999);
+        ((u * w as f32) as usize, (v * h as f32) as usize)
+    };
+    let sample_world = |wx: f32, wy: f32| -> [f32; 3] {
+        let (ix, iy) = project_px(wx, wy);
+        let base = (iy * w as usize + ix) * 3;
+        [px[base], px[base + 1], px[base + 2]]
+    };
+
+    // 2a. Verify exact 256-bit thin G-buffer payload (normal, base/AO, ORM, coat+sheen, flags)
+    // directly from the GPU Rgba32Uint targets on both PBR and unlit quads.
+    let (pbr_x, pbr_y) = project_px(-1.65, 0.70);
+    let (pbr_g0, pbr_g1) = renderer.test_read_custom_gbuf_pixel(pbr_x as u32, pbr_y as u32);
+    assert_ne!(pbr_g0[0], 0, "PBR custom_gbuf0.x (z_bits) must be non-zero");
+    assert_ne!(pbr_g0[2], 0, "PBR custom_gbuf0.z (base+ao) must be non-zero");
+    assert_eq!(pbr_g0[3] & 0xff, 64, "PBR custom_gbuf0.w rough=0.25 must pack to 64");
+    assert_eq!(
+        pbr_g1[2], 0x8066_14e6,
+        "PBR custom_gbuf1.z must pack coat(0.9,0.08)+sheen(0.4,0.5) as 0x806614e6, got {:#010x}",
+        pbr_g1[2]
+    );
+    assert_eq!(
+        pbr_g1[3] >> 24,
+        8 | 16 | 32,
+        "PBR custom_gbuf1.w flags must be CGBUF_ALLOW_LIGHT|CGBUF_HAS_COAT|CGBUF_HAS_SHEEN (0x38), got {:#04x}",
+        pbr_g1[3] >> 24
+    );
+    let (blk_x, blk_y) = project_px(0.85, 0.70);
+    let (blk_g0, blk_g1) = renderer.test_read_custom_gbuf_pixel(blk_x as u32, blk_y as u32);
+    assert_ne!(blk_g0[0], 0, "unlit black custom_gbuf0.x (z_bits) must be non-zero");
+    assert_ne!(
+        (blk_g1[3] >> 24) & 1,
+        0,
+        "unlit black custom_gbuf1.w must set CGBUF_UNLIT bit, got flags={:#04x}",
+        blk_g1[3] >> 24
+    );
+
+    // PBR quad: bright reddish diffuse + white clearcoat (0.9) + white sheen (0.4) + emission.
+    let pbr = sample_world(-1.65, 0.70);
+    assert!(
+        pbr[0] > 0.35 && pbr[0] > pbr[1] * 1.1 && pbr[0] > pbr[2] * 1.3,
+        "deferred PBR quad must render lit reddish clearcoat/sheen surface: {pbr:?}"
+    );
+
+    // Masked quad: left half (uv.x < 0.5) green, right half discarded to sky!
+    let mask_left = sample_world(-0.98, 0.70);
+    let mask_right = sample_world(-0.62, 0.70);
+    assert!(
+        mask_left[1] > 0.20 && mask_left[1] > mask_left[0] * 1.4,
+        "deferred masked quad left half must render green: {mask_left:?}"
+    );
+    assert!(
+        (mask_right[1] - mask_left[1]).abs() > 0.12 || mask_right[2] > mask_right[1] * 0.9,
+        "deferred masked quad right half must discard to sky: left={mask_left:?} right={mask_right:?}"
+    );
+
+    // WPO quad: rest y in [0.15, 0.75] shifted +0.55 -> [0.70, 1.30].
+    let wpo_shifted = sample_world(0.02, 1.05);
+    let wpo_vacated = sample_world(0.02, 0.35);
+    assert!(
+        wpo_shifted[2] > 0.45 && wpo_shifted[2] > wpo_shifted[0] * 1.5,
+        "deferred WPO quad must render blue at shifted y=1.05: {wpo_shifted:?}"
+    );
+    assert!(
+        (wpo_vacated[2] - wpo_shifted[2]).abs() > 0.25 || wpo_vacated[0] > wpo_shifted[0],
+        "deferred WPO quad must vacate rest y=0.35: shifted={wpo_shifted:?} vacated={wpo_vacated:?}"
+    );
+
+    // Unlit black under bright sun/sky: ZERO dielectric Fresnel specular leak!
+    let unlit_black = sample_world(0.85, 0.70);
+    assert!(
+        unlit_black[0] < 0.04 && unlit_black[1] < 0.04 && unlit_black[2] < 0.04,
+        "deferred unlit black surface must have ZERO Fresnel specular leak under bright sun/sky: {unlit_black:?}"
+    );
+
+    // Unlit emissive: exact unshaded RGB (0.92, 0.61, 0.14)!
+    let unlit_emit = sample_world(1.70, 0.70);
+    assert!(
+        (unlit_emit[0] - 0.92).abs() < 0.06
+            && (unlit_emit[1] - 0.61).abs() < 0.06
+            && (unlit_emit[2] - 0.14).abs() < 0.06,
+        "deferred unlit emissive must render exact unshaded RGB ~(0.92, 0.61, 0.14), got {unlit_emit:?}"
+    );
+
+    // 3. Verify debug=5 (world normal view: 0.5 + 0.5 * n) shows bump normal variation across PBR quad.
+    let norm_opts = r#"{"eye":[0,0.70,4.5],"target":[0,0.70,0],"fov":50,"debug":5}"#;
+    assert!(renderer.draw(&game, norm_opts).expect("phase3 debug=5 normals draw"));
+    let n_px = crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(0, 0, w, h)).unwrap();
+    let n_samples: Vec<[f32; 3]> = (-19..=-14)
+        .map(|k| {
+            let (ix, iy) = project_px(k as f32 * 0.1, 0.70);
+            let b = (iy * w as usize + ix) * 3;
+            [n_px[b], n_px[b + 1], n_px[b + 2]]
+        })
+        .collect();
+    let n_x_min = n_samples.iter().map(|s| s[0]).fold(f32::INFINITY, f32::min);
+    let n_x_max = n_samples.iter().map(|s| s[0]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        n_x_max - n_x_min > 0.08,
+        "deferred custom_gbuf bump normal must vary across PBR quad in debug=5: {n_samples:?}"
+    );
+
+    // 4. Verify debug=4 (object IDs) runs cleanly without validation errors.
+    let id_opts = r#"{"eye":[0,0.70,4.5],"target":[0,0.70,0],"fov":50,"debug":4}"#;
+    assert!(renderer.draw(&game, id_opts).expect("phase3 debug=4 id draw"));
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+}
+
+/// Phase 3A-2: Environment-invariance test proving cached deferred custom
+/// Masters do NOT recompile (`compiled == 0`) when `ForwardFeatures`,
+/// `ray_queries`, `rtt`, or `signals.{normals, scatter, indirect}` change.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_phase3_deferred_masters_invariant_to_lighting_env_changes() {
+    let mut mats = BTreeMap::new();
+    for (id, rgb) in [
+        ("inv_pbr_a", "vec3f(0.8, 0.2, 0.2)"),
+        ("inv_pbr_b", "vec3f(0.2, 0.8, 0.2)"),
+        ("inv_unlit_c", "vec3f(0.2, 0.3, 0.9)"),
+    ] {
+        mats.insert(
+            id.into(),
+            MaterialAsset {
+                unlit: id == "inv_unlit_c",
+                surface: Some(format!("var o = oe_surface(p); o.base = {rgb}; return o;")),
+                ..Default::default()
+            },
+        );
+    }
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("a", [-1.2, -0.5, -0.5, 0.5], 0.0, "inv_pbr_a"),
+            ("b", [-0.35, -0.5, 0.35, 0.5], 0.0, "inv_pbr_b"),
+            ("c", [0.5, -0.5, 1.2, 0.5], 0.0, "inv_unlit_c"),
+        ],
+    );
+    let make_game = |p: &Project| crate::Game::new(&serde_json::to_string(p).unwrap(), &code).unwrap();
+    let game = make_game(&project);
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        64,
+        48,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless env invariance");
+    assert!(renderer.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50}"#).unwrap());
+
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    assert_eq!(rep["customMaterials"]["deferredOpaqueMasters"], 3);
+    assert_eq!(rep["customMaterials"]["deferredResolveReady"], true);
+
+    // Flip ForwardFeatures, ray_queries, rtt, and signals.{normals, scatter, indirect}:
+    // EVERY transition must be a 0-compile, 0.0 ms cache hit across all 3 deferred Masters!
+    for (label, f_fwd, f_rq, f_rtt, f_sig) in [
+        ("ForwardFeatures", true, false, false, false),
+        ("ray_queries", false, true, false, false),
+        ("rtt", false, false, true, false),
+        ("signals.{normals,scatter,indirect}", false, false, false, true),
+        ("all lighting/env flags combined", true, true, true, true),
+    ] {
+        let (compiled, cached, compile_ms) = renderer.test_reconcile_custom_env(f_fwd, f_rq, f_rtt, f_sig);
+        assert_eq!(
+            compiled, 0,
+            "deferred opaque Masters must NOT recompile when {label} changes (compiled={compiled})"
+        );
+        assert_eq!(cached, 3, "all 3 deferred Masters must hit cache on {label}");
+        assert_eq!(compile_ms, 0.0, "0.0 ms compile expected on {label}");
+    }
+
+    // Also add masked + WPO deferred Masters and prove ForwardFeatures + ray_queries + rtt
+    // changes still compile 0 Masters!
+    project.materials.insert(
+        "inv_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            mask: Some("return select(0.0, 1.0, p.uv.x < 0.5);".into()),
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.4, 0.9, 0.4); return o;".into()),
+            ..Default::default()
+        },
+    );
+    project.materials.insert(
+        "inv_wpo".into(),
+        MaterialAsset {
+            max_displacement_m: Some(0.5),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.1 * sin(v.seconds), 0.0); return o;".into()),
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.9, 0.6, 0.2); return o;".into()),
+            ..Default::default()
+        },
+    );
+    let g2 = make_game(&project);
+    let r2: Value = serde_json::from_str(&renderer.replace_materials_now(&g2, &manifest_text, &[]).unwrap()).unwrap();
+    assert_eq!(r2["customMastersCompiled"], 2);
+    assert_eq!(r2["customMastersCached"], 3);
+
+    let (compiled, cached, compile_ms) = renderer.test_reconcile_custom_env(true, true, true, false);
+    assert_eq!(compiled, 0, "masked + WPO deferred Masters must NOT recompile on ForwardFeatures/ray_queries/rtt changes");
+    assert_eq!(cached, 5);
+    assert_eq!(compile_ms, 0.0);
+}
+
+/// Phase 3A-3: RTT camera renders a deferred custom opaque Master via
+/// `RttSlot::custom_gbuf` + `Pass::CustomGbuf` + `custom_resolve`, and the
+/// in-world monitor quad displays the resulting bright red RTT feed cleanly.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_phase3_rtt_renders_deferred_custom_opaque_surface() {
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "rtt_custom_red".into(),
+        MaterialAsset {
+            unlit: true,
+            surface: Some(
+                "var o = oe_surface(p); o.base = vec3f(0.0); o.emission = vec3f(0.95, 0.10, 0.12); return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+
+    // Target quad sits at x in [-1.2, 1.2], z = 0 (viewed ONLY by RTT camera).
+    // Monitor quad sits 20 m to the right at x in [18.8, 21.2], z = 0 (viewed ONLY by main camera).
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("target_quad", [-1.2, -1.2, 1.2, 1.2], 0.0, "rtt_custom_red"),
+            ("monitor_quad", [18.8, -1.2, 21.2, 1.2], 0.0, "rtt_custom_red"),
+        ],
+    );
+    // Switch monitor_quad from the custom material to sampling the live RTT camera feed.
+    let mon = project
+        .scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "monitor_quad")
+        .unwrap();
+    let mon_vis = mon.components.visual.as_mut().unwrap();
+    mon_vis.material = None;
+    mon_vis.render_target = Some("rtt_cam".into());
+    // Add the secondary RenderTarget camera entity aimed directly at target_quad.
+    project.scene.entities.push(
+        serde_json::from_value(json!({
+            "id": "rtt_cam",
+            "name": "RTT Cam",
+            "components": {
+                "Transform": {"translation": [0.0, 0.0, 3.0]},
+                "RenderTarget": {
+                    "target": [0.0, 0.0, 0.0],
+                    "fov": 50.0,
+                    "mode": "optical",
+                    "exposure": 1.0,
+                    "size": [64, 64],
+                    "every": 1,
+                    "taa": false,
+                    "active": true
+                }
+            }
+        }))
+        .unwrap(),
+    );
+
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        64,
+        64,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless phase3 rtt");
+
+    // Main camera looks strictly at monitor_quad at x=20 (never sees target_quad at x=0 directly).
+    assert!(
+        renderer
+            .draw(&game, r#"{"eye":[20,0,3.0],"target":[20,0,0],"fov":50}"#)
+            .expect("phase3 rtt draw")
+    );
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    let cm = &rep["customMaterials"];
+    assert_eq!(cm["deferredOpaqueMasters"], 1);
+    assert_eq!(cm["deferredResolveReady"], true);
+    assert_eq!(cm["masters"][0]["path"], "deferred");
+    assert_eq!(cm["masters"][0]["forwardPipelines"], 0);
+    assert_eq!(rep["renderTargets"]["populatedMask"], 1, "RTT slot 0 must be populated");
+    assert_eq!(
+        renderer.test_rtt_slot_custom_gbuf_bytes(0),
+        64 * 64 * 32,
+        "RttSlot 0 must lazily allocate exact 32 B/sample CustomGbufTargets"
+    );
+
+    // Center of monitor_quad in main view must display the bright red deferred custom quad from RTT!
+    let center = crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(32, 32, 1, 1)).unwrap();
+    assert!(
+        center[0] > 0.55 && center[0] > center[1] * 3.0 && center[0] > center[2] * 3.0,
+        "monitor quad sampling RTT slot 0 must show bright red deferred custom quad, got {center:?}"
+    );
+}

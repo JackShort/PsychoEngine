@@ -279,6 +279,7 @@ pub(super) struct RttSlot {
     pub scene_levels: Vec<(w::TextureView, BindGroup)>,
     pub refract: Option<[BindGroup; 2]>,
     pub custom_refract: BTreeMap<u32, [BindGroup; 2]>,
+    pub custom_gbuf: Option<crate::custom_gbuf::CustomGbufTargets>,
     pub custom_generation: u64,
     pub color: Image,
     pub motion: Image,
@@ -505,6 +506,7 @@ impl RttSlot {
             scene_levels,
             refract,
             custom_refract,
+            custom_gbuf: None,
             custom_generation,
             color,
             motion,
@@ -550,6 +552,19 @@ impl RttSlot {
         }
     }
 
+    pub(super) fn ensure_custom_gbuf(&mut self, d: &Device, p: &Programs, r: &Persistent) {
+        let size = (self.color.width, self.color.height);
+        if self.custom_gbuf.as_ref().is_some_and(|c| c.size == size) {
+            return;
+        }
+        self.custom_gbuf = Some(crate::custom_gbuf::CustomGbufTargets::new(
+            d,
+            size.0,
+            size.1,
+            |g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1),
+        ));
+    }
+
     pub(super) fn rebind_steady(
         &mut self,
         d: &Device,
@@ -591,6 +606,9 @@ impl RttSlot {
         self.dust = Targets::dust_group(d, p, r, &self.depth, &self.water);
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
+        if let Some(cg) = &mut self.custom_gbuf {
+            cg.rebuild_resolve_groups(|g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1));
+        }
         self.custom_generation = p.custom.generation();
         self.select = p.select.bind(d, u, &r.world, &self.hiz.view);
         self.contact_pass = group(
@@ -625,7 +643,7 @@ impl RttSlot {
         .chain(self.particles.iter().flat_map(|v| v.images()))
         .map(|i| i.bytes)
         .sum();
-        base + self.clouds.bytes
+        base + self.clouds.bytes + self.custom_gbuf.as_ref().map_or(0, |c| c.bytes)
     }
 }
 
@@ -807,7 +825,12 @@ impl Renderer {
     }
 
     /// Ensure per-slot targets exist and match current dimensions, signals and steady bindings.
-    pub(super) fn prepare_rtt_slots(&mut self, plans: &[RttPlan], refractive: bool) {
+    pub(super) fn prepare_rtt_slots(
+        &mut self,
+        plans: &[RttPlan],
+        refractive: bool,
+        has_custom_gbuf: bool,
+    ) {
         let stamp = self.bind.gi[0].clone();
         for plan in plans {
             let slot = &mut self.rtt_slots[plan.slot];
@@ -837,6 +860,11 @@ impl Renderer {
                 && let Some(s) = slot.as_mut()
             {
                 s.ensure_glass(&self.device, &self.program);
+            }
+            if has_custom_gbuf
+                && let Some(s) = slot.as_mut()
+            {
+                s.ensure_custom_gbuf(&self.device, &self.program, &self.steady);
             }
         }
     }
@@ -1019,6 +1047,9 @@ impl Renderer {
         let cut_view = crate::lens::MAX_VIEWS + slot_idx;
         let domains = geo.cuts().count();
         let depth_cut = cluster_depth && domains != 0;
+        let has_custom_gbuf = slot.custom_gbuf.is_some()
+            && geo.visuals.as_ref().is_some_and(|m| m.has_custom_gbuf_draws());
+        let separate_depth = depth_cut || has_custom_gbuf;
         let cloud_idx = slot.history_idx;
 
         for (cut, _) in geo.cuts() {
@@ -1045,9 +1076,9 @@ impl Renderer {
             }
         }
         let mut depth = z_attach_scene(&slot.depth.view);
-        if depth_cut {
+        if separate_depth {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("rtt cluster depth prepass"),
+                label: Some(if depth_cut { "rtt cluster depth prepass" } else { "rtt depth prepass" }),
                 timestamp_writes: None,
                 color_attachments: &opaque::forward_attachments(
                     &slot.color,
@@ -1062,46 +1093,53 @@ impl Renderer {
             });
             self.record_coverage(&mut pass, false);
             drop(pass);
-            for (cut, _) in geo.cuts() {
-                e.clear_buffer(&cut.feedback, 0, None);
-                e.clear_buffer(&cut.sw_queue, 0, Some(16));
-            }
-            dispatch(
-                e,
-                "rtt depth pyramid",
-                &p.pyramid,
-                &slot.pyramid,
-                slot.hiz.width.div_ceil(8),
-                slot.hiz.height.div_ceil(8),
-                None,
-            );
-            dispatch(
-                e,
-                "rtt coarse depth pyramid",
-                &p.reduce,
-                &slot.reduce,
-                slot.wide.width.div_ceil(8),
-                slot.wide.height.div_ceil(8),
-                None,
-            );
-            let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("rtt current conservative depth"),
-                timestamp_writes: None,
-            });
-            for (cut, source, joints) in geo.cuts_with_joints() {
-                cut.encode(
-                    &self.device,
-                    &mut pass,
-                    &r.uniform,
-                    (&slot.hiz.view, &slot.wide.view),
-                    source,
-                    joints,
-                    true,
-                    cut_view,
+            if depth_cut {
+                for (cut, _) in geo.cuts() {
+                    e.clear_buffer(&cut.feedback, 0, None);
+                    e.clear_buffer(&cut.sw_queue, 0, Some(16));
+                }
+                dispatch(
+                    e,
+                    "rtt depth pyramid",
+                    &p.pyramid,
+                    &slot.pyramid,
+                    slot.hiz.width.div_ceil(8),
+                    slot.hiz.height.div_ceil(8),
+                    None,
                 );
+                dispatch(
+                    e,
+                    "rtt coarse depth pyramid",
+                    &p.reduce,
+                    &slot.reduce,
+                    slot.wide.width.div_ceil(8),
+                    slot.wide.height.div_ceil(8),
+                    None,
+                );
+                let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
+                    label: Some("rtt current conservative depth"),
+                    timestamp_writes: None,
+                });
+                for (cut, source, joints) in geo.cuts_with_joints() {
+                    cut.encode(
+                        &self.device,
+                        &mut pass,
+                        &r.uniform,
+                        (&slot.hiz.view, &slot.wide.view),
+                        source,
+                        joints,
+                        true,
+                        cut_view,
+                    );
+                }
+                drop(pass);
             }
-            drop(pass);
             depth.as_mut().unwrap().depth_ops.as_mut().unwrap().load = w::LoadOp::Load;
+        }
+        if has_custom_gbuf
+            && let Some(cg) = &slot.custom_gbuf
+        {
+            self.record_custom_gbuf(e, cg, &slot.depth.view);
         }
         {
             let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -1111,18 +1149,26 @@ impl Renderer {
                     &slot.color,
                     &slot.motion,
                     &slot.signals,
-                    depth_cut,
+                    separate_depth,
                     f.shading[1] & 1 != 0,
                     true,
                 )[..p.signals.formats().len()],
                 depth_stencil_attachment: depth,
                 ..Default::default()
             });
-            if !depth_cut {
+            if !separate_depth {
                 self.record_coverage(&mut pass, false);
             }
             self.record_scenery(&mut pass, probe_idx);
             self.record_opaque_models(&mut pass, probe_idx);
+            if has_custom_gbuf
+                && let (Some(cg), Some(resolve_pipe)) =
+                    (&slot.custom_gbuf, p.surface.custom_resolve_ready_pipe())
+            {
+                pass.set_pipeline(resolve_pipe);
+                pass.set_bind_group(0, &cg.resolve_groups[probe_idx], &[]);
+                pass.draw(0..3, 0..1);
+            }
             self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);

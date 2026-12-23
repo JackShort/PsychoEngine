@@ -274,6 +274,7 @@ impl Renderer {
             if bind_matches && self.targets.clouds.active == self.steady.clouds.is_allocated() {
                 self.targets.compose = level.compose;
                 self.targets.dust = level.dust;
+                self.targets.custom_gbuf = None;
             } else {
                 self.targets.rebind_steady(&self.device, &self.program, &self.steady);
             }

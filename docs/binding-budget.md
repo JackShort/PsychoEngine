@@ -19,6 +19,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` (variants), tiles + native ray queries (`+rays`) | 13 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + live RTT (`@52`/`@53`) | 14 | 6 | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
+| Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
+| Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`) | 0 | 2–4 | 8,560 B (32,768 B `+params`) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
 | Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 3 | 0 | 1 | 8,560 B |
@@ -73,6 +75,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 13 | `nodes` | storage | Proxy hierarchy for traced shadows, rays and stateful particle BVH collision | 48 B a node | probes, compose, medium, live, `emission/simulate_*`, `particles/particle` with `sceneLight` |
 | 14 | `model_joints` | storage | Current and previous model skinning matrices | 128 B a joint | model vertex stages, visbuffer raster/unpack, GPU skinned bounds |
 | 15 | `model_instances` | storage | Per-instance model transforms (current + previous), tint, glow, response, Substrate coat/sheen/blendMask and material refs | 176 B an instance | model vertex stages (`visual`, `visual_depth`, `visual_near`, `visual_far`), `vis_resolve`, live |
+| 16 | `oe_mat_params` | uniform | Packed custom Master Material named parameter table (`2,048` `vec4f` rows) | 32,768 B | programmable custom Masters only (`custom_gbuf_model`, custom vertex/mask/forward); 0 in base `main.wgsl` |
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS) | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
@@ -88,11 +91,11 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 46 | `lamp_tables` | uniform | The area highlight table and the profile gains, written once | 9,344 B | probes, compose, medium, live, `particles/particle` with `sceneLight` |
 | 47 | `cloud_shadow_map` | 2D texture | Sun-aligned volumetric cloud shadow map (transmittance, base/top alt, optical depth); 1×1 white stand-in when dormant | 256² (128²) × 8 B | probes, compose, medium, live, reference |
 | 48, 49 | `cloud_color`, `cloud_meta` | 2D textures | Half-res temporally resolved volumetric clouds (radiance + transmittance) and bilateral depth metadata; read via `textureLoad` | half-res × 8 B each | compose, `compose_lit` |
-| 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (Reverse-Z depth bits, instance + analytic UV footprint, UV, octahedral normal, velocity, vertex color, tangent) | internal × 16 B each (lazy) | `vis_resolve` only |
+| 50, 51 | `vis_gbuf0`, `vis_gbuf1` | 2D `rgba32uint` textures | Unpacked Visibility Buffer G-buffer (`vis_resolve`) or Phase 3 custom-material thin G-buffer (`custom_resolve`; 32 B/sample, lazy, 0 new binding slots) | internal × 16 B each (lazy) | `vis_resolve`, `custom_resolve` |
 | 52, 53 | `rtt_targets`, `rtt_sampler` | 2D array, sampler | Live RenderTarget camera atlas (optical scopes, monitors, mirrors), linked dynamically only when RTT views are active | per project (lazy) | forward shaded passes (`+rtt`) only; 0 non-forward passes |
-| 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8) |
+| 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
 
-Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
+Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
 
 ### Indirect MRT, separated SSR & SSGI, and presentation compute passes
 
@@ -137,6 +140,13 @@ Small and sub-pixel clustered opaque model patches route through a portable lock
 - **Zero 64-bit atomics, zero spinlocks:** uses portable WGSL `atomic<u32>` only. Reverse-Z depths in `(0.0, 1.0]` preserve IEEE-754 order as unsigned `u32` integers under `atomicMax`.
 - **Two-stage compute raster + unpack keeps every stage inside WebGPU limits:** `refinement.wgsl::pack_cut` packs indirect dispatch arguments, atomic count, and `SwCluster` entries into a single `SwQueue` buffer at `@binding(13)` (8/8 storage buffers). `vis_raster_depth` (6/8 storage), `vis_raster_payload` (7/8 storage), and `vis_unpack` (7/8 storage, 2/4 `rgba32uint` storage textures) run in separate compute passes for guaranteed cross-pass visibility on Metal, Vulkan, and DX12.
 - **Two-texture G-buffer resolve:** `vis_unpack` writes unpacked depth, instance, UV, analytic footprint, octahedral normal, motion vector, vertex color, and analytic tangent into `vis_gbuf0` (@50) and `vis_gbuf1` (@51). `vis_resolve` runs inside `Pass::Forward` with `depth_compare: Greater`, `depth_write_enabled: true`, and `@builtin(frag_depth)`, binding 15/16 sampled textures (16/16 with RTT `@52`/`@53`), 6/8 storage buffers (7/8 with native ray queries `@58`/`@59`), 5/16 samplers (6/16 with RTT), 5/12 uniforms, and 0 storage textures while sharing the full forward PBR, GI, shadow, decal, and virtual-texturing shader (`shade_vis_surface`) with zero `dpdx`/`dpdy` quad artifacts. Targets are lazily allocated only when `shading.visBuffer` is active on a scene with clustered models.
+
+## Decoupled custom-material thin G-buffer budget
+
+Opaque and masked programmable custom Master Materials (`BlendMode::Opaque | Masked`, `Program::Plain`) split material evaluation from lighting via a core-WebGPU thin G-buffer (`custom_gbuf.wgsl::custom_gbuf_model`) and a single shared lighting resolve (`main.wgsl::custom_resolve`):
+
+- **Material pass (`custom_gbuf_model`, lighting-free):** Compiles only `custom_gbuf.wgsl` (~758 lines, invariant to lighting/ray-query/RTT/signal toggles) and writes **2 × `Rgba32Uint` = 32 B/sample** MRT (within WebGPU's baseline `max_color_attachment_bytes_per_sample = 32`, lazily allocated at 0 B VRAM when unused). Binds **1 storage buffer** (`clusters` @29; **2** with `vt_pages` @40), **3 sampled textures** (`material_map` @8, `materials_rgb` @10, `materials_orm` @11; **6** with `tile_1024`/`tile_2048`/`vt_cache`), **1 sampler** (`tile_sampler` @9; **2** with `vt_filter` @43), **2–4 uniforms** (`f` @0, `surfaces` @12, optional `oe_mat_params` @16, optional `vt_table` @42), and **0 storage textures**.
+- **Unified lighting resolve (`custom_resolve`):** Compiled once per lighting environment and run inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)`/`@binding(51)` (`0` new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers). Binds **4 storage buffers** (**5** with `+rays`), **9 sampled textures**, **3 samplers**, **3 uniforms** (`44,032 B` max), and **0 storage textures**, shading all opaque/masked custom Masters through `shade_lit_surface(...)` with zero material-texture or RTT bindings. See [Custom programmable materials](custom-materials.md).
 
 ## Results
 

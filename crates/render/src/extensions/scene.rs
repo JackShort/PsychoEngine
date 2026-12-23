@@ -68,7 +68,16 @@ static LAYOUTS: [([TextureFormat; 8], usize); 64] = {
 
 /// A device without raised limits gives one sample of the forward pass this
 /// many bytes across its colour attachments.
-const SAMPLE_BYTES: usize = 32;
+pub(crate) const SAMPLE_BYTES: usize = 32;
+
+/// What WebGPU counts for one sample of these colour attachments.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn format_cost(formats: &[TextureFormat]) -> usize {
+    formats.iter().fold(0, |sum: u32, f| {
+        sum.next_multiple_of(f.target_component_alignment().unwrap())
+            + f.target_pixel_byte_cost().unwrap()
+    }) as usize
+}
 /// Whether a piece of any model in the world, or the look an entity gives
 /// one of its parts, is skin. A sealed world keeps a model's families in its
 /// catalogue alone.
@@ -355,9 +364,7 @@ mod tests {
 
     /// What WebGPU counts for one sample of these attachments.
     fn cost(formats: &[TextureFormat]) -> usize {
-        formats.iter().fold(0, |sum: u32, f| {
-            sum.next_multiple_of(f.target_component_alignment().unwrap()) + f.target_pixel_byte_cost().unwrap()
-        }) as usize
+        format_cost(formats)
     }
 
     fn valid(code: &str) {

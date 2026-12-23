@@ -332,6 +332,7 @@ fn forward_with_rtt_stays_within_portable_limits() {
         assert!(list.iter().any(|(b, _)| *b == 53), "{entry} should bind rtt_sampler");
     }
     for entry in [
+        "custom_resolve:Fragment",
         "coverage:Fragment",
         "id_coverage:Fragment",
         "solid_coverage:Fragment",
@@ -582,6 +583,187 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 compiled.bindings.mask_uses_orm,
                 "{master_id}/{m_ep} mask @binding(11) mismatch with MasterBindingUsage"
             );
+        }
+    }
+}
+
+/// Phase 3 decoupled thin G-buffer (`2 x Rgba32Uint` = 32 B/sample), lean
+/// per-Master `custom_gbuf.wgsl`, and single unified `main.wgsl::custom_resolve`
+/// stay strictly within Phase 3 binding and sample-byte budgets.
+#[test]
+fn custom_gbuf_and_custom_resolve_stay_within_phase3_budgets() {
+    use std::collections::BTreeMap;
+    use world::materials::{BlendMode, MaterialAsset, ParamKind, ParamSpec, ParamValue};
+
+    // 1. Exact 32 B/sample thin G-buffer color-attachment budget (2 x Rgba32Uint).
+    let gbuf_formats = [wgpu::TextureFormat::Rgba32Uint, wgpu::TextureFormat::Rgba32Uint];
+    let sample_bytes: u32 = gbuf_formats
+        .iter()
+        .map(|f| f.block_copy_size(None).expect("uncompressed format"))
+        .sum();
+    assert_eq!(sample_bytes, 32, "CUSTOM_GBUF_FORMATS must be exactly 32 B/sample");
+    assert!(sample_bytes <= 32, "must fit WebGPU 32 B/sample portable limit");
+
+    // 2. `main.wgsl::custom_resolve` across base, +tiles, +tiles+rtt, and +tiles+rays.
+    let all = all();
+    let main_rtt = {
+        let m = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), true);
+        let m = detail::link_virtual(m, true);
+        let m = detail::link_rtt(m, true);
+        lit(&[m.as_str(), include_str!("../src/shaders/diagnostics.wgsl")].join("\n"))
+    };
+    let rtt_entries = survey("forward+tiles+rtt", &main_rtt);
+    let forbidden_resolve = [8u32, 9, 10, 11, 12, 14, 15, 16, 26, 35, 36, 40, 41, 42, 43, 52, 53];
+    for (label, (c, list), max_storage) in [
+        ("forward/custom_resolve:Fragment", &all["forward/custom_resolve:Fragment"], 4usize),
+        ("forward+tiles/custom_resolve:Fragment", &all["forward+tiles/custom_resolve:Fragment"], 4),
+        ("forward+tiles+rtt/custom_resolve:Fragment", &rtt_entries["forward+tiles+rtt/custom_resolve:Fragment"], 4),
+        ("forward+tiles+rays/custom_resolve:Fragment", &all["forward+tiles+rays/custom_resolve:Fragment"], 5),
+    ] {
+        assert!(c.storage <= max_storage, "{label} storage: {c:?}");
+        assert!(c.sampled <= 9, "{label} sampled: {c:?}");
+        assert!(c.samplers <= 3, "{label} samplers: {c:?}");
+        assert!(c.uniforms <= 3, "{label} uniforms: {c:?}");
+        assert_eq!(c.storage_textures, 0, "{label} storage_textures: {c:?}");
+        assert!(list.iter().any(|(b, _)| *b == 50), "{label} must read gbuf0 at @50: {list:?}");
+        assert!(list.iter().any(|(b, _)| *b == 51), "{label} must read gbuf1 at @51: {list:?}");
+        for &bad in &forbidden_resolve {
+            assert!(
+                !list.iter().any(|(b, _)| *b == bad),
+                "{label} must NOT bind @{bad}: {list:?}"
+            );
+        }
+    }
+
+    // 3. Lean per-Master `custom_gbuf.wgsl` (WPO + surface + mask + detail + virtual tiles).
+    let mut project = world::fixtures::example();
+    project.material_functions = world::materials::presets::starter_functions();
+    project.materials = world::materials::presets::starter_materials();
+    project.materials.insert(
+        "full_wpo_surface_mask".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            max_displacement_m: Some(1.0),
+            params: BTreeMap::from([
+                (
+                    "amp".into(),
+                    ParamSpec {
+                        kind: ParamKind::Scalar,
+                        default: ParamValue::Scalar(0.35),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+                (
+                    "tex".into(),
+                    ParamSpec {
+                        kind: ParamKind::Surface,
+                        default: ParamValue::Text("stone".into()),
+                        min: None,
+                        max: None,
+                        description: None,
+                    },
+                ),
+            ]),
+            vertex: Some(
+                "var o = oe_vertex(v); o.offset = vec3f(0.0, sin(v.position.x + v.seconds) * params.amp, 0.0); return o;"
+                    .into(),
+            ),
+            mask: Some("return oe_sample(params.tex, p.uv).base.r;".into()),
+            surface: Some(
+                "var o = oe_surface(p); let s = oe_sample(params.tex, p.uv); o.base = s.base; return o;"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+    project.materials.insert(
+        "zero_param_surface".into(),
+        MaterialAsset {
+            surface: Some("var o = oe_surface(p); o.base = vec3f(0.9, 0.2, 0.4); return o;".into()),
+            ..Default::default()
+        },
+    );
+    project.materials.insert(
+        "zero_param_vertex".into(),
+        MaterialAsset {
+            max_displacement_m: Some(0.5),
+            vertex: Some("var o = oe_vertex(v); o.offset = vec3f(0.0, 0.25 * sin(v.seconds), 0.0); return o;".into()),
+            ..Default::default()
+        },
+    );
+    project.materials.insert(
+        "zero_param_masked".into(),
+        MaterialAsset {
+            blend: BlendMode::Masked,
+            cutoff: Some(0.5),
+            mask: Some("return select(0.0, 1.0, p.uv.x < 0.5);".into()),
+            ..Default::default()
+        },
+    );
+
+    let forbidden_gbuf_lighting = [3u32, 6, 13, 22, 23, 28, 32, 33, 34, 37, 39, 44, 45, 46, 47, 50, 51, 52, 53];
+    for master_id in [
+        "full_wpo_surface_mask",
+        "zero_param_surface",
+        "zero_param_vertex",
+        "zero_param_masked",
+        "procedural_brick",
+        "mossy_rock",
+    ] {
+        let compiled = world::materials::compile_master_shader(&project, master_id).unwrap();
+        let gbuf = world::materials::apply_single_custom_material(
+            &project,
+            master_id,
+            include_str!("../src/shaders/custom_gbuf.wgsl"),
+        )
+        .unwrap();
+        let gbuf = detail::link(gbuf, true);
+        let gbuf = detail::link_virtual(gbuf, true);
+        let linked = linked_global(&gbuf);
+        let src = if compiled.has_surface || compiled.has_mask {
+            ["diagnostic(off, derivative_uniformity);", &linked].join("\n")
+        } else {
+            linked
+        };
+        let label = format!("custom_gbuf+{master_id}");
+        let entries = survey(&label, &src);
+        for (name, (c, list)) in &entries {
+            assert!(c.sampled <= 16, "{name}: {c:?}");
+            assert!(c.samplers <= 16, "{name}: {c:?}");
+            assert!(c.storage <= 8, "{name}: {c:?}");
+            assert!(c.storage_textures <= 4, "{name}: {c:?}");
+            assert!(c.uniforms <= 12, "{name}: {c:?}");
+            assert!(c.largest_uniform < 49_152, "{name}: {c:?}");
+            for &bad in &forbidden_gbuf_lighting {
+                assert!(
+                    !list.iter().any(|(b, _)| *b == bad),
+                    "{name} must NEVER bind lighting/RTT @{bad}: {list:?}"
+                );
+            }
+        }
+        let (gc, glist) = &entries[&format!("{label}/custom_gbuf_model:Fragment")];
+        assert!(gc.storage <= 2, "{label}/custom_gbuf_model storage: {gc:?}");
+        assert!(gc.sampled <= 6, "{label}/custom_gbuf_model sampled: {gc:?}");
+        assert!(gc.samplers <= 2, "{label}/custom_gbuf_model samplers: {gc:?}");
+        assert!(gc.uniforms <= 4, "{label}/custom_gbuf_model uniforms: {gc:?}");
+        assert_eq!(gc.storage_textures, 0, "{label}/custom_gbuf_model storage_textures: {gc:?}");
+        assert_eq!(
+            glist.iter().any(|(b, _)| *b == 16),
+            compiled.bindings.surface_uses_params,
+            "{label}/custom_gbuf_model @16 mismatch: {glist:?}"
+        );
+        let has = |ep: &str, b: u32| {
+            entries[&format!("{label}/{ep}")].1.iter().any(|(n, _)| *n == b)
+        };
+        for v_ep in ["visual:Vertex", "visual_depth:Vertex", "visual_near:Vertex", "visual_far:Vertex"] {
+            assert_eq!(has(v_ep, 16), compiled.bindings.vertex_uses_params, "{label}/{v_ep} @16 mismatch");
+        }
+        for m_ep in ["coverage:Fragment", "id_coverage:Fragment", "visual_cutout:Fragment"] {
+            assert_eq!(has(m_ep, 16), compiled.bindings.mask_uses_params, "{label}/{m_ep} @16 mismatch");
+            assert_eq!(has(m_ep, 11), compiled.bindings.mask_uses_orm, "{label}/{m_ep} @11 mismatch");
         }
     }
 }

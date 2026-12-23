@@ -157,19 +157,6 @@ fn is_top_left(a: vec2f, b: vec2f) -> bool {
     return (b.y < a.y) || (b.y == a.y && b.x > a.x);
 }
 
-fn oct_sign(v: vec2f) -> vec2f {
-    return select(vec2f(-1.), vec2f(1.), v >= vec2f(0.));
-}
-
-fn oct_encode(n_in: vec3f) -> vec2f {
-    let n = normalize(n_in + vec3f(0., 1e-20, 0.));
-    var p = n.xy * (1. / (abs(n.x) + abs(n.y) + abs(n.z)));
-    if n.z < 0. {
-        p = (1. - abs(p.yx)) * oct_sign(p);
-    }
-    return clamp(p, vec2f(-1.), vec2f(1.));
-}
-
 struct TriScreen {
     valid: bool,
     p0: vec2f,

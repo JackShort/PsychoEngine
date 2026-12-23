@@ -133,6 +133,7 @@ pub const GUIDE: &str = concat!(
     "- Built-in stdlib: oe_surface, oe_vertex, oe_hash1/2/22/3/33, oe_noise2/3, oe_fbm2/3, oe_ridged_fbm2, oe_voronoi2/3, oe_brick, oe_checker, oe_stripes, oe_sample, oe_triplanar, oe_blend_normals, oe_bump_height, oe_bump_from_grad, oe_fresnel, oe_rotate_uv, oe_remap.\n",
     "- Loops must use constant-bound for loops (<= 64 iterations, unmutated counter) or // oe:repeat N i ... // oe:end (nested loop product <= 256). No '@' attributes, globals, recursion, barriers, or discard.\n",
     "Pipelines, Caching & Hot-Reload:\n",
+    "- Decoupled opaque thin G-buffer + unified lighting pass: standard opaque/masked custom Masters compile only a lean lighting-free 32 B/sample G-buffer shader (fast compile, true unlit without specular leak, invariant to lighting/ray-query/RTT toggles) resolved by one shared lighting pass; translucent, Deep/Living (skin/hair/eye/POM), viewmodel, terrain, and lightmapped/RTT surfaces compile forward lazily only when needed.\n",
     "- Per-Master compiled pipelines with BLAKE3 shaderFingerprint caching and selective hot-reload: no 64-material project cap; editing one Master Material never recompiles unrelated masters or base shaders; MaterialInstance parameter and maxDisplacementMeters tweaks are zero-compile uniform uploads.\n",
     "- Starter presets (9): procedural_brick, mossy_rock, triplanar_weathered, animated_puddles, hologram_energy, foliage_cutout, plus WPO presets wind_flag, magma_wave, breathing_membrane.\n",
     "Assignment & Runtime Animation:\n",

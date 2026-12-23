@@ -145,6 +145,7 @@ impl Renderer {
                 plan.next_detail,
                 plan.next_rtt,
                 p.held().union(crate::surfaces::opening(&self.steady.world.manifest, project)),
+                custom_plan.has_deferred() || p.surface.custom_resolve_ready(),
             );
         }
 
@@ -583,7 +584,7 @@ impl Renderer {
             "customMastersCompiled": outcome.custom_masters_compiled,
             "customMastersCached": outcome.custom_masters_cached,
             "customCompileMs": outcome.custom_compile_ms,
-            "customMaterials": self.program.custom.report(),
+            "customMaterials": self.program.custom.report(self.program.surface.custom_resolve_ready()),
             "targetsRebuilt": outcome.targets_rebuilt,
             "tracedGrown": false,
             "invalidated": ["materials", "shadows", "temporalAA", "indirectLighting"]
