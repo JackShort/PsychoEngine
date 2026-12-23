@@ -2572,8 +2572,8 @@ struct VisPixel{
    return out;
 }
 // The opaque scene behind the transparent pass. Only the transparent
-// pipeline has this group. A frame without refraction binds a single
-// depth texel here and never reads it.
+// pipeline has this group. A frame without glass or a surface that fades
+// near the scene binds a single depth texel here and never reads it.
 @group(1) @binding(0) var scene_color:texture_2d<f32>;
 @group(1) @binding(1) var scene_depth:texture_depth_2d;
 @group(1) @binding(2) var scene_filter:sampler;
@@ -2713,6 +2713,7 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
    let nx=dpdx(facing);let ny=dpdy(facing);let px=dpdx(v.p);let py=dpdy(v.p);
    let curved=smoothstep(.05,.4,sqrt((dot(nx,nx)+dot(ny,ny))/max(dot(px,px)+dot(py,py),1e-12)));
    let coverage=model_alpha(v.props.z,v.uv,ux,uy)*v.vertex_mask;
+   /*OE_CUSTOM_MATERIAL_SCENE_GAP*/
    let state=eval_surface_material(v,true,true,true,px,py,ux,uy,nx,ny);
    let dndu=dpdx(state.n);
    let dndv=dpdy(state.n);

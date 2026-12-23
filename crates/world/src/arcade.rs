@@ -1115,6 +1115,7 @@ impl Arcade{
         });
     }
     pub(crate) fn record_emitter_trails(&mut self,stage:&Stage,tick:u32){
+        use crate::particles::Scale;
         for spec in &stage.emitters{
             let local=spec.config.space==crate::particles::Space::Local;
             let member=spec.mount_actor.as_ref().is_none_or(|id|{
@@ -1122,11 +1123,12 @@ impl Arcade{
             });
             if local{
                 let pose=spec.mount_actor.as_ref().filter(|_|spec.direct).and_then(|id|self.poses.get(id));
-                let rate=pose.and_then(|p|p.emitter.as_ref()).map_or(spec.base_rate,|e|e.rate);
-                self.emission.local(&spec.id,tick,member.then_some(rate),spec.base_rate,&spec.config);
+                let (rate,scale)=pose.and_then(|p|p.emitter.as_ref())
+                    .map_or((spec.base_rate,Scale::default()),|e|(e.rate,Scale{size:e.size,speed:e.speed}));
+                self.emission.local(&spec.id,tick,member.then_some(rate),scale,spec.base_rate,&spec.config);
                 continue
             }
-            let (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
+            let (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)=if let Some(actor_id)=&spec.mount_actor{
                 if member && let Some(pose)=self.poses.get(actor_id){
                     let visible=pose.visible&&self.physics.pose(actor_id).is_none_or(|b|b.enabled);
                     let prev=self.previous.get(actor_id).unwrap_or(pose);
@@ -1147,10 +1149,10 @@ impl Arcade{
                         let (pp,pr)=decompose_pos_rot(prev_m);
                         (cp,cr,pp,pr)
                     };
-                    let (rate,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
-                        (em.rate,hex_to_linear(&em.color))
+                    let (rate,scale,base_lin)=if spec.direct && let Some(em)=&pose.emitter{
+                        (em.rate,Scale{size:em.size,speed:em.speed},hex_to_linear(&em.color))
                     }else{
-                        (spec.base_rate,spec.base_linear_color)
+                        (spec.base_rate,Scale::default(),spec.base_linear_color)
                     };
                     let color=[
                         base_lin[0]*pose.tint[0]*pose.emission,
@@ -1158,15 +1160,15 @@ impl Arcade{
                         base_lin[2]*pose.tint[2]*pose.emission,
                     ];
                     let opacity=(spec.config.opacity*pose.opacity).clamp(0.,1.);
-                    (pos,rot,prev_pos,prev_rot,rate,color,opacity,visible)
+                    (pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible)
                 }else{
                     let (last_pos,last_rot)=self.emitter_trails.get(&spec.id)
                         .and_then(|t|t.samples.last())
                         .map_or((spec.static_pos,spec.static_rot),|s|(s.position,s.rotation));
-                    (last_pos,last_rot,last_pos,last_rot,0.,spec.base_linear_color,spec.config.opacity,false)
+                    (last_pos,last_rot,last_pos,last_rot,0.,Scale::default(),spec.base_linear_color,spec.config.opacity,false)
                 }
             }else{
-                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,spec.base_linear_color,spec.config.opacity,true)
+                (spec.static_pos,spec.static_rot,spec.static_pos,spec.static_rot,spec.base_rate,Scale::default(),spec.base_linear_color,spec.config.opacity,true)
             };
             // The trail is gameplay state and stops while its actor is hidden. A hidden emitter
             // keeps emitting, and a destroyed one takes its particles along, so the renderer
@@ -1174,9 +1176,9 @@ impl Arcade{
             let trail=self.emitter_trails.entry(spec.id.clone()).or_default();
             let emitting=trail.samples.first().is_some_and(|s|s.births<trail.total_births);
             if member&&!visible&&rate>0.||!member&&emitting{self.emission.split(&spec.id,trail)}
-            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,visible,&spec.config);
+            trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,visible,&spec.config);
             self.emission.world(&spec.id,member.then_some(|trail:&mut crate::particles::EmitterTrail|{
-                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,color,opacity,true,&spec.config)
+                trail.record(tick,pos,rot,prev_pos,prev_rot,rate,scale,color,opacity,true,&spec.config)
             }));
         }
         self.emission.recorded(tick);

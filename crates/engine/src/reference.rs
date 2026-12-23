@@ -183,7 +183,7 @@ pub fn component(name:&str)->Result<Value>{
                 "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
                   "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
             });
-            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles born per second, for as long as it is above 0. At 0, live particles age out."),"color":color.clone(),
+            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,20000.,"particles born per second, for as long as it is above 0. At 0, live particles age out."),"color":color.clone(),
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},

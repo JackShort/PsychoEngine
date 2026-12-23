@@ -194,12 +194,27 @@ impl Light {
 pub struct Emission {
     pub color: String,
     pub rate: f32,
+    /// Multiplies the radius and spawn volume of the particles born from now on.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub size: f32,
+    /// Multiplies their launch velocity and its spread.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub speed: f32,
+}
+pub(crate) fn one() -> f32 {
+    1.
+}
+#[allow(clippy::trivially_copy_pass_by_ref)]
+pub(crate) fn is_one(v: &f32) -> bool {
+    *v == 1.
 }
 impl From<&crate::Emitter> for Emission {
     fn from(s: &crate::Emitter) -> Self {
         Self {
             color: s.color.clone(),
             rate: s.rate,
+            size: 1.,
+            speed: 1.,
         }
     }
 }
@@ -208,15 +223,28 @@ impl From<&crate::Emitter> for Emission {
 pub struct EmitterEdit {
     pub color: Option<String>,
     pub rate: Option<f32>,
+    pub size: Option<f32>,
+    pub speed: Option<f32>,
 }
 impl Emission {
     pub fn edit(&mut self, c: EmitterEdit) -> Result<()> {
         let rate = c.rate.unwrap_or(self.rate);
         let color = c.color.unwrap_or_else(|| self.color.clone());
-        if !(0.0..=500.).contains(&rate) || !valid_color(&color) {
-            return Err("invalid Emitter. Use #rrggbb and rate 0–500".into());
+        let size = c.size.unwrap_or(self.size);
+        let speed = c.speed.unwrap_or(self.speed);
+        if !(0.0..=crate::particles::MAX_RATE).contains(&rate)
+            || !valid_color(&color)
+            || !(0.01..=100.).contains(&size)
+            || !(0.0..=100.).contains(&speed)
+        {
+            return Err("invalid Emitter. Use #rrggbb, rate 0–20000, size 0.01–100 and speed 0–100".into());
         }
-        *self = Self { color, rate };
+        *self = Self {
+            color,
+            rate,
+            size,
+            speed,
+        };
         Ok(())
     }
 }

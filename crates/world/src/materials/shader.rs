@@ -27,6 +27,8 @@ pub struct MasterBindingUsage {
     pub mask_uses_params: bool,
     /// True when `coverage_test` / `visual_cutout` mask dispatch references `materials_orm` (`@binding(11)`) via `oe_sample` / `oe_triplanar`.
     pub mask_uses_orm: bool,
+    /// True when the `surface` hook calls `oe_depth_fade`, so its transparent pass needs the opaque scene's depth.
+    pub surface_reads_scene: bool,
 }
 
 /// Self-contained per-Master WGSL shader specialization emitted by `compile_master_shader`.
@@ -47,10 +49,11 @@ pub struct CompiledMasterShader {
     pub vertex_visual_dispatch: String,
     pub vertex_depth_dispatch: String,
     pub vertex_shadow_dispatch: String,
+    pub scene_gap: &'static str,
 }
 
 impl CompiledMasterShader {
-    /// Injects all 7 custom-material WGSL markers into `main_wgsl`.
+    /// Injects all 8 custom-material WGSL markers into `main_wgsl`.
     pub fn apply_to_main(&self, main_wgsl: &str) -> String {
         main_wgsl
             .replace("/*OE_CUSTOM_MATERIAL_DECLS*/", &self.decls)
@@ -60,6 +63,7 @@ impl CompiledMasterShader {
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", &self.vertex_visual_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", &self.vertex_depth_dispatch)
             .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", &self.vertex_shadow_dispatch)
+            .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", self.scene_gap)
     }
 }
 
@@ -329,6 +333,17 @@ fn oe_triplanar(slot: u32, p: vec3f, n: vec3f, scale: f32, sharpness: f32) -> OE
 }
 "#;
 
+/// Metres along the view axis from the surface being shaded to the opaque scene behind it. The
+/// `transparent` entry point sets it when the material asks. Any other pass keeps the far value.
+const SCENE_GAP_WGSL: &str = "   if textureDimensions(scene_depth).x>1u{oe_scene_gap=camera_axial(textureLoad(scene_depth,vec2i(v.pos.xy),0))-1./v.pos.w;}";
+
+const MAIN_DEPTH_FADE_WGSL: &str = r#"
+var<private> oe_scene_gap: f32 = 1e9;
+fn oe_depth_fade(metres: f32) -> f32 {
+    return clamp(oe_scene_gap / max(metres, 1e-4), 0.0, 1.0);
+}
+"#;
+
 const MAIN_SAMPLE_WGSL: &str = r#"
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     let du = dpdx(uv);
@@ -343,7 +358,11 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
 }
 "#;
 
+// A baked surface has no scene behind it.
 const BAKE_SAMPLE_WGSL: &str = r#"
+fn oe_depth_fade(metres: f32) -> f32 {
+    return 1.0;
+}
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     let du = dpdx(uv);
     let dv = dpdy(uv);
@@ -793,6 +812,7 @@ pub fn compile_master_shader(
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
     if has_fragment {
+        decls.push_str(MAIN_DEPTH_FADE_WGSL);
         decls.push_str(MAIN_SAMPLE_WGSL);
         decls.push_str(FRAGMENT_BUMP_AND_TRIPLANAR_WGSL);
     }
@@ -979,39 +999,17 @@ pub fn compile_master_shader(
     };
 
     // 5. Compute exact static resource bindings for wgpu auto-layout.
-    let mask_uses_orm = if let Some(hook_src) = mat.mask.as_deref().or(mat.surface.as_deref()) {
-        let emitted_set: BTreeSet<&str> = fn_order.iter().copied().collect();
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: Vec<String> = scan_ident_tokens(hook_src).into_iter().collect();
-        let mut uses_orm = false;
-        while let Some(tok) = queue.pop() {
-            if tok == "oe_sample" || tok == "oe_triplanar" {
-                uses_orm = true;
-                break;
-            }
-            if emitted_set.contains(tok.as_str())
-                && let Some(func) = project.material_functions.get(&tok)
-                && visited.insert(tok)
-            {
-                let param_names: BTreeSet<&str> =
-                    func.params.iter().map(|p| p.name.as_str()).collect();
-                for t in scan_ident_tokens(&func.body) {
-                    if !param_names.contains(t.as_str()) {
-                        queue.push(t);
-                    }
-                }
-            }
-        }
-        uses_orm
-    } else {
-        false
-    };
+    let mask_uses_orm = (mat.mask.as_deref().or(mat.surface.as_deref()))
+        .is_some_and(|src| hook_calls(project, src, Some(&fn_order), &["oe_sample", "oe_triplanar"]));
 
     let bindings = MasterBindingUsage {
         vertex_uses_params: has_vertex && layout.vec4_count > 0,
         surface_uses_params: has_surface,
         mask_uses_params: (has_mask || has_surface) && layout.vec4_count > 0,
         mask_uses_orm,
+        surface_reads_scene: mat.surface.as_deref().is_some_and(|src| {
+            hook_calls(project, src, Some(&fn_order), &["oe_depth_fade"])
+        }),
     };
 
     Ok(CompiledMasterShader {
@@ -1028,7 +1026,38 @@ pub fn compile_master_shader(
         vertex_visual_dispatch,
         vertex_depth_dispatch,
         vertex_shadow_dispatch,
+        scene_gap: if bindings.surface_reads_scene { SCENE_GAP_WGSL } else { "" },
     })
+}
+
+/// Whether the `surface` hook of a master material reads the opaque scene behind it.
+pub fn surface_reads_scene(project: &crate::Project, mat: &MaterialAsset) -> bool {
+    (mat.surface.as_deref()).is_some_and(|src| hook_calls(project, src, None, &["oe_depth_fade"]))
+}
+
+/// Whether `hook`, or a material function that it reaches, calls one of `names`. `emitted` limits
+/// the search to the functions a shader contains.
+fn hook_calls(
+    project: &crate::Project,
+    hook: &str,
+    emitted: Option<&[&str]>,
+    names: &[&str],
+) -> bool {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = scan_ident_tokens(hook).into_iter().collect();
+    while let Some(tok) = queue.pop() {
+        if names.contains(&tok.as_str()) {
+            return true;
+        }
+        if emitted.is_none_or(|e| e.contains(&tok.as_str()))
+            && let Some(func) = project.material_functions.get(&tok)
+            && visited.insert(tok)
+        {
+            let own: BTreeSet<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
+            queue.extend(scan_ident_tokens(&func.body).into_iter().filter(|t| !own.contains(t.as_str())));
+        }
+    }
+    false
 }
 
 /// Injects a single programmable Master Material (`master_id`) into `main_wgsl`.
@@ -1059,6 +1088,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
     decls.push_str("@group(0) @binding(16) var<uniform> oe_mat_params: OEMaterialParamTable;\n");
     decls.push_str(MATERIAL_STDLIB_WGSL);
     decls.push('\n');
+    decls.push_str(MAIN_DEPTH_FADE_WGSL);
     decls.push_str(MAIN_SAMPLE_WGSL);
     decls.push_str(FRAGMENT_BUMP_AND_TRIPLANAR_WGSL);
 
@@ -1278,6 +1308,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_VISUAL*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_DEPTH*/", "")
         .replace("/*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/", "")
+        .replace("/*OE_CUSTOM_MATERIAL_SCENE_GAP*/", SCENE_GAP_WGSL)
 }
 
 /// Generates a complete, self-contained WGSL module for baking a material
@@ -1445,6 +1476,9 @@ mod validator {
     use serde_json::{Value, json};
 
     const VALIDATION_STUB_SAMPLE_WGSL: &str = r#"
+fn oe_depth_fade(metres: f32) -> f32 {
+    return clamp(1.0 / max(metres, 1e-4), 0.0, 1.0);
+}
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
     let du = dpdx(uv);
     let dv = dpdy(uv);
@@ -1482,7 +1516,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         "oe_remap",
     ];
 
-    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bump_height", "oe_sample", "oe_triplanar"];
+    const FRAGMENT_ONLY_STDLIB_FNS: &[&str] = &["oe_bump_height", "oe_depth_fade", "oe_sample", "oe_triplanar"];
 
     const MAX_USER_LOCALS: usize = 64;
     const MAX_BLOCK_DEPTH: usize = 16;
@@ -3765,6 +3799,27 @@ return o;"#
             },
         );
 
+        // 9. A translucent surface that fades near the scene, through a function.
+        project.material_functions.insert(
+            "soft_edge".into(),
+            MaterialFunction {
+                params: vec![FnParam { name: "a".into(), ty: WgslType::F32 }],
+                returns: WgslType::F32,
+                body: "return a * oe_depth_fade(0.8);".into(),
+                description: None,
+            },
+        );
+        project.materials.insert(
+            "m_soft".into(),
+            MaterialAsset {
+                blend: BlendMode::Translucent,
+                params: one_scalar.clone(),
+                functions: vec!["soft_edge".into()],
+                surface: Some("var o = oe_surface(p); o.opacity = soft_edge(params.gain); return o;".into()),
+                ..Default::default()
+            },
+        );
+
         let expected_table: &[(&str, MasterBindingUsage)] = &[
             (
                 "m_zero_surface",
@@ -3773,6 +3828,7 @@ return o;"#
                     surface_uses_params: true,
                     mask_uses_params: false,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3782,6 +3838,7 @@ return o;"#
                     surface_uses_params: true,
                     mask_uses_params: true,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3791,6 +3848,7 @@ return o;"#
                     surface_uses_params: false,
                     mask_uses_params: false,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3800,6 +3858,7 @@ return o;"#
                     surface_uses_params: false,
                     mask_uses_params: false,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3809,6 +3868,7 @@ return o;"#
                     surface_uses_params: false,
                     mask_uses_params: false,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3818,6 +3878,7 @@ return o;"#
                     surface_uses_params: false,
                     mask_uses_params: true,
                     mask_uses_orm: true,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3827,6 +3888,7 @@ return o;"#
                     surface_uses_params: true,
                     mask_uses_params: true,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
                 },
             ),
             (
@@ -3836,6 +3898,17 @@ return o;"#
                     surface_uses_params: true,
                     mask_uses_params: true,
                     mask_uses_orm: false,
+                    surface_reads_scene: false,
+                },
+            ),
+            (
+                "m_soft",
+                MasterBindingUsage {
+                    vertex_uses_params: false,
+                    surface_uses_params: true,
+                    mask_uses_params: true,
+                    mask_uses_orm: false,
+                    surface_reads_scene: true,
                 },
             ),
         ];
@@ -3912,6 +3985,13 @@ return o;"#
                     compiled.bindings.surface_uses_params,
                     "{master_id}/{ep}: Naga oe_mat_params usage != surface_uses_params"
                 );
+            }
+
+            // Only the transparent pass can read the scene, and only it writes the gap.
+            assert!(ep_uses("transparent", "scene_depth"));
+            assert_eq!(linked.contains(SCENE_GAP_WGSL), compiled.bindings.surface_reads_scene);
+            for ep in ["surface", "model_surface", "deep_surface", "living_surface", "vis_resolve", "coverage"] {
+                assert!(!ep_uses(ep, "scene_depth"), "{master_id}/{ep} must not bind the scene depth");
             }
 
             // Coverage & shadow cutout passes

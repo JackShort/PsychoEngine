@@ -2633,6 +2633,78 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
     }
 }
 
+/// `oe_depth_fade` reads the opaque scene behind a transparent surface in the full renderer.
+/// Three cards stand 0.1, 0.5 and 1.4 m in front of a wall and fade over 1 m. A fourth has
+/// only the sky behind it. Without a card that fades, the pass must not be split.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_translucent_surface_fades_near_the_opaque_scene() {
+    let plain = |blend, surface: &str| MaterialAsset {
+        blend,
+        two_sided: true,
+        unlit: true,
+        surface: Some(surface.into()),
+        ..Default::default()
+    };
+    let black = plain(BlendMode::Opaque, "var o = oe_surface(p); o.base = vec3f(0.0); return o;");
+    let white = "var o = oe_surface(p); o.base = vec3f(1.0); o.opacity = ";
+    let draw = |opacity: &str, refraction: bool| {
+        let mut mats = BTreeMap::new();
+        mats.insert("wall".into(), black.clone());
+        mats.insert("smoke".into(), plain(BlendMode::Translucent, &format!("{white}{opacity}; return o;")));
+        let (p, manifest_text, base, code) = headless_quad_fixture(
+            mats,
+            BTreeMap::new(),
+            &[
+                ("wall", [-3., -0.6, 3., 3.], 0., "wall"),
+                ("touching", [-1.2, 0.2, -0.6, 0.8], 0.1, "smoke"),
+                ("near", [-0.3, 0.2, 0.3, 0.8], 0.5, "smoke"),
+                ("clear", [0.4, 0.2, 0.9, 0.8], 1.4, "smoke"),
+                ("sky", [-0.3, -1.6, 0.3, -1.], 0.5, "smoke"),
+            ],
+        );
+        let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
+        let mut r = crate::Renderer::open_headless(
+            &game,
+            &manifest_text,
+            false,
+            128,
+            128,
+            1.0,
+            false,
+            None,
+            None,
+            None,
+            crate::Level { base, coarse: None },
+        )
+        .unwrap();
+        let camera = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"shading":{"refraction":refraction}});
+        assert!(r.draw(&game, &camera.to_string()).unwrap());
+        // Where a point of the plane at `z` lands in the frame.
+        let read = |x: f32, y: f32, z: f32| {
+            let scale = 64. / ((4. - z) * 25f32.to_radians().tan());
+            let at = |v: f32| (64. + v * scale) as u32;
+            crate::render::native::wait(Some(&r.device), r.linear_pixels(at(x), at(-y), 1, 1)).unwrap()[1]
+        };
+        let lit = [read(-0.9, 0.5, 0.1), read(0., 0.5, 0.5), read(0.65, 0.5, 1.4), read(0., -1.3, 0.5)];
+        let report: serde_json::Value = serde_json::from_str(&r.report()).unwrap();
+        let split = report["overdraw"]["transparentSeparatePass"].as_bool();
+        (lit, split)
+    };
+    for refraction in [true, false] {
+        let (lit, split) = draw("oe_depth_fade(1.0)", refraction);
+        println!("fading {lit:?} {split:?}");
+        assert!((lit[0] / lit[2] - 0.1).abs() < 0.03, "{lit:?}");
+        assert!((lit[1] / lit[2] - 0.5).abs() < 0.04, "{lit:?}");
+        assert!((lit[3] / lit[2] - 1.).abs() < 0.05, "{lit:?}");
+        assert_ne!(split, Some(false));
+    }
+    let (lit, split) = draw("1.0", true);
+    println!("solid {lit:?} {split:?}");
+    assert!(lit[..3].iter().all(|v| (v / lit[2] - 1.).abs() < 0.03), "{lit:?}");
+    assert_ne!(split, Some(true));
+}
+
 /// Phase 2A-5: >64 distinct programmable Masters (68 Masters) compile and
 /// render cleanly with no 64-material cap.
 #[cfg(not(target_arch = "wasm32"))]

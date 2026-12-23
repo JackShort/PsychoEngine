@@ -817,8 +817,8 @@ impl Targets{
     if world.or(held).is_none(){return(None,None)}
     // Rough glass reads between levels.
     let smooth=d.create_sampler(&w::SamplerDescriptor{label:Some("refraction scene"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,mipmap_filter:w::MipmapFilterMode::Linear,..Default::default()});
-    // The depth target cannot be bound while a pass writes it, so a
-    // frame without refraction binds a texel of its own instead.
+    // The depth target cannot be bound while a pass writes it, so a frame
+    // whose surfaces do not read it binds a texel of its own instead.
     let blank=Image::new(d,"no refraction depth",1,1,DEPTH);
     let make=|label:&str,program:&RenderPipeline,z:&Image|d.create_bind_group(&w::BindGroupDescriptor{label:Some(label),layout:&program.get_bind_group_layout(1),
         entries:&[tex(0,&scene.view),tex(1,&z.view),sample(2,&smooth)]});
@@ -1794,7 +1794,7 @@ impl Renderer{
            "internalPixels":internal_pixels,
            "opaqueTrianglesPerPixel":if internal_pixels>0{opaque_triangles as f64/internal_pixels as f64}else{0.0},
            "depthPrepass":self.journal.has_depth_prepass(),
-           "transparentSeparatePass":self.journal.has_refraction()||self.journal.has_subsurface(),
+           "transparentSeparatePass":self.journal.has_refraction()||self.journal.has_scene_fade()||self.journal.has_subsurface(),
            "note":"Submitted triangle density and depth-prepass state without GPU readback; use view.diagnose cost buffer for exact per-pixel raster overdraw."
        });
        report["timing"]=match &self.clock{
@@ -2763,7 +2763,7 @@ impl Renderer{
       &self,
       pass:&mut w::RenderPass<'_>,
       i:usize,
-      refract:bool,
+      scene:bool,
       base_scene:Option<&[BindGroup;2]>,
       custom_scenes:&std::collections::BTreeMap<u32,[BindGroup;2]>,
   ){
@@ -2772,7 +2772,7 @@ impl Renderer{
       let draws=m.transparent_draws_slice();
       if draws.is_empty(){return}
       m.bind_model_buffers(pass,true);
-      let scene_idx=1-refract as usize;
+      let scene_idx=1-scene as usize;
       let mut active_master:Option<u32>=None;
       for draw in draws{
           let eff=if draw.custom_master!=0
@@ -3227,10 +3227,12 @@ impl Renderer{
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.
             let refract=self.quality.has(quality::REFRACTION)&&m.refractive();
+            // A surface that fades near the scene reads the depth alone.
+            let split=refract||m.fading();
             // Light spreads under skin before anything transparent draws
             // over it, and before glass takes its copy of the scene.
             let spread=p.skin.as_ref().zip(v.skin.as_ref()).filter(|_|self.frame.shading[1]&1!=0);
-            if refract||spread.is_some(){
+            if split||spread.is_some(){
                 drop(pass);
                 if let Some((filter,inputs))=spread{
                     journal.add(Pass::Subsurface);
@@ -3251,12 +3253,13 @@ impl Renderer{
                         }
                     }
                 }
+                if split&&!refract{journal.add(Pass::SceneFade);}
                 pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("transparent over the finished opaque scene"),
                     timestamp_writes:render(crate::timing::Timer::lighting_pair(4)),
                     color_attachments:&v.transparent_attachments()[..p.signals.formats().len()],
                     depth_stencil_attachment:Some(w::RenderPassDepthStencilAttachment{view:&v.depth.view,depth_ops:None,stencil_ops:None}),..Default::default()});
             }
-            self.record_transparent_models(&mut pass,i,refract,v.refract.as_ref(),&v.custom_refract);
+            self.record_transparent_models(&mut pass,i,split,v.refract.as_ref(),&v.custom_refract);
         }
         }
     }

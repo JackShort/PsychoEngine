@@ -125,7 +125,9 @@ All stateful simulation clamps `dt` to `[0, 0.1]` (below 10 frames per second it
 
 These rules hold for every emitter with a `simulation`, analytic or stateful, in the browser and on the desktop.
 
-**Births** are counted on every 60 Hz tick, not on every frame. A pulse gives the same particles at any presentation rate, up to `capacity`, however long the emitter was idle first and even if it rises and falls between two frames. Beyond `capacity`, births are thinned evenly over a lifetime. Changing the rate leaves live particles alone.
+**Births** are counted on every 60 Hz tick, not on every frame. A pulse gives the same particles at any presentation rate, up to `capacity`, however long the emitter was idle first and even if it rises and falls between two frames. Beyond `capacity`, births are thinned evenly over a lifetime. `rate` goes up to 20,000 per second, so one tick at `60 * n` throws `n` particles, up to 333, where the count has to change from pulse to pulse and an authored `burst` cannot. Changing the rate leaves live particles alone.
+
+**Size and speed** can change while the game runs, along with the rate and color: `{emitter: {rate: 400, size: 3, speed: 1.7}}`. `size` (0.01 to 100) multiplies the radius, `volume` and ribbon width, and `speed` (0 to 100) multiplies `velocity` and `spread`. Both start at 1 and hold until they are set again. A particle keeps the values of its birth, so one pooled emitter can throw dust for a small foot and then for a large one while the first cloud is still in the air. `acceleration`, `drag`, `wind` and `lifetime` stay as authored. To enlarge an effect that falls under gravity, raise `speed` by the square root of `size`.
 
 **A burst** (`burst`, 0 to `capacity`, default 0) is born whole at the moment a pulse starts, on top of the rate. The first frame that shows the pulse shows all of it, at any frame rate. Without it, a rate fills the first tick evenly, so a fast display sees a flash build up.
 
