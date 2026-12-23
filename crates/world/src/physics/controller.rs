@@ -52,6 +52,9 @@ impl CharacterMove {
         }
         Ok(())
     }
+    fn floor_normal(&self) -> f64 {
+        glam::DVec2::from_angle(f64::from(self.max_slope_degrees).to_radians()).x
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,6 +103,7 @@ enum MoveIndex<'a> {
     None,
     Frame(&'a FrameQueries),
     Shared(&'a FrameTree),
+    Still(&'a QueryIndex<'a>),
 }
 
 /// What became of one attempt to step up.
@@ -155,6 +159,7 @@ impl<'a> Controller<'a> {
             MoveIndex::None => time,
             MoveIndex::Frame(cache) => ScanTime::Frame(cache, target),
             MoveIndex::Shared(tree) => ScanTime::SharedTree(tree, target),
+            MoveIndex::Still(index) => ScanTime::Indexed(index),
         };
         let hits = self
             .physics
@@ -598,7 +603,7 @@ impl Physics {
             terrain,
             request,
             filter,
-            floor_y: glam::DVec2::from_angle(f64::from(request.max_slope_degrees).to_radians()).x,
+            floor_y: request.floor_normal(),
         }
         .plan()
     }
@@ -640,5 +645,121 @@ impl Physics {
                     .map(|m| (id.clone(), m))
             })
             .collect()
+    }
+}
+
+impl QueryIndex<'_> {
+    /// Whether a kinematic body that isn't in the world can walk straight from
+    /// one point to another, `stride` metres a tick, among the still bodies of
+    /// this index.
+    ///
+    /// The points say where floors are. A rounded foot closer than its radius
+    /// to a step can't stand on one, so the walk starts in front of a step
+    /// that lies ahead, and otherwise on its edge. It may also end in front of
+    /// the step when the body doesn't get onto it.
+    pub(crate) fn walk(
+        &self,
+        terrain: &Terrain,
+        body: &Body,
+        [from, to]: [[f32; 3]; 2],
+        stride: f32,
+        request: &CharacterMove,
+    ) -> Result<bool> {
+        let foot = match body.shape {
+            Shape::Capsule { radius, .. } => f64::from(radius),
+            _ => 0.,
+        };
+        let toward = (vec(to) - vec(from)).with_y(0.).normalize_or_zero();
+        let mut alone = Physics::default();
+        alone.insert("walker", body, from, IDENTITY)?;
+        let mut entry = alone.0.bodies.remove("walker").unwrap();
+        let mut request = request.clone();
+        let depth = f64::from(request.snap_distance) + 3. * SKIN;
+        let start = self.controller(terrain, &entry, &request);
+        let mut p = vec(from);
+        if let Some(rise) = start.tread(p, Q::IDENTITY, f64::from(request.step_height))? {
+            let back = p - toward * foot;
+            let front = if start.first_with(back, Q::IDENTITY, V::ZERO, ScanTime::Current, None)?.is_none() {
+                let hit = start.first_with(back, Q::IDENTITY, toward * foot, ScanTime::Current, None)?;
+                hit.map(|hit| travel(back, toward * foot, Some(&hit)))
+            } else {
+                None
+            };
+            p = front.unwrap_or(p + V::Y * rise);
+        }
+        let Some(ground) = start.probe_with(p, Q::IDENTITY, V::Y, depth, ScanTime::Current)? else {
+            return Ok(false);
+        };
+        if start.first_with(p, Q::IDENTITY, V::ZERO, ScanTime::Current, Some(&ground.id))?.is_some() {
+            return Ok(false);
+        }
+        entry.pose.translation = arr(p);
+        entry.pose.movement = Some(Movement {
+            translation: arr(p),
+            rotation: None,
+            displacement: [0.; 3],
+            grounded: true,
+            support: Some(ground.id),
+            normal: ground.normal,
+            stepped: true,
+            blocked: false,
+            hits: vec![],
+        });
+        let mut idle = 0;
+        loop {
+            let at = entry.pose.translation;
+            // It steers for the goal like a follower, since a slope can turn it
+            // aside. A drop off an edge can take it past the goal.
+            let left = vec(to) - vec(at);
+            let ahead = left.dot(toward);
+            let aside = (left - toward * ahead).with_y(0.).length();
+            let level = left.with_y(0.);
+            let distance = level.length();
+            if distance < 0.001 || ahead <= 0. && aside < 0.05 {
+                return Ok(left.y.abs() < f64::from(request.step_height) + 0.01);
+            }
+            if idle > 3 {
+                return Ok(distance < foot && left.y.abs() < 0.02);
+            }
+            // Off an edge without support, a follower drops to the floor below.
+            let grounded = entry.pose.movement.as_ref().is_some_and(|m| m.grounded);
+            let step = distance.min(f64::from(stride));
+            request.displacement = arr(if grounded {
+                level * (step / distance)
+            } else {
+                V::NEG_Y * f64::from(request.step_height)
+            });
+            let moved = self.controller(terrain, &entry, &request).plan()?;
+            if distance - (vec(to) - vec(moved.translation)).with_y(0.).length() < 0.5 * step {
+                idle += 1;
+            }
+            entry.pose.translation = moved.translation;
+            entry.pose.movement = Some(moved);
+        }
+    }
+    fn controller<'a>(
+        &'a self,
+        terrain: &'a Terrain,
+        entry: &'a Entry,
+        request: &'a CharacterMove,
+    ) -> Controller<'a> {
+        Controller {
+            physics: self.physics,
+            cache: MoveIndex::Still(self),
+            entry,
+            facing: Q::IDENTITY,
+            up: V::Y,
+            frame: None,
+            terrain,
+            request,
+            filter: QueryFilter {
+                layer: entry.body.layer,
+                mask: entry.body.mask,
+                terrain: entry.body.terrain,
+                limit: 1,
+                ..Default::default()
+            },
+            floor_y: request.floor_normal(),
+        }
     }
 }

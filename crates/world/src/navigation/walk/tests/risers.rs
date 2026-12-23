@@ -221,3 +221,111 @@ fn a_walker_takes_every_step_under_a_low_ceiling_that_its_route_promises() {
         }
     }
 }
+
+#[test]
+fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
+    // A lintel 20 cm deep ends `gap` before a 20 cm step at z = `shift`, with
+    // `room` over the head of a 1.8 m body on the lower floor. The body rises
+    // where its foot meets the step, up to 30 cm before it.
+    let mut only_down = 0;
+    for (shift, room, gap, up, down) in [
+        (0.02, 0.05, 0.1, false, false),
+        (0.02, 0.1, 0.4, false, true),
+        (0.02, 0.1, 0.65, true, true),
+        (0.02, 0.35, 0., true, true),
+        (0.25, 0.15, 0.1, false, false),
+        (0.37, 0.15, 0.4, false, true),
+        (0.48, 0.1, 0.4, false, true),
+    ] {
+        only_down += usize::from(down && !up);
+        let (low, high) = ([0.25, 0., -1.75], [0.25, 0.2, 1.75]);
+        for (from, to, fits) in [(low, high, up), (high, low, down)] {
+            let mut p = Physics::default();
+            for (name, lo, hi) in [
+                ("lower", [-1., -1., -3.], [1., 0., shift]),
+                ("upper", [-1., -1., shift], [1., 0.2, 3.]),
+                ("lintel", [-1., 1.8 + room, shift - gap - 0.2], [1., 3., shift - gap]),
+            ] {
+                let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+                wall(&mut p, name, BodyKind::Static, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
+            }
+            let walker = Body {
+                kind: BodyKind::Kinematic,
+                terrain: false,
+                shape: Shape::Capsule { radius: 0.3, half_height: 0.6 },
+                ..Default::default()
+            };
+            p.insert("walker", &walker, [from[0], from[1] + 0.901, from[2]], UNIT).unwrap();
+            let c = parse(json!({"bounds":[-1,-3,1,3],"avoidance":{"enabled":false},
+                "profiles":{"walk":{"terrain":false}}}));
+            let t = flat();
+            let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+            let route = parse(json!({"actor":"walker","to":to}));
+            let plan = m.route(&t, &p, &route, MAX_EXPANSIONS).unwrap();
+            assert_eq!(plan["reachable"], fits, "{shift} {room} {gap} {from:?} {plan}");
+            // From below, the upper floor is a region that only leads here.
+            if down && !up && from == low {
+                let all = m.regions(&t, &p, "walk", Some("walker"), None, (0, 9)).unwrap();
+                assert_eq!(all["total"], 2, "{all}");
+                assert_eq!(all["unreachableRegions"], 1, "{all}");
+                let other = all["rows"].as_array().unwrap().iter().find(|r| r["reachable"] == false).unwrap();
+                assert_eq!(other["outgoing"], json!([all["startRegion"]]), "{all}");
+                assert_eq!(other["incoming"], json!([]), "{all}");
+            }
+            let g = goals(json!({"walker":{"to":to,"speed":1.4,"acceptance":0.13}}));
+            let run = travel::travel(&m, &t, &mut p, &g, 260, 13);
+            let r = run.agents.report("walker");
+            assert_eq!(run.arrived.contains_key("walker"), fits, "{shift} {room} {gap} {from:?} {r:?}");
+            // The controller alone, without a route, agrees.
+            if !fits {
+                let start = BodyAction::Teleport { translation: [from[0], from[1] + 0.901, from[2]], rotation: UNIT };
+                p.apply("walker", start).unwrap();
+                let ahead = [0., 0., (to[2] - from[2]).signum() * 1.4 / 60.];
+                for tick in 1..=260 {
+                    p.apply("walker", BodyAction::MoveAndSlide(c.profiles["walk"].controller(ahead))).unwrap();
+                    p.step_at(&t, -2., tick).unwrap();
+                }
+                let z = p.pose("walker").unwrap().translation[2];
+                assert!((z - from[2]).abs() < 3., "{shift} {room} {gap} {from:?} {z}");
+            }
+        }
+    }
+    assert_eq!(only_down, 3);
+}
+
+#[test]
+fn a_low_ceiling_over_a_tilted_floor_keeps_the_passages_a_walker_takes() {
+    // The slope turns a body aside, and a follower steers back.
+    for (tilt, axis) in [(20f32, [1., 0., 1.]), (30., [1., 0., 1.]), (30., [1., 0., 0.4]), (30., [0., 0., 1.])] {
+        let turn = glam::Quat::from_axis_angle(Vec3::from(axis).normalize(), tilt.to_radians());
+        let normal = turn * Vec3::Y;
+        let floor = |x: f32, z: f32| -(normal.x * x + normal.z * z) / normal.y;
+        let mut p = Physics::default();
+        // The head has 10 cm over it along the normal, less than a step.
+        for (name, away) in [("floor", -0.5), ("ceiling", 0.6 + 1.2 * normal.y + 0.1 + 0.5)] {
+            let slab = Body {
+                kind: BodyKind::Static,
+                shape: Shape::Box { half_extents: [6., 0.5, 6.] },
+                ..Default::default()
+            };
+            p.insert(name, &slab, (normal * away).to_array(), turn.to_array()).unwrap();
+        }
+        let c = parse(json!({"bounds":[-2,-2,2,2],"avoidance":{"enabled":false},
+            "profiles":{"walk":{"terrain":false}}}));
+        let t = flat();
+        let m = Mesh::bake(&c, &t, -20., &p).unwrap();
+        let ends = [[-1.25, -1.25], [1.25, 1.25], [1.25, -1.25], [-1.25, 1.25]];
+        for from in ends {
+            for to in ends {
+                if from == to { continue }
+                let at = |[x, z]: [f32; 2]| [x, floor(x, z), z];
+                let route = parse(json!({"from":at(from),"to":at(to)}));
+                let plan = m.route(&t, &p, &route, MAX_EXPANSIONS).unwrap();
+                assert_eq!(plan["reachable"], true, "{tilt} {axis:?} {from:?} {to:?} {plan}");
+            }
+        }
+        // Every neighbour is joined there and back: 6 by 6 cells with their
+        // diagonals, in the room and on its roof.
+        assert_eq!(m.layers["walk"].stats.connections, 440, "{tilt} {axis:?}");
+    }
+}

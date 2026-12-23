@@ -89,7 +89,7 @@ impl Node {
 /// Construct once per immutable frame for batched perception, scattering or
 /// inspection. Results, filtering and stable ordering match Physics::query.
 pub struct QueryIndex<'a> {
-    physics: &'a Physics,
+    pub(in crate::physics) physics: &'a Physics,
     items: Vec<Item<(&'a str, &'a Entry)>>,
     root: Option<Node>,
 }

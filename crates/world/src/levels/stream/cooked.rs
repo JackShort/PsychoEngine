@@ -6,7 +6,7 @@ use content::Tile;
 
 pub const FILE: &str = "navigation.tiles";
 // Bump for changes to terrain sampling, static geometry, tile baking or encoding.
-const MAGIC: &[u8; 8] = b"PEWALK01";
+const MAGIC: &[u8; 8] = b"PEWALK02";
 const HASH: usize = 64;
 const HEADER: usize = MAGIC.len() + 2 * HASH;
 const ROW: usize = 5 * 4;

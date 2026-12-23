@@ -548,9 +548,18 @@ pub(super) fn blocked(
     to: Point,
     ignore: Option<&str>,
 ) -> Result<Option<Hit>> {
-    let (shape, lift) = p.shape();
+    swept(index, terrain, p.shape(), p.filter(ignore), from, to)
+}
+/// The first thing in the way of a shape held `lift` above the feet.
+pub(super) fn swept(
+    index: &QueryIndex<'_>,
+    terrain: &Terrain,
+    (shape, lift): (Shape, f32),
+    filter: QueryFilter,
+    from: Point,
+    to: Point,
+) -> Result<Option<Hit>> {
     let translation = [from[0], from[1] + lift, from[2]];
-    let filter = p.filter(ignore);
     let query = if from == to {
         PhysicsQuery::Overlap {
             shape,

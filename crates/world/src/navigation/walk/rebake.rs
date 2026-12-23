@@ -202,8 +202,8 @@ impl Layer {
         ) else {
             return Ok(());
         };
-        if c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)? {
-            graph::edges(a, b, self, Some([x, z]));
+        let open = c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)?;
+        if graph::edges(a, b, self, Some([x, z]), open) {
             touched.extend([a, b]);
         }
         Ok(())
@@ -255,8 +255,8 @@ impl Layer {
                 for slot in 0..self.columns[next].len() {
                     let n = self.columns[next][slot];
                     let (a, b) = if forward { (m, n) } else { (n, m) };
-                    if c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)? {
-                        graph::edges(a, b, self, None);
+                    let open = c.connect(&self.profile, &self.spans[a as usize], &self.spans[b as usize], links)?;
+                    if graph::edges(a, b, self, None, open) {
                         touched.insert(n);
                     }
                 }

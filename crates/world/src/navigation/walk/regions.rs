@@ -27,7 +27,7 @@ impl Network {
             }
             for edge in &span.edges {
                 let j = edge.to as usize;
-                let both = edge.link.is_none();
+                let both = edge.link.is_none() && layer.joined(edge.to, i as Cell);
                 if (both && j < i) || blocked[j] || v.edge(i as Cell, edge)?.is_some() {
                     continue;
                 }

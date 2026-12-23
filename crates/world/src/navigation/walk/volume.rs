@@ -170,7 +170,7 @@ impl Layer {
                 let forward = (column, level) < (next, level + dy);
                 let (a, b) = if forward { (m, n) } else { (n, m) };
                 if c.passage(&p, self.spans[a as usize].at, self.spans[b as usize].at)? {
-                    graph::edges(a, b, self, None);
+                    graph::edges(a, b, self, None, [true; 2]);
                     touched.insert(n);
                     touched.insert(m);
                 }

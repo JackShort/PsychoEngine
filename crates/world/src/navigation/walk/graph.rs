@@ -2,6 +2,10 @@
 //! its exact aperture and constituent span IDs after a coplanar merge.
 use super::*;
 use bake::{Context, Layer, Span};
+use crate::Body;
+
+/// Metres a walk through the bake moves in one tick, 3 m/s.
+const STRIDE: f32 = 0.05;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub(super) struct Edge {
@@ -28,21 +32,26 @@ pub(super) struct Portal {
 pub(super) fn mm(a: Point, b: Point) -> u32 {
     ((Vec3::from(a) - Vec3::from(b)).length() * 1000.).round() as u32
 }
-pub(super) fn edges(a: Cell, b: Cell, layer: &mut Layer, sides: Option<[Cell; 2]>) {
-    let d = mm(layer.spans[a as usize].at, layer.spans[b as usize].at).max(1);
-    layer.spans[a as usize].edges.push(Edge {
-        to: b,
-        cost: d,
-        link: None,
-        sides,
-    });
-    layer.spans[b as usize].edges.push(Edge {
-        to: a,
-        cost: d,
-        link: None,
-        sides,
-    });
-    layer.stats.connections += 2;
+/// Join two spans in the directions that are open, from `a` and from `b`. A
+/// diagonal has to be open both ways. Returns whether they were joined.
+pub(super) fn edges(
+    a: Cell,
+    b: Cell,
+    layer: &mut Layer,
+    sides: Option<[Cell; 2]>,
+    open: [bool; 2],
+) -> bool {
+    if !open[0] && !open[1] || sides.is_some() && open != [true; 2] {
+        return false;
+    }
+    let cost = mm(layer.spans[a as usize].at, layer.spans[b as usize].at).max(1);
+    for ((from, to), open) in [(a, b), (b, a)].into_iter().zip(open) {
+        if open {
+            layer.spans[from as usize].edges.push(Edge { to, cost, link: None, sides });
+            layer.stats.connections += 1;
+        }
+    }
+    true
 }
 fn height(s: &Span, x: f32, z: f32) -> f32 {
     let [u, y, v] = s.at;
@@ -73,7 +82,8 @@ impl Link {
 }
 
 impl Context<'_> {
-    pub(super) fn connect(&self, p: &Profile, a: &Span, b: &Span, links: &[Link]) -> Result<bool> {
+    /// Whether a follower can walk from `a` to the neighbour `b`, and back.
+    pub(super) fn connect(&self, p: &Profile, a: &Span, b: &Span, links: &[Link]) -> Result<[bool; 2]> {
         let dy = (a.at[1] - b.at[1]).abs();
         if dy > p.step_height + 0.004 {
             let n = p.floor_normal();
@@ -85,11 +95,11 @@ impl Context<'_> {
                 && (height(b, a.at[0], a.at[2]) - a.at[1]).abs() > p.step_height + 0.004
                 || dy * n > dist(a.at, b.at) * (1. - n * n).sqrt() + 0.003
             {
-                return Ok(false);
+                return Ok([false; 2]);
             }
         }
         if links.iter().any(|l| !l.kind.hop() && l.crosses(a.at, b.at, p.radius)) {
-            return Ok(false);
+            return Ok([false; 2]);
         }
         let samples = (dist(a.at, b.at) / 0.32).ceil().clamp(2., 20.) as usize;
         for i in 1..samples {
@@ -109,10 +119,65 @@ impl Context<'_> {
                 )?
                 .is_none()
             {
-                return Ok(false);
+                return Ok([false; 2]);
             }
         }
-        Ok(self.empty || bake::blocked(self.index, self.terrain, p, a.at, b.at, None)?.is_none())
+        let step = (height(a, b.at[0], b.at[2]) - b.at[1]).abs() > 0.05;
+        self.clear(p, a.at, b.at, step)
+    }
+    /// The body's way there and back past ceilings and walls. A straight
+    /// sweep tells for one floor or slope, and for a step with room over it.
+    /// Under a low ceiling it matters where the body rises, which is in front
+    /// of the step on the way up and behind it on the way down. There the
+    /// character controller itself has to get through.
+    fn clear(&self, p: &Profile, a: Point, b: Point, step: bool) -> Result<[bool; 2]> {
+        if self.empty {
+            return Ok([true; 2]);
+        }
+        let free = |shape, a, b| -> Result<bool> {
+            Ok(bake::swept(self.index, self.terrain, shape, p.filter(None), a, b)?.is_none())
+        };
+        let (Shape::Capsule { radius, half_height }, lift) = p.shape() else {
+            unreachable!()
+        };
+        // The body with its crown up to a step higher or lower.
+        let crown = |by: f32| {
+            let by = (by * 0.5).max(-half_height);
+            (Shape::Capsule { radius, half_height: half_height + by }, lift + by)
+        };
+        // A foot meets the step up to its radius before the lower point.
+        let (low, high) = if a[1] < b[1] { (a, b) } else { (b, a) };
+        let back = (Vec3::from(low) - Vec3::from(high)).with_y(0.).normalize_or_zero() * p.radius;
+        let front = (Vec3::from(low) + back).to_array();
+        if free(crown(p.step_height), a, b)?
+            && (!step || free(crown(p.step_height), front, low)?)
+        {
+            return Ok([true; 2]);
+        }
+        if !free(crown(-p.step_height), a, b)? {
+            return Ok([false; 2]);
+        }
+        // A level floor without a sill.
+        let foot = Shape::Sphere { radius: p.radius };
+        if (a[1] - b[1]).abs() < 0.005 && free((foot, p.radius + 0.005), a, b)? {
+            return Ok([free(p.shape(), a, b)?; 2]);
+        }
+        Ok([self.walk(p, a, b)?, self.walk(p, b, a)?])
+    }
+    fn walk(&self, p: &Profile, from: Point, to: Point) -> Result<bool> {
+        // The head keeps the padding of the sweeps. They have seen the sides.
+        let half = (p.height + p.padding + 0.003) * 0.5;
+        let body = Body {
+            kind: BodyKind::Kinematic,
+            shape: Shape::Capsule { radius: p.radius, half_height: half - p.radius },
+            layer: p.layer,
+            mask: p.mask,
+            terrain: p.terrain,
+            ..Default::default()
+        };
+        let centre = |[x, y, z]: Point| [x, y + half, z];
+        let ends = [centre(from), centre(to)];
+        self.index.walk(self.terrain, &body, ends, STRIDE, &p.controller([0.; 3]))
     }
     fn inspect_link(
         &self,
@@ -129,7 +194,13 @@ impl Context<'_> {
                 return Ok(Some("staticClearance"));
             }
         } else {
-            if obstructed(a, b)? {
+            let closed = if link.kind == Kind::Platform {
+                obstructed(a, b)?
+            } else {
+                let [there, back] = self.clear(p, a, b, true)?;
+                !there || link.bidirectional && !back
+            };
+            if closed {
                 return Ok(Some("staticClearance"));
             }
             let n = (dist(a, b) / 0.19).ceil() as usize;
@@ -159,14 +230,10 @@ impl Context<'_> {
 }
 
 impl Layer {
-    /// The highest span of `column` with a plain passage from `a` and to `b`.
+    /// The highest span of `column` with plain passages between it and both
+    /// `a` and `b`, open there and back.
     pub(super) fn through(&self, a: Cell, b: Cell, column: usize) -> Option<Cell> {
-        let plain = |from: Cell, to: Cell| {
-            self.spans[from as usize]
-                .edges
-                .iter()
-                .any(|e| e.to == to && e.sides.is_none() && e.link.is_none())
-        };
+        let plain = |from, to| self.joined(from, to) && self.joined(to, from);
         self.columns[column]
             .iter()
             .copied()
@@ -197,14 +264,13 @@ impl Layer {
                     } else {
                         None
                     };
-                    if c.connect(
+                    let open = c.connect(
                         &self.profile,
                         &self.spans[i],
                         &self.spans[b as usize],
                         &config.links,
-                    )? {
-                        edges(a, b, self, sides);
-                    }
+                    )?;
+                    edges(a, b, self, sides, open);
                 }
             }
         }
@@ -281,7 +347,8 @@ impl Layer {
             && Vec3::from(anchor.normal).dot(Vec3::from(other.normal)) > 0.99999
             && (height(anchor, other.at[0], other.at[2]) - other.at[1]).abs() <= 0.002
     }
-    fn joined(&self, from: Cell, to: Cell) -> bool {
+    /// Whether a plain passage along the grid leads from one span to another.
+    pub(super) fn joined(&self, from: Cell, to: Cell) -> bool {
         self.spans[from as usize]
             .edges
             .iter()
@@ -362,7 +429,10 @@ impl Layer {
             let mut plain = a.edges.iter().filter(|e| e.link.is_none() && e.sides.is_none()).collect::<Vec<_>>();
             plain.sort_by_key(|e| place[e.to as usize]);
             for edge in plain {
-                if place[edge.to as usize] <= place[i as usize] {
+                // The earlier cell brings the portal, unless the way is only open
+                // from the later one.
+                let back = self.joined(edge.to, i);
+                if back && place[edge.to as usize] <= place[i as usize] {
                     continue;
                 }
                 let b = &self.spans[edge.to as usize];
@@ -382,7 +452,9 @@ impl Layer {
                     points: [(mid - side).to_array(), (mid + side).to_array()],
                 });
                 pairs.insert((a_poly, b_poly));
-                pairs.insert((b_poly, a_poly));
+                if back {
+                    pairs.insert((b_poly, a_poly));
+                }
             }
         }
         for (from, to) in pairs {

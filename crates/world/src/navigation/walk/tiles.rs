@@ -372,6 +372,9 @@ pub fn bake_in(
                             });
                         }
                     }
+                    // Joining tiles opens a seam both ways, so leave out a step that
+                    // a low ceiling lets a follower take in one direction only.
+                    (PackedTarget::Remote(..), None) if !layer.joined(e.to, src_i as Cell) => {}
                     (PackedTarget::Remote(col, y), None) => {
                         seams_ortho.push(OrthoSeam {
                             from: u16_idx,
@@ -816,7 +819,7 @@ fn finish_layer_seams(
     }
 
     // A seam edge baked on one side only still joins both directions.
-    // Only seam edges can be asymmetric; local edges are symmetric by construction.
+    // Passages open one way only are never written as seams.
     let mut extra_rev = Vec::new();
     for (from, e) in resolved_seams {
         if !layer.spans[e.to as usize]
