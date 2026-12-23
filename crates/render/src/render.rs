@@ -2315,6 +2315,7 @@ impl Renderer{
           .map_or((0,0,0,0),|c|c.sw_stats());
       let vis_rep=&mut report["visBuffer"];
       vis_rep["supported"]=json!(self.steady.world.visuals.as_ref().is_some_and(|m|m.vis_supported));
+      if let Some(why)=self.steady.world.visuals.as_ref().map_or(Some("the scene has no models"),|m|m.vis_missing.as_deref()){vis_rep["reason"]=json!(why)}
       vis_rep["drawn"]=json!(self.journal.has_visbuffer());
       vis_rep["swClusters"]=json!(sw_clusters);
       vis_rep["swTriangles"]=json!(sw_indices/3);

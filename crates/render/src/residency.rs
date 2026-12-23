@@ -179,6 +179,16 @@ impl Residency{
         (out.vertices,out.indices)=(Pool::new(v),Pool::new(i));
         out
     }
+    /// The largest budget whose pool stays within `most` vertices and indices.
+    /// `total` and `largest` count the vertices and indices of all pages and of
+    /// the largest one. Both halves of the pool shrink together: room for
+    /// vertices is lost when there is none for the indices of their pages.
+    pub fn room(stride:usize,total:[u64;2],largest:[u64;2],most:[u64;2])->usize{
+        let all=total[0] as u128*stride as u128+total[1] as u128*4;
+        (0..2).filter(|&k|total[k]>most[k])
+            .map(|k|(most[k].saturating_sub(largest[k]) as u128*all/total[k] as u128) as usize)
+            .min().unwrap_or(usize::MAX)
+    }
     /// Vertices and indices of a pool for this budget.
     fn capacity(&self,budget:usize)->[u32;2]{
         let all=self.total[0] as usize*self.stride+self.total[1] as usize*4;
@@ -205,7 +215,7 @@ impl Residency{
     pub fn fit(&mut self,most:[u32;2])->Fit{
         if !self.resizing{return Fit::Settled}
         if self.used>self.budget{return Fit::Crowded}
-        let size=self.capacity(self.budget);
+        let size=self.capacity(self.budget.min(Self::room(self.stride,self.total,self.largest,most.map(u64::from))));
         // Pages can hold more of one kind than the average page does.
         let want=[size[0].min(most[0]).max(self.vertices.used_total()),size[1].min(most[1]).max(self.indices.used_total())];
         if want==[self.vertices.capacity(),self.indices.capacity()]{self.resizing=false;return Fit::Settled}
@@ -598,20 +608,41 @@ mod tests{
         assert_eq!(r.admit(32,10,30,100,&busy).map(|a|a.evicted.len()),None);
         // Growing needs no move. A device limit holds the size down.
         r.retarget(8*size);
-        assert_eq!(r.fit([70,u32::MAX]),Fit::Swap([70,240]));
-        r.swapped([70,240]);
+        assert_eq!(r.fit([70,u32::MAX]),Fit::Swap([70,210]));
+        r.swapped([70,210]);
         assert_eq!(r.admit(32,10,30,100,&busy).unwrap().vertex,40);
-        assert_eq!((r.budget,r.limit),(70*40+240*4,70*40+240*4));
+        assert_eq!((r.budget,r.limit),(70*40+210*4,70*40+210*4));
         // Nor does it grow when the card has no room.
         r.retarget(8*size);
         assert_eq!(r.fit([u32::MAX;2]),Fit::Swap([80,240]));
         r.stay();
-        assert_eq!((r.pool(),r.budget,r.fit([u32::MAX;2])),((70,240),70*40+240*4,Fit::Settled));
+        assert_eq!((r.pool(),r.budget,r.fit([u32::MAX;2])),((70,210),70*40+210*4,Fit::Settled));
         // A ceiling set by a diagnostic survives a budget above it.
         r.set_limit(Some(2*size));
         r.retarget(6*size);
         assert_eq!((r.limit,r.budget),(2*size,6*size));
         assert_eq!(r.crowd(&busy,std::iter::empty()),0.);
+    }
+
+    #[test]
+    fn a_pool_that_grows_toward_a_low_index_limit_takes_no_vertices_it_cannot_use(){
+        let pages=[(10,30);8];
+        let size=10*40+30*4;
+        let quiet=demand(100,&[]);
+        for most in 60..=240{
+            let mut r=Residency::new(size,40,&pages);
+            assert_eq!(r.pool(),(20,60));
+            r.admit(32,10,30,1,&quiet).unwrap();
+            r.retarget(8*size);
+            if let Fit::Swap(new)=r.fit([1000,most]){
+                assert!(new[1]<=most&&new[1]+3>most,"{most}: {new:?}");
+                assert!(new[0]*3<=new[1]+3,"{most}: {new:?}");
+                r.swapped(new);
+                assert_eq!(r.fit([1000,most]),Fit::Settled);
+            }
+            // Every page that the indices have room for gets its vertices.
+            for p in 33..32+most/30{assert!(r.admit(p,10,30,1,&quiet).is_some(),"{most}: page {p}");}
+        }
     }
 
     #[test]

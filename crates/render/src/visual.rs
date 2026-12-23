@@ -2818,6 +2818,8 @@ pub struct Visuals {
     detail_delta_budget: usize,
     vertex_count: usize,
     index_count: usize,
+    /// Why `vis_supported` is false.
+    pub(crate) vis_missing: Option<String>,
     /// True when this scene was built with desktop-native (`game.budgets.target = "native"`) limits.
     native: bool,
     pub bytes: usize,
@@ -2857,29 +2859,25 @@ fn fit_residency_budget(
     max_buf: usize,
     max_storage: usize,
 ) -> usize {
-    let mut pool_budget = requested;
-    let total_v: u64 = clustered.iter().map(|p| u64::from(p.0)).sum();
-    let total_i: u64 = clustered.iter().map(|p| u64::from(p.1)).sum();
-    let total_v_bytes = (total_v as usize).saturating_mul(stride);
-    let total_i_bytes = (total_i as usize).saturating_mul(4);
-    let total_bytes = total_v_bytes.saturating_add(total_i_bytes);
-    if total_bytes > 0 {
-        let big_v_bytes = clustered.iter().map(|p| p.0 as usize).max().unwrap_or(0).saturating_mul(stride);
-        let big_i_bytes = clustered.iter().map(|p| p.1 as usize).max().unwrap_or(0).saturating_mul(4);
-        let room_v = max_buf.saturating_sub(fixed_vertices.saturating_mul(stride));
-        let room_i = max_storage.saturating_sub(fixed_indices.saturating_mul(4));
-        if total_v_bytes > room_v {
-            let avail = room_v.saturating_sub(big_v_bytes).saturating_sub(stride);
-            let cap_v = ((avail as u128 * total_bytes as u128) / total_v_bytes as u128) as usize;
-            pool_budget = pool_budget.min(cap_v);
-        }
-        if total_i_bytes > room_i {
-            let avail = room_i.saturating_sub(big_i_bytes).saturating_sub(4);
-            let cap_i = ((avail as u128 * total_bytes as u128) / total_i_bytes as u128) as usize;
-            pool_budget = pool_budget.min(cap_i);
-        }
+    let pages = clustered.iter().map(|p| [u64::from(p.0), u64::from(p.1)]);
+    let total = pages.clone().fold([0; 2], |a, p| [a[0] + p[0], a[1] + p[1]]);
+    let largest = pages.fold([0; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
+    let most = [(max_buf / stride).saturating_sub(fixed_vertices), (max_storage / 4).saturating_sub(fixed_indices)];
+    requested.min(crate::residency::Residency::room(stride, total, largest, most.map(|n| n as u64)))
+}
+
+/// Why the compute rasterizer cannot draw this scene, for the report.
+fn vis_missing(clustered: bool, vertex_bytes: u64, binding: u64) -> Option<String> {
+    let mib = |n: u64| n.div_ceil(1 << 20);
+    if !clustered {
+        return Some("no model of the scene has clusters".into());
     }
-    pool_budget
+    (vertex_bytes > binding).then(|| {
+        format!(
+            "the model vertices take {} MiB and this graphics card reads at most {} MiB in one binding. A smaller geometry pool turns it on",
+            mib(vertex_bytes), binding >> 20
+        )
+    })
 }
 
 impl Visuals {
@@ -3001,7 +2999,8 @@ impl Visuals {
                 max_storage as f64 / 1_048_576.
             ));
         }
-        let vis_supported = cuts.is_some() && vertex_bytes <= max_storage;
+        let vis_missing = vis_missing(cuts.is_some(), vertex_bytes as u64, max_storage as u64);
+        let vis_supported = vis_missing.is_none();
         let vertex_usage = B::VERTEX
             | B::COPY_DST
             | B::COPY_SRC
@@ -3085,6 +3084,7 @@ impl Visuals {
             instances,
             instance_ids,
             vis_supported,
+            vis_missing,
             joints,
             deltas,
             delta_count,
@@ -3927,6 +3927,14 @@ mod strand_tests {
         }
         assert_eq!((fade, strand_fade(fade, false, false)), (0., 0.));
         assert_eq!((strand_fade(0.3, true, true), strand_fade(0.3, false, true)), (1., 0.));
+    }
+
+    #[test]
+    fn the_report_says_why_the_compute_rasterizer_is_off() {
+        assert_eq!(vis_missing(true, 256 << 20, 256 << 20), None);
+        assert!(vis_missing(false, 0, 256 << 20).unwrap().contains("no model"));
+        let why = vis_missing(true, (300 << 20) + 1, 256 << 20).unwrap();
+        assert!(why.contains("301 MiB") && why.contains("256 MiB"), "{why}");
     }
 
     #[test]
