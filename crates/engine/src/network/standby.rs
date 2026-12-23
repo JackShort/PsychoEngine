@@ -1117,6 +1117,9 @@ mod tests {
         });
 
         let mut link = Link::connect(&url).unwrap();
+        // This is about what arrives and in which order. A busy computer may need
+        // longer for an answer than a player should wait.
+        link.stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let me = json!({"url":"http://127.0.0.1:9/next/","wsUrl":"ws://127.0.0.1:9/next/ws"});
         let poll = |link: &mut Link, after: usize| {
             let mut message = me.clone();
