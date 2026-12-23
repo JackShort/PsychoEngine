@@ -284,7 +284,7 @@ impl AuthorPlugin for CinemaPlugin {
             schema["properties"]["pluginHistory"] = json!({
                 "type": "string",
                 "enum": ["ticks"],
-                "description": "Replay plugin GPU history at committed ticks before each exposure, independent of output samples. Extra GPU work and memory are reported."
+                "description": "For older players only, set through ENGINE_CINEMA_CLIENT. Replays plugin GPU history at committed ticks before each exposure. Current players refuse it. Their cloth, hair, ribbons and droplets need no option."
             });
             let seed = &mut schema["properties"]["samplingSeed"];
             seed["maximum"] = json!(u32::MAX);

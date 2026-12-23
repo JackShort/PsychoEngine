@@ -24,6 +24,10 @@ renderer first meets tiles at the replacement; then it rolls back and swaps
 again. A second project does the same for a plane's surface, which
 runtime.apply replaces as a material swap. It writes swap.json.
 
+--film renders a flag of live cloth with a 4096 texture. A frame that is
+rendered alone matches the same frame of a longer film, the cloth hangs as it
+does with a 512 texture, and it has moved between the frames.
+
 --desktop exports the same build natively and plays it in the desktop player
 (built by scripts/native.sh), then writes what its renderer reports about
 tiles to desktop.json beside a screenshot.
@@ -184,7 +188,19 @@ def walls(path):
                           attributes=dict(POSITION=attribute(corners), NORMAL=attribute([normal] * 4),
                                           TEXCOORD_0=attribute(uv))))
 
-    if path.name == "panels.glb":
+    if path.name == "flag.glb":
+        # 12 x 8 squares that hang from their upper edge.
+        columns, rows = 13, 9
+        spots = [(x / (columns - 1), y / (rows - 1)) for y in range(rows) for x in range(columns)]
+        corners = [y * columns + x for y in range(rows - 1) for x in range(columns - 1)]
+        order = [(at + step,) for at in corners for step in (0, columns, columns + 1, columns + 1, 1, 0)]
+        prims.append(dict(material=0, indices=attribute(order, "H"), attributes=dict(
+            POSITION=attribute([(3 * u - 1.5, 3 - 2 * v, 0) for u, v in spots]),
+            NORMAL=attribute([(0, 0, 1)] * len(spots)), TEXCOORD_0=attribute(spots))))
+        images = [view(grid())]
+        materials = [dict(name="flag", doubleSided=True, pbrMetallicRoughness=dict(
+            metallicFactor=0, roughnessFactor=.9, baseColorTexture=dict(index=0)))]
+    elif path.name == "panels.glb":
         # A brick panel and a leaf card beside the walls, facing +z.
         quad([(5.2, 0, 0), (9.2, 0, 0), (9.2, 4, 0), (5.2, 4, 0)], (0, 0, 1), 0)
         quad([(9.6, 0, 0), (13.6, 0, 0), (13.6, 4, 0), (9.6, 4, 0)], (0, 0, 1), 1)
@@ -518,6 +534,56 @@ def live_swap(c, state, out):
         call("runtime.close", "close", instance=instance)
 
 
+def film(engine, out):
+    """Cloth goes through every tick before an exposure, and the exposure loads its own tiles."""
+    shots = {}
+    for edge in (EDGE, 512):
+        c, stage = Client(engine, out / f"state-film-{edge}"), out / f"film-{edge}"
+        c("project.create", path=str(stage), template="blank", requestKey="create")
+        opened = c("session.open", project=str(stage), requestKey="open")
+        c.session = opened["session"]
+        source = stage / "assets/flag.glb"
+        source.parent.mkdir(exist_ok=True)
+        walls(source)
+        base = c("asset.import", base=opened["revision"], id="flag", path="assets/flag.glb", author="Engine test",
+                 license="Original generated fixture", distribute=True, requestKey="flag",
+                 settings=dict(visual=True, textureEdge=edge, liveCloth=dict(wind=[1, 0, -1.5])))["revision"]
+        ops = [dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
+               dict(op="game.set", field="environment", value=dict(sun=[.3, .6, .7])),
+               dict(op="create", id="flag", at=[0, 0, 0], components={"Visual": dict(kind="model", asset="flag")})]
+        build_ = build(c, stage, c("scene.patch", base=base, ops=ops, requestKey="scene")["revision"])["build"]
+        run = c("run.start", requestKey="run")["run"]
+        c("run.step", run=run, expectedTick=0, ticks=120, requestKey="step")
+        shot = dict(id="flag", range=[0, 90], tracks=dict(eye=[0, 2.4, .9], target=[0, 2.7, 0], focalMm=30))
+        source = dict(build=build_, recording=c("run.recording", run=run)["recording"], width=640, height=360, preset="review",
+                      temporal=2, spatial=1, warmup=1, outputs=["png"], passes=["objectId"],
+                      sequence=dict(version=1, title="Flag", sensorMm=36, aspect=[16, 9], fps=[60, 1], shots=[shot]))
+        for key, frames in ("both", [20, 80]), ("alone", [80]):
+            plan = c("film.plan", **source, frames=frames, requestKey="plan-" + key)["id"]
+            job = c("film.render", plan=plan, requestKey="render-" + key)["id"]
+            result = c("job.wait", job=job, timeoutMs=300000)
+            assert result["state"] == "succeeded", str(result)[:1300]
+            assert c("film.verify", plan=plan)["valid"]
+            for frame in frames:
+                folder, name = stage / ".engine/films" / plan, f"{frame:06}"
+                shots[edge, key, frame] = dict(
+                    png=(folder / "png" / (name + ".png")).read_bytes(),
+                    shape=(folder / "passes/objectId" / (name + ".exr")).read_bytes(),
+                    report=json.loads((folder / "frames" / (name + ".json")).read_text())["reports"]["beauty"])
+    for edge in (EDGE, 512):
+        assert shots[edge, "both", 80]["png"] == shots[edge, "alone", 80]["png"], ("alone", edge)
+        assert shots[edge, "both", 20]["shape"] != shots[edge, "both", 80]["shape"], ("the cloth hangs still", edge)
+    for frame in (20, 80):
+        large, small = shots[EDGE, "both", frame], shots[512, "both", frame]
+        assert large["shape"] == small["shape"], ("tiles changed the cloth", frame)
+        assert large["png"] != small["png"], ("the picture shows no tiles", frame)
+        assert all(t["settled"] and t["tiles"] and not t["blurredLayers"] for t in large["report"]["virtualTiles"]), large["report"]
+        assert large["report"]["simulation"]["ticks"] and "virtualTiles" not in small["report"]
+    result = {str(k): dict(tiles=v["report"].get("virtualTiles"), simulation=v["report"]["simulation"]) for k, v in shots.items()}
+    (out / "film.json").write_text(json.dumps(result, indent=2))
+    print(json.dumps(result))
+
+
 def desktop(c, state, out):
     """The scene in the desktop player: its tile report after streaming."""
     native = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
@@ -560,10 +626,13 @@ def main():
     parser.add_argument("--desktop", action="store_true")
     parser.add_argument("--levels", action="store_true")
     parser.add_argument("--swap", action="store_true")
+    parser.add_argument("--film", action="store_true")
     args = parser.parse_args()
     out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="virtual-check-"))
     out.mkdir(parents=True, exist_ok=True)
     c = Client(args.engine.resolve(), out / "state")
+    if args.film:
+        return film(args.engine.resolve(), out)
     if args.swap:
         results = {}
         for kind in ("model", "surface"):

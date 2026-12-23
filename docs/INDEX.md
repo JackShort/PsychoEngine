@@ -164,7 +164,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [cinema-levels.md](cinema-levels.md) | Film recorded takes that cross, revisit, or restart scripted level transitions. |
 | [cinema-lighting.md](cinema-lighting.md) | Add temporary per-shot key, rim, and fill lights on cuts and dissolves. |
 | [cinema-motion.md](cinema-motion.md) | Horizon stabilization (`stabilization.mode: "transport"`) and banking (`tracks.roll`) for overhead cameras. |
-| [cinema-plugin-history.md](cinema-plugin-history.md) | Replay fixed-tick plugin GPU state history before offline film exposures (`pluginHistory: "ticks"`). |
+| [cinema-plugin-history.md](cinema-plugin-history.md) | Replay fixed-tick plugin GPU state history before offline film exposures of older builds (`pluginHistory: "ticks"`). |
 
 ## Multiplayer & local services
 

@@ -518,7 +518,7 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     if let Some(mode)=a.get("pluginHistory"){
         ensure!(mode=="ticks","pluginHistory accepts ticks or omission");
         ensure!(fs::read_to_string(player.join("player.js"))?.contains("filmHistoryVersion("),
-            "tick history needs filmHistoryVersion 1. Rebuild the game or set ENGINE_CINEMA_CLIENT");
+            "pluginHistory works only with an older player that has filmHistoryVersion 1, set through ENGINE_CINEMA_CLIENT. Current players do not have it. Leave it out");
     }
     if settings.passes.iter().any(|p|p=="motion")
         && fs::read_to_string(player.join("player.js"))?.contains("filmMotionVersion(") {

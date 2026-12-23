@@ -1,10 +1,12 @@
 # Fixed-tick GPU history for offline film
 
+This page is about films of older builds, whose plugins came with GPU graphs of their own. Those graphs and their history left the renderer together, so current players refuse `pluginHistory`, and rebuilding a game does not bring it back. The cloth, hair, ribbons and droplets of a current build [go through every tick before an exposure](cinema.md#cloth-hair-ribbons-and-droplets) without an option, also when their materials stream virtual textures.
+
 A recorded game contains the committed simulation, including plugin state and published channels. A renderer can also own long-lived GPU buffers and textures. Jumping straight to one presentation sample does not reproduce the intervening writes to those resources.
 
 Use `pluginHistory:"ticks"` on `film.plan`, `film.preview` or `film.direct` for effects that depend on those writes. The CLI, MCP and Psychoscript accept the same option. Omit it to keep the existing presentation cadence and memory use. A preview promotion preserves the option.
 
-The player must support `filmHistoryVersion()` version 1. For an older sealed game, rebuild it or select a matching offline player directory with `ENGINE_CINEMA_CLIENT` before planning. Use the same player when rendering, comparing and resuming. Its fingerprint is part of the plan.
+The player must support `filmHistoryVersion()` version 1. Select a matching offline player directory with `ENGINE_CINEMA_CLIENT` before planning. Use the same player when rendering, comparing and resuming. Its fingerprint is part of the plan.
 
 ```js
 const p = await call("film.plan", {
@@ -47,7 +49,7 @@ The plan reports presentation draws separately from `estimate.pluginHistory`. Ac
 
 ## Reproduce
 
-Use a locally built CLI, the matching WebGPU player and the standard browser prerequisites. The following tests create private blank projects. Only the fixture's own generated frame is deliberately interrupted for the resume check.
+Use a locally built CLI, the matching older WebGPU player and the standard browser prerequisites. The following tests create private blank projects. Only the fixture's own generated frame is deliberately interrupted for the resume check.
 
 The public fixture publishes a CPU channel, advances a recurrence through a storage buffer and texture, and deliberately writes per-view scratch. The visible channels provide a numerical comparison with an independent scalar reference. It also exercises an explicit browser restart, 30 and 60 fps, a backward revisit, multiple GI and lens samples, isolated output, and a missing-frame resume. The scene variant samples depth and the color of an earlier package. The level variant seeks between visits to the same room.
 
