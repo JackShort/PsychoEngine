@@ -345,19 +345,12 @@ impl HotPatchRuntime {
             "duplicate hotpatch patchId {:?}",
             patch.patch_id
         );
-        if let Some(max_ver) = self
-            .applied
-            .iter()
-            .map(|a| a.version)
-            .chain(self.scheduled.iter().map(|s| s.patch.version))
-            .max()
-        {
-            ensure!(
-                patch.version > max_ver,
-                "hotpatch version ({}) must be strictly greater than previous version ({max_ver})",
-                patch.version
-            );
-        }
+        let latest = self.latest_version();
+        ensure!(
+            patch.version > latest,
+            "hotpatch version ({}) must be strictly greater than previous version ({latest})",
+            patch.version
+        );
 
         // Validate tuning & table keys + non-structural JSON payloads.
         for (k, v) in &patch.tuning {
@@ -426,6 +419,45 @@ impl HotPatchRuntime {
                 .context("the running match cannot take over the hotpatch script")?;
         }
         Ok(prepared)
+    }
+
+    /// Read the patch of a `network.hotpatch` command and fill in what it left
+    /// out. While the clock runs, the caller cannot know the tick at which the
+    /// command arrives, so `delayTicks` counts from there. The journal keeps
+    /// the command as it came: a replay reaches it at the same tick and with
+    /// the same patches before it, and so fills in the same values.
+    pub fn complete(&self, args: &Value, tick: u32) -> Result<HotPatch> {
+        let mut raw = args.get("patch").unwrap_or(args).clone();
+        let fields = raw.as_object_mut().context("expected an object for patch")?;
+        fields.remove("delayTicks");
+        if args.get("delayTicks").is_some() {
+            ensure!(
+                !fields.contains_key("applyTick"),
+                "give the patch an applyTick or the command delayTicks, not both"
+            );
+            let delay = args.int("delayTicks", 1)?;
+            ensure!(delay >= 1, "delayTicks must be at least 1");
+            fields.insert("applyTick".into(), json!(tick.saturating_add(delay)));
+        }
+        ensure!(
+            fields.contains_key("applyTick"),
+            "say when the patch applies, with delayTicks or with applyTick in the patch"
+        );
+        if !fields.contains_key("version") {
+            fields.insert("version".into(), json!(self.latest_version() + 1));
+        }
+        let mut patch: HotPatch = serde_json::from_value(raw)?;
+        if patch.digest.is_empty() {
+            patch.digest = patch.compute_digest()?;
+        }
+        Ok(patch)
+    }
+
+    /// The highest version among the applied and scheduled patches, or 0.
+    fn latest_version(&self) -> u32 {
+        let applied = self.applied.iter().map(|a| a.version);
+        let scheduled = self.scheduled.iter().map(|s| s.patch.version);
+        applied.chain(scheduled).max().unwrap_or(0)
     }
 
     /// Validate upfront and schedule a `HotPatch` for future tick `apply_tick`.
@@ -1062,6 +1094,31 @@ mod tests {
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0]["patchId"], "tuning-v2");
         assert_eq!(patches[0]["status"], "applied");
+
+        // A command that counts from the tick at which it arrives and leaves
+        // out the version, as one sent to a running match does.
+        let tick = room.tick();
+        let short = json!({"patchId": "tuning-v3", "tuning": {"scoreMult": 7}});
+        let done = room
+            .apply(&source, "network.hotpatch", &json!({"patch": short, "delayTicks": 2}))
+            .unwrap();
+        assert_eq!(done["hotpatch"]["applyTick"], tick + 2);
+        assert_eq!(done["hotpatch"]["version"], 3);
+        for (args, reason) in [
+            (json!({"patch": {"patchId": "never", "tuning": {"scoreMult": 1}}}), "delayTicks"),
+            (json!({"patch": {"patchId": "never", "tuning": {"scoreMult": 1}, "applyTick": 90}, "delayTicks": 2}), "not both"),
+            (json!({"patch": {"patchId": "never", "tuning": {"scoreMult": 1}}, "delayTicks": 0}), "at least 1"),
+        ] {
+            let refused = room.apply(&source, "network.hotpatch", &args).unwrap_err();
+            assert!(refused.to_string().contains(reason), "{refused}");
+        }
+        assert_eq!(room.hotpatches.scheduled.len(), 1);
+        room.apply(&source, "network.advance", &json!({"ticks": 2}))
+            .unwrap();
+        assert_eq!(
+            room.server.run.state.play.as_ref().unwrap().state["tuning"]["scoreMult"],
+            json!(7)
+        );
     }
 
     fn sdk_script(mult: u32) -> String {

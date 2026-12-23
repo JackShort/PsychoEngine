@@ -288,6 +288,29 @@ async function testProjectedAndBinaryDeltas(ctx, sdk) {
     assert.equal(overview.diagnostics, 'off')
     assert.equal(overview.simSteps.replicas, 0, 'diagnostics:off must execute 0 host replica steps')
     assert.ok(overview.simSteps.authority >= 24)
+    // Patch the room from outside while its clock runs: Bob hears of it and
+    // checks its digest, and the one that is cancelled never applies.
+    ctx.write('network.play', {network: opened.network, listener: host.listener, ticks: 3600})
+    const patch = {patchId: 'balance', tuning: {scoreMult: 2}, tables: {rewards: {bonus: 25}}}
+    const {hotpatch} = ctx.write('network.hotpatch', {network: opened.network, patch, delayTicks: 60})
+    assert.equal(hotpatch.version, 1)
+    ctx.write('network.hotpatch', {network: opened.network, patch: {...patch, patchId: 'mistake'}, delayTicks: 3000})
+    ctx.write('network.hotpatch.rollback', {network: opened.network, patchId: 'mistake', reason: 'wrong table'})
+    ctx.write('network.hotpatch', {network: opened.network, patch}, /delayTicks/)
+    const heard = await until('bob to hear of the patches', () => {
+      const news = bobJsonFrames.filter(f => /^hotpatch/.test(f.kind))
+      return news.some(f => f.kind === 'hotpatch_rollback' && f.patchId === 'mistake') && news
+    })
+    const scheduled = heard.find(f => f.patchId === 'balance')
+    assert.equal(scheduled.applyTick, hotpatch.applyTick)
+    assert.ok(sdk.verifyHotPatchDigest(scheduled).ok, 'the browser agrees with the digest')
+    const {hotpatches} = await until('the patch to apply', () => {
+      const room = ctx.read('network.inspect', {network: opened.network})
+      return room.server.tick >= hotpatch.applyTick && room
+    })
+    assert.deepEqual(hotpatches.applied.map(p => p.patchId), ['balance'])
+    assert.deepEqual(hotpatches.scheduled, [])
+
     console.log(`   OK: 0xB1 avg ${avgBinBytes.toFixed(0)} B vs JSON avg ${avgJsonBytes.toFixed(0)} B (${(avgJsonBytes / avgBinBytes).toFixed(1)}x smaller), 0 replica steps`)
   } finally {
     aliceWs.close()

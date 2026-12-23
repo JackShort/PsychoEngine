@@ -283,19 +283,20 @@ impl Room {
                 Ok(self.overview())
             }
             "network.hotpatch" => {
-                let raw = a.get("patch").unwrap_or(a).clone();
-                let mut patch: hotpatch::HotPatch = serde_json::from_value(raw)?;
-                if patch.digest.is_empty() {
-                    patch.digest = patch.compute_digest()?;
-                }
-                self.hotpatches
-                    .schedule(&self.server.run, patch, &mut self.trace)
+                let patch = self.hotpatches.complete(a, self.tick())?;
+                let scheduled = self
+                    .hotpatches
+                    .schedule(&self.server.run, patch, &mut self.trace)?;
+                Ok(json!({"hotpatch": scheduled}))
             }
             "network.hotpatch.rollback" => {
                 let patch_id = a.text("patchId")?;
                 let reason = a.opt("reason").unwrap_or("operator_rollback");
-                self.hotpatches
-                    .rollback_scheduled(patch_id, reason, self.tick(), &mut self.trace)
+                let tick = self.tick();
+                let cancelled = self
+                    .hotpatches
+                    .rollback_scheduled(patch_id, reason, tick, &mut self.trace)?;
+                Ok(json!({"hotpatch": cancelled}))
             }
             "network.hotpatch.ack" => {
                 let client = a.text("client")?;

@@ -9,6 +9,9 @@ use std::io::{Read as _, Write as _};
 
 const JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CHECKPOINT_UNCOMPRESSED: usize = 32 * 1024 * 1024;
+/// How often a change from outside is made again after the room's clock wrote
+/// first. The clock writes about 20 times a second, a change takes a few ms.
+const RACES: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct ActionRecord {
@@ -448,6 +451,27 @@ impl Network {
             Ok(self.identify(result))
         })
     }
+    /// Make a change on the newest state of the room. The room's clock or
+    /// another caller can still write first, and the change is then made again
+    /// on what they left. A caller who names a version decides for itself.
+    fn commit(&mut self, db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
+        let mut races = 0;
+        loop {
+            if a.get("version").is_none() {
+                self.refresh(db, s)?;
+            }
+            let result = self.mutate(db, s, op, a, None);
+            let outrun = result.as_ref().is_err_and(|e| {
+                e.downcast_ref::<error::Fault>()
+                    .is_some_and(|f| f.0["code"] == "network_changed")
+            });
+            if !outrun || a.get("version").is_some() || races == RACES {
+                return result;
+            }
+            races += 1;
+            *self = Self::load(db, s, &self.id)?;
+        }
+    }
     /// The journal past `after` operations, for a standby host. One reply
     /// carries about `budget` bytes of operations and says whether more wait.
     /// If the host compacted past `after`, the verified checkpoint is sent so
@@ -575,7 +599,7 @@ impl Network {
         if let Some(old) = store::receipt(&db.sql, &s.actor, op, store::request(a)?, a)? {
             return Ok(old);
         }
-        let result = self.mutate(db, s, op, a, None);
+        let result = self.commit(db, s, op, a);
         if result.is_err() {
             *self = Self::load(db, s, &self.id)?;
         }
@@ -761,7 +785,10 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
             Ok(result)
         });
     }
-    network.mutate(db, s, op, a, None)
+    if op == "network.open" {
+        return network.mutate(db, s, op, a, None);
+    }
+    network.commit(db, s, op, a)
 }
 
 #[cfg(test)]

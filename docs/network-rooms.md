@@ -83,10 +83,17 @@ Large persistent worlds using `cells.stream` cell boxes can partition authoritat
 
 Running rooms can apply deterministic, synchronized non-structural patches (`network.hotpatch`) without disconnecting peers or restarting the match:
 
-- **Upfront atomic validation:** A `HotPatch` carries `patchId`, monotonically increasing `version`, future `applyTick > currentTick`, SHA-256 `digest`, and any combination of updated Psychoscript `scriptSource` / `scriptBytecodeB64`, `tuning` parameter overrides, and non-structural `tables` patches. Scripts are compiled and preflight-checked in the Psychoscript VM *before* scheduling; invalid scripts, bad digests, or past ticks are rejected atomically with zero mutation to the running room.
+```sh
+./pe network.hotpatch '{"session":"s_…","network":"net_…","requestKey":"balance/2","delayTicks":120,
+  "patch":{"patchId":"balance-2","tuning":{"scoreMult":2},"tables":{"rewards":{"bonus":25}}}}'
+```
+
+`delayTicks` counts from the tick at which the command arrives, so it also works while the room's clock runs. Give the patch an `applyTick` instead to name the tick yourself. Without a `version`, a patch gets the next one. The result, and `hotpatches` in `network.inspect`, say when it applies and which players have refused it. `network.hotpatch.rollback` with the `patchId` cancels it before then.
+
+- **Upfront atomic validation:** A `HotPatch` carries `patchId`, monotonically increasing `version`, future `applyTick > currentTick`, optional SHA-256 `digest`, and any combination of updated Psychoscript `scriptSource` / `scriptBytecodeB64`, `tuning` parameter overrides, and non-structural `tables` patches. Scripts are compiled and preflight-checked in the Psychoscript VM *before* scheduling; invalid scripts, bad digests, or past ticks are rejected atomically with zero mutation to the running room.
 - **Games with libraries or behaviors:** `scriptSource` replaces the game script and is linked with the libraries and behaviors that `game.play.sdk` names. A sealed build contains those only in compiled form, so a room opened from one refuses the source and names the missing script. Send the `orders.psbc` of a build of the changed game as `scriptBytecodeB64` instead. It holds the whole program, within the 256 KiB of a patch. A program that the running match cannot take over is refused when it is scheduled, unless other patches are due before it.
 - **Journaled determinism & standby parity:** Accepted schedules are recorded in the room journal (and preserved across ring-journal checkpoints), so standby replicas and restarted hosts apply the exact same patch at `applyTick` and arrive at the identical world digest.
-- **Peer delivery & verification:** Scheduling broadcasts `{kind: "hotpatch", ...}` to all connected peers, and active applied/pending patches are included in `sync` / `sync_projected` baselines for late-joining and reconnecting peers. `web/network.mjs` verifies the canonical SHA-256 digest before activating tuning/table overrides at `applyTick`, reporting acceptance or mismatch rejection telemetry via `hotpatch_ack`. Scheduled patches can also be cancelled before `applyTick` (`network.hotpatch.rollback`).
+- **Peer delivery & verification:** Scheduling broadcasts `{kind: "hotpatch", ...}` to all connected peers, and active applied/pending patches are included in `sync` / `sync_projected` baselines for late-joining and reconnecting peers. `web/network.mjs` verifies the canonical SHA-256 digest before activating tuning/table overrides at `applyTick`, reporting acceptance or mismatch rejection telemetry via `hotpatch_ack`.
 
 ### Limitations
 
@@ -324,22 +331,22 @@ Unix signal handling comes from the `signal` feature of `tokio`, which adds `sig
 
 ```sh
 ./scripts/with-env cargo test --locked -p world --lib network_view
-./scripts/with-env cargo test --locked -p engine --lib network::room
-./scripts/with-env cargo test --locked -p engine --lib network::relevancy
-./scripts/with-env cargo test --locked -p engine --lib network::codec
-./scripts/with-env cargo test --locked -p engine --lib network::shard
-./scripts/with-env cargo test --locked -p engine --lib network::hotpatch
-./scripts/with-env cargo test --locked -p engine --lib network::services
-./scripts/with-env cargo test --locked -p engine --lib network::journal
-./scripts/with-env cargo test --locked -p engine --lib network::standby
-./scripts/with-env cargo test --locked -p engine --lib network::datagram
-./scripts/with-env cargo test --locked -p engine --lib network::ws
-./scripts/with-env cargo test --locked -p engine --lib network::lobby
-./scripts/with-env cargo test --locked -p engine --lib network::dedicated
+./scripts/with-env cargo test --locked -p pe-network --lib room
+./scripts/with-env cargo test --locked -p pe-network --lib relevancy
+./scripts/with-env cargo test --locked -p pe-network --lib codec
+./scripts/with-env cargo test --locked -p pe-network --lib shard
+./scripts/with-env cargo test --locked -p pe-network --lib hotpatch
+./scripts/with-env cargo test --locked -p pe-network --lib services
+./scripts/with-env cargo test --locked -p pe-network --lib journal
+./scripts/with-env cargo test --locked -p pe-network --lib standby
+./scripts/with-env cargo test --locked -p pe-network --lib datagram
+./scripts/with-env cargo test --locked -p pe-network --lib ws
+./scripts/with-env cargo test --locked -p pe-network --lib lobby
+./scripts/with-env cargo test --locked -p pe-network --lib dedicated
 ./scripts/with-env node tests/unit/network-prediction-sharding.test.mjs
 ```
 
-`network::ws` opens real WebTransport sessions against the listener from a Rust client. `network::lobby` checks the unattended clock and close rules, and `network::dedicated` the options of `pe host` and its room file.
+`ws` opens real WebTransport sessions against the listener from a Rust client. `lobby` checks the unattended clock and close rules, and `dedicated` the options of `pe host` and its room file.
 
 The end-to-end suite starts real engine processes to exercise server-projected replication, redaction, parent-before-child ordering, `0xB1` binary deltas, multi-room `pe host` routing and `SIGTERM` drain, live failover datagram rebind, and networked 3D spatial audio worklet + occlusion wiring:
 

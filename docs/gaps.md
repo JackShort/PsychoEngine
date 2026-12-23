@@ -179,7 +179,6 @@ What a solution needs, read from the code and not tried:
 
 ## Live changes
 
-- **No command schedules a hot patch.** *Owner: Claude (gaps-work), in progress.* [Network rooms](network-rooms.md) describe `network.hotpatch`, and `Room::apply` in `plugins/network/src/room.rs` handles it with its rollback, but `author.rs` there registers no such command. Only tests reach it. *Small.*
 - **Counts of a removed trigger.** *Owner: Claude (gaps-work), in progress.* When a live edit removes a trigger and undo brings it back, its count starts at zero again (`carried` in `crates/world/src/params.rs`). A removed parameter does get its value back. Read in the code. *Small, optional.*
 
 ## Documentation

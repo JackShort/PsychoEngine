@@ -113,6 +113,22 @@ const NETWORK_SPECS: &[CommandSpec] = &[
         summary: "Reconnect during grace, with a fresh baseline, a new invitation generation and no duplicate acknowledged input.",
     },
     CommandSpec {
+        name: "network.hotpatch",
+        grant: "execute",
+        effect: "network",
+        signature: "network patch:object delayTicks?:integer version?:integer requestKey",
+        result: "network hotpatch:object",
+        summary: "Schedule a live patch of the script, tuning or tables of a running room without disconnecting anyone. The patch has a patchId and any of scriptSource or scriptBytecodeB64, tuning and tables. It applies delayTicks after the command, or at the patch's own applyTick. An invalid patch changes nothing.",
+    },
+    CommandSpec {
+        name: "network.hotpatch.rollback",
+        grant: "execute",
+        effect: "network",
+        signature: "network patchId reason? version?:integer requestKey",
+        result: "network hotpatch:object",
+        summary: "Cancel a scheduled hot patch before its tick and tell the players. A patch that has applied stays.",
+    },
+    CommandSpec {
         name: "network.inspect",
         grant: "execute",
         effect: "read",
@@ -266,10 +282,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn network_plugin_exposes_all_25_commands_with_valid_metadata() {
+    fn network_plugin_exposes_all_27_commands_with_valid_metadata() {
         assert_eq!(NetworkPlugin.id(), "network");
         let defs = command_defs();
-        assert_eq!(defs.len(), 25);
+        assert_eq!(defs.len(), 27);
 
         let mut names = BTreeSet::new();
         let mut mcp_names = BTreeSet::new();
@@ -299,7 +315,7 @@ mod tests {
             NetworkPlugin
                 .register_commands(&mut reg)
                 .expect("NetworkPlugin commands should register cleanly");
-            assert_eq!(reg.len(), 25);
+            assert_eq!(reg.len(), 27);
         } else {
             assert_eq!(static_net.len(), defs.len());
             for (builtin, def) in static_net.iter().zip(defs.iter()) {
