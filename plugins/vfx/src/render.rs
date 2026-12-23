@@ -778,14 +778,15 @@ impl RenderPlugin for VfxPlugin {
         let receiver_wgsl = shaders::draw_source(shaders::RECEIVER);
         let trail_wgsl = shaders::draw_source(shaders::TRAIL);
 
+        // Depth is reversed: nearer is greater.
         let light_pipe = make_render_pipeline(device, "vfx_light", gpu, &light_bgl, &light_wgsl, BlendKind::Add, false, wgpu::CompareFunction::Always);
-        let mesh_pipe = make_render_pipeline(device, "vfx_mesh", gpu, &mesh_bgl, &mesh_wgsl, BlendKind::Replace, true, wgpu::CompareFunction::LessEqual);
-        let veil_pipe = make_render_pipeline(device, "vfx_veil", gpu, &veil_bgl, &veil_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::LessEqual);
-        let sprite_pipe = make_render_pipeline(device, "vfx_sprite", gpu, &sheets_bgl, &sheets_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::LessEqual);
-        let glow_pipe = make_render_pipeline(device, "vfx_glow", gpu, &sheets_bgl, &sheets_wgsl, BlendKind::Add, false, wgpu::CompareFunction::LessEqual);
-        let receiver_pipe = make_render_pipeline(device, "vfx_receiver", gpu, &receiver_bgl, &receiver_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::LessEqual);
-        let trail_pipe = make_render_pipeline(device, "vfx_trail", gpu, &trail_bgl, &trail_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::LessEqual);
-        let radiant_pipe = make_render_pipeline(device, "vfx_radiant", gpu, &trail_bgl, &trail_wgsl, BlendKind::Add, false, wgpu::CompareFunction::LessEqual);
+        let mesh_pipe = make_render_pipeline(device, "vfx_mesh", gpu, &mesh_bgl, &mesh_wgsl, BlendKind::Replace, true, wgpu::CompareFunction::GreaterEqual);
+        let veil_pipe = make_render_pipeline(device, "vfx_veil", gpu, &veil_bgl, &veil_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::GreaterEqual);
+        let sprite_pipe = make_render_pipeline(device, "vfx_sprite", gpu, &sheets_bgl, &sheets_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::GreaterEqual);
+        let glow_pipe = make_render_pipeline(device, "vfx_glow", gpu, &sheets_bgl, &sheets_wgsl, BlendKind::Add, false, wgpu::CompareFunction::GreaterEqual);
+        let receiver_pipe = make_render_pipeline(device, "vfx_receiver", gpu, &receiver_bgl, &receiver_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::GreaterEqual);
+        let trail_pipe = make_render_pipeline(device, "vfx_trail", gpu, &trail_bgl, &trail_wgsl, BlendKind::Alpha, false, wgpu::CompareFunction::GreaterEqual);
+        let radiant_pipe = make_render_pipeline(device, "vfx_radiant", gpu, &trail_bgl, &trail_wgsl, BlendKind::Add, false, wgpu::CompareFunction::GreaterEqual);
 
         // Static bind groups
         let generate_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1306,7 +1307,11 @@ impl RenderPluginInstance for VfxRenderInstance {
                         rpass.set_bind_group(0, ctx.frame_bind_group, &[]);
                         rpass.set_bind_group(1, &self.sheets_alpha_bg, &[]);
                     }
-                    rpass.draw(0..6, 0..(slots * 3));
+                    // The shader reads the layer from the instance: each layer owns SLOTS instances.
+                    for layer in 0..3 {
+                        let first = layer * SLOTS as u32;
+                        rpass.draw(0..6, first..first + slots);
+                    }
 
                     // 5. Additive glow sprites
                     rpass.set_pipeline(&self.glow_pipe);

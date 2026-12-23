@@ -1,9 +1,9 @@
 //! Topic responses stay short enough for a single tool call. The runtime
-//! signatures are derived from the guest and the examples are tested PS.
+//! signatures come from the plugin manifest. A test runs every example.
 use super::*;
 
 const TOPICS:&[&str]=&["overview","quickstart","asset","emitters","contacts","motion",
-    "modules","birth","impact","presentation","grid","visibility","graphics","decals","runtime","quality","sheet","comparison","resources","workflow"];
+    "modules","birth","impact","presentation","grid","graphics","decals","runtime","quality","sheet","comparison","resources","workflow"];
 fn program(source:&str)->Value {
     json!({"language":"psychoscript","operation":"script.run","source":source})
 }
@@ -16,7 +16,6 @@ pub fn describe(a:&Value)->Check<Value>{
         "quickstart"=>program(concat!(include_str!("../../examples/lib/effect.psy"),"\n",
             include_str!("../../examples/quickstart.psy"))),
         "sheet"=>program(include_str!("../../examples/sweep.psy")),
-        "visibility"=>program(include_str!("../../examples/visibility.psy")),
         "birth"=>program(include_str!("../../examples/rosette.psy")),
         "impact"=>program(include_str!("../../examples/impact.psy")),
         "grid"=>program(include_str!("../../examples/grid.psy")),
@@ -24,12 +23,12 @@ pub fn describe(a:&Value)->Check<Value>{
         "comparison"=>program(include_str!("../../examples/compare.psy")),
         "resources"=>program(include_str!("../../examples/field.psy")),
         "workflow"=>json!({
-            "stages":["plugin.package.inspect","plugin.package.install","plugin.tools","plugin.cook","render.sweep","plugin.apply","scene.patch","build.create","export.web"],
-            "authoring":"Use (await studio().plugin('vfx')).methods in script.run. The release, session and revision are filled from the current session.",
-            "files":"[{id,asset|artifact|document,sha256?}]. Use query asset.inspect {id,verify:true} for the packed file SHA-256.",
-            "apply":"Supply base,id:'vfx',document,invocation,source,config and requestKey. Use expected on replacement. Use buffers for emitted GPU products.",
-            "readOnly":"The cooker never commits an edit. Use plugin.documents {document} to read editable values. Bind a private preview with render.sweep.",
-            "gameplay":"Set play.sdk.version=1. Use f.extension('vfx').methods in the game script. Check command results next tick.",
+            "stages":["vfx.create","vfx.report","vfx.sheet","render.sweep","vfx.configure","scene.patch","build.create"],
+            "authoring":"Every tool is a command, such as call('vfx.report',{preset:'waterfall'}). Only vfx.configure and vfx.clear change the project.",
+            "files":"Pass files as {source:{json}}, or {base64} or {text} for other data. A result lists its files in products as {id,mime,sha256} with json or base64.",
+            "apply":"vfx.configure {base,value:{preset}} or {base,value:{effect}} puts an effect into the project. effect is the json of the product source.",
+            "private":"To look at an effect without keeping it, commit it, pass that revision to render.sweep and undo the commits with revision.revert. Describe topic sheet does this.",
+            "gameplay":"Use f.plugin('vfx').methods in the game script. Check command results in f.results next tick.",
             "isolated":program(include_str!("../../examples/repair.psy")),
             "input":{"path":"emitters/spray/capacity","good":384,"bad":64,"rule":"capacity.exhausted","metric":"/emitters/spray/dropped"}
         }),
@@ -116,14 +115,14 @@ pub fn describe(a:&Value)->Check<Value>{
         }),
         "modules"=>json!({
             "stage":"particleUpdate","stages":["particleSpawn","particleEvent","particleUpdate"],
-            "event":{"example":"Run the impact topic via script.run. Pass result.visibility to the visibility topic.",
+            "event":{"example":"Run the impact topic via script.run. Pass result.settings to the sheet topic.",
                 "declaration":"Use stage particleEvent on a spawn.eventOnly emitter with incoming events. Manual burst is rejected. Runs once per accepted child with the shared spawn credits.",
                 "fields":"p.eventPosition, eventVelocity, eventNormal are world vec3s. eventNormal is zero except for contacts. eventTint is the queued parent RGBA. Use p.birthRandom as for particleSpawn.",
                 "indices":"p.eventIndex is the original zero-based sibling, eventCount is the requested group size. p.id is the child birth ordinal. eventParent is the parent particle ID. eventTick and eventOrdinal give the low 24 bits of emittedTick and group ordinal.",
                 "eventKind":["firstContact","contact","death","birth","module"],
                 "inspect":"previewBirth({effect,expected,emitter,event,eventIndex,ordinal,seed,params}) accepts a queuedEvent result or report.measurement.events.samples entry. Supply the source digest and the child ordinal, never event.ordinal."},
-            "backend":"Fixed-tick simulation guest, native authoring reference, optional generated WGSL",
-            "spawn":{"example":"Run the birth topic source via script.run. Pass result.visibility to the visibility topic.",
+            "backend":"Fixed-tick simulation on the CPU, optional generated WGSL",
+            "spawn":{"example":"Run the birth topic source via script.run. Pass result.settings to the sheet topic.",
                 "declaration":"Use stage particleSpawn. Put ordered {id,module} entries in emitter.spawn.modules. Spawn and update allow 16 combined calls.",
                 "fields":"Read p.birthRandom as four values in [0,1), keyed by instance seed, emitter, birth ordinal and local step ID.",
                 "limits":"1024 shared credits per tick. Each birth costs 8 per call plus VIR1 instructions. Inspect spawnPrograms and birthLimited.",
@@ -138,22 +137,21 @@ pub fn describe(a:&Value)->Check<Value>{
             "example":{"version":1,"stage":"presentation","id":"pulse","inputs":{"amount":0.2},
                 "source":"function pulse(p,inputs,dt){return {size:p.size*(1+inputs.amount*sin(p.age*6))}}",
                 "writes":["size"]},
-            "execution":"WebGPU particle pass from the current committed display row. Repeated views never integrate twice. Guest queries, events, replay and native lights use simulation values.",
+            "execution":"WebGPU particle pass from the current committed display row. Repeated views never integrate twice. Queries, events, replay and native lights use simulation values.",
             "grid":"Optional presentation.grid produces an 8×8 vec4 field per active instance, sampled as p.field. Use describe topic grid for an executable example. Only presentation changes.",
             "limits":{"instructions":24,"programsPerEmitter":1,"parameterSlots":16,"displayBytesPerInstance":272,
                 "writes":["size","tint","position","rotation","velocity"]},
             "inputs":"Use literal values or {param:name}. No tables, custom attributes, life writes, native lamp emitters or direct shader text.",
             "comfort":"Reduced flash bypasses display programs. Alpha never exceeds the incoming value.",
-            "apply":"Pass buffers.looks from files.presentation.id along with every other graphics product on plugin.apply. Use the same invocation for all products.",
-            "inspect":"Use previewDisplay with effect, emitter ID, particle and optional evaluated params. This is a CPU reference. Measure particles and endpoints on the GPU.",
-            "exampleFiles":["examples/display.psy","examples/display.game.psy"]
+            "apply":"The renderer takes the program from the configured effect.",
+            "inspect":"Use previewDisplay with effect, emitter ID, particle and optional evaluated params. This is a CPU reference. Look at the picture for the result on the GPU."
         }),
         "runtime"=>{
             let manifest:Value=serde_json::from_str(include_str!("../manifest.json")).map_err(|e|e.to_string())?;
-            json!({"methods":manifest["simulation"]["methods"],"grants":manifest["capabilities"],
+            json!({"methods":manifest["simulation"]["methods"],
                 "explain":{"version":1,"input":"Use the same observation as profile. Omit observation for a reference simulation.",
                     "evidence":"Read diagnostics and explanation together. Findings distinguish tick values, cumulative counters and frame measurements. Center tests cannot establish pixel coverage.",
-                    "pin":"Optional expectedInputDigest compares with the renderer inputDigest. Check against the active plugin.documents compiled value."},
+                    "pin":"Optional expectedInputDigest compares with the renderer inputDigest."},
                 "inputChange":{"method":manifest["simulation"]["onInputChange"],
                     "scope":"Host input changes only. Validate all active instances, restart schedules, clear particles and child events, cancel pending bursts.",
                     "parameters":"Counted per retained instance. New and bound controls start at defaults. Removing smoothing snaps to the target.",
@@ -167,25 +165,21 @@ pub fn describe(a:&Value)->Check<Value>{
             "renderers":["sprite","mesh","ribbon","decal","light","distortion"],
             "decal":{"example":{"type":"decal","materialFilter":{"version":1,"mode":"allow","ids":[2,7]}},
                 "materialFilter":{"version":1,"mode":["allow","deny"],"ids":"1 to 8 unique positive u32 values, sorted on compile. Omit materialFilter to keep all receivers."},
-                "host":"VFX 0.11 requires gpu.productVariant.v1 and @materialIds on a matching CLI and WebGPU player. Check plugin.inspect before upgrading.",
-                "input":"@materialIds via gpu.scene. Match materialIds integer samples at the covered opaque pixel. Zero is sky and cannot receive a mark. IDs are surface kind plus one, not object tags or asset slots.",
+                "input":"Match the materialIds samples at the covered opaque pixel. Zero is sky and cannot receive a mark. IDs are surface kind plus one, not object tags or asset slots.",
                 "pick":"Request materialIds with view.diagnose. Give buffers.context.materialIds as artifact and [[x,y]] as points to view.buffer. Read rows[0].values.kindPlusOne at the opaque pixel.",
-                "scope":"Only that emitter's projected decal layer. Alpha, slope, plane and lifetime gates remain in force. Visibility spriteHits and spriteRaw use the same rule.",
-                "cost":{"sharedBytesPerInternalPixel":4,"absentBytesPerInternalPixel":0,"reservedBytes":576,
-                    "scope":"The table is always reserved. The image is shared. Other consumers or mutable inputs can retain it."},
-                "variant":"Any filter emits surfaces, even on a dormant emitter. Without it the host can use sheets for sprite, spriteHits and spriteRaw. Compare budget.graph.selection.bound with diagnostics.graph.productVariant.mode when observed. Check plugin.materialIds in renderer allocations for shared residency.",
+                "scope":"Only that emitter's projected decal layer. Alpha, slope, plane and lifetime gates remain in force.",
                 "inspection":"inspect includes the policy table for filtered plans. For a plain plan set surfaces:true. profile checks frame, tick, markers and IDs. Counters count candidates, not receiving pixels.",
                 "program":"describe topic decals"},
             "light":{"transport":["screen","native"],"default":"screen",
                 "example":{"type":"light","transport":"native","lumens":1200,"radius":4,"priority":20,"scattering":0.2},
                 "native":"Required lumens 0..200000, radius 0.1..100 metres. Optional u32 priority and scattering 0..4 default to zero. Particle alpha scales flux, linear RGB clamps to 0..1.",
-                "admission":"16 lamps per package, priority descending then particle ID ascending. No screen light on suppression. Query lightStats for submitted and suppressed counts. World and film lights take precedence at the host."},
+                "admission":"16 lamps per project, priority descending then particle ID ascending. No screen light on suppression. Query lightStats for submitted and suppressed counts. World and film lights take precedence at the host."},
             "appearance":["generic","water","flame","leaf","mist","flipbook"],
             "align":["camera","velocity","axis"],"blend":["alpha","add"],
             "geometry":"graphics.geometry takes fine and optional coarse nonindexed triangle positions, 3..768 vertices each. material is linear RGB plus roughness. Models require provenance, file and sha256.",
             "sheet":"graphics.sheet takes file, sha256, tileWidth, tileHeight, rows, columns, padding, frames, fps, loop, colorSpace and interpolate. The pixel budget is 262144 including padding.",
             "mask":"Optional sheet.mask takes a matching file, sha256, channel (red, green, blue or alpha) and invert flag. Existing alpha multiplies coverage.",
-            "bindings":"Set buffers on plugin.apply to the output IDs, keyed by forms for geometry, atlas for sheet, looks for presentation and surfaces for decal policies. Use the same invocation for every product.",
+            "drawn":"The renderer draws display programs, decal filters and the built-in particle shapes. It does not draw graphics.geometry or graphics.sheet yet: check them here, use the built-in shapes in the game.",
             "projection":projection()
         }),
         "quality"=>json!({

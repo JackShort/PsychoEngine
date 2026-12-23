@@ -1,28 +1,23 @@
-// Create one deliberate fault, diagnose it, restore the field and check the
-// repair against measured thresholds. All tools return private artifacts.
-const vfx=(await studio().plugin("vfx")).methods
-const {path,bad,good,rule,metric}=ctx.input
+// Creates one fault on purpose, finds it, repairs it and checks the repair against measured limits.
+// The project does not change. Every tool returns its results.
+const {path,bad,good,rule,metric}={path:"emitters/spray/capacity",good:384,bad:64,
+    rule:"capacity.exhausted",metric:"/emitters/spray/dropped",...ctx.input}
 const conditions={seconds:3,params:{flow:2},distancesM:[3,12,40]}
-const before=await vfx.baseline({preset:"waterfall",...conditions})
-function from(plan,id="source",output="source"){
-    return {id,artifact:plan.files[output].id}
-}
-const broken=await vfx.patch({
-    expected:before.report.digest,changes:[{path,expected:good,value:bad}]
-},[from(before)])
-const evidence=await vfx.explain(conditions,[from(broken)])
+const before=await call("vfx.baseline",{preset:"waterfall",...conditions})
+const file=(plan,id="source")=>({json:plan.products.find(p=>p.id===id).json})
+const broken=await call("vfx.patch",{expected:before.report.digest,files:{source:file(before)},
+    changes:[{path,expected:good,value:bad}]})
+const evidence=await call("vfx.explain",{...conditions,files:{source:file(broken)}})
 const observed=evidence.report.measurement.causes.find(v=>v.rule===rule&&v.path===path.split("/").join("."))
 if(!observed)throw Error("No evidence for "+rule+" at "+path)
-const fixed=await vfx.patch({
-    expected:broken.report.digest,changes:[{path,value:good,expected:bad}]
-},[from(broken)])
-const diff=await vfx.diff({},[from(broken,"before"),from(fixed)])
+const fixed=await call("vfx.patch",{expected:broken.report.digest,files:{source:file(broken)},
+    changes:[{path,value:good,expected:bad}]})
+const diff=await call("vfx.diff",{files:{before:file(broken),source:file(fixed)}})
 const thresholds=[{path:metric,maxDelta:0}]
-const baseline=from(before,"baseline","baseline")
-const pre=await vfx.check({...conditions,thresholds},[from(broken),baseline])
-const post=await vfx.check({...conditions,thresholds},[from(fixed),baseline])
+const baseline=file(before,"baseline")
+const pre=await call("vfx.check",{...conditions,thresholds,files:{source:file(broken),baseline}})
+const post=await call("vfx.check",{...conditions,thresholds,files:{source:file(fixed),baseline}})
 if(pre.report.comparison.pass||!post.report.comparison.pass)throw Error("Expected failure then recovery")
 if(fixed.report.digest!==before.report.digest)throw Error("Source digest did not recover")
 return {revision:ctx.revision,digest:before.report.digest,problem:broken.report.digest,
-        observed,changes:diff.report.changes,before:pre.report.comparison,after:post.report.comparison,
-        reports:[before,evidence,pre,post].map(x=>({invocation:x.invocation.id,cost:x.cost}))}
+        observed,changes:diff.report.changes,before:pre.report.comparison,after:post.report.comparison}

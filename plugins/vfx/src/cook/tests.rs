@@ -17,6 +17,24 @@ fn run(method:&str,args:Value)->Check<Value>{execute(method,&args,&Files::new())
 #[cfg(test)]
 #[path="../modules/contract.rs"]
 mod contract;
+// A script sorts nothing and writes 1 for 1.0, so neither may change what a document is.
+#[test]fn documents_survive_a_script(){
+    fn scripted(v:&Value)->Value{match v{
+        Value::Object(m)=>m.iter().rev().map(|(k,v)|(k.clone(),scripted(v))).collect::<serde_json::Map<_,_>>().into(),
+        Value::Array(a)=>a.iter().map(scripted).collect(),
+        Value::Number(n) if n.as_f64().unwrap().fract()==0.=>json!(n.as_f64().unwrap() as i64),
+        _=>v.clone()}}
+    let args=json!({"preset":"waterfall","seconds":3,"params":{"flow":2}});
+    let (report,products)=execute("baseline",&args,&Files::new()).unwrap();
+    let saved:Vec<_>=["source","baseline"].iter().map(|id|{
+        let doc=serde_json::from_slice(&products.iter().find(|p|p.id==*id).unwrap().data).unwrap();
+        (id.to_string(),serde_json::to_vec(&scripted(&doc)).unwrap())}).collect();
+    let files:Files=saved.into_iter().collect();
+    let args=json!({"seconds":3,"params":{"flow":2},"thresholds":[{"path":"/emitters/spray/dropped","maxDelta":0}]});
+    let (again,_)=execute("check",&args,&files).unwrap();
+    assert_eq!(again["digest"],report["digest"]);
+    assert_eq!(again["comparison"]["pass"],true);
+}
 #[test]fn editable_presets(){
     for label in assets::describe()["presets"].as_array().unwrap(){
         let report=run("report",json!({"preset":label,"seconds":1.1})).unwrap_or_else(|e|panic!("{label}: {e}"));

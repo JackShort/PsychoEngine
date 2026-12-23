@@ -1,14 +1,14 @@
-// A named vector field from a separate pinned resource and a local curve.
-// The private release artifact below embeds both. No paths are read at runtime.
-const {methods:fx}=await studio().plugin("vfx")
+// A vector field and a curve as files of their own. vfx.publish packs the effect with both of them into
+// one asset, which then needs no other file.
+const product=(plan,id)=>plan.products.find(p=>p.id===id).json
 const air={type:"vectorField",data:{
    origin:[-1,0,-1],dimensions:[2,2,2],spacing:2,values:[
      [0,2,-2],[2,4,0],[-1,3,-1],[3,2,1],
      [-2,3,0],[0,2,2],[-3,2,-1],[1,3,3]
    ]}}
 const drag={type:"curve",data:{keys:[[0,0.1],[0.45,0.6],[1,2.4]]}}
-const gust=await fx.resource({resource:air})
-const pull=await fx.resource({target:"dragOverLife",resource:drag})
+const gust=await call("vfx.resource",{resource:air})
+const pull=await call("vfx.resource",{target:"dragOverLife",resource:drag})
 const link=(resource,id,more={})=>({...resource.report.dependency,id,file:id,...more})
 const effect={
     schema:1,id:"cinders",quality:"fixed",seed:107,seedPolicy:"fixed",
@@ -33,12 +33,13 @@ const effect={
       ],render:[{type:"sprite",emissive:true,blend:"add",soft:true}]
     }]
 }
-const required=[{id:"pull",artifact:pull.files.resource.id}]
-const files=[...required,{id:"air",artifact:gust.files.resource.id}]
-const release=await fx.publish({effect},files)
-const full=await fx.report({seconds:2},[{id:"source",artifact:release.files.asset.id}])
-const backup=await fx.report({effect,seconds:2},required)
+const required={pull:{json:product(pull,"resource")}}
+const files={...required,air:{json:product(gust,"resource")}}
+const asset=product(await call("vfx.publish",{effect,files}),"asset")
+const full=await call("vfx.report",{seconds:2,files:{source:{json:asset}}})
+// Without the optional field the effect uses its fallback.
+const backup=await call("vfx.report",{effect,seconds:2,files:required})
 return {
-    effect,definitions:{air,pull:drag},files,asset:release.files.asset,full:full.report,backup:backup.report,
+    effect,definitions:{air,pull:drag},files,asset,full:full.report,backup:backup.report,
     field:gust.report,drag:pull.report,revision:ctx.revision
 }

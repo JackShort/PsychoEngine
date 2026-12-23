@@ -91,8 +91,33 @@ pub(crate) fn projection() -> Value {
     serde_json::from_str(include_str!("../graph.json")).expect("versioned VFX graph")
 }
 
+/// The same data in one form. A document that went through a script may come back with its fields in another
+/// order and with 1 in place of 1.0.
+pub(crate) fn canonical(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<_, _> = map.iter().collect();
+            sorted
+                .into_iter()
+                .map(|(k, v)| (k.clone(), canonical(v)))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }
+        Value::Array(list) => list.iter().map(canonical).collect(),
+        Value::Number(n) if n.is_f64() => {
+            let x = n.as_f64().unwrap();
+            if x.fract() == 0.0 && x.abs() < 9e15 {
+                json!(x as i64)
+            } else {
+                v.clone()
+            }
+        }
+        _ => v.clone(),
+    }
+}
+
 pub(crate) fn digest(v: &Value) -> String {
-    crate::sha256::hex(&serde_json::to_vec(v).unwrap())
+    crate::sha256::hex(&serde_json::to_vec(&canonical(v)).unwrap())
 }
 
 pub(crate) fn key(s: &str) -> u32 {

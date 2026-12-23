@@ -136,13 +136,13 @@ fn walk(path:&str,a:&Value,b:&Value,out:&mut Vec<Value>){
 pub fn diff(doc:&Value,files:&Files)->Check<Value>{
     let mut out=vec![];
     let prev=read(files,"before")?;
-    walk("",&prev,doc,&mut out);
+    walk("",&canonical(&prev),&canonical(doc),&mut out);
     Ok(json!({"from":digest(&prev),"to":digest(doc),"entries":out,"limit":256,"possiblyTruncated":out.len()==256}))
 }
 pub fn check(report:&Value,a:&Value,files:&Files)->Check<Value>{
     let prev=read(files,"baseline")?;
     let x=&prev["measurement"];let y=&report["measurement"];
-    if prev["schema"]!=report["schema"]||prev["id"]!=report["id"]||x["conditions"]!=y["conditions"]{
+    if prev["schema"]!=report["schema"]||prev["id"]!=report["id"]||canonical(&x["conditions"])!=canonical(&y["conditions"]){
         return Err("incompatible effect, clock, backend or measurement conditions".into())
     }
     let mut tests=vec![];
