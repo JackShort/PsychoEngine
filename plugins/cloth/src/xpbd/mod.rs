@@ -1076,8 +1076,11 @@ impl HairStrandGroomSim {
     }
 }
 
-/// One workgroup solves a cloth of up to so many triangles faster than a dispatch for every batch,
-/// even when it is the only one. On an Apple GPU the two take the same time at about 4,000.
+/// Cloths of up to so many triangles share a dispatch, with a workgroup for each. Larger ones have
+/// a dispatch for every batch. On an Apple GPU the two take the same time for one cloth at about
+/// 4,000. On an NVIDIA GPU (RTX 4090 Laptop) that is at about 1,600 on Direct3D 12 and lower on
+/// Vulkan, but eight together still gain at 6,400 on both, and each saves 1 to 2 ms of processor
+/// time.
 const SMALL_CLOTH_TRIANGLES: usize = 3200;
 
 /// Real WebGPU compute runner executing `shaders/sim_xpbd.wgsl` for interactive
