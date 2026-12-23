@@ -307,8 +307,25 @@ pub fn valley_instanced(project:&world::Project,compact:bool,models:&mut [crate:
        if !inside{tile(t,&*water,&mut g,x as f32*32.,z as f32*32.,32.,21,BACKDROP,&mut d,1000)}
        if t.legacy()&&!((-1..1).contains(&x)&&(-1..1).contains(&z)){forest(&mut g,x as f32*32.,z as f32*32.,32.,&mut d,1003,env.vegetation,models)}
     }}
-    if t.legacy(){outcrops(models,&mut d);mountains(&mut g,&mut d);}g
+    if t.legacy(){outcrops(models,&mut d);mountains(&mut g,&mut d);}
+    // Bodies stand on the ground wherever they go, so it is drawn far past the
+    // sheet: rings of tiles, each ring twice as wide as the last and twice as
+    // coarse. Around a sea the ground ends where the water takes over.
+    else if t.water==world::Water::Dry{
+        let steps=if t.form==world::Landform::Flat{4}else{16};
+        for ring in 0..RINGS{
+            let w=SHEET*(1<<ring)as f32;
+            for z in -2i32..2{for x in -2i32..2{
+                if !((-1..1).contains(&x)&&(-1..1).contains(&z)){tile(t,&*water,&mut g,x as f32*w,z as f32*w,w,steps,BACKDROP,&mut d,1000)}
+            }}
+        }
+    }
+    g
 }
+/// Half the width in metres of the sheet around the origin, and the rings of
+/// coarser ground around it. Each ring doubles the width.
+const SHEET:f32=128.;
+const RINGS:u32=4;
 #[cfg(test)]
 mod tests{
  use super::*;
@@ -334,6 +351,30 @@ mod tests{
         if class==54{assert!((tip_width-base_width).abs()<1e-6)}
         else{assert!(base_width<tip_width)}
     }
+ }
+ /// A car that leaves the sheet used to drive over nothing.
+ #[test]fn dry_ground_goes_on_past_the_sheet(){
+    let mut p=world::fixtures::example();
+    let mut ground=|form,water|{
+        p.game.terrain=Some(world::Terrain{form,water,..Default::default()});
+        let g=valley(&p,false);
+        let reach=g.mesh.verts.iter().map(|v|v.pos[0].abs().max(v.pos[2].abs())).fold(0.,f32::max);
+        // The share of the wide square that is covered, seen from above.
+        let area=g.mesh.indices.chunks_exact(3).map(|t|{
+            let [a,b,c]=[0,1,2].map(|k|Vec3::from(g.mesh.verts[t[k]as usize].pos));
+            (b-a).cross(c-a).y.abs()*0.5
+        }).sum::<f32>();
+        (reach,area/(4.*reach*reach),g.mesh.verts.len())
+    };
+    let end=SHEET*(1<<RINGS)as f32;
+    for form in [world::Landform::Flat,world::Landform::Hills]{
+        let (reach,covered,_)=ground(form,world::Water::Dry);
+        assert_eq!(reach,end);
+        assert!((0.99..1.05).contains(&covered),"{form:?} covers {covered}");
+    }
+    let (flat,sea)=(ground(world::Landform::Flat,world::Water::Dry).2,ground(world::Landform::Flat,world::Water::Sea));
+    assert_eq!(sea.0,SHEET);
+    assert!(flat-sea.2<2600,"{} vertices of far ground",flat-sea.2);
  }
  #[test]fn terrain(){
     let p=world::fixtures::example();

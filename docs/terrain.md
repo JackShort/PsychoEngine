@@ -2,7 +2,7 @@
 
 `terrain.landscape` turns the ground of a level into one square lattice of heights, up to 4,096 cells and 16 km on a side, with painted layers and holes. Everything that reads the ground reads the same lattice: drawing, shadows, bounce light, collision, scene queries, navigation and scattering. A level without `landscape` keeps the ground it had before.
 
-Use it when a player can see or walk farther than about 100 m. For a small stage the plain [`terrain.configure`](../README.md) forms are enough.
+Use it when a player can see or walk farther than about 100 m. For a small stage the plain [`terrain.configure`](../README.md) forms are enough. They are detailed out to 128 m from the origin. Past that, dry ground goes on in coarser tiles to 2,048 m, without plants, and hills there are too coarse to match what bodies stand on. Ground beside a sea ends at 128 m.
 
 ## Author one
 
