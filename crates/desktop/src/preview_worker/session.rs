@@ -32,7 +32,7 @@ const VIRTUAL_SETTLE_LIMIT: u32 = 256;
 const PAGE_SETTLE_LIMIT: u32 = 512;
 
 /// Longest wait for the cells of a streamed world in one view.
-const CELL_SETTLE_LIMIT: Duration = Duration::from_secs(60);
+pub(super) const CELL_SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Draws without a new page or another error scale after which a view has what
 /// it can get. The renderer keeps a page for 8 frames after its last use and

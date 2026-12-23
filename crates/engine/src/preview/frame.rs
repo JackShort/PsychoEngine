@@ -188,6 +188,7 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             "warm",
             "loaded",
             "reloaded",
+            "streamedCells",
         ] {
             if let Some(v) = r.get(field)
                 && !v.is_null()

@@ -394,6 +394,10 @@ pub(super) fn summary(out: &Value, summary: &mut Value) {
     if let Some(rows) = out["occluders"].as_array() {
         summary["occluders"] = json!(rows.iter().take(16).collect::<Vec<_>>())
     }
+    // As a picture without passes tells it: one entry for each view.
+    if out["sampling"]["streamedCells"].is_object() {
+        summary["streamedCells"] = json!([out["sampling"]["streamedCells"]]);
+    }
     if out["continuity"]["summary"].is_object() {
         summary["rosterSummary"] = out["continuity"]["summary"].clone();
     }
