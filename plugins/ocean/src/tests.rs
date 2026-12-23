@@ -459,6 +459,22 @@ fn shoreline_static_navigation_and_authored_samples_agree() {
 }
 
 #[test]
+fn a_lake_below_a_hole_answers_queries() {
+    let terrain: Terrain = serde_json::from_value(json!({
+        "form": "flat", "elevation": 3, "water": "dry",
+        "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
+    }))
+    .unwrap();
+    let cfg = parse_ocean_config(json!({"bodies":[
+        {"id":"pool","kind":"lake","height":0,"center":[0,0],"radius":[30,30]}]}));
+    let water = CompiledHydrology::from_physics(&cfg.bodies, &cfg.dry, 0.0, None);
+    let pool = water.sample(&terrain, [0., -1., 0.], 0.).expect("water below the hole");
+    close(pool.depth, 1.);
+    assert!(pool.submerged && pool.water_depth.is_none());
+    assert!(water.sample(&terrain, [20., -1., 0.], 0.).is_none(), "soil");
+}
+
+#[test]
 fn gpu_agreement_fixture() {
     let t = void_terrain();
     let moving = parse_ocean_config(json!({

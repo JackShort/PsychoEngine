@@ -468,6 +468,10 @@ fn sweep(start: DVec3, end: DVec3, a: Box3, b: Box3, radius: f64) -> Sweep {
 fn terrain(a: DVec3, b: DVec3, radius: f64, terrain: &world::Terrain) -> Sweep {
     let distance = |t: f64| {
         let p = a.lerp(b, t);
+        // Nothing is near where the ground is missing.
+        if terrain.hole(p.x as f32, p.z as f32) {
+            return f64::INFINITY;
+        }
         p.y - terrain.height(p.x as f32, p.z as f32) as f64 - radius
     };
     let steps = (a.distance(b) * 8.).ceil().clamp(1., 4096.) as u32;
@@ -537,7 +541,8 @@ impl Plane {
         for x in [-1., 0., 1.] {
             for y in [-1., 0., 1.] {
                 let p = self.center + self.right * x + self.up * y;
-                if p.y <= terrain.height(p.x as f32, p.z as f32) as f64 {
+                let (u, v) = (p.x as f32, p.z as f32);
+                if p.y <= terrain.height(u, v) as f64 && !terrain.hole(u, v) {
                     return true;
                 }
             }
@@ -549,6 +554,25 @@ impl Plane {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sunken() -> world::Terrain {
+        serde_json::from_value(json!({"form":"flat","elevation":3,
+            "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
+        .unwrap()
+    }
+    #[test]
+    fn a_camera_below_a_hole_is_not_buried() {
+        let ground = sunken();
+        // Inside the room, then up through the hole and out over the ground.
+        for (a, b) in [([-2., -1., 0.], [2., -1., 0.]), ([0., -1., 0.], [9., 14., 0.])] {
+            let s = terrain(a.into(), b.into(), 0.25, &ground);
+            assert!(s.contact > 1. && s.clearance > 0., "{a:?} {b:?}: {} {}", s.contact, s.clearance);
+        }
+        // Soil beside the room still stops a camera and a sight line.
+        let s = terrain([0., -1., 0.].into(), [10., -1., 0.].into(), 0., &ground);
+        assert!((s.contact - 0.4).abs() < 0.02, "{}", s.contact);
+        let near = |x: f64| Plane { center: DVec3::new(x, -1., 0.), right: DVec3::X * 0.1, up: DVec3::Y * 0.1 };
+        assert!(!near(0.).crosses(&ground) && near(6.).crosses(&ground));
+    }
     #[test]
     fn sweep_rounds_the_corners() {
         let b = Box3 {

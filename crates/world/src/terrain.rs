@@ -221,6 +221,9 @@ impl Terrain{
  /// Whether an authored hole comes within `reach` metres of a point.
  pub fn hole_near(&self,x:f32,z:f32,reach:f32)->bool{self.landscape.as_ref().is_some_and(|l|l.holes.iter().any(|h|h.near(Vec2::new(x,z),reach)))}
  pub fn has_holes(&self)->bool{self.landscape.as_ref().is_some_and(|l|!l.holes.is_empty())}
+ /// The height of the ground at a point, where there is any: not in a hole
+ /// and not in a level without ground.
+ pub fn ground(&self,x:f32,z:f32)->Option<f32>{(self.has_ground()&&!self.hole(x,z)).then(||self.height(x,z))}
  /// The ground's height, or minus infinity in a hole.
  pub fn floor(&self,x:f32,z:f32)->f32{if self.hole(x,z){f32::NEG_INFINITY}else{self.height(x,z)}}
  /// Whether an actor may stand on what is painted here.

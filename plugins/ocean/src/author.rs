@@ -498,9 +498,7 @@ fn sample_points_from_state(
         };
         let spectral = if state.spectral_active {
             state.sample(p, seconds).map(|s| {
-                let floor = terrain
-                    .has_ground()
-                    .then(|| terrain.height(pt[0], pt[2]));
+                let floor = terrain.ground(pt[0], pt[2]);
                 let depth = if s.is_waterfall {
                     0.0
                 } else {

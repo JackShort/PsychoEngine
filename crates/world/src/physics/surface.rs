@@ -251,7 +251,7 @@ pub(in crate::physics) fn cast(
 pub(in crate::physics) fn immersion(c: Collider, t: &Terrain, level: f64) -> f64 {
     let wet = |center: V| {
         let (x, z) = (center.x as f32, center.z as f32);
-        t.water_at(x, z) && (t.form == Landform::Void || f64::from(t.height(x, z)) < level)
+        t.water_at(x, z) && t.ground(x, z).is_none_or(|h| f64::from(h) < level)
     };
     if let Some(group) = c.hull {
         // A split hull can straddle a bank with either its origin or

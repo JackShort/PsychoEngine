@@ -43,6 +43,8 @@ await call("terrain.sample",{points:[[40,10],[80,-12]]})
 
 A hole has no ground. Bodies fall through it, rays and sweeps pass it, and walking routes go around it. Put your own floor, stairs or cave mesh below: near a hole the ground is a thin sheet that also stops bodies from underneath, and it has no side walls. `terrain.sample` and the `terrain` scene query report `hole:true` there, and `layers` with the painted weights where there are any. The height they report inside a hole is that of the missing ground. An entity’s `y` still counts from there, at its own `x` and `z`: a floor at `y:-4` lies 4 m below the surface. Give a room one pivot, or its parts follow the slope above them.
 
+Water whose surface lies below the ground fills a hole through it: bodies float there, and water queries answer with a `waterDepth` of `null`, because the floor is yours. A [dry box](water.md#surface-definitions) keeps a room below the water level dry. Film cameras may stand in a hole, and a shot’s `clearance` does not lift them there.
+
 A ray that hits painted ground reports the material of the layer that covers more than half of it. Walking routes avoid a layer with `walkable:false` by the same rule. Bodies can still be pushed onto it.
 
 Heights are rounded to 1/1,024 m and computed in tiles of 64 × 64 samples when something first reads them, so a simulation that stays in one valley does not pay for the rest. Past the edge of the square the ground continues level at the height of the edge for collision, but it is not drawn. Replays of a project with a landscape carry their own simulation version. Projects without one keep their digests.

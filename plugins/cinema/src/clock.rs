@@ -636,8 +636,9 @@ impl Director<'_> {
         };
         let clearance = number("clearance", 0., 0., 20.)?;
         let mut correction = 0.;
-        if clearance > 0. {
-            let floor = project.game.terrain().height(eye.x as f32, eye.z as f32) as f64;
+        let ground = project.game.terrain();
+        if clearance > 0. && !ground.hole(eye.x as f32, eye.z as f32) {
+            let floor = ground.height(eye.x as f32, eye.z as f32) as f64;
             correction = (floor + clearance - eye.y).max(0.);
             eye.y += correction;
         }

@@ -1586,11 +1586,7 @@ impl SimPlugin for OceanPlugin {
 
                 if use_bounded {
                     let b = bounded.unwrap();
-                    let floor = ctx
-                        .stage
-                        .terrain
-                        .has_ground()
-                        .then(|| ctx.stage.terrain.height(point[0], point[2]));
+                    let floor = ctx.stage.terrain.ground(point[0], point[2]);
                     let wet = floor.is_none_or(|fh| fh < b.height);
                     let mut out = json!({
                         "height": b.height,
@@ -1645,11 +1641,7 @@ impl SimPlugin for OceanPlugin {
                     .compiled_hydrology
                     .for_body(&ctx.stage.terrain, Vec2::new(point[0], point[2]), seconds, None, None)
                 {
-                    let floor = ctx
-                        .stage
-                        .terrain
-                        .has_ground()
-                        .then(|| ctx.stage.terrain.height(point[0], point[2]));
+                    let floor = ctx.stage.terrain.ground(point[0], point[2]);
                     let wet = floor.is_none_or(|fh| fh < b.height);
                     let mut out = json!({
                         "height": b.height,

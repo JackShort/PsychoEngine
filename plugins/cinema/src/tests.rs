@@ -259,3 +259,28 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     assert!((film_cam["params"]["fuse.progress"].as_f64().unwrap() - 0.5).abs() < 1e-5);
     assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
 }
+#[test]
+fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
+    let mut p = project::template("blank").unwrap();
+    p.game.terrain = Some(
+        serde_json::from_value(json!({"form":"flat","elevation":3,
+            "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
+        .unwrap(),
+    );
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    for (x, height) in [(0., -1.), (10., 4.)] {
+        let seq: timeline::Sequence = serde_json::from_value(json!({
+            "version": 1, "title": "Sunken room", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+            "shots": [{"id": "hold", "range": [0, 24], "startTick": 0, "speed": 0, "muteEvents": true,
+                "tracks": {"eye": [x, -1, 0], "target": [x, -1, -3], "clearance": 1}}]
+        }))
+        .unwrap();
+        seq.validate(&p).unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        let sample = director.describe(12).unwrap();
+        let eye = sample["views"][0]["camera"]["eye"][1].as_f64().unwrap();
+        assert!((eye - height).abs() < 1e-3, "{x}: {eye}");
+    }
+}

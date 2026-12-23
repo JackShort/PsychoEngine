@@ -81,7 +81,7 @@ impl<'a, 'b> Vessel<'a, 'b> {
         }
         let n = crate::plugin::services::validate_water_sample(&s)?;
         s.normal = n;
-        if self.terrain.form != crate::Landform::Void && self.terrain.height(p.x, p.z) >= s.height {
+        if self.terrain.ground(p.x, p.z).is_some_and(|h| h >= s.height) {
             return Ok(None);
         }
         Ok(Some(s))

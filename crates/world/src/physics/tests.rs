@@ -1219,6 +1219,26 @@ fn water_lifts_only_in_submerged_regions() {
 }
 
 #[test]
+fn bodies_float_in_a_pool_below_a_hole() {
+    let sea: Terrain = serde_json::from_value(serde_json::json!({
+        "form": "flat", "elevation": 3, "water": "sea",
+        "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
+    }))
+    .unwrap();
+    let field = crate::plugin::services::TerrainWaterFallback { terrain: sea.clone(), water_y: 0. };
+    // The level's own water, then the same water as a plugin offers it.
+    for native in [None, Some(&field as &dyn crate::plugin::services::WaterField)] {
+        let mut w = Physics::default();
+        put(&mut w, "float", Body { buoyancy: 2., ..body(sphere(0.5)) }, [0., -2., 0.]);
+        for tick in 1..=600 {
+            w.step_at_with_water(&sea, 0., tick, native).unwrap();
+        }
+        let y = w.pose("float").unwrap().translation[1];
+        assert!(y.abs() < 0.02, "native {}: {y}", native.is_some());
+    }
+}
+
+#[test]
 fn torque_free_asymmetric_body_preserves_angular_momentum() {
     let mut w = free();
     put(

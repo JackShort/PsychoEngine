@@ -1486,6 +1486,38 @@ fn optional_dependencies_is_active_validate_project_and_water_fallback() {
 }
 
 #[test]
+fn water_queries_reach_a_pool_below_a_hole() {
+    let script = r#"
+        return {
+            step(f) {
+                const at=(x)=>({ type: "water", point: [x, -1, 0] })
+                return {
+                    state: f.hits.pool !== undefined ? { pool: f.hits.pool, soil: f.hits.soil === null } : {},
+                    queries: { pool: at(0), soil: at(20) }
+                }
+            }
+        }
+    "#;
+    let mut p = base_scripted_project(script);
+    p.game.environment.water_y = 0.;
+    p.game.terrain = Some(
+        serde_json::from_value(json!({
+            "form": "flat", "elevation": 3, "water": "sea",
+            "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
+        }))
+        .unwrap(),
+    );
+    let code = cook_rules(script).unwrap();
+    let mut run = Run::new_with_plugins(&p, &code, 7, 0, Arc::new(PluginRegistry::new())).unwrap();
+    run.advance(2).unwrap();
+    let state = &run.state.play.as_ref().unwrap().state;
+    assert_eq!(state["soil"], json!(true), "{state:?}");
+    assert_eq!(state["pool"]["depth"].as_f64(), Some(1.), "{state:?}");
+    // The missing ground is not the pool's floor.
+    assert_eq!(state["pool"]["waterDepth"], json!(null));
+}
+
+#[test]
 fn water_field_waterfall_applies_drag_without_buoyancy_and_script_query_shape() {
     use services::{WaterField, WaterSurfaceSample};
 
