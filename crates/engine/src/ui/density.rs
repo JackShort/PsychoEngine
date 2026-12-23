@@ -28,6 +28,8 @@ struct Screen {
     path: Vec<String>,
     draws: usize,
     dropped: [usize; DENSITIES.len()],
+    /// `Atlas::unfit` at each density.
+    unfit: [Option<Value>; DENSITIES.len()],
     quads: bool,
 }
 impl Screen {
@@ -51,8 +53,16 @@ impl Screen {
         } else {
             format!(", opened with {},", self.path.join(" then "))
         };
+        // The lowest density that fails is the first to get right.
+        let unfit = DENSITIES.iter().zip(&self.unfit).find_map(|(d, u)| Some((d, u.as_ref()?)));
+        let unfit = unfit.map_or(String::new(), |(d, u)| {
+            format!(
+                ". At pixel ratio {d} its largest glyph without room needs {} x {} texels, and the largest free space is {} x {}",
+                u["glyph"][0], u["glyph"][1], u["free"][0], u["free"][1]
+            )
+        });
         format!(
-            "Screen '{}' in phase '{}'{opened} loses some of its {} draws: {losses}",
+            "Screen '{}' in phase '{}'{opened} loses some of its {} draws: {losses}{unfit}",
             self.id, self.phase, self.draws
         )
     }
@@ -85,7 +95,16 @@ impl Report {
                     .zip(s.dropped)
                     .map(|(d, n)| (d.to_string(), n))
                     .collect::<BTreeMap<_, _>>();
-                json!({"phase":s.phase,"screen":s.id,"opened":s.path,"draws":s.draws,"dropped":dropped})
+                let unfit = DENSITIES
+                    .iter()
+                    .zip(&s.unfit)
+                    .filter_map(|(d, u)| Some((d.to_string(), u.as_ref()?)))
+                    .collect::<BTreeMap<_, _>>();
+                let mut row = json!({"phase":s.phase,"screen":s.id,"opened":s.path,"draws":s.draws,"dropped":dropped});
+                if !unfit.is_empty() {
+                    row["unfit"] = json!(unfit);
+                }
+                row
             })
             .collect::<Vec<_>>();
         json!({"severity":"warning","kind":"ui_dropped_draws","target":"ui",
@@ -166,6 +185,7 @@ impl Check<'_> {
             path: path.to_vec(),
             draws: 0,
             dropped: [0; DENSITIES.len()],
+            unfit: Default::default(),
             quads: false,
         };
         for density in (0..DENSITIES.len()).rev() {
@@ -177,6 +197,7 @@ impl Check<'_> {
             // Only a renderer needs the pixels.
             atlas.patches.clear();
             screen.dropped[density] = atlas.dropped;
+            screen.unfit[density] = atlas.unfit();
             screen.draws = screen.draws.max(atlas.quads.len() + atlas.dropped);
             screen.quads |= atlas.quads.len() >= MAX_QUADS;
         }

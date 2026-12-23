@@ -212,7 +212,6 @@ What a solution needs, read from the code and not tried:
 ## Input and interface
 
 - **Two touchscreens on the desktop.** *Owner: Claude, in progress.* A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
-- **ER-39, a full interface atlas.** *Owner: Claude. Finished, being tested before the push.* `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
 
 ## Startup and long frames
 

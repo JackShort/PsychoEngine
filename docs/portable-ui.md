@@ -409,13 +409,14 @@ The space reserved for text can be split into several regions. Images go in firs
 
 ```json
 {"severity":"warning","kind":"ui_dropped_draws","target":"ui",
- "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 169 draws: 18 at pixel ratio 2, 84 at pixel ratio 3. …",
- "count":2,
- "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":169,"dropped":{"1":0,"2":18,"3":84}}],
- "images":{"count":4,"atlas":[2048,2048],"rows":2000,"freeRows":48,"coveredPercent":54,"openPercent":26}}
+ "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 155 draws: 35 at pixel ratio 3. At pixel ratio 3 its largest glyph without room needs 211 x 289 texels, and the largest free space is 1251 x 48. …",
+ "count":1,
+ "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":155,"dropped":{"1":0,"2":0,"3":35},
+  "unfit":{"3":{"glyph":[211,289],"free":[1251,48]}}}],
+ "images":{"count":4,"atlas":[2048,2048],"rows":2000,"freeRows":48,"coveredPercent":54,"openPercent":27}}
 ```
 
-`openPercent` is the part of the atlas left for text, and `freeRows` the rows with no image at all. The rest, beyond `coveredPercent`, is closed in above other images. A wide image below narrower ones closes in the most, so turning, resizing or splitting images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:2}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
+`unfit` gives the largest glyph that found no room on that screen and the largest free space that was left, as width and height in texels with the one-pixel border. If the space is wide enough but not as high as the glyph, a smaller font size or a lower image next to it is enough. If there is hardly any space, the images or the number of different sizes have to shrink. `ui.test` reports the same values in `draw.unfit`, and leaves the field out when every glyph has a place. `openPercent` is the part of the atlas left for text, and `freeRows` the rows with no image at all. The rest, beyond `coveredPercent`, is closed in above other images. A wide image below narrower ones closes in the most, so turning, resizing or splitting images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:3}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
 The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 

@@ -124,3 +124,41 @@ fn a_desktop_game_can_carry_more_images_than_a_browser_game() {
     assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::NATIVE_MAX_EDGE).is_ok());
     assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::MAX_EDGE).is_err());
 }
+
+#[test]
+fn a_full_atlas_names_the_glyph_and_the_space_left() {
+    let source = |size: u32| {
+        json!({
+            "jsx":r#"function view(u){return <screen id="ok"><image id="pic" src="pic"/><text id="big">ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz</text></screen>}"#,
+            "initial":{}, "css":format!("#pic{{width:86px;height:52px}}#big{{font-size:{size}px}}"), "images":{"pic":"wide"}
+        })
+    };
+    // Leaves 546 rows, and next to nothing beside the image.
+    let image = |_: &str| {
+        let size = [2040, 1500];
+        Ok(package::Image { size, pixels: vec![155; (size[0] * size[1] * 4) as usize] })
+    };
+    let draw = |size: u32| {
+        let packed = package::compiler::build(&source(size), |_| unreachable!(), image).unwrap();
+        let mut surface = Surface::load(&packed).unwrap();
+        let mut atlas = draw::Atlas::default();
+        let viewport = Viewport { pixel_ratio: 3., ..Default::default() };
+        surface.update(&json!({}), viewport, 0., None).unwrap();
+        atlas.prepare(&surface).unwrap();
+        atlas.report()
+    };
+    let small = draw(16);
+    assert_eq!(small["dropCount"], 0);
+    assert!(small.get("unfit").is_none(), "{small}");
+    let full = draw(100);
+    assert_eq!(full["atlas"], json!([2048, 2048]));
+    assert!(full["dropCount"].as_u64().unwrap() > 0);
+    let size = |key: &str| [0, 1].map(|i| full["unfit"][key][i].as_u64().unwrap());
+    let ([w, h], [free_w, free_h]) = (size("glyph"), size("free"));
+    // The capitals come first and fit. Of the letters left the "m" is the
+    // largest: at 300 px about 220 texels wide and as high as an "x".
+    assert_eq!(full["glyphs"], 28, "{full}");
+    assert!(w > 200 && w < 302 && h > 120 && h < 200, "{full}");
+    assert!(w > free_w || h > free_h, "{full}");
+    assert!(free_w > 0 && free_w <= 2048 && free_h <= 546, "{full}");
+}

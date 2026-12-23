@@ -80,6 +80,22 @@ impl Skyline {
         let rest = (x + w < next).then(|| [x + w, self.steps[to - 1][1]]);
         self.steps.splice(from..to, [[x, y]].into_iter().chain(rest));
     }
+    /// The largest free rectangle as `[width, height]`.
+    fn largest(&self) -> [u32; 2] {
+        let ends = self.steps.iter().skip(1).map(|s| s[0]).chain([self.edge]).collect::<Vec<_>>();
+        let mut best = [0; 2];
+        for (i, &[x, _]) in self.steps.iter().enumerate() {
+            let mut top = 0;
+            for (step, end) in self.steps[i..].iter().zip(&ends[i..]) {
+                top = top.max(step[1]);
+                let size = [end - x, self.edge - top];
+                if size[0] * size[1] > best[0] * best[1] {
+                    best = size;
+                }
+            }
+        }
+        best
+    }
     /// Texels below the edge.
     fn open(&self) -> u32 {
         let ends = self.steps.iter().skip(1).map(|s| s[0]).chain([self.edge]);
@@ -150,6 +166,8 @@ pub struct Atlas {
     pub generation: u32,
     pub draw_version: u64,
     pub dropped: usize,
+    /// The largest glyph that found no room, with its frame.
+    refused: Option<[u32; 2]>,
     glyphs: Map<(usize, u16, u16), Tile>,
     images: Map<String, Tile>,
     source: String,
@@ -240,7 +258,12 @@ impl Atlas {
             .flat_map(|a| [255, 255, 255, a])
             .collect::<Vec<_>>();
         let [w, h] = [m.width as u32, m.height as u32];
-        let spot = self.sky.place(w + 2, h + 2)?;
+        let framed = [w + 2, h + 2];
+        let Some(spot) = self.sky.place(framed[0], framed[1]) else {
+            let area = |size: [u32; 2]| size[0] * size[1];
+            self.refused = self.refused.into_iter().chain([framed]).max_by_key(|size| area(*size));
+            return None;
+        };
         let mut tile = self.write(spot, w, h, pixels);
         tile.offset = [m.xmin as f32, -(m.height as f32 + m.ymin as f32)];
         self.glyphs.insert(key, tile);
@@ -524,6 +547,7 @@ impl Atlas {
         self.quads.clear();
         self.text = 0;
         self.dropped = 0;
+        self.refused = None;
         let panels: &[Rc<Panel>] = match view_proj {
             Some(vp) => &vp.panels,
             None => &s.tree.panels,
@@ -870,9 +894,20 @@ impl Atlas {
     pub fn edge(&self) -> u32 {
         self.sky.edge
     }
+    /// Why text is missing: the largest glyph that found no room and the
+    /// largest free space, both `[width, height]` in texels with the frame that
+    /// each glyph needs.
+    pub fn unfit(&self) -> Option<Value> {
+        let glyph = self.refused?;
+        Some(json!({"glyph":glyph,"free":self.sky.largest()}))
+    }
     pub fn report(&self) -> Value {
-        json!({"atlas":[self.edge(),self.edge()],"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
-       "capacity":MAX_QUADS,"worldSurfaces":self.panels.len(),"instances":self.quads.len(),"text":self.text,"atlasPixels":self.occupied,"uploads":self.patches.len()})
+        let mut out = json!({"atlas":[self.edge(),self.edge()],"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
+       "capacity":MAX_QUADS,"worldSurfaces":self.panels.len(),"instances":self.quads.len(),"text":self.text,"atlasPixels":self.occupied,"uploads":self.patches.len()});
+        if let Some(unfit) = self.unfit() {
+            out["unfit"] = unfit;
+        }
+        out
     }
 }
 impl Atlas {
