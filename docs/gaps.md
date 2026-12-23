@@ -107,14 +107,15 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **Distant models are boxes.** *Owner: Claude (Mac), in progress.* Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
-- **Lamps beyond the live cells** give no light. *Owner: Claude (Mac), in progress.* Only the emission of stand-ins shows where they are. They could follow the models that are placed for drawing only, once those exist. *Medium.*
+- **What distant models leave out.** They cast no shadow on the ground and don't sway in the wind. Models that move, have a skeleton or blend shapes, and `Prop` components still draw as boxes past the live cells. Split screen, headsets, a world with very many different looks and other graphics cards than Apple's weren't looked at. *Medium, low priority.*
+- **Lamps beyond the live cells** give no light. *Owner: Claude (Mac), in progress.* Only the emission of stand-ins shows where they are. They could follow the distant models, which draw since 23 December (`far_stands.rs`). *Medium.*
 - **A full list of lamps.** *Owner: Claude (Mac), in progress.* When a cell brings many lamps close and the 256 places are taken, distant lamps can dim quickly (`sample` in `crates/render/src/lamps/cells.rs`). *Small.*
 - **Distant ground is too pale.** *Owner: Claude (Mac), in progress.* Streamed ground past the live cells fades to a whiter haze than models and the sky, because `far_field.wgsl` has a formula of its own. It shows as bright patches between distant trees. *Small.*
 - **Some models in live cells look nearly black**, such as trees and cabins in a test forest, in play and in films. The cause isn't known. *Owner: Claude (Mac), in progress.* *Investigation.*
 - **A mirror that is drawn on demand** (`RenderTarget` with `every: 0`) in a streamed world keeps its first picture, taken before the cells have loaded, until a script refreshes it. *Owner: Claude (Mac), in progress.* *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
-- **Plugins don't hear of a moving frame.** *Owner: Claude (Mac), in progress.* Places that a plugin keeps itself, such as a fluid region or the destination of a crowd, hold the old numbers after a `level.rebased` event and then lie elsewhere in the world. What it reads from an actor every tick is right. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
+- **Drawing of plugins doesn't hear of a moving frame.** *Owner: Claude (Mac), in progress.* The simulation of every plugin now moves its places along (`shift_frame`). What a plugin keeps on the graphics card between frames, such as particles of a simulated `Emitter` in world space and the spray and foam of the ocean, can still jump at a `level.rebased` event. `stage.water_y` stays behind too in worlds whose layers shift in height. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
+- **Wakes and coasts far from the focus.** Wakes of hulls and the simulated coast only exist within 64 m of the frame's origin, so a boat far from the focus of a streamed world leaves no wake. *Medium.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
 
 ## Captures and films
