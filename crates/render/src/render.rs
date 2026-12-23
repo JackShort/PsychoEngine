@@ -1182,7 +1182,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       #[cfg(target_arch="wasm32")]
       let instance=w::Instance::default();
       #[cfg(not(target_arch="wasm32"))]
-      let instance=w::Instance::new(w::InstanceDescriptor{backends:attempt.backends,backend_options:crate::backend::options(),..w::InstanceDescriptor::new_without_display_handle_from_env()});
+      let instance=w::Instance::new(w::InstanceDescriptor{backends:attempt.backends,backend_options:crate::backend::options(),flags:crate::backend::flags(attempt.backends),..w::InstanceDescriptor::new_without_display_handle_from_env()});
       let output=match canvas{
          Some(canvas)=>Some(instance.create_surface(surface_target(canvas)).map_err(err)?),
          None=>{

@@ -228,6 +228,16 @@ pub fn options() -> w::BackendOptions {
     }
     options
 }
+/// wgpu's checks. Those of Direct3D 12 hold for the whole program, and NVIDIA's
+/// Vulkan driver shows its frames with a Direct3D 12 of its own. Letting go of
+/// a Vulkan device then ends the program with exit code 2173 (0x87d) over the
+/// driver's queue. So a debug build checks Direct3D 12 only where it was asked
+/// for alone, or with `WGPU_VALIDATION`.
+pub fn flags(backends: Backends) -> w::InstanceFlags {
+    let flags = w::InstanceFlags::from_env_or_default();
+    let shared = cfg!(windows) && backends.contains(Backends::DX12) && Backends::from_env() != Some(Backends::DX12);
+    if shared && std::env::var_os("WGPU_VALIDATION").is_none() { flags - w::InstanceFlags::VALIDATION } else { flags }
+}
 /// Why the game's shaders cannot be compiled for this backend, known without
 /// trying. FXC, which Windows has, refuses some and takes minutes on others.
 pub fn unfit(backend: Backend) -> Option<String> {

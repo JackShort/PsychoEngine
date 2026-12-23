@@ -530,7 +530,7 @@ impl Opening {
         })?;
         let depth = depth.create_view(&Default::default());
         Ok(Self {
-            screen: Screen { plan, overlay, picture, depth, presentation: Default::default(), since: device_ready, shown: false },
+            screen: Screen { plan, overlay, picture, depth, presentation: Default::default(), since: device_ready },
             device_ready,
             programs,
             progress,

@@ -170,19 +170,11 @@ pub struct Screen {
     pub(super) presentation: presentation::Presentation,
     /// When the wait for the picture began.
     pub(super) since: f64,
-    /// Whether it has presented a frame.
-    pub(super) shown: bool,
 }
 impl Screen {
     /// Let go of the window for the next backend, which goes on with the picture
     /// and the wait for it.
-    fn retire(mut self) -> Option<(crate::loading::Picture, f64)> {
-        // A Vulkan driver was seen to end the program without a word when a
-        // swapchain that never showed a frame went away with its device. The
-        // window may have been hidden all the while.
-        if !self.shown {
-            let _ = self.blank();
-        }
+    fn retire(self) -> Option<(crate::loading::Picture, f64)> {
         let Screen { mut plan, overlay, picture, depth, presentation, since, .. } = self;
         // Letting go of a device takes a third of a second. The surface has to
         // be gone before the window can have another swapchain.
@@ -234,20 +226,7 @@ impl Screen {
         }
         let submission = queue.submit([commands.finish()]);
         self.presentation.finish(frame, queue, submission)?;
-        self.shown = true;
         Ok(true)
-    }
-    /// Present black.
-    fn blank(&mut self) -> JsResult<()> {
-        let Context { device, queue, output, config, .. } = &self.plan.context;
-        if let Some(frame) = self.presentation.acquire(output.as_ref(), device, config)? {
-            let view = frame.texture().create_view(&Default::default());
-            let mut commands = device.create_command_encoder(&Default::default());
-            commands.begin_render_pass(&w::RenderPassDescriptor { label: Some("blank"), color_attachments: &[attach(&view, false)], ..Default::default() });
-            let submission = queue.submit([commands.finish()]);
-            self.presentation.finish(frame, queue, submission)?;
-        }
-        Ok(())
     }
 }
 
