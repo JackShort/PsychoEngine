@@ -1084,6 +1084,8 @@ struct Planner {
     jobs:Jobs,
     coverage: [f32; material::MAX_LAYERS],
     cells: cells::Cells,
+    /// Where the frame of a streamed world stands, in metres.
+    frame: Option<[f64; 3]>,
     roots: Vec<Root>,
     models: Vec<SourceModel>,
     keys: Vec<Key>,
@@ -1341,6 +1343,7 @@ impl Planner {
             jobs,
             coverage,
             cells,
+            frame: None,
             roots,
             models,
             keys: std::mem::take(&mut stream.keys),
@@ -2530,7 +2533,16 @@ impl Planner {
                         let mut hash = std::collections::hash_map::DefaultHasher::new();
                         hash.write_u32(start);
                         hash.write_u32(count);
-                        hash.write(bytemuck::bytes_of(&object.current));
+                        match self.frame {
+                            None => hash.write(bytemuck::bytes_of(&object.current)),
+                            // Its place in the world, to 4 mm, which the frame does not change.
+                            Some(origin) => {
+                                for (row, from) in object.current.iter().zip(origin) {
+                                    hash.write(bytemuck::bytes_of(&row.truncate()));
+                                    hash.write_i64(((f64::from(row.w) + from) * 256.).round() as i64);
+                                }
+                            }
+                        }
                         // Storage offsets can change when an unrelated object
                         // is hidden. Only hash the data the shadow shader reads.
                         hash.write_u32(object.meta[2]);
@@ -3075,7 +3087,7 @@ impl Visuals {
         let storage_limit = limits.max_buffer_size.min(limits.max_storage_buffer_binding_size as u64);
         // Cells come and go, so the buffer starts at the size of the scene
         // itself and grows when a live set needs more.
-        let local_maps = has_local_shadow_maps(p);
+        let local_maps = has_local_shadow_maps(p) || world::levels::stream::enabled(p);
         let reserved: usize = manifest.visuals.copies()?.iter().zip(&manifest.visuals.models).map(|(c, m)| c[1] as usize * m.pieces.len()).sum();
         let shared_pieces = pieces - reserved;
         let instance_cap = instance_capacity(shared_pieces, local_maps, storage_limit)?;
@@ -3444,6 +3456,7 @@ impl Visuals {
     }
     /// Match the placements to the live cells of a streamed world.
     pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, tick: u32) -> Result<bool, String> {
+        self.planner.frame = Some(world::levels::stream::offset(live.origin, [0; 3], region.world.size()));
         self.planner.sync_cells(project, manifest, region, live, tick)
     }
     /// Whether the planner draws this entry of a cell package.
@@ -3480,7 +3493,11 @@ impl Visuals {
         }
         reallocated
     }
-    pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32) {
+    pub fn set_sun_cascades(&mut self, frustums: [crate::cascades::Frustum; crate::cascades::CASCADES], focus: Vec3, pair: f32, local_shadows: bool) {
+        // The mapped lamps can all be in the cells of a streamed world.
+        if local_shadows != self.planner.shadow_keys.is_some() {
+            self.planner.shadow_keys = local_shadows.then(Vec::new);
+        }
         self.planner.sun_frustums = Some(frustums);
         self.planner.focus = focus;
         self.planner.pair = pair;

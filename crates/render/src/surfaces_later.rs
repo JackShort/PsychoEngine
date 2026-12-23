@@ -17,10 +17,9 @@ pub(super) fn cloudy(project:&world::Project,ever:bool)->bool{
     world::climate::ResolvedClouds::resolve(env,&weather).active
 }
 
-/// Whether this world begins with lamps over streamed ground.
-pub(super) fn lit_ground(project:&world::Project)->bool{
-    let cells=project.game.play.as_ref().and_then(|p|p.levels.as_ref()).and_then(|l|l.cells.as_ref());
-    cells.is_some_and(|c|c.stream.is_some())&&project.scene.entities.iter().any(|e|e.components.light.is_some())
+/// Whether lamps can light streamed ground, from the shared scene or from a cell.
+pub(super) fn lit_ground(project:&world::Project,run:&world::Run)->bool{
+    run.stream_world().is_some_and(|w|project.scene.entities.iter().any(|e|e.components.light.is_some())||!world::levels::stream::cell_lights(&w).is_empty())
 }
 
 /// What this game could draw with after its first frame. A game with levels
@@ -346,12 +345,12 @@ impl Renderer{
             let Ok(project)=game.run.level_presentation(id) else{return 0};
             own=project;&own
         };
-        self.expect(&manifest,project)
+        self.expect(&manifest,project,lit_ground(project,&game.run))
     }
-    pub(super) fn expect(&mut self,manifest:&Manifest,project:&world::Project)->u32{
+    pub(super) fn expect(&mut self,manifest:&Manifest,project:&world::Project,lamps:bool)->u32{
         let mut kinds=crate::surfaces::opening(manifest,project);
         kinds.add(Kind::Clouds,cloudy(project,false));
-        kinds.add(Kind::LitGround,lit_ground(project));
+        kinds.add(Kind::LitGround,lamps);
         self.first=kinds.shared(self.missing());
         self.ahead=Needs::of(manifest,project,self.compact);
         #[cfg(not(target_arch="wasm32"))]

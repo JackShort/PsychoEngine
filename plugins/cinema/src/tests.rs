@@ -301,6 +301,7 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
     );
     p.scene.entities = serde_json::from_value(json!([
         {"id":"camera","name":"Eye","components":{"Transform":{"translation":[40,6,9]},"Camera":{"target":[30,0,0],"fov":55}}},
+        {"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[30,2,0]},"Light":{"color":"#ffffff","lumens":900,"radius":9}}},
         {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
             "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
     ]))
@@ -311,7 +312,8 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
     let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
     run.advance(200).unwrap();
     for (label, shot) in [
-        ("scene", json!({"camera":"camera"})),
+        // The lamp stands in a cell, not in the shared scene.
+        ("scene", json!({"camera":"camera","lights":{"fade":{"source":"lamp","tracks":{"dimmer":0.5}}}})),
         ("fixed", json!({"tracks":{"eye":[40,6,9],"target":[30,0,0]},
             "lights":{"key":{"tracks":{"position":[35,4,0],"target":[30,0,0],"lumens":900}}}})),
         ("damped", json!({"follow":"hero","lookAt":"hero","dampingFrames":6,"tracks":{"eye":[0,3,8],"target":[0,1,0]}})),

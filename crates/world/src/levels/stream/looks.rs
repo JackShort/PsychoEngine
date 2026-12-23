@@ -4,7 +4,7 @@
 //! copies. Both are pure functions of the catalogue.
 use super::live::MAX_VISITORS;
 use super::*;
-use crate::{Components, Visual};
+use crate::{Components, Light, Visual};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Looks {
@@ -33,6 +33,11 @@ fn live_cells(w: &World) -> usize {
         }
     }
     around.saturating_mul(1 + w.stream.focus.len()).min(w.stream.budget.max_live as usize)
+}
+
+/// The most copies of a stamp that can be live together.
+fn stamped(w: &World, s: &Stamp) -> u64 {
+    s.cells.as_ref().map_or(w.count(), Extent::volume).min(live_cells(w) as u64) * u64::from(s.count)
 }
 
 impl Looks {
@@ -88,8 +93,7 @@ impl Looks {
             for c in &nodes {
                 count(c, mobile, &mut one);
             }
-            let reach = s.cells.as_ref().map_or(w.count(), Extent::volume).min(limit as u64);
-            let copies = reach * u64::from(s.count);
+            let copies = stamped(w, s);
             for (key, n) in one {
                 *places.entry(key).or_default() += n.still * copies + (n.mobile * copies).min(MAX_VISITORS as u64);
             }
@@ -115,6 +119,19 @@ fn nodes(p: &Project, prefab: &str) -> Vec<Components> {
         return p.scene.expand_prefab(prefab).unwrap_or_default().into_iter().map(|n| n.components).collect();
     }
     p.scene.prefabs.get(prefab).cloned().into_iter().collect()
+}
+
+/// The lamps that cells hold, each with the most copies that can be live together.
+/// The scene that the renderer opens with has only the shared ones.
+pub fn cell_lights(w: &World) -> Vec<(Light, u64)> {
+    let p = &w.project;
+    let authored = w.authored_cells().flatten().flatten().map(|&i| &p.scene.entities[i].components);
+    let mut out = authored.filter_map(|c| Some((c.light.clone()?, 1))).collect::<Vec<_>>();
+    for s in &w.stream.stamps {
+        let copies = stamped(w, s);
+        out.extend(nodes(p, &s.prefab).into_iter().filter_map(|c| Some((c.light?, copies))));
+    }
+    out
 }
 
 /// The visuals that a streamed world's stamps place, with their prefab. No

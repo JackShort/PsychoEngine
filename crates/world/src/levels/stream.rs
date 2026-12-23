@@ -20,7 +20,7 @@ mod world;
 
 pub use live::{Live, Parked};
 pub(crate) use live::foci as live_foci;
-pub use looks::{Looks, stamped_visuals};
+pub use looks::{Looks, cell_lights, stamped_visuals};
 pub use warm::prefetch;
 pub use region::Region;
 pub use stamp::{Stamp, home as stamped_home};

@@ -86,6 +86,18 @@ Some content still draws as a stand-in from the cell package:
 
 Traced indirect light sees a cell's models as boxes. Presentation cloth and hair simulation run in the shared scene only. The geometry and textures of all cell models load with the level, so `game.budgets.geometry` covers every model a cell can place, once each.
 
+## Lamps in cells
+
+A `Light` on an entity in a cell, or in a prefab that a stamp places, shines while its cell is live. It lights the ground, models and stand-ins of near and far cells like a shared lamp, with the same shadows, shapes and [profiles](light-profiles.md). It needs no `Driver`. With one, scripts can move it and change it, and it goes along with an actor that visits another cell. An actor can also carry it as a child.
+
+A lamp of the opening cells is lit from the first frame. One whose cell goes live later brightens over 24 ticks. When its cell is released or its actor parks, it dims over 24 ticks from what it last gave, also if a script had changed it.
+
+A film dims a placed lamp in a cell by its ID like any other. While the cell is not live, that does nothing.
+
+The 256 [local lights](lighting-depth.md#light-clusters) of a frame hold the shared lamps first. Eight places stay free for the lamps of a film, and the lamps of live cells take the rest. When more are live, the ones nearest to a camera shine, and the last 15 percent of their distance dims to nothing, so none appears at once as the camera moves. A cell that brings many new lamps near can still dim distant ones quickly. `graphics.cellLights` in the renderer's report gives `lamps`, the `room` for them and how many are `withoutRoom`.
+
+A lamp keeps its place in the list for as long as it shines, so its shadow maps stay valid. A move of the frame origin leaves them valid too, for shared lamps as well. New shadow maps are drawn within the [budget of each frame](local-shadows.md#shadow-atlas), and lamps wait for theirs with proxy shadows while they are still dim. If any cell holds a lamp, the pipelines for lit ground compile behind the loading screen.
+
 ## Near and far drawing
 
 The cell renderer draws inside the forward pass, before the sky. Live cells with a package get ground at full lattice detail. Visuals without a packed model render across seven built-in procedural shapes (box, geodesic sphere, cylinder/pillar, capsule, cone/tree canopy, plane/slab and 3-blade grass tufts) plus imported model meshes stored in a bounded LRU streamed-asset mesh cache (evicting least-recently-used and released-cell meshes automatically). Visuals carry per-instance PBR-like shading attributes (albedo, roughness, metallic, emission and opacity) and fall back cleanly to legacy `proxies` on older packages. Moving cell actors follow their interpolated `roots` poses.
@@ -110,13 +122,13 @@ The standard desktop and web players use the archive automatically. Its version,
 
 ## Restrictions
 
-These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Streamed ground takes sun shadows from the scene's cascades with a fixed filter, and its own analytic horizon. Lamps light it and the stand-ins of distant models as they light the models in a cell, with the same shadows. It does not use virtual-texture material splats.
+These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Streamed ground takes sun shadows from the scene's cascades with a fixed filter, and its own analytic horizon. Lamps, shared or [in a cell](#lamps-in-cells), light it and the stand-ins of distant models as they light the models in a cell, with the same shadows. It does not use virtual-texture material splats.
 
 ## Not done yet
 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
-- A `Light` on an entity in a cell does not shine. Put lamps in the shared scene.
+- A lamp in a cell shines only while the cell is live. Beyond that, only the emission of a stand-in shows where it is. Raise `load` to see lamps from farther away, or put a landmark in the shared scene.
 - Plugins don't hear of a moving frame. Places they keep themselves, such as a fluid region, the destination of a crowd or a zone of `audio`, hold the old numbers after a `level.rebased` event and lie elsewhere in the world. What they read from an actor every tick is right.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 

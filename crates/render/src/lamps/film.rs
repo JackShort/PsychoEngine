@@ -41,7 +41,7 @@ impl Lamps {
         if operations.is_empty() {
             return Ok(&self.current);
         }
-        if operations.len() > 8 || self.overridden || self.sources.len() != self.current.len() {
+        if operations.len() > 8 || self.overridden || self.sources.len() + self.cells.rows() != self.current.len() {
             return Err("invalid film light controls".into());
         }
         let mut edited = Vec::new();
@@ -53,11 +53,13 @@ impl Lamps {
             }
             match cue {
                 Cue::Dim { source, dimmer, .. } => {
-                    let index = self
-                        .sources
-                        .iter()
-                        .position(|v| &v.id == source)
-                        .ok_or("missing film dimmer target")?;
+                    let index = self.sources.iter().position(|v| &v.id == source);
+                    let index = index.or_else(|| Some(self.sources.len() + self.cells.index(source)?));
+                    // A cell that is not live has no lamp to dim.
+                    if index.is_none() && self.cells.known() {
+                        continue;
+                    }
+                    let index = index.ok_or("missing film dimmer target")?;
                     if index >= MAX_LAMPS || edited.contains(&index) || !(0.0..=1.).contains(dimmer) {
                         return Err("invalid or duplicate film dimmer".into());
                     }
@@ -122,6 +124,7 @@ mod tests {
     fn setup(count: usize) -> Lamps {
         let mut lamps = Lamps {
             sources: Vec::new(),
+            cells: Default::default(),
             current: Vec::new(),
             film_names: Vec::new(),
             overridden: false,

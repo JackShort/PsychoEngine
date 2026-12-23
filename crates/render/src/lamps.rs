@@ -6,8 +6,9 @@ use art::{
     *,
 };
 use serde_json::{Value, json};
-use world::{Entity, Presentation, Project, State};
+use world::{Entity, Presentation, Project, State, levels::stream::World};
 
+mod cells;
 mod film;
 pub(crate) use film::Cue;
 
@@ -57,14 +58,16 @@ struct Source {
 }
 pub(crate) struct Lamps {
     sources: Vec<Source>,
+    /// Lamps of a streamed world's live cells, whose rows follow the sources.
+    cells: cells::Cells,
     current: Vec<Radiance>,
     overridden: bool,
     film_names: Vec<String>,
 }
 impl Lamps {
-    pub fn new(p: &Project) -> Self {
-        let slots = crate::light_profiles::slots(p);
-        let sources = p
+    pub fn new(p: &Project, world: Option<&World>) -> Self {
+        let slots = crate::light_profiles::slots(p, world);
+        let sources: Vec<_> = p
             .scene
             .entities
             .iter()
@@ -86,6 +89,7 @@ impl Lamps {
             })
             .collect();
         Self {
+            cells: cells::Cells::new(slots, sources.len()),
             sources,
             current: vec![],
             overridden: false,
@@ -95,11 +99,20 @@ impl Lamps {
     pub(crate) fn source_count(&self) -> usize {
         self.sources.len()
     }
+    /// Take up what the live cells hold. Returns how far a streamed frame has moved.
+    pub fn sync(&mut self, run: &world::Run) -> Result<Vec3, String> {
+        self.cells.sync(run)
+    }
+    /// ID and shadow of the rows behind the sources.
+    pub fn cell_shadows(&self) -> impl Iterator<Item = (&str, world::illumination::Shadow)> {
+        self.cells.shadows()
+    }
     pub fn sample(
         &mut self,
         _manifest: &Manifest,
         state: &State,
         alpha: f32,
+        far: impl Fn(Vec3) -> f32,
         overrides: Option<&[Radiance]>,
     ) -> &[Radiance] {
         self.overridden = overrides.is_some();
@@ -132,19 +145,30 @@ impl Lamps {
             };
             self.current.push(lamp);
         }
+        self.cells.sample(state, alpha, far, &mut self.current);
         &self.current
+    }
+    pub fn cells_report(&self) -> Value {
+        self.cells.report()
     }
     pub fn report(&self) -> Value {
         let mut list = vec![];
+        let shared = self.sources.iter().map(|s| Some((s.id.as_str(), &s.light, Some(s.mount.root.as_str()))));
+        let rows = shared.chain(self.cells.listed()).collect::<Vec<_>>();
         for (i, l) in self.current.iter().enumerate() {
-            let source = self.sources.get(i).filter(|_| !self.overridden);
+            let source = rows.get(i).copied().filter(|_| !self.overridden);
+            // A row that waits for the next lamp of a cell.
+            if source == Some(None) {
+                continue;
+            }
+            let source = source.flatten();
             let spot = l.cone[0] > 0.;
-            let shadow = match source.and_then(|s| s.light.shadow).unwrap_or_default() {
+            let shadow = match source.and_then(|s| s.1.shadow).unwrap_or_default() {
                 world::illumination::Shadow::Proxy => "proxy",
                 world::illumination::Shadow::Map => "map",
                 world::illumination::Shadow::None => "none",
             };
-            let mut v = json!({"id":source.map(|s|&s.id),"index":i,"root":source.map(|s|&s.mount.root),
+            let mut v = json!({"id":source.map(|s|s.0),"index":i,"root":source.and_then(|s|s.2),
                 "position":&l.pos_radius[..3],"radius":l.pos_radius[3],"linearRgb":&l.color_watts[..3],
                 "scattering":l.cone[1],"intensity":l.color_watts[3],"kind":if spot{"spot"}else{"point"},"shadow":shadow,"override":self.overridden});
             if spot {
@@ -200,10 +224,10 @@ mod tests {
         project.scene.entities.retain(|e| e.components.light.is_none());
         let nav = world::Navigation::cook(&project);
         let state = State::start(&project, &nav, 1, 0).unwrap();
-        let mut lamps = Lamps::new(&project);
+        let mut lamps = Lamps::new(&project, None);
         let mut stale = Manifest::default();
         stale.lights.push(Radiance::point(vec3(1., 2., 3.), 6., Vec3::ONE, 500., 0.));
-        let sampled = lamps.sample(&stale, &state, 0., None);
+        let sampled = lamps.sample(&stale, &state, 0., |_| 0., None);
         assert!(sampled.is_empty(), "deleted entity lights must not remain active from scenery.lights");
         assert_eq!(lamps.source_count(), 0);
     }

@@ -176,7 +176,7 @@ impl Resources{
     self.instances.pair=pair;
     self.instances.set_sun_cascades(frustums,local_shadows);
     if let Some(v)=&mut self.visuals{
-        v.set_sun_cascades(frustums,focus,pair);
+        v.set_sun_cascades(frustums,focus,pair,local_shadows);
     }
  }
  pub(crate) fn shadow_state(

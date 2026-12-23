@@ -5,6 +5,7 @@
 //! rigged actors draw over it.
 use super::*;
 use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, Tables, VIEWS, book_bytes};
+use crate::lighting::clusters::MAX_LAMPS;
 use wgpu as w;
 
 /// Depth copies between the atlas, the static cache and plugin layers.
@@ -337,14 +338,16 @@ fn load(view: &w::TextureView) -> Option<w::RenderPassDepthStencilAttachment<'_>
     })
 }
 impl Atlas {
-    pub fn new_with_edge(d: &Device, project: &world::Project, tier: crate::tier::Tier, max_edge: u32, blits: &Blits) -> Self {
+    pub fn new_with_edge(d: &Device, project: &world::Project, world: Option<&world::levels::stream::World>, tier: crate::tier::Tier, max_edge: u32, blits: &Blits) -> Self {
         let lights = project.scene.entities.iter().filter_map(|e| e.components.light.as_ref().map(|l| (e.id.clone(), l)));
         let ids = lights.clone().map(|(id, l)| (id, l.shadow.unwrap_or_default())).collect();
         // A spot has one face, a rectangle five and every other light six.
-        let faces = lights
-            .filter(|(_, l)| l.shadow == Some(world::illumination::Shadow::Map))
-            .map(|(_, l)| if l.spot.is_some() { 1 } else if matches!(l.source, Some(world::illumination::Source::Rect { .. })) { 5 } else { 6 })
-            .sum();
+        let faces = |l: &world::Light| {
+            use world::illumination::{Shadow, Source};
+            if l.shadow != Some(Shadow::Map) { 0 } else if l.spot.is_some() { 1 } else if matches!(l.source, Some(Source::Rect { .. })) { 5 } else { 6 }
+        };
+        let cells = world.map(world::levels::stream::cell_lights).unwrap_or_default();
+        let faces = lights.map(|(_, l)| faces(l)).chain(cells.iter().map(|(l, n)| faces(l) * (*n).min(MAX_LAMPS as u64) as usize)).sum();
         let budget = crate::shadows::Budget::with_edge(tier, max_edge.min(d.limits().max_texture_dimension_2d));
         let plan = Plan::with_budget(ids, budget, faces);
         let (image, target) = atlas_image(d, plan.edge);
@@ -365,7 +368,7 @@ impl Atlas {
             .map(|_| empty(d, "local shadow pose", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>()))
             .collect();
         // Frames upload only the views they use. The tables are written once.
-        let profiles = crate::light_profiles::Profiles::new(d, project, tier);
+        let profiles = crate::light_profiles::Profiles::new(d, project, world, tier);
         let book = upload(d, "local shadow book", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::slice::from_ref(&*plan.book));
         let tables = Tables { lobes: crate::shadows::lobe_cells(), gains: profiles.gains() };
         let tables = upload(d, "lamp tables", w::BufferUsages::UNIFORM, std::slice::from_ref(&tables));

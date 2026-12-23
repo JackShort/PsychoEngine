@@ -108,7 +108,9 @@ impl Fixture {
         frame: f64,
     ) -> Result<Value> {
         if let Some(source) = &self.source {
-            let scene = d.take.levels.scene(c.tick).project(d.p);
+            // A streamed world holds its lamps wherever they are. One in a cell
+            // that is not live is dark anyway.
+            let scene = if world::levels::stream::enabled(d.p) { d.p } else { d.take.levels.scene(c.tick).project(d.p) };
             ensure!(
                 scene
                     .by_id(source)

@@ -5,7 +5,8 @@ in the exported player. A window run plays it with no level request and checks
 that catalogue pages and cell packages were read and installed, that far ground
 covers the band above the near patch and that its inputs replay headless. A
 second run with one tampered cell package still plays and still replays. Both
-preview workers then draw the travel, complete from the first picture on.
+preview workers then draw the travel, complete from the first picture on, and
+once more with lamps in the cells.
 
 Needs the client (--client), a player built by scripts/native.sh and, for a
 reasonable run time, the release engine (--engine target/release/engine).
@@ -134,6 +135,33 @@ def previews(p, recording, work, shot):
     return report
 
 
+def lamps(p, work, plain):
+    """Hang a lamp over every crate: an edit that the running preview workers take over.
+
+    The crates are stamped into the cells, so no lamp is in the shared scene."""
+    crate = {"Transform": {"translation": [0, 0.6, 0]},
+             "Visual": {"kind": "box", "size": [1.2, 1.2, 1.2], "color": "#A0703C"},
+             "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.6, 0.6, 0.6]}},
+             "Light": {"color": "#ffffff", "lumens": 400000, "radius": 12}}
+    rev = p.call("scene.patch", base=p.call("session.attach")["revision"],
+                 ops=[{"op": "prefab.define", "prefab": "crate", "components": crate}], requestKey="lamps")["revision"]
+    ready = p.wait_job(p.call("build.create", revision=rev, requestKey="build-lamps")["id"])
+    assert ready["state"] == "succeeded", ready
+    pictures = {}
+    for backend in "native", "browser":
+        result = p.call("render.capture", build=ready["build"], camera="$game", tick=600, profile="standard",
+                        resolution=[960, 600], backend=backend, requestKey=f"lamps-{backend}")
+        file = work/f"lamps-{backend}.png"
+        shutil.copy(result["previews"][0], file)
+        pictures[backend] = [pixel for row in decode(file) for pixel in row[::3]]
+    before = [pixel for row in decode(plain) for pixel in row[::3]]
+    lit = sum(sum(b) > sum(a) + 60 for a, b in zip(before, pictures["native"])) / len(before)
+    assert lit > .05, lit
+    far = sum(max(abs(a - b) for a, b in zip(m, n)) > 48 for m, n in zip(*pictures.values())) / len(before)
+    assert far < .002, far
+    return dict(lit=lit, differs=far)
+
+
 def tamper(folder, name):
     """A copy of the export with one cell package changed after sealing."""
     copy = folder.parent/(folder.name + "-tampered")
@@ -177,6 +205,8 @@ if __name__ == "__main__":
                                 frameMs=play["metrics"]["frameMs"])
 
         report["previews"] = previews(p, played["recording"], p.temp/"previews", shots["travel"])
+
+        report["lamps"] = lamps(p, p.temp/"previews", p.temp/"previews/native-first.png")
 
         # A changed package fails its digest check. The cell draws empty, the
         # game plays on and its inputs still replay.

@@ -1443,16 +1443,18 @@ struct Basis<'a>{project:&'a world::Project,
    switching:bool,
    /// Whether a camera draws into a texture in any of them, and whether any
    /// ground is a landscape. The surface pipelines know it from the start.
-   rtt:bool,land:bool}
+   rtt:bool,land:bool,
+   /// Whether a lamp can stand on streamed ground.
+   lamps:bool}
 impl<'a> Basis<'a>{
    fn new(game:&'a Game)->Self{
       let any=|f:fn(&world::Project)->bool|f(&game.project)||f(game.run.whole_project());
-      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),land:any(opaque::Demand::holds_land)}
+      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),land:any(opaque::Demand::holds_land),lamps:lit_ground(&game.project,&game.run)}
    }
 }
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,land}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,land,lamps}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1501,7 +1503,7 @@ impl Plan{
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
-      wanted.add(Kind::LitGround,lit_ground(project));
+      wanted.add(Kind::LitGround,lamps);
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
@@ -1544,7 +1546,7 @@ impl Plan{
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
       let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world});
+      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,game.run.stream_world().as_deref(),tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project,game.run.stream_world().as_deref()),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world});
       let targets=Targets::new(&device,&program,&steady,dim,false);
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
@@ -1741,7 +1743,7 @@ impl Renderer{
               }info
           }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
           "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
-          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),
+          "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),"cellLights":r.lamps.cells_report(),
           "pluginLights":Value::Null,"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
           "mode":f.settings[3],"debug":f.settings[2]});
@@ -2072,6 +2074,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
           v.sync_cells(&game.project,&r.world.manifest,&region,live,game.run.state.tick).map_err(err)?;
       }
+      let shift=r.lamps.sync(&game.run).map_err(err)?;
+      if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
@@ -2136,7 +2140,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let r=&mut self.steady;
       let instances=super::timestamp();
-      r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),camera.lights.as_deref());
+      r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),|p|sight.distance(p),camera.lights.as_deref());
+      r.local.plan.follow(r.lamps.source_count(),r.lamps.cell_shadows());
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.

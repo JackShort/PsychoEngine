@@ -108,7 +108,8 @@ What a solution needs, read from the code and not tried:
 ### Smaller streaming items
 
 - **Distant models are boxes.** *Owner: Claude (Mac), in progress.* Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
-- **A `Light` on an entity in a cell doesn't shine.** *Owner: Claude (Mac), in progress.* Only lamps in the shared scene do, so a town of streamed houses needs all its lamps in one place. There is no error or warning either. *Medium.*
+- **Lamps beyond the live cells** give no light. Only the emission of stand-ins shows where they are. They could follow the models that are placed for drawing only, once those exist. *Medium.*
+- **A full list of lamps.** When a cell brings many lamps close and the 256 places are taken, distant lamps can dim quickly (`sample` in `crates/render/src/lamps/cells.rs`). *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Plugins don't hear of a moving frame.** *Owner: Claude (Mac), in progress.* Places that a plugin keeps itself, such as a fluid region or the destination of a crowd, hold the old numbers after a `level.rebased` event and then lie elsewhere in the world. What it reads from an actor every tick is right. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*

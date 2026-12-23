@@ -26,6 +26,7 @@ impl Renderer {
     fn stage_level(
         &self,
         project: &world::Project,
+        stream: Option<&world::levels::stream::World>,
         manifest: Manifest,
         base: &[u8],
         coarse: &[u8],
@@ -72,10 +73,10 @@ impl Renderer {
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {
-            local:local_shadow::Atlas::new_with_edge(d,project,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
+            local:local_shadow::Atlas::new_with_edge(d,project,stream,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
-            lamps:crate::lamps::Lamps::new(project),
+            lamps:crate::lamps::Lamps::new(project,stream),
             decals:crate::decals::Decals::new(project,self.compact),bends:crate::bends::authored(project),
             rtt:rtt::RttAtlas::new(d,p,project,self.compact,p.rtt),
             medium:medium::Grid::new(d,project,self.tier.froxels()),
@@ -147,6 +148,7 @@ impl Renderer {
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let staged = self.stage_level(
             &game.project,
+            game.run.stream_world().as_deref(),
             manifest,
             base,
             coarse,
@@ -207,7 +209,7 @@ impl Renderer {
         let manifest = world::parse_json(&manifest_text).map_err(err)?;
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
-        let staged = self.stage_level(project, manifest, &base, &coarse, &sky, true);
+        let staged = self.stage_level(project, game.run.stream_world().as_deref(), manifest, &base, &coarse, &sky, true);
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {

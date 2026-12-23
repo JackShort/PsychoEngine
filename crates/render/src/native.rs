@@ -955,12 +955,13 @@ mod headless_tests {
         let mut project = game.project.clone();
         project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
         project.game.play = Some(serde_json::from_value(json!({"levels": {
-            "version": 1, "initial": "start", "shared": ["camera", "pillar", "lamp"], "scenes": {"start": {}}, "references": ["pillar"],
+            "version": 1, "initial": "start", "shared": ["camera", "pillar"], "scenes": {"start": {}}, "references": ["pillar"],
             "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
                 "stream": {"extent": {"min": [-2, 0, -2], "max": [2, 0, 2]}, "assign": true}}
         }})).unwrap());
+        // The only lamp is in a cell.
         project.scene.entities.push(serde_json::from_value(json!({"id": "lamp", "name": "Lamp", "components": {
-            "Transform": {"translation": [3, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20}
+            "Transform": {"translation": [3, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20, "shadow": "map"}
         }})).unwrap());
         let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
         let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
@@ -983,6 +984,8 @@ mod headless_tests {
         renderer.program.lit_ground = None;
         look(&mut renderer);
         let lit = look(&mut renderer);
+        let casters = renderer.steady.world.visuals.as_ref().map_or(0, |v| v.shadow_keys().len());
+        assert!(renderer.steady.local.plan.views > 0 && casters > 0, "the lamp has no shadow map, or nothing in it");
         // A game in a window goes on, with unlit ground at first.
         renderer.exact = false;
         renderer.program.lit_ground = None;
@@ -1034,7 +1037,7 @@ mod headless_tests {
         })).unwrap());
         let mut next: Manifest = world::parse_json(&manifest).unwrap();
         next.materials = vec![art::material::Layer { slot: 0, id: "stone".into(), detail_edge: Some(1024), ..Default::default() }];
-        let waits = renderer.expect(&next, &project);
+        let waits = renderer.expect(&next, &project, false);
         assert!(renderer.compiling(waits), "the level would begin without a picture");
         let (module, start) = (renderer.program.lighting.clone(), std::time::Instant::now());
         let mut before = look(&mut renderer, &game);

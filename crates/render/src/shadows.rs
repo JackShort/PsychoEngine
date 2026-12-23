@@ -20,6 +20,9 @@ pub const UPDATES: usize = 3;
 pub const VIEWS: usize = 512;
 /// Face entries of every lamp, two 16-bit view numbers per word.
 pub const FACE_ROWS: usize = MAX_LAMPS * 6 / 8;
+/// How far a position rounds, at most, when the frame of a streamed world
+/// moves, in metres.
+const CARRIED: f32 = 2e-3;
 /// Frames in a row that the view must need at most half of the atlas
 /// before it shrinks. Growing waits for no more than the next frame.
 pub const SHRINK_FRAMES: u32 = 120;
@@ -127,6 +130,9 @@ pub struct Entry {
     shown_actors: bool,
     seen: u64,
     pub state: State,
+    /// Where the lamp stands, and whether the frame moved since it was drawn.
+    origin: Vec3,
+    carried: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
@@ -372,6 +378,7 @@ fn visible(clip: &Mat4, center: Vec3, radius: f32) -> bool {
 /// One face that the camera can see, before allocation.
 struct Request {
     key: Key,
+    origin: Vec3,
     axis: Vec3,
     range: f32,
     half: f32,
@@ -432,6 +439,28 @@ impl Plan {
             active_lamps: 0,
             inactive_lamps: 0,
             maps_enabled: true,
+        }
+    }
+    /// Name the lamps behind the first `shared`, which come and go with the
+    /// cells of a streamed world.
+    pub fn follow<'a>(&mut self, shared: usize, cells: impl Iterator<Item = (&'a str, Shadow)>) {
+        let mut n = shared;
+        for (id, mode) in cells {
+            match self.ids.get_mut(n) {
+                Some(row) if row.0 == id && row.1 == mode => {}
+                Some(row) => *row = (id.into(), mode),
+                None => self.ids.push((id.into(), mode)),
+            }
+            n += 1;
+        }
+        self.ids.truncate(n);
+    }
+    /// The frame of a streamed world has moved, with every lamp and caster.
+    /// The depth of a lamp that moved along with it is still right.
+    pub fn shift(&mut self, by: Vec3) {
+        for e in &mut self.entries {
+            e.origin += by;
+            e.carried = true;
         }
     }
     /// Draw slots that one frame may need.
@@ -671,7 +700,7 @@ impl Plan {
                 let score = importance
                     * (1.3 + axis.dot(face_direction))
                     * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
-                out.push(Request { key, axis, range, half, importance: score, want, actors: moving[face as usize] });
+                out.push(Request { key, origin, axis, range, half, importance: score, want, actors: moving[face as usize] });
             }
         }
         out
@@ -702,7 +731,19 @@ impl Plan {
                 shown_actors: false,
                 seen: 0,
                 state: State::Proxy,
+                origin: r.origin,
+                carried: false,
             });
+            if std::mem::take(&mut e.carried)
+                && e.origin.distance(r.origin) < CARRIED
+                && (e.axis, e.range, e.half) == (r.axis, r.range, r.half)
+            {
+                let old = e.key.clip;
+                for k in [&mut e.drawn, &mut e.shown].into_iter().flatten().filter(|k| k.clip == old) {
+                    k.clip = r.key.clip;
+                }
+            }
+            e.origin = r.origin;
             // Hysteresis: a tile within one level of the wish stays. A tile
             // two levels too large shrinks. One two levels too small, which
             // a full atlas handed out, grows into free space or that of
@@ -1017,6 +1058,49 @@ mod tests {
         assert!(t.free[1..].iter().all(BTreeSet::is_empty));
         assert!(t.take(0).is_some() && t.take(0).is_some() && t.take(0).is_some() && t.take(0).is_some());
         assert!(t.take(4).is_none());
+    }
+    #[test]
+    fn depth_survives_a_change_of_the_frame_but_not_a_lamp_that_moved_or_another_in_its_row() {
+        let mut p = plan(&[("sign", Shadow::Map)], Tier::Standard);
+        p.follow(1, [("a", Shadow::Map), ("b", Shadow::Map)].into_iter());
+        let mut lights = [lamp(0.), lamp(2.1), lamp(-2.3)];
+        let mut view = camera();
+        for _ in 0..12 {
+            run(&mut p, &lights, &[], &[]);
+        }
+        let all = p.requested;
+        assert!(all > 8 && p.hits == all, "{} of {all}", p.hits);
+        let mut shift = |p: &mut Plan, lights: &mut [Radiance]| {
+            let by = vec3(-64., 0., 32.);
+            for l in lights.iter_mut() {
+                for i in 0..3 {
+                    l.pos_radius[i] += by[i];
+                }
+            }
+            view.eye += by;
+            view.clip *= Mat4::from_translation(-by);
+            p.shift(by);
+            view
+        };
+        let v = shift(&mut p, &mut lights);
+        look(&mut p, &lights, &[], &[], &v);
+        assert_eq!((p.requested, p.hits), (all, all));
+        // One that also moved by itself is drawn again.
+        let v = shift(&mut p, &mut lights);
+        lights[1].pos_radius[0] += 0.1;
+        look(&mut p, &lights, &[], &[], &v);
+        assert!(p.hits < all && p.entries.iter().filter(|e| e.valid && e.key.lamp != 1).all(|e| e.state == State::Cached));
+        // Another cell's lamp takes the row of the last one.
+        for _ in 0..12 {
+            look(&mut p, &lights, &[], &[], &v);
+        }
+        p.follow(1, [("a", Shadow::Map), ("c", Shadow::Map)].into_iter());
+        assert_eq!(p.ids.len(), 3);
+        lights[2].pos_radius[0] += 1.;
+        look(&mut p, &lights, &[], &[], &v);
+        assert!(p.entries.iter().filter(|e| e.valid && e.key.lamp == 2).all(|e| e.state == State::Updated));
+        p.follow(1, [].into_iter());
+        assert_eq!(p.ids.len(), 1);
     }
     #[test]
     fn retain_depth_for_color_changes_and_discard_moving_casters() {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use wgpu as w;
 use world::{
     Project,
+    levels::stream::{World, cell_lights},
     light_profile::{MAX_PROFILES, Mapping, Raster},
 };
 
@@ -16,15 +17,18 @@ pub struct Slot {
     pub projected: bool,
 }
 
-/// The profile assets the project's lights name, in asset order, at most
-/// MAX_PROFILES. A malformed asset is left out and its lights stay plain.
-pub fn used(p: &Project) -> Vec<(String, Raster)> {
+/// The profile assets that the lights of the project and of the cells of its
+/// streamed world name, in asset order, at most MAX_PROFILES. A malformed
+/// asset is left out and its lights stay plain.
+pub fn used(p: &Project, world: Option<&World>) -> Vec<(String, Raster)> {
+    let cells = world.map(cell_lights).unwrap_or_default();
     let named: BTreeSet<&str> = p
         .scene
         .entities
         .iter()
-        .filter_map(|e| e.components.light.as_ref()?.profile.as_ref())
-        .map(|q| q.asset.as_str())
+        .filter_map(|e| e.components.light.as_ref())
+        .chain(cells.iter().map(|v| &v.0))
+        .filter_map(|l| Some(l.profile.as_ref()?.asset.as_str()))
         .collect();
     named
         .into_iter()
@@ -35,8 +39,8 @@ pub fn used(p: &Project) -> Vec<(String, Raster)> {
         .take(MAX_PROFILES)
         .collect()
 }
-pub fn slots(p: &Project) -> BTreeMap<String, Slot> {
-    used(p)
+pub fn slots(p: &Project, world: Option<&World>) -> BTreeMap<String, Slot> {
+    used(p, world)
         .into_iter()
         .enumerate()
         .map(|(layer, (id, r))| (id, Slot { layer: layer as u32, projected: r.mapping == Mapping::Projected }))
@@ -66,8 +70,8 @@ pub struct Profiles {
 impl Profiles {
     /// A project without profiles keeps one dark texel, so the binding is
     /// always whole.
-    pub fn new(d: &w::Device, p: &Project, tier: crate::tier::Tier) -> Self {
-        let list = used(p);
+    pub fn new(d: &w::Device, p: &Project, world: Option<&World>, tier: crate::tier::Tier) -> Self {
+        let list = used(p, world);
         let edge = if list.is_empty() { 1 } else { edge(tier) };
         let layers = list.len().max(1) as u32;
         let texture = d.create_texture(&w::TextureDescriptor {

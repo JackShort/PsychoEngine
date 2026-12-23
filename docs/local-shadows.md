@@ -54,7 +54,7 @@ A face that lies outside the camera's view is culled and draws nothing. A face t
 
 ### Static casters and actors
 
-Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid. Moving a caster redraws only the faces it reaches. Wind on terrain cards redraws every face that holds them.
+Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid, and so does a move of the [frame origin](streaming.md#floating-frame) of a streamed world. Moving a caster redraws only the faces it reaches. Wind on terrain cards redraws every face that holds them.
 
 Rigged actors of the human and horse cast move every frame. When one reaches a requested face, the renderer allocates a second atlas of the same size for static casters. Static depth is drawn into it once. Each frame, every face with an actor restores its static depth into the main atlas and draws only the actors over it, so scenery is not drawn again for an actor walking past a lamp. A project without actors allocates no cache. `staticCache`, `staticBytes`, `composed` and `compositionBudget` report it.
 
