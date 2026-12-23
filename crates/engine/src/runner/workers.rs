@@ -1,6 +1,10 @@
 //! How many runs a sweep or playtest keeps in memory at once.
 use std::thread;
 
+/// The main thread's stack size, so a script that fits there also fits in a
+/// worker, a daemon request and a background job. The default of a spawned
+/// thread is 2 MiB, too small for a simulation without optimization.
+pub(crate) const STACK: usize = 8 << 20;
 /// Upper end of an explicit `workers`.
 pub(super) const MAX: usize = 1024;
 /// Assumed free when the system does not say.

@@ -25,14 +25,13 @@ use world::{
 
 pub(super) const OP: &str = "qa.playtest";
 const MAX_SEEDS: usize = usize::MAX / 2;
-use super::workers::MAX as MAX_WORKERS;
+use super::workers::{MAX as MAX_WORKERS, STACK};
 const INLINE_WORK: u64 = 4 * world::MAX_TICKS as u64;
 const MAX_WORK: u64 = u64::MAX / 2;
 const MAX_JOURNAL: usize = usize::MAX / 2;
 const MAX_LEDGER: usize = usize::MAX / 2;
 const MAX_RUNS: usize = usize::MAX / 2;
 const STATE_COPIES: usize = 52;
-const STACK: usize = 8 << 20;
 const MAX_MINIMIZE_REPLAYS: usize = 24;
 
 /// Deterministic SplitMix64 PRNG. Never reads wall clock or thread state.

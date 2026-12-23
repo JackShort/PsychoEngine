@@ -79,7 +79,7 @@ fn accept(listener: UnixListener, service: Service) {
         let Ok(mut socket) = socket else { continue };
         let Some(slot) = slots.take() else { continue };
         let service = service.clone();
-        std::thread::spawn(move || {
+        protocol::worker(move || {
             let _slot = slot;
             let _ = socket.set_read_timeout(Some(protocol::SERVER_TIMEOUT));
             let _ = socket.set_write_timeout(Some(protocol::SERVER_TIMEOUT));

@@ -21,6 +21,7 @@ pub(super) const OP: &str = "run.sweep";
 pub(super) const MAX_VARIANTS: usize = usize::MAX / 2;
 /// Worker threads.
 pub(super) use super::workers::MAX as MAX_WORKERS;
+use super::workers::STACK;
 /// Simulated ticks a single call may run before answering. Larger sweeps are
 /// queued as jobs. Each variant counts every tick from 0 to its last tick,
 /// because a fork replays its prefix.
@@ -43,8 +44,6 @@ const MAX_RUNS: usize = usize::MAX / 2;
 /// Retained state copies in one run: its checkpoint cache, current and initial state.
 /// A worker holds one run at a time.
 const STATE_COPIES: usize = 52;
-/// The main thread's stack size, so a script that fits there fits in a worker.
-const STACK: usize = 8 << 20;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields, default)]

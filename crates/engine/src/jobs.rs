@@ -395,7 +395,10 @@ fn launch(db:&Db,s:&Session,id:&str)->Result<()>{
         }
     }else{
         let (root,actor,sid,id)=(db.root.clone(),s.actor.clone(),s.id.clone(),id.to_string());
-        thread::spawn(move||{let _=worker(&root,&actor,&sid,&id,&lease);});
+        // Without a thread the job stays running until its lease runs out, and
+        // the next look at it starts another.
+        let _=thread::Builder::new().name("job".into()).stack_size(crate::runner::STACK)
+            .spawn(move||{let _=worker(&root,&actor,&sid,&id,&lease);});
     }
     Ok(())
 }

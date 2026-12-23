@@ -106,6 +106,16 @@ impl Drop for Slot {
     }
 }
 
+/// Serve one connection on a thread of its own, with the stack an operation
+/// has in the CLI. If the system has no thread left, the connection closes
+/// unanswered and the daemon goes on.
+pub fn worker(run: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("request".into())
+        .stack_size(crate::runner::STACK)
+        .spawn(run);
+}
+
 /// Validate a Windows daemon address and return it unchanged.
 /// Accepts `\\.\pipe\NAME` where NAME has no path separators or control
 /// characters and the whole string is at most 256 characters, the system limit.

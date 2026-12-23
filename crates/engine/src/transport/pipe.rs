@@ -270,7 +270,7 @@ pub fn listen(service: Service, address: &Path) -> Result<()> {
         }
         let Some(slot) = slots.take() else { continue };
         let service = service.clone();
-        thread::spawn(move || {
+        protocol::worker(move || {
             let _slot = slot;
             let Ok(mut stream) =
                 Stream::new(pipe, protocol::SERVER_TIMEOUT, protocol::SERVER_TIMEOUT)
