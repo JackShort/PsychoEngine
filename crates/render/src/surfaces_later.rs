@@ -145,7 +145,7 @@ impl Targets{
 impl Renderer{
     /// Whether a picture may show materials coarser than they are for a
     /// moment. Films, captures and previews wait for the pipelines instead.
-    pub(super) fn live(&self)->bool{self.film.is_none()&&self.output.is_some()}
+    pub(super) fn live(&self)->bool{self.film.is_none()&&!self.whole&&self.output.is_some()}
     /// The signals that this world needs and the surface group lacks.
     pub(super) fn outgrown(&self)->Option<opaque::Demand>{
         let p=&self.program;

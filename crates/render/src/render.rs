@@ -1006,6 +1006,8 @@ pub struct Renderer{
    /// When the device was ready and when its pipelines were, by `timestamp`.
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
    switching:bool,possible:Kinds,
+   /// Opened with `wholeTextures`, for pictures that wait for everything.
+   whole:bool,
    #[cfg(not(target_arch="wasm32"))]later:Option<later::Later>,
    /// The kinds that the next level opens with.
    first:Kinds,
@@ -1402,7 +1404,7 @@ impl Renderer{
    }
 }
 /// The quality tier and the memory pools that suit the game and the card.
-struct Choice{tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,asked:crate::tier::RenderBudgets,card:Option<crate::pools::Card>,source:&'static str,reason:&'static str}
+struct Choice{tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,asked:crate::tier::RenderBudgets,card:Option<crate::pools::Card>,source:&'static str,reason:&'static str,whole:bool}
 /// The files that `Contents` come from.
 struct Source{manifest:Manifest,base:Vec<u8>,
    /// The maps to start with, unless the host installs them later.
@@ -1475,7 +1477,7 @@ impl Plan{
          let set=project.game.budgets.as_ref().and_then(|b|b.rendering.as_ref()).and_then(|r|r.virtual_cache_mib);
          if !compact{render_budgets.virtual_cache_bytes=set.map_or(tier.virtual_budget(),|v|(v as usize)<<20)}
       }
-      let choice=Choice{tier,render_budgets,asked,card,source,reason};
+      let choice=Choice{tier,render_budgets,asked,card,source,reason,whole:options.whole_textures};
       let graph=project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
       let forward=ForwardFeatures::new(project,switching);
@@ -1512,7 +1514,7 @@ impl Plan{
    /// renderer is handed on.
    #[inline(never)]
    fn join(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Box<Programs>,contents:Box<Contents>)->JsResult<Renderer>{
-      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
+      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason,whole},resolve,scale,rtt}=self;
       let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
@@ -1548,7 +1550,7 @@ impl Plan{
          anti_aliasing:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None,
          #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
-         switching,possible:possible(&game.project,switching),later:None,first:Kinds::default(),behind:None})
+         switching,whole,possible:possible(&game.project,switching),later:None,first:Kinds::default(),behind:None})
    }
 }
 impl Renderer{

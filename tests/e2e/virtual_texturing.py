@@ -346,6 +346,16 @@ def play_levels(c, state, out, native):
     subprocess.run(["node", "tests/e2e/virtual-levels.mjs", web["path"], str(out / "levels-browser.json")],
                    cwd=root, check=True, timeout=600)
     result["browser"] = json.loads((out / "levels-browser.json").read_text())
+    # A capture that crosses into the vault waits for its tiles.
+    run = c("run.start", revision=c("session.attach")["revision"], requestKey="travel")["run"]
+    c("run.step", run=run, expectedTick=0, ticks=TRAVEL + 20, requestKey="travelled")
+    recording = c("run.recording", run=run)["recording"]
+    for backend in ["browser", "native"][:1 + native]:
+        shot = c("render.capture", build=state["build"], recording=recording, tick=TRAVEL + 10, profile="standard",
+                 resolution=[960, 540], backend=backend, requestKey="vault-" + backend)
+        tiles, = shot["virtualTiles"]
+        assert tiles["settled"] and tiles["residentTiles"] > 0 and tiles["missingTiles"] == 0, (backend, tiles)
+        print(backend, "capture", json.dumps(tiles), flush=True)
     if native:
         exported = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
         work = out / "levels-desktop"
