@@ -850,11 +850,15 @@ impl Program {
         }
     }
 }
+/// One draw of a piece in one list. Most pieces are in several, and sorting
+/// moves the rows, so the instance itself stays in one place.
+#[derive(Clone, Copy)]
 struct Pending {
     start: u32,
     count: u32,
     distance: f32,
-    object: Object,
+    /// Its row in the frame's instances.
+    object: u32,
     /// The forward program that shades the piece when it is opaque.
     program: Program,
     /// Whether the piece can discard fragments in the coverage prepass
@@ -894,7 +898,7 @@ impl Batch {
         self.custom_ranges.clear();
         self.custom_gbuf_end = 0;
     }
-    fn compile(&mut self, instances: &mut Vec<Object>, transparent: bool) {
+    fn compile(&mut self, objects: &[Object], instances: &mut Vec<Object>, transparent: bool) {
         self.draws.clear();
         self.builtin_end = 0;
         self.starts = [0; 3];
@@ -908,7 +912,7 @@ impl Batch {
                 .sort_by(|a, b| b.distance.total_cmp(&a.distance));
             for item in self.pending.drain(..) {
                 let start = instances.len() as u32;
-                instances.push(item.object);
+                instances.push(objects[item.object as usize]);
                 if let Some(last) = self.draws.last_mut() {
                     if last.indices.start == item.start && last.custom_master == item.custom_master {
                         last.instances.end += 1;
@@ -939,6 +943,7 @@ impl Batch {
             (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
                 .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
                 .then_with(|| a.distance.total_cmp(&b.distance))
+                .then_with(|| a.object.cmp(&b.object))
         });
         let mut groups: Vec<(bool, u32, Program, bool, f32, u32, u32, usize, usize)> = Vec::new();
         let mut i = 0;
@@ -981,9 +986,7 @@ impl Batch {
                 finished_builtin = true;
             }
             let inst_start = instances.len() as u32;
-            for item in &self.pending[begin..end] {
-                instances.push(item.object);
-            }
+            instances.extend(self.pending[begin..end].iter().map(|item| objects[item.object as usize]));
             if let Some(reach) = &mut self.reach {
                 reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
             }
@@ -1147,6 +1150,8 @@ struct Planner {
     pair: f32,
     transparent: Batch,
     instances: Vec<Object>,
+    /// Every piece in some list this frame, once.
+    objects: Vec<Object>,
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
@@ -1420,6 +1425,7 @@ impl Planner {
             strands: true,
             transparent: Batch::default(),
             instances: vec![],
+            objects: vec![],
             joints: vec![],
             stamps: Default::default(),
             morphs,
@@ -1512,6 +1518,7 @@ impl Planner {
         let sight = sight.into();
         self.jobs.reset();
         self.instances.clear();
+        self.objects.clear();
         self.joints.clear();
         self.stamps.clear();
         for model in &mut self.models{model.samples.reset();}
@@ -2477,6 +2484,8 @@ impl Planner {
                         uv_xform,
                         custom_mat,
                     };
+                    let object_row = self.objects.len() as u32;
+                    self.objects.push(object);
                     let (start, count) = if part.high {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
                         (gpu.loaded.unwrap() + idx, n)
@@ -2503,7 +2512,7 @@ impl Planner {
                             start,
                             count,
                             distance: bc.distance_squared(view.eye),
-                            object,
+                            object: object_row,
                             program,
                             masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
                             deferred: deferred_eligible,
@@ -2651,7 +2660,7 @@ impl Planner {
                             start,
                             count,
                             distance: bc.distance_squared(view.eye),
-                            object,
+                            object: object_row,
                             program: Program::Plain,
                             masked: shadow_masked,
                             deferred: false,
@@ -2754,7 +2763,7 @@ impl Planner {
                                 start,
                                 count,
                                 distance: piece_dist,
-                                object,
+                                object: object_row,
                                 program: Program::Plain,
                                 masked: shadow_masked,
                                 deferred: false,
@@ -2869,12 +2878,12 @@ impl Planner {
             }
             self.proxies.truncate(proxy_limit);
         }
-        self.opaque.compile(&mut self.instances, false);
-        self.transparent.compile(&mut self.instances, true);
-        self.viewmodel_opaque.compile(&mut self.instances, false);
-        self.viewmodel_transparent.compile(&mut self.instances, true);
+        self.opaque.compile(&self.objects, &mut self.instances, false);
+        self.transparent.compile(&self.objects, &mut self.instances, true);
+        self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
+        self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
         if sun_frustums.is_none() || self.shadow_keys.is_some() {
-            self.shadow.compile(&mut self.instances, false);
+            self.shadow.compile(&self.objects, &mut self.instances, false);
         } else {
             self.shadow.clear();
         }
@@ -2892,7 +2901,7 @@ impl Planner {
         for (k, action) in actions.into_iter().enumerate() {
             if action.draws_static() {
                 let n = self.sun_static[k].pending.len();
-                self.sun_static[k].compile(&mut self.instances, false);
+                self.sun_static[k].compile(&self.objects, &mut self.instances, false);
                 self.sun_drawn_parts[k] += n;
                 self.sun_drawn_draws[k] += self.sun_static[k].draws.len();
                 drawn_triangles += self.sun_static[k]
@@ -2912,7 +2921,7 @@ impl Planner {
             }
             if action.draws_dynamic() {
                 let n = self.sun_dynamic[k].pending.len();
-                self.sun_dynamic[k].compile(&mut self.instances, false);
+                self.sun_dynamic[k].compile(&self.objects, &mut self.instances, false);
                 self.sun_drawn_parts[k] += n;
                 self.sun_drawn_draws[k] += self.sun_dynamic[k].draws.len();
                 drawn_triangles += self.sun_dynamic[k]
@@ -4144,7 +4153,7 @@ mod strand_tests {
             start,
             count: 3,
             distance: 0.,
-            object: Object::zeroed(),
+            object: 0,
             program: if living { Program::Living } else { Program::Plain },
             masked: false,
             deferred: false,
@@ -4155,24 +4164,24 @@ mod strand_tests {
         // Two copies of one piece wear different materials: one plain, one skin.
         batch.pending.extend([piece(30, true), piece(10, false), piece(30, false), piece(30, false), piece(20, true), piece(20, true)]);
         let mut instances = vec![];
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, d.instances.len())).collect();
         assert_eq!(starts, [(10, 1), (30, 2), (20, 2), (30, 1)]);
         assert_eq!(batch.starts, [0, 2, 2]);
         // With no skin or hair, every draw is plain.
         batch.pending.extend([piece(30, false), piece(10, false)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.of(Program::Plain).len()), (batch.draws.len(), 2));
         // The last plain piece and the first of skin can be the same piece.
         batch.pending.extend([piece(30, true), piece(30, false)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts[2], batch.draws.len()), (1, 2));
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts, batch.draws.len()), ([0; 3], 0));
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: 0, program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),
@@ -4182,14 +4191,14 @@ mod strand_tests {
             piece(20, Program::Deep),
         ]);
         let mut instances = vec![];
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         let starts = |d: &[Draw]| d.iter().map(|d| (d.indices.start, d.instances.len())).collect::<Vec<_>>();
         assert_eq!(starts(batch.of(Program::Plain)), [(10, 1), (20, 1)]);
         assert_eq!(starts(batch.of(Program::Deep)), [(20, 2)]);
         assert_eq!(starts(batch.of(Program::Living)), [(30, 1)]);
         // Without deep pieces, skin starts where plain ends.
         batch.pending.extend([piece(30, Program::Living), piece(10, Program::Plain)]);
-        batch.compile(&mut instances, false);
+        batch.compile(&[Object::zeroed()], &mut instances, false);
         assert_eq!((batch.starts, batch.of(Program::Deep).len()), ([0, 1, 1], 0));
         // Families: skin and hair live, eyes are deep with or without relief.
         assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(|f| Program::of(f, false)), [
