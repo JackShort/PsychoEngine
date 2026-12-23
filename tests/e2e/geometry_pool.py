@@ -43,9 +43,14 @@ FRONT = dict(eye=[0, 4.2, 6], target=[0, 4.2, -14], fov=48)
 BACK = dict(eye=[0, 4.2, 6], target=[0, 4.2, 26], fov=48)
 
 
+# The share of a card's memory that the pools may take. A Mac's graphics
+# processor uses the computer's own memory, so it is half as much there.
+SHARE = .35 if sys.platform == "darwin" else .7
+
+
 def card(pool):
     """Graphics memory that leaves this many MiB to the geometry pool."""
-    return round(pool * (TEXTURES + GEOMETRY + SHADOWS) / GEOMETRY / .7)
+    return round(pool * (TEXTURES + GEOMETRY + SHADOWS) / GEOMETRY / SHARE)
 
 
 def author(engine, out, density):
