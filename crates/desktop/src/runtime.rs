@@ -155,6 +155,8 @@ pub struct FrameArgs {
     pub pulse: Option<Map<String, Value>>,
     pub camera: Option<Value>,
     pub reduced_motion: bool,
+    /// Shading that automatic resolution turned off.
+    pub shading: Option<Value>,
     /// The interval the pacing policy aims for, in milliseconds.
     pub target_ms: f64,
 }
@@ -3171,6 +3173,9 @@ impl Runtime {
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
         opts.insert("live".into(), json!(true));
+        if let Some(shading) = args.shading {
+            opts.insert("shading".into(), shading);
+        }
         let views = self.seat_views(chosen, args.menu, args.reduced_motion, alpha, size);
         let split = !views.is_empty();
         if split {

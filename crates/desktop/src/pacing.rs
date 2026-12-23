@@ -1,9 +1,10 @@
 //! Presentation pacing, ported from `web/resolution.mjs`. A decision changes
 //! only the spatial render targets and how often a frame is submitted. It
 //! never reaches the projection, the fixed tick clock or the UI scale.
+use crate::relief::{Relief, Window};
 use serde_json::{Value, json};
 
-fn round2(v: f64) -> f64 {
+pub(crate) fn round2(v: f64) -> f64 {
     (v * 100. + 0.5).floor() / 100.
 }
 
@@ -84,6 +85,7 @@ pub struct Resolution {
     intervals: Vec<f64>,
     last: Value,
     history: Vec<Value>,
+    relief: Relief,
 }
 impl Resolution {
     pub fn new(compact: bool, preference: Option<f64>) -> Self {
@@ -96,7 +98,8 @@ impl Resolution {
             memory_budget: if compact { 192. } else { 384. } * 1048576.,
             memory: Value::Null,
             memory_stuck: false,
-            // Desktop TSR holds sharp detail cleanly down to 50% internal scale.
+            // Down to here a lower scale costs sharpness but no steadiness in
+            // motion, and it saves more than the shading that goes next.
             floor: 0.50,
             start,
             scale: start,
@@ -116,6 +119,7 @@ impl Resolution {
             intervals: vec![],
             last: Value::Null,
             history: vec![],
+            relief: Relief::new(compact),
         };
         if let Some(scale) = preference {
             this.configure(&json!(scale), 0);
@@ -145,6 +149,15 @@ impl Resolution {
         self.gpu.clear();
         self.intervals.clear();
         self.last = Value::Null;
+        self.relief.reset_window();
+    }
+    /// The step that automatic resolution is on, for the interface's model.
+    pub fn relief(&self) -> Value {
+        if self.relief.active() { self.relief.summary() } else { Value::Null }
+    }
+    /// The shading switches to turn off, for the renderer's `shading` option.
+    pub fn shading(&self) -> Option<Value> {
+        if matches!(self.mode, Scale::Auto) { self.relief.shading() } else { None }
     }
     /// `"auto"` or a fixed fraction from 0.46 to 1.
     pub fn configure(&mut self, mode: &Value, frame: u32) -> bool {
@@ -164,6 +177,7 @@ impl Resolution {
         self.pressure_ceiling = None;
         self.stable_windows = 0;
         self.last_change_frame = None;
+        self.relief.clear();
         self.reset(frame);
         true
     }
@@ -290,6 +304,25 @@ impl Resolution {
         });
         self.gpu.clear();
         self.intervals.clear();
+        // At the floor, shading gives way, and it all comes back before the
+        // scale rises again.
+        if at_floor || self.relief.active() {
+            let window = Window { frame, p90, drops, memory, gpu_budget: self.gpu_budget, interval };
+            if let Some(mut change) = self.relief.evaluate(&window) {
+                change["from"] = json!(self.scale);
+                change["to"] = json!(self.scale);
+                self.note(change.clone());
+                self.reset(frame);
+                return Some(change);
+            }
+            if self.relief.active() {
+                self.fast = 0;
+                self.slow = 0;
+                return None;
+            }
+        } else {
+            self.relief.reset_window();
+        }
         let over = match p90 {
             Some(p) => p > self.gpu_budget,
             None => drops.is_some_and(|d| d > 0.16),
@@ -376,12 +409,15 @@ impl Resolution {
         change["to"] = json!(next);
         change["reason"] = json!(reason);
         self.scale = next;
-        self.history.push(change.clone());
+        self.note(change.clone());
+        self.reset(frame);
+        Some(change)
+    }
+    fn note(&mut self, change: Value) {
+        self.history.push(change);
         if self.history.len() > 32 {
             self.history.remove(0);
         }
-        self.reset(frame);
-        Some(change)
     }
     pub fn report(&self) -> Value {
         json!({
@@ -394,6 +430,7 @@ impl Resolution {
             "history": self.history,
             "targetMs": self.ms,
             "memory": self.memory,
+            "relief": self.relief.report(),
         })
     }
 }
@@ -709,21 +746,40 @@ mod tests {
     }
 
     #[test]
-    fn tsr_desktop_pacing_rides_half_scale_and_recovers_conservatively_without_chatter() {
+    fn heavy_load_lowers_the_scale_then_the_shading_and_both_recover_without_chatter() {
         let mut r = Resolution::new(false, None);
         r.set_resolve_size(1920, 1080);
-        assert!((r.floor - 0.50).abs() < 1e-6);
+        assert_eq!((r.floor, Resolution::new(true, None).floor), (0.5, 0.5));
         assert!((quantize_scale(0.42, 1920, 1080, 0.50) - 0.50).abs() < 1e-6);
         assert!((quantize_scale(1.05, 1920, 1080, 0.50) - 1.00).abs() < 1e-6);
 
         let mut frame = 0u32;
-        // Sustained heavy GPU load walks smoothly down through 0.50..0.85 to 0.50 floor.
-        for _ in 0..12 {
+        // Twice the budget walks the scale down to the floor. Shading stays whole until then.
+        while r.scale > r.floor {
+            assert_eq!((r.shading(), r.relief()), (None, Value::Null));
             feed_window(&mut r, frame, 24.0);
             frame += 32;
+            assert!(frame < 32 * 20, "expected the scale to reach its floor, got {}", r.scale);
         }
-        assert!((r.scale - 0.50).abs() < 1e-6, "expected desktop TSR to reach 0.50 floor, got {}", r.scale);
         assert_eq!(r.report()["floor"], 0.50);
+        // At the floor, a load a little over the budget costs no shading.
+        for _ in 0..6 {
+            assert!(feed_window(&mut r, frame, 18.0).is_none());
+            frame += 32;
+        }
+        assert_eq!(r.shading(), None);
+        // Far over it, the steps follow in order, two windows each.
+        for (tier, label) in ["no-mesh-tracing", "no-sun-detail", "hard-shadows", "no-ambient-occlusion"].iter().enumerate() {
+            assert!(feed_window(&mut r, frame, 24.0).is_none());
+            let step = feed_window(&mut r, frame + 32, 24.0).expect("expected a relief step");
+            frame += 64;
+            assert_eq!((&step["kind"], &step["label"], &step["toTier"]), (&json!("relief"), &json!(label), &json!(tier + 1)));
+            assert_eq!((r.scale, &r.relief()["label"]), (r.floor, &json!(label)));
+        }
+        assert_eq!(
+            r.shading().unwrap(),
+            json!({"meshTracing":false,"sunDetail":false,"softShadows":false,"localSoftShadows":false,"ambientOcclusion":false})
+        );
 
         // Deadband (9.5 ms: above 7.8 ms promotionBudget, below 12 ms gpu_budget) causes zero churn.
         let before = r.history.len();
@@ -733,14 +789,28 @@ mod tests {
         }
         assert_eq!(r.history.len(), before);
 
-        // Strong headroom recovers conservatively after 6 qualifying windows.
+        // Strong headroom gives the shading back first, one step per 6 windows.
+        for tier in (0..4).rev() {
+            for _ in 0..5 {
+                assert!(feed_window(&mut r, frame, 4.0).is_none());
+                frame += 32;
+            }
+            let step = feed_window(&mut r, frame, 4.0).expect("expected shading to come back");
+            frame += 32;
+            assert_eq!((&step["reason"], &step["toTier"], r.scale), (&json!("relief headroom"), &json!(tier), r.floor));
+        }
+        assert_eq!(r.shading(), None);
+        // Then the scale recovers, just as slowly.
         for _ in 0..5 {
             assert!(feed_window(&mut r, frame, 4.0).is_none());
             frame += 32;
         }
-        let up = feed_window(&mut r, frame, 4.0).expect("expected conservative TSR promotion");
+        let up = feed_window(&mut r, frame, 4.0).expect("expected the scale to rise");
         assert_eq!(up["reason"], "headroom");
         assert!(r.scale > 0.50 && r.scale <= 0.57);
+        // A size that the player picked keeps its shading.
+        assert!(r.configure(&json!(0.5), frame));
+        assert_eq!((r.scale, r.shading(), r.report()["relief"]["active"].clone()), (0.5, None, json!(false)));
     }
 
     #[test]
@@ -760,7 +830,7 @@ mod tests {
         assert!(r.oscillations >= 1, "expected oscillation guard to activate");
         assert!(r.promote_windows() >= 10, "expected damped promote_windows, got {}", r.promote_windows());
         assert!(transitions <= 4, "expected anti-chatter hysteresis to cap scale transitions (got {transitions})");
-        assert!(r.scale >= 0.50 && r.scale <= 0.85, "expected TSR to settle in 0.50..0.85 (got {})", r.scale);
+        assert!(r.scale >= r.floor && r.scale <= 0.85, "expected the scale to settle below 0.85 (got {})", r.scale);
     }
 
     #[test]
@@ -774,7 +844,8 @@ mod tests {
         assert_eq!(r.report()["memory"]["scaleCanFit"], false);
         hold(&mut r, &mut frame, 16, 30., game);
         assert_eq!(r.scale, r.floor);
-        hold(&mut r, &mut frame, 90, 3., game);
+        // The shading that the load cost comes back before the scale rises.
+        hold(&mut r, &mut frame, 120, 3., game);
         assert_eq!(r.scale, 1.);
         assert!(r.history.iter().all(|c| c["reason"] != "memory"));
         // Streaming near the limit does not flip the decision back and forth.

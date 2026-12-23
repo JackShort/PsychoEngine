@@ -1508,7 +1508,7 @@ impl Platform {
         let menu = self.phase == "menu" || self.phase == "loading";
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
-            "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
+            "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available,"lastSaved":self.last_saved,
             "persistence":self.persistence,"touch":false});
@@ -1541,6 +1541,7 @@ impl Platform {
             pulse: sent.pulse.clone(),
             camera: if menu { self.menu_camera.clone() } else { self.camera.clone() },
             reduced_motion: self.settings.get("reducedMotion").is_some_and(truthy),
+            shading: self.resolution.shading(),
             target_ms: 1000. / if active { self.cadence.selected } else { 30. },
         };
         let size = Size { ..self.view.size };

@@ -12,12 +12,11 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Suggested order
 
-1. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
-2. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-3. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
-4. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
-5. Characters: ER-92, then the smaller ones.
-6. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+1. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
+2. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
+3. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
+4. Characters: ER-92, then the smaller ones.
+5. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
 
@@ -29,16 +28,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Measured.** At 1440×810, infantry went from 3 flashes and none severe on `bd124dd868923b94b9bb` to 52 and 8 severe on `1cc82a670ce37c775204`. All eight severe pixels are within x=88–107, y=154–155. At 2048×1152, the new export has 111 flashes and none severe. Both city views pass.
 - **Where to check.** Start with history rejection in `fn temporal` in `crates/render/src/shaders/screen.wgsl` at depth and colour edges. The comparison establishes a regression between exports. It does not yet identify a shader or asset cause. The previous preview is available for comparison.
 - **Verify.** Keep detail and contrast, at most 100 flashes and none severe in every stationary view. Run the moving camera checks and `crates/render/src/temporal_tests.rs` to guard against trails.
-
-### ER-42 · Resolution floors of the two players
-
-*Owner: Claude. Finished, being tested before the push.* *Medium.* Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop. Both start at 88% and share the same 12 ms GPU budget. The difference has no recorded reason: both players got the same temporal upscaler in the same commit, and only the desktop floor was lowered.
-
-- **Where.** `web/resolution.mjs` (`defaultFloor`), `crates/desktop/src/pacing.rs`.
-- **Known, from an M3 Max.** Going from 66% to 50% saves a further 13 to 18% of GPU time. At 3 px a frame, 38% of edge pixels flicker at 66% and 54% at 50%. These numbers are older than the quality tier, the memory pools and the outline fix, so measure both sides again.
-- **Also open.** The desktop has no step after its floor, while the browser turns off mesh tracing, sun detail, soft shadows and then ambient occlusion. `web/platform.mjs` passes no options, so the documented 50% floor for the browser can't be chosen.
-- **Suggestion so far.** Raise the desktop to the browser's floors and give it the same steps. It stayed at 50% until it could be compared again after the shimmer work, which is on `main` now.
-- **Check.** The same route at both floors, with output size and memory budget fixed: GPU memory, fine detail in dark foliage, frame time percentiles, and that the scale recovers after the load ends. A slow desktop GPU would settle it.
 
 ### Shadow specks and trails behind moving things
 
@@ -83,6 +72,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Mirrors after everything stops** still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
+- **ER-42, the browser's resolution floor.** Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop, with the same upscaler. The old reason for 66%, more flicker in motion, is gone: in a panned forest at 2560×1440, 10 to 14% of the edge pixels flicker at 66% and 11 to 14% at 50%. What 50% costs is sharpness: 18% of the edges are clearly off from the full-size picture, against 7 to 9%. It takes 15.2 ms instead of 18.4 ms on an M2 Max. Whether the browser should go to 50% too is best decided on a slow graphics card. The constructor in `web/resolution.mjs` takes a `floor`, but `web/platform.mjs` passes none. *Small, optional.*
 
 ## Streaming and materials
 
