@@ -1088,14 +1088,18 @@ pub fn resolve_engine_root(explicit: Option<&Path>) -> Result<PathBuf> {
             )
         });
     }
-    let compile_time_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if is_engine_checkout(&compile_time_root) {
-        return fs::canonicalize(&compile_time_root).with_context(|| {
-            format!(
-                "failed to canonicalize engine root {}",
-                compile_time_root.display()
-            )
-        });
+    // A release binary must not name the folder that it was built in.
+    #[cfg(debug_assertions)]
+    {
+        let compile_time_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        if is_engine_checkout(&compile_time_root) {
+            return fs::canonicalize(&compile_time_root).with_context(|| {
+                format!(
+                    "failed to canonicalize engine root {}",
+                    compile_time_root.display()
+                )
+            });
+        }
     }
     bail!(
         "could not locate a PsychoEngine source checkout; set ENGINE_HOME or pass --engine-root <DIR>"
