@@ -9,6 +9,10 @@
 
 pub mod author;
 pub mod cache;
+pub mod cook;
+pub mod field;
+pub mod material;
+pub mod partition;
 pub mod schema;
 pub mod store;
 

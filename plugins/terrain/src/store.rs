@@ -2,6 +2,7 @@
 //! and `Project.game.plugin_configs["terrain"]`.
 
 use crate::cache::{PrefixDigests, TerrainPlan};
+use crate::material::remove_terrain_materials;
 use crate::schema::TerrainSpec;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub struct StoredTerrain {
     pub version: u32,
     pub spec: TerrainSpec,
     pub digests: PrefixDigests,
+    #[serde(default)]
+    pub cooked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partition_entities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -46,6 +49,15 @@ pub fn list(project: &Project) -> Vec<String> {
         .collect()
 }
 
+pub fn write_stored(project: &mut Project, stored: StoredTerrain) -> Result<()> {
+    let key = doc_key(&stored.spec.id);
+    project
+        .documents
+        .insert(key, serde_json::to_value(&stored)?);
+    sync_plugin_config(project);
+    Ok(())
+}
+
 pub fn write(project: &mut Project, spec: TerrainSpec) -> Result<(StoredTerrain, TerrainPlan)> {
     spec.validate()?;
     let prev = read(project, &spec.id)?;
@@ -54,13 +66,11 @@ pub fn write(project: &mut Project, spec: TerrainSpec) -> Result<(StoredTerrain,
         version: 1,
         spec: spec.clone(),
         digests: plan.digests.clone(),
+        cooked: prev.as_ref().is_some_and(|p| p.cooked),
         partition_entities: prev.as_ref().map_or_else(Vec::new, |p| p.partition_entities.clone()),
         partition_assets: prev.as_ref().map_or_else(Vec::new, |p| p.partition_assets.clone()),
     };
-    project
-        .documents
-        .insert(doc_key(&spec.id), serde_json::to_value(&stored)?);
-    sync_plugin_config(project);
+    write_stored(project, stored.clone())?;
     Ok((stored, plan))
 }
 
@@ -78,6 +88,7 @@ pub fn remove(project: &mut Project, id: &str) -> Result<bool> {
             project.assets.remove(asset_id);
         }
     }
+    remove_terrain_materials(project, id);
     sync_plugin_config(project);
     Ok(removed.is_some())
 }

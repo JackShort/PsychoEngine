@@ -2,12 +2,14 @@
 
 use crate::TerrainPlugin;
 use crate::cache::TerrainPlan;
+use crate::cook;
 use crate::schema::TerrainSpec;
 use crate::store;
 use anyhow::{Context, Result, ensure};
 use engine::error::Args;
 use engine::plugin::{AuthorCtx, AuthorPlugin, CommandDef, CommandHandler, CommandRegistry};
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::Arc;
 use world::Project;
 use world::plugin::PluginId;
@@ -50,14 +52,10 @@ fn plan_handler() -> CommandHandler {
 fn build_handler() -> CommandHandler {
     Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
         let spec = parse_spec(args)?;
+        let root = ctx.root()?.to_path_buf();
         ctx.edit("terrain.build", args, |project| {
-            let (stored, plan) = store::write(project, spec)?;
-            Ok(json!({
-                "id": stored.spec.id,
-                "plan": plan,
-                "partitionEntities": stored.partition_entities,
-                "partitionAssets": stored.partition_assets,
-            }))
+            let receipt = cook::cook_terrain(Some(&root), project, spec)?;
+            Ok(cook::receipt_json(&receipt))
         })
     })
 }
@@ -111,6 +109,73 @@ fn inspect_handler() -> CommandHandler {
     })
 }
 
+fn sample3d_handler() -> CommandHandler {
+    Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
+        let (rev, project) = ctx.read_project(args.opt("revision"))?;
+        let id = args.text("id")?;
+        let stored = store::read(&project, id)?
+            .with_context(|| format!("unknown mesh terrain {id:?}"))?;
+        let pts = args
+            .get("points")
+            .and_then(Value::as_array)
+            .context("provide an array of [x, z] query points in `points`")?;
+        ensure!(
+            !pts.is_empty() && pts.len() <= 256,
+            "terrain.sample3d accepts 1..=256 [x, z] points"
+        );
+        let field = crate::field::TerrainField::evaluate_base(&stored.spec)?;
+        let mut weights_buf = vec![0.0f32; field.material_count.max(1)];
+        let mut samples = Vec::with_capacity(pts.len());
+        for pt in pts {
+            let arr = pt.as_array().context("each point must be [x, z]")?;
+            ensure!(arr.len() == 2, "each point must be [x, z]");
+            let x = arr[0].as_f64().context("x must be a number")? as f32;
+            let z = arr[1].as_f64().context("z must be a number")? as f32;
+            let y = field.sample_height(x, z);
+            let n = field.sample_normal(x, z);
+            let slope = field.sample_slope_deg(x, z);
+            let curvature = field.sample_curvature(x, z);
+            let masks = field.sample_masks(x, z);
+            field.sample_weights(x, z, &mut weights_buf);
+            let dominant = weights_buf
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .and_then(|(idx, _)| stored.spec.materials.get(idx))
+                .map(|m| m.id.as_str())
+                .unwrap_or("");
+            let mut layer_map = serde_json::Map::new();
+            for (idx, mat) in stored.spec.materials.iter().enumerate() {
+                let w = weights_buf.get(idx).copied().unwrap_or(0.0);
+                if w > 0.001 {
+                    layer_map.insert(mat.id.clone(), json!(w));
+                }
+            }
+            samples.push(json!({
+                "point": [x, y, z],
+                "normal": n,
+                "slopeDeg": slope,
+                "curvature": curvature,
+                "dominantMaterial": dominant,
+                "layers": layer_map,
+                "masks": {
+                    "flow": masks.flow,
+                    "wear": masks.wear,
+                    "sediment": masks.sediment,
+                    "talus": masks.talus,
+                    "wetness": masks.wetness,
+                    "skyOcclusion": masks.sky_occlusion,
+                }
+            }));
+        }
+        Ok(json!({
+            "revision": rev,
+            "id": id,
+            "samples": samples,
+        }))
+    })
+}
+
 pub fn command_defs() -> Vec<CommandDef> {
     vec![
         CommandDef {
@@ -153,6 +218,16 @@ pub fn command_defs() -> Vec<CommandDef> {
             summary: "Remove an authored Partitioned 3D Mesh Terrain document and all of its cooked partition entities and assets.",
             handler: remove_handler(),
         },
+        CommandDef {
+            name: "terrain.sample3d",
+            domain: "terrain",
+            grant: "read",
+            effect: "read",
+            signature: "revision? id points:array",
+            result: "revision id samples:array",
+            summary: "Sample exact world [x, y, z] position, surface normal, slope, curvature, physical erosion masks, and blended material weights on an authored Partitioned 3D Mesh Terrain for up to 256 [x, z] query points.",
+            handler: sample3d_handler(),
+        },
     ]
 }
 
@@ -172,6 +247,10 @@ impl AuthorPlugin for TerrainPlugin {
         store::validate_all(project, issues);
     }
 
+    fn cook(&self, root: &Path, project: &mut Project) -> Result<()> {
+        cook::cook_pending(root, project)
+    }
+
     fn patch_op_value(
         &self,
         op: &str,
@@ -181,12 +260,10 @@ impl AuthorPlugin for TerrainPlugin {
         match op {
             "terrain.build" => Some((|| {
                 let spec = parse_spec(step)?;
-                let (stored, plan) = store::write(project, spec)?;
-                Ok(json!({
-                    "op": op,
-                    "id": stored.spec.id,
-                    "plan": plan,
-                }))
+                let receipt = cook::cook_terrain(None, project, spec)?;
+                let mut out = cook::receipt_json(&receipt);
+                out["op"] = json!(op);
+                Ok(out)
             })()),
             "terrain.remove" => Some((|| {
                 let id = step.text("id")?;
