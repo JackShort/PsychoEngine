@@ -24,7 +24,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-42 · Resolution floors of the two players
 
-*Medium.* Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop. Both start at 88% and share the same 12 ms GPU budget. The difference has no recorded reason: both players got the same temporal upscaler in the same commit, and only the desktop floor was lowered.
+*Owner: Claude. Finished, being tested before the push.* *Medium.* Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop. Both start at 88% and share the same 12 ms GPU budget. The difference has no recorded reason: both players got the same temporal upscaler in the same commit, and only the desktop floor was lowered.
 
 - **Where.** `web/resolution.mjs` (`defaultFloor`), `crates/desktop/src/pacing.rs`.
 - **Known, from an M3 Max.** Going from 66% to 50% saves a further 13 to 18% of GPU time. At 3 px a frame, 38% of edge pixels flicker at 66% and 54% at 50%. These numbers are older than the quality tier, the memory pools and the outline fix, so measure both sides again.
@@ -34,9 +34,9 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Shadow specks and trails behind moving things
 
-*Medium. Four related remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
+*Medium. Only the specks are taken, the other three are free. Four related remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
 
-- **Specks.** A character's moving shadow leaves bright specks and thin streaks on a still, light floor. Seen in `render.capture` clips at 30 fps with a walking character. Not yet checked in the live player. The probable cause is history kept where only the shadow changed.
+- **Specks.** *Owner: Claude. Finished, being tested before the push.* A character's moving shadow leaves bright specks and thin streaks on a still, light floor. Seen in `render.capture` clips at 30 fps with a walking character. Not yet checked in the live player. The probable cause is history kept where only the shadow changed.
 - **Lagging soft shadow.** When the pack in Dreadnaught lands, its soft shadow trails on the ground beside it: about 324 pixels a frame in clusters, with 153 false hits in the measure.
 - **Buckle and strap.** On the desktop at low frame rates they leave a faint second copy while the pack swings open, at full and automatic scale.
 - **ER-89, dark bar.** After a dark bar moves in front of wood in grazing light, up to 2.8 of 255 per 8×8 tile remains for a few frames, and nothing with anti-aliasing off. Rendered films show clearer trails than the live player. Find out why.
@@ -77,7 +77,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-74 · Clothing is coarse for a moment after a cold restore
 
-*Medium, optional.* A loaded recording can start far from the opening scene. Visible clothing then shows coarse tiles for 10 to 14 frames, and hasn't fully recovered when a short search ends. The compact tier has no fine tiles at all, so waiting never helps there.
+*Owner: Claude, in progress.* *Medium, optional.* A loaded recording can start far from the opening scene. Visible clothing then shows coarse tiles for 10 to 14 frames, and hasn't fully recovered when a short search ends. The compact tier has no fine tiles at all, so waiting never helps there.
 
 - First confirm with frame-aligned GPU data which stage is late.
 - Then consider a bounded preparation of the restored camera while the loading screen shows, with simulation, sound and progress held still. A missing tile must never block the load.
@@ -128,7 +128,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **ER-102, material guide example.** *Small, unassigned.* On `e8d4fe68` the opening example in [custom materials](custom-materials.md) supplies `value`. The CLI rejects it in `material.validate`, then `scene.patch` reports a missing material. Use the keys in `crates/engine/src/registry.rs` and `materials.rs` — `function` for the function, `material` for validation and creation, `instance` for the child. The Dreadnaught impact test validated and bound a master and four instances with those keys. Check by running the full bronze example in a blank project through inspection and capture.
+- **ER-102, material guide example.** *Owner: Claude. Finished, being tested before the push.* *Small.* On `e8d4fe68` the opening example in [custom materials](custom-materials.md) supplies `value`. The CLI rejects it in `material.validate`, then `scene.patch` reports a missing material. Use the keys in `crates/engine/src/registry.rs` and `materials.rs` — `function` for the function, `material` for validation and creation, `instance` for the child. The Dreadnaught impact test validated and bound a master and four instances with those keys. Check by running the full bronze example in a blank project through inspection and capture.
 - **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
 - **Lamps and flashlights don't light streamed ground.** The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
@@ -140,7 +140,7 @@ What a solution needs, read from the code and not tried:
 
 ### Interface in native captures
 
-*Medium. Not started.* `render.capture` uses the native preview worker by default, but only the browser worker draws the player's interface. A capture with `interface` therefore runs in the browser and says so in `backendFallback`. With `backend: "native"` it is refused.
+*Owner: Claude. Finished, being tested before the push.* *Medium.* `render.capture` uses the native preview worker by default, but only the browser worker draws the player's interface. A capture with `interface` therefore runs in the browser and says so in `backendFallback`. With `backend: "native"` it is refused.
 
 **Wanted.** `"composite"`, `"layer"` and the object form for stills and clips, equal to the browser worker at the same tick.
 
@@ -174,7 +174,7 @@ What a solution needs, read from the code and not tried:
 
 ### ER-103 · Preserve camera clip distances in offline previews
 
-*Optional, unassigned. Reproduced in Meridian on `433d2efc`, code checked on `3739de85`.* The district overview shows sky in a native `render.sweep` while five closer views render. Set a named camera's eye to [503.4235, 536.9042, 410.451], target [154, 20, −79], vertical FOV 32°, `nearMeters: 0.07`, `farMeters: 1940`. Put a solid building at the target, 793 m away. Sweep the named view at tick 96, 1280 × 720, 10 warmup frames. Inspect the tile lens. Both clip distances are missing.
+*Owner: Claude. Finished, being tested before the push.* *Optional. Reproduced in Meridian on `433d2efc`, code checked on `3739de85`.* The district overview shows sky in a native `render.sweep` while five closer views render. Set a named camera's eye to [503.4235, 536.9042, 410.451], target [154, 20, −79], vertical FOV 32°, `nearMeters: 0.07`, `farMeters: 1940`. Put a solid building at the target, 793 m away. Sweep the named view at tick 96, 1280 × 720, 10 warmup frames. Inspect the tile lens. Both clip distances are missing.
 
 - **Confirmed.** `resolve_lens` in `crates/desktop/src/preview_worker/session.rs` and `drawView` in `tools/preview.mjs` rebuild the lens with eye, target, field of view and roll. The renderer falls back to 490 m for the far plane (`crates/world/src/schema.rs`). `PreviewCamera` in `crates/engine/src/preview.d.ts` omits the pair too. Browser observation is by source inspection.
 - **Today.** Use the exported player to review the wide shot and closer cameras for the sweep. No engine change in this report.
@@ -215,7 +215,7 @@ What a solution needs, read from the code and not tried:
 
 ### ER-92 · Reimport a character that has hit regions
 
-*Medium, optional. Not started, plan read from the code.* Importing a changed clip for a character whose actor has `hitRegions` fails with "needs a pose binding". The workaround is to detach the regions, bind and restore them.
+*Owner: Claude. Finished, being tested before the push.* *Medium, optional.* Importing a changed clip for a character whose actor has `hitRegions` fails with "needs a pose binding". The workaround is to detach the regions, bind and restore them.
 
 - **Cause.** `finish()` in `crates/engine/src/assets.rs` replaces the asset's settings, including the rig pin, and then validates. `plugin.animation.bind` never gets its turn.
 - **Plan.** An explicit `rebind: true` for `asset.import` that makes the new pin before `validate(p)`. `Db::edit` already works on a copy and publishes one revision, so a failure or a dry run leaves the old one alone.
@@ -234,7 +234,7 @@ What a solution needs, read from the code and not tried:
 ### Smaller character items
 
 - **ER-81, step up under a low ceiling.** The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
-- **Trapped followers wake each other.** In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
+- **Trapped followers wake each other.** *Owner: Claude, in progress.* In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
 
@@ -251,8 +251,8 @@ What a solution needs, read from the code and not tried:
 
 - **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
-- **Undo of a removed parameter.** When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
-- **Redo of a live edit.** The desktop player can undo one but has no command to apply it again. *Small, low priority.*
+- **Undo of a removed parameter.** *Owner: Claude, in progress.* When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
+- **Redo of a live edit.** *Owner: Claude, in progress.* The desktop player can undo one but has no command to apply it again. *Small, low priority.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 - **Cue aliases** (`{'graph': 'growl', 'pitch': 0.94}`) were compared only in the offline mixer. Check them live and after a restore. *Small.*
 
@@ -260,21 +260,21 @@ What a solution needs, read from the code and not tried:
 
 - **ER-104 · Modifier keys and bindings.** *Owner: Codex (Meridian), in progress.* Meridian's original survey uses Option-click for demolition. On `433d2efc`, bind an action to `["AltLeft","AltRight"]` and run `project.validate`. The `project.compile` check reports `unavailable binding AltLeft`. On `3739de85`, `crates/interface/src/controls.rs` reserves modifier keys. The pointer paths in `crates/desktop/src/platform.rs`, `web/platform.mjs` and `crates/interface/src/input.rs` expose Shift and Control but omit Alt. The survey uses B + click or Control/Command-click. Adding bindable Control, Shift, Alt/Option and Meta/Command, including combinations and pointer modifiers, while preserving system shortcuts. Check both sides, remaps, click, release, combinations and focus loss on desktop and web. Verify ordinary clicks and OS shortcuts still work. Epic models Alt in [action bindings](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/FInputActionKeyMapping) and exposes its state on [input events](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/SlateCore/FInputEvent).
 
-- **Two touchscreens on the desktop.** A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
-- **ER-87, a UI source over 48 KiB** is refused with the file's name and the limit only (`crates/interface/src/jsx.rs`). Add its size in UTF-8 bytes, and suggest `ui.initial` for fixed data. Check multibyte text on both sides of the limit, and that line numbers stay right. *Small, optional.*
-- **ER-39, a full interface atlas.** `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
-- **Hot patches in rooms of SDK games.** `crates/engine/src/network/hotpatch.rs` seems to compile a replacement script without the game's libraries and behaviors. Reproduce it first. *Small.*
+- **Two touchscreens on the desktop.** *Owner: Claude, in progress.* A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
+- *Owner: Claude. Finished, being tested before the push.* **ER-87, a UI source over 48 KiB** is refused with the file's name and the limit only (`crates/interface/src/jsx.rs`). Add its size in UTF-8 bytes, and suggest `ui.initial` for fixed data. Check multibyte text on both sides of the limit, and that line numbers stay right. *Small, optional.*
+- **ER-39, a full interface atlas.** *Owner: Claude. Finished, being tested before the push.* `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
+- **Hot patches in rooms of SDK games.** *Owner: Claude. Finished, being tested before the push.* `crates/engine/src/network/hotpatch.rs` seems to compile a replacement script without the game's libraries and behaviors. Reproduce it first. *Small.*
 
 ## Startup and long frames
 
 - **An early pause on the desktop.** In 5 of 6 launches of Dreadnaught, one frame in the first 45 waited 0.46 to 1.56 s for a display image. The first frame finishes late on the GPU, and the wait grows with memory pressure (rank correlation 0.95 over 12 launches). Up to 23 frames queue behind it. Measure memory per launch and try a smaller first frame. Repeat 12 launches with free memory to confirm it. *Medium.*
 - **A stalled game clock.** The native player's clock stood still once for about 0.47 s early in a run. Not traced. *Small.*
-- **Stack while a browser game starts.** Handing the new renderer to the page takes about 870 KB of the 1 MiB of stack a browser build has: three copies of the renderer at 88 KB each, and about 600 KB that `Renderer::connect` itself uses. In December 2026 it overflowed, and every 3D web game stopped while loading with "memory access out of bounds". A size limit next to `Renderer` in `crates/render/src/render.rs` now guards the copies, but nothing guards `connect`. Build the renderer on the heap from the start and hand over only a pointer, then find what else `connect` keeps on the stack. Unit tests can't see this, so check by starting an exported game in a browser. *Medium, worth doing.*
+- **Stack while a browser game starts.** *Owner: Claude. Finished, being tested before the push.* Handing the new renderer to the page takes about 870 KB of the 1 MiB of stack a browser build has: three copies of the renderer at 88 KB each, and about 600 KB that `Renderer::connect` itself uses. In December 2026 it overflowed, and every 3D web game stopped while loading with "memory access out of bounds". A size limit next to `Renderer` in `crates/render/src/render.rs` now guards the copies, but nothing guards `connect`. Build the renderer on the heap from the start and hand over only a pointer, then find what else `connect` keeps on the stack. Unit tests can't see this, so check by starting an exported game in a browser. *Medium, worth doing.*
 - **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
 - **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
-- **Request threads of a debug daemon** get a 2 MiB stack when it is started outside cargo, which is too small for `run.sweep`. Give them an explicit size. *Small, low priority.*
-- **Embedded games may give up during a long shader compile.** `web/embed.mjs` ends a start after 60 s by default, the same moment as the "still compiling" message in `web/runtime.mjs` (`slowConnect`). Found by reading, not reproduced. See it by embedding a game whose third `createRenderPipelineAsync` never resolves, with `timeout` unset. A compile of 70 s should still reach `player.ready`, and a start that hangs without a message should still fail. *Small, worth doing.*
-- **Two graphics crashes while the adapter is requested** can show "Graphics unavailable" where "Graphics stopped" is right (2 of 4 such runs). Only the advice in the text is wrong. See `recover()` in `web/runtime.mjs`. *Small, low priority.*
+- *Owner: Claude. Finished, being tested before the push.* **Request threads of a debug daemon** get a 2 MiB stack when it is started outside cargo, which is too small for `run.sweep`. Give them an explicit size. *Small, low priority.*
+- **Embedded games may give up during a long shader compile.** *Owner: Claude. Finished, being tested before the push.* `web/embed.mjs` ends a start after 60 s by default, the same moment as the "still compiling" message in `web/runtime.mjs` (`slowConnect`). Found by reading, not reproduced. See it by embedding a game whose third `createRenderPipelineAsync` never resolves, with `timeout` unset. A compile of 70 s should still reach `player.ready`, and a start that hangs without a message should still fail. *Small, worth doing.*
+- *Owner: Claude. Finished, being tested before the push.* **Two graphics crashes while the adapter is requested** can show "Graphics unavailable" where "Graphics stopped" is right (2 of 4 such runs). Only the advice in the text is wrong. See `recover()` in `web/runtime.mjs`. *Small, low priority.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
 ## Not checked yet
