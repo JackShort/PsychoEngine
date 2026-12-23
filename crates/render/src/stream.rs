@@ -188,7 +188,7 @@ impl Resources{
     let mut state=crate::render::ShadowState::default();
     let visual_wind=self.visuals.as_ref().is_some_and(|v|v.has_wind());
     let wind=wind_strength!=0.&&(self.shadow_count>0||self.instances.count>0||visual_wind);
-    state.wind=wind;
+    state.wind=frustums.map(|f|wind&&!f.calm);
     if let Some(v)=&self.visuals{
         let (sh,sc,dh,dc)=v.sun_shadow_hashes();
         let (wh,nwh)=v.sun_dynamic_split_hashes();
@@ -204,6 +204,7 @@ impl Resources{
     }else{0};
     for k in 0..crate::cascades::CASCADES{
         if !frustums[k].active{continue}
+        let wind=state.wind[k];
         if let Some(l)=&self.land{
             let (hash,patches)=l.cascade(k);
             state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^hash;
@@ -242,7 +243,7 @@ impl Resources{
         v.set_shadow_attribution(enabled);
     }
  }
- pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:bool)->bool{
+ pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:[bool;crate::cascades::CASCADES])->bool{
     self.instances.commit_shadows(q,actions,wind);
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
  }
@@ -254,7 +255,7 @@ impl Resources{
     actions:[crate::cascades::Action;crate::cascades::CASCADES],
     reasons:&[Vec<crate::cascades::RefreshReason>;crate::cascades::CASCADES],
     has_dynamic:[bool;crate::cascades::CASCADES],
-    wind:bool,
+    wind:[bool;crate::cascades::CASCADES],
     clock:Option<&crate::timing::Timer>,
  ) -> crate::shadow_attribution::ShadowAttribution {
     use crate::cascades::{Action,CASCADES};
@@ -269,13 +270,13 @@ impl Resources{
     subs.extend_from_slice(self.instances.shadow_attribution());
     let mut static_mesh_renderer_tris=0usize;
     if self.shadow_count>0{
-        let (bucket,creasons)=if wind{
-            (CasterBucket::Dynamic,CasterReasons::GLOBAL_WIND_BUCKET)
-        }else{
-            (CasterBucket::Static,CasterReasons::STATIC_FULL_REDRAW)
-        };
         for k in 0..CASCADES{
-            let drawn=if wind{
+            let (bucket,creasons)=if wind[k]{
+                (CasterBucket::Dynamic,CasterReasons::GLOBAL_WIND_BUCKET)
+            }else{
+                (CasterBucket::Static,CasterReasons::STATIC_FULL_REDRAW)
+            };
+            let drawn=if wind[k]{
                 actions[k].draws_dynamic()&&(actions[k]==Action::Full||has_dynamic[k])
             }else{
                 actions[k].draws_static()
@@ -307,7 +308,7 @@ impl Resources{
         instances:self.instances.shadow_triangles,
         static_mesh:static_mesh_renderer_tris,
     };
-    ShadowAttribution::build(frame,tick,wind,actions,reasons,timings,subs,renderer_totals)
+    ShadowAttribution::build(frame,tick,wind.contains(&true),actions,reasons,timings,subs,renderer_totals)
  }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,sight:Sight<'_>,state:&world::State,alpha:f32,reset:bool,audit:bool,extra:usize,custom:Option<&mut crate::materials::CustomMaterials>){

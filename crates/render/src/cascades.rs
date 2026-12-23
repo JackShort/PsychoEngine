@@ -34,6 +34,10 @@ pub struct Frustum {
     abs_z: Vec3,
     row_len: Vec3,
     pub active: bool,
+    /// Plants cast from where they stand without wind. A live distant layer
+    /// sets it, because there they sway by less than a texel or little more,
+    /// and its depth can then be kept.
+    pub calm: bool,
 }
 impl Frustum {
     pub fn from_clip(clip: Mat4) -> Self {
@@ -48,6 +52,7 @@ impl Frustum {
                 clip.row(2).truncate().length(),
             ),
             active: true,
+            calm: false,
         }
     }
     /// Conservative world-space AABB test against `[-1, 1] x [-1, 1] x [0, 1]`.
@@ -201,6 +206,9 @@ pub struct RefreshInput {
     pub cut_or_reset: bool,
     pub offline: bool,
     pub allow_static_cache: bool,
+    /// The light view stays for several turns, so static depth is worth
+    /// keeping from its first draw on.
+    pub held: bool,
     pub cadence_due: bool,
 }
 
@@ -243,14 +251,11 @@ impl CascadeCache {
         self.cached_static = None;
         self.has_static_texture = false;
     }
-    /// Whether `scene_gen` or `sun` changed since the live layer was last drawn.
-    /// Used to force immediate recentering of distant cascades on sun movement,
-    /// page arrival, or level/material replacement.
-    pub fn needs_immediate_recenter(&self, scene_gen: u64, sun: Vec3) -> bool {
-        let Some(live) = self.live_static else {
-            return true;
-        };
-        live.scene_gen != scene_gen || live.sun_bits != sun.to_array().map(f32::to_bits)
+    /// Whether the live layer shows another scene, after a page arrival or
+    /// the replacement of a level or material. A distant layer then draws
+    /// without waiting for its turn.
+    pub fn scene_changed(&self, scene_gen: u64) -> bool {
+        self.live_static.is_none_or(|live| live.scene_gen != scene_gen)
     }
     pub fn decide(
         &mut self,
@@ -258,6 +263,7 @@ impl CascadeCache {
         dynamic_key: DynamicKey,
         force_full: bool,
         allow_static_cache: bool,
+        held: bool,
     ) -> Action {
         if force_full || self.live_static.is_none() {
             self.live_static = Some(static_key);
@@ -295,6 +301,13 @@ impl CascadeCache {
             self.live_dynamic = Some(dynamic_key);
             return Action::ComposeOverStatic;
         }
+        if held && allow_static_cache && static_key.count > 0 && dynamic_key.count > 0 {
+            self.live_static = Some(static_key);
+            self.live_dynamic = Some(dynamic_key);
+            self.cached_static = Some(static_key);
+            self.has_static_texture = true;
+            return Action::BuildStaticAndCompose;
+        }
         // Static key genuinely changed (e.g. camera moved, tree faded, page arrived).
         // Draw directly into live depth without thrashing the static backup.
         self.live_static = Some(static_key);
@@ -320,6 +333,7 @@ impl CascadeCache {
             input.dynamic_key,
             input.force_full,
             input.allow_static_cache,
+            input.held,
         );
         self.live_center_bits = Some(input.center_bits);
         self.live_width_bits = Some(input.width_bits);
@@ -396,6 +410,30 @@ impl CascadeCache {
             }
         }
         Decision { action, reasons }
+    }
+}
+
+/// The light view a live distant layer was drawn with. The sun of a day cycle
+/// turns a little every tick and a walking camera moves every frame. Neither
+/// shows in a wide texel at once, so the layer keeps its view for a while.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub center: Vec3,
+    pub sun: Vec3,
+}
+impl Held {
+    /// The view to draw with when it is the layer's turn, or `None` off turn.
+    /// The held one stays until the sun has turned so far that the shadow of
+    /// a caster half the width away moved one texel, or the focus is 1/128 of
+    /// the width off. A sun four times as far off does not wait for the turn.
+    pub fn next(held: Option<Self>, now: Self, width: f32, side: u32, turn: bool) -> Option<Self> {
+        let Some(old) = held else { return Some(now) };
+        let texels = old.sun.distance(now.sun) * 0.5 * side as f32;
+        if !turn && texels <= 4. {
+            return None;
+        }
+        let stay = texels <= 1. && old.center.distance(now.center) <= width / 128.;
+        Some(if stay { old } else { now })
     }
 }
 
@@ -530,6 +568,23 @@ mod tests {
         assert!((0..5).all(|f| film.due(0, f, false) && film.due(1, f, false)));
     }
     #[test]
+    fn a_distant_view_stays_until_a_slow_sun_or_the_focus_has_moved_a_little() {
+        let (width, side) = (Plan::width(0), 2048);
+        let at = |turned: f32, away: f32| Held { center: vec3(away, 0., 0.), sun: vec3(turned.cos(), turned.sin(), 0.) };
+        let old = at(0., 0.);
+        let next = |now, turn| Held::next(Some(old), now, width, side, turn);
+        // One texel at half the width away.
+        let texel = 2. / side as f32;
+        assert_eq!(next(at(texel * 0.9, 2.9), false), None);
+        assert_eq!(next(at(texel * 0.9, 2.9), true), Some(old));
+        assert_eq!(next(at(texel * 1.1, 0.), false), None);
+        assert_eq!(next(at(texel * 1.1, 0.), true), Some(at(texel * 1.1, 0.)));
+        assert_eq!(next(at(0., 3.1), true), Some(at(0., 3.1)));
+        // A fast sun, or a layer without depth, does not wait.
+        assert_eq!(next(at(texel * 4.1, 0.), false), Some(at(texel * 4.1, 0.)));
+        assert_eq!(Held::next(None, old, width, side, false), Some(old));
+    }
+    #[test]
     fn a_wide_view_holds_low_sun_casters_and_snaps_to_texels() {
         let sun = vec3(0.86, 0.34, 0.38).normalize();
         let width = Plan::width(1);
@@ -595,43 +650,46 @@ mod tests {
 
         let mut c = CascadeCache::default();
         // Frame 0: cold -> Full.
-        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::Full);
+        assert_eq!(c.decide(sk_a, dk_1, false, true, false), Action::Full);
         assert!(!c.has_static_texture);
         // Frame 1: nothing changed -> Skip (no static texture allocated!).
-        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::Skip);
+        assert_eq!(c.decide(sk_a, dk_1, false, true, false), Action::Skip);
         assert!(!c.has_static_texture);
         // Frame 2: static unchanged, dynamic actor animated -> BuildStaticAndCompose.
-        assert_eq!(c.decide(sk_a, dk_2, false, true), Action::BuildStaticAndCompose);
+        assert_eq!(c.decide(sk_a, dk_2, false, true, false), Action::BuildStaticAndCompose);
         assert!(c.has_static_texture);
         // Frame 3: dynamic animates again -> ComposeOverStatic (reuses static cache!).
-        assert_eq!(c.decide(sk_a, dk_1, false, true), Action::ComposeOverStatic);
+        assert_eq!(c.decide(sk_a, dk_1, false, true, false), Action::ComposeOverStatic);
         // Frame 4: dynamic actor leaves cascade -> ComposeOverStatic once to erase shadow!
-        assert_eq!(c.decide(sk_a, dk_0, false, true), Action::ComposeOverStatic);
+        assert_eq!(c.decide(sk_a, dk_0, false, true, false), Action::ComposeOverStatic);
         // Frame 5: still empty -> Skip!
-        assert_eq!(c.decide(sk_a, dk_0, false, true), Action::Skip);
+        assert_eq!(c.decide(sk_a, dk_0, false, true, false), Action::Skip);
         // A budget cut discards only the backup. If the live image still
         // matches it remains valid, but returning demand must rebuild the
         // backup before any copy, even for the same static key.
         let mut evicted = c;
         evicted.release_static();
         assert!(!evicted.has_static_texture);
-        assert_eq!(evicted.decide(sk_a, dk_0, false, true), Action::Skip);
-        assert_eq!(evicted.decide(sk_a, dk_1, false, false), Action::Full);
-        assert_eq!(evicted.decide(sk_a, dk_2, false, true), Action::BuildStaticAndCompose);
-        assert_eq!(evicted.decide(sk_a, dk_1, false, true), Action::ComposeOverStatic);
+        assert_eq!(evicted.decide(sk_a, dk_0, false, true, false), Action::Skip);
+        assert_eq!(evicted.decide(sk_a, dk_1, false, false, false), Action::Full);
+        assert_eq!(evicted.decide(sk_a, dk_2, false, true, false), Action::BuildStaticAndCompose);
+        assert_eq!(evicted.decide(sk_a, dk_1, false, true, false), Action::ComposeOverStatic);
         // Frame 6: camera moves / static changes -> Full (hysteresis avoids thrashing static cache).
-        assert_eq!(c.decide(sk_b, dk_1, false, true), Action::Full);
-        // Frame 7: page arrival bumps scene_gen -> needs_immediate_recenter & Full.
-        assert!(c.needs_immediate_recenter(1, sun));
+        assert_eq!(c.decide(sk_b, dk_1, false, true, false), Action::Full);
+        // Frame 7: page arrival bumps scene_gen -> scene_changed & Full.
+        assert!(!c.scene_changed(0) && c.scene_changed(1));
         let sk_page = StaticKey::new(clip_b, sun, 1, 222, 50);
-        assert_eq!(c.decide(sk_page, dk_1, false, true), Action::Full);
-        // Frame 8: sun moves -> needs_immediate_recenter & Full.
-        let sun2 = vec3(0.4, 0.9, 0.2).normalize();
-        assert!(c.needs_immediate_recenter(1, sun2));
+        assert_eq!(c.decide(sk_page, dk_1, false, true, false), Action::Full);
+        // A held view keeps static depth from its first draw, unless nothing
+        // moves in it and the live depth alone will do.
+        let mut held = c;
+        assert_eq!(held.decide(sk_a, dk_1, false, true, true), Action::BuildStaticAndCompose);
+        assert_eq!(held.decide(sk_a, dk_2, false, true, true), Action::ComposeOverStatic);
+        assert_eq!(held.decide(sk_b, dk_0, false, true, true), Action::Full);
         // Offline / cut always forces Full and never allocates static texture.
         let mut offline = CascadeCache::default();
-        assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
-        assert_eq!(offline.decide(sk_a, dk_1, true, false), Action::Full);
+        assert_eq!(offline.decide(sk_a, dk_1, true, false, false), Action::Full);
+        assert_eq!(offline.decide(sk_a, dk_1, true, false, false), Action::Full);
         assert!(!offline.has_static_texture);
     }
 
@@ -656,6 +714,7 @@ mod tests {
             cut_or_reset: false,
             offline: false,
             allow_static_cache: true,
+            held: false,
             cadence_due: false,
         };
 

@@ -96,14 +96,16 @@ The sun had two shadow maps: a near one sized to the view and a far one 148 m wi
 | --- | --- | --- | --- | --- |
 | Near | 18 to 56 m, from the view | 0.9 to 2.7 cm | 1.8 to 5.5 cm | every frame |
 | Far | 148 m | 7 cm | 14 cm | every frame |
-| Distant 1 | 384 m | 19 cm | 38 cm | every second frame; every third in the compact profile |
-| Distant 2 | 1,024 m | 50 cm | none | every fourth frame |
+| Distant 1 | 384 m | 19 cm | 38 cm | at most every second frame; every third in the compact profile |
+| Distant 2 | 1,024 m | 50 cm | none | at most every fourth frame |
 
 Standard maps are 2,048 texels square and compact maps 1,024. The compact profile stops at the 384 m cascade. Film frames draw every cascade on every frame.
 
 A shaded point uses the finest cascade that contains it and blends into the next one across the outer 12 percent of each cascade, so the change in texel size does not show as a line. With distant cascades on, a cascade contains the sphere of half its width around its centre rather than its whole square. A low sun stretches the square's footprint far along the ground, past the casters that the cascade drew. The last cascade fades to open sun across its border, so shadows reach 512 m from the focus in the standard profile and 192 m in the compact one. With `shadowCascades: false` the pair keeps its squares and ends at the far cascade's edge, as before. Indirect probe updates read the same cascades with a single comparison.
 
-A distant cascade keeps the light view it was last drawn with until its next turn, and each one snaps to its own texel grid, so a skipped frame shades with a consistent map. A camera cut or a reset draws all of them at once. A caster that moves inside a distant cascade can lag its shadow by up to three frames there.
+A distant cascade keeps the light view it was last drawn with, and each one snaps to its own texel grid, so a skipped frame shades with a consistent map. On its turn it takes a new view only when the focus has moved by more than 1/128 of its width, 3 m or 8 m, or the sun has turned by more than one texel at half its width, 0.056 degrees in the standard profile. Until then its static depth is reused, and only casters that move are drawn over it. A sun that jumps by more than four such texels, a new page and a camera cut do not wait for the turn. A caster that moves inside a distant cascade can lag its shadow by up to three frames there.
+
+In play, plants cast from their windless shape into the distant cascades, so a steady wind does not outdate their depth. The near and far cascades, up to 74 m from the focus, still sway. Films draw every cascade with wind and with the exact sun of each exposure.
 
 Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
 

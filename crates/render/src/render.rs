@@ -2066,7 +2066,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
-      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset||offline,skip_maps);
+      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset,offline,skip_maps);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
@@ -2196,7 +2196,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,sun_position,&shadow_state,reset,offline,skip_maps);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,reset,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
       if instances_reallocated||custom_upgraded{
@@ -3003,7 +3003,7 @@ impl Renderer{
     };
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
         draw_land(pass,level);
-        if !r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
+        if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
             pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
             if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}
@@ -3012,7 +3012,7 @@ impl Renderer{
         draw_models_cascade(pass,level,false);
     };
     let draw_pair_dynamic=|pass:&mut w::RenderPass<'_>,level:usize|{
-        if r.distant.wind&&(geo.shadow_count>0||geo.instances.count>0){
+        if r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
             pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
             if geo.shadow_count>0{pass.set_index_buffer(geo.shadow.slice(..),w::IndexFormat::Uint32);pass.draw_indexed(0..geo.shadow_count,0,0..1);}

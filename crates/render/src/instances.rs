@@ -219,11 +219,11 @@ impl Instances{
     }
     /// Append instance placements only for cascades that actually draw this frame,
     /// then upload the vertex buffer once.
-    pub fn commit_shadows(&mut self,q:&Queue,actions:[Action;CASCADES],wind:bool){
+    pub fn commit_shadows(&mut self,q:&Queue,actions:[Action;CASCADES],wind:[bool;CASCADES]){
         self.shadow_triangles=0;
         self.committed_attr.clear();
         for k in 0..CASCADES{
-            let need=if wind{actions[k].draws_dynamic()}else{actions[k].draws_static()};
+            let need=if wind[k]{actions[k].draws_dynamic()}else{actions[k].draws_static()};
             if !need||self.pending_draws[k].is_empty(){
                 self.pending_objects[k].clear();
                 self.pending_draws[k].clear();
@@ -241,12 +241,12 @@ impl Instances{
                 });
             }
             if self.collect_shadow_attribution{
-                let bucket=if wind{
+                let bucket=if wind[k]{
                     crate::shadow_attribution::CasterBucket::Dynamic
                 }else{
                     crate::shadow_attribution::CasterBucket::Static
                 };
-                let reasons=if wind{
+                let reasons=if wind[k]{
                     crate::shadow_attribution::CasterReasons::GLOBAL_WIND_BUCKET
                 }else{
                     crate::shadow_attribution::CasterReasons::STATIC_FULL_REDRAW

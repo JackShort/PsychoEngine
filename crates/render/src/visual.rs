@@ -2551,7 +2551,7 @@ impl Planner {
                         self.stats.culled += 1;
                     }
                     let mut piece_stamp = 0u64;
-                    let compute_stamp = |stamps: &mut samples::Stamps| {
+                    let compute_stamp = |stamps: &mut samples::Stamps, wind_moving: bool| {
                         // Track draw data that can affect depth, including
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
@@ -2617,7 +2617,7 @@ impl Planner {
                         || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
-                            piece_stamp = compute_stamp(&mut self.stamps);
+                            piece_stamp = compute_stamp(&mut self.stamps, wind_moving);
                             keys.push(crate::shadows::Caster {
                                 center: reach.center(),
                                 radius: reach.radius(),
@@ -2648,8 +2648,9 @@ impl Planner {
                             || (bent && self.bends_moving)
                             || custom_masked_prog
                             || has_wpo;
-                        let piece_dynamic = piece_non_wind_dynamic || wind_moving;
-                        let attr_info = self.collect_shadow_attribution.then(|| {
+                        // Two answers: in a cascade where plants sway, and in a calm one.
+                        let attr_info = [wind_moving, false].map(|wind_moving| self.collect_shadow_attribution.then(|| {
+                            let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                             use crate::shadow_attribution::{
                                 BoundsAabb, CasterBucket, CasterLod, CasterReasons,
                             };
@@ -2700,8 +2701,8 @@ impl Planner {
                                 ((root_index as u64) << 32) | (part_index as u64),
                                 BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
                             )
-                        });
-                        let mut sun_stamp = 0u64;
+                        }));
+                        let mut sun_stamps = [0u64; 2];
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
                         let piece_dist = bc.distance_squared(view.eye);
@@ -2709,14 +2710,23 @@ impl Planner {
                             if !hit {
                                 continue;
                             }
-                            if sun_stamp == 0 {
-                                if piece_stamp == 0 {
-                                    piece_stamp = compute_stamp(&mut self.stamps);
-                                }
+                            let calm = wind_moving && sun_frustums.is_some_and(|f| f[k].calm);
+                            let wind_moving = wind_moving && !calm;
+                            let piece_dynamic = piece_non_wind_dynamic || wind_moving;
+                            if sun_stamps[calm as usize] == 0 {
+                                let stamp = if calm {
+                                    compute_stamp(&mut self.stamps, false)
+                                } else {
+                                    if piece_stamp == 0 {
+                                        piece_stamp = compute_stamp(&mut self.stamps, wind_moving);
+                                    }
+                                    piece_stamp
+                                };
                                 // Mix entity tag and piece index so identical instances cannot cancel.
                                 let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
-                                sun_stamp = (piece_stamp ^ id_mix).max(1);
+                                sun_stamps[calm as usize] = (stamp ^ id_mix).max(1);
                             }
+                            let sun_stamp = sun_stamps[calm as usize];
                             let item = Pending {
                                 start,
                                 count,
@@ -2738,7 +2748,7 @@ impl Planner {
                                 if piece_non_wind_dynamic {
                                     self.sun_non_wind_dynamic_hash[k] = self.sun_non_wind_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 }
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info {
+                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
                                     self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,
@@ -2759,7 +2769,7 @@ impl Planner {
                                 self.sun_static[k].pending.push(item);
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_static_count[k] += 1;
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info {
+                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
                                     self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,

@@ -5,7 +5,7 @@ use super::*;
 use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
-    DynamicKey, Frustum, LAYERS, Plan, RefreshInput, RefreshReason, StaticKey,
+    DynamicKey, Frustum, Held, LAYERS, Plan, RefreshInput, RefreshReason, StaticKey,
 };
 use wgpu as w;
 
@@ -28,7 +28,8 @@ pub(crate) struct ShadowState {
     pub dynamic_counts: [u32; CASCADES],
     pub wind_hashes: [u64; CASCADES],
     pub non_wind_dynamic_hashes: [u64; CASCADES],
-    pub wind: bool,
+    /// Whether wind moves the plants of each cascade.
+    pub wind: [bool; CASCADES],
 }
 
 /// Per-frame sun cascade frustums plus snapped geometry metadata used to
@@ -39,6 +40,7 @@ pub(crate) struct FrustumPlan {
     pub centers: [[u32; 3]; CASCADES],
     pub widths: [u32; CASCADES],
     pub cadence_due: [bool; CASCADES],
+    pub suns: [Vec3; CASCADES],
 }
 
 pub(super) struct Distant {
@@ -51,6 +53,7 @@ pub(super) struct Distant {
     /// until the layer's next turn.
     pub clip: [Mat4; LAYERS],
     valid: [bool; LAYERS],
+    held: [Held; DISTANT],
     /// Layers that require GPU work (render or static restore) this frame.
     pub due: [bool; LAYERS],
     /// Per-cascade action for all 5 sun cascades (0=near, 1=far, 2..3=distant, 4=detail).
@@ -60,7 +63,7 @@ pub(super) struct Distant {
     caches: [CascadeCache; CASCADES],
     pub scene_gen: u64,
     pub has_dynamic: [bool; CASCADES],
-    pub wind: bool,
+    pub wind: [bool; CASCADES],
     pub plan: Plan,
     frames: u32,
     near_draws: u32,
@@ -110,13 +113,14 @@ impl Distant {
             uniforms,
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
+            held: [Held { center: Vec3::ZERO, sun: Vec3::Y }; DISTANT],
             due: [false; LAYERS],
             actions: [Action::Skip; CASCADES],
             reasons: std::array::from_fn(|_| vec![RefreshReason::ColdStart]),
             caches: [CascadeCache::default(); CASCADES],
             scene_gen: 0,
             has_dynamic: [false; CASCADES],
-            wind: false,
+            wind: [false; CASCADES],
             plan: Plan::new(false, false, false, false),
             frames: 0,
             near_draws: 0,
@@ -207,9 +211,11 @@ impl Distant {
         sun: Vec3,
         frame: u32,
         fresh: bool,
+        offline: bool,
         skip: bool,
     ) -> FrustumPlan {
-        let mut out = FrustumPlan::default();
+        let fresh = fresh || offline;
+        let mut out = FrustumPlan { suns: [sun; CASCADES], ..Default::default() };
         if skip {
             return out;
         }
@@ -224,15 +230,15 @@ impl Distant {
         let side = self.image.width;
         for layer in 0..plan.distant {
             let cadence_turn = plan.due(layer, frame, false);
-            let active = fresh
-                || !self.valid[layer]
-                || self.caches[2 + layer].needs_immediate_recenter(self.scene_gen, sun)
-                || cadence_turn;
-            if active {
-                let width = Plan::width(layer);
-                let clip = cascades::matrix(center, sun, width, side, cascades::reach(width));
+            let changed = self.caches[2 + layer].scene_changed(self.scene_gen);
+            let width = Plan::width(layer);
+            let held = (!fresh && self.valid[layer]).then_some(self.held[layer]);
+            if let Some(view) = Held::next(held, Held { center, sun }, width, side, cadence_turn || changed) {
+                let clip = cascades::matrix(view.center, view.sun, width, side, cascades::reach(width));
                 out.frustums[2 + layer] = Frustum::from_clip(clip);
-                out.centers[2 + layer] = center_bits;
+                out.frustums[2 + layer].calm = !offline;
+                out.centers[2 + layer] = view.center.to_array().map(f32::to_bits);
+                out.suns[2 + layer] = view.sun;
                 out.widths[2 + layer] = width.to_bits();
                 out.cadence_due[2 + layer] = cadence_turn;
             }
@@ -257,7 +263,6 @@ impl Distant {
         budget: Budget,
         plan: Plan,
         fp: &FrustumPlan,
-        sun: Vec3,
         state: &ShadowState,
         cut_or_reset: bool,
         offline: bool,
@@ -301,7 +306,7 @@ impl Distant {
             }
             let sk = StaticKey::new(
                 frustums[k].clip,
-                sun,
+                fp.suns[k],
                 self.scene_gen,
                 state.static_hashes[k],
                 state.static_counts[k],
@@ -322,6 +327,7 @@ impl Distant {
                 cut_or_reset,
                 offline,
                 allow_static_cache: !offline,
+                held: frustums[k].calm,
                 cadence_due: fp.cadence_due[k],
             });
             want[k] = matches!(
@@ -333,6 +339,9 @@ impl Distant {
             if k >= 2 {
                 self.clip[k - 2] = frustums[k].clip;
                 self.valid[k - 2] = true;
+                if k - 2 < DISTANT {
+                    self.held[k - 2] = Held { center: Vec3::from_array(fp.centers[k].map(f32::from_bits)), sun: fp.suns[k] };
+                }
                 self.due[k - 2] = decision.action != Action::Skip;
             }
         }
@@ -394,6 +403,9 @@ impl Distant {
             if self.due[layer] {
                 let mut data = *f;
                 data.sun_near = self.clip[layer];
+                if frustums[2 + layer].calm {
+                    data.weather.x = 0.;
+                }
                 q.write_buffer(&self.uniforms[layer], 0, bytemuck::bytes_of(&data));
             }
         }
@@ -437,7 +449,7 @@ impl Distant {
                             depth_stencil_attachment: z_attach_shadow(self.static_view(cascade)),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind);
+                        b[layer].draw_cascade_static(&mut pass, geo, p, cascade, self.wind[cascade]);
                     }
                     self.copy_static_to_live(e, cascade, &self.image.texture, layer);
                     if has_dyn {
@@ -448,7 +460,7 @@ impl Distant {
                             depth_stencil_attachment: z_load(&self.layers[layer]),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind);
+                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind[cascade]);
                     }
                 }
                 Action::ComposeOverStatic => {
@@ -461,7 +473,7 @@ impl Distant {
                             depth_stencil_attachment: z_load(&self.layers[layer]),
                             ..Default::default()
                         });
-                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind);
+                        b[layer].draw_cascade_dynamic(&mut pass, geo, p, cascade, self.wind[cascade]);
                     }
                 }
             }
