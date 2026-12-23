@@ -202,7 +202,7 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 
 #### `settings.liveCloth`
 
-Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. The coarse mesh is simulated, and the fine mesh follows it near the camera. `coarseTriangles` therefore sets how small the folds can be and what the simulation costs. Folds that only the fine mesh has keep their shape and turn with the cloth.
+Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. The coarse mesh is simulated, and the fine mesh follows it near the camera. `coarseTriangles` therefore sets how small the folds can be and what the simulation costs. Cloths of up to 3,200 triangles that load together are simulated in one step on the graphics card, so many of them cost about as much as one. Folds that only the fine mesh has keep their shape and turn with the cloth.
 
 All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes 64 bytes per vertex of it. A fine mesh that no longer fits stays stiff near the camera and counts in `stiffFine`. Then use fewer `triangles`, or set `threshold:8192` to keep the moving coarse mesh in use.
 

@@ -323,26 +323,58 @@ fn a_fine_mesh_without_room_stays_stiff_instead_of_failing() {
     assert_eq!(rows * 16, (coarse_end + 2 * 3000 * 32) as usize);
 }
 
+/// Two small cloths share a dispatch, and the third is too large for that. The panels are curved,
+/// because the bending of a flat one turns the last bit of a number into millimetres.
 #[test]
 fn one_pass_solves_like_a_submit_for_every_step() {
     let Some((d, q)) = gpu() else { return };
-    let mut s = stage(&d, ClothParams { wind: vec3(1., 0., -6.), ..Default::default() }, |_, _| 0.);
-    let nodes = |b: &GpuXpbdBuffers| -> Vec<SimNodeGpu> { read_buf(&d, &q, &b.nodes, b.node_count as usize) };
-    let alone = s.sim.runner.as_ref().unwrap().upload_cloth(&d, &s.sim.cloth[0].sim);
-    s.frame(&d, &q, LOW, Mat4::IDENTITY, false);
-    let start = nodes(&s.sim.cloth[0].gpu.as_ref().unwrap().bufs);
-    q.write_buffer(&alone.nodes, 0, bytemuck::cast_slice(&start));
-    for _ in 0..20 {
-        let time = s.sim.cloth[0].sim.time;
-        s.frame(&d, &q, LOW, Mat4::IDENTITY, false);
-        let params = s.sim.cloth[0].sim.params;
-        s.sim.runner.as_ref().unwrap().step_cloth(&d, &q, &alone, &params, 1. / 60., time);
+    let mut sim = PresentationSim::default();
+    let keys = [0, 1, 2].map(|root_index| SimPieceKey { root_index, ..LOW });
+    for ((key, n), substeps) in keys.into_iter().zip([5, 9, 41]).zip([4, 3, 4]) {
+        let (vertices, faces) = panel(n, |u, v| 0.1 * (u * 4.).sin() + 0.05 * v * v);
+        let params = ClothParams { wind: vec3(1., 0., -6.), substeps, ..Default::default() };
+        let ball = ClothCollider::Sphere { center: vec3(0., -0.6, -0.1), radius: 0.1 };
+        sim.register_cloth(key, &vertices, &faces, params, vec![ball], None, None).unwrap();
     }
-    let live = nodes(&s.sim.cloth[0].gpu.as_ref().unwrap().bufs);
-    let moved = |n: &SimNodeGpu| Vec3::from_slice(&n.pos_inv_mass).distance(Vec3::from_slice(&n.pin_rest));
-    assert!(live.iter().map(moved).fold(0., f32::max) > 0.1);
-    for (a, b) in live.iter().zip(nodes(&alone)) {
-        let gap = Vec3::from_slice(&a.pos_inv_mass).distance(Vec3::from_slice(&b.pos_inv_mass));
-        assert!(gap < 1e-5, "{gap}");
+    let mut rows = 4;
+    sim.reserve_banks(&mut rows).unwrap();
+    let deltas = gpu::empty(&d, "deltas", Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC, rows * 16);
+    sim.attach_gpu(&d, &deltas);
+    let frame = |sim: &mut PresentationSim| {
+        sim.begin_frame();
+        for key in keys {
+            sim.submit_piece(key, Mat4::IDENTITY, false, false, true).unwrap();
+        }
+        sim.prepare_and_upload(&q, &deltas, 0., 1. / 60., false);
+        let mut enc = d.create_command_encoder(&Default::default());
+        sim.encode(&mut enc);
+        q.submit([enc.finish()]);
+    };
+    let nodes = |b: &GpuXpbdBuffers| -> Vec<SimNodeGpu> {
+        let first = b.nodes_at as usize / size_of::<SimNodeGpu>();
+        read_buf(&d, &q, &b.nodes, first + b.node_count as usize)[first..].to_vec()
+    };
+    let live = |sim: &PresentationSim| [0, 1, 2].map(|i| nodes(&sim.cloth[i].gpu.as_ref().unwrap().bufs));
+    frame(&mut sim);
+    let seats = [0, 1, 2].map(|i| sim.cloth[i].gpu.as_ref().unwrap().seat.map(|s| (s.crew, s.slot)));
+    assert_eq!(seats, [Some((0, 0)), Some((0, 1)), None]);
+    let alone = [0, 1, 2].map(|i| sim.runner.as_ref().unwrap().upload_cloth(&d, &sim.cloth[i].sim));
+    for (alone, start) in alone.iter().zip(live(&sim)) {
+        q.write_buffer(&alone.nodes, 0, bytemuck::cast_slice(&start));
+    }
+    for _ in 0..20 {
+        let times = [0, 1, 2].map(|i| sim.cloth[i].sim.time);
+        frame(&mut sim);
+        for (i, alone) in alone.iter().enumerate() {
+            sim.runner.as_ref().unwrap().step_cloth(&d, &q, alone, &sim.cloth[i].sim.params, 1. / 60., times[i]);
+        }
+    }
+    for (live, alone) in live(&sim).iter().zip(&alone) {
+        let moved = |n: &SimNodeGpu| Vec3::from_slice(&n.pos_inv_mass).distance(Vec3::from_slice(&n.pin_rest));
+        assert!(live.iter().map(moved).fold(0., f32::max) > 0.1);
+        for (a, b) in live.iter().zip(nodes(alone)) {
+            let gap = Vec3::from_slice(&a.pos_inv_mass).distance(Vec3::from_slice(&b.pos_inv_mass));
+            assert!(gap < 1e-5, "{gap} of {} nodes", live.len());
+        }
     }
 }

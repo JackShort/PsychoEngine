@@ -145,6 +145,12 @@ struct HairBindGpu {
     meta: [u32; 4],
 }
 
+/// The wind on cloth at a time. The shader gets it from here, because each kernel would round it
+/// another way, and the bending of a flat cloth turns that into millimetres.
+fn cloth_wind(params: &ClothParams, time: f32) -> Vec3 {
+    params.wind * (1.0 + 0.2 * (time * 4.3).sin())
+}
+
 /// Substeps for a frame of `dt` seconds. The setting counts them for 1/60 s, so that a
 /// substep, and with it how stiff the cloth is, lasts about as long at any frame rate.
 fn cloth_substeps(params: &ClothParams, dt: f32) -> u32 {
@@ -345,8 +351,7 @@ impl XpbdClothSim {
 
             // 1. Triangle-normal aerodynamic wind drag: F = c_drag * A * dot(n, v_rel) * n.
             if self.params.drag_coeff > 0.0 || self.params.lift_coeff > 0.0 {
-                let gust = 1.0 + 0.2 * (self.time * 4.3).sin();
-                let wind = self.params.wind * gust;
+                let wind = cloth_wind(&self.params, self.time);
                 for (ti, &[i0, i1, i2]) in self.triangles.iter().enumerate() {
                     if !self.triangle_active[ti] {
                         continue;
@@ -1069,6 +1074,10 @@ impl HairStrandGroomSim {
     }
 }
 
+/// One workgroup solves a cloth of up to so many triangles faster than a dispatch for every batch,
+/// even when it is the only one. On an Apple GPU the two take the same time at about 4,000.
+const SMALL_CLOTH_TRIANGLES: usize = 3200;
+
 /// Real WebGPU compute runner executing `shaders/sim_xpbd.wgsl` for interactive
 /// XPBD cloth meshes and hair-strand guide chains.
 pub struct GpuXpbdRunner {
@@ -1080,6 +1089,8 @@ pub struct GpuXpbdRunner {
     predict_cloth: w::ComputePipeline,
     solve_distance: w::ComputePipeline,
     solve_bend: w::ComputePipeline,
+    small_cloths: w::ComputePipeline,
+    crew_layout: w::BindGroupLayout,
     solve_hair: w::ComputePipeline,
     finalize: w::ComputePipeline,
     sync_pose: w::ComputePipeline,
@@ -1089,6 +1100,8 @@ pub struct GpuXpbdRunner {
 pub struct GpuXpbdBuffers {
     pub params: Buffer,
     pub nodes: Buffer,
+    /// Where they begin in the buffer, in bytes.
+    pub nodes_at: u64,
     pub dist_constraints: Buffer,
     pub colliders: Buffer,
     /// Strands of hair, or the fans of cloth.
@@ -1104,6 +1117,14 @@ pub struct GpuXpbdBuffers {
 }
 
 impl GpuXpbdBuffers {
+    pub fn node_range(&self) -> w::BindingResource<'_> {
+        w::BindingResource::Buffer(w::BufferBinding {
+            buffer: &self.nodes,
+            offset: self.nodes_at,
+            size: NonZeroU64::new(u64::from(self.node_count) * size_of::<SimNodeGpu>() as u64),
+        })
+    }
+
     pub fn gpu_bytes(&self) -> usize {
         [
             &self.params,
@@ -1127,7 +1148,53 @@ struct GpuLiveAttachment {
     emit_aux: Buffer,
     live_bind_group: w::BindGroup,
     render_vertex_count: u32,
+    /// For a small cloth. Then `bufs` has only what `sync_pose` and `cloth_wrap` read.
+    seat: Option<Seat>,
+    /// What the crew's dispatch does with this cloth next.
+    entry: SmallClothGpu,
     bytes: usize,
+}
+
+/// What the kernels read of a cloth's settings, for substeps of `sub_dt` seconds.
+fn cloth_entry(params: &ClothParams, sub_dt: f32) -> XpbdParamsGpu {
+    let tear = params.max_stretch_ratio.unwrap_or(0.);
+    XpbdParamsGpu {
+        gravity_dt: params.gravity.extend(sub_dt).to_array(),
+        wind_drag: [0., 0., 0., params.drag_coeff],
+        damping_fric: [params.damping, params.friction, tear, 0.],
+        counts: [0; 4],
+        strand_cfg: [0, params.thickness.to_bits(), params.lift_coeff.to_bits(), 0],
+    }
+}
+
+/// `SmallCloth` in the shader.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SmallClothGpu {
+    params: XpbdParamsGpu,
+    winds: [[f32; 4]; 32],
+}
+
+/// Small cloths that were attached together. They share their buffers, so that one dispatch solves
+/// them all, each in its own workgroup.
+struct Crew {
+    entries: Buffer,
+    bind_group: w::BindGroup,
+    count: usize,
+}
+
+/// The place of a small cloth in its crew.
+#[derive(Clone, Copy)]
+struct Seat {
+    crew: usize,
+    slot: usize,
+    table: u32,
+}
+
+/// Fills up to the next offset at which a buffer may be bound. Returns the index there.
+fn align_bindable<T: Pod>(v: &mut Vec<T>) -> usize {
+    v.resize(v.len().next_multiple_of(256 / size_of::<T>()), T::zeroed());
+    v.len()
 }
 
 #[derive(Clone, Copy)]
@@ -1218,6 +1285,22 @@ impl GpuXpbdRunner {
                 storage(5, false),
             ],
         });
+        let crew_layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("sim_xpbd small cloths layout"),
+            entries: &[
+                storage(0, true),
+                storage(1, false),
+                storage(2, false),
+                storage(3, true),
+                storage(4, true),
+                storage(5, false),
+            ],
+        });
+        let crew_pl = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("sim_xpbd small cloths pipeline layout"),
+            bind_group_layouts: &[Some(&crew_layout)],
+            immediate_size: 0,
+        });
         let live_layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("sim_xpbd live wiring layout"),
             entries: &[
@@ -1258,6 +1341,8 @@ impl GpuXpbdRunner {
             predict_cloth: make("xpbd_predict_cloth", &pl),
             solve_distance: make("xpbd_solve_distance", &pl),
             solve_bend: make("xpbd_solve_bend", &pl),
+            small_cloths: make("xpbd_small_cloths", &crew_pl),
+            crew_layout,
             solve_hair: make("xpbd_solve_hair_chains", &pl),
             finalize: make("xpbd_collide_and_finalize", &pl),
             sync_pose: make("xpbd_sync_pose", &live_pl),
@@ -1336,6 +1421,7 @@ impl GpuXpbdRunner {
         GpuXpbdBuffers {
             params: params_buf,
             nodes: nodes_buf,
+            nodes_at: 0,
             dist_constraints: dist_buf,
             colliders: col_buf,
             strands: strand_buf,
@@ -1350,13 +1436,10 @@ impl GpuXpbdRunner {
         }
     }
 
-    fn upload_cloth_sized(
-        &self,
-        d: &Device,
+    /// The nodes, distance constraints and bend constraints of a cloth.
+    fn cloth_tables(
         sim: &XpbdClothSim,
-        param_slots: u32,
-        min_colliders: usize,
-    ) -> GpuXpbdBuffers {
+    ) -> (Vec<SimNodeGpu>, Vec<DistanceConstraintGpu>, Vec<BendConstraintGpu>) {
         let nodes: Vec<SimNodeGpu> = (0..sim.positions.len())
             .map(|i| SimNodeGpu {
                 pos_inv_mass: [
@@ -1413,6 +1496,17 @@ impl GpuXpbdRunner {
                 flags: u32::from(b.active),
             })
             .collect();
+        (nodes, dists, bends)
+    }
+
+    fn upload_cloth_sized(
+        &self,
+        d: &Device,
+        sim: &XpbdClothSim,
+        param_slots: u32,
+        min_colliders: usize,
+    ) -> GpuXpbdBuffers {
+        let (nodes, dists, bends) = Self::cloth_tables(sim);
         let cols: Vec<ColliderGpu> = sim.colliders.iter().map(|&c| ColliderGpu::new(c, c)).collect();
         let fans = cloth_wrap::fans(sim.positions.len(), &sim.triangles);
         self.create_buffers(
@@ -1535,6 +1629,123 @@ impl GpuXpbdRunner {
     ) -> GpuLiveAttachment {
         let max_param_slots = Self::cloth_slots(sim, cloth_substeps(&sim.params, MAX_SIM_DT));
         let bufs = self.upload_cloth_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
+        self.wire_cloth(d, sim, bufs, deltas)
+    }
+
+    /// Attaches cloths of up to `SMALL_CLOTH_TRIANGLES`, which one dispatch then solves together.
+    /// `crew` is their number among the crews.
+    fn attach_crew(
+        &self,
+        d: &Device,
+        crew: usize,
+        sims: &[&XpbdClothSim],
+        deltas: &Buffer,
+    ) -> (Crew, Vec<GpuLiveAttachment>) {
+        let (mut nodes, mut dists, mut bends) = (vec![], vec![], vec![]);
+        let (mut fans, mut seats) = (vec![], vec![]);
+        for (slot, sim) in sims.iter().enumerate() {
+            let first = align_bindable(&mut nodes) as u32;
+            let (own_nodes, mut own_dists, mut own_bends) = Self::cloth_tables(sim);
+            for c in &mut own_dists {
+                (c.a, c.b) = (c.a + first, c.b + first);
+            }
+            for c in &mut own_bends {
+                (c.p0, c.p1, c.p2, c.p3) = (c.p0 + first, c.p1 + first, c.p2 + first, c.p3 + first);
+            }
+            // The fans begin with places in this list, which now lie further back.
+            let fan = fans.len() as u32;
+            let own_fans = cloth_wrap::fans(sim.positions.len(), &sim.triangles);
+            fans.extend(own_fans.iter().enumerate().map(|(i, v)| v + if i <= sim.positions.len() { fan } else { first }));
+            let table = fans.len() as u32;
+            fans.extend([sim.distance_batches.len() as u32, sim.bend_batches.len() as u32]);
+            fans.extend([first, fan, (slot * MAX_LIVE_COLLIDERS) as u32]);
+            for (batches, before) in [(&sim.distance_batches, dists.len()), (&sim.bend_batches, bends.len())] {
+                fans.extend(batches.iter().flat_map(|b| [b.start, b.start + b.count]).map(|i| (before + i) as u32));
+            }
+            nodes.extend(own_nodes);
+            dists.extend(own_dists);
+            bends.extend(own_bends);
+            seats.push((Seat { crew, slot, table }, u64::from(first) * size_of::<SimNodeGpu>() as u64));
+        }
+        let rw = Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC;
+        let nodes = upload_or_zero(d, "small cloth nodes", rw, &nodes);
+        let dists = upload_or_zero(d, "small cloth distance constraints", rw, &dists);
+        let bends = upload_or_zero(d, "small cloth bend constraints", rw, &bends);
+        let fans = gpu::upload(d, "small cloth fans", Usage::STORAGE, &fans);
+        let empty = |label, bytes| gpu::empty(d, label, Usage::STORAGE | Usage::COPY_DST, bytes);
+        let entries = empty("small cloth entries", sims.len() * size_of::<SmallClothGpu>());
+        let col_bytes = MAX_LIVE_COLLIDERS * size_of::<ColliderGpu>();
+        let colliders = empty("small cloth colliders", sims.len() * col_bytes);
+        // The passes of a single cloth do not read these.
+        let params = gpu::empty(d, "small cloth params", Usage::UNIFORM, size_of::<XpbdParamsGpu>());
+        let bind = |layout, first: &Buffer, nodes: w::BindingResource| {
+            d.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("small cloth bind group"),
+                layout,
+                entries: &[
+                    gpu::buf(0, first),
+                    w::BindGroupEntry { binding: 1, resource: nodes },
+                    gpu::buf(2, &dists),
+                    gpu::buf(3, &colliders),
+                    gpu::buf(4, &fans),
+                    gpu::buf(5, &bends),
+                ],
+            })
+        };
+        let bind_group = bind(&self.crew_layout, &entries, nodes.as_entire_binding());
+        let bytes = [&nodes, &dists, &bends, &fans, &entries, &colliders, &params].map(|b| b.size() as usize);
+        let share = bytes.iter().sum::<usize>() / sims.len();
+        let attached = sims.iter().zip(seats).map(|(sim, (seat, nodes_at))| {
+            let node_count = sim.positions.len() as u32;
+            let mut bufs = GpuXpbdBuffers {
+                params: params.clone(),
+                nodes: nodes.clone(),
+                nodes_at,
+                dist_constraints: dists.clone(),
+                colliders: colliders.clone(),
+                strands: fans.clone(),
+                bend_constraints: bends.clone(),
+                bind_group: bind_group.clone(),
+                node_count,
+                collider_count: 0,
+                collider_capacity: MAX_LIVE_COLLIDERS as u32,
+                strand_count: 0,
+                dist_batches: vec![],
+                bend_batches: vec![],
+            };
+            bufs.bind_group = bind(&self.layout, &params, bufs.node_range());
+            let mut att = self.wire_cloth(d, sim, bufs, deltas);
+            att.bytes = att.bytes - att.bufs.gpu_bytes() + share;
+            att.seat = Some(seat);
+            att
+        });
+        let attached = attached.collect();
+        (Crew { entries, bind_group, count: sims.len() }, attached)
+    }
+
+    /// Writes what the next dispatch does with each cloth of the crew. `prepared` has the slot and
+    /// the entry of those that move. The others rest.
+    fn write_crew(q: &Queue, crew: &Crew, prepared: impl Iterator<Item = (usize, SmallClothGpu)>) {
+        let mut entries = vec![SmallClothGpu::zeroed(); crew.count];
+        for (slot, entry) in prepared {
+            entries[slot] = entry;
+        }
+        q.write_buffer(&crew.entries, 0, bytemuck::cast_slice(&entries));
+    }
+
+    fn encode_crew(&self, pass: &mut w::ComputePass, crew: &Crew) {
+        pass.set_pipeline(&self.small_cloths);
+        pass.set_bind_group(0, &crew.bind_group, &[]);
+        pass.dispatch_workgroups(crew.count as u32, 1, 1);
+    }
+
+    fn wire_cloth(
+        &self,
+        d: &Device,
+        sim: &XpbdClothSim,
+        bufs: GpuXpbdBuffers,
+        deltas: &Buffer,
+    ) -> GpuLiveAttachment {
         let rest_vec: Vec<[f32; 4]> = sim
             .rest_positions
             .iter()
@@ -1576,6 +1787,8 @@ impl GpuXpbdRunner {
             emit_aux,
             live_bind_group,
             render_vertex_count: 0,
+            seat: None,
+            entry: SmallClothGpu::zeroed(),
             bytes,
         }
     }
@@ -1629,6 +1842,8 @@ impl GpuXpbdRunner {
             emit_aux,
             live_bind_group,
             render_vertex_count: hair_binds.len() as u32,
+            seat: None,
+            entry: SmallClothGpu::zeroed(),
             bytes,
         }
     }
@@ -1660,12 +1875,26 @@ impl GpuXpbdRunner {
             .map(|i| ColliderGpu::new(sim.colliders[i], sim.collider_before(i)))
             .collect();
         if !cols.is_empty() {
-            q.write_buffer(&att.bufs.colliders, 0, bytemuck::cast_slice(&cols));
+            let slot = att.seat.map_or(0, |s| s.slot);
+            let at = slot * MAX_LIVE_COLLIDERS * size_of::<ColliderGpu>();
+            q.write_buffer(&att.bufs.colliders, at as u64, bytemuck::cast_slice(&cols));
         }
         att.bufs.collider_count = cols.len() as u32;
 
         let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
-        self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time)
+        let Some(seat) = att.seat else {
+            return self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time);
+        };
+        let substeps = if dt > 0. { cloth_substeps(&sim.params, dt) } else { 0 };
+        let sub_dt = dt / substeps.max(1) as f32;
+        let mut params = cloth_entry(&sim.params, sub_dt);
+        params.counts = [att.bufs.node_count, seat.table, substeps, att.bufs.collider_count];
+        params.strand_cfg[0] = sim.params.iterations.clamp(1, 16);
+        let wind = |s| cloth_wind(&sim.params, sim.time + sub_dt * (s + 1) as f32);
+        let winds = std::array::from_fn(|s| wind(s).extend(0.).to_array());
+        att.entry = SmallClothGpu { params, winds };
+        // The crew's dispatch does the substeps.
+        PreparedGpuDispatch { substeps: 0, iterations: 0, is_hair: false }
     }
 
     /// Uniform slots that a cloth frame of `substeps` needs.
@@ -1693,27 +1922,14 @@ impl GpuXpbdRunner {
         let substeps = cloth_substeps(params, dt);
         let iterations = params.iterations.clamp(1, 16);
         let sub_dt = dt / substeps as f32;
-        let tear = params.max_stretch_ratio.unwrap_or(0.0);
         let align = self.uniform_align as usize;
         let mut ring = Vec::with_capacity(bufs.params.size() as usize);
+        let entry = cloth_entry(params, sub_dt);
         let mut push_param = |start: u32, end: u32, t_now: f32, reset_lambda: bool| {
-            let p = XpbdParamsGpu {
-                gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
-                wind_drag: [
-                    params.wind.x,
-                    params.wind.y,
-                    params.wind.z,
-                    params.drag_coeff,
-                ],
-                damping_fric: [params.damping, params.friction, tear, t_now],
-                counts: [bufs.node_count, start, end, bufs.collider_count],
-                strand_cfg: [
-                    0,
-                    params.thickness.to_bits(),
-                    params.lift_coeff.to_bits(),
-                    u32::from(reset_lambda),
-                ],
-            };
+            let mut p = entry;
+            p.wind_drag = cloth_wind(params, t_now).extend(params.drag_coeff).to_array();
+            p.counts = [bufs.node_count, start, end, bufs.collider_count];
+            p.strand_cfg[3] = u32::from(reset_lambda);
             ring.extend_from_slice(bytemuck::bytes_of(&p));
             ring.resize(ring.len().next_multiple_of(align), 0u8);
         };
@@ -2809,6 +3025,7 @@ pub struct PresentationSim {
     pending_detail_grooms: Vec<PendingDetailGroom>,
     lookup: BTreeMap<SimPieceKey, EntryRef>,
     runner: Option<GpuXpbdRunner>,
+    crews: Vec<Crew>,
     /// Places kept for fine cloth meshes that have not arrived.
     reserved_fine: Vec<cloth_wrap::Reserved>,
     /// Fine cloth meshes without room, which stay at rest.
@@ -3222,16 +3439,27 @@ impl PresentationSim {
             return;
         }
         let runner = self.runner.get_or_insert_with(|| GpuXpbdRunner::new(d));
-        for entry in &mut self.cloth {
-            if entry.gpu.is_none() {
-                let att = runner.attach_cloth(d, &entry.sim, deltas);
+        let (small, large): (Vec<_>, Vec<_>) = (self.cloth.iter_mut())
+            .filter(|e| e.gpu.is_none())
+            .partition(|e| e.sim.triangles.len() <= SMALL_CLOTH_TRIANGLES);
+        for entry in large {
+            entry.gpu = Some(runner.attach_cloth(d, &entry.sim, deltas));
+            self.gpu_buffer_bytes += entry.gpu.as_ref().map_or(0, |a| a.bytes);
+        }
+        if !small.is_empty() {
+            let sims: Vec<_> = small.iter().map(|e| &e.sim).collect();
+            let (crew, attached) = runner.attach_crew(d, self.crews.len(), &sims, deltas);
+            self.crews.push(crew);
+            for (entry, att) in small.into_iter().zip(attached) {
                 self.gpu_buffer_bytes += att.bytes;
                 entry.gpu = Some(att);
             }
+        }
+        for entry in &mut self.cloth {
             let wrapper = self.wrapper.get_or_insert_with(|| cloth_wrap::Pipelines::new(d));
             if let Some(att) = &entry.gpu {
                 for surface in std::iter::once(&mut entry.coarse).chain(&mut entry.fine) {
-                    self.gpu_buffer_bytes += surface.attach(wrapper, d, &att.bufs.nodes, deltas);
+                    self.gpu_buffer_bytes += surface.attach(wrapper, d, att.bufs.node_range(), deltas);
                 }
             }
         }
@@ -3647,6 +3875,12 @@ impl PresentationSim {
             entry.initialized = true;
         }
 
+        for (i, crew) in self.crews.iter().enumerate() {
+            let prepared = self.cloth.iter().filter(|e| e.gpu_prepared.is_some());
+            let prepared = prepared.filter_map(|e| e.gpu.as_ref()).filter_map(|a| Some((a.seat?, a.entry)));
+            GpuXpbdRunner::write_crew(q, crew, prepared.filter(|(s, _)| s.crew == i).map(|(s, e)| (s.slot, e)));
+        }
+
         for (i, entry) in self.grooms.iter_mut().enumerate() {
             if !entry.submitted {
                 continue;
@@ -3740,16 +3974,23 @@ impl PresentationSim {
         };
         let mut total_dispatches = 0u64;
         let pass = &mut simulation_pass(enc);
-        for entry in &self.cloth {
-            if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
-                let show = |pass: &mut w::ComputePass, when| {
-                    let surfaces = std::iter::once(&entry.coarse).chain(&entry.fine);
-                    self.wrapper.as_ref().map_or(0, |p| surfaces.map(|s| s.encode(p, pass, when)).sum())
-                };
-                total_dispatches += show(pass, When::Before);
-                total_dispatches += runner.encode_live(pass, att, prep);
-                total_dispatches += show(pass, When::Now);
+        let show = |pass: &mut w::ComputePass, entry: &ClothEntry, when| {
+            let surfaces = std::iter::once(&entry.coarse).chain(&entry.fine);
+            self.wrapper.as_ref().map_or(0, |p| surfaces.map(|s| s.encode(p, pass, when)).sum())
+        };
+        let moving = || self.cloth.iter().filter_map(|e| Some((e, e.gpu.as_ref()?, e.gpu_prepared?)));
+        for (entry, att, prep) in moving() {
+            total_dispatches += show(pass, entry, When::Before);
+            total_dispatches += runner.encode_live(pass, att, prep);
+        }
+        for (i, crew) in self.crews.iter().enumerate() {
+            if moving().any(|(_, att, _)| att.seat.is_some_and(|s| s.crew == i)) {
+                runner.encode_crew(pass, crew);
+                total_dispatches += 1;
             }
+        }
+        for (entry, ..) in moving() {
+            total_dispatches += show(pass, entry, When::Now);
         }
         for entry in &self.grooms {
             if let (Some(att), Some(prep)) = (&entry.gpu, entry.gpu_prepared) {
@@ -4651,6 +4892,7 @@ mod tests {
                     "xpbd_predict_cloth",
                     "xpbd_solve_distance",
                     "xpbd_solve_bend",
+                    "xpbd_small_cloths",
                     "xpbd_solve_hair_chains",
                     "xpbd_collide_and_finalize",
                     "xpbd_sync_pose",

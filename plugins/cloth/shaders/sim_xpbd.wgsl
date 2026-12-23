@@ -4,10 +4,16 @@
 
 struct XpbdParams {
     gravity_dt: vec4f,    // xyz = gravity (m/s^2), w = substep dt (s)
-    wind_drag: vec4f,     // xyz = wind velocity (m/s), w = aerodynamic drag coeff
-    damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off), or share of a setting's substep (hair), w = time (s)
-    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end (cloth predict and finalize: substeps left of the frame, all of them; hair: the same for moves of the head), w = collider_count
-    strand_cfg: vec4u,    // x = strand_count, y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags
+    wind_drag: vec4f,     // xyz = wind velocity (m/s, for cloth in this substep), w = aerodynamic drag coeff
+    damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off), or share of a setting's substep (hair), w = time (s, hair)
+    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end (cloth predict and finalize: substeps left of the frame, all of them; hair: the same for moves of the head; small cloth: its table in fans, all substeps), w = collider_count
+    strand_cfg: vec4u,    // x = strand_count (small cloth: iterations), y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags
+}
+
+// A frame of a small cloth: its settings, and the wind in every substep.
+struct SmallCloth {
+    params: XpbdParams,
+    winds: array<vec4f, 32>,
 }
 
 struct SimNode {
@@ -60,12 +66,18 @@ struct ColliderPush {
     depth: f32,
 }
 
-@group(0) @binding(0) var<uniform> params: XpbdParams;
+@group(0) @binding(0) var<uniform> params_now: XpbdParams;
+// The same slot for `xpbd_small_cloths`: one entry per workgroup.
+@group(0) @binding(0) var<storage, read> crew: array<SmallCloth>;
+// The entry that an invocation works on.
+var<private> params: XpbdParams;
 @group(0) @binding(1) var<storage, read_write> nodes: array<SimNode>;
 @group(0) @binding(2) var<storage, read_write> dist_constraints: array<DistanceConstraintGpu>;
 @group(0) @binding(3) var<storage, read> colliders: array<ColliderGpu>;
 @group(0) @binding(4) var<storage, read> strands: array<StrandDescGpu>;
-// The same slot for cloth: where the fan of each node begins, then the fans as node pairs.
+// The same slot for cloth: where the fan of each node begins, then the fans as node pairs, then
+// for a small cloth its table: how many batches of distance and of bend constraints there are, its
+// first node, fan and collider, then the first and end of each batch.
 @group(0) @binding(4) var<storage, read> fans: array<u32>;
 @group(0) @binding(5) var<storage, read_write> bend_constraints: array<BendConstraintGpu>;
 
@@ -118,6 +130,7 @@ fn fly(n: SimNode, acc: vec3f, dt: f32) -> SimNode {
 // Hair.
 @compute @workgroup_size(64)
 fn xpbd_predict(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
     let i = gid.x;
     if (i >= params.counts.x) {
         return;
@@ -142,18 +155,23 @@ fn xpbd_predict(@builtin(global_invocation_id) gid: vec3u) {
 // other here, so the result waits in prev_pos_t, which nobody reads before predict sets it.
 @compute @workgroup_size(64)
 fn xpbd_cloth_air(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= params.counts.x || nodes[i].pos_inv_mass.w <= 0.0) {
+    params = params_now;
+    if (gid.x < params.counts.x) {
+        cloth_air(gid.x, gid.x, params.wind_drag.xyz);
+    }
+}
+
+fn cloth_air(i: u32, fan: u32, wind: vec3f) {
+    if (nodes[i].pos_inv_mass.w <= 0.0) {
         return;
     }
     let drag = params.wind_drag.w;
     let lift = bitcast<f32>(params.strand_cfg.z);
-    let wind = params.wind_drag.xyz * (1.0 + 0.2 * sin(params.damping_fric.w * 4.3));
     let p = nodes[i].pos_inv_mass.xyz;
     let v = nodes[i].vel_contact.xyz;
     var force = vec3f(0.0);
-    let end = fans[i + 1u];
-    for (var at = fans[i]; at < end; at += 2u) {
+    let end = fans[fan + 1u];
+    for (var at = fans[fan]; at < end; at += 2u) {
         let a = fans[at];
         let b = fans[at + 1u];
         let span = cross(nodes[a].pos_inv_mass.xyz - p, nodes[b].pos_inv_mass.xyz - p);
@@ -172,15 +190,18 @@ fn xpbd_cloth_air(@builtin(global_invocation_id) gid: vec3u) {
 
 @compute @workgroup_size(64)
 fn xpbd_predict_cloth(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= params.counts.x) {
-        return;
+    params = params_now;
+    if (gid.x < params.counts.x) {
+        predict_cloth(gid.x, max(params.counts.y, 1u));
     }
+}
+
+fn predict_cloth(i: u32, left: u32) {
     var n = nodes[i];
     let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
     if (n.pos_inv_mass.w <= 0.0) {
         // Held points cross the frame's distance evenly.
-        let step = (n.pin_rest.xyz - n.pos_inv_mass.xyz) / f32(max(params.counts.y, 1u));
+        let step = (n.pin_rest.xyz - n.pos_inv_mass.xyz) / f32(left);
         n.prev_pos_t = vec4f(n.pos_inv_mass.xyz, n.prev_pos_t.w);
         n.pos_inv_mass = vec4f(n.pos_inv_mass.xyz + step, 0.0);
         n.vel_contact = vec4f(clamp_vec_len(step / dt, 40.0), 0.0);
@@ -192,10 +213,69 @@ fn xpbd_predict_cloth(@builtin(global_invocation_id) gid: vec3u) {
 
 @compute @workgroup_size(64)
 fn xpbd_solve_distance(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
     let idx = params.counts.y + gid.x;
-    if (idx >= params.counts.z) {
-        return;
+    if (idx < params.counts.z) {
+        solve_distance(idx, (params.strand_cfg.w & 1u) != 0u);
     }
+}
+
+@compute @workgroup_size(64)
+fn xpbd_solve_bend(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
+    let idx = params.counts.y + gid.x;
+    if (idx < params.counts.z) {
+        solve_bend(idx, (params.strand_cfg.w & 1u) != 0u);
+    }
+}
+
+// A whole frame of every small cloth, each in its own workgroup and in the order of the separate
+// dispatches. The gap between two dispatches takes longer than a small batch. A barrier reaches no
+// further than its workgroup, and the loops around barriers count by read-only values.
+const LANES: u32 = 256u; // The most that every WebGPU device has.
+@compute @workgroup_size(256)
+fn xpbd_small_cloths(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let own = crew[group.x].params;
+    params = own;
+    let substeps = own.counts.z;
+    let table = own.counts.y;
+    let distances = fans[table];
+    let batches = distances + fans[table + 1u];
+    let first = fans[table + 2u];
+    let fan = fans[table + 3u];
+    let first_collider = fans[table + 4u];
+    let ranges = table + 5u;
+    for (var s = 0u; s < substeps; s++) {
+        let wind = crew[group.x].winds[s].xyz;
+        for (var i = lane; i < own.counts.x; i += LANES) {
+            cloth_air(first + i, fan + i, wind);
+        }
+        storageBarrier();
+        for (var i = lane; i < own.counts.x; i += LANES) {
+            predict_cloth(first + i, substeps - s);
+        }
+        storageBarrier();
+        for (var iteration = 0u; iteration < own.strand_cfg.x; iteration++) {
+            for (var b = 0u; b < batches; b++) {
+                let end = fans[ranges + 2u * b + 1u];
+                for (var idx = fans[ranges + 2u * b] + lane; idx < end; idx += LANES) {
+                    if (b < distances) {
+                        solve_distance(idx, iteration == 0u);
+                    } else {
+                        solve_bend(idx, iteration == 0u);
+                    }
+                }
+                storageBarrier();
+            }
+        }
+        for (var i = lane; i < own.counts.x; i += LANES) {
+            collide_and_finalize(first + i, f32(substeps - s - 1u) / f32(substeps), first_collider);
+        }
+        storageBarrier();
+    }
+}
+
+fn solve_distance(idx: u32, fresh: bool) {
     var c = dist_constraints[idx];
     if ((c.flags & 1u) != 0u) {
         return;
@@ -222,7 +302,7 @@ fn xpbd_solve_distance(@builtin(global_invocation_id) gid: vec3u) {
     }
     let alpha = c.compliance / (dt * dt);
     let err = d - c.rest_length;
-    let prev_lambda = select(c.lambda, 0.0, (params.strand_cfg.w & 1u) != 0u);
+    let prev_lambda = select(c.lambda, 0.0, fresh);
     let dlambda = (-err - alpha * prev_lambda) / (w_sum + alpha);
     c.lambda = prev_lambda + dlambda;
     let corr = (delta / d) * dlambda;
@@ -233,12 +313,7 @@ fn xpbd_solve_distance(@builtin(global_invocation_id) gid: vec3u) {
     dist_constraints[idx] = c;
 }
 
-@compute @workgroup_size(64)
-fn xpbd_solve_bend(@builtin(global_invocation_id) gid: vec3u) {
-    let idx = params.counts.y + gid.x;
-    if (idx >= params.counts.z) {
-        return;
-    }
+fn solve_bend(idx: u32, fresh: bool) {
     var bc = bend_constraints[idx];
     if ((bc.flags & 1u) == 0u) {
         return;
@@ -283,7 +358,7 @@ fn xpbd_solve_bend(@builtin(global_invocation_id) gid: vec3u) {
         return;
     }
     let c_val = acos(d) - bc.rest_angle;
-    let prev_lambda = select(bc.lambda, 0.0, (params.strand_cfg.w & 1u) != 0u);
+    let prev_lambda = select(bc.lambda, 0.0, fresh);
     let factor = ((c_val + alpha * prev_lambda) * sin_t) / denom;
     bc.lambda = prev_lambda - factor * sin_t;
     n0.pos_inv_mass = vec4f(n0.pos_inv_mass.xyz + q0 * (w0 * factor), w0);
@@ -302,6 +377,7 @@ fn xpbd_solve_bend(@builtin(global_invocation_id) gid: vec3u) {
 // rest-shape compliance, and immediate skull/neck/shoulder capsule push-out.
 @compute @workgroup_size(64)
 fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
+    params = params_now;
     let sid = gid.x;
     if (sid >= params.strand_cfg.x) {
         return;
@@ -368,10 +444,13 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
 
 @compute @workgroup_size(64)
 fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
-    let i = gid.x;
-    if (i >= params.counts.x) {
-        return;
+    params = params_now;
+    if (gid.x < params.counts.x) {
+        collide_and_finalize(gid.x, way_back(), 0u);
     }
+}
+
+fn collide_and_finalize(i: u32, back: f32, first_collider: u32) {
     var n = nodes[i];
     if (n.pos_inv_mass.w <= 0.0) {
         return; // Predict has placed it.
@@ -379,13 +458,12 @@ fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
     let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
     let thickness = bitcast<f32>(params.strand_cfg.y);
     let friction = clamp(params.damping_fric.y, 0.0, 1.0);
-    let back = way_back();
     var pos = n.pos_inv_mass.xyz;
     var prev_pos = n.prev_pos_t.xyz;
     var contact_depth = n.vel_contact.w;
 
     for (var c = 0u; c < params.counts.w; c = c + 1u) {
-        let hit = push_out_collider(pos, colliders[c], back, thickness);
+        let hit = push_out_collider(pos, colliders[first_collider + c], back, thickness);
         if (hit.hit) {
             pos = hit.pos;
             contact_depth = max(contact_depth, hit.depth);

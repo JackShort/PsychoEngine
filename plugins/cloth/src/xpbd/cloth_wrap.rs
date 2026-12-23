@@ -498,7 +498,7 @@ impl Pipelines {
     }
 
     /// Also returns the bytes of the buffers that it made.
-    pub fn attach(&self, d: &Device, wrap: &Wrap, nodes: &Buffer, deltas: &Buffer) -> (Binding, usize) {
+    pub fn attach(&self, d: &Device, wrap: &Wrap, nodes: w::BindingResource, deltas: &Buffer) -> (Binding, usize) {
         let mut bytes = 0;
         let tables = wrap.tables.get_or_init(|| {
             let (topology, triangles) = wrap.topology();
@@ -521,7 +521,7 @@ impl Pipelines {
                         size: NonZeroU64::new(size_of::<Params>() as u64),
                     }),
                 },
-                gpu::buf(1, nodes),
+                w::BindGroupEntry { binding: 1, resource: nodes },
                 gpu::buf(2, &tables.topology),
                 gpu::buf(3, &normals),
                 gpu::buf(4, &tables.seats),
@@ -600,7 +600,7 @@ impl Surface {
         (now, if reset { now } else { old })
     }
 
-    pub fn attach(&mut self, p: &Pipelines, d: &Device, nodes: &Buffer, deltas: &Buffer) -> usize {
+    pub fn attach(&mut self, p: &Pipelines, d: &Device, nodes: w::BindingResource, deltas: &Buffer) -> usize {
         if self.binding.is_some() {
             return 0;
         }
