@@ -48,7 +48,7 @@ Use `geometry.fit` to install the recipe as a static root by default. To make it
 
 Use `geometry.query` against an authored revision, `physics.query` against a running world or `f.scene` with gameplay SDK 1. The body is a valid sweep or overlap source and a target. A hit returns the body ID once even if several parts are touched. The solver uses a shared contact patch and emits one contact event per body pair.
 
-The following example places the doorway at `[-6,0,0]`. A kinematic capsule starts at `[-6,0,2]`. The ray looks for the right post while the capsule moves 4 m through the opening in 32 ticks. A separate dynamic assembly named `sample` at `[8,3,0]` supplies the guest query below. An impulse above its geometric centre on tick 5 both spins and translates it. The fixture also tests two stacked walkways in a single static body at x = 30. A second actor named `courier` navigates the lower deck. Specifying y = 3 selects the upper deck and crossing between them requires a connection.
+The following example places the doorway at `[-6,0,0]`. A kinematic capsule starts at `[-6,0,2]`. The ray looks for the right post while the capsule moves 4 m through the opening in 32 ticks. A separate dynamic assembly named `sample` at `[8,3,0]` is a second body to push. An impulse above its geometric centre on tick 5 both spins and translates it. The fixture also tests two stacked walkways in a single static body at x = 30. A second actor named `courier` navigates the lower deck. Specifying y = 3 selects the upper deck and crossing between them requires a connection.
 
 ```js
 function step(f) {
@@ -56,8 +56,7 @@ function step(f) {
                  translation:[-6,0,2], displacement:[0,0,-4], filter:{ignore:"walker",terrain:false}}
   const post = {type:"ray", origin:[-4.5,0,2], direction:[0,0,-1], distance:4, filter:{terrain:false}}
   const [opening,side] = f.scene([clear,post])
-  const guest = f.extension("solids").methods.measure({})
-  const state = {guest, blockers:opening.length, post:side[0].id, distance:side[0].distance}
+  const state = {blockers:opening.length, post:side[0].id, distance:side[0].distance}
   const move = {type:"moveAndSlide",value:{displacement:[0,0,-0.125]}}
   const actors = {}
   if (f.tick <= 32) actors.walker = {actions:[move]}
@@ -75,81 +74,7 @@ function step(f) {
 return {step}
 ```
 
-## Simulation ABI 2
-
-Check that `plugin.inspect` reports `host.simulation.compound.shape = 6` before installing a reader. `Body.shape` uses Rust `COMPOUND` or C11 `PSY_COMPOUND`, value 6. `Body.dimensions[0]` is the part count as f32. `vertices` and `triangles` give total counts. `body.read` permits header access. `body.mesh` permits indexed geometry reads through the existing `psy_v2.mesh` import. Start and capacity count records.
-
-| Kind | Rust helper | Record |
-| --- | --- | --- |
-| 0 | `mesh_vertices` | Three f32 coordinates in metres, concatenated in part order |
-| 1 | `mesh_triangles` | Three u32 indices rebased to the concatenated vertex array |
-| 2 | `mesh_parts` | Four u32 values in the order first vertex, vertex count, first triangle, triangle count |
-
-The import returns the number of complete rows written. In C11 the same query can use a stack buffer.
-
-```c
-#include "psy_v2.h"
-
-int32_t read_parts(uint32_t id, uint32_t ranges[16][4]) {
-    PsyBody b = {0};
-    if (!psy_v2_body(id, (uintptr_t)&b, 0, 0, 0)) return 0;
-    if (b.shape != PSY_COMPOUND) return 0;
-    int32_t n = psy_v2_mesh(id, 2, (uintptr_t)ranges, 16, 0);
-    return n == (int32_t)b.dimensions[0] ? n : -1;
-}
-```
-
-A C11 test, since removed, compiled this reader to WebAssembly, installed it and compared the returned words against the `geometry.compound` report. Development host 201 returned all three ranges exactly.
-
-In a cast with `scene.query`, set `Query.shape = COMPOUND` and `Query.ignore` to a component-bound compound body. The query borrows that geometry at the proposed pose and excludes its source from hits. Target bodies need no such binding.
-
-This guest checks the topology of three eight-vertex solids, then sweeps the assembly past the centre sphere to the sphere under the right post. The `prePhysics` system changes the mass from 5 to 6 kg on tick 3, preserving automatic inertia. The `measure` query reads the committed result. See the executable fixture for component bindings, grants, imports and method definitions.
-
-```rust
-#![no_std]
-#[path="sdk/mod.rs"] mod api;
-use api::*;
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! { core::arch::wasm32::unreachable() }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn step(token:u32) -> i32 {
-    let id = key("sample");
-    let Some(mut m) = mass_frame(id) else { return 0 };
-    if token == PRE_PHYSICS && frame().tick == 3 {
-        m.mass = 6.;
-        set_mass_frame(id, m);
-    }
-    if token == key("measure") {
-        let b = body(id).unwrap();
-        assert!(b.shape == COMPOUND && b.dimensions[0] == 3.);
-        assert!(b.vertices == 24 && b.triangles == 36);
-        let mut ranges = [[0;4];3];
-        assert!(mesh_parts(id,0,&mut ranges) == 3);
-        assert!(ranges == [[0,8,0,12],[8,8,12,12],[16,8,24,12]]);
-        assert!(mesh_parts(id,2,&mut ranges) == 1 && ranges[0] == [16,8,24,12]);
-        assert!(mesh_parts(id,3,&mut ranges) == 0);
-        let mut tri = [[0;3];2];
-        assert!(mesh_triangles(id,11,&mut tri) == 2 && tri[1] == [8,10,9]);
-        assert!(mesh_triangles(id,24,&mut tri) == 2 && tri[0] == [16,18,17]);
-        let mut v = [[0.;3];1];
-        assert!(mesh_vertices(id,8,&mut v) == 1 && v[0] == [1.,-1.5,-0.3]);
-        let query = Query {
-            kind:SWEEP, shape:COMPOUND, ignore:id, position:[0.,0.,3.],
-            rotation:[0.,0.,0.,1.], displacement:[0.,0.,-6.],
-            layer:u32::MAX, mask:u32::MAX, ..Default::default()
-        };
-        let mut hits = [Hit::default();2];
-        assert!(cast(&query,&mut hits) == 1 && hits[0].id == key("ramp"));
-        result(key("distance"), &hits[0].distance);
-        result(key("mass"), &m.mass);
-        result(key("axes"), &m.inertia_orientation);
-        result(key("moments"), &m.inertia);
-    }
-    0
-}
-```
+## Verification
 
 Run `cargo test -p world --features compiler --lib compound`. It exercises touching at different scales, invalid geometry, mass and water calculations, seams, angular casts, sensors and support on terrain and triangle meshes.
 
@@ -174,4 +99,3 @@ A first 193 to 198 comparison found paired p50 increases of 6.31% for spheres, 1
 | Capsule | 0.22794 | 0.21908 | −3.25% | −13.74% |
 
 Absolute times in the table come from the 193 and 201 run. Each percentage uses its own interleaved pairs. Negative percentages indicate less time in the physics step. The timings describe these workloads on one shared development machine. Other work on the machine can affect individual samples, especially p95.
-

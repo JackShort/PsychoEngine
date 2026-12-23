@@ -45,60 +45,15 @@ The same fields work in a combined `massProperties` change or a mass action. Sup
 
 Default `keep:"velocity"` preserves the instantaneous rigid velocity field. Choose `keep:"momentum"` for a closed system whose linear and angular momentum should stay fixed while its mass distribution changes. Neither mode guarantees constant kinetic energy for arbitrary changes. See [changing mass properties](mass-properties.md) for the velocity and torque conventions.
 
-## Simulation extensions
-
-`plugin.inspect` exposes `host.simulation.massFrame`, the import permissions and the SDK files. The additive ABI 2 operations use a 48-byte little-endian record aligned to four bytes. The C type is `PsyMassFrame` and the Rust type is `MassFrame`.
-
-| Offset | Type | Field |
-| --- | --- | --- |
-| 0 | float | `mass` in kg |
-| 4 | float[3] | `inertia` in principal axes |
-| 16 | float[3] | `center_of_mass` in body axes |
-| 28 | uint32 | `flags` with `AUTO_INERTIA = 1` and `KEEP_MOMENTUM = 2` |
-| 32 | float[4] | `inertia_orientation` in XYZW order |
-
-`psy_v2.mass_frame(entity,out)` needs `body.read`. It returns the phase-entry frame, or zero for an entity without a body. `psy_v2.set_mass_frame(entity,in)` needs `body.mass`. It queues a complete replacement in `prePhysics` on an enabled dynamic body with an owned component binding. Use `[0,0,0,1]` to request automatic moments, or echo the current derived quaternion on an automatic convex or compound body. A zero quaternion is invalid. An invalid frame, a second writer including an old mass write, a trap or the wrong phase aborts the tick. The following guest supplies a rotated frame, then lets a query inspect both APIs.
-
-```rust
-#![no_std]
-#[path="sdk/mod.rs"] mod api;
-use api::*;
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! { core::arch::wasm32::unreachable() }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn step(token:u32) -> i32 {
-    let id = key("load");
-    let Some(mut part) = mass_frame(id) else {return 1};
-    if token == key("measure") {
-        let Some(old) = mass(id) else {return 1};
-        result(key("moments"), &part.inertia);
-        result(key("axes"), &part.inertia_orientation);
-        result(key("legacy"), &old.inertia);
-    } else if token == PRE_PHYSICS && frame().tick == 4 {
-        part.mass = 800.;
-        part.inertia = [300.,500.,580.];
-        part.inertia_orientation = [0.,0.,0.38268343,0.92387953];
-        part.center_of_mass = [0.1,0.,-0.1];
-        part.flags = KEEP_MOMENTUM;
-        set_mass_frame(id, part);
-    }
-    0
-}
-```
-
-Declare imports `psy_v2.mass_frame`, `psy_v2.set_mass_frame`, `psy_v2.mass`, `psy_v2.result` and `psy_v2.frame`. Grant `body.read`, `body.mass`, `method.write` and `time.tick`. Declare `prePhysics`, a component binding on `load` and a query `measure` with `moments:vec3`, `axes:quat` and `legacy:vec3` results. Query the installed extension with `f.extension("basis").methods.measure({})`. The integration test compiles both examples and exercises the public commands.
-
 ## Reconstructing the tensor
 
 Let `R` be the body's world orientation, `B` the principal-to-body orientation and `D` the diagonal matrix of principal moments. The world tensor is `(R B) D (R B)ᵀ`. The inverse uses reciprocal moments in the same basis. In a planar scene the effective moment about the normal `n` is `nᵀ I n`. Principal axes may tilt away from the plane without tilting the body pose. The orientation is also used for applied torques, contact impulses, constraints, wheel loads and free rotation.
 
-The 128-byte `Body` guest record and 32-byte `MassProperties` remain unchanged. Their `inertia` reads contain the diagonal **in body axes**, so the example guest's `legacy` result is `[400,400,580]`. The products of inertia are absent. A legacy `set_mass` explicitly writes an aligned frame. Use the new pair for any read-modify-write that must retain a rotated basis. Blank and identity frames use the same serialized physics checkpoint representation as an aligned body.
+Blank and identity frames use the same serialized physics checkpoint representation as an aligned body.
 
-## Reproduce the measurements
+## Measured result
 
-The checks use blank projects, public commands and the exported player. The pair test constructs ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
+The pair test constructed ten independent assemblies from two cuboids each. It computes the parallel-axis terms and diagonalizes the combined tensor outside the solver. All ten separate at tick 61 in free flight. Each child starts with its point velocity and the assembly spin. The test uses no compensating impulse. It compares both bodies' combined momentum and energy against tick 60, then restores tick 60 and replays through tick 68.
 
 | Maximum absolute change | Diagonal control | Principal frame |
 | --- | ---: | ---: |
@@ -108,12 +63,4 @@ The checks use blank projects, public commands and the exported player. The pair
 
 The control drops the off-diagonal entries when authoring the combined body. Eight control cases exceeded the angular tolerance of 0.03 kg·m²/s. All ten full frames passed. The aligned control's final digest matched the preceding host. These numbers describe the tested masses, spins and offsets. They do not bound errors for arbitrary inertia ratios or contact loads.
 
-The guest and pair tests restored checkpoints in native playback, the exported Wasm module and muted Chromium. The existing legacy mass test also compared 77 native and Wasm states byte for byte. The browser check runs the shipped gameplay API without rendering a scene.
-
-From the engine root, choose a matching host and player. The browser option requires local loopback access. Omit it for native and Node Wasm checks.
-
-```sh
-HOST=target/release/engine
-CLIENT=target/client
-cargo build -p player --example trace
-```
+The script of this comparison has since been removed. Run `cargo test -p world --features compiler --lib physics` for the current checks of rotated frames, mass edits and restores.

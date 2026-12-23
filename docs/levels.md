@@ -104,12 +104,4 @@ The browser keeps the verified scenery, foundation, base materials and sky for t
 
 Run `cargo test -p world --features compiler --lib levels` and `node tests/unit/levels.test.mjs`. The Rust tests exercise inactive actors, carry rules, failed first ticks, stable references, timers, NPC memories, save/seek, branching and SDK reload. The worker tests exercise timeout, late responses, allocation rejection and rollback.
 
-Build the CLI and browser player, then run the public integration check.
-
-```sh
-cargo build -p pe --bin engine
-cargo build -p player --example trace
-scripts/wasm.sh web
-```
-
-The check authors this example in a temporary project through Psychoscript, CLI and MCP. It adds the [integer plugin](plugins.md), compares every native and Wasm state through 155 ticks and tests five Wasm refusals. Chromium plays the exported game with delayed and damaged responses. The check compares rendered pixels, verifies held and cancelled transitions, rolls back a failed restore, checks a saved camera and replays through the level cut. It also tests `runtime.capture`, browser routes and a pinned `view.diagnose` at tick 5. Omit `--browser` for the native and Wasm checks alone. `crossing.rs` in `plugins/navigation/src/walk/tests` crosses while a navigation search is still pending.
+`crossing.rs` in `plugins/navigation/src/walk/tests` crosses while a navigation search is still pending.

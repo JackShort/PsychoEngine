@@ -2,7 +2,7 @@
 
 `run.sweep` runs many variants of one stored run across CPU cores and measures each with the probes of `run.measure`. A variant changes the seed, adds interventions, adds inputs, or any mix of the three. The stored run is only read. Reports are the same for 1 worker and for 16, and each variant reports what the single-run commands report for the same changes.
 
-Use it to compare counterfactuals at one point of a run, to scan seeds, or to tune a parameter over a grid. Use [`run.profile`](instrumentation.md) for timing and [`render.sweep`](authoring-tools.md) for pictures.
+Use it to compare counterfactuals at one point of a run, to scan seeds, or to tune a parameter over a grid. Use [`run.profile`](instrumentation.md) for timing and [`render.sweep`](visual-diagnostics.md#compare-the-tiles-of-a-sweep) for pictures.
 
 ## Run a sweep
 

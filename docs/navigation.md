@@ -6,8 +6,6 @@ Followers also [steer round each other](#followers-that-share-space), use [jumps
 
 For a same-tick controller preview, route checks inside a binding and performance counters, see [Synchronous gameplay queries](scene-queries.md).
 
-For paged access to the same walk surfaces from a portable simulation guest, see [walk surfaces and physical controllers](controller-extensions.md). Guests can submit their own kinematic intents and inspect the solver's actual movement, support and contacts after physics.
-
 ## A crossing with a moving obstacle
 
 In a blank project, apply this `scene.patch` with a `script.set` for the `game` module below. A courier steps onto a low curb and turns between columns. A crate enters the first route on tick 41. The next tick invalidates the affected corridor and starts a new search. The script records the first arrival and counts the route changes.
@@ -59,7 +57,6 @@ function step(f) {
 }
 return {step}
 ```
-
 
 Run the following authoring program after the patch. The fourth call schedules the same physical change as the script in a private copy of the scene. The real run still begins on tick zero.
 
@@ -163,7 +160,7 @@ Followers plan against the static mesh and against bodies at rest. Two followers
 
 The arithmetic is single-precision addition, subtraction, multiplication, division and square root, each of which rounds the same way on every target. The same scene and inputs give the same positions and digests natively and in WebAssembly, and a snapshot restore in the middle of a crossing changes nothing.
 
-The engine has two other crowd systems, and this one works beside them instead of replacing them. The battle solver in `crowd.rs` moves formation units on the 2D battlefield. It has no walk mesh and no kinematic bodies. The [`crowds` plugin](plugins.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
+The engine has two other crowd systems, and this one works beside them instead of replacing them. The battle solver in `crowd.rs` moves formation units on the 2D battlefield. It has no walk mesh and no kinematic bodies. The [`crowds` plugin](../PLUGINS.md) moves its own kinematic bodies through the controller interface. Navigation treats any solid kinematic capsule or sphere it does not drive as a neighbour that will not cooperate: a follower takes the whole correction against it. A moving plugin body is steered round, and one at rest blocks cells like any other body.
 
 ## Jumps, drops, climbs and ladders
 
@@ -201,7 +198,7 @@ The bake looks outward from every floor cell that has no walkable neighbour on o
 
 A follower runs a link as a fixed function of the tick count through the same character controller, with no step-up, no ground snap and no carry. Before it leaves the ground it checks the course against live bodies and waits while one is in the way. Status is `jumping`, `dropping` or `climbing`. If something stops the body in the air, the route is invalidated with reason `missedLanding`, status becomes `falling`, and the follower plans again from where it lands. A goal that is withdrawn in the middle of a course leaves the body where it is. The controller applies no gravity of its own, so the script must bring it down or keep the goal held.
 
-Generated links run along the four grid axes only. Authored hop links apply to every profile. A [simulation guest](controller-extensions.md) sees these links with kinds `NAV_JUMP`, `NAV_DROP`, `NAV_CLIMB` and `NAV_LADDER`, always flagged unavailable, because the engine runs the course.
+Generated links run along the four grid axes only. Authored hop links apply to every profile.
 
 ## When baked geometry moves
 

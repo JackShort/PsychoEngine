@@ -47,7 +47,7 @@ By default `step(f)` gets the full snapshot for receiving actors. Set `game.play
 
 | Selection | What `f.actors` contains |
 |---|---|
-| `"none"` | An empty object. The world can still write actors by known ID and invoke installed extensions with their authorized targets. Use this mode for clocks and orchestration that need no actor reads. |
+| `"none"` | An empty object. The world can still write actors by known ID and call compiled plugins. Use this mode for clocks and orchestration that need no actor reads. |
 | `"handles"` | Handle, tags, layer and an empty component map. Allows identity and tag queries. |
 | `{"ids":["courier"],"fields":["translation"],"components":[]}` | Only the active courier with its identity and position. |
 | `{"fields":["translation","clip"],"components":[]}` | The same identity information plus selected top-level fields when available. |

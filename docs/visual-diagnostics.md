@@ -134,6 +134,12 @@ return await previewLights({
 
 `view.sheet` accepts up to 36 `{artifact,label}` PNG tiles and preserves source handles, frame keys and rectangles. `view.compare` compares same-sized PNGs, optionally within a region. The default threshold is two display codes per channel. It reports mismatch fields for camera, replay, pose, input, hardware, build, profile and sample conditions. Isolation is an intentional paired scope difference. A paired result can have matched conditions and different pixels. Diagnostic comparisons include alpha in the changed count and report separate RGB and alpha means. Changing the light setup deliberately changes capture conditions.
 
+### Compare the tiles of a sweep
+
+Keep the `image` artifact ID of each `render.sweep` tile. Pass two of them to `view.compare` as `left` and `right`. `threshold` is in display sRGB codes from 0 to 255, and an optional `region` is `[x,y,width,height]` in pixels. The changed fraction and the mean absolute difference describe the change of the image. They do not say by themselves that something broke.
+
+Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat and commands. `sweep` in the reply gives the build, candidate, simulation digest and frame of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
+
 ## Reproduce the check
 
 Use a matching browser player and CLI build. The browser harness needs Node, Playwright and WebGPU. Run from the engine workspace.

@@ -1,6 +1,6 @@
 # Sound playback cursors
 
-A named sound has a simulation-owned clock. It advances at 60 Hz in the original source's PCM sample frames. A mono frame and a stereo frame each advance that counter by one. Use this clock for synchronization across Psychoscript, WebAssembly, headless runs, saves and films. It cannot measure speaker latency or indicate whether the player has enabled audio.
+A named sound has a simulation-owned clock. It advances at 60 Hz in the original source's PCM sample frames. A mono frame and a stereo frame each advance that counter by one. Use this clock for synchronization across Psychoscript, headless runs, saves and films. It cannot measure speaker latency or indicate whether the player has enabled audio.
 
 ## Start and inspect
 
@@ -42,29 +42,9 @@ Treat IDs as stable names. There are at most 32 active or paused instances. Stop
 
 ## Tick order and persistence
 
-The previous interval finishes before the tick's scripts run. Each script reads an independent copy of this snapshot via `f.soundCursor(id)`, `c.soundCursor(id)` or the batch frame. Missing instances return `null`. Commands commit after script evaluation. A guest's pre- or post-physics system and `play.inspect` observe committed controls at the same tick. The command `run.events` filtered to `kind:"audio"` shows each applied control and its immediate cursor. `play.inspect.soundCursors` and the HUD expose the latest map, including progress between controls. In a streamed world, `at` in events and in the HUD counts [from where the level opened](streaming.md#floating-frame).
+The previous interval finishes before the tick's scripts run. Each script reads an independent copy of this snapshot via `f.soundCursor(id)`, `c.soundCursor(id)` or the batch frame. Missing instances return `null`. Commands commit after script evaluation. `play.inspect` observes committed controls at the same tick. The command `run.events` filtered to `kind:"audio"` shows each applied control and its immediate cursor. `play.inspect.soundCursors` and the HUD expose the latest map, including progress between controls. In a streamed world, `at` in events and in the HUD counts [from where the level opened](streaming.md#floating-frame).
 
 Each record has `tick`, `instance`, `cue`, `generation`, `revision`, `sourceSample`, `sourceFraction`, `sampleRemainder`, `sourceRate`, `frames`, `rate`, `loop`, `status`, `playing`, `paused`, `ended`, `frozen`, `gain` and optional `at` and `bus`. The precise source position equals `sourceSample + sampleRemainder / 60000000`. The increment per tick in those units is `sourceRate * round(rate * 1000000)`. Integer accumulation prevents drift. Save, restore, seek and replay preserve that phase. A simulation audio freeze suspends advancement and suppresses controls until release. Muting the local device leaves the game clock untouched.
-
-## Read from a portable guest
-
-Declare `psy_v2.sound_cursor` in imports and `audio.read` in capabilities and grants. The ABI takes a stable instance token, an aligned output pointer and three zero words. Unknown instances return 0. Success writes 48 little-endian bytes and returns 1. The ordinary host-call, memory, visit and copy budgets apply. No writable guest transport or device permission is involved.
-
-```c
-#include "psy_v2.h"
-PsySoundCursor voice;
-int found = psy_v2_sound_cursor(psy_key("narrator"), (uintptr_t)&voice, 0, 0, 0);
-```
-
-Compiled Rust plugins access sound cursors through `world::plugin` (see [PLUGINS.md](../PLUGINS.md)). The `SoundCursor` version 1 fields and flag constants are defined below.
-
-| Bytes | Contents |
-|---|---|
-| 0–15 | `version`, `tick`, FNV-1a tokens for `instance` and `cue` |
-| 16–31 | `source_sample`, `source_rate`, `frames`, `rate` as f32 |
-| 32–47 | `flags`, `generation`, `revision`, `sample_remainder` |
-
-All words other than `rate` are u32. Flags are playing 1, paused 2, ended 4, looping 8, stopped 16 and frozen 32. Stopped voices also report ended. Use the integer position for exact alignment. The f32 speed is descriptive.
 
 ## Presentation and rendering
 
@@ -74,15 +54,12 @@ Native `audio.render` replays graph intervals. It reports file cues separately a
 
 Films schedule only the playing intervals in the replay. Each shot enters at the correct source position even after a cut into speech. The dominant listener selects a single copy during a dissolve. Constant shot speed multiplies the playback rate. Animated positive speed integrates over each 128-sample Web Audio control block, with up to 524,288 changes per mix. Holds and reverse shots require `muteEvents:true`. Shutter samples issue no controls. Inspect `film.audio` with `view:"cues"` for the cursor, shot, source tick, effective rate and exclusive end of each scheduled interval.
 
-## Reproduction
-
-Use a fresh output directory. The test authorizes an original, generated 30-second WAV with 72 timed bursts and no external media. It exercises the public CLI, an SDK behavior and a direct rules module, a restricted Wasm guest, simultaneous graph and WAV sources, checkpoint restoration, rewind and the sealed browser player. The muted browser checks exact guest bytes against the independent native snapshot and measures rendered PCM against the source timing.
-
 ## Measured result
 
-These results come from release 174, native and film, and Chromium 147. The 22,050 Hz source contained 661,500 frames. All 72 tone onsets were within four output samples of their authored positions after 44.1 kHz decoding and 48 kHz playback. The browser matched native digests and guest bytes at 34 checkpoints through tick 1801, including repeated restore and rewind checks. The live game delivered 17 controls, dropped no sounds, paused and resumed, and needed no drift correction.
+These results come from release 174, native and film, and Chromium 147. The script of this comparison has since been removed. The 22,050 Hz source contained 661,500 frames. All 72 tone onsets were within four output samples of their authored positions after 44.1 kHz decoding and 48 kHz playback. The browser matched native digests at 34 checkpoints through tick 1801, including repeated restore and rewind checks. The live game delivered 17 controls, dropped no sounds, paused and resumed, and needed no drift correction.
 
 The 12-frame test film rendered four shots, including a speed ramp, a cut into speech and a looping interval. The dialogue stem matched 1,767 independently predicted signal windows with zero mismatches. The committed mix contained 144,000 stereo samples per channel, with zero measured scheduling offset. The checks used muted Chromium and offline PCM. Speaker output remains unmeasured.
+
 ## Source-rate verification
 
 On Core 191, across the command-line, Psychoscript and MCP checks and a muted Chromium run, real stereo buffers at 8, 16, 22.05, 44.1, 48 and 96 kHz retained every decoded frame and both channels. The 48,000-frame loop retained its one-second period on the source clock. The cursor test covered 17 controls, 7 rebindings and 3 drift corrections. In a 144,000-frame film stem, 1,767 sampled gate windows matched the authored intervals with zero measured cue drift. This proof observes the digital mix. Device output latency is unmeasured.

@@ -1,6 +1,6 @@
 # PsychoEngine agent setup
 
-Use a signed build for your machine. The native `pe` program includes the Psychoscript compiler and runtime, MCP, a prebuilt WebGPU player, reusable templates, API schemas, a plugin SDK and the `psychoengine` skill. Creating games needs no Rust or Python installation. A WebGPU adapter is required for real-time rendering and in-engine films.
+Use a signed build for your machine. The native `pe` program includes the Psychoscript compiler and runtime, MCP, a prebuilt WebGPU player, reusable templates, API schemas, the compiled plugins and the `psychoengine` skill. Creating games needs no Rust or Python installation. A WebGPU adapter is required for real-time rendering and in-engine films.
 
 ## From a published release
 
@@ -77,9 +77,9 @@ Open projects with absolute paths. Use unique request keys for writes and reuse 
 
 The project's history is in `.engine/journal.sqlite`. A step of a large project stores only the parts of it that changed. A project that an older engine saved keeps its old revisions as whole copies, which can take gigabytes. Run `pe --session "$SID" workspace.compact --key compact-1` once to shrink it. Every revision stays readable. Both the first new step of a large project and `workspace.compact` change the journal's format, and older engines then refuse to open the project.
 
-Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale`, `playerStale`, `pluginsStale`, `stalePlugins` and `officialPinStale`; run `./scripts/build.sh` (or `./scripts/build.sh --plugins` to also rebuild and re-stage stale local plugins) when any of them are true. In a source checkout, `./pe plugin install` and `update` automatically prefer local checkout plugins (`--local` / `--registry checkout`) while `--registry official` tests against the pinned GitHub `catalog::OFFICIAL` snapshot; installed releases stay 100% pinned to `catalog::OFFICIAL`. The `examples/programs/lib` directory contains reusable Psychoscript functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
+Find the selected version's files in the `home` field of `pe doctor`. When running `./pe` from a source checkout instead of an installed release, `pe doctor` also reports a `checkout` section with `binaryStale` and `playerStale`. Run `./scripts/build.sh` when one of them is true. It builds the engine, the web player and all plugins. The `examples/programs/lib` directory contains reusable Psychoscript functions for scene creation, movement, characters, diagnostics and districts plus a JSX and CSS example. Copy only the helpers you need into your project.
 
-See `pe api` for complete schemas, `pe guide packages` for independently installed plugins and [Fab](fab.md) for the consent and license workflow. Reference games and their acquired assets are separate from the engine.
+See `pe api` for complete schemas, [the plugin guide](../PLUGINS.md) for the compiled plugins and [Fab](fab.md) for the consent and license workflow. Reference games and their acquired assets are separate from the engine.
 
 ## Manage versions
 

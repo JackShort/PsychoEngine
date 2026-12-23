@@ -27,17 +27,17 @@ TRIPLES = {
 SCHEMA = "psychoengine.distribution.v1"
 RUNTIME = "harness cinema-worker cinema-encode cinema-runtime cinema-mix measure shots profile gi-cost diagnostics-view diagnostics geometry-residency gi".split()
 DOCUMENTS = """
-animation-bindings atmosphere audio-loops audio authoring-tools blender-lightmaps browser-runtime camera-arm camera-collision
+animation-bindings atmosphere audio-loops audio blender-lightmaps browser-runtime camera-arm camera-collision
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
 cinema-levels cinema-lighting cinema-motion cinema cloth clustered-geometry near-support
-compound continuous-audio controller-extensions convex deformation delivery
+compound continuous-audio convex delivery
 dependencies district embed environment fab foliage forward-lighting gameplay-recording
-geometry gpu-order gpu-signals grading graphics install instrumentation kits
+geometry grading graphics install instrumentation kits
 levels libraries live-audio live local-shadows locomotion mass-frames
 mass-properties material-detail materials model-lod-advice model-mesh models
 motion-sweep navigation network-services network npc
-physics-planar physics planar plugins portable-ui presentation profiling
-providers scene-queries sdk sound-cursors startup
+physics-planar physics planar portable-ui presentation profiling
+scene-queries sdk sound-cursors startup
 visual-diagnostics visual-samples water
 """.split()
 

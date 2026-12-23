@@ -35,7 +35,7 @@ An exact hull above the physical limit reports its size. Supply a simpler source
 
 Enable `game.play.sdk.version = 1` for immediate gameplay queries. Use `physics.query` on a running scene or `geometry.query` on an authored revision. Sphere, capsule, box, convex and compound shapes can all be sources or targets. Triangle meshes on static or kinematic bodies are targets only. A ray reports the closest surface per body. Filters, layers, sensors and hit ordering use the same rules as [other scene queries](scene-queries.md).
 
-This script tests a sloping obstacle at the origin. The guest below reads its own tetrahedron, reuses that shape in a sweep, then changes its mass. The prisms on the right start with complementary faces touching. A later impulse separates them. A thin kinematic rotor crosses a sensor between integration endpoints on tick 6.
+This script tests a sloping obstacle at the origin. The prisms on the right start with complementary faces touching. A later impulse separates them. A thin kinematic rotor crosses a sensor between integration endpoints on tick 6.
 
 ```js
 function step(f) {
@@ -48,8 +48,7 @@ function step(f) {
     {type:"sweep",shape,translation:[0,3,0],displacement:[0,-5,0],filter:{ignore:"sample"}},
     {type:"overlap",shape:{type:"sphere",radius:0.05},translation:[0.8,0.8,0]}
   ])
-  const guest = f.extension("solids").methods.measure({})
-  const state = {guest, first:sweep[0].id, distance:sweep[0].distance, corner:corner.length}
+  const state = {first:sweep[0].id, distance:sweep[0].distance, corner:corner.length}
   if (f.tick === 1) {
     return {state, actors:{sample:{actions:[{type:"angularImpulse",value:[0.5,0.7,-0.2]}]}}}
   }
@@ -62,57 +61,8 @@ function step(f) {
 return {step}
 ```
 
-## Simulation ABI 2
-
-The SDK exposes `CONVEX = 5` (C11 `PSY_CONVEX`) in `Body.shape`. The body header reports counts. Local indexed geometry uses the existing `psy_v2.mesh` with `kind=0` for three f32 coordinates or `kind=1` for three u32 indices. Reading the body needs `body.read`. Reading geometry needs `body.mesh`. Authoring topology remains outside the mutable tick.
-
-Use `scene.query` and `psy_v2.cast` to sweep or overlap with the shape of a body carrying one of your component bindings. Set `Query.shape = CONVEX` and `Query.ignore` to that body's entity key. This applies the proposed position and rotation to its local vertices. It excludes that body from hits, as usual. `dimensions` is unused. A missing, unbound or nonconvex source fails the call. Cast targets need no component binding.
-
-```rust
-#![no_std]
-#[path="sdk/mod.rs"] mod api;
-use api::*;
-
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! { core::arch::wasm32::unreachable() }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn step(token:u32) -> i32 {
-    let id = key("sample");
-    let Some(mut m) = mass_frame(id) else { return 0 };
-    if token == PRE_PHYSICS && frame().tick == 3 {
-        m.mass = 6.;
-        set_mass_frame(id, m);
-    }
-    if token == key("measure") {
-        let b = body(id).unwrap();
-        assert!(b.shape == CONVEX && b.vertices == 4 && b.triangles == 4);
-        let mut v = [[0.;3];4];
-        let mut tri = [[0;3];4];
-        assert!(mesh_vertices(id,0,&mut v)==4);
-        assert!(mesh_triangles(id,0,&mut tri)==4);
-        assert!(v[3] == [0.,0.,4.] && tri[3] == [1,2,3]);
-        let query = Query{
-            kind:SWEEP, shape:CONVEX, ignore:id, position:[0.,3.,0.],
-            rotation:[0.,0.,0.,1.], displacement:[0.,-5.,0.],
-            layer:u32::MAX, mask:u32::MAX, ..Default::default()
-        };
-        let mut hit = [Hit::default();1];
-        assert!(cast(&query,&mut hit)==1 && hit[0].id==key("ramp"));
-        result(key("distance"), &hit[0].distance);
-        result(key("mass"), &m.mass);
-        result(key("axes"), &m.inertia_orientation);
-        result(key("moments"), &m.inertia);
-    }
-    0
-}
-```
-
-A `body.mass` writer can request automatic inertia by supplying `AUTO_INERTIA` and the identity rotation. A round trip of the currently derived convex basis with that flag is accepted too. The solver recomputes the basis for the new mass and pivot. See [PLUGINS.md](../PLUGINS.md) for compiled simulation plugin hooks and deterministic state behavior.
-
 ## Limits and verification
 
 Convex solids use face and edge axes, clipped contact patches and continuous advancement against solid and rounded shapes. Collision against the terrain samples vertices and lower face centres. For irregular terrain requiring exact triangle interactions, cook a static collision mesh. Buoyancy clips the local solid to the tangent plane of the sampled water surface and computes its submerged volume and centre. The plane is an approximation for waves across a wide hull. Two-dimensional worlds use their existing circle, rectangle and capsule types.
 
 Run `cargo test -p world --features compiler --lib convex` for geometry, dynamics, invalid input and independent projection checks. Add `cargo test -p world --features compiler --lib stress_convex_pairs -- --ignored` to run the longer 50,000-pair sweep check.
-

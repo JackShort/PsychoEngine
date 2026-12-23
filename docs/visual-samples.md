@@ -22,7 +22,7 @@ return {step}
 
 The script assumes three entities with a `Driver` and a `Visual` bound to the same model. Available clips come from the model. A scene may also use an imported clip without a scripted driver.
 
-The engine looks up the exact clipped or wrapped sample time within a single immutable rig. Different rigs with the same clip name stay separate. A transition, overlay, procedural foot contact, look target, inverse kinematics, scripted expression or [plugin joint layer](animation-bindings.md) sends that instance through its own evaluation. Independent placement happens after object-space sampling. Hiding and restoring an entity resets its previous pose for velocity. Seeking starts another sampling pass.
+The engine looks up the exact clipped or wrapped sample time within a single immutable rig. Different rigs with the same clip name stay separate. A transition, overlay, procedural foot contact, look target, inverse kinematics, scripted expression or a pose from the [character-animation plugin](../PLUGINS.md) sends that instance through its own evaluation. Independent placement happens after object-space sampling. Hiding and restoring an entity resets its previous pose for velocity. Seeking starts another sampling pass.
 
 The renderer retains up to 32 exact clock entries per repeated rig and 64 current/previous pairs. A shared pool of 16,384 units accounts for nodes, skin joints and expression targets. If capacity runs out, remaining poses evaluate directly. Simulation attachment reads can reuse samples within one plugin invocation. They still pay the full per-actor budget and apply the appropriate world transform for each tick. Nothing in the cache is serialized.
 

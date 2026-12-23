@@ -57,7 +57,7 @@ When preparing a new mesh from these rows, [pin its source assets](models.md#kee
 
 | Field | Meaning |
 | --- | --- |
-| `id` | Required local project asset ID. No path, URL or guest memory access. |
+| `id` | Required local project asset ID. No path or URL. |
 | `revision` | Optional immutable project revision. The first response resolves the current head if omitted. Send that revision on subsequent calls. |
 | `pin` | Optional lowercase 64-hex snapshot ID from a previous page. Send it on every later request, including other tables and detail levels. `mesh_changed` means discard the partial cook and rediscover the asset. |
 | `table` | One of the seven tables below. Defaults to `pieces`. |
@@ -98,9 +98,9 @@ For an animated vertex, add the weighted position deltas to `position`. For a sk
 
 ## Simulation and rendering
 
-Use `plugin.animation.bind` and `plugin.animation.inspect` for simulation placement. An authorized `psy_v2.bone` read uses the entity key, the part key, `assetKey` and numeric `poseKey`. The part key hashes the path, such as `Visual` or `Visual.parts.0.parts.2`. Initialize the first eight words of `BonePose` with the 32 raw `meshId` bytes interpreted as little-endian unsigned words. Use only a `BONE_READY` result. The current and previous node matrices already include the placed model's correction and world transform. Multiply by `inverseBind` for skinning. Retain the joint mapping per skin and bind to the exact placed instance.
+Use `plugin.animation.bind` and `plugin.animation.inspect` for simulation placement. Rows name each placement by entity and by a path such as `Visual` or `Visual.parts.0.parts.2`. [Bone queries](hit-regions.md#direct-bone-and-hit-region-queries) return the world transform of a joint or socket of a pinned model.
 
-The render catalog stores `mesh_id` before relocating indices and animation keys. In a conventional coarse draw, the foundation vertex is `vertex_base + streamIndex` with `streamIndex < vertex_count`. Detail vertices use their own page with zero base and `streamIndex < detail_vertex_count` before upload. Resolve the current page's residency and upload base before addressing GPU memory. Legacy catalogs with no mesh ID can still render. Skip direct deformation for those catalogs and for slots in a static cluster hierarchy. Clustering replaces the original streams with a different partition. Skinned, morphing and animated meshes retain conventional streams.
+The render catalog stores `mesh_id` before relocating indices and animation keys. In a conventional coarse draw, the foundation vertex is `vertex_base + streamIndex` with `streamIndex < vertex_count`. Detail vertices use their own page with zero base and `streamIndex < detail_vertex_count` before upload. Resolve the current page's residency and upload base before addressing GPU memory. Legacy catalogs with no mesh ID can still render. Clustering replaces the original streams with a different partition. Skinned, morphing and animated meshes retain conventional streams.
 
 ## Reproduce the checks
 

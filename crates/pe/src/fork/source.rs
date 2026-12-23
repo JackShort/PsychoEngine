@@ -101,7 +101,6 @@ pub(super) fn engine(root: &Path) -> Result<Files> {
         "package.json",
         "README.md",
         "examples/programs",
-        "examples/native",
     ] {
         walk(root, part, &mut files, true)?;
     }

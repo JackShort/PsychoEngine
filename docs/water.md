@@ -45,10 +45,6 @@ return {step}
 
 A request sent on tick `n` samples the frame's completed state at `(n−1)/60` seconds. Read the SDK result under `f.results` or the direct query result under `f.hits` on the next tick. Plain scripts can use `queries` without enabling the SDK. Dry points return `null`. A query sees the whole batch before any changes to actors that tick.
 
-## Optional replacements
-
-A [typed provider](providers.md) can own `water.surface` for committed sensors and buoyancy, `water.render` for the WebGPU draw, or both. Check `water.inspect` for selected slots and `water.query` for runtime owners and charged work. The ordinary fields below describe the built-in implementation. They remain installed when a plugin takes a slot and become active again on removal.
-
 ## Authoring and inspection
 
 Use the same command names through the CLI or Psychoscript `call`. The MCP surface replaces the dot with an underscore. For example, `water.sample` is `water_sample`.
@@ -95,4 +91,4 @@ An ocean wave observed along its crest can retain high contrast all the way to t
 
 ## Repeat the checks
 
-Run `cargo test -p pe-ocean --locked --features render,author --lib` for water sampling, buoyancy, authoring and shader checks. After building the release CLI and web player, run `scripts/with-env node tests/e2e/bounded-water.mjs`. It creates a river, exports the project and checks that Chromium presents a frame using WebGPU. The [atmosphere suite](atmosphere.md) measures temporal stability across an open sea on both profiles.
+Run `cargo test -p pe-ocean --locked --features render,author --lib` for water sampling, buoyancy, authoring and shader checks. After building the release CLI and web player, run `scripts/with-env node tests/e2e/bounded-water.mjs`. It creates a river, exports the project and checks that Chromium presents a frame using WebGPU. The [atmosphere guide](atmosphere.md#recorded-check) has older measurements of temporal stability across an open sea.

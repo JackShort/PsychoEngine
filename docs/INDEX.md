@@ -55,7 +55,6 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [hit-regions.md](hit-regions.md) | Gameplay-accessible animated skeletal hit regions (`PhysicsConfig.hitRegions`, `filter.hitRegions`, `Hit.region`/`Hit.bone`) and direct bone queries. |
 | [camera-collision.md](camera-collision.md) | Runtime presentation-only spring arm (`camera.arm`) with mesh collision avoidance and multi-subject framing. |
 | [camera-arm.md](camera-arm.md) | Offline camera arm planning and obstruction analysis with `view.arm`. |
-| [controller-extensions.md](controller-extensions.md) | Drive kinematic controllers and read walk surfaces from `simulation-v2` Wasm guests. |
 | [qualification.md](qualification.md) | Gameplay isolation, determinism, and replay qualification checks in Psychoscript. |
 
 ## Physics & collision
@@ -89,10 +88,9 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [characters.md](characters.md) | Assemble modular characters from bodies, rigid socket props, and skinned outfits (`models.assemble`/`models.cast`). |
 | [metahuman.md](metahuman.md) | Import Epic MetaHuman characters with `.dna` facial rigs, corrective expressions, and LOD sections. |
 | [cloth.md](cloth.md) | Prepare and simulate cloth panels and fitted garments attached to scene anchors or character sockets. |
-| [deformation.md](deformation.md) | GPU ABI 1 vertex deformation streams on imported models with full shadows, depth, and motion vectors. |
 | [animation-graph.md](animation-graph.md) | Authored state machines, 1D/2D blend trees, inertialization, clip events, FBIK, rig constraints, expressions, and ragdolls. |
 | [locomotion.md](locomotion.md) | Motion matching, trajectory search, contact-locked foot-planting IK, and movement policy comparison. |
-| [animation-bindings.md](animation-bindings.md) | Deterministic fixed-tick rig bone and socket reads (`psy_v2.bone`) for `simulation-v2` plugins. |
+| [animation-bindings.md](animation-bindings.md) | Pin a model's rig and clips for hit regions on bones, ragdolls and bone queries. |
 | [visual-samples.md](visual-samples.md) | Shared GPU clip sampling for animating hundreds of ordinary `Visual` model instances. |
 
 ## Audio & spatial acoustics
@@ -179,8 +177,3 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [PLUGINS.md](../PLUGINS.md) | Two-tier plugin architecture: compiled Rust plugin crates (`plugins/*`), core sim/render/author traits, kits (`kits/*`), and zero-leak checks. |
-| [plugins.md](plugins.md) | Historical reference for legacy WebAssembly plugin profiles and budgets. |
-| [gpu-order.md](gpu-order.md) | Declare deterministic cross-plugin pass execution order across independent GPU passes. |
-| [gpu-signals.md](gpu-signals.md) | Read opaque scene shading normals, object tags, and material IDs from custom GPU passes (`gpu.scene`). |
-| [providers.md](providers.md) | Replace built-in engine algorithm slots (water, atmosphere, etc.) with provider plugins. |
-| [authoring-tools.md](authoring-tools.md) | Authoring cookers and compiled plugin input pipelines. |

@@ -52,7 +52,7 @@ Use `pe guide gameplay` to add mechanics, `pe guide materials` for custom progra
 | --- | --- |
 | Undo or roll back | `tx.stage`/`tx.commit`, `revision.revert`, `scene.undo()`, `models.swap` rollback receipts, `run.snapshot`/`run.seek` |
 | Live edit / hot reload | `runtime.preflight`/`runtime.apply` (unified multi-resource swap with reverse rollback), `models.swap`, `ui.reload`, `run.reload`, `run.intervene` (see `guide models`, `docs/live.md`) |
-| Runtime controls & GPU data | `game.play` `params`/`controls`/`uiEvents`, GPU channels (`docs/extension-gpu.md`), `soundParameter` |
+| Runtime controls | `game.play` `params`/`controls`/`uiEvents`, `soundParameter` |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
 | Video & audio clip capture | `render.capture` (`frames` or `duration`, `fps`, `audio: true`, `format: "mp4" \| "webm"`, optional `pass`), `runtime.capture` / `render.capture({source:"live"})` live video+audio clips, `film.direct` (see [preview](references/preview.md)) |

@@ -6,13 +6,13 @@ Read `forwardFeatures` from the renderer report to inspect the retained branches
 
 | Key | Resource checked at connection | Behavior that stays dynamic |
 | --- | --- | --- |
-| `volumeCells` | Declared atmosphere volumes | Field-provider density, cloud shading, scattering, wind, sun and weather |
+| `volumeCells` | Declared atmosphere volumes | Density, cloud shading, scattering, wind, sun and weather |
 | `terrainLayers` | Terrain surface declarations | Per-pixel procedural terrain and authored material response |
 | `reflectionBoxes` | Local reflection probes | Irradiance updates, roughness and distant reflections |
 | `localShadowAtlas` | Any lamp requesting mapped shadows | Live lamp positions, temporary light overrides, proxy visibility and both directional cascades |
 | `skyImage` | A sky declaration, including a constant tint | Ambient and direct intensity, solar direction, horizon and atmospheric lookup updates |
 
-Activation follows resource declarations. A dark mapped lamp can turn on later. An image can finish streaming after connection. A weather guest can publish or release a sampled field at any tick. None of these events requires a new surface pipeline. Optional opaque normal and object ID outputs still use the same coverage pass and bind groups. Dynamic GI, sample counts, field layout, both profile scales, geometry and material inputs are unchanged.
+Activation follows resource declarations. A dark mapped lamp can turn on later. An image can finish streaming after connection. None of these events requires a new surface pipeline. Optional opaque normal and object ID outputs still use the same coverage pass and bind groups. Dynamic GI, sample counts, field layout, both profile scales, geometry and material inputs are unchanged.
 
 ## Verification
 

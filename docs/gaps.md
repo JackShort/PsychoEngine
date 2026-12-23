@@ -57,6 +57,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
   - Our part: a check of the hardware ray path found one fault, now fixed, that this load did not trigger. wgpu 31.0.1 keeps ray models alive only through the last build of their scene (`validate_acceleration_structure_actions` in `wgpu-core/src/command/ray_tracing.rs`), so a live swap freed models that a frame could still trace. `Scene::replaced` in `ray_query.rs` holds them. Closing a device waits for its work, on both backends.
   - Ruled out for that load: hardware rays in the renderers are not needed (errors came with `PSYCHOENGINE_RAY_QUERY=off` too), and the errors came before the tests were cut off, not at that moment. Validation of a small scene is clean on Vulkan and Direct3D 12.
   - *Next: run heavy graphics work one at a time. Another driver version is the untested step.*
+- **Weather fields have no sender.** `crates/world/src/climate/field.rs` can decode a grid of wind, clouds and light from a plugin, and the sky solver, NPC sight and `play.inspect` take one, but since the old plugin runtime left every caller passes `None`. Remove the packet format, its `provider` report and the unused `extensions` and `providers` of the renderer report, or feed it from `AtmosphereField`. *Small.*
 - **ER-42, the browser's resolution floor.** Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop, with the same upscaler. The old reason for 66%, more flicker in motion, is gone: in a panned forest at 2560×1440, 10 to 14% of the edge pixels flicker at 66% and 11 to 14% at 50%. What 50% costs is sharpness: 18% of the edges are clearly off from the full-size picture, against 7 to 9%. It takes 15.2 ms instead of 18.4 ms on an M2 Max. Whether the browser should go to 50% too is best decided on a slow graphics card. The constructor in `web/resolution.mjs` takes a `floor`, but `web/platform.mjs` passes none. *Small, optional.*
 
 ## Streaming and materials
@@ -161,10 +162,6 @@ What a solution needs, read from the code and not tried:
 - **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
 - **ER-71, frame time in the starting cabin.** *Owner: Claude (Mac), in progress.* The graphics card now takes 23 ms a frame there instead of 32, and 19 instead of 26 outside, at 1280×720 and half resolution on a busy M3 Max. What is left is mostly the processor: about 16 ms for the update and 13 ms for encoding. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
-
-## Documentation
-
-- **Guides of the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* Plugins are compiled in, but several guides still describe packages that a user installs, with grants, fuel, Wasm hooks and commands such as `plugin.install` and `plugin.inspect`. Almost whole: `plugins.md`, `providers.md`, `controller-extensions.md`, `authoring-tools.md`, `animation-bindings.md`, `gpu-order.md`, `gpu-signals.md` and `deformation.md`. In parts: `mass-frames.md`, `mass-properties.md`, `compound.md`, `convex.md`, `atmosphere.md` and `continuous-audio.md`. Some name test scripts that are gone too. Keep what the engine still does and drop the rest. Take a file out of `DOCUMENTS` in `scripts/release/product.py` when it goes. *Medium.*
 
 ## Not checked yet
 
