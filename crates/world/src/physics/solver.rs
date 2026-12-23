@@ -354,23 +354,37 @@ struct Observation {
     impulse: f64,
 }
 
+impl Observation {
+    fn deepen(&mut self, contact: Contact) {
+        if contact.gap < self.contact.gap {
+            self.contact = contact;
+        }
+    }
+}
+
+/// The touching pairs of a tick in pair order.
 #[derive(Default)]
-struct Observations(BTreeMap<Pair, Observation>);
+struct Observations(Vec<(Pair, Observation)>);
 
 impl Observations {
     fn record(&mut self, pair: Pair, contact: Contact, sensor: bool) -> Result<()> {
-        let obs = self.0.entry(pair).or_insert(Observation {
-            contact,
-            sensor,
-            impulse: 0.,
-        });
-        if contact.gap < obs.contact.gap {
-            obs.contact = contact;
+        match self.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
+            Ok(k) => self.0[k].1.deepen(contact),
+            Err(k) => self.0.insert(k, (pair, Observation { contact, sensor, impulse: 0. })),
         }
+        self.check()
+    }
+    fn check(&self) -> Result<()> {
         if self.0.len() > MAX_CONTACTS {
             return Err(format!("Exceeded {MAX_CONTACTS} contact pairs in a tick"));
         }
         Ok(())
+    }
+    /// Move a cursor to `pair` or, if it is not recorded, to the next one.
+    fn advance(&self, cursor: &mut usize, pair: Pair) {
+        while self.0.get(*cursor).is_some_and(|(known, _)| *known < pair) {
+            *cursor += 1;
+        }
     }
     fn events(&self, bodies: &[Rigid], previous: &[ContactEvent]) -> Result<Vec<ContactEvent>> {
         let mut active = previous
@@ -379,7 +393,7 @@ impl Observations {
             .map(|e| ((e.a.as_str(), e.b.as_str()), e))
             .collect::<BTreeMap<_, _>>();
         let mut events = Vec::with_capacity(self.0.len());
-        for (&(i, j), obs) in &self.0 {
+        for &((i, j), obs) in &self.0 {
             let a = bodies[i].id;
             let b = bodies[j].id;
             let c = obs.contact;
@@ -434,6 +448,12 @@ struct Memory {
     /// poses are bit for bit unchanged has the same patch, so a sleeping
     /// stack is examined once a tick, not once a solve.
     patches: Vec<Witnessed>,
+    scratch: constraints::Scratch,
+}
+
+thread_local! {
+    /// The buffers of the last tick on this thread.
+    static SCRATCH: std::cell::Cell<Option<constraints::Scratch>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -496,7 +516,8 @@ struct Scene<'a> {
     jointed: Vec<bool>,
     excluded: BTreeSet<Pair>,
     dt: f64,
-    warm: BTreeMap<Pair, (V, f64)>,
+    /// Pairs in contact last tick, their normal and expected impulse.
+    warm: Vec<(Pair, V, f64)>,
 }
 
 impl<'a> Scene<'a> {
@@ -523,7 +544,7 @@ impl<'a> Scene<'a> {
             jointed[pair.0] = true;
             jointed[pair.1] = true;
         }
-        let mut warm = BTreeMap::new();
+        let mut warm = vec![];
         for e in previous {
             if e.phase != ContactPhase::Stay || e.sensor || e.impulse <= 0. {
                 continue;
@@ -537,8 +558,9 @@ impl<'a> Scene<'a> {
             // Estimate one half-kick's support load using only already
             // serialized contacts. Large impact impulses are excluded below.
             let impulse = f64::from(e.impulse) * 0.9 / (2. * f64::from(config.substeps));
-            warm.insert((i, j), (vec(e.normal), impulse));
+            warm.push(((i, j), vec(e.normal), impulse));
         }
+        warm.sort_unstable_by_key(|(pair, ..)| *pair);
         // Static geometry cannot move between substeps. Bound it once for
         // the entire tick, even with many impact barriers.
         let mut fixed = vec![];
@@ -863,7 +885,7 @@ fn quiet_islands(
         parent[a.max(b)] = r;
         quiet[r] = quiet[a].min(quiet[b]);
     };
-    for (&pair, obs) in &seen.0 {
+    for &(pair, obs) in &seen.0 {
         if !obs.sensor {
             join(pair);
         }
@@ -974,6 +996,7 @@ pub(super) fn step(
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
     let stored = &world.joint_impulses;
+    let mut scratch = SCRATCH.take().unwrap_or_default();
     let mut memory = Memory {
         motors: vec![0.; scene.links.len()],
         impulses: (0..scene.links.len())
@@ -982,7 +1005,8 @@ pub(super) fn step(
                 [vec([x, y, z]), vec([u, v, w])]
             })
             .collect(),
-        patches: vec![],
+        patches: std::mem::take(&mut scratch.patches),
+        scratch,
     };
     let water = if config.plane.is_none() { water } else { None };
     let kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
@@ -1061,6 +1085,8 @@ pub(super) fn step(
         kick(&mut bodies, substep + 1)?;
         constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
+    memory.scratch.keep(std::mem::take(&mut memory.patches));
+    SCRATCH.set(Some(std::mem::take(&mut memory.scratch)));
     let held = scene.held(&bodies);
     let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
     let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
