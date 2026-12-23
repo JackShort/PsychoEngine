@@ -249,6 +249,26 @@ impl ResolvedClouds {
         (cumulus + cirrus * (1.0 - cumulus)).clamp(0.0, 1.0)
     }
 
+    /// The part of the sky that the drawn clouds hide, seen from below and
+    /// averaged over places. Follows `cloud_density_sample` in clouds.wgsl,
+    /// where a cover under about 0.6 leaves hardly any cloud. Cirrus does not
+    /// count, because it lets through or scatters as much light as it meets.
+    pub fn drawn_cover(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let ease = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        // An average place of the weather map, and how high the noise has to
+        // rise there to become cloud.
+        let place = (0.575 - (1.0 - self.coverage) * 1.05 + ease(0.82, 1.0, self.coverage) * 0.45).clamp(0.0, 1.0);
+        let threshold = (1.0 - place) * (0.82 - 0.27 * self.erosion);
+        let opaque = 1.0 - (-self.density * (1.35 + 1.65 * self.cloud_type) * 1.5).exp();
+        ease(0.56, 0.0, threshold) * opaque
+    }
+
     /// Analytic mean direct transmittance through the cloud deck at solar elevation `sin_elev`.
     pub fn mean_transmittance(&self, sin_elev: f32) -> f32 {
         if !self.active || sin_elev <= 0.0 {

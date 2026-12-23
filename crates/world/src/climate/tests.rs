@@ -223,6 +223,8 @@ fn declarative_clouds_schema_validation_and_backward_compat() {
     assert!(res.active && res.shadow_active && res.cirrus_active && res.sky_coupled);
     assert_eq!(res.planet_radius, 250_000.0);
     assert!(res.overcast_factor() > 0.5);
+    let cover = |coverage| ResolvedClouds { coverage, erosion: 0.35, ..res }.drawn_cover();
+    assert!(cover(0.45) == 0.0 && (0.02..0.1).contains(&cover(0.75)) && cover(1.0) > 0.9);
     assert!(res.mean_transmittance(0.5) < 0.8);
 
     // 4. Dual object specification on both environment.clouds and atmosphere.clouds is rejected.

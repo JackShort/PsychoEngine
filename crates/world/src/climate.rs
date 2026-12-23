@@ -70,6 +70,10 @@ pub struct Atmosphere {
     pub snow_cover: Option<f32>,
     /// Opt in to extinction tests for AI. Rendering never decides visibility.
     pub sight: bool,
+    /// Let haze, fill light and what lies past the probe grids take their light
+    /// from the clouds that are drawn, not from the cover setting.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub drawn_light: bool,
 }
 impl Atmosphere {
     pub fn validate(&self) -> Result<()> {

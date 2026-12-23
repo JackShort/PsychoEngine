@@ -1523,7 +1523,8 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     let scope = d.push_error_scope(w::ErrorFilter::Validation);
     let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, _) = samplers(&d);
-    let game = cloudy_game(0.80, 0.45, 55);
+    let mut game = cloudy_game(0.80, 0.45, 55);
+    game.environment.atmosphere.as_mut().unwrap().drawn_light = true;
     let mut dome = Dome::new(&d, &game, true);
     let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
     let u = empty(
@@ -1539,7 +1540,7 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     clear_game.environment.atmosphere = None;
     let mut clear_dome = Dome::new(&d, &clear_game, true);
     let mut clear_w: Weather = (&clear_game.environment).into();
-    let _ = clear_dome.illuminate(
+    let clear_ambient = clear_dome.illuminate(
         &q,
         &clear_game.environment,
         &mut clear_w,
@@ -1547,7 +1548,7 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
         vec3(0.0, 10.0, 0.0),
         0.0,
         false,
-    );
+    ).ambient_color;
     assert_eq!(
         clear_dome.diffuse,
         [Vec4::ZERO; 9],
@@ -1612,6 +1613,25 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
         max_sky_rad > 0.1,
         "cloud sky dome must carry lit cloud radiance: max_rad={max_sky_rad}"
     );
+    // Past the probe grids the ground takes its light from the harmonics, and
+    // inside them from this dome. A border shows where the two differ.
+    let up = |d: &Dome| d.diffuse[0].truncate() + d.diffuse[2].truncate() + d.diffuse[7].truncate() * 2.0;
+    let (mut drawn, mut area) = (Vec3::ZERO, 0.0);
+    for (i, p) in upper.iter().enumerate() {
+        let (a, y) = (((i as u32 / sw) as f32 + 0.5) * std::f32::consts::PI / sh as f32).sin_cos();
+        drawn += vec3(p[0], p[1], p[2]) * (a * y);
+        area += a * y;
+    }
+    let share = up(&dome) * area / drawn;
+    assert!(share.min_element() > 0.65 && share.max_element() < 1.5, "harmonics hold {share} times the light of the drawn sky");
+    // Half a cover draws hardly any cloud, so it has to light like a clear sky.
+    let mut fair_game = game.clone();
+    fair_game.environment.clouds = 0.45;
+    let mut fair_dome = Dome::new(&d, &fair_game, true);
+    let mut fair_w: Weather = (&fair_game.environment).into();
+    let fair = fair_dome.illuminate(&q, &fair_game.environment, &mut fair_w, None, vec3(0.0, 10.0, 0.0), 0.0, false);
+    let share = fair.ambient_color / clear_ambient;
+    assert!(share.min_element() > 0.9 && share.max_element() < 1.1, "fair weather holds {share} times the light of a clear sky");
 
     // 2. Temporal convergence across 8 frames + exact camera-cut reset parity.
     let targets = CloudTargets::new(
