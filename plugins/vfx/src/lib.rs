@@ -1,6 +1,6 @@
 //! `pe-vfx` — Native Tier 1 compiled VFX plugin crate for PsychoEngine.
 //!
-//! Unifies authored Niagara-style VFX emitters, custom Psychoscript-to-VIR1/WGSL
+//! Unifies authored VFX emitters, custom Psychoscript-to-VIR1/WGSL
 //! module compilation, deterministic 60 Hz fixed-tick particle & event simulation,
 //! dynamic point light emission (`LightFeed`), GPU compute/translucent particle
 //! rendering (`render` feature), and native cooker + flipbook PNG atlas baking

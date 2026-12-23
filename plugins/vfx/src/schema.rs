@@ -111,7 +111,7 @@ impl Default for VfxInstanceSpec {
 ///
 /// Supports either a stock `preset` name (`"campfire"`, `"waterfall"`, `"portal"`,
 /// `"cooling-sparks"`, `"prism-fan"`, `"leaves"`, `"trail"`, `"wheel-spray"`),
-/// a full authored `effect` JSON document (schema 1, including Niagara-style
+/// a full authored `effect` JSON document (schema 1, including
 /// custom modules, curves, events, presentation grids, native lights, and decal
 /// filters), or entity-driven `vfx.Source` / `vfx.Emitter` / `vfx.Decal` components.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
