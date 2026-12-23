@@ -20,7 +20,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Shadow specks and trails behind moving things
 
-*Medium. Remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
+*Owner: Claude (gaps-work), in progress.* *Medium. Remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
 
 - **Specks of thin, sharp shadows.** The filter now tells the rim of a shadow that has left from a detail that one jitter phase missed: history falls back on both sides of a detail, but on one side of a rim. Specks beside soft shadows are gone. Beside limbs of 3 to 4 pixels with a sharp rim, 14 to 22 pixels a frame remain at full scale, about 50 at 66% and 30 at 50%, because a limb that thin has the shape of a detail. A stricter rule makes still lines flicker. A longer memory of whether a pixel was replaced would settle it, but the depth has only one spare bit.
 - **Lagging soft shadow.** When the pack in Dreadnaught lands, its soft shadow trails on the ground beside it: about 324 pixels a frame in clusters, with 153 false hits in the measure. Measured before the change above, so look again first.
@@ -116,10 +116,10 @@ What a solution needs, read from the code and not tried:
 - **Lamps and flashlights don't light streamed ground.** The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
-- **`desktop_stream.py`** failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
-- **`native_pages.py`** fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
+- **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
+- **`native_pages.py`** *Owner: Claude (gaps-work), in progress.* fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
-- **Custom materials in cells.** `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
+- **Custom materials in cells.** *Owner: Claude (gaps-work), in progress.* `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
 
 ## Captures and films
 
@@ -151,15 +151,15 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- **Low ceilings that a route still misses.** A step that only fits in one direction is left out where two tiles of a streamed world meet, because joining tiles opens a border both ways (`crates/world/src/navigation/walk/tiles.rs`). A moving low ceiling over a step can still stop a follower, because `live.rs` there checks moving bodies along a slanted line. Read in the code. *Small, low priority.*
-- **Trapped followers wake each other.** In `travel()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too. In one tick each trapped follower plans twice. When a search takes several ticks (`expansionsPerTick` 64), each plans 180 times in 900 ticks. Two better rules were measured and left out, because dense flocks at a door got stuck more often. *Small, low priority, because `navigate.budget` limits the cost.*
+- **Low ceilings that a route still misses.** *Owner: Claude (gaps-work), in progress.* A step that only fits in one direction is left out where two tiles of a streamed world meet, because joining tiles opens a border both ways (`crates/world/src/navigation/walk/tiles.rs`). A moving low ceiling over a step can still stop a follower, because `live.rs` there checks moving bodies along a slanted line. Read in the code. *Small, low priority.*
+- **Trapped followers wake each other.** *Owner: Claude (gaps-work), in progress.* In `travel()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too. In one tick each trapped follower plans twice. When a search takes several ticks (`expansionsPerTick` 64), each plans 180 times in 900 ticks. Two better rules were measured and left out, because dense flocks at a door got stuck more often. *Small, low priority, because `navigate.budget` limits the cost.*
   - **Keep a follower that the world stopped as an obstacle until it has a new route.** Trapped followers plan twice at any budget. With 24 followers going one way through a door that shuts and opens again, 174 of 192 arrive (today 190) after 1174 ticks on average (today 928).
   - **Search again only when something that the failed search met has gone or moved.** Another follower that stops can only close a way. Trapped followers plan once. At the door, 12 or 24 followers going one way search 10,500 to 19,900 cells each today and 1,500 to 1,800 with this rule, and arrive about as often and as fast. With 24 going both ways, 16 of 64 layouts end in a jam (today 9), 1,345 of 1,536 followers arrive (today 1,448), and the mean arrival is tick 1,118 (today 900). For these 64 layouts "today" is the new code with its rule switched off. It isn't quite the old code: over 8 layouts their arrivals differed by 25 of 192, so the scene is noisy.
   - **Next.** The needless searches seem to break up jams, perhaps because a follower stopped by both a wall and its neighbours counts as stopped by the wall (`blockers.first()` in `update_route()`). This isn't confirmed. Tell those cases apart first, then try the second rule again.
   - **Measure.** `measure_flocks_beside_stopped_followers` in `navigation/walk/tests/travel.rs` prints these scenes. Eight layouts are too few to judge a door scene, so use 64.
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
-- **Other ways to replace a model drop its rig pin.** `asset.import` takes `rebind: true` and says when it drops a pin. `models.prepare`, `models.assemble`, `models.replace` and `fab.import` onto a pinned asset have neither. Read from the code, not tried. *Small, optional.*
+- **Other ways to replace a model drop its rig pin.** *Owner: Claude (gaps-work), in progress.* `asset.import` takes `rebind: true` and says when it drops a pin. `models.prepare`, `models.assemble`, `models.replace` and `fab.import` onto a pinned asset have neither. Read from the code, not tried. *Small, optional.*
 
 ### Plugins and holes in a landscape
 
@@ -188,6 +188,15 @@ What a solution needs, read from the code and not tried:
 - **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
 - **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
+
+## Live changes
+
+- **No command schedules a hot patch.** *Owner: Claude (gaps-work), in progress.* [Network rooms](network-rooms.md) describe `network.hotpatch`, and `Room::apply` in `plugins/network/src/room.rs` handles it with its rollback, but `author.rs` there registers no such command. Only tests reach it. *Small.*
+- **Counts of a removed trigger.** *Owner: Claude (gaps-work), in progress.* When a live edit removes a trigger and undo brings it back, its count starts at zero again (`carried` in `crates/world/src/params.rs`). A removed parameter does get its value back. Read in the code. *Small, optional.*
+
+## Documentation
+
+- **Links to files that are gone.** *Owner: Claude (gaps-work), in progress.* 21 links in `README.md` and `docs/` point nowhere: the Four Banners example, which left with the old battle mode, `CATALOG.md`, the guides of the old plugin packages, and sources that moved into plugin crates. *Small.*
 
 ## Tests
 
