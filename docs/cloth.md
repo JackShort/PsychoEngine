@@ -176,7 +176,7 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 
 `crates/art/src/cloth.rs` (`ClothTopology`, `ClothCollider`, `ClothParams`), `crates/engine/src/model/strands.rs` (`extract_alembic_guides`, `guides_from_card_metadata`, `bind_card_vertices_to_guides`), and `crates/render/src/gpu_sim.rs` (`XpbdClothSim`, `HairStrandGroomSim`, `GpuXpbdRunner`) pair a CPU reference with the standalone WGSL compute kernel `crates/render/src/shaders/sim_xpbd.wgsl`:
 
-- **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, singularity-free isometric dihedral bending constraints, aerodynamic wind drag (`dot(n, v_rel) * n`), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
+- **XPBD Cloth:** Graph-colored vertex-disjoint distance stretch constraints, singularity-free isometric dihedral bending constraints, air forces on each triangle (drag along its normal, `dot(n, v_rel) * n`, and `lift` along its face), sphere and capsule collider push-out with Coulomb friction, pinned socket anchors, and opt-in strain-based tearing (`max_stretch_ratio`) that cleanly splits overstretched edges without NaNs or exploding vertices.
 - **Hair-Strand Grooms:** Follow-the-Leader / XPBD Verlet guide-strand chains, up to 64 per piece, taken from the strands that the importer grows on hair cards, with head-bone root attachment lock, tunable head-velocity inertia, skull/neck/shoulder capsule push-out, wind flutter, and 4-guide smooth skinning onto render hair cards and ribbons.
 
 #### Live renderer wiring (`PresentationSim`)
@@ -209,11 +209,11 @@ All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `gravity`, `wind` | [0,−9.81,0], [0,0,0] | Acceleration in m/s² and wind velocity in m/s, in world axes. The wind from the weather is added. |
-| `drag`, `lift` | 0.45, 0.12 | Air forces, 0–8 and 0–4. |
-| `damping` | 1.8 | Loss of speed, 0–20. |
+| `drag`, `lift` | 0.45, 0.12 | Air forces across and along the face, 0–8 and 0–4. They act on what moves against the wind, so a cape also trails behind a runner in still air. The default is close to real air: a hanging sheet leans 42° in a wind of 2 m/s and 63° in 4 m/s. |
+| `damping` | 1.8 | Loss of speed per second, 0–20. |
 | `stretchCompliance`, `shearCompliance`, `bendCompliance` | 0.00001, 0.00008, 0.0025 | Zero is rigid. |
 | `friction`, `thickness` | 0.35, 0.004 | Against colliders, 0–1 and 0–0.25 metres. |
-| `substeps`, `iterations` | 4, 4 | 1–16 each. |
+| `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. |
 | `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
 | `colliders` | none | Up to eight `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
 

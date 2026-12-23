@@ -75,6 +75,21 @@ pub struct DistanceConstraintGpu {
 pub struct ColliderGpu {
     pub a_radius: [f32; 4],
     pub b_margin: [f32; 4],
+    pub a_back: [f32; 4],
+    pub b_back: [f32; 4],
+}
+
+impl ColliderGpu {
+    fn new(now: ClothCollider, before: ClothCollider) -> Self {
+        let (a, b, radius) = now.endpoints_radius();
+        let (c, d, _) = before.endpoints_radius();
+        Self {
+            a_radius: a.extend(radius).to_array(),
+            b_margin: b.extend(0.).to_array(),
+            a_back: (c - a).extend(0.).to_array(),
+            b_back: (d - b).extend(0.).to_array(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -126,6 +141,12 @@ struct HairBindGpu {
     meta: [u32; 4],
 }
 
+/// Substeps for a frame of `dt` seconds. The setting counts them for 1/60 s, so that a
+/// substep, and with it how stiff the cloth is, lasts about as long at any frame rate.
+fn cloth_substeps(params: &ClothParams, dt: f32) -> u32 {
+    ((params.substeps.clamp(1, 16) as f32 * dt * 60.).round() as u32).max(1)
+}
+
 /// Recorded strain-based cloth tear event.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TearEvent {
@@ -158,6 +179,8 @@ pub struct XpbdClothSim {
     pub bend_constraints: Vec<DihedralBendConstraint>,
     pub bend_batches: Vec<ConstraintBatch>,
     pub colliders: Vec<ClothCollider>,
+    /// Where `colliders` were a frame ago. Missing ones have not moved.
+    colliders_before: Vec<ClothCollider>,
     pub params: ClothParams,
     pub tears: Vec<TearEvent>,
     pub time: f32,
@@ -182,6 +205,7 @@ impl XpbdClothSim {
             bend_constraints: topology.bend_constraints,
             bend_batches: topology.bend_batches,
             colliders: Vec::new(),
+            colliders_before: Vec::new(),
             params,
             tears: Vec::new(),
             time: 0.0,
@@ -198,6 +222,18 @@ impl XpbdClothSim {
                 self.pin_targets[i] = target;
             }
         }
+    }
+
+    /// Move the colliders over the next frame, or put them there at once.
+    fn set_colliders(&mut self, now: Vec<ClothCollider>, at_once: bool) {
+        self.colliders_before = std::mem::replace(&mut self.colliders, now);
+        if at_once {
+            self.colliders_before.clear();
+        }
+    }
+
+    fn collider_before(&self, i: usize) -> ClothCollider {
+        self.colliders_before.get(i).copied().unwrap_or(self.colliders[i])
     }
 
     /// Explicitly pin or move a single attachment vertex.
@@ -236,6 +272,7 @@ impl XpbdClothSim {
         });
         HeldCloth {
             points: [&self.positions, &self.prev_positions, &self.velocities].map(|v| v.clone()),
+            colliders: self.colliders.clone(),
             time: self.time,
             torn,
         }
@@ -247,6 +284,7 @@ impl XpbdClothSim {
         self.positions.clone_from(positions);
         self.prev_positions.clone_from(prev);
         self.velocities.clone_from(velocities);
+        self.colliders.clone_from(&held.colliders);
         self.time = held.time;
         self.recompute_normals();
     }
@@ -274,7 +312,7 @@ impl XpbdClothSim {
         if dt <= 0.0 || self.positions.is_empty() {
             return;
         }
-        let substeps = self.params.substeps.clamp(1, 16);
+        let substeps = cloth_substeps(&self.params, dt);
         let iterations = self.params.iterations.clamp(1, 16);
         let sub_dt = dt / substeps as f32;
         let inv_dt2 = 1.0 / (sub_dt * sub_dt).max(1e-10);
@@ -283,7 +321,7 @@ impl XpbdClothSim {
         let mut dist_lambdas = vec![0.0f32; self.distance_constraints.len()];
         let mut bend_lambdas = vec![0.0f32; self.bend_constraints.len()];
 
-        for _ in 0..substeps {
+        for left in (1..=substeps).rev() {
             self.time += sub_dt;
             aero_forces.fill(Vec3::ZERO);
 
@@ -325,10 +363,11 @@ impl XpbdClothSim {
             for i in 0..n_verts {
                 let w = self.inv_masses[i];
                 if w <= 0.0 {
-                    let target = self.pin_targets[i];
-                    self.prev_positions[i] = target;
-                    self.positions[i] = target;
-                    self.velocities[i] = Vec3::ZERO;
+                    // Held points cross the frame's distance evenly.
+                    let step = (self.pin_targets[i] - self.positions[i]) / left as f32;
+                    self.prev_positions[i] = self.positions[i];
+                    self.positions[i] += step;
+                    self.velocities[i] = (step / sub_dt).clamp_length_max(40.0);
                     continue;
                 }
                 let acc = self.params.gravity + aero_forces[i] * w;
@@ -437,13 +476,17 @@ impl XpbdClothSim {
             // 4. Collider push-out with Coulomb friction and velocity derivation.
             let friction = self.params.friction.clamp(0.0, 1.0);
             let thickness = self.params.thickness.max(0.0);
+            let back = (left - 1) as f32 / substeps as f32;
+            let colliders: Vec<ClothCollider> = (0..self.colliders.len())
+                .map(|i| self.colliders[i].back(self.collider_before(i), back))
+                .collect();
             for i in 0..n_verts {
                 if self.inv_masses[i] <= 0.0 {
                     continue;
                 }
                 let mut pos = self.positions[i];
                 let mut prev = self.prev_positions[i];
-                for &col in &self.colliders {
+                for &col in &colliders {
                     if let Some((pushed, normal, depth)) = col.push_out(pos, thickness) {
                         pos = pushed;
                         let disp = pos - prev;
@@ -1015,6 +1058,8 @@ pub struct GpuXpbdRunner {
     live_layout: w::BindGroupLayout,
     uniform_align: u32,
     predict: w::ComputePipeline,
+    cloth_air: w::ComputePipeline,
+    predict_cloth: w::ComputePipeline,
     solve_distance: w::ComputePipeline,
     solve_bend: w::ComputePipeline,
     solve_hair: w::ComputePipeline,
@@ -1028,6 +1073,7 @@ pub struct GpuXpbdBuffers {
     pub nodes: Buffer,
     pub dist_constraints: Buffer,
     pub colliders: Buffer,
+    /// Strands of hair, or the fans of cloth.
     pub strands: Buffer,
     pub bend_constraints: Buffer,
     pub bind_group: w::BindGroup,
@@ -1193,6 +1239,8 @@ impl GpuXpbdRunner {
             live_layout,
             uniform_align,
             predict: make("xpbd_predict", &pl),
+            cloth_air: make("xpbd_cloth_air", &pl),
+            predict_cloth: make("xpbd_predict_cloth", &pl),
             solve_distance: make("xpbd_solve_distance", &pl),
             solve_bend: make("xpbd_solve_bend", &pl),
             solve_hair: make("xpbd_solve_hair_chains", &pl),
@@ -1210,7 +1258,8 @@ impl GpuXpbdRunner {
         dists: &[DistanceConstraintGpu],
         bends: &[BendConstraintGpu],
         colliders: &[ColliderGpu],
-        strands: &[StrandDescGpu],
+        strand_buf: Buffer,
+        strand_count: usize,
         dist_batches: Vec<ConstraintBatch>,
         bend_batches: Vec<ConstraintBatch>,
         param_slots: u32,
@@ -1244,7 +1293,6 @@ impl GpuXpbdRunner {
             Usage::STORAGE | Usage::COPY_DST,
             &col_init,
         );
-        let strand_buf = upload_or_zero(d, "xpbd strands", Usage::STORAGE | Usage::COPY_DST, strands);
         let bend_buf = upload_or_zero(
             d,
             "xpbd bend constraints",
@@ -1281,7 +1329,7 @@ impl GpuXpbdRunner {
             node_count: nodes.len() as u32,
             collider_count: colliders.len() as u32,
             collider_capacity: collider_cap as u32,
-            strand_count: strands.len() as u32,
+            strand_count: strand_count as u32,
             dist_batches,
             bend_batches,
         }
@@ -1350,24 +1398,16 @@ impl GpuXpbdRunner {
                 flags: u32::from(b.active),
             })
             .collect();
-        let cols: Vec<ColliderGpu> = sim
-            .colliders
-            .iter()
-            .map(|c| {
-                let (a, b, r) = c.endpoints_radius();
-                ColliderGpu {
-                    a_radius: [a.x, a.y, a.z, r],
-                    b_margin: [b.x, b.y, b.z, 0.0],
-                }
-            })
-            .collect();
+        let cols: Vec<ColliderGpu> = sim.colliders.iter().map(|&c| ColliderGpu::new(c, c)).collect();
+        let fans = cloth_wrap::fans(sim.positions.len(), &sim.triangles);
         self.create_buffers(
             d,
             &nodes,
             &dists,
             &bends,
             &cols,
-            &[],
+            gpu::upload(d, "xpbd cloth fans", Usage::STORAGE, &fans),
+            0,
             sim.distance_batches.clone(),
             sim.bend_batches.clone(),
             param_slots,
@@ -1422,24 +1462,16 @@ impl GpuXpbdRunner {
                 });
             }
         }
-        let cols: Vec<ColliderGpu> = sim
-            .world_colliders
-            .iter()
-            .map(|c| {
-                let (a, b, r) = c.endpoints_radius();
-                ColliderGpu {
-                    a_radius: [a.x, a.y, a.z, r],
-                    b_margin: [b.x, b.y, b.z, 0.0],
-                }
-            })
-            .collect();
+        let cols: Vec<ColliderGpu> =
+            sim.world_colliders.iter().map(|&c| ColliderGpu::new(c, c)).collect();
         self.create_buffers(
             d,
             &nodes,
             &[],
             &[],
             &cols,
-            &strands,
+            upload_or_zero(d, "xpbd strands", Usage::STORAGE | Usage::COPY_DST, &strands),
+            strands.len(),
             vec![],
             vec![],
             param_slots,
@@ -1449,7 +1481,8 @@ impl GpuXpbdRunner {
 
     #[cfg(test)]
     pub fn upload_cloth(&self, d: &Device, sim: &XpbdClothSim) -> GpuXpbdBuffers {
-        self.upload_cloth_sized(d, sim, 1, 1)
+        let slots = Self::cloth_slots(sim, cloth_substeps(&sim.params, MAX_SIM_DT));
+        self.upload_cloth_sized(d, sim, slots, 1)
     }
 
     #[cfg(test)]
@@ -1485,10 +1518,7 @@ impl GpuXpbdRunner {
         sim: &XpbdClothSim,
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
-        let substeps = sim.params.substeps.clamp(1, 16);
-        let iters = sim.params.iterations.clamp(1, 16);
-        let batches_per_iter = (sim.distance_batches.len() + sim.bend_batches.len()) as u32;
-        let max_param_slots = (substeps * (2 + iters * batches_per_iter)).max(1);
+        let max_param_slots = Self::cloth_slots(sim, cloth_substeps(&sim.params, MAX_SIM_DT));
         let bufs = self.upload_cloth_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
         let rest_vec: Vec<[f32; 4]> = sim
             .rest_positions
@@ -1601,10 +1631,8 @@ impl GpuXpbdRunner {
         q: &Queue,
         att: &mut GpuLiveAttachment,
         root_world: Mat4,
-        world_colliders: &[ClothCollider],
-        params: &ClothParams,
+        sim: &XpbdClothSim,
         dt: f32,
-        time: f32,
         reset: bool,
     ) -> PreparedGpuDispatch {
         let (rx, ry, rz) = affine_rows(root_world);
@@ -1620,110 +1648,115 @@ impl GpuXpbdRunner {
         };
         q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
 
-        let col_count = world_colliders.len().min(att.bufs.collider_capacity as usize);
-        if col_count > 0 {
-            let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
-            for (dst, src) in cols.iter_mut().zip(world_colliders.iter().take(col_count)) {
-                let (a, b, r) = src.endpoints_radius();
-                *dst = ColliderGpu {
-                    a_radius: [a.x, a.y, a.z, r],
-                    b_margin: [b.x, b.y, b.z, 0.0],
-                };
-            }
-            q.write_buffer(
-                &att.bufs.colliders,
-                0,
-                bytemuck::cast_slice(&cols[..col_count]),
-            );
+        let cols: Vec<ColliderGpu> = (0..sim.colliders.len().min(att.bufs.collider_capacity as usize))
+            .map(|i| ColliderGpu::new(sim.colliders[i], sim.collider_before(i)))
+            .collect();
+        if !cols.is_empty() {
+            q.write_buffer(&att.bufs.colliders, 0, bytemuck::cast_slice(&cols));
         }
-        att.bufs.collider_count = col_count as u32;
+        att.bufs.collider_count = cols.len() as u32;
 
         let dt = if reset { 0.0 } else { dt.clamp(0.0, MAX_SIM_DT) };
-        if dt <= 0.0 || att.bufs.node_count == 0 {
+        self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time)
+    }
+
+    /// Uniform slots that a cloth frame of `substeps` needs.
+    fn cloth_slots(sim: &XpbdClothSim, substeps: u32) -> u32 {
+        let batches = (sim.distance_batches.len() + sim.bend_batches.len()) as u32;
+        substeps * (2 + sim.params.iterations.clamp(1, 16) * batches)
+    }
+
+    /// Write the uniform slots of `cloth_passes`.
+    fn prepare_cloth(
+        &self,
+        q: &Queue,
+        bufs: &GpuXpbdBuffers,
+        params: &ClothParams,
+        dt: f32,
+        time: f32,
+    ) -> PreparedGpuDispatch {
+        if dt <= 0.0 || bufs.node_count == 0 {
             return PreparedGpuDispatch {
                 substeps: 0,
                 iterations: 0,
                 is_hair: false,
             };
         }
-        let substeps = params.substeps.clamp(1, 16);
+        let substeps = cloth_substeps(params, dt);
         let iterations = params.iterations.clamp(1, 16);
         let sub_dt = dt / substeps as f32;
         let tear = params.max_stretch_ratio.unwrap_or(0.0);
         let align = self.uniform_align as usize;
-        let needed_slots =
-            substeps * (2 + iterations * (att.bufs.dist_batches.len() + att.bufs.bend_batches.len()) as u32);
-        let active_substeps = if needed_slots <= att.max_param_slots {
-            substeps
-        } else {
-            1
+        let mut ring = Vec::with_capacity(bufs.params.size() as usize);
+        let mut push_param = |start: u32, end: u32, t_now: f32, reset_lambda: bool| {
+            let p = XpbdParamsGpu {
+                gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
+                wind_drag: [
+                    params.wind.x,
+                    params.wind.y,
+                    params.wind.z,
+                    params.drag_coeff,
+                ],
+                damping_fric: [params.damping, params.friction, tear, t_now],
+                counts: [bufs.node_count, start, end, bufs.collider_count],
+                strand_cfg: [
+                    0,
+                    params.thickness.to_bits(),
+                    params.lift_coeff.to_bits(),
+                    u32::from(reset_lambda),
+                ],
+            };
+            ring.extend_from_slice(bytemuck::bytes_of(&p));
+            ring.resize(ring.len().next_multiple_of(align), 0u8);
         };
-        let active_iters = if needed_slots <= att.max_param_slots {
-            iterations
-        } else {
-            1
-        };
-        let actual_slots =
-            active_substeps * (2 + active_iters * (att.bufs.dist_batches.len() + att.bufs.bend_batches.len()) as u32);
-        let mut ring = vec![0u8; (actual_slots as usize).min(att.max_param_slots as usize) * align];
-        let mut slot = 0usize;
-        let mut push_param = |p: XpbdParamsGpu| {
-            let off = slot * align;
-            if off + std::mem::size_of::<XpbdParamsGpu>() <= ring.len() {
-                ring[off..off + std::mem::size_of::<XpbdParamsGpu>()]
-                    .copy_from_slice(bytemuck::bytes_of(&p));
-                slot += 1;
-            }
-        };
-        let make_p = |start: u32, end: u32, t_now: f32, reset_lambda: bool| XpbdParamsGpu {
-            gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
-            wind_drag: [
-                params.wind.x,
-                params.wind.y,
-                params.wind.z,
-                params.drag_coeff,
-            ],
-            damping_fric: [params.damping, params.friction, tear, t_now],
-            counts: [att.bufs.node_count, start, end, att.bufs.collider_count],
-            strand_cfg: [
-                0,
-                params.thickness.to_bits(),
-                0.0f32.to_bits(),
-                u32::from(reset_lambda),
-            ],
-        };
-        for s in 0..active_substeps {
+        for s in 0..substeps {
             let t_now = time + sub_dt * (s + 1) as f32;
-            push_param(make_p(0, 0, t_now, false));
-            for iter in 0..active_iters {
-                let first_iter = iter == 0;
-                for b in &att.bufs.dist_batches {
-                    push_param(make_p(
-                        b.start as u32,
-                        (b.start + b.count) as u32,
-                        t_now,
-                        first_iter,
-                    ));
-                }
-                for b in &att.bufs.bend_batches {
-                    push_param(make_p(
-                        b.start as u32,
-                        (b.start + b.count) as u32,
-                        t_now,
-                        first_iter,
-                    ));
+            push_param(substeps - s, substeps, t_now, false);
+            for iter in 0..iterations {
+                for b in bufs.dist_batches.iter().chain(&bufs.bend_batches) {
+                    push_param(b.start as u32, (b.start + b.count) as u32, t_now, iter == 0);
                 }
             }
-            push_param(make_p(0, 0, t_now, false));
+            push_param(substeps - s, substeps, t_now, false);
         }
-        if !ring.is_empty() {
-            q.write_buffer(&att.bufs.params, 0, &ring);
-        }
+        q.write_buffer(&bufs.params, 0, &ring);
         PreparedGpuDispatch {
-            substeps: active_substeps,
-            iterations: active_iters,
+            substeps,
+            iterations,
             is_hair: false,
         }
+    }
+
+    /// The dispatches of the substeps that `prepare_cloth` wrote, each with its uniform offset
+    /// and its workgroups. Returns how many there were.
+    fn cloth_passes(
+        &self,
+        bufs: &GpuXpbdBuffers,
+        prep: PreparedGpuDispatch,
+        mut dispatch: impl FnMut(&w::ComputePipeline, u32, u32),
+    ) -> u64 {
+        let nodes = bufs.node_count.div_ceil(64);
+        let mut dispatches = 0u64;
+        let mut slot = 0u32;
+        for _ in 0..prep.substeps {
+            let mut run = |pipe, groups, next: bool| {
+                dispatch(pipe, slot * self.uniform_align, groups);
+                slot += u32::from(next);
+                dispatches += 1;
+            };
+            run(&self.cloth_air, nodes, false);
+            run(&self.predict_cloth, nodes, true);
+            for _ in 0..prep.iterations {
+                for b in &bufs.dist_batches {
+                    run(&self.solve_distance, (b.count as u32).div_ceil(64), true);
+                }
+                for b in &bufs.bend_batches {
+                    run(&self.solve_bend, (b.count as u32).div_ceil(64), true);
+                }
+            }
+            run(&self.finalize, nodes, true);
+        }
+        dispatches
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1777,11 +1810,8 @@ impl GpuXpbdRunner {
         if col_count > 0 {
             let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
             for (dst, src) in cols.iter_mut().zip(local_colliders.iter().take(col_count)) {
-                let (a, b, r) = src.transform(head_world).endpoints_radius();
-                *dst = ColliderGpu {
-                    a_radius: [a.x, a.y, a.z, r],
-                    b_margin: [b.x, b.y, b.z, 0.0],
-                };
+                let c = src.transform(head_world);
+                *dst = ColliderGpu::new(c, c);
             }
             q.write_buffer(
                 &att.bufs.colliders,
@@ -1898,54 +1928,9 @@ impl GpuXpbdRunner {
             );
             dispatches += u64::from(vert_groups > 0);
         } else {
-            for _ in 0..prep.substeps {
-                let predict_off = slot * align;
-                slot += 1;
-                dispatch_dyn(
-                    pass,
-                    &self.predict,
-                    &att.bufs.bind_group,
-                    predict_off,
-                    node_groups,
-                );
-                dispatches += 1;
-                for _ in 0..prep.iterations {
-                    for b in &att.bufs.dist_batches {
-                        let off = slot * align;
-                        slot += 1;
-                        dispatch_dyn(
-                            pass,
-                            &self.solve_distance,
-                            &att.bufs.bind_group,
-                            off,
-                            (b.count as u32).div_ceil(64),
-                        );
-                        dispatches += 1;
-                    }
-                    for b in &att.bufs.bend_batches {
-                        let off = slot * align;
-                        slot += 1;
-                        dispatch_dyn(
-                            pass,
-                            &self.solve_bend,
-                            &att.bufs.bind_group,
-                            off,
-                            (b.count as u32).div_ceil(64),
-                        );
-                        dispatches += 1;
-                    }
-                }
-                let final_off = slot * align;
-                slot += 1;
-                dispatch_dyn(
-                    pass,
-                    &self.finalize,
-                    &att.bufs.bind_group,
-                    final_off,
-                    node_groups,
-                );
-                dispatches += 1;
-            }
+            dispatches += self.cloth_passes(&att.bufs, prep, |pipe, offset, groups| {
+                dispatch_dyn(pass, pipe, &att.bufs.bind_group, offset, groups);
+            });
         }
         dispatches
     }
@@ -1961,98 +1946,12 @@ impl GpuXpbdRunner {
         dt: f32,
         time: f32,
     ) {
-        let dt = dt.clamp(0.0, 0.05);
-        if dt <= 0.0 || bufs.node_count == 0 {
-            return;
-        }
-        let substeps = params.substeps.clamp(1, 16);
-        let iters = params.iterations.clamp(1, 16);
-        let sub_dt = dt / substeps as f32;
-        let tear = params.max_stretch_ratio.unwrap_or(0.0);
-        let base_params = |start: u32, end: u32, t_now: f32, reset_lambda: bool| XpbdParamsGpu {
-            gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
-            wind_drag: [
-                params.wind.x,
-                params.wind.y,
-                params.wind.z,
-                params.drag_coeff,
-            ],
-            damping_fric: [params.damping, params.friction, tear, t_now],
-            counts: [bufs.node_count, start, end, bufs.collider_count],
-            strand_cfg: [
-                0,
-                params.thickness.to_bits(),
-                0.0f32.to_bits(),
-                u32::from(reset_lambda),
-            ],
-        };
-
-        for s in 0..substeps {
-            let t_now = time + sub_dt * (s + 1) as f32;
-            let p = base_params(0, 0, t_now, false);
-            q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&p));
+        let prep = self.prepare_cloth(q, bufs, params, dt, time);
+        self.cloth_passes(bufs, prep, |pipe, offset, groups| {
             let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-            dispatch_dyn(
-                &mut simulation_pass(&mut enc),
-                &self.predict,
-                &bufs.bind_group,
-                0,
-                bufs.node_count.div_ceil(64),
-            );
+            dispatch_dyn(&mut simulation_pass(&mut enc), pipe, &bufs.bind_group, offset, groups);
             q.submit([enc.finish()]);
-
-            for iter in 0..iters {
-                let first_iter = iter == 0;
-                for b in &bufs.dist_batches {
-                    let bp = base_params(
-                        b.start as u32,
-                        (b.start + b.count) as u32,
-                        t_now,
-                        first_iter,
-                    );
-                    q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
-                    let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-                    dispatch_dyn(
-                        &mut simulation_pass(&mut enc),
-                        &self.solve_distance,
-                        &bufs.bind_group,
-                        0,
-                        (b.count as u32).div_ceil(64),
-                    );
-                    q.submit([enc.finish()]);
-                }
-                for b in &bufs.bend_batches {
-                    let bp = base_params(
-                        b.start as u32,
-                        (b.start + b.count) as u32,
-                        t_now,
-                        first_iter,
-                    );
-                    q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&bp));
-                    let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-                    dispatch_dyn(
-                        &mut simulation_pass(&mut enc),
-                        &self.solve_bend,
-                        &bufs.bind_group,
-                        0,
-                        (b.count as u32).div_ceil(64),
-                    );
-                    q.submit([enc.finish()]);
-                }
-            }
-
-            let fp = base_params(0, 0, t_now, false);
-            q.write_buffer(&bufs.params, 0, bytemuck::bytes_of(&fp));
-            let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
-            dispatch_dyn(
-                &mut simulation_pass(&mut enc),
-                &self.finalize,
-                &bufs.bind_group,
-                0,
-                bufs.node_count.div_ceil(64),
-            );
-            q.submit([enc.finish()]);
-        }
+        });
     }
 
     /// Execute one hair-strand guide frame (`substeps` × predict + FTL chain + collider finalize) on GPU.
@@ -2879,6 +2778,7 @@ struct FineFitting {
 struct HeldCloth {
     /// Positions, previous positions and velocities.
     points: [Vec<Vec3>; 3],
+    colliders: Vec<ClothCollider>,
     time: f32,
     torn: Option<Box<Torn>>,
 }
@@ -3704,6 +3604,11 @@ impl PresentationSim {
             }
             let eff_wind = entry.base_wind + scene_wind;
             entry.sim.params.wind = eff_wind;
+            let world_cols: Vec<ClothCollider> = entry
+                .local_colliders
+                .iter()
+                .map(|c| c.transform(entry.pending_root))
+                .collect();
             let use_gpu = !offline
                 && entry.sim.params.max_stretch_ratio.is_none()
                 && runner.is_some()
@@ -3711,19 +3616,13 @@ impl PresentationSim {
             if use_gpu {
                 let r = runner.unwrap();
                 let att = entry.gpu.as_mut().unwrap();
-                let world_cols: Vec<ClothCollider> = entry
-                    .local_colliders
-                    .iter()
-                    .map(|c| c.transform(entry.pending_root))
-                    .collect();
+                entry.sim.set_colliders(world_cols, entry.pending_reset);
                 let prep = r.prepare_live_cloth(
                     q,
                     att,
                     entry.pending_root,
-                    &world_cols,
-                    &entry.sim.params,
+                    &entry.sim,
                     dt,
-                    entry.sim.time,
                     entry.pending_reset,
                 );
                 if !entry.pending_reset {
@@ -3745,11 +3644,7 @@ impl PresentationSim {
                 if let Some(held) = film.and_then(|f| f.held_cloth(i)) {
                     entry.sim.resume(held);
                 }
-                entry.sim.colliders = entry
-                    .local_colliders
-                    .iter()
-                    .map(|c| c.transform(entry.pending_root))
-                    .collect();
+                entry.sim.set_colliders(world_cols, entry.pending_reset);
                 if entry.pending_reset {
                     if let Some(film) = film {
                         entry.sim.mend(None);
@@ -4307,22 +4202,52 @@ mod tests {
             max_gpu_strain < 0.06,
             "GPU cloth distance constraints did not preserve rest lengths: max_strain={max_gpu_strain}"
         );
-        // Verify CPU and GPU lower-hem center heights stay in close agreement.
-        let hem_start = gpu_nodes.len() - pin_count;
-        let gpu_hem_y: f32 = gpu_nodes[hem_start..]
-            .iter()
-            .map(|n| n.pos_inv_mass[1])
-            .sum::<f32>()
-            / pin_count as f32;
-        let cpu_hem_y: f32 = cpu_cloth.positions[hem_start..]
-            .iter()
-            .map(|p| p.y)
-            .sum::<f32>()
-            / pin_count as f32;
-        assert!(
-            (gpu_hem_y - cpu_hem_y).abs() < 0.15,
-            "CPU ({cpu_hem_y}) and GPU ({gpu_hem_y}) cloth hem heights diverged"
-        );
+        // Both solvers follow the same path.
+        for (n, p) in gpu_nodes.iter().zip(&cpu_cloth.positions) {
+            let gap = Vec3::from_slice(&n.pos_inv_mass[..3]).distance(*p);
+            assert!(gap < 0.01, "CPU and GPU cloth are {gap} m apart");
+        }
+
+        // A sheet pulled along by a straight edge at 3 m/s trails at the angle where its weight
+        // balances drag and damping, on both solvers and at any frame rate.
+        let params = ClothParams::default();
+        let grid = |x: u32, y: u32| x + y * 4;
+        let points = (0..36).map(|i| vec3((i % 4) as f32 * 0.12, (i / 4) as f32 * -0.12, 0.)).collect();
+        let faces = (0..24).flat_map(|i| {
+            let (x, y) = (i % 3, i / 3);
+            let [a, b, c, d] = [grid(x, y), grid(x + 1, y), grid(x, y + 1), grid(x + 1, y + 1)];
+            [[a, b, d], [a, d, c]]
+        });
+        let pins: Vec<bool> = (0..36).map(|i| i < 4).collect();
+        let topo = ClothTopology::from_mesh(points, faces.collect(), &pins, &params);
+        let balance = |angle: f32| {
+            let air = 3. * angle.cos();
+            let drag = params.drag_coeff * air * (1. + air) / 0.25;
+            drag + params.damping * air - 9.81 * angle.sin()
+        };
+        let expected = (0..900).map(|i| i as f32 * 0.1).find(|a| balance(a.to_radians()) < 0.).unwrap();
+        let deltas = gpu::empty(&d, "deltas", Usage::STORAGE, 256);
+        for fps in [30., 60., 144.] {
+            let mut cpu = XpbdClothSim::new(topo.clone(), params);
+            let mut live = runner.attach_cloth(&d, &cpu, &deltas);
+            for frame in 1..=(2. * fps) as usize {
+                let root = Mat4::from_translation(vec3(0., 0., frame as f32 / fps * 3.));
+                let prep = runner.prepare_live_cloth(&q, &mut live, root, &cpu, 1. / fps, false);
+                let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
+                runner.encode_live(&mut simulation_pass(&mut enc), &live, prep);
+                q.submit([enc.finish()]);
+                cpu.set_root_transform(root);
+                cpu.step(1. / fps);
+            }
+            let nodes: Vec<SimNodeGpu> = read_buf(&d, &q, &live.bufs.nodes, 36);
+            for (solver, hang) in [
+                ("CPU", cpu.positions[32] - cpu.positions[0]),
+                ("GPU", Vec3::from_slice(&nodes[32].pos_inv_mass) - Vec3::from_slice(&nodes[0].pos_inv_mass)),
+            ] {
+                let angle = (-hang.z).atan2(-hang.y).to_degrees();
+                assert!((angle - expected).abs() < 1., "{solver} at {fps} fps: {angle}, not {expected}");
+            }
+        }
 
         // 2. GPU XPBD Hair-Strand Guide Chains: root lock, segment rest lengths, skull non-penetration.
         let mut guides = Vec::new();

@@ -6,13 +6,13 @@ struct XpbdParams {
     gravity_dt: vec4f,    // xyz = gravity (m/s^2), w = substep dt (s)
     wind_drag: vec4f,     // xyz = wind velocity (m/s), w = aerodynamic drag coeff
     damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off), w = time (s)
-    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end, w = collider_count
-    strand_cfg: vec4u,    // x = strand_count, y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping), w = flags
+    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end (cloth predict and finalize: substeps left of the frame, all of them), w = collider_count
+    strand_cfg: vec4u,    // x = strand_count, y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags
 }
 
 struct SimNode {
     pos_inv_mass: vec4f, // xyz = world position, w = inv_mass (0 = pinned/root)
-    prev_pos_t: vec4f,   // xyz = previous substep position, w = strand param t or wind phase
+    prev_pos_t: vec4f,   // xyz = previous substep position (air on cloth before predict), w = strand param t or wind phase
     vel_contact: vec4f,  // xyz = velocity (m/s), w = contact penetration depth
     pin_rest: vec4f,     // xyz = pinned target or posed rest position, w = segment rest length (hair) / recovery
 }
@@ -31,6 +31,8 @@ struct DistanceConstraintGpu {
 struct ColliderGpu {
     a_radius: vec4f, // xyz = endpoint A (or sphere center), w = radius
     b_margin: vec4f, // xyz = endpoint B (== A for sphere), w = extra margin
+    a_back: vec4f,   // xyz = from A to where it was a frame ago
+    b_back: vec4f,   // xyz = the same for B
 }
 
 struct StrandDescGpu {
@@ -63,11 +65,14 @@ struct ColliderPush {
 @group(0) @binding(2) var<storage, read_write> dist_constraints: array<DistanceConstraintGpu>;
 @group(0) @binding(3) var<storage, read> colliders: array<ColliderGpu>;
 @group(0) @binding(4) var<storage, read> strands: array<StrandDescGpu>;
+// The same slot for cloth: where the fan of each node begins, then the fans as node pairs.
+@group(0) @binding(4) var<storage, read> fans: array<u32>;
 @group(0) @binding(5) var<storage, read_write> bend_constraints: array<BendConstraintGpu>;
 
-fn push_out_collider(pos: vec3f, col: ColliderGpu, thickness: f32) -> ColliderPush {
-    let a = col.a_radius.xyz;
-    let b = col.b_margin.xyz;
+// `back` is how much of the frame is still to come, since a collider crosses its distance evenly.
+fn push_out_collider(pos: vec3f, col: ColliderGpu, back: f32, thickness: f32) -> ColliderPush {
+    let a = col.a_radius.xyz + col.a_back.xyz * back;
+    let b = col.b_margin.xyz + col.b_back.xyz * back;
     let ab = b - a;
     let len_sq = dot(ab, ab);
     let t = select(0.0, clamp(dot(pos - a, ab) / max(len_sq, 1e-12), 0.0, 1.0), len_sq > 1e-12);
@@ -92,6 +97,20 @@ fn clamp_vec_len(v: vec3f, max_len: f32) -> vec3f {
     return v;
 }
 
+// Free flight over one substep, slowed by the damping.
+fn fly(n: SimNode, acc: vec3f, dt: f32) -> SimNode {
+    let pos = n.pos_inv_mass.xyz;
+    let damp = exp(-max(0.0, params.damping_fric.x) * dt);
+    let vel = clamp_vec_len((n.vel_contact.xyz + acc * dt) * damp, 40.0);
+    return SimNode(
+        vec4f(pos + vel * dt, n.pos_inv_mass.w),
+        vec4f(pos, n.prev_pos_t.w),
+        vec4f(vel, 0.0),
+        n.pin_rest,
+    );
+}
+
+// Hair.
 @compute @workgroup_size(64)
 fn xpbd_predict(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x;
@@ -108,17 +127,62 @@ fn xpbd_predict(@builtin(global_invocation_id) gid: vec3u) {
     }
     let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
     let pos = n.pos_inv_mass.xyz;
-    var vel = n.vel_contact.xyz;
-    let wind_base = params.wind_drag.xyz;
     let gust = 1.0 + 0.28 * sin(params.damping_fric.w * 4.7 + pos.x * 2.3 + pos.z * 1.9 + n.prev_pos_t.w * 6.2831853);
-    let v_rel = wind_base * gust - vel;
+    let v_rel = params.wind_drag.xyz * gust - n.vel_contact.xyz;
     let wind_acc = v_rel * (params.wind_drag.w * (0.45 + 0.15 * length(v_rel)));
-    let damp = exp(-max(0.0, params.damping_fric.x) * dt);
-    vel = clamp_vec_len((vel + (params.gravity_dt.xyz + wind_acc) * dt) * damp, 40.0);
-    n.prev_pos_t = vec4f(pos, n.prev_pos_t.w);
-    n.pos_inv_mass = vec4f(pos + vel * dt, n.pos_inv_mass.w);
-    n.vel_contact = vec4f(vel, 0.0);
-    nodes[i] = n;
+    nodes[i] = fly(n, params.gravity_dt.xyz + wind_acc, dt);
+}
+
+// Air on the triangles around each cloth node, as in XpbdClothSim::step. Neighbors read each
+// other here, so the result waits in prev_pos_t, which nobody reads before predict sets it.
+@compute @workgroup_size(64)
+fn xpbd_cloth_air(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= params.counts.x || nodes[i].pos_inv_mass.w <= 0.0) {
+        return;
+    }
+    let drag = params.wind_drag.w;
+    let lift = bitcast<f32>(params.strand_cfg.z);
+    let wind = params.wind_drag.xyz * (1.0 + 0.2 * sin(params.damping_fric.w * 4.3));
+    let p = nodes[i].pos_inv_mass.xyz;
+    let v = nodes[i].vel_contact.xyz;
+    var force = vec3f(0.0);
+    let end = fans[i + 1u];
+    for (var at = fans[i]; at < end; at += 2u) {
+        let a = fans[at];
+        let b = fans[at + 1u];
+        let span = cross(nodes[a].pos_inv_mass.xyz - p, nodes[b].pos_inv_mass.xyz - p);
+        let twice = length(span);
+        if (twice < 1e-7) {
+            continue;
+        }
+        let normal = span / twice;
+        let v_rel = wind - (v + nodes[a].vel_contact.xyz + nodes[b].vel_contact.xyz) / 3.0;
+        let vn = dot(normal, v_rel);
+        // A third of the triangle's force.
+        force += (normal * (drag * vn * (1.0 + abs(vn))) + (v_rel - normal * vn) * lift) * (twice / 6.0);
+    }
+    nodes[i].prev_pos_t = vec4f(force * nodes[i].pos_inv_mass.w, nodes[i].prev_pos_t.w);
+}
+
+@compute @workgroup_size(64)
+fn xpbd_predict_cloth(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if (i >= params.counts.x) {
+        return;
+    }
+    var n = nodes[i];
+    let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
+    if (n.pos_inv_mass.w <= 0.0) {
+        // Held points cross the frame's distance evenly.
+        let step = (n.pin_rest.xyz - n.pos_inv_mass.xyz) / f32(max(params.counts.y, 1u));
+        n.prev_pos_t = vec4f(n.pos_inv_mass.xyz, n.prev_pos_t.w);
+        n.pos_inv_mass = vec4f(n.pos_inv_mass.xyz + step, 0.0);
+        n.vel_contact = vec4f(clamp_vec_len(step / dt, 40.0), 0.0);
+        nodes[i] = n;
+        return;
+    }
+    nodes[i] = fly(n, params.gravity_dt.xyz + n.prev_pos_t.xyz, dt);
 }
 
 @compute @workgroup_size(64)
@@ -283,7 +347,7 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
                 }
             }
             for (var c = 0u; c < col_count; c = c + 1u) {
-                let hit = push_out_collider(pb, colliders[c], thickness);
+                let hit = push_out_collider(pb, colliders[c], 0.0, thickness);
                 if (hit.hit) {
                     pb = hit.pos;
                     nb.vel_contact.w = max(nb.vel_contact.w, hit.depth);
@@ -305,21 +369,18 @@ fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
     }
     var n = nodes[i];
     if (n.pos_inv_mass.w <= 0.0) {
-        n.pos_inv_mass = vec4f(n.pin_rest.xyz, 0.0);
-        n.prev_pos_t = vec4f(n.pin_rest.xyz, n.prev_pos_t.w);
-        n.vel_contact = vec4f(0.0);
-        nodes[i] = n;
-        return;
+        return; // Predict has placed it.
     }
     let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
     let thickness = bitcast<f32>(params.strand_cfg.y);
     let friction = clamp(params.damping_fric.y, 0.0, 1.0);
+    let back = f32(max(params.counts.y, 1u) - 1u) / f32(max(params.counts.z, 1u));
     var pos = n.pos_inv_mass.xyz;
     var prev_pos = n.prev_pos_t.xyz;
     var contact_depth = n.vel_contact.w;
 
     for (var c = 0u; c < params.counts.w; c = c + 1u) {
-        let hit = push_out_collider(pos, colliders[c], thickness);
+        let hit = push_out_collider(pos, colliders[c], back, thickness);
         if (hit.hit) {
             pos = hit.pos;
             contact_depth = max(contact_depth, hit.depth);

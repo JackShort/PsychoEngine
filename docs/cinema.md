@@ -163,7 +163,7 @@ For plugins with persistent GPU buffers or textures, opt into [fixed-tick plugin
 - The way starts from rest 480 ticks (8 seconds) before the first tick that the shot shows, or where the level was entered if that is later. A shot longer than 1,800 ticks (30 seconds) starts over from rest every 1,800 ticks, again 480 ticks ahead and out of sight.
 - The start depends on the shot and the frame alone. A frame rendered by itself, after a resume or within the whole film is therefore the same. Consecutive frames go on from each other, so only the first frame of a worker or a shot pays for the whole way.
 - After 480 ticks a cape, a flag or long hair no longer shows how it started, unless its `damping` and `drag` are both 0. Tears in cloth that are older than the start are not there.
-- Films simulate cloth and hair on the CPU and live play uses the GPU, except for cloth that can tear. Both follow the same rules, but a cape that swings fast can hang differently.
+- Films simulate cloth and hair on the CPU and live play uses the GPU, except for cloth that can tear. Cloth moves the same in both. Hair flutters a little differently in wind.
 - Droplets start where and when they do in live play. Their scatter is drawn from another random sequence.
 - Particles collide with the scene and not with `depthBuffer`, whose picture would be that of another moment.
 - `reports.<pass>.simulation` in `frames/<frame>.json` gives the `ticks` and `seconds` that a pass or the interface spent on the way. Visibility masks come first in a frame and are not counted.

@@ -89,6 +89,19 @@ impl ClothCollider {
         }
     }
 
+    /// This collider `share` of its way back to where it was `before`.
+    pub fn back(self, before: Self, share: f32) -> Self {
+        match (self, before) {
+            (Self::Sphere { center, radius }, Self::Sphere { center: c, .. }) => {
+                Self::Sphere { center: center + (c - center) * share, radius }
+            }
+            (Self::Capsule { a, b, radius }, Self::Capsule { a: c, b: d, .. }) => {
+                Self::Capsule { a: a + (c - a) * share, b: b + (d - b) * share, radius }
+            }
+            _ => self,
+        }
+    }
+
     /// Closest point on the collider spine (sphere center or capsule segment).
     pub fn closest_spine_point(self, p: Vec3) -> (Vec3, f32) {
         match self {

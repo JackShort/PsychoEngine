@@ -380,24 +380,31 @@ impl Wrap {
         }
     }
 
-    /// Fans of node pairs behind the place where each begins, then the triangles.
+    /// The fans, then the triangles.
     fn topology(&self) -> (Vec<u32>, u32) {
-        let mut fans = vec![vec![]; self.nodes];
-        for &[a, b, c] in &self.triangles {
-            fans[a as usize].extend([b, c]);
-            fans[b as usize].extend([c, a]);
-            fans[c as usize].extend([a, b]);
-        }
-        let mut out = vec![0u32; self.nodes + 1];
-        for (i, fan) in fans.iter().enumerate() {
-            out[i] = out.len() as u32;
-            out.extend(fan);
-        }
-        out[self.nodes] = out.len() as u32;
+        let mut out = fans(self.nodes, &self.triangles);
         let first = out.len() as u32;
         out.extend(self.triangles.iter().flatten());
         (out, first)
     }
+}
+
+/// The triangles around each node as pairs of the other two nodes, behind the place where
+/// each fan begins.
+pub fn fans(nodes: usize, triangles: &[[u32; 3]]) -> Vec<u32> {
+    let mut fans = vec![vec![]; nodes];
+    for &[a, b, c] in triangles {
+        fans[a as usize].extend([b, c]);
+        fans[b as usize].extend([c, a]);
+        fans[c as usize].extend([a, b]);
+    }
+    let mut out = vec![0u32; nodes + 1];
+    for (i, fan) in fans.iter().enumerate() {
+        out[i] = out.len() as u32;
+        out.extend(fan);
+    }
+    out[nodes] = out.len() as u32;
+    out
 }
 
 /// How much a model matrix scales, negative when it mirrors.
