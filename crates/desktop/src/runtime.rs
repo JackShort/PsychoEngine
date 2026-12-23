@@ -4385,6 +4385,14 @@ mod tests {
 
     #[test]
     fn desktop_streamed_cell_feed_handles_paged_manifests_bundles_and_tampering() {
+        /// Ask until it is so. The files are read on other threads, which a busy
+        /// computer can hold back for long. The assertions say what is missing.
+        fn until(mut done: impl FnMut() -> bool) {
+            let begun = std::time::Instant::now();
+            while !done() && begun.elapsed().as_secs() < 60 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         struct MockSink {
             mode: &'static str,
             want_cells: Vec<String>,
@@ -4477,13 +4485,10 @@ mod tests {
             installed_pages: BTreeSet::new(),
             manifests_seen: 0,
         };
-        for _ in 0..24 {
+        until(|| {
             feed.tick_sink(&bundle_ok, &mut sink);
-            if sink.installed_cells.len() == 2 && sink.installed_pages.len() == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+            sink.installed_cells.len() == 2 && sink.installed_pages.len() == 1
+        });
         assert_eq!(sink.installed_cells.len(), 2);
         assert_eq!(sink.installed_pages.len(), 1);
         assert_eq!(sink.manifests_seen, 1);
@@ -4521,7 +4526,13 @@ mod tests {
             installed_pages: BTreeSet::new(),
             manifests_seen: 0,
         };
-        for _ in 0..24 {
+        until(|| {
+            feed_bad.tick_sink(&bundle_bad, &mut sink_bad);
+            sink_bad.installed_cells.contains("stream/cells/c0_0_0.json")
+                && feed_bad.failed.get("stream/cells/c1_0_0.json") >= Some(&3)
+        });
+        // It has given up on the cell, so nothing more may come.
+        for _ in 0..8 {
             feed_bad.tick_sink(&bundle_bad, &mut sink_bad);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -4550,13 +4561,10 @@ mod tests {
             installed_pages: BTreeSet::new(),
             manifests_seen: 0,
         };
-        for _ in 0..24 {
+        until(|| {
             feed_in.tick_sink(&bundle_inline, &mut sink_in);
-            if sink_in.installed_cells.len() == 1 && sink_in.installed_pages.len() == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+            sink_in.installed_cells.len() == 1 && sink_in.installed_pages.len() == 1
+        });
         assert_eq!(sink_in.installed_cells.len(), 1);
         assert_eq!(sink_in.installed_pages.len(), 1);
         assert_eq!(feed_in.report()["failed"], 0);
