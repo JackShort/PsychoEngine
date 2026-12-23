@@ -60,7 +60,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Smaller rendering items
 
-- **Flat cloth trembles in its bending.** *Owner: Claude (Mac), in progress.* Close to a flat rest shape the bend constraint turns the last bit of a number into 2 to 4 mm at once, and into up to 2.6 cm with one substep and one iteration. `acos` close to 1 and the clamp at 0.99999 cause it, in `solve_bend` (`plugins/cloth/shaders/sim_xpbd.wgsl`) and in `XpbdClothSim::step`. A flat sheet of 14×14 points in wind shows it: the two solvers drift apart. A fix changes films with cloth. *Medium.*
 - **The limit for cloths that share a step** (`SMALL_CLOTH_TRIANGLES`, 3,200) was measured on one Apple GPU. Measure it on a Windows PC, and check there that `xpbd_small_cloths` compiles on DirectX 12 and Vulkan. *Small.*
 - **Mirrors and other smoothed in-game cameras never become fully still.** Their own jitter repeats every 8 draws, and the history blend doesn't average whole cycles (`fn temporal` in `screen.wgsl`). Without that jitter it gets worse, because the main camera's jitter then disturbs the picture more: 135 instead of 40 of 10,000 pixels. *Small, low value.*
 - **Bounce light settles after everything stops.** With global light on, 700 to 1,700 of 10,000 pixels still change by more than 2 levels in some frames, 10 to 14 ticks after the last movement, also without a mirror. With `gi: 3` and no jitter it is 0 to 6. Look again once the rewritten probes are on `main` (see "Bounce light on thin walls"). *Small.*
