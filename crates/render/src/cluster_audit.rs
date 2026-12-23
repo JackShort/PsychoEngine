@@ -278,6 +278,18 @@ impl Renderer {
     pub fn released(&mut self)->Vec<u32>{
         std::mem::take(&mut self.steady.world.released)
     }
+    /// For a still: forget what the last view did to the error scale, so that a
+    /// picture does not depend on the one before it.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn fresh_view(&mut self){
+        let world=&mut self.steady.world;
+        world.instances.cuts.iter_mut().chain(world.visuals.iter_mut().flat_map(|v|v.cuts.iter_mut())).for_each(|c|c.afresh());
+    }
+    /// How far the models' clusters are from their pixel error. 1 is as asked.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn error_scale(&self)->f32{
+        self.steady.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale)
+    }
     /// Lower the shared cut output of every clustered domain for a test, or
     /// restore it with no argument. Returns each domain's limit in indices.
     #[wasm_bindgen(js_name=cutBudget)]

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     audio::mixer::Library,
-    bundle::{Bundle, Res},
+    bundle::{Bundle, Res, page_file},
     runtime::{StreamedCellFeed, parse},
 };
 use render::{Game, Image8, Packet, PlanarRenderer, Renderer};
@@ -28,6 +28,14 @@ const VIRTUAL_PAGE_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Maximum virtual tile settle draws for a view when feedback is active.
 const VIRTUAL_SETTLE_LIMIT: u32 = 256;
+
+/// Most draws that load mesh pages for a view.
+const PAGE_SETTLE_LIMIT: u32 = 512;
+
+/// Draws without a new page or another error scale after which a view has what
+/// it can get. The renderer keeps a page for 8 frames after its last use and
+/// learns what a frame needed up to 3 frames later.
+const PAGE_SETTLE_CALM: u32 = 16;
 
 /// Consecutive calm draws (no missing tiles, no staged tiles, no new page requests)
 /// matching `tests/runtime/harness.mjs`.
@@ -790,6 +798,7 @@ impl PreviewSession {
         let mut lenses: Vec<Value> = Vec::with_capacity(views.len());
         let mut first_images: Vec<Vec<u8>> = Vec::with_capacity(views.len());
         let mut virtual_tiles: Vec<Value> = Vec::new();
+        let mut geometry_pages = Vec::new();
         let mut done = 0u64;
 
         for spec in views {
@@ -800,7 +809,7 @@ impl PreviewSession {
                 let t = tick + ((f64::from(i) * 60.0 / f64::from(fps)).round() as u32);
                 let first = i == 0;
                 let draw_count = if first { warmup + 1 } else { 1 };
-                let (image8, lens, vt) = draw_view(
+                let (image8, lens, settled) = draw_view(
                     active,
                     spec,
                     t,
@@ -815,9 +824,8 @@ impl PreviewSession {
                 if first {
                     first_images.push(image8.rgba.clone());
                     lenses.push(lens);
-                    if let Some(vt) = vt {
-                        virtual_tiles.push(vt);
-                    }
+                    virtual_tiles.extend(settled.tiles);
+                    geometry_pages.extend(settled.pages);
                 }
                 if frames > 1 {
                     let png_bytes = encode_png(image8.width, image8.height, &image8.rgba)?;
@@ -880,6 +888,9 @@ impl PreviewSession {
         out["resolution"] = json!([width, height]);
         if !virtual_tiles.is_empty() {
             out["virtualTiles"] = Value::Array(virtual_tiles);
+        }
+        if !geometry_pages.is_empty() {
+            out["geometryPages"] = Value::Array(geometry_pages);
         }
         if let Some(report) = audio_report {
             out["audioReport"] = report;
@@ -1590,6 +1601,15 @@ fn upload_mesh_pages(
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<()> {
+    // Whole detail levels have a place of their own beside the pool.
+    let whole: HashSet<u32> = scenery_val["visuals"]["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["detail"]["page"].as_u64())
+        .map(|id| id as u32)
+        .collect();
+    let mut full = false;
     for p in scenery_val["pages"].as_array().into_iter().flatten() {
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
@@ -1607,12 +1627,53 @@ fn upload_mesh_pages(
         if !store.has(&key) {
             continue;
         }
+        // The pool is full. Views ask for the rest as they need it.
+        if full && !whole.contains(&id) {
+            continue;
+        }
         let bytes = store.read(&key)?;
-        renderer.page(id, &bytes)?;
-        loaded_pages.insert(id);
+        full |= !install_page(renderer, id, &bytes, loaded_pages)?;
         progress.step_tick();
     }
     Ok(())
+}
+
+/// Give the renderer a page. False when its pool had no room for it.
+fn install_page(renderer: &mut Renderer, id: u32, bytes: &[u8], loaded_pages: &mut HashSet<u32>) -> Res<bool> {
+    renderer.page(id, bytes)?;
+    loaded_pages.insert(id);
+    // Pages that made room for this one, or this one itself.
+    for gone in renderer.released() {
+        loaded_pages.remove(&gone);
+    }
+    Ok(loaded_pages.contains(&id))
+}
+
+/// Load the pages that the last frames missed. Returns how many found room.
+fn serve_pages(
+    renderer: &mut Renderer,
+    store: &BuildStore,
+    scenery: &Value,
+    prefix: &str,
+    loaded_pages: &mut HashSet<u32>,
+) -> Res<usize> {
+    for id in renderer.released() {
+        loaded_pages.remove(&id);
+    }
+    let mut served = 0;
+    for id in renderer.requests() {
+        if loaded_pages.contains(&id) {
+            continue;
+        }
+        let Some(key) = page_file(scenery, prefix, id).filter(|key| store.has(key)) else {
+            continue;
+        };
+        if !install_page(renderer, id, &store.read(&key)?, loaded_pages)? {
+            break;
+        }
+        served += 1;
+    }
+    Ok(served)
 }
 
 /// Synchronize multi-level scene assets when `levels.json` is active and the
@@ -1903,6 +1964,13 @@ fn serve_tiles(
     Ok(Some(names))
 }
 
+/// What a view waited for before its picture. Absent when nothing streams.
+#[derive(Default)]
+struct Settled {
+    tiles: Option<Value>,
+    pages: Option<Value>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_view_with_game(
     view: &mut HeadlessView,
@@ -1910,6 +1978,8 @@ fn draw_view_with_game(
     world: &Value,
     store: &BuildStore,
     prefix: &str,
+    scenery: &Value,
+    loaded_pages: &mut HashSet<u32>,
     virtual_cache: &mut VirtualPageCache,
     cells: &mut Option<StreamedCellFeed>,
     width: u32,
@@ -1923,7 +1993,7 @@ fn draw_view_with_game(
     debug: u32,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
-) -> Res<(Image8, Value, Option<Value>)> {
+) -> Res<(Image8, Value, Settled)> {
     advance_to(game, tick, "replay", tick, cancelled, progress)?;
     if game.tick() != tick {
         return Err(format!("Simulation ended before tick {tick}"));
@@ -1987,8 +2057,36 @@ fn draw_view_with_game(
         }
     }
 
+    // A scene larger than its pool loads what each view needs.
+    let paged = scenery["pages"].as_array().is_some_and(|p| loaded_pages.len() < p.len());
+    let mut settled = Settled::default();
+    if first && paged && let Some(r) = view.spatial_mut() {
+        r.fresh_view();
+        let (mut frames_drawn, mut pages, mut quiet, mut scale) = (0u32, 0, 0u32, 1.);
+        while frames_drawn < PAGE_SETTLE_LIMIT && quiet < PAGE_SETTLE_CALM {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("Capture cancelled".into());
+            }
+            present_spatial(r, game, cells, frames_drawn == 0, false, None, 0)?;
+            frames_drawn += 1;
+            let served = serve_pages(r, store, scenery, prefix, loaded_pages)?;
+            pages += served;
+            quiet = if served > 0 || r.error_scale() != scale { 0 } else { quiet + 1 };
+            scale = r.error_scale();
+        }
+        // A view that needs more than the pool holds settles on coarser clusters.
+        let missing = r.requests().iter().filter(|id| !loaded_pages.contains(id)).count();
+        settled.pages = Some(json!({
+            "frames": frames_drawn,
+            "pages": pages,
+            "residentPages": loaded_pages.len(),
+            "missingPages": missing,
+            "errorScale": scale,
+            "settled": quiet >= PAGE_SETTLE_CALM && missing == 0,
+        }));
+    }
+
     // Settle virtual tiles on the first draw of a view (beauty pass only).
-    let mut settled_vt = None;
     if first && let Some(r) = view.spatial_mut() && virtual_status(r).is_some() {
         let mut served = BTreeSet::new();
         let mut frames_drawn = 0u32;
@@ -2014,7 +2112,7 @@ fn draw_view_with_game(
             }
         }
         let vt = virtual_status(r).unwrap_or(Value::Null);
-        settled_vt = Some(json!({
+        settled.tiles = Some(json!({
             "frames": frames_drawn,
             "pages": served.len(),
             "residentTiles": vt["residentTiles"],
@@ -2060,8 +2158,11 @@ fn draw_view_with_game(
         .ok_or("No captured frame available after draw")?;
     if !first && let Some(r) = view.spatial_mut() {
         let _ = serve_tiles(r, store, prefix, virtual_cache)?;
+        if paged {
+            serve_pages(r, store, scenery, prefix, loaded_pages)?;
+        }
     }
-    Ok((image, lens, settled_vt))
+    Ok((image, lens, settled))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2076,7 +2177,7 @@ fn draw_view(
     debug: u32,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
-) -> Res<(Image8, Value, Option<Value>)> {
+) -> Res<(Image8, Value, Settled)> {
     advance_to(&mut active.game, tick, "replay", tick, cancelled, progress)?;
     sync_active_level(active, cancelled, progress)?;
     let (w, h) = (active.fingerprints.width, active.fingerprints.height);
@@ -2086,6 +2187,8 @@ fn draw_view(
         &active.world,
         &active.store,
         &active.level_prefix,
+        &active.scenery,
+        &mut active.loaded_pages,
         &mut active.virtual_cache,
         &mut active.cells,
         w,
@@ -2361,12 +2464,14 @@ fn run_sweep(
             let tick = sample["tick"].as_u64().ok_or("Sample missing tick")? as u32;
             let label = sample["label"].as_str().unwrap_or_default().to_string();
 
-            let (image8, lens, vt) = draw_view_with_game(
+            let (image8, lens, settled) = draw_view_with_game(
                 &mut active.view,
                 game,
                 &active.world,
                 &active.store,
                 &active.level_prefix,
+                &active.scenery,
+                &mut active.loaded_pages,
                 &mut active.virtual_cache,
                 &mut active.cells,
                 width,
@@ -2409,8 +2514,10 @@ fn run_sweep(
             tile_entry.insert("commandDigest".into(), json!(command_digest));
             tile_entry.insert("lens".into(), lens);
             tile_entry.insert("sha256".into(), json!(tile_sha));
-            if let Some(vt) = vt {
-                tile_entry.insert("virtualTiles".into(), vt);
+            for (key, value) in [("virtualTiles", settled.tiles), ("geometryPages", settled.pages)] {
+                if let Some(value) = value {
+                    tile_entry.insert(key.into(), value);
+                }
             }
             tiles.push(Value::Object(tile_entry));
             progress.step_phase("frames", Some(tiles.len() as u64), Some(total));

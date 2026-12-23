@@ -494,6 +494,9 @@ impl Cuts{
     /// The page pool grew: a scale it had no room for may fit now.
     #[cfg(not(target_arch="wasm32"))]
     pub fn forgive(&mut self){self.refused=(0.,0);}
+    /// Start at the finest scale again, from the next frame on.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn afresh(&mut self){self.forgive();self.scale=1.;self.adjusted=self.frame+1;}
     /// The pool's buffers were replaced, so the cached bindings are stale.
     #[cfg(not(target_arch="wasm32"))]
     pub fn unbind(&mut self){self.bindings.borrow_mut().clear();}

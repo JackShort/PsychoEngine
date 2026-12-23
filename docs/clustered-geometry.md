@@ -150,6 +150,10 @@ The cut audit in `clusterSnapshot` checks residency on every read. A selected or
 
 The relief route's eviction phase first lowers the ceiling to 60% of the resident bytes, so the pages that the full view never opens leave. It then lowers the ceiling to 60% of what remains. At Standard, 58 pages held 3,260,376 bytes. The 27 pages outside the full view left, and the remaining 31 held 1,981,424 bytes, so the ceiling became 1,188,854. For 20 frames on the full cut nothing else left, and every frame drew all 201,390 indices without a substitution. Looking away for 24 frames evicted 12 more pages and left 1,182,572 bytes. On return under the low ceiling, the cut asked for 4 pages. Three returned after 2 more evictions made room, one was deferred and its parents drew. The ceiling was then restored and the missing pages loaded. That compaction moved 2,032,768 bytes, after which the cut drew all 201,390 indices again with no substitution or miss. Every frame passed the audit and kept both digests.
 
+### Captures
+
+The native preview worker fills the pool when it opens a scene. If pages are left over, it draws each view until the view asks for no more, and only then starts the warmup, as it does for [texture tiles](virtual-texturing.md). The result's `geometryPages` gives the extra `frames`, the `pages` loaded, `residentPages`, `missingPages`, `errorScale` and `settled`. An `errorScale` above 1 means that the view needed more than the pool holds and settled on coarser clusters. The field is absent when the pool holds the whole scene.
+
 ## Shared output
 
 Each domain packs its whole cut into one output buffer that every placement shares. There are two domains, visible models and scenery prototypes. The profile sets the budget: 2,097,152 indices at Standard, 1,048,576 at Compact and 524,288 at Mobile. `renderer.report().tier.cutIndices` gives the active value. The buffer holds that budget, or every placement's floor plus the largest placement's whole cut if that is larger. It never holds more than the domain's whole terminal cut. Before this change, each placement reserved its own terminal triangles, which took 27.0 MB for the 63 crowd copies.
