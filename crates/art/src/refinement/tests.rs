@@ -133,7 +133,7 @@ mod cooker{
     };
     let make=|height:f32,shelf:&dyn crate::work::Shelf|{
         let models=BTreeMap::from([("panels".to_owned(),grid()),("other".to_owned(),other(height))]);
-        let made=crate::props::cook_with_surfaces(&p,&BTreeMap::new(),models,None,shelf).unwrap();
+        let made=crate::props::cook_with_surfaces(&p,&BTreeMap::new(),models,None,usize::MAX,shelf).unwrap();
         assert_eq!(made.index.visuals.hierarchy.len(),2);
         (serde_json::to_vec(&made.index).unwrap(),made.pages)
     };

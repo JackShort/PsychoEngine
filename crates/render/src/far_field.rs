@@ -270,6 +270,10 @@ fn grid(
 }
 
 impl Field {
+    /// Pages of models that the next pictures of distant models need.
+    pub(crate) fn awaited_pages(&self) -> &[u32] {
+        self.stands.pages()
+    }
     /// Keep only what the next `cell_wants` asks for.
     pub(crate) fn narrow(&mut self) {
         self.narrow = true;
@@ -792,7 +796,11 @@ impl Renderer {
         let visuals = self.steady.world.visuals.as_ref();
         let drawn = |v: &VisualRef| visuals.is_some_and(|m| m.draws_cell(&v.entity, &v.kind, v.asset.as_deref()));
         let now = game.run.state.tick as f32 - 1. + alpha;
-        let since = |c: C3| live.cells.iter().find(|r| r.cell == c).map_or(0, |r| r.since);
+        // `None` while a cell waits for the pages of its models.
+        let since = |c: C3| {
+            let turned = live.cells.iter().find(|r| r.cell == c).map_or(0, |r| r.since);
+            visuals.map_or(Some(turned), |v| v.cell_since(c, turned))
+        };
         let leaving = crate::visual::cells::leaving(live, game.run.state.tick).collect::<BTreeMap<_, _>>();
         let field = &mut self.cells;
         field.origin = origin;
@@ -950,9 +958,13 @@ impl Renderer {
             if pack.visuals.iter().any(|v| v.static_placement && drawn(v)) {
                 detail_fade = 1.;
                 hlod_fade = match since(*c) {
-                    0 => 0.,
-                    tick => 1. - crate::visual::cells::handover(tick, now),
+                    None | Some(0) => 0.,
+                    Some(tick) => 1. - crate::visual::cells::handover(tick, now),
                 };
+            }
+            // Its pictures show the models better than boxes would.
+            if since(*c).is_none() && field.stands.fade(*c).is_some() {
+                detail_fade = 0.;
             }
 
             if detail_fade > 0.001 {
@@ -1231,8 +1243,11 @@ impl Renderer {
         }
         field.reach = ((far.cells + 16) * size) as f32;
         let (stands, whole) = field.stands.progress();
-        let what = hash(&(field.signature, field.asset_cache.len(), stands));
-        field.arrivals.note(what, field.wanting != Some(0) || !whole, crate::timestamp());
+        // Cells whose models are on their way or still fade in.
+        let models = live.cells.iter().map(|r| since(r.cell)).collect::<Vec<_>>();
+        let changing = models.iter().any(|s| s.is_none_or(|tick| tick > 0 && crate::visual::cells::handover(tick, now) < 1.));
+        let what = hash(&(field.signature, field.asset_cache.len(), stands, models));
+        field.arrivals.note(what, field.wanting != Some(0) || !whole || changing, crate::timestamp());
         self.rtt_settle();
     }
 }
@@ -1244,6 +1259,17 @@ impl Renderer {
     pub fn cell_wants(&mut self, game: &Game) -> String {
         let eye = self.frame.eye;
         self.cell_wants_at(game, eye.x, eye.y, eye.z)
+    }
+
+    /// Geometry pages that the models of the live cells still lack. Needs no draw, so that the
+    /// first picture of a world can already show them.
+    #[wasm_bindgen(js_name = cellPages)]
+    pub fn cell_pages(&mut self, game: &Game) -> JsResult<Vec<u32>> {
+        let world = &mut self.steady.world;
+        match (&mut world.visuals, game.run.stream_region(), game.run.active_level().and_then(|a| a.stream.as_ref())) {
+            (Some(v), Some(region), Some(live)) => v.lacking(&world.manifest.visuals, &region, live).map_err(err),
+            _ => Ok(vec![]),
+        }
     }
 
     /// A film camera may cut to a new position before a frame has been drawn.
@@ -2017,6 +2043,7 @@ mod tests {
     fn a_far_tree_sways_as_its_largest_part_that_bends() {
         use art::visual::wind::Wind;
         let piece = |count: u32, x: f32, wind: Option<(f32, f32)>| crate::visual::cells::ViewPiece {
+            slot: 0,
             indices: 0..count,
             place: Mat4::from_translation(Vec3::X * x),
             min: Vec3::splat(-1.),

@@ -483,6 +483,25 @@ async function connect() {
   renderer = next
   held.add(0)
   mustRefresh = true
+  await openingModels(generation)
+}
+// The models of the cells around the player belong to the first picture. Later
+// ones arrive while the cells still show their form from afar.
+async function openingModels(generation){
+  await Promise.all([...(renderer.cellPages?.(g)??[])].map(async id=>{
+    const file=scenery.pages.find(p=>p.id===id),url=levelPrefix+'scenery/'+file.name+'.mesh'
+    held.add(id)
+    try{
+      const bytes=await asset(url)
+      if(generation===loadGeneration)renderer.page(id,bytes)
+    }catch(e){
+      if(generation===loadGeneration)lostPage(id,file,url,e)
+    }
+  }))
+}
+function lostPage(id,file,url,e){
+  failed.add(id)
+  recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
 }
 function queueMaterials(resident){
   const edge=reduced()?256:512
@@ -845,9 +864,7 @@ function stream(earlyOnly=false) {
     asset(url,false,streamAbort.signal)
      .then(bytes=>{ if (job===loadGeneration) complete.push({id,bytes}) })
      .catch(e=>{
-       if (job!==loadGeneration) return
-       failed.add(id)
-       recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
+       if (job===loadGeneration) lostPage(id,file,url,e)
      }).finally(()=>activePages--)
   }
 }

@@ -174,6 +174,7 @@ export function installModelHooks(){
       held.clear()
       for(const id of keep)held.add(id)
       failed.clear()
+      if(typeof openingModels==='function')await openingModels(loadGeneration)
       if(typeof queueMaterials==='function')queueMaterials()
       else materialRequests=slots
       mustRefresh=true
@@ -227,6 +228,7 @@ export function installModelHooks(){
       held.clear()
       held.add(0)
       failed.clear()
+      if(typeof openingModels==='function')await openingModels(loadGeneration)
       if(typeof queueMaterials==='function')queueMaterials(renderer.residentMaterials?.())
       mustRefresh=true
       return {

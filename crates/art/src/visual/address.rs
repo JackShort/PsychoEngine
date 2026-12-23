@@ -47,15 +47,15 @@ impl Catalog {
         }
         let mut next = 0;
         let mut vertices = 0usize;
-        for (i, m) in self.models.iter().enumerate() {
+        let own: Vec<_> = self.models.iter().filter(|m| m.page.is_none()).collect();
+        for (i, m) in own.iter().enumerate() {
             if m.mesh_id.is_empty() || m.vertex_base != next {
                 return Err("missing or overlapping visual vertex range".into());
             }
             next += m.vertex_count;
             vertices = vertices.saturating_add(m.detail_vertex_count as usize);
             let start = m.pieces[0].first as usize;
-            let end = self
-                .models
+            let end = own
                 .get(i + 1)
                 .map_or(stream.indices.len(), |n| n.pieces[0].first as usize);
             if stream.indices[start..end]

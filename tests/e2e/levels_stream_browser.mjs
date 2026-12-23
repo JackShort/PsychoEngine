@@ -9,7 +9,7 @@ import {mkdir} from 'node:fs/promises'
 const [root,out]=process.argv.slice(2)
 const host=await serve(root)
 const errors=[]
-let browser,page
+let browser,page,meshes=0
 const read=()=>page.evaluate(()=>window.streamGame())
 const wait=async(test,label,ms=90000)=>{
   const until=performance.now()+ms
@@ -49,6 +49,7 @@ try{
   browser=await openGPU({args:['--mute-audio']})
   page=await browser.newPage({viewport:{width:960,height:600}})
   page.on('pageerror',e=>errors.push(e.message))
+  page.on('request',r=>{if(/\/scenery\/(?!foundation)[^/]+\.mesh/.test(r.url()))meshes++})
   page.on('crash',()=>errors.push('page crashed'))
   page.on('console',m=>{if(m.type()==='error')errors.push(m.text())})
   await page.goto(host.url)
@@ -79,6 +80,8 @@ try{
   assert.deepEqual(swaps,[],JSON.stringify(swaps))
   assert.ok(feed.installed>=20&&feed.failed===0,JSON.stringify(feed))
   assert.ok(feed.instances[1]>100,JSON.stringify(feed))
+  // The one model with a file of its own came with the first cells.
+  assert.equal(meshes,1,'fetched model files')
   // The far ground covers part of the band above the near patch.
   for(const shot of [first,middle,end])assert.ok(shot.ground>shot.pixels*.05,JSON.stringify(shot))
   console.log(JSON.stringify({ticks:last.tick,ticksPerSecond:Math.round(rate*10)/10,visits:[...visits],rebases:last.hud.play.rebases,

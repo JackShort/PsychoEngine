@@ -6,8 +6,9 @@
 //! - the `Look` of its actor differs from that of the last frame: it moved,
 //!   changed its colour, faded, was hidden or has overrides or an animation,
 //! - its part changes to or from the detailed mesh, or leaves the traced scene,
+//! - the page of its model has moved in the index buffer,
 //! - `Planner::forget` runs: the origin of the world moved, materials were
-//!   read again or a detailed mesh has loaded.
+//!   read again or a detailed mesh or the page of a model has loaded.
 use super::*;
 
 /// All that decides how the parts of an actor look, apart from the parts
@@ -162,9 +163,9 @@ pub(super) fn thick(b: Bounds) -> (Vec3, Vec3) {
 pub(super) struct Rest {
     bounds: Bounds,
     sways: bool,
-    /// What the rows were made for: where the detailed mesh starts if that is
-    /// drawn, and whether the traced scene holds the part.
-    made_for: (Option<u32>, bool),
+    /// What the rows were made for: where the model starts, where the detailed
+    /// mesh does if that is drawn, and whether the traced scene holds the part.
+    made_for: (u32, Option<u32>, bool),
     pub rows: Vec<Row>,
 }
 impl Rest {
@@ -183,7 +184,7 @@ impl Rest {
         // More than the wind moves a piece that this does not lead back to.
         // One that small may be too small for the bounce light at times.
         let holds = rows.iter().all(|r| r.still.is_none_or(|(b, w)| b.radius() > 0.015 && blown(b, w, wind) == r.bounds));
-        (suits && holds).then_some(Self { bounds: all, sways, made_for: (None, false), rows })
+        (suits && holds).then_some(Self { bounds: all, sways, made_for: (0, None, false), rows })
     }
     /// Move the plants to this wind. Returns the bounds without and with the bends.
     pub fn blow(&mut self, wind: f32, bends: &[crate::bends::Row]) -> (Bounds, Bounds) {
@@ -203,8 +204,9 @@ impl Rest {
         (all, seen)
     }
     /// Forget the rows when they were made for something else.
-    pub fn fit(&mut self, high: Option<u32>, traced: bool) {
-        if std::mem::replace(&mut self.made_for, (high, traced)) != (high, traced) {
+    pub fn fit(&mut self, base: u32, high: Option<u32>, traced: bool) {
+        let now = (base, high, traced);
+        if std::mem::replace(&mut self.made_for, now) != now {
             self.rows.iter_mut().for_each(|r| r.ready = false);
         }
     }

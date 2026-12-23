@@ -372,7 +372,7 @@ pub fn cook_with(project: &Project, catalog: &Catalog, base: &mut Geometry, shel
     let mut cooked = Cooked::default();
     let mut found = vec![];
     for (&(slot, imported), used) in &uses {
-        let Some(model) = catalog.models.get(slot as usize) else { continue };
+        let Some(model) = catalog.models.get(slot as usize).filter(|m| m.page.is_none()) else { continue };
         if !model.rig.is_empty() {
             continue;
         }

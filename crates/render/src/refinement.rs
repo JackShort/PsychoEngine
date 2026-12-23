@@ -1091,7 +1091,8 @@ impl crate::stream::Resources{
     }
     pub(crate) fn pending_pages(&self)->Vec<u32>{
         let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();
-        if requested.is_empty(){return self.requests.clone()}
+        let [models,later]=self.visuals.as_ref().map(|v|v.missing_models()).unwrap_or_default();
+        if requested.is_empty()&&models.is_empty()&&later.is_empty(){return self.requests.clone()}
         requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
         let mut out=Vec::with_capacity(requested.len()+self.requests.len());
         let mut seen=BTreeSet::new();
@@ -1103,8 +1104,10 @@ impl crate::stream::Resources{
             if bytes<=vacancy{vacancy-=bytes;out.push(id)}
         };
         for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id)}
+        for id in models{add(id)}
         for &id in &self.requests{add(id)}
         for (_,id) in requested{add(id)}
+        for id in later{add(id)}
         out
     }
 }

@@ -45,7 +45,13 @@ async function catalog(){
   if(initial.scene!==levels.initial)throw Error('wrong initial level')
   active={level:initial.scene,levelSince:0,sky:!!initial.environment.sky?.asset}
 }
+// Pages with models that only the cells of a streamed world place. Together they
+// can be larger than the renderer's pool, so each frame loads what it shows.
+let cellModels=new Map(),cellPrefix=''
 async function finish(graph,prefix,sky){
+  const owned=new Set((graph.visuals?.models||[]).filter(m=>m.page!=null).flatMap(m=>[m.page,m.detail?.page]))
+  cellModels=new Map(graph.pages.filter(p=>owned.has(p.id)).map(p=>[p.id,p.name]))
+  cellPrefix=prefix
   if(graph.backgroundWidth){
     const {prepare_background}=await import('./player.js')
     const bytes=prepare_background(await read(prefix+'background.sky'))
@@ -54,17 +60,17 @@ async function finish(graph,prefix,sky){
   }
   await maps(graph.materials||[],prefix)
   for(const p of graph.pages)
-    if(p.id!==0)r.page(p.id,await read(prefix+'scenery/'+p.name+'.mesh'))
+    if(p.id!==0&&!cellModels.has(p.id))r.page(p.id,await read(prefix+'scenery/'+p.name+'.mesh'))
   const report=JSON.parse(r.report())
   if(sky&&!report.sky.resident)throw Error('missing environment')
   if(graph.backgroundWidth&&report.sky.background?.width!==graph.backgroundWidth)throw Error('missing sky background detail')
-  if(report.geometry.resident.length!==graph.pages.length)throw Error('missing geometry')
+  if(report.geometry.resident.filter(id=>!cellModels.has(id)).length!==graph.pages.length-cellModels.size)throw Error('missing geometry')
   if(levels){
     const resident=r.residentMaterials()
     for(const m of graph.materials||[])if(!(resident[m.slot]>=(m.detailEdge??512)))
       throw Error('incomplete film materials')
   }
-  return {geometryPages:graph.pages.length,materials:graph.materials?.length||0}
+  return {geometryPages:graph.pages.length-cellModels.size,materials:graph.materials?.length||0}
 }
 // Decoding a map takes far longer than reading or uploading it, so that runs in the decode
 // workers. The maps go to the renderer in their own order.
@@ -338,6 +344,30 @@ function decode(work,transfer){
   })
 }
 const decodePage=(bytes,mask,format)=>decode({bytes,virtual:{mask,format}},[bytes.buffer])
+const unshaded=camera=>JSON.stringify({...onTheWay(camera),filmRun:run,tilesOnly:true})
+// Load the models around the camera of each sample, and those that pictures of
+// distant models show. A draw that shades nothing finds out what is missing.
+let modelsFor
+async function loadModels(samples){
+  if(!cellModels.size)return
+  const key=JSON.stringify(samples.map(({tick,camera})=>[tick,camera]))
+  if(modelsFor===key)return
+  for(const sample of samples){
+    await seek(sample)
+    const refused=new Set()
+    while(true){
+      if(!r.draw(g,unshaded(sample.camera)))throw Error('GPU sample lost at tick '+sample.tick)
+      const ids=[...r.requests()].filter(id=>cellModels.has(id)&&!refused.has(id))
+      if(!ids.length)break
+      for(const id of ids){
+        r.page(id,await read(cellPrefix+'scenery/'+cellModels.get(id)+'.mesh'))
+        if([...r.released()].includes(id))refused.add(id)
+      }
+      await r.filmPixels(0,1);finished()
+    }
+  }
+  modelsFor=key
+}
 // Load the virtual texture tiles that the samples between two cuts want, and
 // show those alone. What an earlier frame left in the cache stays hidden, so a
 // picture never depends on the frame before it or on a resumed worker. Finding
@@ -357,7 +387,7 @@ async function loadTiles(group){
   r.filmTilesOpen()
   for(const sample of group){
     await seek(sample)
-    if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,tilesOnly:true,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
+    if(!r.draw(g,unshaded(sample.camera)))
       throw Error('GPU sample lost at tick '+sample.tick)
     r.filmTiles(!frames,++frames===group.length)
     // Bound the backlog even for long exposures.
@@ -395,6 +425,8 @@ export async function plane(message){
     }
     const options={...camera,filmRun:run,filmHistory:past?.run,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
     if(!r.draw(g,JSON.stringify(options)))throw Error('GPU sample lost at tick '+tick)
+    if(cellModels.size&&r.cellPages(g).length)
+      throw Error('The models around the camera at tick '+tick+' need more memory than the geometry budget allows')
     draws++
   }
   for(const sample of samples){
@@ -406,6 +438,7 @@ export async function plane(message){
       const group=samples.slice(n,end)
       const poses=channel==='motion'&&previous?[...group,previous]:group
       if(!await simulate(poses,message,simulation))return {lead:true}
+      await loadModels(poses)
       const report=await loadTiles(group)
       if(report)virtualTiles.push(report)
     }
@@ -469,6 +502,7 @@ export async function interface_(message){
   await host.advance(sample.tick,tick=>reach(tick,undefined,false),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}
   if(!await simulate([sample],message,simulation))return {lead:true}
+  await loadModels([sample])
   await follow(sample.tick,true)
   await seek(sample)
   if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,filmHistory:past?.run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
@@ -496,6 +530,7 @@ export async function masks(message){
   const {width,height,rays,tileSize}=settings
   // Water and fire have no object, so their history does not matter here.
   if(!await simulate([sample],{...message,debug:4},{ticks:0,seconds:0}))return {lead:true}
+  await loadModels([sample])
   await loadTiles([sample])
   await seek(sample)
   let draws=0

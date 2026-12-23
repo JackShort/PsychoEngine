@@ -102,6 +102,8 @@ def window(p, binary, work, until, shots):
     levels = play["metrics"]["levels"]
     feed = [e for e in levels if e["phase"] == "cells"]
     assert feed, levels
+    models = play["metrics"]["graphics"]["geometry"]["residency"]["models"]
+    assert [models[k] for k in ("pages", "resident", "missing")] == [1, 1, 0], models
     # Travel never waits on or swaps a level package.
     swaps = [e for e in levels if e["phase"] != "cells" and (e.get("to") not in (None, "start") or
              e["phase"] in ("waiting", "retrying", "rollback", "prefetchFailed"))]

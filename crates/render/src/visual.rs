@@ -33,6 +33,8 @@ mod ready;
 pub(crate) mod cells;
 #[path="visual_rows.rs"]
 mod rows;
+#[path="visual_pages.rs"]
+mod pages;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "visual_pool.rs"]
 mod pool;
@@ -360,26 +362,30 @@ fn mean_paint(vertices: &[ModelVertex], indices: &[u32]) -> Vec3 {
     if total > 0. { sum / total } else { Vec3::ONE }
 }
 impl Volume {
-    fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
-        let rest = Bounds {
-            lo: Vec3::from_array(p.min),
-            hi: Vec3::from_array(p.max),
-        };
-        let mut volume = Self {
-            rest,
-            shapes: p.morph.as_ref().map(|span| Shapes::new(span, stream, wrinkles(p, m))),
+    /// The volume of a piece whose geometry is still to come.
+    fn bare(p: &Piece) -> Self {
+        Self {
+            rest: Bounds {
+                lo: Vec3::from_array(p.min),
+                hi: Vec3::from_array(p.max),
+            },
+            shapes: None,
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
-            paint: mean_paint(&stream.vertices, &stream.indices[p.first as usize..][..p.count as usize]),
+            paint: Vec3::ONE,
             has_low_alpha: false,
             glass: None,
             panes: None,
-        };
-        if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
-            let indices = &stream.indices[p.first as usize..][..p.count as usize];
-            volume.glass = art::visual::glass::Depth::measure(&stream.vertices, indices);
         }
+    }
+    fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
+        let mut volume = Self {
+            shapes: p.morph.as_ref().map(|span| Shapes::new(span, stream, wrinkles(p, m))),
+            ..Self::bare(p)
+        };
+        volume.measure_paint(p, stream);
+        volume.measure_glass(p, stream);
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
         volume
@@ -388,6 +394,15 @@ impl Volume {
         if self.panes.is_none() && shading.transmission() > 0. {
             let indices = &stream.indices[p.first as usize..][..p.count as usize];
             self.panes = art::visual::pane::Panes::find(&stream.vertices, indices);
+        }
+    }
+    fn measure_paint(&mut self, p: &Piece, stream: &Stream) {
+        self.paint = mean_paint(&stream.vertices, &stream.indices[p.first as usize..][..p.count as usize]);
+    }
+    fn measure_glass(&mut self, p: &Piece, stream: &Stream) {
+        if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
+            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+            self.glass = art::visual::glass::Depth::measure(&stream.vertices, indices);
         }
     }
     fn include_alpha(&mut self, stream: &Stream, [first, count]: [u32; 2]) {
@@ -490,8 +505,10 @@ impl Volume {
 struct SourceModel {
     samples:samples::Samples,
     volume: Vec<Volume>,
+    /// Where the ranges of its pieces start in the index buffer. `None` until
+    /// the model's own page is in, zero for a model of the foundation.
+    base: Option<u32>,
     loaded: Option<u32>,
-    detail_base:u32,
 }
 struct PieceMaterial {
     id: Option<String>,
@@ -1390,6 +1407,7 @@ struct Planner {
     custom_cuts:Vec<CustomRange>,
     coverage: Vec<f32>,
     cells: cells::Cells,
+    pages: pages::Pages,
     /// Where the frame of a streamed world stands, in metres.
     frame: Option<[f64; 3]>,
     /// How far the origin of a streamed world has moved since the level opened.
@@ -1598,12 +1616,12 @@ impl Planner {
             }
             models.push(SourceModel {
                 samples:samples::Samples::new(&m.rig,(placed+reserved) as usize,&mut shared_units),
+                base: m.page.is_none().then_some(0),
                 loaded: None,
-                detail_base:0,
                 volume: m
                     .pieces
                     .iter()
-                    .map(|piece| Volume::new(piece, stream, m))
+                    .map(|piece| if m.page.is_some() { Volume::bare(piece) } else { Volume::new(piece, stream, m) })
                     .collect(),
             });
         }
@@ -1653,7 +1671,8 @@ impl Planner {
                 }
             }
         }
-        for (model, gpu) in catalog.models.iter().zip(&mut models) {
+        // A model with a page of its own waits for that, see `place_page`.
+        for (model, gpu) in catalog.models.iter().zip(&mut models).filter(|(m, _)| m.page.is_none()) {
             for (piece, volume) in model.pieces.iter().zip(&mut gpu.volume) {
                 volume.find_panes(piece, piece.material.shading.unwrap_or_default(), stream);
             }
@@ -1696,6 +1715,7 @@ impl Planner {
             custom_cuts: vec![],
             coverage,
             cells,
+            pages: pages::Pages::new(catalog)?,
             frame: None,
             origin: Vec3::ZERO,
             roots,
@@ -1846,6 +1866,7 @@ impl Planner {
         self.shadow_movers.clear();
         self.marks.clear();
         self.requests.clear();
+        self.pages.finer.clear();
         self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
@@ -1933,6 +1954,7 @@ impl Planner {
                 let broken = state.pieces.as_ref().filter(|_| part.form == Some(Form::Broken));
                 let model = &catalog.models[part.slot];
                 let gpu = &mut self.models[part.slot];
+                let Some(base) = gpu.base else { continue };
                 let (selected,animation,looping,missing) = placement::select(
                     &model.rig,&state,direct,driven,part.primary,part.clip,part.looping
                 );
@@ -2160,6 +2182,9 @@ impl Planner {
                     if visible && px >= limit * 0.65 && gpu.loaded.is_none() {
                         self.requests.insert(detail.page);
                     }
+                    if model.page.is_some() && (visible && px >= limit * 0.65 || part.high) {
+                        self.pages.finer.insert(detail.page);
+                    }
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
                     if !advancing {
@@ -2261,7 +2286,7 @@ impl Planner {
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();
                 if let Some(k) = &mut kept {
-                    k.fit(if part.high { gpu.loaded } else { None }, part_traced_active);
+                    k.fit(base, if part.high { gpu.loaded } else { None }, part_traced_active);
                 }
                 let in_view = |b: Bounds| visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04));
                 let in_shadow = |b: Bounds, reach: Bounds| {
@@ -2864,7 +2889,7 @@ impl Planner {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
                         (gpu.loaded.unwrap() + idx, n)
                     } else {
-                        (piece.first, piece.count)
+                        (base + piece.first, piece.count)
                     };
                     let program = Program::of(shading.family as usize, relief.is_some());
                     let has_lightmap = response
@@ -3525,17 +3550,29 @@ pub(crate) const BLOCK: usize = pack::BLOCK * 4;
 struct Relocation {
     vertices: Buffer,
     indices: Buffer,
+    /// For models of streamed cells, whose indices name the blocks themselves.
+    shift: Option<wgpu::ComputePipeline>,
 }
 impl Relocation {
-    fn new(d: &Device, [blocks, words]: [u32; 2]) -> Self {
+    /// `plain` if the pool has pages with plain indices. They need a shader.
+    fn new(d: &Device, [blocks, words]: [u32; 2], plain: bool) -> Self {
         let scratch = |name, bytes: usize| empty(d, name, B::COPY_SRC | B::COPY_DST, bytes.max(4));
         Self {
             vertices: scratch("relocated cluster vertices", blocks as usize * BLOCK),
             indices: scratch("relocated cluster triangles", words as usize * 4),
+            shift: plain.then(|| {
+                let module = d.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("shift indices"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("shaders/relocate.wgsl").into()),
+                });
+                d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("shift indices"), layout: None, module: &module, entry_point: Some("rebase"), compilation_options: Default::default(), cache: None,
+                })
+            }),
         }
     }
     /// Submit the moves before any later write to the pools. The caller then
-    /// publishes the new addresses with `publish`. Earlier frames finished
+    /// publishes the new addresses with `moved`. Earlier frames finished
     /// with the old ranges, and the next frame's cut reads only the new ones.
     fn apply(&self, d: &Device, q: &Queue, vertices: &Buffer, indices: &Buffer, fixed: [usize; 2], moves: &[crate::residency::Move], starts: &Starts) {
         let mut e = d.create_command_encoder(&Default::default());
@@ -3551,6 +3588,16 @@ impl Relocation {
                 e.copy_buffer_to_buffer(scratch, 0, buffer, to, bytes);
             }
         }
+        for m in moves.iter().filter(|m| m.vertex[0] != m.vertex[1] && m.indices > 0 && !starts.contains_key(&m.page)) {
+            let Some(shift) = &self.shift else { continue };
+            let job = [fixed[1] as u32 + m.index[1], m.indices, m.vertex[1].wrapping_sub(m.vertex[0]) << pack::LOCAL_BITS, 0];
+            let job = crate::gpu::upload(d, "shifted indices", B::UNIFORM, &job);
+            let group = crate::gpu::group(d, shift, &[crate::gpu::buf(0, indices), crate::gpu::buf(1, &job)]);
+            let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("shift indices"), timestamp_writes: None });
+            pass.set_pipeline(shift);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(m.indices.div_ceil(256), 1, 1);
+        }
         q.submit([e.finish()]);
         // A page names the blocks of its vertices in the words before its triangles.
         for m in moves.iter().filter(|m| m.vertex[0] != m.vertex[1]) {
@@ -3558,12 +3605,6 @@ impl Relocation {
                 let heads = pack::run_heads(starts, fixed[0] as u32 + m.vertex[1]);
                 q.write_buffer(indices, ((fixed[1] + m.index[1] as usize) * 4) as u64, bytemuck::cast_slice(&heads));
             }
-        }
-    }
-    fn publish(q: &Queue, cuts: &mut Cuts, fixed: [usize; 2], moves: &[crate::residency::Move], starts: &Starts) {
-        for m in moves {
-            let runs = starts.get(&m.page).map_or(0, |s| s.len() as u32);
-            cuts.install(q, m.page, fixed[1] as u32 + m.index[1] + runs, m.indices - runs);
         }
     }
 }
@@ -3646,16 +3687,16 @@ fn instance_capacity(pieces: usize, local_shadows: bool, limit: u64) -> Result<u
 
 /// Fit the clustered residency pool budget to the largest binding that the
 /// shaders may read, for the vertex blocks and for the triangles.
-pub(crate) fn fit_residency_budget(requested: usize, fixed: [usize; 2], clustered: &[(u32, u32)], limit: usize) -> usize {
+pub(crate) fn fit_residency_budget(requested: usize, fixed: [usize; 2], clustered: &[(u32, u32)], limit: [usize; 2]) -> usize {
     let pages = clustered.iter().map(|p| [u64::from(p.0), u64::from(p.1)]);
     let total = pages.clone().fold([0; 2], |a, p| [a[0] + p[0], a[1] + p[1]]);
     let largest = pages.fold([0; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
-    let most = [(limit / BLOCK).saturating_sub(fixed[0]), (limit / 4).saturating_sub(fixed[1])];
+    let most = [(limit[0] / BLOCK).saturating_sub(fixed[0]), (limit[1] / 4).saturating_sub(fixed[1])];
     requested.min(crate::residency::Residency::room(BLOCK, total, largest, most.map(|n| n as u64)))
 }
 
-/// Validates the resident model geometry floor (fixed non-clustered geometry
-/// plus the largest single clustered streaming page) against the project's
+/// Validates the resident model geometry floor (geometry that stays plus the
+/// largest page of a cluster or of a cell's model) against the project's
 /// geometry budget, allowing scenes whose sum of non-resident streamed pages
 /// exceeds the resident ceiling.
 fn check_visual_geometry_budget(
@@ -3740,37 +3781,33 @@ impl Visuals {
         let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
-        let total_v = manifest
-            .pages
-            .iter()
-            .try_fold(0usize, |sum, v| sum.checked_add(v.visual_vertices as usize))
-            .ok_or("model vertex overflow")?;
-        let total_i = manifest
-            .pages
-            .iter()
-            .try_fold(0usize, |sum, v| sum.checked_add(v.visual_indices as usize))
-            .ok_or("model index overflow")?;
-        // Hierarchy pages move to a pool sized by the profile budget. Every
-        // other model page keeps its permanent place in the fixed region.
-        let in_pool = |p: &art::scene::Page| cuts.as_ref().is_some_and(|c| c.pages.contains(&p.id));
+        // Hierarchy pages and the models that only cells place come and go in
+        // a pool sized by the profile budget. Every other model page keeps its
+        // permanent place in the fixed region.
+        let in_pool = |p: &art::scene::Page| cuts.as_ref().is_some_and(|c| c.pages.contains(&p.id)) || planner.pages.owns(p.id);
         let pooled = manifest.pages.iter().filter(|p| in_pool(p)).collect::<Vec<_>>();
+        let stay = |size: fn(&art::scene::Page) -> u32| manifest.pages.iter().filter(|p| !in_pool(p)).try_fold(0usize, |sum, p| sum.checked_add(size(p) as usize));
         let geom = p.budgets().geometry;
         check_visual_geometry_budget(
-            total_v - pooled.iter().map(|p| p.visual_vertices as usize).sum::<usize>(),
-            total_i - pooled.iter().map(|p| p.visual_indices as usize).sum::<usize>(),
+            stay(|p| p.visual_vertices).ok_or("model vertex overflow")?,
+            stay(|p| p.visual_indices).ok_or("model index overflow")?,
             pooled.iter().fold((0u32, 0u32), |a, p| (a.0.max(p.visual_vertices), a.1.max(p.visual_indices))),
             geom.vertices,
             geom.indices,
         )?;
-        let clustered = pooled.iter().map(|p| p.room(true).into()).collect::<Vec<(u32, u32)>>();
+        let clustered = pooled.iter().map(|p| p.room(!planner.pages.owns(p.id)).into()).collect::<Vec<(u32, u32)>>();
         let largest_page = clustered.iter().fold([0u32; 2], |a, p| [a[0].max(p.0), a[1].max(p.1)]);
         // The foundation is here, so its own size counts.
         let fixed = manifest.pages.iter().filter(|p| p.id != 0 && !in_pool(p)).map(|p| p.room(false))
             .fold([stream.blocks(), stream.indices.len()], |a, r| [a[0] + r[0] as usize, a[1] + r[1] as usize]);
         // Both buffers are read as storage.
         let limit = storage_limit as usize;
-        let residency = cuts.as_ref().map(|_| {
-            let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, limit);
+        // What cells place has no limit of its own, so the project's covers the pool.
+        let most = if planner.pages.is_empty() { [limit; 2] } else {
+            [geom.vertices.saturating_mul(std::mem::size_of::<ModelVertex>()), geom.indices.saturating_mul(4)].map(|n| n.min(limit))
+        };
+        let residency = (!pooled.is_empty()).then(|| {
+            let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, most);
             let mut r = crate::residency::Residency::new(budget, BLOCK, &clustered);
             r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, r.0 as usize * BLOCK + r.1 as usize * 4)).collect();
             r
@@ -3787,6 +3824,7 @@ impl Visuals {
                 ));
             }
         }
+        let relocation = (!planner.pages.is_empty()).then(|| Relocation::new(d, largest_page, true));
         let vis_missing = cuts.is_none().then(|| "no model of the scene has clusters".to_owned());
         let vis_supported = vis_missing.is_none();
         let vertices = empty(d, "model vertices", B::STORAGE | B::COPY_DST | B::COPY_SRC, max_v.max(1) * BLOCK);
@@ -3855,7 +3893,7 @@ impl Visuals {
             released: vec![],
             fixed,
             starts: BTreeMap::new(),
-            relocation: None,
+            relocation,
             #[cfg(not(target_arch = "wasm32"))]
             making: None,
             largest_page,
@@ -3886,41 +3924,57 @@ impl Visuals {
         catalog: &Catalog,
         mut stream: Stream,
     ) -> Result<bool, String> {
-        if let Some(cuts)=self.cuts.as_mut().filter(|c|c.pages.contains(&id)){
-            self.page_nodes.verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
-            stream.pack_page();
-            let words=pack::page_words(stream.triangles.len());
+        let clusters=self.cuts.as_ref().is_some_and(|c|c.pages.contains(&id));
+        if clusters||self.planner.pages.owns(id){
+            let demand=self.need();
+            if clusters{
+                if self.cuts.as_ref().is_some_and(|c|c.offsets[id as usize][1]!=0){return Err("duplicate cluster page".into())}
+                self.page_nodes.verify(&catalog.hierarchy,id,&stream.vertices,&stream.indices)?;
+                stream.pack_page();
+            }else{
+                self.check_page(catalog,id,&stream)?;
+                stream.pack();
+            }
+            let words=if clusters{pack::page_words(stream.triangles.len())}else{stream.indices.len()};
+            // The clock that `need` reads, where the page is as good as wanted.
+            let frame=self.cuts.as_ref().map_or(demand.seen,|c|c.frame);
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
             if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.blocks()>pool_v as usize||words>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }
-            if cuts.offsets[id as usize][1]!=0{return Err("duplicate cluster page".into())}
-            let demand=cuts.need();
-            let Some(room)=residency.admit(id,stream.blocks()as u32,words as u32,cuts.frame,&demand)else{
+            let Some(room)=residency.admit(id,stream.blocks()as u32,words as u32,frame,&demand)else{
                 // Every resident page is still in use. Keep the parent and
                 // let the client ask again once the cut lets one go.
                 self.released.push(id);
                 return Ok(false)
             };
-            for &page in &room.evicted{cuts.evict(q,page);}
-            self.released.extend_from_slice(&room.evicted);
+            self.let_go(q,&room.evicted);
             if !room.moves.is_empty(){
-                let relocation=self.relocation.get_or_insert_with(||Relocation::new(&self.device,self.largest_page));
+                let relocation=self.relocation.get_or_insert_with(||Relocation::new(&self.device,self.largest_page,false));
                 relocation.apply(&self.device,q,&self.vertices,&self.indices,self.fixed,&room.moves,&self.starts);
-                Relocation::publish(q,cuts,self.fixed,&room.moves,&self.starts);
+                self.moved(q,&room.moves);
             }
             let block=self.fixed[0]+room.vertex as usize;
             let first=self.fixed[1]+room.index as usize;
             let starts=pack::starts(&stream.groups);
             q.write_buffer(&self.vertices,(block*BLOCK) as u64,bytemuck::cast_slice(&stream.groups));
-            let mut list=pack::run_heads(&starts,block as u32);
-            list.extend_from_slice(&stream.triangles);
+            let list=if clusters{
+                let mut list=pack::run_heads(&starts,block as u32);
+                list.extend_from_slice(&stream.triangles);
+                list
+            }else{
+                pack::card_indices(&starts,&stream.indices,block as u32)
+            };
             q.write_buffer(&self.indices,first as u64*4,bytemuck::cast_slice(&list));
             // The page table becomes visible only after both payload writes.
-            cuts.install(q,id,(first+starts.len()) as u32,stream.triangles.len()as u32);
-            self.starts.insert(id,starts);
+            if let Some(cuts)=self.cuts.as_mut().filter(|_|clusters){
+                cuts.install(q,id,(first+starts.len()) as u32,stream.triangles.len()as u32);
+                self.starts.insert(id,starts);
+            }else{
+                self.planner.place_page(catalog,id,&stream,first as u32);
+            }
             return Ok(true)
         }
         let (slot, m) = catalog
@@ -3994,7 +4048,6 @@ impl Visuals {
             (self.index_count * 4) as u64,
             bytemuck::cast_slice(&pack::card_indices(&starts, &stream.indices, self.block_count as u32)),
         );
-        self.planner.models[slot].detail_base=self.vertex_count as u32;
         self.planner.models[slot].loaded = Some(self.index_count as u32);
         self.planner.forget();
         self.vertex_count += stream.vertices.len();
@@ -4112,12 +4165,17 @@ impl Visuals {
         }
     }
     /// Match the placements to the live cells of a streamed world.
-    pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, beyond: &[cells::Beyond], tick: u32) -> Result<bool, String> {
+    pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, beyond: &[cells::Beyond], pictures: &[u32], tick: u32, whole: bool) -> Result<bool, String> {
         let frame = Some(world::levels::stream::offset(live.origin, [0; 3], region.world.size()));
         if std::mem::replace(&mut self.planner.frame, frame) != frame {
             self.planner.forget();
         }
-        self.planner.sync_cells(project, manifest, region, live, beyond, tick)
+        self.planner.sync_cells(project, manifest, region, live, beyond, pictures, tick, whole)
+    }
+    /// The tick from which on the models of a cell that turned live at `since`
+    /// stand in for its distant form. `None` while it waits for them.
+    pub(crate) fn cell_since(&self, cell: world::levels::cells::Cell, since: u32) -> Option<u32> {
+        self.planner.cells.since(cell, since)
     }
     /// Whether the planner draws this entry of a cell package.
     pub fn draws_cell(&self, entity: &str, kind: &str, asset: Option<&str>) -> bool {
@@ -4480,20 +4538,25 @@ impl Visuals {
         self.planner.requests.iter().copied()
     }
     pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
-        if let Some(c)=&mut self.cuts{
-            if !local.is_empty(){
-                let instances=&self.planner.instances;
-                for row in &mut self.planner.jobs.rows{
-                    if row.instance.is_some_and(|i|local.contains(&(instances[i as usize].meta[0]&0x00ff_ffff))){row.vis_eligible=false;}
-                }
+        let need=self.cuts.as_ref().map(Cuts::need);
+        self.planner.pages.count(need.as_ref());
+        // A lowered ceiling takes effect before the page table snapshot.
+        let need=self.need();
+        if let Some(gone)=self.residency.as_mut().map(|r|r.trim(&need)){self.let_go(q,&gone);}
+        if self.cuts.is_some()&&!local.is_empty(){
+            let instances=&self.planner.instances;
+            for row in &mut self.planner.jobs.rows{
+                if row.instance.is_some_and(|i|local.contains(&(instances[i as usize].meta[0]&0x00ff_ffff))){row.vis_eligible=false;}
             }
-            // A lowered ceiling takes effect before the page table snapshot.
-            if let Some(r)=&mut self.residency{
-                let need=c.need();
-                for page in r.trim(&need){c.evict(q,page);self.released.push(page);}
+        }
+        if let Some(c)=&mut self.cuts{
+            if let Some(r)=&self.residency{
+                let pages=&self.planner.pages;
+                let models=||pages.now.iter().copied().filter(|&p|!pages.loaded(p));
                 let asked=c.demand();
-                let all=r.crowd(&need,asked.iter().map(|a|a.1));
-                c.crowd=[if c.has_casters(){r.crowd(&c.seen(),asked.iter().filter(|a|crate::refinement::for_camera(a.0)).map(|a|a.1))}else{all},all];
+                let share=|need:&_,casters:bool|r.crowd(need,asked.iter().filter(|a|casters||crate::refinement::for_camera(a.0)).map(|a|a.1).chain(models()));
+                let all=share(&need,true);
+                c.crowd=[if c.has_casters(){share(&pages.demand(Some(c.seen())),false)}else{all},all];
             }
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }
@@ -4501,16 +4564,13 @@ impl Visuals {
     /// Bytes that missing hierarchy pages may take now, and the size of each
     /// such page. Other pages always have room.
     pub fn vacancy(&self)->(usize,Option<&BTreeMap<u32,usize>>){
-        match (&self.cuts,&self.residency){
-            (Some(c),Some(r))=>(r.vacancy(&c.need()),Some(&r.sizes)),
-            _=>(usize::MAX,None),
-        }
+        self.residency.as_ref().map_or((usize::MAX,None),|r|(r.vacancy(&self.need()),Some(&r.sizes)))
     }
     pub fn residency_report(&self)->Value{
-        match (&self.cuts,&self.residency){
-            (Some(c),Some(r))=>r.report(&c.need()),
-            _=>Value::Null,
-        }
+        let Some(r)=&self.residency else{return Value::Null};
+        let mut report=r.report(&self.need());
+        if !self.planner.pages.is_empty(){report["models"]=self.planner.pages.report();}
+        report
     }
     pub(crate) fn submitted_with_masters(&self) -> impl Iterator<Item = (Range<u32>, Range<u32>, u32)> + '_ {
         self.planner
@@ -4979,11 +5039,11 @@ mod strand_tests {
             (fixed[0] + blocks as usize) * BLOCK <= limit && (fixed[1] + words as usize) * 4 <= limit
         };
         let roomy = 1024usize << 20;
-        assert_eq!(fit_residency_budget(ultra, fixed, &clustered, roomy), ultra);
+        assert_eq!(fit_residency_budget(ultra, fixed, &clustered, [roomy; 2]), ultra);
         assert!(fits(ultra, roomy));
         // Smaller cards keep as much as one binding takes of the vertices.
         let tight = 256usize << 20;
-        let fitted = fit_residency_budget(ultra, fixed, &clustered, tight);
+        let fitted = fit_residency_budget(ultra, fixed, &clustered, [tight; 2]);
         assert!(fits(fitted, tight) && fitted > 330 << 20, "{fitted}");
     }
 }

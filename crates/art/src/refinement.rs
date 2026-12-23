@@ -544,8 +544,8 @@ pub fn validate_models(m:&crate::scene::Manifest,base:&crate::visual::Stream)->R
         group.validate([piece.first,piece.count],&lengths)?;
     }
     let mut ids=streamed;
-    for d in m.visuals.models.iter().filter_map(|model|model.detail.as_ref()){
-        if !ids.insert(d.page){return Err("visual page has conflicting owners".into())}
+    for page in m.visuals.models.iter().flat_map(|model|model.detail.as_ref().map(|d|d.page).into_iter().chain(model.page)){
+        if !ids.insert(page){return Err("visual page has conflicting owners".into())}
     }
     if m.pages.iter().any(|p|p.id>=32&&!ids.contains(&p.id)){return Err("visual page has no owner".into())}
     verify(groups,0,&base.vertices,&base.indices)

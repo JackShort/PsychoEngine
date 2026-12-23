@@ -1789,11 +1789,13 @@ pub(super) fn upload_mesh_pages(
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<()> {
-    // Whole detail levels have a place of their own beside the pool.
+    // Whole detail levels have a place of their own beside the pool, unless only cells place
+    // their model.
     let whole: HashSet<u32> = scenery_val["visuals"]["models"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|m| m["page"].is_null())
         .filter_map(|m| m["detail"]["page"].as_u64())
         .map(|id| id as u32)
         .collect();

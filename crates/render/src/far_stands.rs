@@ -23,6 +23,8 @@ const TRIANGLES: usize = 1_500_000;
 const HANDS_OVER: f32 = 0.5;
 /// The sheet of bend weights is this much smaller than that of the colours.
 const COARSER: u32 = 4;
+/// Pictures that wait for the geometry of their models at the same time.
+const ASKING: usize = 8;
 /// Milliseconds a live frame may spend on finding out what far cells hold,
 /// and when most of the view is still missing.
 const DERIVE: [f64; 2] = [1., 4.];
@@ -120,6 +122,8 @@ pub(super) struct Stands {
     key: u64,
     /// Copies of each look in reach.
     copies: BTreeMap<u64, usize>,
+    /// Pages of the models that the next pictures show.
+    pages: Vec<u32>,
     shown: Vec<Shown>,
     index: HashMap<C3, usize>,
     /// Counts the changes of `shown` that are more than a fade.
@@ -359,7 +363,9 @@ impl Baker {
             pass.set_index_buffer(visuals.indices.slice(..), w::IndexFormat::Uint32);
             for (k, p) in shape.pieces.iter().enumerate() {
                 pass.set_bind_group(0, &bind, &[(k * STRIDE) as u32]);
-                pass.draw_indexed(p.indices.clone(), 0, 0..FRAMES * FRAMES);
+                if let Some(indices) = visuals.indices_of(p.slot, &p.indices) {
+                    pass.draw_indexed(indices, 0, 0..FRAMES * FRAMES);
+                }
             }
         }
         let mut halve = |pipeline: &RenderPipeline, from: &w::TextureView, to: &w::TextureView| {
@@ -435,6 +441,10 @@ impl Stands {
     /// How much of the models of a cell to show, for one that shows them.
     pub(super) fn fade(&self, c: C3) -> Option<f32> {
         self.index.get(&c).map(|&i| self.shown[i].fade)
+    }
+    /// Pages of models that the next pictures need.
+    pub(super) fn pages(&self) -> &[u32] {
+        &self.pages
     }
     /// Boxes for what a cell holds besides its models.
     pub(super) fn rest(&self, c: C3) -> &[f32] {
@@ -661,7 +671,12 @@ impl Renderer {
         let now = game.run.state.tick as f32 - 1. + alpha;
         let mut fades = BTreeMap::new();
         for r in &live.cells {
-            fades.insert(r.cell, if r.since == 0 { 0. } else { 1. - handover(r.since, now) });
+            // The picture stays until all models of the cell are in.
+            fades.insert(r.cell, match visuals.cell_since(r.cell, r.since) {
+                None if !whole => 1.,
+                None | Some(0) => 0.,
+                Some(tick) => 1. - handover(tick, now),
+            });
         }
         for (c, tick) in leaving(live, game.run.state.tick) {
             fades.insert(c, handover(tick, now));
@@ -701,6 +716,8 @@ impl Renderer {
             }
         }
         let mut baked = false;
+        own.pages.clear();
+        let mut asking = 0;
         for (look, edge) in own.copies.keys().zip(share(&wants)) {
             let shape = own.shapes.get_mut(look).unwrap().as_mut().unwrap();
             let Some(edge) = edge else {
@@ -709,6 +726,15 @@ impl Renderer {
             };
             let Some(maps) = shape.maps(&self.steady.materials) else { continue };
             if shape.picture.as_ref().is_some_and(|p| (p.edge, p.maps) == (edge, maps)) || baked && !whole {
+                continue;
+            }
+            let awaited = shape.pieces.iter().filter_map(|p| visuals.awaited(&manifest.visuals, p.slot)).collect::<BTreeSet<_>>();
+            if !awaited.is_empty() {
+                // Few at a time, so that each finds room for all it needs.
+                if asking < ASKING {
+                    asking += 1;
+                    own.pages.extend(shape.pieces.iter().filter_map(|p| manifest.visuals.models[p.slot].page));
+                }
                 continue;
             }
             baked = true;

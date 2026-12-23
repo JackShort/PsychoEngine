@@ -255,6 +255,7 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
     })
     cells={missing,settled:!missing}
   }
+  await settlePages(present)
   const observed=debug?{debug}:{}
   // A held view loads all its tiles before the warmup, which starts afresh.
   // These draws are always beauty, since only that pass asks for tiles.

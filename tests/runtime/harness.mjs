@@ -329,6 +329,18 @@ export async function initFixture(page,config){
         const bytes=await fetchItem('scenery/'+p.name+'.mesh')
         r.page(id,bytes)
     }
+    // The cells of a streamed world can hold more models than the renderer has
+    // room for. Then a view asks for the ones it shows, draw by draw.
+    async function settlePages(draw,skip=new Set()){
+      if(!window.world.game.play?.levels?.cells?.stream)return
+      const room=()=>JSON.parse(r.report()).geometry.resident.length+skip.size<window.meta.pages.length
+      for(let n=0;n<64&&room();n++){
+        await draw(!n)
+        const ids=[...r.requests()].filter(id=>!skip.has(id))
+        if(!ids.length)return
+        for(const id of ids)await load(id)
+      }
+    }
     async function draw(cam={},count=1){
         let last=performance.now()
         const intervals=[]
@@ -342,7 +354,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,fetchItem,draw,load,loadBackground,serveTiles,settleTiles,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,wasm,fetchItem,draw,load,loadBackground,serveTiles,settleTiles,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }

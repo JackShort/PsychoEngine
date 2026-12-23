@@ -472,6 +472,13 @@ impl Catalog {
         let support = self.hierarchy.iter().map(|g|((g.slot,g.piece),g.extra_indices()))
             .collect::<std::collections::BTreeMap<_,_>>();
         for (slot,model) in self.models.iter().enumerate() {
+            if model.page.is_some() {
+                if support.keys().any(|k| k.0 == slot as u32) {
+                    return Err("a clustered model has a page of its own".into());
+                }
+                model.validate_paged(stream, native)?;
+                continue;
+            }
             for (part,piece) in model.pieces.iter().enumerate() {
                 if let Some(span) = &piece.morph {
                     if span.first as usize != deltas {
@@ -558,6 +565,11 @@ pub struct Model {
     pub detail_vertex_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Detail>,
+    /// The page with this model's own geometry, when only streamed cells
+    /// place it. Its pieces and vertices then count from zero in that page.
+    /// Animation keys stay in the foundation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
     pub pieces: Vec<Piece>,
     #[serde(default, skip_serializing_if = "Rig::is_empty")]
     pub rig: Rig,
@@ -630,6 +642,47 @@ impl Model {
     }
     pub fn validate_for(&self, stream: &Stream, native: bool) -> Result<(), String> {
         self.validate_address(stream)?;
+        self.validate_form(stream, native)?;
+        for (part,piece) in self.pieces.iter().enumerate() {
+            let end = self.checked_end(part,piece,stream.indices.len())?;
+            self.validate_piece(part, piece, stream, end, native)?;
+        }
+        Ok(())
+    }
+    /// Everything about a model with a page of its own that the foundation
+    /// tells: its keys, and pieces that follow each other from zero.
+    fn validate_paged(&self, foundation: &Stream, native: bool) -> Result<(), String> {
+        self.validate_form(foundation, native)?;
+        if self.vertex_base != 0 || self.vertex_count == 0 || self.morph_rows() > 0 {
+            return Err("invalid model with a page of its own".into());
+        }
+        let mut next = 0;
+        for (part,piece) in self.pieces.iter().enumerate() {
+            let end = self.checked_end(part,piece,usize::MAX)?;
+            if piece.first as usize != next || piece.morph.is_some() || piece.detail_morph.is_some() {
+                return Err(self.issue(part,"overlapping geometry in a model's own page"));
+            }
+            next = end;
+        }
+        Ok(())
+    }
+    /// Check the page that arrived for a model which has one of its own.
+    pub fn validate_page(&self, page: &Stream, native: bool) -> Result<(), String> {
+        let last = self.pieces.last().ok_or("empty model page")?;
+        if page.vertices.len() != self.vertex_count as usize
+            || page.indices.len() != (last.first + last.count) as usize
+            || !page.keys.is_empty()
+            || !page.deltas.is_empty()
+        {
+            return Err("model page and catalog differ".into());
+        }
+        for (part,piece) in self.pieces.iter().enumerate() {
+            let end = self.checked_end(part,piece,page.indices.len())?;
+            self.validate_piece(part, piece, page, end, native)?;
+        }
+        Ok(())
+    }
+    fn validate_form(&self, stream: &Stream, native: bool) -> Result<(), String> {
         if self.pieces.is_empty()
             || self.pieces.len() > max_parts(native)
             || self
@@ -658,30 +711,25 @@ impl Model {
                 return Err("invalid detail model ranges".into());
             }
         }
-        for (part,piece) in self.pieces.iter().enumerate() {
-            let end = self.checked_end(part,piece,stream.indices.len())?;
-            piece.validate_morph_for(
-                stream,
-                false,
-                &stream.indices[piece.first as usize..end],
-                &self.rig,
-                native,
-            ).map_err(|error|self.issue(part,error))?;
-            if self.detail.is_some() && piece.morph.is_some() != piece.detail_morph.is_some()
-                || self.detail.is_none() && piece.detail_morph.is_some()
-            {
-                return Err(self.issue(part,"detail morph metadata mismatch"));
-            }
-            if let Some(skin) = piece.skin {
-                let count = self.rig.skins[skin].joints.len();
-                if stream.indices[piece.first as usize..end].iter().any(|&i| {
-                    stream
-                        .vertices
-                        .get(i as usize)
-                        .is_none_or(|v| v.joints.iter().any(|&j| j as usize >= count))
-                }) {
-                    return Err(self.issue(part,"model references a missing joint"));
-                }
+        Ok(())
+    }
+    fn validate_piece(&self, part: usize, piece: &Piece, stream: &Stream, end: usize, native: bool) -> Result<(), String> {
+        let indices = &stream.indices[piece.first as usize..end];
+        piece.validate_morph_for(stream, false, indices, &self.rig, native).map_err(|error|self.issue(part,error))?;
+        if self.detail.is_some() && piece.morph.is_some() != piece.detail_morph.is_some()
+            || self.detail.is_none() && piece.detail_morph.is_some()
+        {
+            return Err(self.issue(part,"detail morph metadata mismatch"));
+        }
+        if let Some(skin) = piece.skin {
+            let count = self.rig.skins[skin].joints.len();
+            if indices.iter().any(|&i| {
+                stream
+                    .vertices
+                    .get(i as usize)
+                    .is_none_or(|v| v.joints.iter().any(|&j| j as usize >= count))
+            }) {
+                return Err(self.issue(part,"model references a missing joint"));
             }
         }
         Ok(())

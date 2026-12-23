@@ -621,8 +621,17 @@ pub(super) fn plan_between_with_pose(
         || old.project.material_instances != next.project.material_instances
         || old.project.material_functions != next.project.material_functions
         || old.project.game.gpu != next.project.game.gpu;
-    let same_foundation = old.manifest["files"]["scenery/foundation.mesh"]["sha256"]
-        == next.manifest["files"]["scenery/foundation.mesh"]["sha256"];
+    // The foundation, and the pages that a model or its details have of their own.
+    let geometry = |s: &Snapshot| -> BTreeMap<String, Value> {
+        s.manifest["files"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.starts_with("scenery/") && k.ends_with(".mesh"))
+            .map(|(k, v)| (k.clone(), v["sha256"].clone()))
+            .collect()
+    };
+    let same_geometry = geometry(old) == geometry(next);
     if !materials_changed && model_report.flag("compatible") {
         if let Some(changed) = model_report["changed"].as_array()
             && !changed.is_empty()
@@ -632,7 +641,7 @@ pub(super) fn plan_between_with_pose(
                     .and_then(|id| next.project.assets.get(id).or_else(|| old.project.assets.get(id)))
                     .is_some_and(|a| a.format == "surface")
             });
-            if surfaces_only && same_foundation {
+            if surfaces_only && same_geometry {
                 steps.push(PlannedStep::MaterialSwap {
                     changed: changed.clone(),
                 });
@@ -642,7 +651,7 @@ pub(super) fn plan_between_with_pose(
                     keep_collider,
                 });
             }
-        } else if !same_foundation {
+        } else if !same_geometry {
             steps.push(PlannedStep::ModelSwap {
                 changed: vec![],
                 keep_collider,
@@ -1749,6 +1758,18 @@ mod tests {
         assert!(!update_vt.restart_required);
         assert_eq!(update_vt.virtual_texture.modified, 1);
         assert_eq!(update_vt.virtual_texture.unchanged, 1);
+
+        // A model with a page of its own can change without the foundation.
+        let paged = |build: &str, sha: &str| {
+            let mut s = snapshot_for(p.clone(), build, "r1", "ui-1", "prog-1");
+            s.manifest["files"]["scenery.json"] = json!({"sha256": sha, "bytes": 120});
+            s.manifest["files"]["scenery/foundation.mesh"] = json!({"sha256": sha_a, "bytes": 500});
+            s.manifest["files"]["scenery/oak.mesh"] = json!({"sha256": sha, "bytes": 90});
+            s
+        };
+        let (oak, grown) = (paged("b1", &sha_b), paged("b2", &sha_c));
+        let swap = plan_between(std::path::Path::new("."), "b1", "b2", &oak, &grown, false, None, false).unwrap();
+        assert_eq!(swap.steps.iter().map(PlannedStep::kind).collect::<Vec<_>>(), vec!["modelSwap"]);
         assert!(update_vt.virtual_texture.colliding_slots.contains(&3));
         assert!(update_vt.virtual_texture.cache_reset_required);
         assert_eq!(

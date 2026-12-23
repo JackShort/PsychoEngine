@@ -52,6 +52,10 @@ def author(project):
         if body:
             out["Body"] = {"kind": "static", "shape": {"type": "box", "halfExtents": half}}
         return out
+    # Fine enough for a file of its own, which only the cells near it load.
+    pillar = solid([0.8, 4, 0.8], "#D8D2C4", 4)
+    pillar["Visual"] = {"parts": [pillar["Visual"], {"kind": "sphere", "size": [1.5, 1.5, 1.5], "segments": 64,
+                                                     "color": "#D8D2C4", "translation": [0, 4.5, 0]}]}
     ops = [
         {"op": "game.set", "field": "play", "value": play},
         {"op": "game.set", "field": "tickLimit", "value": 20000},
@@ -65,7 +69,7 @@ def author(project):
             "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [1, 0.5, 1]}},
             "Visual": {"kind": "cylinder", "size": [2, 1, 2], "color": "#7A7F88"}}},
         {"op": "prefab.define", "prefab": "crate", "components": solid([0.6, 0.6, 0.6], "#A0703C", 0.6)},
-        {"op": "prefab.define", "prefab": "pillar", "components": solid([0.8, 4, 0.8], "#D8D2C4", 4)},
+        {"op": "prefab.define", "prefab": "pillar", "components": pillar},
         {"op": "prefab.define", "prefab": "cart", "components": {**solid([0.6, 0.5, 1.1], "#2F7FC8", 0.5, False), "Driver": {}}},
         {"op": "script.set", "id": "game", "source": SCRIPT},
         {"op": "level.configure", "value": {"version": 1, "initial": "start", "shared": ["camera", "hero"],
@@ -128,6 +132,10 @@ def exercise(project, graphical):
         project.export(rev)
         index = json.loads((project.base / "levels.json").read_text())["stream"]
         assert index["cells"] == WIDTH * WIDTH and len(index["pages"]) == (WIDTH // 16) ** 2
+        scenery = json.loads((project.base / "scenery.json").read_text())
+        own = [m["page"] for m in scenery["visuals"]["models"] if m.get("page")]
+        assert len(own) == 1, own
+        report["model"] = next(p["bytes"] for p in scenery["pages"] if p["id"] == own[0])
         packages = list((project.base / "stream" / "cells").glob("*.json"))
         pages = list((project.base / "stream" / "pages").glob("*.json"))
         assert len(packages) == WIDTH * WIDTH and len(pages) == len(index["pages"])

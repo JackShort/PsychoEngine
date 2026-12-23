@@ -77,6 +77,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   if(g.tick()!==previous)return {ended:g.tick(),requested:tick}
   await install()
   const before=lens(previous)
+  await settlePages(first=>draw({...before,cut:first}),held)
   let tiles=await stream(before)
   await draw({...before,cut:true,clearGi:true},args.warmup)
   if(tick>0)g.advance(1)
@@ -87,6 +88,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   const camera=lens(tick)
   for(const id of held)if(!meta.pages.some(p=>p.id===id))throw Error('Unknown delayed page '+id)
   if(cut){
+    await settlePages(first=>draw({...camera,cut:first}),held)
     tiles=await stream(camera)
     await draw({...camera,cut:true,clearGi:true},args.warmup)
   }

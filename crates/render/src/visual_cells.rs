@@ -13,6 +13,11 @@ use world::levels::stream::{Content, Live, Region};
 
 /// Ticks over which a cell trades its distant boxes for its models, or back.
 pub(crate) const HANDOVER: u32 = (world::HZ as u32 * 2) / 5;
+/// Ticks that a live cell waits for all of its models. After that it shows
+/// the ones that are in, and boxes for the others.
+pub(super) const PATIENCE: u32 = world::HZ as u32 * 2;
+/// Ticks between two looks at the cells that may turn live next.
+const LOOK: u32 = world::HZ as u32 / 2;
 
 /// Where a cell-owned root rests, in the frame of its own cell.
 pub(super) struct Home {
@@ -28,6 +33,8 @@ pub(crate) type Beyond = (Arc<Content>, (usize, usize));
 
 /// One mesh of a static tree at rest, for the pictures drawn of it from afar.
 pub(crate) struct ViewPiece {
+    pub slot: usize,
+    /// Within the model's own geometry. See `Visuals::indices_of`.
     pub indices: Range<u32>,
     /// From the mesh to the root of the tree.
     pub place: Mat4,
@@ -66,6 +73,14 @@ pub(super) struct Cells {
     /// First entities of the trees that stand past the live cells.
     beyond: HashSet<(Cell, usize)>,
     omitted: usize,
+    /// Live cells by the tick at which they turned live, with the one at which
+    /// their models came to stand. `None` while they wait for their pages.
+    stands: HashMap<Cell, (u32, Option<u32>)>,
+    /// When the first waiting cell runs out of patience.
+    due: Option<u32>,
+    /// Pages of the models that a cell places, for the cells near the focus.
+    needs: HashMap<Cell, (Arc<Content>, Arc<[u32]>)>,
+    looked: Option<u32>,
 }
 
 /// Handover progress in [0, 1] of a cell that changed state on `tick`.
@@ -116,6 +131,33 @@ impl Cells {
             Some(None) => true,
             Some(Some(prop)) => !(prop.0 == kind && prop.1.as_deref() == asset),
         }
+    }
+    /// The tick from which on the models of a live cell stand in for its
+    /// distant form, or `None` while it waits for them.
+    pub(super) fn since(&self, cell: Cell, since: u32) -> Option<u32> {
+        self.stands.get(&cell).filter(|s| s.0 == since).map_or(Some(since), |s| s.1)
+    }
+    /// Pages of the models that a cell's content places.
+    fn needs(&mut self, catalog: &Catalog, content: &Arc<Content>) -> Arc<[u32]> {
+        fn walk(catalog: &Catalog, v: &Visual, root: bool, out: &mut BTreeSet<u32>) {
+            if !root && !v.visible {
+                return;
+            }
+            if v.kind != "group" {
+                out.extend(catalog.cells.get(&v.geometry_key()).and_then(|c| catalog.models[c.slot as usize].page));
+            }
+            v.parts.iter().for_each(|p| walk(catalog, p, false, out));
+        }
+        if let Some((_, pages)) = self.needs.get(&content.cell).filter(|n| Arc::ptr_eq(&n.0, content)) {
+            return pages.clone();
+        }
+        let mut out = BTreeSet::new();
+        for v in content.entities.iter().filter_map(|e| e.components.visual.as_ref()) {
+            walk(catalog, v, true, &mut out);
+        }
+        let pages: Arc<[u32]> = out.into_iter().collect();
+        self.needs.insert(content.cell, (content.clone(), pages.clone()));
+        pages
     }
     /// Whether the planner draws the tree that starts with this entity of a
     /// cell which is not live.
@@ -174,7 +216,8 @@ impl Cells {
         rows.into_iter().flatten().for_each(|row| self.rows.release(row));
     }
     pub(super) fn report(&self, roots: usize) -> Value {
-        json!({"placements":roots-self.shared,"beyond":self.beyond.len(),"standIns":self.omitted,"free":self.free.iter().map(|&n|u64::from(n)).sum::<u64>()})
+        json!({"placements":roots-self.shared,"beyond":self.beyond.len(),"standIns":self.omitted,
+            "waiting":self.stands.values().filter(|s|s.1.is_none()).count(),"free":self.free.iter().map(|&n|u64::from(n)).sum::<u64>()})
     }
 }
 
@@ -182,17 +225,21 @@ impl Planner {
     /// Match the cell-owned roots to the live set. A root keeps its motion and
     /// detail history for as long as its entity stays, and across a change of
     /// the frame origin. `beyond` lists static trees to place past the live
-    /// cells, the most wanted first. Returns whether anything changed.
-    pub(super) fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &Region, live: &Live, beyond: &[Beyond], tick: u32) -> Result<bool, String> {
+    /// cells, the most wanted first. `whole` is a film or a still, where cells
+    /// hand over as if their models had always been there. Returns whether
+    /// anything changed.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &Region, live: &Live, beyond: &[Beyond], pictures: &[u32], tick: u32, whole: bool) -> Result<bool, String> {
         let catalog = &manifest.visuals;
         if catalog.cells.is_empty() {
             return Ok(false);
         }
+        self.look_ahead(catalog, region, live, pictures, tick, whole)?;
         let leaving: Vec<Cell> = leaving(live, tick).map(|v| v.0).collect::<BTreeSet<_>>().into_iter().collect();
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&region.key, &leaving).hash(&mut h);
+            (&region.key, &leaving, self.pages.changes, self.cells.due.is_some_and(|t| tick >= t)).hash(&mut h);
             beyond.iter().for_each(|(c, t)| (c.cell, t.0).hash(&mut h));
             h.finish()
         };
@@ -200,6 +247,7 @@ impl Planner {
             return Ok(false);
         }
         let w = &region.world;
+        self.await_models(catalog, region, live, beyond, &leaving, tick, whole)?;
         let mut wants: Vec<Want> = vec![];
         let mut seen = HashSet::<String>::new();
         let mut add = |content: &Arc<Content>, tree: (usize, usize), far: bool| {
@@ -259,6 +307,7 @@ impl Planner {
             if let Some(root) = kept.take_if(|r| r.home.as_ref().is_some_and(|h| h.far != want.far)) {
                 kept = self.cells.turn(catalog, root, want.far);
             }
+            let waits = !want.far && self.cells.stands.get(&want.content.cell).is_some_and(|s| s.1.is_none());
             let root = match kept {
                 Some(mut root) => {
                     if moved {
@@ -270,7 +319,9 @@ impl Planner {
                     }
                     Some(root)
                 }
+                None if waits => continue,
                 None => match self.cell_root(project, manifest, want) {
+                    Ok(root) if root.parts.iter().any(|p| self.models[p.slot].base.is_none()) => None,
                     Ok(mut root) => self.cells.claim(catalog, &mut root).then_some(root),
                     Err(_) => None,
                 },
@@ -297,6 +348,94 @@ impl Planner {
         self.cells.unsettled = true;
         self.cells.origin = live.origin;
         Ok(true)
+    }
+
+    /// Find what the live cells, the ones they replace and the trees past them
+    /// draw, and which live cells still wait for a page.
+    #[allow(clippy::too_many_arguments)]
+    fn await_models(&mut self, catalog: &Catalog, region: &Region, live: &Live, beyond: &[Beyond], leaving: &[Cell], tick: u32, whole: bool) -> Result<(), String> {
+        if self.pages.is_empty() {
+            return Ok(());
+        }
+        let w = &region.world;
+        self.pages.now.clear();
+        self.cells.due = None;
+        let mut stands = HashMap::new();
+        for r in &live.cells {
+            let needs = self.cells.needs(catalog, &w.content(r.cell)?);
+            self.pages.now.extend(needs.iter());
+            let old = self.cells.stands.get(&r.cell).filter(|s| s.0 == r.since);
+            let ready = needs.iter().all(|&p| self.pages.loaded(p));
+            let since = match old {
+                Some((_, Some(at))) => Some(*at),
+                // The first look at a cell whose models are all in.
+                None if ready => Some(r.since),
+                _ if ready && whole => Some(r.since),
+                _ if ready || tick >= r.since + PATIENCE && !whole => Some(tick),
+                _ => {
+                    let due = r.since + PATIENCE;
+                    self.cells.due = Some(self.cells.due.map_or(due, |t| t.min(due)));
+                    None
+                }
+            };
+            stands.insert(r.cell, (r.since, since));
+        }
+        self.cells.stands = stands;
+        let homes = live.visitors.iter().filter_map(|id| w.home(id));
+        let others = homes.chain(leaving.iter().copied().filter(|&c| w.cached(c))).collect::<BTreeSet<_>>();
+        for cell in others {
+            let needs = self.cells.needs(catalog, &w.content(cell)?);
+            self.pages.now.extend(needs.iter());
+        }
+        for (content, _) in beyond {
+            let needs = self.cells.needs(catalog, content);
+            self.pages.now.extend(needs.iter());
+        }
+        Ok(())
+    }
+    /// Pages that the live cells need and that are not in.
+    pub(super) fn lacking(&mut self, catalog: &Catalog, region: &Region, live: &Live) -> Result<Vec<u32>, String> {
+        let mut out = BTreeSet::new();
+        if !self.pages.is_empty() {
+            for r in &live.cells {
+                out.extend(self.cells.needs(catalog, &region.world.content(r.cell)?).iter());
+            }
+        }
+        out.retain(|&page| !self.pages.loaded(page));
+        Ok(out.into_iter().collect())
+    }
+    /// What may be drawn next: pictures of distant models, then the cells
+    /// around the live ones whose content is already here.
+    fn look_ahead(&mut self, catalog: &Catalog, region: &Region, live: &Live, pictures: &[u32], tick: u32, whole: bool) -> Result<(), String> {
+        if self.pages.is_empty() {
+            return Ok(());
+        }
+        let look = tick / LOOK;
+        if self.cells.looked == Some(look) && !whole && self.pages.aside.starts_with(pictures) {
+            return Ok(());
+        }
+        self.cells.looked = Some(look);
+        let mut aside = pictures.to_vec();
+        let mut seen = pictures.iter().copied().collect::<BTreeSet<_>>();
+        let mut next = BTreeSet::new();
+        if !whole {
+            for r in &live.cells {
+                let around = (0..27).map(|k| [k % 3 - 1, k / 3 % 3 - 1, k / 9 - 1]);
+                next.extend(around.map(|d| std::array::from_fn(|i| r.cell[i].saturating_add(d[i]))).filter(|&c: &Cell| !live.contains(c)));
+            }
+        }
+        let w = &region.world;
+        for &cell in next.iter().filter(|&&c| w.cached(c)) {
+            for &page in self.cells.needs(catalog, &w.content(cell)?).iter() {
+                if seen.insert(page) {
+                    aside.push(page);
+                }
+            }
+        }
+        self.pages.aside = aside;
+        // Forget cells that are neither live nor next to one.
+        self.cells.needs.retain(|c, _| live.contains(*c) || next.contains(c));
+        Ok(())
     }
 
     fn cell_root(&self, project: &Project, manifest: &Manifest, want: &Want) -> Result<Root, String> {
@@ -431,6 +570,7 @@ fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece>
         m.cutoff /= m.color[3].max(1e-8);
     }
     Some(ViewPiece {
+        slot: part.slot,
         indices: piece.first..piece.first + piece.count,
         place,
         min: Vec3::from_array(piece.min),

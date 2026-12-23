@@ -14,7 +14,7 @@ The graphics card reads the vertices and triangles of models in a packed form. N
 
 * **Vertices** come in groups of up to 1,024 and in blocks of 256 bytes. A group starts at a block with a header of 16 words: the least value and the width in bits of each channel. Every vertex then holds how far each of its channels is above the least. A channel that is the same in the whole group, such as the joints of a wall, takes no room. All records of a group have the same length, so a shader goes straight to the one it needs.
 * **Triangles of a clustered page** take one word each: three numbers of 10 bits. Every 256 triangles share one vertex group, and the word in front of the page's triangles that names the group is all that changes when a page moves in memory.
-* **Indices of everything else** stay 32 bits: the block of the group and the vertex in it. The pass that makes the frame's cut writes the same kind of index for the clusters it draws.
+* **Indices of everything else** stay 32 bits: the block of the group and the vertex in it. The pass that makes the frame's cut writes the same kind of index for the clusters it draws. The [models of streamed cells](streaming.md) keep such indices too. When one of them moves in memory, a small compute pass adds the step to each.
 
 Vertex shaders read the vertices from [storage binding 60](binding-budget.md) by `vertex_index`. They no longer have vertex attributes. The software rasterizer reads the same two buffers.
 
@@ -22,7 +22,7 @@ A page on disk holds the packed bytes as they go to the card, so loading one is 
 
 ## Limits
 
-The vertices of all models are one binding, and so are the triangles. Each may take what the card allows for one storage buffer: 128 MiB on every WebGPU device, more where the browser offers it, and up to 1 GiB for the vertices. The pool of clustered pages shrinks to fit. A scene whose other models don't fit fails to load and says how large they are.
+The vertices of all models are one binding, and so are the triangles. Each may take what the card allows for one storage buffer: 128 MiB on every WebGPU device, more where the browser offers it, and up to 1 GiB for the vertices. The pool of clustered pages and of the models that streamed cells place shrinks to fit. A scene whose other models don't fit fails to load and says how large they are.
 
 ## Measured
 

@@ -1492,8 +1492,13 @@ impl DesktopSwapPlan {
             }
         }
 
-        let foundation_changed = current.sha256("scenery/foundation.mesh")
-            != next.sha256("scenery/foundation.mesh");
+        // The foundation, and the pages that a model or its details have of their own.
+        let geometry_changed = current
+            .files()
+            .keys()
+            .chain(next.files().keys())
+            .filter(|k| k.starts_with("scenery/") && k.ends_with(".mesh"))
+            .any(|k| current.sha256(k) != next.sha256(k));
         let scenery_changed = current.sha256("scenery.json") != next.sha256("scenery.json");
         let sky_changed = current.sha256("world.sky") != next.sha256("world.sky");
         let any_material_changed = virtual_pages_changed
@@ -1508,7 +1513,7 @@ impl DesktopSwapPlan {
             steps.push(DesktopSwapStep::SceneSwap {
                 pose_mode: options.pose_mode.clone(),
             });
-        } else if foundation_changed {
+        } else if geometry_changed {
             steps.push(DesktopSwapStep::ModelSwap {
                 keep_collider: options.keep_collider,
             });
@@ -2472,11 +2477,28 @@ impl Runtime {
             levels.ask_again();
         }
         self.held.insert(0);
+        self.cell_models()?;
         self.must_refresh = true;
         self.launch.end("scene", render::timestamp());
         if self.reopening.take().is_some() {
             self.reopened.get_or_insert(Ok(()));
         }
+        Ok(())
+    }
+    /// Load the models of the cells around the player, which belong to a new renderer's first
+    /// picture. Later ones arrive while their cells still show their form from afar.
+    fn cell_models(&mut self) -> Res<()> {
+        let Some(View::Spatial(r)) = &mut self.view else { return Ok(()) };
+        let mut lost = vec![];
+        for id in r.cell_pages(&self.game)? {
+            let Some(name) = page_file(&self.scenery, &self.level_prefix, id) else { continue };
+            self.held.insert(id);
+            if let Err(e) = self.bundle.read(&name).and_then(|bytes| r.page(id, &bytes)) {
+                self.failed.insert(id.into());
+                lost.push(e);
+            }
+        }
+        lost.into_iter().for_each(|e| self.notice("Detail unavailable. Keeping distant scenery.", e));
         Ok(())
     }
     /// Whether the device still opens or the pipelines still compile, so that
@@ -3914,6 +3936,7 @@ impl Runtime {
             self.held.insert(id);
         }
         self.failed.clear();
+        self.cell_models()?;
         self.queue_materials(Some(resident));
         self.must_refresh = true;
         Ok(json!({
@@ -3997,6 +4020,7 @@ impl Runtime {
         self.held.clear();
         self.held.insert(0);
         self.failed.clear();
+        self.cell_models()?;
         let cameras = lenses(&self.source["scene"]["entities"])
             .into_iter()
             .map(|(id, mut lens)| {
@@ -4604,6 +4628,27 @@ mod tests {
         assert!(rb_plan.virtual_pages_changed);
         assert_eq!(rb_plan.virtual_page_count, 0);
         assert_eq!(rb_plan.steps, vec![DesktopSwapStep::MaterialSwap]);
+
+        // A model with a page of its own can change without the foundation.
+        let paged = |name: &str, build: &str, mesh: &[u8]| {
+            write_bundle(
+                name,
+                build,
+                Some("spatial"),
+                &[
+                    ("world.json", world_v1.as_bytes()),
+                    ("orders.psbc", b"code-v1"),
+                    ("scenery.json", mesh),
+                    ("scenery/foundation.mesh", b"mesh-v1"),
+                    ("scenery/oak.mesh", mesh),
+                    ("interface.pui", b"ui-v1"),
+                ],
+            )
+        };
+        let ((oak1, p1), (oak2, p2)) = (paged("plan-oak-1", "b8", b"oak-v1"), paged("plan-oak-2", "b9", b"oak-v2"));
+        let oak = DesktopSwapPlan::between(&p1, &p2, &LiveSwapOptions::default());
+        assert_eq!(oak.steps, vec![DesktopSwapStep::ModelSwap { keep_collider: false }]);
+        drop((oak1, oak2));
 
         // 3. Combined scene + program + UI + param change plans all four without restart.
         let (d3, b3) = write_bundle(

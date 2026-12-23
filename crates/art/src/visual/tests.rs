@@ -1,4 +1,5 @@
 use super::*;
+use cook::FIRST_DETAIL;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use world::Visual;
@@ -222,6 +223,32 @@ fn duplicate_models_keep_one_geometry_and_stable_preorder_slots() {
     assert_eq!(catalog.slots, [0, 1, 0, 2]);
     assert!(pages.is_empty());
     catalog.validate(&g).unwrap();
+
+    // What only cells place gets a page of its own, once it is worth a request.
+    // A model that the scene shows as well stays in the foundation.
+    let mut q = p.clone();
+    q.scene.entities.extend(serde_json::from_value::<Vec<world::Entity>>(json!([
+        {"id":"again","name":"C","components":{"Visual":{"kind":"sphere"}}},
+        {"id":"near","name":"D","components":{"Visual":{"parts":[{"kind":"sphere","segments":48},{"kind":"box","size":[1,2,1]}]}}}
+    ])).unwrap());
+    let (mut paged, mut foundation) = (Catalog::default(), Stream::default());
+    let mut pages = compile_with(&q, &BTreeMap::new(), BTreeMap::new(), &mut paged, &mut foundation, p.scene.entities.len(), &crate::work::Bare).unwrap();
+    let own = paged.models.iter().filter_map(|m| m.page).collect::<Vec<_>>();
+    assert_eq!((own.as_slice(), pages.keys().copied().collect::<Vec<_>>()), (&[FIRST_DETAIL][..], vec![FIRST_DETAIL]));
+    let slot = paged.models.iter().position(|m| m.page.is_some()).unwrap();
+    assert_eq!(paged.slots, [0, 1, 0, 2, 0, slot as u32, 1]);
+    paged.validate(&foundation).unwrap();
+    let page = pages.get_mut(&FIRST_DETAIL).unwrap();
+    paged.models[slot].validate_page(page, false).unwrap();
+    // The page holds what the foundation of a scene without cells would.
+    let (mut whole, mut all) = (Catalog::default(), Stream::default());
+    assert!(compile(&q, &BTreeMap::new(), BTreeMap::new(), &mut whole, &mut all).unwrap().is_empty());
+    let piece = &whole.models[slot].pieces[0];
+    let shared = &all.indices[piece.first as usize..][..page.indices.len()];
+    assert!(page.indices.iter().map(|i| i + whole.models[slot].vertex_base).eq(shared.iter().copied()));
+    assert_eq!(all.vertices.len(), foundation.vertices.len() + page.vertices.len());
+    page.indices.pop();
+    assert!(paged.models[slot].validate_page(page, false).is_err());
 
     // Trailing slots become models that streamed cells share. Copies count
     // against the same limits, and posed ones give way until they fit.

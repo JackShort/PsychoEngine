@@ -87,6 +87,7 @@ async function capture(){
     await Promise.all(meta.pages.slice(1).map(p=>load(p.id)))
     if(tick>0)g.advance(tick)
     const start=g.digest()
+    await settlePages(first=>draw({...config,debug:0,cut:first}))
     const tiles=await settleTiles(first=>draw({...config,debug:0,cut:first}))
     const intervals=await draw({...config,cut:true,clearGi:!!tiles},warmup)
     const frame=JSON.parse(r.report())

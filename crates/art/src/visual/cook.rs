@@ -5,6 +5,9 @@ use world::{Project, Visual};
 /// Visual detail pages use IDs outside the visibility shader's 32-bit request
 /// mask. They have independent request state and use the same verified stream.
 pub const FIRST_DETAIL: u32 = 32;
+/// The least geometry, in bytes, for which a model that only cells place gets
+/// a page of its own. A smaller one costs a request and saves nothing.
+const OWN_PAGE: usize = 16 << 10;
 struct Cook<'a> {
     project: &'a Project,
     clusters: crate::refinement::Models,
@@ -21,6 +24,9 @@ struct Cook<'a> {
     max_clustered_vertices: usize,
     max_clustered_indices: usize,
     deltas: usize,
+    /// Pages that load and leave with the cells that place their models.
+    /// They don't count as resident geometry.
+    cell_pages: BTreeSet<u32>,
 }
 /// Check a model and give it its identity, which excludes atlas slots and
 /// boxes, and boxes if it takes any. Returns the identity of its rig.
@@ -38,7 +44,9 @@ fn identify(data: &mut Imported, (mesh_id, rig_id): (String, String), native: bo
     Ok(rig_id)
 }
 impl Cook<'_> {
-    fn part(&mut self, v: &Visual) -> Result<(), String> {
+    /// `cell` tells that only the cells of a streamed world place this part,
+    /// unless the scene itself has placed the same model before.
+    fn part(&mut self, v: &Visual, cell: bool) -> Result<(), String> {
         if v.kind != "group" {
             let key = v.geometry_key();
             let slot = if let Some(&slot) = self.known.get(&key) {
@@ -69,6 +77,7 @@ impl Cook<'_> {
                         clips::Precision::read(&asset.settings).and_then(|p| data.pack_clips(&p)).map_err(fault)?;
                     }
                 }
+                let mut clustered = false;
                 if let Some(name) = &v.asset {
                     let slot = self.catalog.models.len() as u32;
                     let page_start = FIRST_DETAIL + self.details.len() as u32;
@@ -87,7 +96,8 @@ impl Cook<'_> {
                         &mut self.catalog.hierarchy,
                         &mut self.details,
                     )?;
-                    if reason == "clustered" {
+                    clustered = reason == "clustered";
+                    if clustered {
                         let page_end = FIRST_DETAIL + self.details.len() as u32;
                         for page_id in page_start..page_end {
                             if let Some(page) = self.details.get(&page_id) {
@@ -101,8 +111,19 @@ impl Cook<'_> {
                         self.catalog.conventional.insert(slot, reason.into());
                     }
                 }
-                self.vertices += data.stream.vertices.len() + data.detail.vertices.len();
-                self.indices += data.stream.indices.len() + data.detail.indices.len();
+                // Clusters already come and go page by page. Blend shapes
+                // address their vertices in a buffer that never changes.
+                let bytes = std::mem::size_of_val(&data.stream.vertices[..]) + std::mem::size_of_val(&data.stream.indices[..]);
+                let own = cell
+                    && !clustered
+                    && bytes >= OWN_PAGE
+                    && data.stream.deltas.is_empty()
+                    && data.detail.deltas.is_empty()
+                    && self.details.len() + 2 <= crate::refinement::Limits::for_native(native).detail_pages;
+                if !own {
+                    self.vertices += data.stream.vertices.len() + data.detail.vertices.len();
+                    self.indices += data.stream.indices.len() + data.detail.indices.len();
+                }
                 self.deltas += data.stream.deltas.len() + data.detail.deltas.len();
                 let geom = self.project.budgets().geometry;
                 let resident_v = self.vertices.saturating_add(self.max_clustered_vertices);
@@ -119,16 +140,19 @@ impl Cook<'_> {
                 {
                     return Err("visual geometry or animation budget exceeded".into());
                 }
-                data.model.vertex_base = self.base.vertices.len() as u32;
+                data.model.vertex_base = if own { 0 } else { self.base.vertices.len() as u32 };
                 data.model.vertex_count = data.stream.vertices.len() as u32;
                 data.model.detail_vertex_count = data.detail.vertices.len() as u32;
                 if let Some(detail) = &mut data.model.detail {
                     detail.page = FIRST_DETAIL + self.details.len() as u32;
                     self.details.insert(detail.page, data.detail);
+                    if own {
+                        self.cell_pages.insert(detail.page);
+                    }
                 }
                 let start = self.base.vertices.len() as u32;
                 let key_base = self.base.keys.len() as u32;
-                for p in &mut data.model.pieces {
+                for p in data.model.pieces.iter_mut().filter(|_| !own) {
                     p.first += self.base.indices.len() as u32;
                     if let Some(span) = &mut p.morph {
                         span.vertex += start;
@@ -147,12 +171,18 @@ impl Cook<'_> {
                 for span in data.model.rig.packed.iter_mut().filter(|s| s[1] > 0) {
                     span[0] += self.base.packed.len() as u32;
                 }
+                self.base.keys.append(&mut data.stream.keys);
+                self.base.packed.append(&mut data.stream.packed);
+                if own {
+                    let page = FIRST_DETAIL + self.details.len() as u32;
+                    data.model.page = Some(page);
+                    self.cell_pages.insert(page);
+                    self.details.insert(page, std::mem::take(&mut data.stream));
+                }
                 self.base
                     .indices
                     .extend(data.stream.indices.into_iter().map(|i| start + i));
                 self.base.vertices.extend(data.stream.vertices);
-                self.base.keys.extend(data.stream.keys);
-                self.base.packed.extend(data.stream.packed);
                 self.base.deltas.extend(data.stream.deltas);
                 let slot = self.catalog.models.len() as u32;
                 self.catalog.models.push(data.model);
@@ -177,7 +207,7 @@ impl Cook<'_> {
             }
         }
         for child in &v.parts {
-            self.part(child)?;
+            self.part(child, cell)?;
         }
         Ok(())
     }
@@ -190,15 +220,18 @@ pub fn compile(
     catalog: &mut Catalog,
     base: &mut Stream,
 ) -> Result<BTreeMap<u32, Stream>, String> {
-    compile_with(project, prototypes, models, catalog, base, &crate::work::Bare)
+    compile_with(project, prototypes, models, catalog, base, usize::MAX, &crate::work::Bare)
 }
 /// Like [`compile`], with the forests of models from the shelf where it has them.
+/// The entities of `project` from `placed` on stand for models that streamed
+/// cells place. What only they use gets pages that need not all be loaded.
 pub fn compile_with(
     project: &Project,
     prototypes: &BTreeMap<String, Mesh>,
     mut models: BTreeMap<String, Imported>,
     catalog: &mut Catalog,
     base: &mut Stream,
+    placed: usize,
     shelf: &dyn crate::work::Shelf,
 ) -> Result<BTreeMap<u32, Stream>, String> {
     let native = project.budgets().target != world::BudgetTarget::Web;
@@ -225,11 +258,12 @@ pub fn compile_with(
         max_clustered_vertices: 0,
         max_clustered_indices: 0,
         deltas: 0,
+        cell_pages: BTreeSet::new(),
     };
-    for e in &project.scene.entities {
+    for (i, e) in project.scene.entities.iter().enumerate() {
         if let Some(v) = &e.components.visual {
             v.validate(project)
-                .and_then(|_| c.part(v))
+                .and_then(|_| c.part(v, i >= placed))
                 .map_err(|err| format!("{} Visual: {err}", e.id))?;
         }
     }
@@ -237,28 +271,25 @@ pub fn compile_with(
     c.catalog.validate_for(c.base, native)?;
     let geom = project.budgets().geometry;
     let page_limit = crate::refinement::Limits::for_native(native).detail_pages;
-    let clustered_pages: BTreeSet<u32> = c
-        .catalog
-        .hierarchy
-        .iter()
-        .flat_map(|g| g.nodes.iter().map(|n| n.geometry[0]))
-        .filter(|&page| page != 0)
-        .collect();
+    // Clusters and the models of cells come and go, so any one of their pages
+    // has to fit beside the geometry that stays.
+    let mut pooled = c.cell_pages.clone();
+    pooled.extend(c.catalog.hierarchy.iter().flat_map(|g| g.nodes.iter().map(|n| n.geometry[0])).filter(|&page| page != 0));
     let mut fixed_v = c.base.vertices.len();
     let mut fixed_i = c.base.indices.len();
-    let mut max_clustered_v = 0usize;
-    let mut max_clustered_i = 0usize;
+    let mut largest_v = 0usize;
+    let mut largest_i = 0usize;
     for (page_id, stream) in &c.details {
-        if clustered_pages.contains(page_id) {
-            max_clustered_v = max_clustered_v.max(stream.vertices.len());
-            max_clustered_i = max_clustered_i.max(stream.indices.len());
+        if pooled.contains(page_id) {
+            largest_v = largest_v.max(stream.vertices.len());
+            largest_i = largest_i.max(stream.indices.len());
         } else {
             fixed_v = fixed_v.saturating_add(stream.vertices.len());
             fixed_i = fixed_i.saturating_add(stream.indices.len());
         }
     }
-    let resident_v = fixed_v.saturating_add(max_clustered_v);
-    let resident_i = fixed_i.saturating_add(max_clustered_i);
+    let resident_v = fixed_v.saturating_add(largest_v);
+    let resident_i = fixed_i.saturating_add(largest_i);
     if c.details.len() > page_limit || resident_v > geom.vertices || resident_i > geom.indices {
         return Err(format!(
             "visual geometry or page budget exceeded: {} pages (limit {page_limit}), resident floor {resident_v} vertices (limit {}), {resident_i} indices (limit {})",

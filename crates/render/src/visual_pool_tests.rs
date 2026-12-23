@@ -36,6 +36,15 @@ fn starts([blocks, words]: [u32; 2]) -> Vec<u32> {
     (0..words.div_ceil(pack::RUN as u32 + 1)).map(|k| k * 7 % blocks).collect()
 }
 
+/// A model of a streamed cell among the pages. Its indices name their blocks themselves.
+fn plain(page: u32) -> bool {
+    page % 5 == 2
+}
+/// The words of such a page whose vertices start at block `first`.
+fn plain_words([blocks, words]: [u32; 2], first: u32) -> Vec<u32> {
+    (0..words).map(|k| (first + k % blocks) << pack::LOCAL_BITS | k & (pack::GROUP as u32 - 1)).collect()
+}
+
 struct Rig {
     d: Device,
     q: Queue,
@@ -57,7 +66,9 @@ impl Rig {
         let indices = empty(&d, "i", usage | B::INDEX, (FIXED[1] + i as usize) * 4);
         q.write_buffer(&vertices, 0, bytemuck::cast_slice(&vec![9u32; FIXED[0] * WORDS]));
         q.write_buffer(&indices, 0, bytemuck::cast_slice(&vec![5u32; FIXED[1]]));
-        Some(Self { d, q, vertices, indices, relocation: None, making: None, r, starts: BTreeMap::new(), pages })
+        let largest = pages.iter().fold([0; 2], |a, p| [a[0].max(p.0), a[1].max(p.1)]);
+        let relocation = Some(Relocation::new(&d, largest, true));
+        Some(Self { d, q, vertices, indices, relocation, making: None, r, starts: BTreeMap::new(), pages })
     }
     /// Load a page as `Visuals::install` does. Every block and triangle names
     /// its page and place, after the blocks that the triangles start from.
@@ -67,12 +78,17 @@ impl Rig {
         assert!(room.moves.is_empty());
         let first = FIXED[0] as u32 + room.vertex;
         let vertices = (0..v).flat_map(|k| [page << 16 | k; WORDS]).collect::<Vec<_>>();
-        let starts = starts([v, i]);
-        let mut words = pack::run_heads(&starts, first);
-        words.extend((words.len() as u32..i).map(|k| page << 16 | k));
+        let words = if plain(page) {
+            plain_words([v, i], first)
+        } else {
+            let starts = starts([v, i]);
+            let mut words = pack::run_heads(&starts, first);
+            words.extend((words.len() as u32..i).map(|k| page << 16 | k));
+            self.starts.insert(page, starts);
+            words
+        };
         self.q.write_buffer(&self.vertices, u64::from(first) * WORDS as u64 * 4, bytemuck::cast_slice(&vertices));
         self.q.write_buffer(&self.indices, (FIXED[1] as u64 + u64::from(room.index)) * 4, bytemuck::cast_slice(&words));
-        self.starts.insert(page, starts);
         true
     }
     /// One step. New buffers are waited for, so it is still only when
@@ -103,6 +119,10 @@ impl Rig {
             let first = FIXED[0] + e.vertex[0] as usize;
             assert!((0..v).all(|k| vertices[(first + k as usize) * WORDS..][..WORDS] == [page << 16 | k; WORDS]), "page {page}");
             let words = &indices[FIXED[1] + e.index[0] as usize..][..i as usize];
+            if plain(page) {
+                assert_eq!(words, plain_words([v, i], first as u32), "page {page}");
+                continue;
+            }
             let heads = starts([v, i]);
             let (at, triangles) = words.split_at(heads.len());
             assert_eq!(at, pack::run_heads(&heads, first as u32), "page {page}");
@@ -218,6 +238,6 @@ fn one_step_can_move_every_page() {
     let held = rig.r.resident().fold([0, 0], |n, (_, e)| [n[0] + e.vertex[1], n[1] + e.index[1]]);
     let moves = rig.r.gather(v - held[0], i - held[1]);
     assert!(moves.len() > 80, "{}", moves.len());
-    Relocation::new(&rig.d, [30, 1200]).apply(&rig.d, &rig.q, &rig.vertices, &rig.indices, FIXED, &moves, &rig.starts);
+    rig.relocation.as_ref().unwrap().apply(&rig.d, &rig.q, &rig.vertices, &rig.indices, FIXED, &moves, &rig.starts);
     rig.check();
 }

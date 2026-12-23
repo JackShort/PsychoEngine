@@ -13,7 +13,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ## Suggested order
 
 1. The [smaller character items](#smaller-character-items).
-2. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+2. The rest in any order. ER-51 only matters for a map with far more distinct content than today's.
 3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
@@ -108,20 +108,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - `main.wgsl` is read by several programs, so both variants need the shader tests.
 
 **Check.** Two regions of 150 different materials each, fewer than 200 visible at once: walk, sprint, teleport and turn between them in both players under two memory budgets, with a second view, rain and decals. No wrong or missing texture, a flat layer count, an unchanged replay digest, and a level of 248 or fewer that looks and costs the same as before. Then a view that needs all 300.
-
-### ER-58 · Geometry of streamed cells still loads with the map
-
-*Large, optional.* *Owner of the first step: Claude (Windows), in progress.* Models that only cells place now draw with their own materials, and any number of placements share one copy. That copy is still in the first download and stays resident, so many different models on one map count in full. The game's 7.5 million vertices only drop with this step. Its trees haven't been moved into cells and measured yet, which is worth doing first.
-
-**Measured on 23 December** with a generated world of 60 models of 40,000 triangles, 10 of them near the start: the largest cost isn't the geometry (6.5 MB of the download, 14.6 MiB on the card) but the cluster tables: 111 MiB on High, measured in the desktop player on Vulkan and Direct3D 12. They were reserved for every copy that could be live, of every model in the world, and split evenly, so by calculation some near models kept clusters for only 9 of 25 copies. *That step is done:* the [tables follow the live cells](clustered-geometry.md#copies-in-live-cells) and take 39 MiB in the same walk, also with existing exports. Loading the models of a cell on demand is a change of its own. *Owner: Claude (gaps-work), written and being tested.* Each larger model that only cells place gets a file and shares the pool of the detail pages, with a time limit for the stand-in. It changes `visual.rs`, `visual_cells.rs`, `far_field.rs` and `far_stands.rs`, adds `visual_pages.rs` and leaves the cluster tables as they are.
-
-What a solution needs, read from the code and not tried:
-
-1. **Cook.** A page per model that only cells place, with the bounds and ranges that the player computes at load today. Live replacement must leave those pages out of its signature.
-2. **Pool.** Detail pages load per model but are never evicted. The pool in `residency.rs` evicts and moves pages, so prototypes need that one or a second one, and piece offsets must be read each frame.
-3. **Readiness.** Keep the stand-in box until the page is in. The handover starts when the cell is live and the page is installed, whichever is later. Only drawing may wait, never the simulation.
-4. **Requests.** Want the models of live cells plus a margin, and hold a model for a while before it leaves.
-5. **Budget.** `game.budgets.geometry` would then mean the pool and not the sum of all models.
 
 ### Smaller streaming items
 

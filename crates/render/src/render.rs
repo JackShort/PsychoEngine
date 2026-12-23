@@ -1262,7 +1262,7 @@ fn a_later_level_keeps_its_page_pool_inside_the_first_levels_limits() {
         for tier in [Tier::Mobile, Tier::Compact, Tier::Standard, Tier::High, Tier::Ultra] {
                         for later in &scenes {
                 let largest = later[0].0 as usize * stride + later[0].1 as usize * 4;
-                let budget = crate::visual::fit_residency_budget(tier.geometry_budget(), [0; 2], later, limits.max_storage_buffer_binding_size as usize);
+                let budget = crate::visual::fit_residency_budget(tier.geometry_budget(), [0; 2], later, [limits.max_storage_buffer_binding_size as usize; 2]);
                 let pool = crate::residency::Residency::new(budget, stride, later);
                 let (vertices, indices) = pool.pool();
                 assert!(vertices as u64 * stride as u64 <= limits.max_storage_buffer_binding_size, "{tier:?} {vertices}");
@@ -2216,7 +2216,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let beyond=self.far_models(game,&sights,alpha,!camera.live);
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
-          v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
+          v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,self.cells.awaited_pages(),game.run.state.tick,!camera.live).map_err(err)?;
       }
       if let Some(v)=&mut r.world.visuals{
           v.watch_breaks(|id|game.run.state.broken(id));

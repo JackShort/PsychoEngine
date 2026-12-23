@@ -18,7 +18,7 @@ impl Visuals {
     /// One frame's step toward the budget. True when the model buffers were
     /// replaced and their bindings must be made again.
     pub fn fit_pool(&mut self, q: &Queue) -> bool {
-        let (Some(r), Some(cuts)) = (&mut self.residency, &mut self.cuts) else { return false };
+        let Some(r) = &mut self.residency else { return false };
         let limits = self.device.limits();
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
         let most = [(storage / BLOCK).min(pack::MOST_BLOCKS) - self.fixed[0], storage / 4 - self.fixed[1]].map(|n| n.min(u32::MAX as usize) as u32);
@@ -36,12 +36,14 @@ impl Visuals {
         match store.step(q, r, most) {
             Step::Still => false,
             Step::Moved(moves) => {
-                Relocation::publish(q, cuts, self.fixed, &moves, &self.starts);
+                self.moved(q, &moves);
                 false
             }
             Step::Replaced => {
                 self.bytes = self.bytes + (self.vertices.size() + self.indices.size()) as usize - held;
-                cuts.unbind();
+                if let Some(c) = &mut self.cuts {
+                    c.unbind();
+                }
                 true
             }
         }
@@ -94,7 +96,7 @@ impl Store<'_> {
         match r.fit(most) {
             Fit::Settled | Fit::Crowded => Step::Still,
             Fit::Slide(moves) => {
-                self.relocation.get_or_insert_with(|| Relocation::new(self.device, self.largest))
+                self.relocation.get_or_insert_with(|| Relocation::new(self.device, self.largest, false))
                     .apply(self.device, q, self.vertices, self.indices, self.fixed, &moves, self.starts);
                 Step::Moved(moves)
             }

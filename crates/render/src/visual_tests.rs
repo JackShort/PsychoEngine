@@ -216,7 +216,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let live = run.active_level().unwrap().stream.as_ref().unwrap();
         let shifted = live.rebases != rebases;
         rebases = live.rebases;
-        planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        planner.sync_cells(&shell, &manifest, &region, live, &[], &[], run.state.tick, false).unwrap();
         planner.set_origin(run.frame_shift().into());
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
@@ -254,7 +254,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     planner.cells.limit_pieces(1 << 20);
     let region = run.stream_region().unwrap();
     let live = run.active_level().unwrap().stream.as_ref().unwrap();
-    planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, &[], &[], run.state.tick, false).unwrap();
     let report = planner.cells.report(planner.roots.len());
     assert!(report["standIns"].as_u64().unwrap() > 0 && report["placements"].as_u64().unwrap() > 0, "{report}");
     let drawn = |id: &str| planner.cells.draws(id, "box", None);
@@ -268,10 +268,10 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     let (whole, far) = (room(&planner), [live.origin[0] - 9, 0, 3]);
     let there = w.glimpse(far).unwrap();
     let tree = *there.trees.iter().find(|t| there.entities[t.0].id.starts_with("crate.")).unwrap();
-    planner.sync_cells(&shell, &manifest, &region, live, &[(there.clone(), tree)], run.state.tick).unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, &[(there.clone(), tree)], &[], run.state.tick, false).unwrap();
     let id = &there.entities[tree.0].id;
     assert!(planner.cells.beyond(far, tree.0) && planner.roots.iter().any(|r| r.id == *id));
-    planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, &[], &[], run.state.tick, false).unwrap();
     assert!(!planner.cells.beyond(far, tree.0) && planner.roots.iter().all(|r| r.id != *id));
     let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
     assert_eq!(room(&planner) + parts - 1, whole);
@@ -292,7 +292,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         planner.cells.rows = Ledger::new(&groups, (0..groups.len()).collect(), &Jobs::default());
         let limits = Limits { placed_nodes: nodes, ..Limits::PORTABLE };
         planner.cells.rows.open(Room::default(), (limits, 1 << 30, 1 << 20));
-        planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        planner.sync_cells(&shell, &manifest, &region, live, &[], &[], run.state.tick, false).unwrap();
         for focus in [vec3(60., 0., 0.), vec3(-60., 0., 0.)] {
             planner.focus = focus;
             // As when a border was crossed.
@@ -325,6 +325,85 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         roots.into_iter().for_each(|r| planner.cells.release(&manifest.visuals, r));
         assert_eq!(planner.cells.rows.held().whole, 0);
     }
+
+    // Models with pages of their own: a cell keeps its distant form until all
+    // of them are in, and hands over from that tick on.
+    let slots = manifest.visuals.cells.values().map(|c| c.slot as usize).collect::<Vec<_>>();
+    for &slot in &slots {
+        let model = &mut manifest.visuals.models[slot];
+        model.page = Some(40 + slot as u32);
+        model.pieces[0].first = 0;
+        model.vertex_count = 3;
+    }
+    let mut page = Stream::default();
+    triangle(&mut Manifest::default(), &mut page, "box");
+    // Only the shared sign is left in the foundation.
+    let mut stream = Stream { vertices: page.vertices.clone(), indices: page.indices.clone(), ..Default::default() };
+    manifest.visuals.models.last_mut().unwrap().pieces[0].first = 0;
+    let pages = slots.iter().map(|s| 40 + *s as u32).collect::<Vec<_>>();
+    // One cell needs every model. Its neighbours without a cart need fewer.
+    let holds = |cell, kind: &str| w.content(cell).unwrap().entities.iter().any(|e| e.id.starts_with(kind));
+    let first = live.cells.iter().find(|r| holds(r.cell, "crate.") && holds(r.cell, "cart.")).unwrap().clone();
+    let tick = live.cells.iter().map(|r| r.since).max().unwrap() + 1;
+    let mut new = || {
+        let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+        planner.cells.limit_pieces(1 << 20);
+        planner
+    };
+    let mut planner = new();
+    let sync = |planner: &mut Planner, tick: u32, whole: bool| {
+        planner.sync_cells(&shell, &manifest, &region, live, &[], &[], tick, whole).unwrap();
+        (planner.roots.len() - 1, planner.cells.since(first.cell, first.since))
+    };
+    assert_eq!(sync(&mut planner, tick, false), (0, None));
+    let [now, later] = planner.pages.missing();
+    assert!(!now.is_empty() && now.iter().all(|p| pages.contains(p)) && later.is_empty(), "{now:?} {later:?}");
+    for (n, &page_id) in now.iter().enumerate() {
+        assert_eq!(sync(&mut planner, tick + 1, false).1, None, "before page {n}");
+        assert!(w.content(first.cell).unwrap().entities.iter().all(|e| planner.roots.iter().all(|r| r.id != e.id)));
+        planner.place_page(&manifest.visuals, page_id, &page, 300 + 3 * n as u32);
+    }
+    let (placed, since) = sync(&mut planner, tick + 2, false);
+    assert!(placed > 0 && since == Some(tick + 2), "{placed} {since:?}");
+    assert_eq!(sync(&mut planner, tick + 9, false), (placed, since));
+    // It draws them from where their pages lie.
+    let poses = &run.state.play.as_ref().unwrap().poses;
+    planner.extract(&manifest.visuals, &view, 0., true, false, 4096, None, |id| poses.get(id).cloned());
+    let firsts = planner.opaque.draws.iter().map(|d| d.indices.start).collect::<std::collections::BTreeSet<_>>();
+    assert!((0..now.len()).all(|n| firsts.contains(&(300 + 3 * n as u32))), "{firsts:?}");
+    // A film shows the cell as if the pages had always been there.
+    let mut planner = new();
+    assert_eq!(sync(&mut planner, tick, true), (0, None));
+    now.iter().for_each(|&p| planner.place_page(&manifest.visuals, p, &page, 300));
+    assert_eq!(sync(&mut planner, tick, true), (placed, Some(first.since)));
+    // A page that never comes leaves its own models to the boxes.
+    let mut planner = new();
+    sync(&mut planner, tick, false);
+    now[1..].iter().for_each(|&p| planner.place_page(&manifest.visuals, p, &page, 300));
+    assert_eq!(sync(&mut planner, tick + 1, false).1, None);
+    let (some, since) = sync(&mut planner, tick + cells::PATIENCE, false);
+    assert!(some < placed && since == Some(tick + cells::PATIENCE), "{some} {placed} {since:?}");
+    assert!(planner.cells.report(planner.roots.len())["standIns"].as_u64().unwrap() > 0);
+    // Whether a model is a thin pane of glass shows once its page is in.
+    let mut pane = Stream::default();
+    for (axis, side) in (0..3).flat_map(|axis| [(axis, -1f32), (axis, 1.)]) {
+        let [mut normal, mut across, mut up] = [Vec3::ZERO; 3];
+        (normal[axis], across[(axis + 1) % 3], up[(axis + 2) % 3]) = (side, side, 1.);
+        let at = pane.vertices.len() as u32;
+        pane.vertices.extend([(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(a, b)| {
+            ModelVertex::new((normal + across * a + up * b) * vec3(0.9, 0.7, 0.01), normal, Vec2::ZERO)
+        }));
+        pane.indices.extend([0, 1, 2, 0, 2, 3].map(|i| at + i));
+    }
+    let glass = json!({"family": "glass", "roughness": 0.05});
+    let model = &mut manifest.visuals.models[slots[0]];
+    model.pieces[0] = Piece::measure(&pane, 0).unwrap();
+    model.pieces[0].material.shading = Some(serde_json::from_value(glass).unwrap());
+    let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+    assert!(planner.models[slots[0]].volume[0].panes.is_none());
+    planner.place_page(&manifest.visuals, pages[0], &pane, 300);
+    let found = planner.models[slots[0]].volume[0].panes.as_ref().unwrap().at(&Mat4::IDENTITY).unwrap();
+    assert!(found.axis == 2 && (found.depth - 0.02).abs() < 1e-4, "{found:?}");
 
     // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
     drop(region);
