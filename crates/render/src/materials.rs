@@ -281,6 +281,14 @@ impl Materials{
         self.count_bytes();
         out
     }
+    /// Start the tile cache over, as empty as after a load. True when the
+    /// bindings must follow.
+    pub fn empty_tiles(&mut self,d:&w::Device,layers:&[Layer])->Result<bool,String>{
+        if !self.tiles.active(){return Ok(false)}
+        self.tiles=self.tiles.afresh(d,layers)?;
+        self.count_bytes();
+        Ok(true)
+    }
     /// Once a frame: take the newest tile feedback and upload what has
     /// arrived. True when the tile cache was just allocated.
     pub fn virtual_frame(&mut self,d:&w::Device,q:&w::Queue)->bool{

@@ -188,7 +188,7 @@ A film finds the tiles of each exposure first. The worker draws every shutter sa
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.
 * Feedback runs three frames behind and covers the screen in four, so new tiles appear over a few frames. The fallback is always a coarser tile or the array.
 * Decoding is the slowest step: about 1.6 ms per tile for BC7 in WebAssembly on this Mac. Phones were not measured.
-* A clip's frames after the first are drawn once each and take tiles as the player does, so a new surface sharpens over a few frames. A clip of a diagnostic `pass` keeps the tiles of its first frame, because only beauty draws ask for more.
+* A clip's frames after the first are drawn once each and take tiles as the player does, so a new surface sharpens over a few frames. Every clip starts with an empty cache and loads only what its first view needs, so its frames don't depend on what the preview worker showed before. A clip of a diagnostic `pass` keeps the tiles of its first frame, because only beauty draws ask for more.
 * Diagnostic views, including the ID view, sample tiles but write no feedback.
 
 ## Tests

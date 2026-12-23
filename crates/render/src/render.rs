@@ -1656,6 +1656,16 @@ impl Renderer{
       if self.film.is_some()&&self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       self.steady.materials.virtual_requests()
    }
+   /// For a picture that must not depend on the one before it: forget the
+   /// streamed cells that its first view doesn't ask for. The later frames of
+   /// a `clip` show the tiles that arrived by then, so it starts without any.
+   /// A still waits for all of its tiles and keeps the ones that are here.
+   #[wasm_bindgen(js_name=freshCapture)]
+   pub fn fresh_capture(&mut self,clip:bool)->JsResult<()>{
+      self.cells.narrow();
+      if clip&&self.steady.materials.empty_tiles(&self.device,&self.steady.world.manifest.materials).map_err(err)?{self.tiles_ready()}
+      Ok(())
+   }
    /// Block format code the decoder must prepare pages in.
    #[wasm_bindgen(js_name=virtualFormat)]
    pub fn virtual_format(&self)->u32{art::material::tiled::format_code(self.steady.materials.tiles.format)}

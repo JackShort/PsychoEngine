@@ -885,6 +885,7 @@ impl PreviewSession {
                     t,
                     draw_count,
                     first,
+                    frames > 1,
                     jitter,
                     debug,
                     cancelled,
@@ -1053,6 +1054,15 @@ impl PreviewSession {
                 .is_some_and(|a| held.iter().any(|id| a.loaded_pages.contains(id)))
         {
             plan.tier = ReloadTier::Scene;
+        }
+        // The later frames of a clip draw with the mesh pages that arrived by
+        // then. In a scene larger than its pool these depend on the views
+        // before, so a clip fills the pool afresh, as a new worker does.
+        if req["frames"].as_u64().unwrap_or(1) > 1
+            && matches!(plan.tier, ReloadTier::None | ReloadTier::Game)
+            && self.active.as_ref().is_some_and(|a| a.levels_index.is_none() && more_pages(&a.scenery, &a.loaded_pages))
+        {
+            plan.tier = ReloadTier::Models;
         }
 
         // Apply orthogonal resize for warm tiers 1-5 before any hot reload.
@@ -1779,6 +1789,11 @@ pub(super) fn upload_mesh_pages(
     Ok(())
 }
 
+/// Whether the scene has mesh pages that its pool doesn't hold.
+fn more_pages(scenery: &Value, loaded_pages: &HashSet<u32>) -> bool {
+    scenery["pages"].as_array().is_some_and(|p| loaded_pages.len() < p.len())
+}
+
 /// Give the renderer a page. False when its pool had no room for it.
 fn install_page(renderer: &mut Renderer, id: u32, bytes: &[u8], loaded_pages: &mut HashSet<u32>) -> Res<bool> {
     renderer.page(id, bytes)?;
@@ -2140,6 +2155,7 @@ fn draw_view_with_game(
     tick: u32,
     count: u32,
     first: bool,
+    clip: bool,
     jitter: bool,
     debug: u32,
     cancelled: &AtomicBool,
@@ -2180,6 +2196,9 @@ fn draw_view_with_game(
     };
 
     let mut settled = Settled::default();
+    if first && let Some(r) = view.spatial_mut() {
+        r.fresh_capture(clip)?;
+    }
     // Every frame shows all of a streamed world that its camera can see.
     if let Some(feed) = cells && let Some(r) = view.spatial_mut() {
         let eye = std::array::from_fn(|i| lens["eye"][i].as_f64().unwrap_or(0.) as f32);
@@ -2191,7 +2210,7 @@ fn draw_view_with_game(
     }
 
     // A scene larger than its pool loads what each view needs.
-    let paged = scenery["pages"].as_array().is_some_and(|p| loaded_pages.len() < p.len());
+    let paged = more_pages(scenery, loaded_pages);
     if first && paged && let Some(r) = view.spatial_mut() {
         r.fresh_view();
         let (mut frames_drawn, mut pages, mut quiet, mut scale) = (0u32, 0, 0u32, 1.);
@@ -2297,6 +2316,7 @@ fn draw_view(
     tick: u32,
     count: u32,
     first: bool,
+    clip: bool,
     jitter: bool,
     debug: u32,
     cancelled: &AtomicBool,
@@ -2318,6 +2338,7 @@ fn draw_view(
         tick,
         count,
         first,
+        clip,
         jitter,
         debug,
         cancelled,
@@ -2470,6 +2491,7 @@ fn run_sweep(
                 tick,
                 warmup + 1,
                 true,
+                false,
                 jitter,
                 0,
                 cancelled,

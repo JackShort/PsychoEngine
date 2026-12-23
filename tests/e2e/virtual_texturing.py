@@ -356,6 +356,13 @@ def play_levels(c, state, out, native):
         tiles, = shot["virtualTiles"]
         assert tiles["settled"] and tiles["residentTiles"] > 0 and tiles["missingTiles"] == 0, (backend, tiles)
         print(backend, "capture", json.dumps(tiles), flush=True)
+        # A clip starts with the tiles of its first view alone, whatever its
+        # worker showed before. This view needs few.
+        clip = c("render.capture", build=state["build"], recording=recording, tick=TRAVEL + 10, profile="standard",
+                 resolution=[960, 540], backend=backend, frames=2, fps=30, requestKey="clip-" + backend,
+                 views=[dict(eye=[0, 60, .1], target=[0, 0, 0], fov=50)])
+        few, = clip["virtualTiles"]
+        assert few["settled"] and few["residentTiles"] < tiles["residentTiles"], (backend, tiles, few)
     if native:
         exported = c("export.native", build=state["build"], path="dist/desktop", requestKey="native")
         work = out / "levels-desktop"

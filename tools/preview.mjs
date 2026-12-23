@@ -215,7 +215,7 @@ async function pose({tick,recording}){
   if(g.tick()!==tick)throw Error('Run ended at '+g.tick()+', requested '+tick)
   return g.digest()
 }
-async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measureDraw,debug=0}){
+async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=true,measureDraw,debug=0}){
   await (interfaceMode?interfaceTo(tick):advanceTo(tick))
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
   await showLevel()
@@ -241,6 +241,7 @@ async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measure
     if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
     await previewStep()
   }
+  if(first)r.freshCapture?.(clip)
   // Every frame shows all of a streamed world that its camera can see. A
   // file that can't be used, or a minute of loading, leaves the rest out.
   let cells
@@ -598,7 +599,7 @@ async function capture(q){
   for(const spec of views){
     for(let i=0;i<frames;i++){
       const t=tick+Math.round(i*60/fps)
-      const {lens,tiles,layer,cells}=await page.evaluate(drawView,{spec,tick:t,interfaceMode:q.interface?.mode,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
+      const {lens,tiles,layer,cells}=await page.evaluate(drawView,{spec,tick:t,interfaceMode:q.interface?.mode,count:i===0?warmup+1:1,first:i===0,clip:frames>1,jitter:q.jitter,debug:q.debug||0})
       const image=await page.screenshot({type:'png',timeout:15000})
       if(i===0){images.push(image.toString('base64'));lenses.push(lens);if(tiles)virtualTiles.push(tiles)}
       if(cells&&(i===0||!cells.settled))streamedCells[images.length-1]=cells

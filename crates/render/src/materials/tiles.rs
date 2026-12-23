@@ -635,6 +635,10 @@ impl Tiles {
             state,
         })
     }
+    /// The same cache without its tiles, their use or their feedback.
+    pub fn afresh(&self, d: &w::Device, layers: &[Layer]) -> Result<Self, String> {
+        Self::new(d, layers, self.format, self.budget)
+    }
     /// Whether any layer streams tiles on this profile.
     pub fn active(&self) -> bool {
         self.state.active()

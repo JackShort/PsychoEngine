@@ -84,6 +84,8 @@ pub(crate) struct Field {
     stats: Value,
     /// Farthest drawn distance in metres.
     reach: f32,
+    /// Forget pages and packages near the camera too, once.
+    narrow: bool,
 }
 
 fn hash(v: &impl std::hash::Hash) -> u64 {
@@ -216,6 +218,10 @@ fn grid(
 }
 
 impl Field {
+    /// Keep only what the next `cell_wants` asks for.
+    pub(crate) fn narrow(&mut self) {
+        self.narrow = true;
+    }
     /// Current telemetry snapshot (preserves all legacy keys plus Wave 2B metrics).
     #[allow(dead_code)]
     pub(crate) fn stats(&self) -> &Value {
@@ -1112,11 +1118,12 @@ impl Renderer {
         }
 
         // Forget what is out of reach. Memory stays bounded by the radius.
+        let near = i32::from(!std::mem::take(&mut self.cells.narrow));
         let keep_pages = pages.clone();
         self.cells.pages.retain(|k, _| {
             keep_pages
                 .iter()
-                .any(|p| p.1 == k.1 && (p.0[0] - k.0[0]).abs() <= 1 && (p.0[1] - k.0[1]).abs() <= 1)
+                .any(|p| p.1 == k.1 && (p.0[0] - k.0[0]).abs() <= near && (p.0[1] - k.0[1]).abs() <= near)
         });
         let keep_page_names: BTreeSet<String> = self
             .cells
@@ -1130,7 +1137,7 @@ impl Renderer {
 
         let keep = cells.clone();
         self.cells.packs.retain(|c, _| {
-            keep.contains(c) || (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= 3
+            keep.contains(c) || near > 0 && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= 3
         });
         let live_pack_set: BTreeSet<C3> = self.cells.packs.keys().copied().collect();
         self.cells.asset_cache.retain_cells(&live_pack_set);
