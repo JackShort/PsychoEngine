@@ -110,19 +110,24 @@ impl Renderer {
             project.game.gpu.as_ref(),
         );
 
-        let plan = plan_surface_reconcile(
-            self.program.signals,
-            self.program.visuals.is_some(),
-            self.program.detail,
-            self.program.rtt,
-            self.compact,
-            want_visuals,
-            want_skin,
-            want_tiles,
-            want_detail,
-            want_rtt,
-            graph_shader_changed,
-        );
+        let plan = |want_tiles| {
+            plan_surface_reconcile(
+                self.program.signals,
+                self.program.visuals.is_some(),
+                self.program.detail,
+                self.program.rtt,
+                self.compact,
+                want_visuals,
+                want_skin,
+                want_tiles,
+                want_detail,
+                want_rtt,
+                graph_shader_changed,
+            )
+        };
+        // First tiles alone can wait for a group that compiles behind the game.
+        let without = plan(false);
+        let plan = if self.live() && !without.base_pipelines_rebuilt { without } else { plan(want_tiles) };
 
         if graph_shader_changed {
             self.program.graph = graphics::Modules::new(&self.device, project.game.gpu.as_ref());

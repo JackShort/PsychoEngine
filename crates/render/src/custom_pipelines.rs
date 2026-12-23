@@ -989,7 +989,7 @@ struct ForwardUpgradeTask {
     missing: ForwardNeed,
 }
 
-struct CompileBatchOutput {
+pub(super) struct CompileBatchOutput {
     gbuf_masters: Vec<BuiltGbufMaster>,
     gbuf_upgrades: Vec<([u8; 32], BuiltGbufPipelines)>,
     fwd_masters: Vec<BuiltForwardMaster>,
@@ -1103,7 +1103,7 @@ pub(super) struct CustomPipelineCache {
     last_reconcile_wall_ms: f64,
 }
 
-struct PreparedReconcile {
+pub(super) struct PreparedReconcile {
     env: ForwardEnvKey,
     plan: CustomProjectPlan,
     gbuf_digests: Vec<Option<[u8; 32]>>,
@@ -1122,6 +1122,9 @@ impl PreparedReconcile {
             && self.gbuf_upgrades.is_empty()
             && self.fwd_misses.is_empty()
             && self.fwd_upgrades.is_empty())
+    }
+    pub fn compile(&self, d: &Device) -> CompileBatchOutput {
+        compile_tasks(d, &self.env, &self.gbuf_misses, &self.gbuf_upgrades, &self.fwd_misses, &self.fwd_upgrades)
     }
 }
 
@@ -1308,19 +1311,9 @@ impl CustomPipelineCache {
         }
     }
 
-    fn finish_reconcile(
-        &mut self,
-        prep: PreparedReconcile,
-        out: CompileBatchOutput,
-        wall_ms: f64,
-    ) -> CustomReconcileOutcome {
-        self.env = prep.env;
-        let mask = prep.env.signals_mask();
-        let had_compile = !(out.gbuf_masters.is_empty()
-            && out.gbuf_upgrades.is_empty()
-            && out.fwd_masters.is_empty()
-            && out.fwd_upgrades.is_empty());
-
+    /// Hold compiled Masters for the next reconcile, which then finds them.
+    /// Returns the longest compile time.
+    pub fn keep(&mut self, out: CompileBatchOutput) -> f64 {
         let mut max_master_ms = 0.0_f64;
         for bm in out.gbuf_masters {
             let digest = bm.digest;
@@ -1352,6 +1345,23 @@ impl CustomPipelineCache {
                 *stamp = self.use_clock;
             }
         }
+        max_master_ms
+    }
+
+    fn finish_reconcile(
+        &mut self,
+        prep: PreparedReconcile,
+        out: CompileBatchOutput,
+        wall_ms: f64,
+    ) -> CustomReconcileOutcome {
+        self.env = prep.env;
+        let mask = prep.env.signals_mask();
+        let had_compile = !(out.gbuf_masters.is_empty()
+            && out.gbuf_upgrades.is_empty()
+            && out.fwd_masters.is_empty()
+            && out.fwd_upgrades.is_empty());
+
+        let max_master_ms = self.keep(out);
 
         let effective_wall_ms = if !had_compile {
             0.0
@@ -1599,7 +1609,11 @@ impl CustomPipelineCache {
             self.env = next_env;
             return CustomReconcileOutcome::default();
         }
-        let plan = CustomProjectPlan {
+        self.reconcile_sync(d, graph, next_env, self.active_plan())
+    }
+
+    fn active_plan(&self) -> CustomProjectPlan {
+        CustomProjectPlan {
             masters: self
                 .active
                 .values()
@@ -1612,8 +1626,12 @@ impl CustomPipelineCache {
                     need: m.programs.current_need(),
                 })
                 .collect(),
-        };
-        self.reconcile_sync(d, graph, next_env, plan)
+        }
+    }
+
+    /// What `reconcile_env` would compile for `next_env`, to do ahead of it.
+    pub fn ahead(&self, graph: Option<&world::graphics::Graph>, next_env: ForwardEnvKey) -> Option<PreparedReconcile> {
+        Some(self.prepare_reconcile(graph, next_env, self.active_plan())).filter(PreparedReconcile::has_work)
     }
 
     /// Ensures every pipeline needed by the current frame's actual draws exists

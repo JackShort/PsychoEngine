@@ -45,6 +45,8 @@ from author import Client, root  # noqa: E402
 EDGE = 4096
 # The tick the hall hands over to the vault.
 TRAVEL = 60
+# The longest a running game may stand still while pipelines compile, in ms.
+PAUSE = 5000
 
 
 def chunk(key, raw):
@@ -367,6 +369,8 @@ def play_levels(c, state, out, native):
         vt = after["virtualTexture"]
         assert vt["enabled"] and vt["feedback"] and vt["residentTiles"] > 0, vt
         assert vt["missingTiles"] <= vt["requestedTiles"] // 10, vt
+        pause = max([f["ms"] for f in vault["metrics"]["frameTime"]["long"]], default=0)
+        assert pause < PAUSE, "the game stood still for %d ms at the level change" % pause
         result["desktop"] = dict(hall=before.get("virtualTexture"), vault={k: vt.get(k) for k in (
             "format", "slots", "feedback", "requestedTiles", "residentTiles", "missingTiles", "cacheBytes", "pagesReceived", "uploads")},
             level=vault["hud"]["play"]["level"]["id"], memory=after["memory"], device=after["device"]["name"])
@@ -457,23 +461,21 @@ def live_swap(c, state, out):
 
         def sample(label, build, done, seconds=40):
             deadline = time.monotonic() + seconds
-            stalls = 0
+            pause = 0
             while True:
-                try:
-                    q = c("runtime.query", attachment=read, parts=["renderer", "memory"])
-                except RuntimeError as e:
-                    # A frame may take longer than the host's 6 s observation
-                    # window while new pipelines compile.
-                    assert "runtime_observation" in str(e) and time.monotonic() < deadline, str(e)[:600]
-                    stalls += 1
-                    continue
+                # An answer needs a new frame, so it takes as long as the game
+                # stands still. New pipelines must compile behind it.
+                asked = time.monotonic()
+                q = c("runtime.query", attachment=read, parts=["renderer", "memory"])
+                pause = max(pause, round((time.monotonic() - asked) * 1000))
+                assert pause < PAUSE, "%s: the game stood still for %d ms" % (label, pause)
                 vt = q["renderer"].get("virtualTexture") or {}
                 assert q["memory"]["streaming"]["errors"] == [], q["memory"]["streaming"]
                 if q["modelBuild"] == build and done(vt):
                     break
                 assert time.monotonic() < deadline, (label, q["modelBuild"], vt)
                 time.sleep(0.1)
-            row = dict(label=label, stalls=stalls, modelBuild=q["modelBuild"], generation=q["renderer"]["geometry"]["modelGeneration"],
+            row = dict(label=label, pauseMs=pause, modelBuild=q["modelBuild"], generation=q["renderer"]["geometry"]["modelGeneration"],
                        **{k: vt.get(k) for k in ("enabled", "feedback", "slots", "requestedTiles", "residentTiles",
                                                  "missingTiles", "pagesReceived", "uploads", "cacheBytes")})
             rows.append(row)

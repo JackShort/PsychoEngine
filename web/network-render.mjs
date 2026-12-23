@@ -210,10 +210,10 @@ export class NetworkView{
     this.#feedback=null
     if(ui)this.#renderer.interface_frame(JSON.stringify(ui))
     if(!this.#renderer.draw(actor,JSON.stringify(opts)))return false
-    if(!this.#completing){
+    if(!this.#completing&&this.#renderer.laterPipeline()!==undefined){
       const owner=this.#renderer
       this.#completing=true
-      compileLater(owner,()=>owner===this.#renderer).catch(e=>console.warn('Later pipelines:',e))
+      compileLater(owner,()=>owner===this.#renderer).then(()=>{this.#completing=false},e=>console.warn('Later pipelines:',e))
     }
     if(this.#hasInterface){
       const packet=this.#renderer.interface_feedback()

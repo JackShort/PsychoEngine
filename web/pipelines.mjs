@@ -35,12 +35,14 @@ export function pipelineBatch(proto=globalThis.GPUDevice?.prototype){
   }
 }
 
-// Compile what the game opened without, one pipeline at a time, while it runs.
-// `current` tells whether this renderer is still in use.
+// Compile what the game draws without so far, one pipeline or group at a time,
+// while it runs. `current` tells whether this renderer is still in use.
 export async function compileLater(renderer,current){
   for(;;){
     const kind=renderer.laterPipeline(),batch=pipelineBatch()
-    if(kind===undefined||!batch)return
+    if(kind===undefined)return
+    // Without asynchronous pipelines the next frame waits for this one.
+    if(!batch)return renderer.admitPipeline(kind)
     try{batch.collect();renderer.createPipeline(kind)}finally{batch.finish()}
     await batch.compile()
     if(!current())return

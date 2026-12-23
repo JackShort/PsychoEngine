@@ -13,7 +13,7 @@ use crate::lens::{Lens,MAX_VIEWS,place};
 
 /// Everything a view after the first owns.
 pub(super) struct Sub{
-    targets:Box<Targets>,frame:Box<Frame>,generation:u32,
+    pub(super) targets:Box<Targets>,frame:Box<Frame>,generation:u32,
     viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
     exposure:Buffer,medium:medium::Grid,inject:[BindGroup;2],integrate:[BindGroup;2],
     /// Identifies the steady bindings these groups were built against.

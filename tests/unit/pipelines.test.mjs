@@ -47,3 +47,13 @@ test('the pipelines a game opened without compile one at a time while it is in u
   assert.deepEqual(taken,[{label:3,ready:true},{label:5,ready:true}],'a closed renderer is left alone')
   assert.deepEqual(made,['later 3','later 5','later 7'])
 })
+
+test('without asynchronous pipelines the renderer still gets what it needs, one a call',async()=>{
+  const left=[3,5],taken=[]
+  const renderer={laterPipeline:()=>left[0],createPipeline:()=>assert.fail('nothing to collect'),admitPipeline:kind=>{taken.push(kind);left.shift()}}
+  await compileLater(renderer,()=>true)
+  assert.deepEqual(taken,[3])
+  await compileLater(renderer,()=>true)
+  await compileLater(renderer,()=>true)
+  assert.deepEqual(taken,[3,5])
+})

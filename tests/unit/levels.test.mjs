@@ -90,6 +90,30 @@ function makeStream() {
   return {stream, reports, getPublished: () => published}
 }
 
+// A level whose own pipelines still compile begins once they are ready, and
+// at the latest after a minute. The game is held, and its frames go on.
+for(const stuck of [false,true]){
+  let clock=100,compiling=true
+  const asked=[],reports=[],prepared=[]
+  const stream=new LevelStream(index,files,{asset:async key=>enc.encode(key.endsWith('.json')?'{"nodes":[]}':'mesh'),
+    send:(op,data)=>{if(op==='level')reports.push(data)},publish(){},now:()=>clock})
+  const game=makeGame({pendingAt:2})
+  const renderer={levelPipelines:(_,id,raw)=>{asked.push([id,raw]);return 5},compiling:kinds=>{assert.equal(kinds,5);return compiling},
+    prepareLevel:async()=>{prepared.push(clock);return {free(){}}},commitLevel(){}}
+  const step=()=>stream.step(game,renderer,1,{},null,()=>{})
+  await step()
+  await new Promise(done=>setTimeout(done))
+  for(let i=0;i<3;i++)assert.deepEqual(await step(),{advanced:0,held:true,resetCarry:true})
+  assert.equal(prepared.length,0)
+  assert.deepEqual(asked,[['w1_a','{"nodes":[]}']],'the level is asked about once')
+  assert.equal(reports.filter(r=>r.phase==='waiting').length,1)
+  if(stuck)clock+=60000
+  else compiling=false
+  await step()
+  assert.equal(JSON.parse(game.levelStatus()).id,'w1_a')
+  assert.equal(prepared.length,1)
+}
+
 // A new streamed region and the opening scene share a package, even on
 // restore. Reuse must never skip the transactional prepare/commit path.
 {

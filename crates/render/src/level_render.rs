@@ -277,7 +277,9 @@ impl Renderer {
             if custom_changed {
                 self.rebind_subs();
             }
-            self.admit_tiles();
+            if !self.live() {
+                self.widen_now()?;
+            }
             self.admit_rtt();
         }
         *self.frame = Frame::default();

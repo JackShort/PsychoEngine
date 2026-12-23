@@ -907,6 +907,46 @@ mod headless_tests {
     }
 
     #[test]
+    fn a_world_with_its_first_tiles_draws_on_while_their_pipelines_compile() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        let look = |renderer: &mut Renderer| {
+            renderer.request_capture();
+            assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+            renderer.take_capture().expect("take_capture").expect("image").rgba
+        };
+        for _ in 0..4 {
+            look(&mut renderer);
+        }
+        assert!(renderer.outgrown().is_none());
+        // As a level that is committed to a running game leaves it.
+        let layers = [art::material::Layer { slot: 0, id: "stone".into(), virtual_edge: Some(4096), ..Default::default() }];
+        renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
+        renderer.rebind_kinds();
+        let module = renderer.program.lighting.clone();
+        let mut before = look(&mut renderer);
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        while renderer.outgrown().is_some() {
+            assert!(renderer.program.lighting == module && !renderer.program.signals.feedback);
+            assert!(start.elapsed().as_secs() < 240, "the wider group never came");
+            before = look(&mut renderer);
+            frames += 1;
+        }
+        assert!(frames > 0, "a frame waited for the pipelines");
+        assert!(renderer.program.signals.feedback && renderer.program.lighting != module);
+        assert!(renderer.targets.signals.feedback.is_some() && renderer.generation > 4, "the history of the running game stays");
+        // No tile has arrived, so the picture is the same.
+        for _ in 0..2 {
+            let after = look(&mut renderer);
+            let off: u32 = before.iter().zip(&after).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+            assert!(off < 2 * before.len() as u32, "mean difference {}", off as f32 / before.len() as f32);
+        }
+        assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    #[test]
     fn a_replaced_scene_shows_its_own_landscape() {
         let (game, manifest, base) = test_scene();
         let with = |turf: &str| {

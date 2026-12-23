@@ -16,7 +16,11 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 use wgpu as w;
@@ -330,19 +334,28 @@ pub(crate) fn awaited() {
         unsafe { pthread_set_qos_class_self_np(USER_INITIATED, 0) };
     }
 }
-fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress) -> Result<(HashMap<Key, Pipeline>, HashMap<Key, CompileRecord>), String> {
+/// A group that compiles behind a running game, which leaves half of the
+/// processor to the game. Once `stop` is set, no further pipeline begins.
+struct Behind {
+    stop: Arc<AtomicBool>,
+}
+fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress, behind: Option<&Behind>) -> Result<(HashMap<Key, Pipeline>, HashMap<Key, CompileRecord>), String> {
     progress.begin(&jobs);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len());
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = if behind.is_some() { cores.div_ceil(2) } else { cores }.min(jobs.len());
+    let stop = behind.map(|b| b.stop.clone());
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (sender, results) = mpsc::channel();
     for _ in 0..threads {
-        let (d, queue, sender) = (d.clone(), queue.clone(), sender.clone());
+        let (d, queue, sender, stop) = (d.clone(), queue.clone(), sender.clone(), stop.clone());
         // Shader translation recurses deeply in unoptimized builds.
         let worker = std::thread::Builder::new().name("pipelines".into()).stack_size(16 << 20);
         // Without a thread the second run creates what is left.
         let _ = worker.spawn(move || {
-            awaited();
-            loop {
+            if stop.is_none() {
+                awaited();
+            }
+            while !stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
                 let Some(job) = queue.lock().unwrap().next() else { break };
                 // Error scopes belong to a thread, so each job has its own.
                 let ((pipeline, failure), record) = measure(|| crate::ray_query::caught(&d, job.make));
@@ -369,10 +382,14 @@ fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress) -> 
             Some(_) => {}
         }
     }
+    // The second run would create what is left.
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err("the group is no longer wanted".into());
+    }
     Ok((ready, timings))
 }
 
-fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool, progress: &Progress) -> Result<T, String> {
+fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool, progress: &Progress, behind: Option<&Behind>) -> Result<T, String> {
     if BATCH.with_borrow(Option::is_some) {
         return Ok(build());
     }
@@ -394,7 +411,7 @@ fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool, progress: &Progres
     let _clear = ClearBatch;
     drop(build());
     let jobs = BATCH.with_borrow_mut(|b| b.as_mut().map(|b| std::mem::take(&mut b.jobs))).unwrap_or_default();
-    compile(d, jobs, strict, progress).map(|(ready, timings)| {
+    compile(d, jobs, strict, progress, behind).map(|(ready, timings)| {
         BATCH.with_borrow_mut(|b| {
             if let Some(b) = b {
                 b.ready = Some(ready);
@@ -408,7 +425,12 @@ fn run<T>(d: &w::Device, build: impl Fn() -> T, strict: bool, progress: &Progres
 /// must only create device objects, and must not read from the pipelines.
 /// Inside another call it runs once, as part of that group.
 pub fn together<T>(d: &w::Device, build: impl Fn() -> T) -> T {
-    run(d, build, false, &Default::default()).unwrap_or_else(|_| unreachable!("only a strict group fails"))
+    run(d, build, false, &Default::default(), None).unwrap_or_else(|_| unreachable!("only a strict group fails"))
+}
+/// `together` on a thread behind a running game, which can call it off. The
+/// pipelines that have begun by then still finish.
+pub(crate) fn together_behind<T>(d: &w::Device, stop: &Arc<AtomicBool>, build: impl Fn() -> T) -> Option<T> {
+    run(d, build, false, &Default::default(), Some(&Behind { stop: stop.clone() })).ok()
 }
 /// [`together`], also returning the wall-clock duration of the batch in milliseconds.
 pub fn together_timed<T>(d: &w::Device, build: impl Fn() -> T) -> (T, f64) {
@@ -419,7 +441,7 @@ pub fn together_timed<T>(d: &w::Device, build: impl Fn() -> T) -> (T, f64) {
 /// `together`, stopping at the first pipeline that fails outside
 /// `recoverable`. The error is the compiler's.
 pub fn try_together<T>(d: &w::Device, progress: &Progress, build: impl Fn() -> T) -> Result<T, String> {
-    run(d, build, true, progress)
+    run(d, build, true, progress, None)
 }
 
 /// A shader module and its compile timing, shared by both runs of a group.

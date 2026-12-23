@@ -41,8 +41,13 @@ impl Kinds {
     pub const ALL: Self = Self(u8::MAX);
     /// The pipelines that draw models.
     pub const MODELS: Self = Self((1 << Kind::Clouds as u8) - 1);
+    pub fn one(kind: Kind) -> Self {
+        Self(1 << kind as u8)
+    }
     pub fn add(&mut self, kind: Kind, when: bool) {
-        self.0 |= (when as u8) << kind as u8;
+        if when {
+            *self = self.union(Self::one(kind));
+        }
     }
     pub fn has(self, kind: Kind) -> bool {
         self.0 & (1 << kind as u8) != 0
@@ -53,8 +58,18 @@ impl Kinds {
     pub fn without(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
+    pub fn shared(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
     pub fn is_empty(self) -> bool {
         self.0 == 0
+    }
+    /// As one number, for a host that keeps them.
+    pub fn bits(self) -> u8 {
+        self.0
+    }
+    pub fn from_bits(bits: u8) -> Self {
+        Self(bits)
     }
     pub fn iter(self) -> impl Iterator<Item = Kind> {
         Kind::ALL.into_iter().filter(move |&k| self.has(k))

@@ -1018,6 +1018,11 @@ pub struct Renderer{
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
    switching:bool,possible:Kinds,
    #[cfg(not(target_arch="wasm32"))]later:Option<later::Later>,
+   /// The kinds that the next level opens with.
+   first:Kinds,
+   /// The wider surface group being compiled now.
+   #[cfg(not(target_arch="wasm32"))]behind:Option<later::Behind>,
+   #[cfg(target_arch="wasm32")]behind:Option<later::Group>,
    /// The module of the pipelines being compiled now.
    #[cfg(target_arch="wasm32")]later:Option<w::ShaderModule>,
    #[cfg(target_arch="wasm32")]presented:crate::output::Presented,
@@ -1554,7 +1559,7 @@ impl Plan{
          anti_aliasing:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None,
          #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
-         switching,possible:possible(&game.project,switching),later:None})
+         switching,possible:possible(&game.project,switching),later:None,first:Kinds::default(),behind:None})
    }
 }
 impl Renderer{
@@ -1617,25 +1622,6 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
       self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
       self.invalidate_live_inspector();
-   }
-   /// A level or model replacement that first brings virtual layers adds
-   /// tile feedback, as `admit_skin` adds skin light, when the forward
-   /// attachments have room. True when it rebuilt the targets.
-   pub(crate) fn admit_tiles(&mut self)->bool{
-      let p=&mut self.program;
-      let held=!self.compact&&self.steady.materials.tiles.active();
-      let next=p.signals.with_indirect(false).with_feedback(held).with_indirect(!self.compact);
-      if p.signals.feedback||!next.feedback{return false}
-      p.signals=next;
-      let want_resolve=p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt,p.held(),want_resolve);
-      let env=p.env_key();
-      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
-      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
-      self.targets=Targets::new(&self.device,&self.program,&self.steady,self.targets.dimensions(),self.frame.uses_lens());
-      self.resize_native_plugins();
-      if let Some(film)=&mut self.film{film.rebind(&self.device,&self.targets);}
-      true
    }
    /// A level or scene replacement that first introduces live presentation cloth
    /// or hair-strand grooms links `deformation.wgsl` into forward shaders with
@@ -1702,7 +1688,8 @@ impl Renderer{
       let mut report=self.steady.materials.tiles.report();
       report["feedback"]=json!(self.program.signals.feedback);
       if !self.program.signals.feedback&&self.steady.materials.tiles.active(){
-         report["reason"]=json!("The forward attachments have no room for tile feedback. Layers draw from the 512 array.");
+         report["reason"]=json!(if self.outgrown().is_some(){"The pipelines that ask for tiles are still compiling. Layers draw from the 512 array."}
+            else{"The forward attachments have no room for tile feedback. Layers draw from the 512 array."});
       }
       report["timing"]=match self.clock.as_ref().and_then(|c|c.lighting(6)){
          Some((frame,ms))=>json!({"frame":frame,"gatherMs":ms,"source":"timestamp-query"}),
@@ -2396,7 +2383,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.light_frame=self.light_frame.saturating_add(1);
       if let Some(tex)=tex{self.presentation.finish(tex,&self.queue,submission)?;}
       self.frames=self.frames.wrapping_add(1);self.last_tick=ticks;self.generation+=1;
-      #[cfg(not(target_arch="wasm32"))]self.compile_later();
+      #[cfg(not(target_arch="wasm32"))]self.compile_later()?;
       Ok(true)
    }
 }

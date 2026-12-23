@@ -40,10 +40,14 @@ struct Job {
     retry_at: Option<f64>,
     wait: Option<f64>,
     prepared: Option<PreparedLevel>,
+    /// What the level opens with and the renderer still compiles.
+    pipelines: Option<u32>,
     reused: bool,
     bytes: Option<u64>,
 }
 
+/// A level waits at most this long, in ms, for the pipelines that it opens with.
+const PIPELINES: f64 = 60_000.;
 const FOUNDATION: [&str; 4] = [
     "scenery.json",
     "scenery/foundation.mesh",
@@ -385,6 +389,12 @@ impl Levels {
             let retry = job.retry_at.is_some_and(|t| t <= now) && !(due && cancel);
             self.job = Some(if retry { self.begin(job, false, events, now) } else { job });
         }
+        if let Some(job) = self.job.as_mut().filter(|j| j.pipelines.is_none() && j.to != j.from)
+            && let Some(ready) = &job.ready
+            && let Some(renderer) = view.as_deref_mut().and_then(View::spatial)
+        {
+            job.pipelines = Some(renderer.level_pipelines(game, &ready.id, &ready.raw));
+        }
         if let Some(job) = self.job.as_mut().filter(|j| due && !cancel && j.to != j.from) {
             let Some(ready) = &job.ready else {
                 if job.wait.is_none() {
@@ -393,6 +403,16 @@ impl Levels {
                 }
                 return Ok(Tick::Held);
             };
+            // Its first frame would stop until they are compiled. The level
+            // before it is still drawn while it waits here.
+            let compiling = job.pipelines.is_some_and(|p| p != 0 && view.as_deref_mut().and_then(View::spatial).is_some_and(|r| r.compiling(p)));
+            if compiling && job.wait.is_none_or(|since| now - since < PIPELINES) {
+                if job.wait.is_none() {
+                    job.wait = Some(now);
+                    Self::report(events, job, "waiting", None, now);
+                }
+                return Ok(Tick::Held);
+            }
             match prepare(view.as_deref_mut(), game, ready) {
                 Ok(prepared) => job.prepared = Some(prepared),
                 Err(reason) if lost(&reason) => return Err(reason),

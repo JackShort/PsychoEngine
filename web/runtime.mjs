@@ -1008,10 +1008,11 @@ async function render(data) {
   const feedback=interfacePack?renderer.interface_feedback():null
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
-  // The first frame waited only for the pipelines this world draws with.
-  if(completing!==renderer&&renderer.laterPipeline&&renderer.frame_number()>2){
+  // The first frame waited only for the pipelines this world draws with, and a
+  // new level can need more.
+  if(completing!==renderer&&renderer.frame_number()>2&&renderer.laterPipeline?.()!==undefined){
     const owner=completing=renderer
-    compileLater(owner,()=>owner===renderer).catch(e=>console.warn('Later pipelines:',e))
+    compileLater(owner,()=>owner===renderer).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
   }
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),

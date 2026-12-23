@@ -126,8 +126,8 @@ fn opened(scene: &(Game, String, Vec<u8>)) -> Renderer {
 }
 
 /// A frame needs a pipeline that the game opened without, and the backend
-/// cannot create it. The next one plays on. Once none is left, the message
-/// has every reason.
+/// cannot create it. The next one plays on, until a group that compiles behind
+/// the game fails there. Once none is left, the message has every reason.
 fn late() {
     let scene = test_scene();
     for backend in ["Vulkan", "Dx12"] {
@@ -135,10 +135,32 @@ fn late() {
         let device = serde_json::from_str::<Value>(&renderer.report()).unwrap()["device"].take();
         assert_eq!(device["backend"], backend, "{device}");
         assert!(renderer.draw(&scene.0, VIEW).unwrap());
-        // A program without the entry points the pipelines name.
-        renderer.program.surface.lighting = crate::pipeline_batch::module(&renderer.device, "empty", "const NOTHING=0u;".into());
-        renderer.program.surface.kinds = Default::default();
-        let reason = renderer.draw(&scene.0, VIEW).unwrap_err();
+        let reason = if backend == "Vulkan" {
+            // A program without the entry points the pipelines name.
+            renderer.program.surface.lighting = crate::pipeline_batch::module(&renderer.device, "empty", "const NOTHING=0u;".into());
+            renderer.program.surface.kinds = Default::default();
+            renderer.draw(&scene.0, VIEW).unwrap_err()
+        } else {
+            // The first tiles, and a material that does not compile.
+            let layers = [art::material::Layer { slot: 0, id: "stone".into(), virtual_edge: Some(4096), ..Default::default() }];
+            renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
+            renderer.rebind_kinds();
+            renderer.program.graph.spec = Some(
+                serde_json::from_value(json!({
+                    "version": 1, "budget": {"width": 512, "height": 512, "bytes": 16777216, "operationsPerPixel": 256},
+                    "materials": [{"id": "broken", "terrain": true, "source": "let broken:u32=1.5;"}]
+                }))
+                .unwrap(),
+            );
+            let begun = Instant::now();
+            loop {
+                assert!(begun.elapsed().as_secs() < 240, "the failure went unnoticed");
+                match renderer.draw(&scene.0, VIEW) {
+                    Ok(_) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(reason) => break reason,
+                }
+            }
+        };
         assert!(reason.starts_with(crate::GAVE_OUT) && !reason.contains("device_lost"), "{reason}");
     }
     let failed = crate::backend::failures();

@@ -4,6 +4,9 @@ const message = e => String(e?.message || e)
 const text = bytes => new TextDecoder().decode(bytes)
 const empty = new Uint8Array()
 
+// A level waits at most this long, in ms, for the pipelines that it opens with.
+const PIPELINES=60000
+
 export class LevelStream {
   constructor(index,files,{asset,send,publish,now,resident,timeoutMs=10000}){
     const folders=Object.values(index?.scenes||{})
@@ -229,8 +232,15 @@ export class LevelStream {
     const key=this.index.cancelInput
     const cancel=input===undefined?before.cancelling:!!key&&Math.round((input[key]||0)*1000)>0
     if(job && job.retryAt!=null && job.retryAt<=this.now() && !(due&&cancel))this.begin(job)
+    if(job?.ready && job.to!==job.from)job.pipelines??=renderer.levelPipelines?.(game,job.ready.id,job.ready.raw)??0
     if(due && !cancel && job.to!==job.from){
       if(!job.ready){
+        if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
+        return 'held'
+      }
+      // Its first frame would stop until they are compiled. The level before
+      // it is still drawn while it waits here.
+      if(job.pipelines&&renderer.compiling(job.pipelines)&&!(this.now()-job.wait>=PIPELINES)){
         if(job.wait==null){job.wait=this.now();this.report(job,'waiting')}
         return 'held'
       }
