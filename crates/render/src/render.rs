@@ -74,7 +74,7 @@ struct Camera{
     shadow_attribution:bool,
     /// Freeze the sampled sun shadow attribution snapshot while inspecting or orbiting.
     freeze_shadow_attribution:bool,
-    /// Offline only: find the virtual tiles this view needs and shade nothing.
+    /// Find the virtual tiles this view needs, shade nothing and leave the picture on screen.
     tiles_only:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     /// Offline only: the run of `filmSimulationStep` calls whose cloth, hair and particles this shows.
@@ -1766,6 +1766,17 @@ impl Renderer{
       if self.film.is_some()&&self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       self.steady.materials.virtual_requests()
    }
+   /// Look for the virtual tiles of a new place. Draw it with `tilesOnly` until `tilesFound`.
+   #[wasm_bindgen(js_name=seekTiles)]
+   pub fn seek_tiles(&mut self){self.steady.materials.tiles.seek();}
+   /// Nothing while the pipelines that ask for tiles are still compiling.
+   #[wasm_bindgen(js_name=tilesFound)]
+   pub fn tiles_found(&self)->Option<bool>{
+      let tiles=&self.steady.materials.tiles;
+      if !tiles.active(){return Some(true)}
+      if self.program.signals.feedback{return Some(tiles.found())}
+      self.outgrown().is_none().then_some(true)
+   }
    /// For a picture that must not depend on the one before it: forget the
    /// streamed cells that its first view doesn't ask for. The later frames of
    /// a `clip` show the tiles that arrived by then, so it starts without any.
@@ -1988,7 +1999,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let tex=if offline{None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
+      let tex=if offline||camera.tiles_only{None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
       let display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       let eye=Vec3::from_array(camera.eye);let focus=Vec3::from_array(camera.target);
       let size=self.targets.dimensions();let width=size[0]as f32;let height=size[1]as f32;
@@ -2176,7 +2187,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           let state=layered.as_ref().unwrap_or(&game.run.state);
           return self.advance_film(game,state,f,&camera,sight,sim_dt,center,weather).map(|_|true);
       }
-      let tiles_only=offline&&camera.tiles_only;
+      let tiles_only=camera.tiles_only;
       let skip_maps=tiles_only||offline&&matches!(f.settings[2],4|12);
       #[cfg(target_arch="wasm32")]
       let (live_active,live_freeze,live_wants_shadows)=(
@@ -2457,6 +2468,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               color_attachments:&self.targets.forward_attachments(false,false,false)[..self.program.signals.formats().len()],
               depth_stencil_attachment:z_attach_scene(&self.targets.depth.view),..Default::default()});
           self.record_coverage(&mut pass,false);
+          drop(pass);
+          // A film adds up the requests of an exposure itself, with `filmTiles`.
+          if !offline&&let (Some(requests),Some(gather))=(self.targets.signals.feedback.as_ref(),self.program.gather.as_ref()){
+              self.steady.materials.tiles.encode(&self.device,&self.queue,&mut commands,gather,&requests.view,[requests.width,requests.height],1,None,true,true);
+          }
       }else{
           encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       }
@@ -2504,10 +2520,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(tex)=&tex{self.presented.copy(&self.device,&self.queue,tex.texture())}
       self.journal=journal;
       if let (Some(data),Some(clock))=(sample,&mut self.clock){clock.collect(data)}
-      self.light_frame=self.light_frame.saturating_add(1);
+      if offline||!tiles_only{self.light_frame=self.light_frame.saturating_add(1);}
       if let Some(tex)=tex{self.presentation.finish(tex,&self.queue,submission)?;}
       self.frames=self.frames.wrapping_add(1);self.last_tick=ticks;self.generation+=1;
-      #[cfg(not(target_arch="wasm32"))]self.compile_later()?;
+      #[cfg(not(target_arch="wasm32"))]self.compile_later(tiles_only)?;
       Ok(true)
    }
 }
@@ -3172,7 +3188,11 @@ impl Renderer{
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::VertexDeform,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     // Tile-only and ID-only offline passes use the same depth and opacity tests without
     // shading. Restore GI from cold probes on the next radiance sample.
-    if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
+    if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){
+        // A live view that only looks for its tiles gets its light in the first frame it shows.
+        r.transport.skipped.store(self.film.is_none(),std::sync::atomic::Ordering::Relaxed);
+        return encoded
+    }
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
     let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
         if let Some(((v,program),bind))=models{

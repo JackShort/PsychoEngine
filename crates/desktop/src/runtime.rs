@@ -224,6 +224,17 @@ const PLAY_READS: usize = 3;
 /// Geometry pages being read or waiting for their upload. They hold some 20 KB.
 const PLAY_PAGES: usize = 16;
 const STARTUP_BYTES: usize = 256 << 20;
+/// After a restore the picture before it stays on screen until the texture tiles of the new
+/// view are here, at most `HOLD_MS`. In a game just opened, up to `COMPILE_MS` go first to the
+/// pipelines that ask for them. Play stands still.
+const HOLD_MS: f64 = 400.;
+const COMPILE_MS: f64 = 2000.;
+struct Hold {
+    since: f64,
+    /// Set once the pipelines are ready.
+    until: Option<f64>,
+    draws: u32,
+}
 
 /// A single startup barrier, independent of simulation time. The target is
 /// the profile's final conventional mip pyramid, not just a completed read:
@@ -385,12 +396,15 @@ impl Launch {
 fn prepared(packet: &[u8]) -> bool {
     packet.starts_with(b"MLV1") || encoded(packet)
 }
-fn graphics_report(view: &mut View, pages: &VirtualPageStream) -> Value {
+fn graphics_report(view: &mut View, pages: &VirtualPageStream, restored: &Value) -> Value {
     let mut report = view.report();
     if report["virtualTexture"]["enabled"] == true
         && let Some(vt) = report["virtualTexture"].as_object_mut()
     {
         vt.insert("transfer".into(), pages.report());
+        if !restored.is_null() {
+            vt.insert("restored".into(), restored.clone());
+        }
     }
     report
 }
@@ -1882,6 +1896,9 @@ pub struct Runtime {
     view_cut_tick: i64,
     rtt_cut_tick: i64,
     must_refresh: bool,
+    hold: Option<Hold>,
+    /// How the last wait of that kind went.
+    restored: Value,
     last_hud: i64,
     events_index: usize,
     rebuild_level: bool,
@@ -2050,6 +2067,8 @@ impl Runtime {
             view_cut_tick: -1,
             rtt_cut_tick: -1,
             must_refresh: true,
+            hold: None,
+            restored: Value::Null,
             last_hud: -90,
             events_index: 0,
             rebuild_level: false,
@@ -3149,7 +3168,7 @@ impl Runtime {
     /// What the renderer holds and drew last. [`Event::Statistics`] brings it
     /// on every 32nd frame only.
     pub fn graphics(&mut self) -> Option<Value> {
-        self.view.as_mut().map(|view| graphics_report(view, &self.virtual_pages))
+        self.view.as_mut().map(|view| graphics_report(view, &self.virtual_pages, &self.restored))
     }
     /// Whether the view still waits for streamed content: packages of cells,
     /// geometry pages or texture tiles. The renderer learns what a view needs
@@ -3432,7 +3451,11 @@ impl Runtime {
         }
         // Frames of the loading screen are not measured.
         self.times.begin(args.target_ms);
-        let rate = clamp(args.speed, 0., 16.);
+        if args.menu {
+            self.hold = None;
+        }
+        let holding = self.hold.is_some();
+        let rate = if holding { 0. } else { clamp(args.speed, 0., 16.) };
         if rate != 0. && !self.game.ended() {
             self.carry += clamp(args.elapsed, 0., 0.24) * 60. * rate;
             let max_steps = (30. * rate.max(1.)).min(240.) as u32;
@@ -3493,6 +3516,9 @@ impl Runtime {
         opts.insert("cut".into(), json!(args.cut || self.must_refresh || cut));
         opts.insert("clearGi".into(), json!(args.rebuild || self.rebuild_level));
         opts.insert("live".into(), json!(true));
+        if holding {
+            opts.insert("tilesOnly".into(), json!(true));
+        }
         if let Some(shading) = args.shading {
             opts.insert("shading".into(), shading);
         }
@@ -3528,9 +3554,26 @@ impl Runtime {
         let start = Instant::now();
         let drawn = view.draw(&self.game, &Value::Object(opts).to_string());
         let frame = view.frame_number();
-        self.times.draw(start, Instant::now(), view.take_handoff(), matches!(drawn, Ok(true)).then_some(frame));
+        let shown = matches!(drawn, Ok(true)) && !holding;
+        self.times.draw(start, Instant::now(), view.take_handoff(), shown.then_some(frame));
         if !drawn? {
             self.load_unseen()?;
+            return Ok(None);
+        }
+        if let Some(hold) = &mut self.hold {
+            hold.draws += 1;
+            self.stream();
+            let found = self.view.as_mut().and_then(View::spatial).map_or(Some(true), |r| r.tiles_found());
+            let now = self.now();
+            let Some(hold) = &mut self.hold else { return Ok(None) };
+            let (ms, draws) = (now - hold.since, hold.draws);
+            if found.is_some() {
+                hold.until.get_or_insert(ms + HOLD_MS);
+            }
+            if found == Some(true) || ms > hold.until.unwrap_or(COMPILE_MS) {
+                self.hold = None;
+                self.restored = json!({"found":found == Some(true),"draws":draws,"ms":crate::input::round3(ms)});
+            }
             return Ok(None);
         }
         if let (Some(feed), Some(renderer)) = (&mut self.cells, view.spatial()) {
@@ -3557,11 +3600,11 @@ impl Runtime {
         } else if !args.defer_detail {
             self.stream();
         }
-        self.must_refresh = false;
+        let refreshed = std::mem::take(&mut self.must_refresh);
         let view = self.view.as_mut().expect("renderer");
         // The first submitted frame of a resident world owns the new
         // lighting, geometry and memory figures.
-        if self.rebuild_level || args.sequence & 31 == 0 || changed_display || (self.render_when_occluded && frame == 1) {
+        if self.rebuild_level || refreshed || args.sequence & 31 == 0 || changed_display || (self.render_when_occluded && frame == 1) {
             self.rebuild_level = false;
             let level = self
                 .levels
@@ -3569,7 +3612,7 @@ impl Runtime {
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
             // The report reads the latest timestamp row without taking it,
             // so it goes before the rows are drained.
-            let report = graphics_report(view, &self.virtual_pages);
+            let report = graphics_report(view, &self.virtual_pages, &self.restored);
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
             self.events.push(Event::Statistics {
@@ -3690,6 +3733,11 @@ impl Runtime {
             },
             Some(&mut commit),
         )?;
+        let since = self.now();
+        if let Some(r) = self.view.as_mut().and_then(View::spatial) {
+            r.seek_tiles();
+            self.hold = (r.tiles_found() != Some(true)).then_some(Hold { since, until: None, draws: 0 });
+        }
         Ok(until)
     }
 

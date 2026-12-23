@@ -58,11 +58,14 @@ try{
   // A busy machine lowers the automatic resolution, where the 512 array is
   // enough and no tile is wanted.
   await page.addInitScript(()=>localStorage.setItem('game.renderer.resolution','1'))
-  await page.goto(server.url)
-  await page.evaluate(async()=>{
-    const {inspect}=await import(document.querySelector('script[type=module]').src)
-    window.inspectTrip=inspect
-  })
+  const open=async()=>{
+    await page.goto(server.url)
+    await page.evaluate(async()=>{
+      const {inspect}=await import(document.querySelector('script[type=module]').src)
+      window.inspectTrip=inspect
+    })
+  }
+  await open()
   await wait(s=>s.phase==='menu','menu')
   await page.keyboard.press('Enter')
   const hall=await wait(s=>s.phase==='playing'&&s.hud?.play?.level?.id==='hall'&&s.tick>=20&&s.metrics.graphics?.frame>0,'the hall')
@@ -85,12 +88,30 @@ try{
   assert.ok(fetched.every(p=>p.includes('/levels/')),'pages come from the level package: '+fetched.slice(0,3))
   assert.ok(pause<PAUSE,`the game stood still for ${Math.round(pause)} ms at the level change`)
   const image=await contrast()
+  // The first picture after a cold restore has its tiles.
+  const press=async id=>{
+    const s=await wait(s=>s.ui.semantics.some(n=>n.id===id&&n.interactive),'button '+id)
+    const a=s.ui.semantics.find(n=>n.id===id).bounds
+    await page.mouse.click(a.x+a.width/2,a.y+a.height/2)
+  }
+  await press('pause')
+  await press('save')
+  const saved=await wait(s=>s.persistence?.tick,'the save')
+  await open()
+  await wait(s=>s.phase==='menu','menu again')
+  await press('load')
+  const back=await wait(s=>s.phase==='playing'&&s.hud?.play?.level?.id==='vault'&&
+    s.metrics.graphics?.virtualTexture?.restored,'the restored vault')
+  const {restored}=back.metrics.graphics.virtualTexture
+  assert.ok(back.tick>=saved.persistence.tick,JSON.stringify([back.tick,saved.persistence]))
+  // A busy machine may still be compiling after the two seconds the player gives it.
+  assert.ok(restored.found||restored.ms>2000,JSON.stringify(restored))
   const result={hall:{tick:hall.tick,virtualTexture:hall.metrics.graphics.virtualTexture??null},
     first:{tick:first.tick,requestedTiles:first.metrics.graphics.virtualTexture.requestedTiles,residentTiles:first.metrics.graphics.virtualTexture.residentTiles},
     vault:{tick:vault.tick,entered:vault.hud.play.level.entered,...Object.fromEntries(['format','slots','feedback','requestedTiles','residentTiles','missingTiles','cacheBytes','uploads','pagesReceived','timing'].map(k=>[k,vt[k]]))},
-    pagesFetched:fetched.length,pauseMs:Math.round(pause),image,memory:vault.metrics.graphics.memory,errors}
+    pagesFetched:fetched.length,pauseMs:Math.round(pause),image,restored,memory:vault.metrics.graphics.memory,errors}
   await writeFile(out,JSON.stringify(result,null,2))
-  console.log('browser levels',JSON.stringify({hall:result.hall,vault:{requested:vt.requestedTiles,resident:vt.residentTiles,missing:vt.missingTiles},pages:fetched.length,image}))
+  console.log('browser levels',JSON.stringify({hall:result.hall,vault:{requested:vt.requestedTiles,resident:vt.residentTiles,missing:vt.missingTiles},pages:fetched.length,image,restored}))
   assert.deepEqual(errors,[])
 }finally{
   await browser?.close()

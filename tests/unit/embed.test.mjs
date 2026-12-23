@@ -87,7 +87,8 @@ async function renderWorker(id){
     runtime,
     'export {syncSequence,messages,render}',
     'export function setup(game,draw){',
-    '  g=game; renderer={draw,matrix:()=>new Float32Array(16),cpu:()=>[],frame_number:()=>1}',
+    '  const timings=()=>new Float32Array(4)',
+    '  g={timings,...game}; renderer={draw,timings,matrix:()=>new Float32Array(16),cpu:()=>[],report:()=>JSON.stringify({lighting:{}}),frame_number:()=>1}',
     '  source={game:{play:true}};width=320;height=180;scale=1',
     '  wasm={memory:{buffer:new ArrayBuffer(0)}}',
     '}'

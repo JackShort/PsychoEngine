@@ -335,14 +335,17 @@ pub(crate) fn awaited() {
     }
 }
 /// A group that compiles behind a running game, which leaves half of the
-/// processor to the game. Once `stop` is set, no further pipeline begins.
+/// processor to the game unless the game is `awaited` until it is done. Once
+/// `stop` is set, no further pipeline begins.
 struct Behind {
     stop: Arc<AtomicBool>,
+    awaited: bool,
 }
 fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress, behind: Option<&Behind>) -> Result<(HashMap<Key, Pipeline>, HashMap<Key, CompileRecord>), String> {
     progress.begin(&jobs);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let threads = if behind.is_some() { cores.div_ceil(2) } else { cores }.min(jobs.len());
+    let waited_for = behind.is_none_or(|b| b.awaited);
+    let threads = if waited_for { cores } else { cores.div_ceil(2) }.min(jobs.len());
     let stop = behind.map(|b| b.stop.clone());
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (sender, results) = mpsc::channel();
@@ -352,7 +355,7 @@ fn compile(d: &w::Device, jobs: Vec<Job>, strict: bool, progress: &Progress, beh
         let worker = std::thread::Builder::new().name("pipelines".into()).stack_size(16 << 20);
         // Without a thread the second run creates what is left.
         let _ = worker.spawn(move || {
-            if stop.is_none() {
+            if waited_for {
                 awaited();
             }
             while !stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
@@ -429,8 +432,8 @@ pub fn together<T>(d: &w::Device, build: impl Fn() -> T) -> T {
 }
 /// `together` on a thread behind a running game, which can call it off. The
 /// pipelines that have begun by then still finish.
-pub(crate) fn together_behind<T>(d: &w::Device, stop: &Arc<AtomicBool>, build: impl Fn() -> T) -> Option<T> {
-    run(d, build, false, &Default::default(), Some(&Behind { stop: stop.clone() })).ok()
+pub(crate) fn together_behind<T>(d: &w::Device, stop: &Arc<AtomicBool>, awaited: bool, build: impl Fn() -> T) -> Option<T> {
+    run(d, build, false, &Default::default(), Some(&Behind { stop: stop.clone(), awaited })).ok()
 }
 /// [`together`], also returning the wall-clock duration of the batch in milliseconds.
 pub fn together_timed<T>(d: &w::Device, build: impl Fn() -> T) -> (T, f64) {

@@ -379,6 +379,11 @@ const lossDelay=1000,giveUp=5000
 // for, as the desktop player's title does. A driver may also never return.
 const slowConnect=60000
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+// After a restore the picture before it stays on screen until the texture tiles
+// of the new view are here, at most `holdMs`. In a game just opened, up to
+// `compileMs` go first to the pipelines that ask for them. Play stands still.
+const holdMs=400,compileMs=2000
+let hold=null,restored=null
 // Chrome throws from createBuffer when the GPU process has died and the buffer
 // should start out mapped. The renderer cannot catch that, and it would stop
 // the game's wasm instance for good. Give it memory of its own and a buffer on
@@ -907,10 +912,18 @@ function configureTarget(data) {
     renderer.resize(width,height,scale,resolveWidth,resolveHeight)
   }
 }
+// The first frame waited only for the pipelines this world draws with, and a
+// new level can need more.
+function completeLater(){
+  if(completing===renderer||renderer.frame_number()<3||renderer.laterPipeline?.()===undefined)return
+  const owner=completing=renderer
+  compileLater(owner,()=>owner===renderer).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
+}
 async function render(data) {
   if (!renderer || suspended) { send('skip'); return }
   const before = now()
-  const rate = normal(data.speed,0,16)
+  if(data.menu||data.stereo||timeline)hold=null
+  const rate = hold?0:normal(data.speed,0,16)
   if(timeline){
     const seconds=normal(data.elapsed,0,.24)*rate
     if(timeline.playing&&seconds>0){
@@ -952,6 +965,7 @@ async function render(data) {
   const opts = {...lens, ...sample?.lighting, ...(shading&&{shading}), scale, alpha,
      seconds:sample?.seconds??(data.menu?data.time:g.tick()/60+(rate?carry/60:0)),
      cut:Boolean(data.cut || mustRefresh || cut), clearGi:data.rebuild || rebuildLevel, live:true}
+  if(hold)opts.tilesOnly=true
   // Only renderer preferences. Never put cache state into the simulation.
   if(data.clip!==undefined)opts.clip=data.clip
   if(Number.isInteger(data.shadowCacheMiB))opts.shadowCacheMiB=data.shadowCacheMiB
@@ -978,6 +992,15 @@ async function render(data) {
   }
   // Surface acquisition can fail after input has already advanced the game.
   if (!renderer.draw(g,JSON.stringify(opts))) { send('skip',{sequence:data.sequence,tick:g.tick()}); return }
+  if(hold){
+    stream()
+    hold.draws++
+    completeLater()
+    const found=renderer.tilesFound(),ms=now()-hold.since
+    if(found!==undefined)hold.until??=ms+holdMs
+    if(found||ms>(hold.until??compileMs)){restored={found:!!found,draws:hold.draws,ms:Math.round(ms)};hold=null}
+    send('skip',{sequence:data.sequence,tick:g.tick()});return
+  }
   // The page copies the eyes into the headset layer. Chromium 147 crashes
   // uploading a WebGPU canvas bitmap to WebGL, so the eyes pass through a 2D
   // canvas. The page's own canvas keeps the frame as a mirror.
@@ -996,12 +1019,13 @@ async function render(data) {
   if(!data.deferDetail)stream(data.earlyOnly)
   const streamed=now()
   if (mustRefresh || (g.tick()!==lastHud && (Math.abs(lastHud-g.tick())>=(source.game.play?1:3) || g.ended() || !rate))) state(!!timeline&&g.tick()<lastHud,cameraArm?.resolved)
+  const refreshed=mustRefresh
   mustRefresh = false
   const matrix = renderer.matrix()
   const breakdown=renderer.cpu()
   // The first submitted frame of a resident world owns the new lighting,
   // geometry and memory figures. A skipped surface must retain the cut.
-  if(rebuildLevel||data.reportDisplay||data.liveEdit?.requestShadowSnapshot||(data.sequence&31)===0){
+  if(rebuildLevel||refreshed||data.reportDisplay||data.liveEdit?.requestShadowSnapshot||(data.sequence&31)===0){
      rebuildLevel=false
      // The report reads the latest timestamp row without taking it, so it goes first.
      const snapshot=JSON.parse(renderer.report())
@@ -1011,17 +1035,12 @@ async function render(data) {
         internal:snapshot.internal,upscaling:snapshot.shading?.upscaling,jitter:snapshot.jitter,sky:snapshot.sky,terrainLayers:snapshot.terrainLayers,effects:snapshot.effects,programs:snapshot.graphics,atmosphere:snapshot.atmosphere,slots:snapshot.materials,visibility:snapshot.geometry,
         profile:snapshot.profile,device:snapshot.device,frame:snapshot.frame,tick:g.tick(),output:snapshot.output,
         ...(budgets&&{budgets}),
-        ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report()}})},[gpu.buffer,cpu.buffer])
+        ...(snapshot.virtualTexture?.enabled&&{virtualTexture:{...snapshot.virtualTexture,layers:undefined,transfer:virtualPages.report(),...(restored&&{restored})}})},[gpu.buffer,cpu.buffer])
   }
   const feedback=interfacePack?renderer.interface_feedback():null
   const failedDetail=failedDetails.size?[...failedDetails.values()]:[]
   const settledNow=detail&&settled()
-  // The first frame waited only for the pipelines this world draws with, and a
-  // new level can need more.
-  if(completing!==renderer&&renderer.frame_number()>2&&renderer.laterPipeline?.()!==undefined){
-    const owner=completing=renderer
-    compileLater(owner,()=>owner===renderer).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
-  }
+  completeLater()
   send('frame',{matrix,frame:renderer.frame_number(),alpha,interface:feedback?JSON.parse(feedback):null,tick:g.tick(),simulation:drawn-before,encode:submitted-drawn,stream:streamed-submitted,
       ...(data.earlyOnly&&{earlyMaterials:earlyMaterials()}),
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
@@ -1142,6 +1161,8 @@ async function handle(data) {
             catch(e){renderer.interface_restore(prior);lastUiStatic=null;throw e}
           }
         })
+        renderer?.seekTiles?.()
+        hold=!renderer?.seekTiles||renderer.tilesFound()?null:{since:now(),draws:0}
         const nextId=data.restoredView?.external?JSON.parse(data.record).inputs.reduce((n,i)=>{
            const m=/^action-(\d+)$/.exec(i.id)
            return m?Math.max(n,Number(m[1])+1):n

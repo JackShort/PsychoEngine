@@ -152,12 +152,13 @@ impl Group{
 pub(super) struct Behind{group:Arc<Group>,stop:Arc<std::sync::atomic::AtomicBool>,thread:Option<std::thread::JoinHandle<Option<Compiled>>>}
 #[cfg(not(target_arch="wasm32"))]
 impl Behind{
-    fn start(d:&Device,group:Group)->Option<Self>{
+    fn start(d:&Device,group:Group,awaited:bool)->Option<Self>{
         let (group,stop)=(Arc::new(group),Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let (d,own,halt)=(d.clone(),group.clone(),stop.clone());
         // Shader translation recurses deeply in unoptimized builds.
         let thread=std::thread::Builder::new().name("surface pipelines".into()).stack_size(16<<20).spawn(move||{
-            let (made,failure)=crate::ray_query::caught(&d,||crate::pipeline_batch::together_behind(&d,&halt,||own.compile(&d)));
+            if awaited{crate::pipeline_batch::awaited()}
+            let (made,failure)=crate::ray_query::caught(&d,||crate::pipeline_batch::together_behind(&d,&halt,awaited,||own.compile(&d)));
             made.filter(|_|failure.is_none())
         }).ok()?;
         Some(Self{group,stop,thread:Some(thread)})
@@ -289,7 +290,7 @@ impl Renderer{
     }
     /// The same behind the game. True while there is a group to wait for.
     #[cfg(not(target_arch="wasm32"))]
-    fn widen_later(&mut self)->JsResult<bool>{
+    fn widen_later(&mut self,awaited:bool)->JsResult<bool>{
         if let Some(behind)=&self.behind{
             if !self.fits(&behind.group){behind.stop()}
             // The other thread holds the module that this group replaces.
@@ -307,7 +308,7 @@ impl Renderer{
         if self.kinds_first(){return Ok(false)}
         let Some(group)=self.wider() else{return Ok(false)};
         if let Some(later)=&self.later{later.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
-        self.behind=Behind::start(&self.device,group);
+        self.behind=Behind::start(&self.device,group,awaited);
         if self.behind.is_none(){self.widen_now()?}
         Ok(self.behind.is_some())
     }
@@ -452,9 +453,10 @@ impl Renderer{
         Err(err(crate::backend::gave_out(d.adapter_info().backend,software,reason)))
     }
     /// Take what the thread has finished, and start it once the game runs.
+    /// `awaited` says that the game stands still until it can ask for tiles.
     #[cfg(not(target_arch="wasm32"))]
-    pub(super) fn compile_later(&mut self)->JsResult<()>{
-        if self.film.is_some()||self.frames<3||self.widen_later()?{return Ok(())}
+    pub(super) fn compile_later(&mut self,awaited:bool)->JsResult<()>{
+        if self.film.is_some()||self.frames<3||self.widen_later(awaited)?{return Ok(())}
         // Rebuilt surface pipelines come from another module. The thread for
         // the old one ends with the pipeline it is in, and frames go on until then.
         if let Some(old)=self.later.as_ref().filter(|l|l.module!=self.program.lighting){

@@ -143,7 +143,6 @@ What a solution needs, read from the code and not tried:
 - **Water height after a move in height.** *Owner: Claude (gaps-work), in progress.* The `water` of a terrain query and the picture now follow when the origin moves up or down. Other readers of `water_y` (effects, vehicles, sound) don't yet. Only worlds with `cells.stream` layers above each other are affected. *Small.*
 - **A camera cut can be missed** *(owner: Claude (gaps-work), in progress)* when several ticks pass before the next picture and the cut was not in the last one. In the tick of a `level.rebased` event a cut of less than 8 m and 30 degrees counts as motion too (`leaped` in `crates/world/src/arcade/seats.rs`). The picture then smears for a few frames. *Small, low priority.*
 - **Patterns of custom materials change once every 16 km** in a streamed world, unless their period divides 16,384 m (`opening_place` in `global.wgsl`, described in [custom materials](custom-materials.md)). *Low priority.*
-- **Coarse surfaces after a jump of the camera.** *Owner: Claude (gaps-work), in progress.* After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
 
 ## Captures and films
 

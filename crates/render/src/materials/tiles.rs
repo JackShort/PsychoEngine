@@ -762,11 +762,19 @@ impl Tiles {
     /// others. Requests of earlier draws are dropped.
     pub fn open(&mut self) {
         self.state.open();
+        self.seek();
+    }
+    /// Forget what the views before a jump of the camera asked for.
+    pub fn seek(&mut self) {
         self.history.clear();
         self.translucent_bits.fill(0);
         self.translucent_active = false;
         self.translucent_dirty = false;
         self.seen = self.state.frame + 1;
+    }
+    /// Whether every tile that the views since `seek` asked for is here.
+    pub fn found(&self) -> bool {
+        !self.history.is_empty() && self.staged.is_empty() && self.requests().is_empty()
     }
     /// Show the tiles the exposure asked for, once they are all here.
     pub fn show(&mut self, d: &w::Device, q: &w::Queue) {

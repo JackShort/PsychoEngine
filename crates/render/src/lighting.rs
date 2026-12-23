@@ -701,7 +701,9 @@ impl Transport{
  pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
     let film=high_rays>0;
     let probes_at=focus;
-    if std::mem::take(self.skipped.get_mut())||f.counts[3]==0{self.field.clear()}
+    let again=std::mem::take(self.skipped.get_mut());
+    self.probe_initialized&=!again;
+    if again||f.counts[3]==0{self.field.clear()}
     self.carried=self.origin!=f.origin.truncate();
     if self.carried{self.shift(q,f.origin.truncate())}
     self.field.follow(focus);

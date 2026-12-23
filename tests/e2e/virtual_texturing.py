@@ -332,6 +332,10 @@ def levels(c, out):
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#465566")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
         dict(op="script.set", id="game", source=step),
+        dict(op="ui.set", source=dict(version=1, css="", jsx="""
+function view(u){return u.game.phase==="playing"?<screen><button id="pause" style={{position:"absolute",right:0,bottom:0}} onPress="pause">II</button></screen>:<screen><button id="begin" autofocus onPress="begin">Start</button>
+  <button id="save" onPress="save">Save</button><button id="load" onPress="load">Load</button></screen>}
+function handle(e){if(e.action)command(e.action==="begin"?"start":e.action,{slot:"local"})}""")),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 6])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 2, 0], fov=50)),
         dict(op="create", id="marker", at=[0, 1, 0], components={"Visual": dict(kind="box", size=[2, 2, 2], color="#b0563a")}),
@@ -387,13 +391,24 @@ def play_levels(c, state, out, native):
         full = {"command": {"kind": "platform", "name": "resolution", "data": {"scale": 1}}}
         steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, full, {"tap": "Enter"}, {"wait": {"phase": "playing"}},
                  {"wait": {"tick": TRAVEL // 3}}, {"inspect": "hall.json"}, {"wait": {"frames": 700}},
-                 {"capture": "vault.png"}, {"inspect": "vault.json"}, {"exit": True}]
-        (work / "script.json").write_text(json.dumps(steps))
-        proc = subprocess.run([exported["executable"], "--size", "960x540", "--audio", "null", "--data", str(work / "data"),
-                               "--script", str(work / "script.json")], capture_output=True, text=True, timeout=600, cwd=work)
-        assert not proc.returncode, proc.stderr[-4000:]
+                 {"capture": "vault.png"}, {"inspect": "vault.json"}, {"press": "pause"}, {"wait": {"node": "save"}},
+                 {"press": "save"}, {"wait": {"frames": 10}}, {"exit": True}]
+        # The first picture after a cold restore has its tiles.
+        again = [{"wait": {"node": "load"}}, {"wait": {"frames": 10}}, full, {"press": "load"},
+                 {"wait": {"phase": "playing"}}, {"wait": {"frames": 1}}, {"capture": "restored.png"},
+                 {"inspect": "restored.json"}, {"exit": True}]
+        for name, script in ("script.json", steps), ("again.json", again):
+            (work / name).write_text(json.dumps(script))
+            proc = subprocess.run([exported["executable"], "--size", "960x540", "--audio", "null", "--data", str(work / "data"),
+                                   "--script", str(work / name)], capture_output=True, text=True, timeout=600, cwd=work)
+            assert not proc.returncode, proc.stderr[-4000:]
         read = lambda name: json.loads((work / name).read_text())
-        hall, vault = read("hall.json"), read("vault.json")
+        hall, vault, restored = read("hall.json"), read("vault.json"), read("restored.json")
+        tiles = restored["metrics"]["graphics"]["virtualTexture"]
+        print("desktop restore", json.dumps({k: tiles.get(k) for k in ("restored", "residentTiles", "missingTiles")}), flush=True)
+        assert not restored["errors"] and restored["hud"]["play"]["level"]["id"] == "vault", restored["errors"]
+        # A busy machine may still be compiling after the two seconds the player gives it.
+        assert tiles["restored"]["ms"] > 2000 or tiles["restored"]["found"] and tiles["residentTiles"] > 0, tiles
         assert not vault["errors"], vault["errors"]
         before, after = hall["metrics"]["graphics"], vault["metrics"]["graphics"]
         assert hall["hud"]["play"]["level"]["id"] == "hall" and vault["hud"]["play"]["level"]["id"] == "vault"
