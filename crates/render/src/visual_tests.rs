@@ -212,7 +212,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let live = run.active_level().unwrap().stream.as_ref().unwrap();
         let shifted = live.rebases != rebases;
         rebases = live.rebases;
-        planner.sync_cells(&shell, &manifest, &region, live, run.state.tick).unwrap();
+        planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
@@ -249,12 +249,27 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     planner.cells.limit_pieces(1 << 20);
     let region = run.stream_region().unwrap();
     let live = run.active_level().unwrap().stream.as_ref().unwrap();
-    planner.sync_cells(&shell, &manifest, &region, live, run.state.tick).unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
     let report = planner.cells.report(planner.roots.len());
     assert!(report["standIns"].as_u64().unwrap() > 0 && report["placements"].as_u64().unwrap() > 0, "{report}");
     let drawn = |id: &str| planner.cells.draws(id, "box", None);
     let ids = w.content(live.cells()[0]).unwrap().entities.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
     assert!(ids.iter().all(|id| drawn(id) == planner.roots.iter().any(|r| r.id == *id)));
+
+    // A model past the live cells takes room for its triangles alone, and
+    // gives it back once the view no longer asks for it.
+    let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+    planner.cells.limit_pieces(1 << 20);
+    let (whole, far) = (room(&planner), [live.origin[0] - 9, 0, 3]);
+    let there = w.glimpse(far).unwrap();
+    let tree = *there.trees.iter().find(|t| there.entities[t.0].id.starts_with("crate.")).unwrap();
+    planner.sync_cells(&shell, &manifest, &region, live, &[(there.clone(), tree)], run.state.tick).unwrap();
+    let id = &there.entities[tree.0].id;
+    assert!(planner.cells.beyond(far, tree.0) && planner.roots.iter().any(|r| r.id == *id));
+    planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+    assert!(!planner.cells.beyond(far, tree.0) && planner.roots.iter().all(|r| r.id != *id));
+    let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
+    assert_eq!(room(&planner) + parts - 1, whole);
 }
 
 #[test]

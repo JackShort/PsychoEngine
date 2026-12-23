@@ -345,6 +345,12 @@ impl World {
         let mut cache = self.cache.lock().unwrap();
         Ok(cache.entry(c).or_insert(made).clone())
     }
+    /// Content of a cell for a look from afar. It is derived again unless the
+    /// simulation holds it, so a wide view does not fill the cache.
+    pub fn glimpse(&self, c: Cell) -> Result<Arc<Content>> {
+        let held = self.cache.lock().unwrap().get(&c).cloned();
+        held.map_or_else(|| Content::new(self, c).map(Arc::new), Ok)
+    }
     pub fn cached(&self, c: Cell) -> bool {
         self.cache.lock().unwrap().contains_key(&c)
     }

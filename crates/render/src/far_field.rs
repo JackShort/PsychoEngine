@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[path = "stream_cells.rs"]
 mod stream_cells;
 use stream_cells::*;
+#[path = "far_stands.rs"]
+mod stands;
 
 const SKIRT: f32 = 3.0;
 const TERRAIN_BYTES: u64 = 24;
@@ -41,6 +43,9 @@ struct Uniform {
     sun_depth: [f32; 4],
     sun_mid: [f32; 4],
     sun_more: [f32; 4],
+    sky: [f32; 4],
+    zenith: [f32; 4],
+    sky_diffuse: [[f32; 4]; 9],
 }
 
 /// Depth of the sun cascades drawn before the scene, and their filter.
@@ -49,6 +54,9 @@ pub(crate) struct SunMaps<'a> {
     pub pair: &'a w::TextureView,
     pub distant: &'a w::TextureView,
     pub filter: &'a w::Sampler,
+    /// The sky as distant models fade into it, and its sampler.
+    pub sky: &'a w::TextureView,
+    pub wrap: &'a w::Sampler,
 }
 
 /// What draws the field: near the camera, and at the horizon.
@@ -57,6 +65,8 @@ pub(crate) struct Pipelines {
     horizon: RenderPipeline,
     proxy: RenderPipeline,
     proxy_horizon: RenderPipeline,
+    stand: RenderPipeline,
+    stand_horizon: RenderPipeline,
     /// Of the attachments they draw into.
     formats: &'static [TextureFormat],
 }
@@ -93,6 +103,7 @@ pub(crate) struct Field {
     narrow: bool,
     /// A lamp has shone in this world.
     lamps: bool,
+    stands: stands::Stands,
 }
 
 
@@ -243,6 +254,11 @@ impl Field {
     /// Force a terrain & visual cache refresh on the next frame (e.g. after a level commit).
     pub(crate) fn invalidate(&mut self) {
         self.signature = 0;
+        self.stands = Default::default();
+    }
+    /// Bytes of the pictures that stand for distant models.
+    pub(crate) fn picture_bytes(&self) -> usize {
+        self.stands.bytes() as usize
     }
 }
 
@@ -278,6 +294,8 @@ fn layout(d: &Device) -> w::BindGroupLayout {
                 ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
                 count: None,
             },
+            stands::texture_entry(4, w::TextureViewDimension::D2),
+            stands::sampler_entry(5),
         ],
     })
 }
@@ -331,25 +349,40 @@ impl Pipelines {
                 ],
             }),
         ];
-        let own = layout(d);
-        let frame = lamps.then(|| crate::plugin::create_plugin_frame_bind_group_layout(d));
-        let groups = [frame.as_ref(), Some(&own)];
-        let pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: Some("far field"),
-            bind_group_layouts: &groups[usize::from(!lamps)..],
-            immediate_size: 0,
+        let models = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("far models"),
+            source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_stands(lamps).into()),
         });
+        let stand = [Some(stands::ROW)];
+        let own = layout(d);
+        let [cells, look] = stands::layouts(d);
+        let frame = lamps.then(|| crate::plugin::create_plugin_frame_bind_group_layout(d));
+        let groups = [frame.as_ref(), Some(&own), Some(&cells), Some(&look)];
+        let bound = |end: usize| {
+            d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some("far field"),
+                bind_group_layouts: &groups[usize::from(!lamps)..end],
+                immediate_size: 0,
+            })
+        };
+        let layouts = [bound(2), bound(4)];
         let make = |vs: &str, buffers: &[Option<w::VertexBufferLayout<'_>>]| {
+            let model = vs.starts_with("stand");
+            let module = if model { &models } else { &module };
             d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(vs),
-                layout: Some(&pipeline_layout),
+                layout: Some(&layouts[usize::from(model)]),
                 vertex: w::VertexState {
-                    module: &module,
+                    module,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers,
                 },
-                primitive: w::PrimitiveState { cull_mode: None, ..Default::default() },
+                primitive: w::PrimitiveState {
+                    cull_mode: None,
+                    topology: if model { w::PrimitiveTopology::TriangleStrip } else { w::PrimitiveTopology::TriangleList },
+                    ..Default::default()
+                },
                 depth_stencil: Some(w::DepthStencilState {
                     format: DEPTH,
                     depth_write_enabled: Some(true),
@@ -359,8 +392,8 @@ impl Pipelines {
                 }),
                 multisample: Default::default(),
                 fragment: Some(w::FragmentState {
-                    module: &module,
-                    entry_point: Some("shade"),
+                    module,
+                    entry_point: Some(if model { "shade_stand" } else { "shade" }),
                     compilation_options: Default::default(),
                     targets: &targets,
                 }),
@@ -373,6 +406,8 @@ impl Pipelines {
             horizon: make("terrain_horizon", &terrain),
             proxy: make("proxy", &proxy),
             proxy_horizon: make("proxy_horizon", &proxy),
+            stand: make("stand", &stand),
+            stand_horizon: make("stand_horizon", &stand),
             formats,
         }
     }
@@ -597,6 +632,15 @@ impl Field {
             sun_depth: f.cascade_depth.to_array(),
             sun_mid: f.cascade_mid.to_array(),
             sun_more: [f.cascade[0] as f32, f.cascade[3] as f32, f.soft.w, 0.],
+            // Match environment_diffuse in global.wgsl.
+            sky: [
+                if f.sky.x < 0.5 && f.cloud_ctrl[3] & 2 != 0 { 2. } else if f.sky.w >= 0.5 { 1. } else { 0. },
+                f.sky.y * std::f32::consts::TAU,
+                f.sky.z,
+                f.sky.x,
+            ],
+            zenith: f.zenith.to_array(),
+            sky_diffuse: f.sky_diffuse.map(|v| v.to_array()),
         };
         queue.write_buffer(&g.uniform, 0, bytemuck::bytes_of(&u));
         // The maps change with quality settings, so bind the current ones.
@@ -608,6 +652,8 @@ impl Field {
                 w::BindGroupEntry { binding: 1, resource: w::BindingResource::TextureView(sun.pair) },
                 w::BindGroupEntry { binding: 2, resource: w::BindingResource::TextureView(sun.distant) },
                 w::BindGroupEntry { binding: 3, resource: w::BindingResource::Sampler(sun.filter) },
+                tex(4, sun.sky),
+                sample(5, sun.wrap),
             ],
         });
         // Only the default projection uses the compressed horizon band.
@@ -620,9 +666,9 @@ impl Field {
         if let Some((_, frame)) = lamps {
             pass.set_bind_group(0, frame, &[]);
         }
-        let layers = [(&p.near, &p.proxy), (&p.horizon, &p.proxy_horizon)];
+        let layers = [(&p.near, &p.proxy, &p.stand), (&p.horizon, &p.proxy_horizon, &p.stand_horizon)];
         let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
-        for (pass_idx, (ground, boxes)) in layers.into_iter().take(passes).enumerate() {
+        for (pass_idx, (ground, boxes, models)) in layers.into_iter().take(passes).enumerate() {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);
                 pass.set_bind_group(own, &bind, &[]);
@@ -656,6 +702,8 @@ impl Field {
                     pass.draw_indexed(0..*n, 0, *start..*start + *count);
                 }
             }
+            pass.set_bind_group(own, &bind, &[]);
+            self.stands.draw(pass, models, own + 1);
         }
     }
 }
@@ -895,6 +943,10 @@ impl Renderer {
                 }
             }
 
+            if let Some(fade) = field.stands.fade(*c) {
+                hlod_fade = 0.;
+                batched.extend(field.stands.rest(*c).chunks(12).filter_map(|row| legacy_proxy_instance(row, off, None, fade)));
+            }
             if hlod_fade > 0.001
                 && let Some(hlod) = &pack.hlod
             {
@@ -923,7 +975,7 @@ impl Renderer {
         // Retained non-live packages render their HLOD quadrant clusters in the
         // mid-range band and smoothly cross-fade into far page stand-ins.
         for (&c, pack) in &field.packs {
-            if !shown(c) || live_set.contains(&c) {
+            if !shown(c) || live_set.contains(&c) || field.stands.fade(c).is_some() {
                 continue;
             }
             let Some(hlod) = pack.hlod.as_ref().filter(|h| !h.clusters.is_empty()) else {
@@ -1031,9 +1083,11 @@ impl Renderer {
                 {
                     continue;
                 }
-                let fade = cell_standin_fade.get(&pc.cell).copied().unwrap_or(1.0);
+                let models = field.stands.fade(pc.cell);
+                let fade = models.or(cell_standin_fade.get(&pc.cell).copied()).unwrap_or(1.0);
                 let cell_off = offset(pc.cell);
-                for row in pc.proxies.chunks(12) {
+                let boxes = if models.is_some() { field.stands.rest(pc.cell) } else { &pc.proxies };
+                for row in boxes.chunks(12) {
                     if let Some((key, inst)) = legacy_proxy_instance(row, cell_off, None, fade) {
                         far_rows.push((d, key, inst));
                     }
@@ -1097,7 +1151,9 @@ impl Renderer {
             "vegetationInstances": vegetation_count,
             "assetCacheBytes": field.asset_cache.bytes(),
             "assetCacheEntries": field.asset_cache.len(),
+            "farModels": field.stands.report(),
         });
+        field.stands.place(&self.device, &self.queue, visuals, offset);
 
         let g = field.gpu.as_mut().unwrap();
         if !rows.is_empty() {
@@ -1352,7 +1408,7 @@ mod tests {
         assert_eq!(names, ["terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
-        assert_eq!(std::mem::size_of::<Uniform>(), 1696);
+        assert_eq!(std::mem::size_of::<Uniform>(), 1872);
         assert_eq!(std::mem::size_of::<Uniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuInstance>() as u64, INSTANCE_BYTES);
         assert_eq!(TERRAIN_BYTES, 24);
@@ -1778,5 +1834,21 @@ mod tests {
         assert!((inst.centre_mode[0] - 10.0).abs() < 1e-4, "{:?}", inst.centre_mode);
         assert!((inst.centre_mode[1] - 2.5).abs() < 1e-4, "{:?}", inst.centre_mode);
         assert!((inst.centre_mode[2] - (-6.0)).abs() < 1e-4, "{:?}", inst.centre_mode);
+    }
+
+    #[test]
+    fn far_pictures_fit_their_budget_and_trees_shade_each_other() {
+        // One look gets what it wants. Many shrink, the rarest first.
+        assert_eq!(stands::share(&[(256, 1)]), [Some(256)]);
+        let many = stands::share(&(1..=40).map(|n| (256, n)).collect::<Vec<_>>());
+        assert!(many.iter().all(|e| e.is_some()) && many.is_sorted(), "{many:?}");
+        assert!(many.iter().flatten().map(|&e| stands::bytes(e)).sum::<u64>() <= stands::BUDGET);
+        // With far too many looks, the rarest get none.
+        let crowd = stands::share(&(1..=9000).map(|n| (64, n)).collect::<Vec<_>>());
+        assert!(crowd[0].is_none() && crowd[8999].is_some());
+
+        let trees = |n: usize| stands::shelter(vec![([2., 6.], Vec3::ONE); n].into_iter(), 32.);
+        assert_eq!(trees(0)[0], 0.);
+        assert!((trees(4)[1] - 12.).abs() < 1e-3 && (trees(8)[0] - 2. * trees(4)[0]).abs() < 1e-6);
     }
 }

@@ -2071,8 +2071,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
       if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights[..vm_seen]);v.set_bends(&f);}
+      let beyond=self.far_models(game,&sights[..seen],alpha,!camera.live);
+      let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
-          v.sync_cells(&game.project,&r.world.manifest,&region,live,game.run.state.tick).map_err(err)?;
+          v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
       }
       let shift=r.lamps.sync(&game.run).map_err(err)?;
       if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
@@ -2417,7 +2419,7 @@ impl Renderer{
       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()
           +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.gpu_bytes()+r.transport.bytes
           +if r.custom_materials.enabled{r.custom_materials.buffer.size()as usize}else{0}
-          +r.fx.bytes()+self.water_records_fallback.size()as usize+349524+std::mem::size_of::<Frame>();
+          +r.fx.bytes()+self.cells.picture_bytes()+self.water_records_fallback.size()as usize+349524+std::mem::size_of::<Frame>();
       if let Some(a)=list.as_deref_mut(){
           a.push(json!({"id":"localShadows","bytes":r.local.bytes()}));
           a.push(json!({"id":"volumeGrid","bytes":r.medium.bytes}));
@@ -2593,7 +2595,8 @@ impl Renderer{
       self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats())).zip(Some(&self.bind.plugin_frame[i]))
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
-      far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter}
+      far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
+          sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile}
   }
   fn ensure_drawn_custom_pipelines(&mut self,ids:bool)->bool{
       if self.program.custom.is_empty(){return false}

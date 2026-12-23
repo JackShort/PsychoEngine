@@ -402,9 +402,12 @@ fn round(v: f32) -> f32 {
 }
 /// Proxies for every visual in a cell, in cell-local metres, actors flagged.
 pub fn proxies(content: &Content) -> (Vec<f32>, Vec<String>) {
+    proxies_of(content, |_| true)
+}
+fn proxies_of(content: &Content, shown: impl Fn(usize) -> bool) -> (Vec<f32>, Vec<String>) {
     let mut out = vec![];
     let mut ids = vec![];
-    for &(i, end) in &content.trees {
+    for &(i, end) in content.trees.iter().filter(|t| shown(t.0)) {
         let tree = &content.entities[i..end];
         let mut frames: Vec<(Vec3, Quat)> = vec![];
         for e in tree {
@@ -437,11 +440,66 @@ pub fn proxies(content: &Content) -> (Vec<f32>, Vec<String>) {
 }
 /// The largest static proxies of a cell, merged to at most `PROXIES`.
 pub fn standins(content: &Content) -> Vec<f32> {
-    let (all, ids) = proxies(content);
+    standins_of(content, |_| true)
+}
+/// The same for the trees whose first entity `shown` picks.
+pub fn standins_of(content: &Content, shown: impl Fn(usize) -> bool) -> Vec<f32> {
+    let (all, ids) = proxies_of(content, shown);
     let mut rows = all.chunks(STRIDE).zip(&ids).filter(|(_, id)| id.is_empty()).map(|(r, _)| r).collect::<Vec<_>>();
     rows.sort_by(|a, b| (b[4] * b[5] * b[6]).total_cmp(&(a[4] * a[5] * a[6])));
     rows.truncate(PROXIES);
     rows.into_iter().flatten().copied().collect()
+}
+/// A static tree of a cell with a look that no stand-in box has.
+#[derive(Clone, Debug)]
+pub struct Stand {
+    /// First entity of the tree and the end of it.
+    pub tree: (usize, usize),
+    /// Equal for trees that look the same apart from where their root is.
+    pub look: u64,
+    /// Placement of the root in cell-local metres.
+    pub at: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+/// Whether a box, ball or cylinder of one colour is not all there is to see.
+fn modelled(v: &crate::Visual) -> bool {
+    let mut found = false;
+    v.drawable(&mut |p| {
+        let plain = matches!(p.kind.as_str(), "box" | "plane" | "sphere" | "ellipsoid" | "cylinder" | "capsule");
+        found |= p.asset.is_some() || p.material.is_some() || !p.materials.is_empty() || !plain;
+    });
+    found
+}
+/// Trees of a cell that never move and show more than plain shapes.
+pub fn stands(w: &World, content: &Content) -> Vec<Stand> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut out = vec![];
+    for &tree in &content.trees {
+        let all = &content.entities[tree.0..tree.1];
+        let root = &all[0];
+        if super::world::mobile(&root.components) || !all.iter().any(|e| e.components.visual.as_ref().is_some_and(|v| v.visible && modelled(v))) {
+            continue;
+        }
+        let mut h = DefaultHasher::new();
+        // Every copy of a stamp is its prefab.
+        let stamp = root.id.split('.').next().filter(|_| super::stamp::home(&root.id).is_some());
+        match stamp.and_then(|id| w.stream.stamps.iter().find(|s| s.id == id)) {
+            Some(s) => ("stamp", &s.prefab).hash(&mut h),
+            None => {
+                for (k, e) in all.iter().enumerate() {
+                    let parent = e.parent.as_ref().and_then(|p| all.iter().position(|x| &x.id == p));
+                    let c = &e.components;
+                    crate::fingerprint(&(parent, (k > 0).then_some(&c.transform), &c.visual)).hash(&mut h);
+                }
+            }
+        }
+        let t = &root.components.transform;
+        let mut at = Vec3::from_array(t.translation);
+        at.y += content.ground.height(at.x, at.z);
+        out.push(Stand { tree, look: h.finish(), at, rotation: safe_quat(t.rotation), scale: Vec3::from_array(t.scale) });
+    }
+    out
 }
 /// One catalogue page: far terrain heights and stand-ins for 16 x 16 cells.
 pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {

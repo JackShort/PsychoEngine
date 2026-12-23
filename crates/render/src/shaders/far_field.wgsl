@@ -30,6 +30,12 @@ struct U {
     sun_depth: vec4f, // metres spanned by clip depth
     sun_mid: vec4f,   // clip depth of the centre
     sun_more: vec4f,  // cascade count, detail cascade ready, its texel size
+    // How the sky lights a model: 0 by height alone, 1 by `sky_diffuse` turned
+    // by the angle that follows and scaled, 2 by `sky_diffuse` as it is. Then
+    // the scale, and what `sky_image` holds as in global.wgsl.
+    sky: vec4f,
+    zenith: vec4f,
+    sky_diffuse: array<vec4f, 9>,
 }
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var far_pair: texture_depth_2d_array;
@@ -373,6 +379,19 @@ fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
     return min(fresnel * (ndf * vis), vec3f(4.0));
 }
 
+// A lit point: its own surface, before any light reaches it.
+struct Matter {
+    n: vec3f,
+    albedo: vec3f,
+    roughness: f32,
+    metallic: f32,
+    emission: f32,
+    // What is left of the sun and of the sky's light.
+    shadow: f32,
+    ao: f32,
+    translucency: f32,
+}
+
 @fragment fn shade(v: V) -> Pixel {
     // Complementary 4x4 Bayer screen-door cross-fade & alpha cutout.
     let fade = v.mat.w;
@@ -392,10 +411,8 @@ fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
         }
     }
 
-    let L = normalize(select(vec3f(0.3, 0.9, 0.2), u.sun.xyz, dot(u.sun.xyz, u.sun.xyz) > 1e-6));
-    let to_eye = u.eye.xyz - v.p;
-    let d = length(to_eye);
-    let Vdir = to_eye / max(d, 1e-4);
+    let L = sun_way();
+    let d = distance(u.eye.xyz, v.p);
 
     var n = normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6));
     var albedo = v.c;
@@ -465,6 +482,25 @@ fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
         roughness = max(roughness, 0.76);
         ao = 0.94;
     }
+    return light(v, Matter(n, albedo, roughness, metallic, emission, shadow, ao, translucency));
+}
+
+fn sun_way() -> vec3f {
+    return normalize(select(vec3f(0.3, 0.9, 0.2), u.sun.xyz, dot(u.sun.xyz, u.sun.xyz) > 1e-6));
+}
+fn light(v: V, m: Matter) -> Pixel {
+    let L = sun_way();
+    let to_eye = u.eye.xyz - v.p;
+    let d = length(to_eye);
+    let Vdir = to_eye / max(d, 1e-4);
+    let n = m.n;
+    let albedo = m.albedo;
+    let roughness = m.roughness;
+    let metallic = m.metallic;
+    let emission = m.emission;
+    let ao = m.ao;
+    let translucency = m.translucency;
+    var shadow = m.shadow;
 
     if shadow > 0.0 && (dot(n, L) > 0.0 || translucency > 0.0) {
         shadow *= far_umbra(v.p, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), L);
@@ -504,8 +540,9 @@ fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
     let through = exp(-d * (u.aerial.x * exp(-h) + u.aerial.w));
     let sun_scatter = pow(max(dot(-Vdir, L), 0.0), 6.0) * u.direct.rgb * 0.045;
     let fog_color = u.horizon.rgb + sun_scatter * (1.0 - through);
-    c = mix(fog_color, c, through);
-
+    return pixel(v, mix(fog_color, c, through));
+}
+fn pixel(v: V, c: vec3f) -> Pixel {
     var o: Pixel;
     o.color = vec4f(min(c, vec3f(36.)), 1.);
     let uv = v.old.xy / max(v.old.w, 0.000001) * vec2f(.5, -.5) + .5;

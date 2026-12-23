@@ -76,7 +76,7 @@ A `Visual` in a cell draws with the same pipeline as one in the shared scene. It
 
 The export packs each distinct mesh once, whatever the number of cells and stamps that place it. `visuals.cells` in `scenery.json` maps a mesh to its model and to `places`, the most copies that can be live together. That bound comes from the live-set rule: how many cells `release` can hold around each focus, up to `maxLive`, the fullest of them, the copies stamps can add, and room for actors away from home. The player reserves per-copy GPU room for that many when the level opens. The packages of the cells hold no geometry.
 
-A placement comes from the catalogue the simulation already holds. It appears on the tick its cell goes live, it cannot arrive late and it needs no package. Collision and navigation never read what was drawn. The placement keeps its identity, motion history and detail level through a rebase. A moving actor keeps them while it visits another cell. For 24 ticks after a cell goes live, its distant boxes dissolve over the models. After a release, the models of still actors stay for the same time while the boxes return.
+A placement comes from the catalogue the simulation already holds. It appears on the tick its cell goes live, it cannot arrive late and it needs no package. Collision and navigation never read what was drawn. The placement keeps its identity, motion history and detail level through a rebase. A moving actor keeps them while it visits another cell. For 24 ticks after a cell goes live, its [distant pictures](#distant-models) dissolve over the models. After a release, the models of still actors stay for the same time while the pictures return.
 
 Some content still draws as a stand-in from the cell package:
 
@@ -85,6 +85,20 @@ Some content still draws as a stand-in from the cell package:
 - Exports from before this format. Their `scenery.json` has no `visuals.cells`. They play as they did. Export again to get the models.
 
 Traced indirect light sees a cell's models as boxes. Presentation cloth and hair simulation run in the shared scene only. The geometry and textures of all cell models load with the level, so `game.budgets.geometry` covers every model a cell can place, once each.
+
+### Distant models
+
+Models in cells that are not live draw too, out to `far.cells`. A forest reaches the horizon without another file to download, because both players work out where its trees stand from the catalogue they already hold.
+
+- Each different look gets pictures from 8 × 8 directions above its horizon when it first comes into reach. All stamps of one prefab have one look. The pictures hold color, cover, normals, depth and roughness, at 32 to 256 texels along an edge. The sun, the sky, lamps and haze light them as they light a live model.
+- A distant model is one upright card that blends the three nearest pictures. Up to 65,536 are drawn at once, nearest cells first.
+- Where the eye is so near that a texel would cover more than two pixels, the model itself stands, with its shadow, although its cell is not live. That is limited to 1.5 million triangles and to the room for placements that the live cells leave. The rest stay pictures.
+- All pictures share 64 MiB. When there are too many looks, the largest pictures shrink first. The looks that still find no room keep their boxes.
+- Live play spreads the work over several frames, so a forest fills in from near to far in the first seconds after the level opens. Films, captures and sweeps finish it before they draw.
+
+These draw as boxes past the live cells: models that move, models with a skeleton or blend shapes, plain shapes of one color without a material, `Prop` components, and exports without `visuals.cells`. Set `far.standins` to 0 to draw neither boxes nor pictures.
+
+Distant models cast no shadow on the ground. Under each other they are as dark as the models in their cell make it on average. The pictures do not sway in the wind.
 
 ## Lamps in cells
 
@@ -102,11 +116,11 @@ A lamp keeps its place in the list for as long as it shines, so its shadow maps 
 
 The cell renderer draws inside the forward pass, before the sky. Live cells with a package get ground at full lattice detail. Visuals without a packed model render across seven built-in procedural shapes (box, geodesic sphere, cylinder/pillar, capsule, cone/tree canopy, plane/slab and 3-blade grass tufts) plus imported model meshes stored in a bounded LRU streamed-asset mesh cache (evicting least-recently-used and released-cell meshes automatically). Visuals carry per-instance PBR-like shading attributes (albedo, roughness, metallic, emission and opacity) and fall back cleanly to legacy `proxies` on older packages. Moving cell actors follow their interpolated `roots` poses.
 
-Mid-range cells render their per-cell `hlod` quadrant clusters between full-detail live cells and distant page stand-ins using a complementary 4×4 Bayer screen-door cross-fade over both the `live → HLOD` and `HLOD → stand-in` transition bands so cells never hard-pop when loading or releasing. Catalogue pages within `far.cells` give coarse ground: full page detail within one page of the focus, half beyond. Skirts under every page and cell edge hide joins between detail levels. Ground and stand-ins past the 490 m far plane are drawn a second time in a thin band at the back of the depth range, ordered by distance, so terrain continues to the horizon and hills still hide stand-ins behind them. Stand-ins for cells outside the live and HLOD-covered sets are taken nearest first, up to `far.standins`.
+Mid-range cells render their per-cell `hlod` quadrant clusters between full-detail live cells and distant page stand-ins using a complementary 4×4 Bayer screen-door cross-fade over both the `live → HLOD` and `HLOD → stand-in` transition bands so cells never hard-pop when loading or releasing. Catalogue pages within `far.cells` give coarse ground: full page detail within one page of the focus, half beyond. Skirts under every page and cell edge hide joins between detail levels. Ground and stand-ins past the 490 m far plane are drawn a second time in a thin band at the back of the depth range, ordered by distance, so terrain continues to the horizon and hills still hide stand-ins behind them. Stand-ins for cells outside the live and HLOD-covered sets are taken nearest first, up to `far.standins`. In a cell that shows its [distant models](#distant-models), boxes and clusters stand only for what has no picture.
 
 Streamed terrain evaluates procedural layered materials (meadow/turf on flats, valley/shoreline sediment in low or concave terrain, stratified rock on steep slopes, plus distance-faded micro-normals and local curvature ambient occlusion) using rebase-invariant modular world coordinates (1,024 m integer period) so floating-origin shifts produce zero texture swimming even hundreds of kilometres from the world origin. Each terrain vertex encodes 4-cardinal heightfield horizon elevation angles for dynamic analytic sun self-shadowing and sky visibility occlusion alongside GGX sun specular, hemisphere sky ambient, the sun shadow cascades that the scene drew and atmospheric aerial perspective with forward sun scattering. Live cells also spawn deterministic GPU-instanced vegetation tufts (hashed purely from integer cell coordinates and lattice index, culled by slope, static obstacle footprints and distance with smooth fade and rebase-invariant wind sway) within a strict instance budget and with zero simulation state impact.
 
-With several views (split screen or a headset), each view draws the far field from its own camera. Telemetry reports `pages`, `packs`, `manifests`, `bundles`, `groundVertices`, `groundTriangles`, `groundBytes`, `hlodClusters`, `modelVisuals`, `vegetationInstances`, `assetCacheBytes`, `assetCacheEntries` and the `instances` tuple (`[total, standins, statics]`). The renderer drops pages and manifests more than one page beyond reach, packages more than three cells from the focus, and cached asset meshes no longer referenced by resident cells.
+With several views (split screen or a headset), each view draws the far field from its own camera. Telemetry reports `pages`, `packs`, `manifests`, `bundles`, `groundVertices`, `groundTriangles`, `groundBytes`, `hlodClusters`, `modelVisuals`, `vegetationInstances`, `assetCacheBytes`, `assetCacheEntries`, the `instances` tuple (`[total, standins, statics]`) and `farModels`, with the number of `models`, `cells` and `looks` that draw as pictures and their `pictureBytes`. `graphics.geometry.visuals.cells.beyond` counts the models that stand past the live cells. The renderer drops pages and manifests more than one page beyond reach, packages more than three cells from the focus, and cached asset meshes no longer referenced by resident cells.
 
 ## Navigation
 
@@ -162,6 +176,17 @@ The agent test's 4,096-cell world (`tests/e2e/levels_stream.py`) gives these fig
 | Browser draw | 100,488 ground triangles (2.5 MB of buffers), 2,048 stand-ins, 35 live static visuals |
 | Desktop player, Apple silicon, after about five cells | 43 files read (3.5 MB). 16 pages and 15 packages resident. 99,888 ground triangles, 2,048 stand-ins |
 | Desktop route of 1,500 ticks | Same digest as the headless runner. 0.66 s to simulate in the exported player |
+
+A forest of 64 × 64 cells of 32 m, with up to 14 trees and rocks of five models in each, compared with the boxes that it drew before (desktop player, Apple silicon, 1280 × 720 at twice the pixel density, four views):
+
+| Quantity | Boxes | Pictures |
+| --- | --- | --- |
+| Models past the live cells | up to 2,048 boxes | 33,586 in 2,392 cells, to the horizon |
+| Extra download | none | none |
+| Memory for pictures | none | 49 MB. 65 MB in a browser |
+| Processor time to record a frame | 2.2–2.7 ms | 2.1–2.3 ms |
+| Graphics time, 90th percentile | 5.6–9.8 ms | 6.8–10.2 ms |
+| Browser frame interval at p50 | 8.3 ms (vsync) | 8.3 ms (vsync). 17–18 ms at p95 in the first seconds |
 
 Each engine call replays the saved recording before it steps, so a call's wall time grows with the run's length. Per simulated tick, the cost matches the native figure.
 

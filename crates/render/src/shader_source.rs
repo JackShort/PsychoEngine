@@ -76,6 +76,16 @@ pub fn far_field(lamps: bool) -> String {
     let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}";
     [field, dark].join("\n")
 }
+/// The models of cells that are not live, lit as the ground is. Their own
+/// bindings follow those of the field.
+pub fn far_stands(lamps: bool) -> String {
+    let own = [include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_stands.wgsl")].join("\n");
+    let own = if lamps { own.replace("@group(2)", "@group(3)").replace("@group(1)", "@group(2)").replace("@group(0)", "@group(1)") } else { own };
+    [far_field(lamps), own].join("\n")
+}
+pub fn far_bake() -> String {
+    [include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_bake.wgsl")].join("\n")
+}
 
 pub fn image_formation() -> String {
     let screen = include_str!("shaders/screen.wgsl");
@@ -144,6 +154,9 @@ mod live_shader_tests {
         validate_wgsl("diagnostic_overlay.wgsl", &link(include_str!("shaders/diagnostic_overlay.wgsl"), false));
         validate_wgsl("far_field.wgsl", &far_field(false));
         validate_wgsl("far_field.wgsl with lamps", &far_field(true));
+        validate_wgsl("far_stands.wgsl", &far_stands(false));
+        validate_wgsl("far_stands.wgsl with lamps", &far_stands(true));
+        validate_wgsl("far_bake.wgsl", &far_bake());
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
         #[cfg(feature = "portable-ui")]
         {

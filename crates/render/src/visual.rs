@@ -1529,6 +1529,7 @@ impl Planner {
                 ..Default::default()
             });
             let direct = root.controller.as_deref() == Some(root.id.as_str());
+            let beyond = root.home.as_ref().is_some_and(|h| h.far);
             // An actor that left its cell is where its pose says, or nowhere.
             let lost = root.home.is_some() && root.movable && !driven;
             if lost || !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
@@ -2164,7 +2165,7 @@ impl Planner {
                         response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
                     } else { 1. };
                     let coverage = coverage * (1. - transmission);
-                    if part.gi && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
+                    if part.gi && !beyond && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
                         let emitted = if eff_rtt_slot.is_some() {
                             color * part.emission * state.emission * override_emission
                         } else {
@@ -3455,13 +3456,21 @@ impl Visuals {
         }
     }
     /// Match the placements to the live cells of a streamed world.
-    pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, tick: u32) -> Result<bool, String> {
+    pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, beyond: &[cells::Beyond], tick: u32) -> Result<bool, String> {
         self.planner.frame = Some(world::levels::stream::offset(live.origin, [0; 3], region.world.size()));
-        self.planner.sync_cells(project, manifest, region, live, tick)
+        self.planner.sync_cells(project, manifest, region, live, beyond, tick)
     }
     /// Whether the planner draws this entry of a cell package.
     pub fn draws_cell(&self, entity: &str, kind: &str, asset: Option<&str>) -> bool {
         self.planner.cells.draws(entity, kind, asset)
+    }
+    /// Whether a tree of a cell that is not live has its models, by the first
+    /// entity of the tree.
+    pub(crate) fn stands_beyond(&self, cell: world::levels::cells::Cell, tree: usize) -> bool {
+        self.planner.cells.beyond(cell, tree)
+    }
+    pub(crate) fn view_pieces(&self, project: &Project, manifest: &Manifest, tree: &cells::Beyond) -> Option<Vec<cells::ViewPiece>> {
+        self.planner.view_pieces(project, manifest, tree)
     }
     /// The entity behind a tag that a streamed cell's placement holds.
     pub fn cell_label(&self, tag: u32) -> Option<&str> {

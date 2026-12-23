@@ -269,6 +269,13 @@ impl Materials{
     pub(crate) fn shown(&self)->[[f32;4];MAX_LAYERS]{
         std::array::from_fn(|i|if !self.detail_known&&self.parameters[i][0]>512.{self.detail.base[i]}else{self.parameters[i]})
     }
+    /// Edge and first level of the 512 map that a layer has loaded, and its
+    /// flags. `None` until it has one.
+    pub(crate) fn base(&self,slot:u32)->Option<[f32;3]>{
+        let row=self.parameters.get(slot as usize)?;
+        let row=if row[0]>512.{&self.detail.base[slot as usize]}else{row};
+        (row[0]>0.).then(||[row[0],row[1],row[2]])
+    }
     fn publish(&self,q:&w::Queue){q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.shown()));}
     /// Whether a material lost its finer maps since the last call.
     pub fn take_changed(&mut self)->bool{std::mem::take(&mut self.changed)}

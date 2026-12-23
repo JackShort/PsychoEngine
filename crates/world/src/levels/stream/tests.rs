@@ -845,6 +845,18 @@ fn rich_cell_packages_emit_structured_visuals_assets_and_hlod_clusters() {
         .unwrap();
     assert!(row["hlod"]["modelVisuals"].as_u64().unwrap() >= 2);
     assert!(row["hlod"]["radius"].as_f64().unwrap() > 4.0);
+
+    // Only the tower shows more from afar than a box, on its ground.
+    let content = w.glimpse([0, 0, 0]).unwrap();
+    let stands = far::stands(&w, &content);
+    assert_eq!(stands.len(), 1);
+    assert_eq!(content.entities[stands[0].tree.0].id, "watchtower");
+    assert_eq!([stands[0].at.x, stands[0].at.z], [4., 3.]);
+    assert!((stands[0].at.y - content.ground.height(4., 3.)).abs() < 1e-4);
+    // Its box, and nothing else, leaves the cell when it is shown.
+    let rest = far::standins_of(&content, |i| i != stands[0].tree.0);
+    assert_eq!(far::standins_of(&content, |_| true), far::standins(&content));
+    assert_eq!(rest.len() + far::STRIDE, far::proxies(&content).0.len());
 }
 
 #[test]

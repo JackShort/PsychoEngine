@@ -17,6 +17,29 @@ pub(crate) const HANDOVER: u32 = (world::HZ as u32 * 2) / 5;
 pub(super) struct Home {
     cell: Cell,
     rest: Mat4,
+    /// Stands past the live cells. It gives no light to its surroundings and
+    /// draws the coarsest mesh of a clustered model.
+    pub far: bool,
+}
+/// A static tree of a cell that is not live, near enough to need its models:
+/// the cell's content, and the first entity of the tree with its end.
+pub(crate) type Beyond = (Arc<Content>, (usize, usize));
+
+/// One mesh of a static tree at rest, for the pictures drawn of it from afar.
+pub(crate) struct ViewPiece {
+    pub indices: Range<u32>,
+    /// From the mesh to the root of the tree.
+    pub place: Mat4,
+    pub min: Vec3,
+    pub max: Vec3,
+    /// Linear.
+    pub color: Vec3,
+    pub texture: Option<u32>,
+    /// First level of the texture that has loaded.
+    pub first: f32,
+    pub cutoff: f32,
+    pub roughness: f32,
+    pub repeat: f32,
 }
 #[derive(Default)]
 pub(super) struct Cells {
@@ -34,6 +57,8 @@ pub(super) struct Cells {
     /// Entities the planner draws. One that also holds a prop keeps the
     /// prop's kind and asset, which stay with the cell renderer.
     drawn: HashMap<String, Option<(String, Option<String>)>>,
+    /// First entities of the trees that stand past the live cells.
+    beyond: HashSet<(Cell, usize)>,
     omitted: usize,
 }
 
@@ -51,6 +76,7 @@ struct Want {
     content: Arc<Content>,
     tree: (usize, usize),
     index: usize,
+    far: bool,
 }
 impl Want {
     fn entity(&self) -> &world::Entity {
@@ -100,11 +126,21 @@ impl Cells {
             Some(Some(prop)) => !(prop.0 == kind && prop.1.as_deref() == asset),
         }
     }
+    /// Whether the planner draws the tree that starts with this entity of a
+    /// cell which is not live.
+    pub(super) fn beyond(&self, cell: Cell, tree: usize) -> bool {
+        self.beyond.contains(&(cell, tree))
+    }
     fn claim(&mut self, catalog: &Catalog, root: &mut Root) -> bool {
         let mut need = BTreeMap::<usize, u32>::new();
         let mut pieces = 0;
+        let far = root.home.as_ref().is_some_and(|h| h.far);
         for part in &root.parts {
-            *need.entry(part.slot).or_default() += 1;
+            // Reserved are poses and cluster rows, which none past the live
+            // cells takes. Their only limit is the instance buffer.
+            if !far {
+                *need.entry(part.slot).or_default() += 1;
+            }
             pieces += catalog.models[part.slot].pieces.len();
         }
         if pieces > self.pieces || need.iter().any(|(&slot, &n)| self.free[slot] < n) {
@@ -114,7 +150,7 @@ impl Cells {
         for (slot, n) in need {
             self.free[slot] -= n;
         }
-        for part in root.parts.iter_mut().filter(|p| !p.viewmodel) {
+        for part in root.parts.iter_mut().filter(|p| !p.viewmodel && !far) {
             let rows: Vec<_> = (0..catalog.models[part.slot].pieces.len())
                 .map(|piece| self.jobs.get_mut(&(part.slot, piece)).and_then(Vec::pop))
                 .collect();
@@ -130,26 +166,45 @@ impl Cells {
     }
     fn release(&mut self, catalog: &Catalog, root: Root) {
         self.tags.push_back(root.tag);
+        let far = root.home.as_ref().is_some_and(|h| h.far);
         for part in root.parts {
-            self.free[part.slot] += 1;
+            self.free[part.slot] += u32::from(!far);
             self.pieces += catalog.models[part.slot].pieces.len();
-            for (piece, job) in part.cluster_jobs.into_iter().enumerate() {
-                if let Some(job) = job {
-                    self.jobs.get_mut(&(part.slot, piece)).expect("reserved cluster rows").push(job);
-                }
+            self.give_back(part.slot, part.cluster_jobs);
+        }
+    }
+    /// Hand a standing root from the live cells to the ones past them, or back.
+    /// `None` when the live cells have no room for it.
+    fn turn(&mut self, catalog: &Catalog, mut root: Root, far: bool) -> Option<Root> {
+        let tag = root.tag;
+        let bare = root.parts.iter_mut().map(|p| std::mem::take(&mut p.cluster_jobs)).collect::<Vec<_>>();
+        for (part, jobs) in root.parts.iter().zip(bare) {
+            self.pieces += catalog.models[part.slot].pieces.len();
+            self.free[part.slot] += u32::from(far);
+            self.give_back(part.slot, jobs);
+        }
+        self.tags.push_front(tag);
+        root.home.as_mut()?.far = far;
+        self.claim(catalog, &mut root).then_some(root)
+    }
+    fn give_back(&mut self, slot: usize, rows: Vec<Option<usize>>) {
+        for (piece, job) in rows.into_iter().enumerate() {
+            if let Some(job) = job {
+                self.jobs.get_mut(&(slot, piece)).expect("reserved cluster rows").push(job);
             }
         }
     }
     pub(super) fn report(&self, roots: usize) -> Value {
-        json!({"placements":roots-self.shared,"standIns":self.omitted,"free":self.free.iter().map(|&n|u64::from(n)).sum::<u64>()})
+        json!({"placements":roots-self.shared,"beyond":self.beyond.len(),"standIns":self.omitted,"free":self.free.iter().map(|&n|u64::from(n)).sum::<u64>()})
     }
 }
 
 impl Planner {
     /// Match the cell-owned roots to the live set. A root keeps its motion and
     /// detail history for as long as its entity stays, and across a change of
-    /// the frame origin. Returns whether anything changed.
-    pub(super) fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &Region, live: &Live, tick: u32) -> Result<bool, String> {
+    /// the frame origin. `beyond` lists static trees to place past the live
+    /// cells, the most wanted first. Returns whether anything changed.
+    pub(super) fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &Region, live: &Live, beyond: &[Beyond], tick: u32) -> Result<bool, String> {
         let catalog = &manifest.visuals;
         if catalog.cells.is_empty() {
             return Ok(false);
@@ -159,6 +214,7 @@ impl Planner {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (&region.key, &leaving).hash(&mut h);
+            beyond.iter().for_each(|(c, t)| (c.cell, t.0).hash(&mut h));
             h.finish()
         };
         if self.cells.key == Some(key) {
@@ -167,11 +223,11 @@ impl Planner {
         let w = &region.world;
         let mut wants: Vec<Want> = vec![];
         let mut seen = HashSet::<String>::new();
-        let mut add = |content: &Arc<Content>, tree: (usize, usize)| {
+        let mut add = |content: &Arc<Content>, tree: (usize, usize), far: bool| {
             for index in tree.0..tree.1 {
                 let e = &content.entities[index];
                 if e.components.visual.is_some() && seen.insert(e.id.clone()) {
-                    wants.push(Want { content: content.clone(), tree, index });
+                    wants.push(Want { content: content.clone(), tree, index, far });
                 }
             }
         };
@@ -179,7 +235,7 @@ impl Planner {
             let content = w.content(cell)?;
             for &tree in &content.trees {
                 if live.absent.binary_search(&content.entities[tree.0].id).is_err() {
-                    add(&content, tree)
+                    add(&content, tree, false)
                 }
             }
         }
@@ -187,7 +243,7 @@ impl Planner {
             let Some(cell) = w.home(id) else { continue };
             let content = w.content(cell)?;
             if let Some(&tree) = content.trees.iter().find(|t| content.entities[t.0].id == *id) {
-                add(&content, tree)
+                add(&content, tree, false)
             }
         }
         for &cell in leaving.iter().filter(|&&c| w.cached(c)) {
@@ -195,9 +251,12 @@ impl Planner {
             for &tree in &content.trees {
                 let root = &content.entities[tree.0];
                 if !movable(root, |_| None) {
-                    add(&content, tree)
+                    add(&content, tree, false)
                 }
             }
+        }
+        for (content, tree) in beyond {
+            add(content, *tree, true)
         }
         let size = f64::from(w.size());
         let offset = |c: Cell, from: Cell| {
@@ -213,10 +272,15 @@ impl Planner {
             }
         }
         self.cells.drawn.clear();
+        self.cells.beyond.clear();
         self.cells.omitted = 0;
         for want in &wants {
             let e = want.entity();
-            let root = match old.remove(&e.id) {
+            let mut kept = old.remove(&e.id);
+            if let Some(root) = kept.take_if(|r| r.home.as_ref().is_some_and(|h| h.far != want.far)) {
+                kept = self.cells.turn(catalog, root, want.far);
+            }
+            let root = match kept {
                 Some(mut root) => {
                     if moved {
                         for part in &mut root.parts {
@@ -233,7 +297,7 @@ impl Planner {
                 },
             };
             let Some(mut root) = root else {
-                self.cells.omitted += 1;
+                self.cells.omitted += usize::from(!want.far);
                 continue;
             };
             if let Some(home) = &root.home {
@@ -242,6 +306,12 @@ impl Planner {
             let prop = e.components.prop.as_ref().map(|p| (p.kind.clone(), p.asset.clone()));
             self.cells.drawn.insert(root.id.clone(), prop);
             self.roots.push(root);
+        }
+        for (content, tree) in beyond {
+            let mut seen = content.entities[tree.0..tree.1].iter().filter(|e| e.components.visual.is_some());
+            if seen.all(|e| self.cells.drawn.contains_key(&e.id)) {
+                self.cells.beyond.insert((content.cell, tree.0));
+            }
         }
         self.cells.key = Some(key);
         self.cells.origin = live.origin;
@@ -263,7 +333,7 @@ impl Planner {
             relative: anchor.relative,
             fallback: anchor.fallback,
             visible: anchor.visible,
-            home: Some(Home { cell: content.cell, rest: anchor.fallback }),
+            home: Some(Home { cell: content.cell, rest: anchor.fallback, far: want.far }),
             parts: vec![],
         };
         let rtt: BTreeMap<&str, u32> = self.rtt_slots.iter().map(|(k, &v)| (k.as_str(), v)).collect();
@@ -271,4 +341,119 @@ impl Planner {
         root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, true, false, false, true, "Visual")?;
         Ok(root)
     }
+
+    /// What a static tree of a cell looks like at rest, in the frame of its
+    /// root. `None` when a picture cannot show it: a mesh is missing, bends
+    /// with a skeleton, or nothing of it is solid.
+    pub(super) fn view_pieces(&self, project: &Project, manifest: &Manifest, (content, tree): &Beyond) -> Option<Vec<ViewPiece>> {
+        let mut out = vec![];
+        let mut base = None;
+        for index in tree.0..tree.1 {
+            let want = Want { content: content.clone(), tree: *tree, index, far: true };
+            let e = want.entity();
+            if index == tree.0 {
+                let y = content.ground.height(e.components.transform.translation[0], e.components.transform.translation[2]);
+                let t = &e.components.transform;
+                let place = Mat4::from_scale_rotation_translation(
+                    Vec3::from_array(t.scale),
+                    Quat::from_array(t.rotation).normalize(),
+                    Vec3::from_array(t.translation) + Vec3::Y * y,
+                );
+                base = Some(place.inverse()).filter(Mat4::is_finite);
+            }
+            if e.components.visual.is_none() {
+                continue;
+            }
+            let root = self.cell_root(project, manifest, &want).ok()?;
+            if !root.visible {
+                continue;
+            }
+            for part in &root.parts {
+                let model = &manifest.visuals.models[part.slot];
+                if model.morph_rows() > 0 {
+                    return None;
+                }
+                let mut pose = Pose::default();
+                if !model.rig.is_empty() {
+                    model.rig.sample(&self.keys, part.clip, 0., part.looping, &mut pose);
+                }
+                let place = base? * root.fallback * part.local;
+                for (i, piece) in model.pieces.iter().enumerate() {
+                    if i < 32 && part.section_mask & (1 << i) == 0 || piece.tress == Some(Tress::Strands) {
+                        continue;
+                    }
+                    if piece.skin.is_some() {
+                        return None;
+                    }
+                    let place = piece.node.map_or(place, |n| place * pose.world[n]);
+                    if let Some(piece) = solid(part, i, piece, place) {
+                        out.push(piece);
+                    }
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
+/// The plain surface of one piece, resolved as `extract` does. Glass and
+/// other blended pieces are left out.
+fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece> {
+    let mut m = if part.imported { piece.material.clone() } else { part.finish.clone() };
+    if let Some(layer) = part.override_layer {
+        m.texture = Some(layer);
+        m.average = part.finish.average;
+        m.roughness = 1.;
+        m.cutoff = part.finish.cutoff;
+    }
+    let tint = Vec3::from_slice(&part.finish.color[..3]);
+    let mut color = if part.imported { Vec3::from_slice(&m.color[..3]) } else { Vec3::ONE };
+    let mut opacity = part.finish.color[3];
+    let mut repeat = part.finish.repeat * if part.imported { m.repeat } else { 1. };
+    if let Some(pm) = part.piece_materials.get(i).and_then(Option::as_ref) {
+        if let Some((slot, average, cutoff)) = pm.surface_layer {
+            m.texture = Some(slot);
+            m.average = average;
+            m.roughness = 1.;
+            if cutoff > 0. {
+                m.cutoff = cutoff;
+            }
+        } else if pm.from_slot_map && part.override_layer.is_some() {
+            m.texture = None;
+            m.cutoff = 0.;
+        }
+        color = pm.color.map_or(color, Vec3::from_array);
+        if part.imported || !part.explicit_roughness {
+            m.roughness = pm.roughness.unwrap_or(m.roughness);
+        }
+        if !part.explicit_repeat {
+            repeat = pm.repeat.unwrap_or(repeat);
+        }
+        opacity *= pm.opacity.unwrap_or(1.);
+        match pm.blend {
+            Some(world::materials::BlendMode::Opaque) => m.blend = false,
+            Some(world::materials::BlendMode::Masked) => (m.blend, m.cutoff) = (false, pm.cutoff.max(0.001)),
+            Some(world::materials::BlendMode::Translucent) => m.blend = true,
+            None => {}
+        }
+    }
+    let shading = part.finish.shading.or(m.shading).unwrap_or_default();
+    if m.blend || opacity < 0.5 || shading.transmission() > 0.5 {
+        return None;
+    }
+    if part.imported && m.cutoff > 0. {
+        m.cutoff /= m.color[3].max(1e-8);
+    }
+    Some(ViewPiece {
+        indices: piece.first..piece.first + piece.count,
+        place,
+        min: Vec3::from_array(piece.min),
+        max: Vec3::from_array(piece.max),
+        color: tint * color,
+        texture: m.texture,
+        first: 0.,
+        cutoff: m.cutoff,
+        roughness: m.roughness.clamp(0., 1.),
+        repeat,
+    })
 }
