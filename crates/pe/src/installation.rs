@@ -748,7 +748,21 @@ fn checkout_freshness_with_official(
         }
     }
     newest_source_in(home, &home.join("crates"), &mut all_newest);
-    newest_source_in(home, &home.join("plugins").join("ocean"), &mut all_newest);
+    for plugin in [
+        "ocean",
+        "atmosphere",
+        "vfx",
+        "cloth",
+        "fluids",
+        "vegetation",
+        "audio",
+        "character-animation",
+        "vehicles",
+        "destruction",
+        "crowds",
+    ] {
+        newest_source_in(home, &home.join("plugins").join(plugin), &mut all_newest);
+    }
 
     let mut player_newest = None;
     if let Ok(mtime) = fs::metadata(home.join("Cargo.lock")).and_then(|m| m.modified()) {
@@ -757,7 +771,21 @@ fn checkout_freshness_with_official(
     for sub in ["player", "render", "world", "interface", "art"] {
         newest_source_in(home, &home.join("crates").join(sub), &mut player_newest);
     }
-    newest_source_in(home, &home.join("plugins").join("ocean"), &mut player_newest);
+    for plugin in [
+        "ocean",
+        "atmosphere",
+        "vfx",
+        "cloth",
+        "fluids",
+        "vegetation",
+        "audio",
+        "character-animation",
+        "vehicles",
+        "destruction",
+        "crowds",
+    ] {
+        newest_source_in(home, &home.join("plugins").join(plugin), &mut player_newest);
+    }
 
     let bin_mtime = fs::metadata(binary).and_then(|m| m.modified()).ok();
     let player_mtime = fs::metadata(player).and_then(|m| m.modified()).ok();

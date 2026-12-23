@@ -1,54 +1,114 @@
-//! Geometry, sprung loads and support response. Index zero is always terrain.
-use crate::{Body, Frame, N, ROAD, Report, Setup, key, math::*, psy, read};
+//! Wheel geometry, suspension casts (`PhysicsQuery::Sweep`/`Ray`), surface grip
+//! lookup (`vehicles.Road` + `VehiclesConfig::surfaces`), anti-roll transfer,
+//! and native `WaterField` wading drag/wetness coupling.
 
-#[derive(Default, Copy, Clone)]
+use crate::ground::{GroundView, StepReport, sample_atmosphere, sample_water};
+use crate::math::{
+    BodySnapshot, GROUND_KEY, Motion, StepFrame, angle, approach, entity_key, reject, sin_cos,
+    sqrt_f32, unit_safe,
+};
+use crate::schema::{
+    MAX_AXLES, N, RoadComponent, VehicleEntry, VehiclesConfig, wheel_limit,
+};
+use glam::Vec3;
+use std::collections::BTreeMap;
+use world::physics::{Hit, PhysicsQuery, QueryFilter};
+use world::plugin::TickCtx;
+use world::{BodyKind, Physics, Shape};
+
+#[derive(Clone, Debug, Default)]
 pub struct Road {
-    pub id: u32,
+    pub entity_id: Option<String>,
+    pub key: u32,
     pub motion: Motion,
-    grip: f32,
-    rolling: f32,
-    material: u32,
-    gravity_scale: f32,
+    pub grip: f32,
+    pub rolling: f32,
+    pub wet_loss_override: Option<f32>,
+    pub material: u32,
+    pub gravity_scale: f32,
+    pub dynamic_without_reaction: bool,
 }
+
 impl Road {
-    pub fn from_hit(id: u32) -> Self {
-        let Some(b) = psy::body(id) else {
-            return Self::default();
-        };
-        let mut grip = (b.friction / 0.6).clamp(0., 4.);
-        let mut rolling = 0.015;
-        let mut material = 0u32;
-        let mut reaction = 0u32;
-        let mut belt = [0.; 3];
-        if psy::get(id, ROAD, key("grip"), &mut grip) {
-            psy::get(id, ROAD, key("rolling"), &mut rolling);
-            psy::get(id, ROAD, key("material"), &mut material);
-            psy::get(id, ROAD, key("reaction"), &mut reaction);
-            psy::get(id, ROAD, key("belt"), &mut belt);
-        }
-        let mut motion = Motion::new(
-            &b,
-            reaction != 0 && b.kind == psy::DYNAMIC && b.flags & psy::ENABLED != 0,
-        );
-        motion.v = add(motion.v, belt);
+    pub fn terrain(grip: f32, rolling: f32, material: u32, wet_loss_override: Option<f32>) -> Self {
         Self {
-            id,
+            entity_id: None,
+            key: GROUND_KEY,
+            motion: Motion::default(),
+            grip,
+            rolling,
+            wet_loss_override,
+            material,
+            gravity_scale: 0.0,
+            dynamic_without_reaction: false,
+        }
+    }
+
+    pub fn from_hit(
+        hit: &Hit,
+        physics: &Physics,
+        roads: &BTreeMap<String, RoadComponent>,
+        cfg: &VehiclesConfig,
+        default_terrain: [f32; 2],
+    ) -> Self {
+        if hit.id == world::physics::GROUND_ID {
+            if let Some(surf) = hit.surface.as_deref().and_then(|s| cfg.surfaces.get(s)) {
+                return Self::terrain(surf.grip, surf.rolling, surf.material, surf.wet_loss);
+            }
+            return Self::terrain(default_terrain[0], default_terrain[1], 0, None);
+        }
+
+        let Some(body) = physics.body(&hit.id) else {
+            return Self::terrain(default_terrain[0], default_terrain[1], 0, None);
+        };
+        let pose = physics.pose(&hit.id);
+        let enabled = pose.is_some_and(|p| p.enabled);
+
+        let mut grip = (body.friction / 0.6).clamp(0.0, 4.0);
+        let mut rolling = 0.015f32;
+        let mut material = 0u32;
+        let mut reaction = false;
+        let mut belt = Vec3::ZERO;
+        let mut wet_loss_override = None;
+
+        if let Some(rc) = roads.get(&hit.id) {
+            grip = rc.grip;
+            rolling = rc.rolling;
+            material = rc.material;
+            reaction = rc.reaction;
+            belt = Vec3::from_array(rc.belt);
+        } else if let Some(surf) = hit.surface.as_deref().and_then(|s| cfg.surfaces.get(s)) {
+            grip = surf.grip;
+            rolling = surf.rolling;
+            material = surf.material;
+            wet_loss_override = surf.wet_loss;
+        }
+
+        let active_reaction = reaction && body.kind == BodyKind::Dynamic && enabled;
+        let mut motion = Motion::from_physics(physics, &hit.id, active_reaction).unwrap_or_default();
+        motion.v += belt;
+
+        Self {
+            entity_id: Some(hit.id.clone()),
+            key: entity_key(&hit.id),
             motion,
             grip,
             rolling,
+            wet_loss_override,
             material,
-            gravity_scale: b.gravity_scale,
+            gravity_scale: body.gravity_scale,
+            dynamic_without_reaction: !active_reaction && body.kind == BodyKind::Dynamic,
         }
     }
 }
 
-#[derive(Default, Copy, Clone)]
+#[derive(Default, Copy, Clone, Debug)]
 pub struct Wheel {
     pub road: usize,
-    pub point: V,
-    pub normal: V,
-    pub fwd: V,
-    pub right: V,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub fwd: Vec3,
+    pub right: Vec3,
     pub radius: f32,
     pub inertia: f32,
     pub omega: f32,
@@ -64,229 +124,329 @@ pub struct Wheel {
     pub yy: f32,
     pub cx: f32,
     pub cy: f32,
-    compression: f32,
-    cap: f32,
+    pub compression: f32,
+    pub cap: f32,
 }
 
-fn sample(
-    b: &Body,
-    c: &Setup,
-    origin: V,
-    up: V,
+fn sample_suspension(
+    ctx: &TickCtx<'_>,
+    b: &BodySnapshot,
+    vehicle_mask: u32,
+    sweep: bool,
+    origin: Vec3,
+    up: Vec3,
     radius: f32,
     rest: f32,
-) -> Option<(psy::Hit, f32, f32)> {
-    let mask = b.mask & c.mask;
+) -> Option<(Hit, f32, f32)> {
+    let mask = b.mask & vehicle_mask;
     if mask == 0 {
         return None;
     }
-    // Begin above the mount to retain contact during short bottom-out events.
     let margin = (0.25 * radius).max(0.05);
-    let offset = if c.sweep { 0. } else { radius / 0.35 };
-    let query = psy::Query {
-        kind: if c.sweep { psy::SWEEP } else { psy::RAY },
-        shape: psy::SPHERE,
-        dimensions: [radius, 0., 0.],
-        rotation: [0., 0., 0., 1.],
-        position: add(origin, mul(up, margin)),
-        displacement: mul(up, -(rest + offset + margin + 0.001)),
+    let offset = if sweep { 0.0 } else { radius / 0.35 };
+    let dist = rest + offset + margin + 0.001;
+    let start = origin + up * margin;
+    let filter = QueryFilter {
         layer: b.layer,
         mask,
-        ignore: b.id,
-        flags: psy::QUERY_TERRAIN,
+        ignore: Some(b.id.clone()),
+        sensors: false,
+        terrain: true,
+        limit: 8,
+        hit_regions: false,
     };
-    let mut hits = [psy::Hit::default(); 8];
-    let n = psy::cast(&query, &mut hits);
-    for h in &hits[..n] {
-        let incidence = dot(h.normal, up);
-        if incidence < 0.35 || h.sensor != 0 {
+    let query = if sweep {
+        PhysicsQuery::Sweep {
+            shape: Shape::Sphere { radius },
+            translation: start.to_array(),
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            displacement: (-up * dist).to_array(),
+            filter,
+        }
+    } else {
+        PhysicsQuery::Ray {
+            origin: start.to_array(),
+            direction: unit_safe(-up).to_array(),
+            distance: dist,
+            filter,
+        }
+    };
+    let hits = ctx.physics.query(&ctx.stage.terrain, &query).ok()?;
+    for h in hits {
+        let normal = Vec3::from_array(h.normal);
+        let incidence = normal.dot(up);
+        if incidence < 0.35 || h.sensor {
             continue;
         }
         let length = h.distance
             - margin
             - h.penetration / incidence
-            - if c.sweep { 0. } else { radius / incidence };
+            - if sweep { 0.0 } else { radius / incidence };
         if length < rest {
-            return Some((*h, length, incidence));
+            return Some((h, length, incidence));
         }
     }
     None
 }
 
+/// Probe all wheel slots, build contact roads, apply anti-roll load transfer,
+/// evaluate surface wetness & wading water drag, and compute tire friction limits.
+/// Returns `(wheels, roads, water_drag_forces)`.
+#[allow(clippy::too_many_arguments)]
 pub fn probe(
-    b: &Body,
+    ctx: &TickCtx<'_>,
+    cfg: &VehiclesConfig,
+    road_components: &BTreeMap<String, RoadComponent>,
+    b: &BodySnapshot,
     car: &Motion,
-    c: &Setup,
-    frame: &Frame,
-    roads: &mut [Road; N + 1],
-    out: &mut Report,
-    wet: f32,
-) -> [Wheel; N] {
+    entry: &VehicleEntry,
+    ground: &GroundView,
+    roles: &[[f32; 4]; N],
+    frame: &StepFrame,
+    out: &mut StepReport,
+    body_wet: f32,
+) -> ([Wheel; N], Vec<Road>, Vec<(Vec3, Vec3)>) {
+    let vcfg = &entry.vehicle;
+    let count = (vcfg.count as usize).min(N);
     let mut all = [Wheel::default(); N];
-    roads[0] = Road {
-        id: psy::GROUND,
-        grip: c.terrain[0],
-        rolling: c.terrain[1],
-        ..Road::default()
-    };
-    let mut road_count = 1;
-    let ready = read::<u32>(b.id, key("ready")) != 0;
-    let saved = read::<[Q; N]>(b.id, key("wheels"));
-    let ground = &c.ground;
-    let (mut min_z, mut max_z) = (c.mounts[0][2], c.mounts[0][2]);
-    for m in &c.mounts[..c.count] {
+    let mut roads = Vec::with_capacity(count + 1);
+    roads.push(Road::terrain(vcfg.terrain[0], vcfg.terrain[1], 0, None));
+    let mut water_drags: Vec<(Vec3, Vec3)> = Vec::new();
+
+    let ready = entry.runtime.ready;
+    let saved = entry.runtime.wheels;
+    let (mut min_z, mut max_z) = (vcfg.mounts[0][2], vcfg.mounts[0][2]);
+    for m in &vcfg.mounts[..count] {
         min_z = min_z.min(m[2]);
         max_z = max_z.max(m[2]);
     }
     let wheelbase = (max_z - min_z).max(0.2);
-    let quarter_mass = b.mass / c.count.max(1) as f32;
-    for i in 0..c.count {
+    let quarter_mass = b.mass / count.max(1) as f32;
+    let mut hub_centers = [Vec3::ZERO; N];
+
+    for i in 0..count {
         let w = &mut all[i];
-        if ground.active & (1 << i) == 0 {
-            w.inertia = 1.;
-            out.contact_limit[i] = 1;
+        if (ground.active & (1 << i)) == 0 {
+            w.inertia = 1.0;
+            out.contact_limit[i] = wheel_limit::INACTIVE;
             continue;
         }
-        let up = car.axes.world(unit(mul(ground.axes[i], -1.)));
-        let [x, y, z, r] = c.mounts[i];
+        let up = car.axes.world(unit_safe(-Vec3::from_array(ground.axes[i])));
+        let [x, y, z, r] = vcfg.mounts[i];
         w.radius = r;
-        w.inertia = c.rubber[i][0];
+        w.inertia = vcfg.rubber[i][0];
         if ready {
             w.omega = saved[i][2];
             w.phase = saved[i][3];
         }
-        let [rest, travel, rate, bump] = c.struts[i];
+        let [rest, travel, rate, bump] = vcfg.struts[i];
         let group = ground.groups[i] as usize;
         let desired = if group == 0 {
-            out.rack * c.roles[i][0]
+            out.rack * roles[i][0]
         } else {
-            let prev = if ready { saved[i][1] } else { 0. };
-            crate::math::approach(
+            let prev = if ready { saved[i][1] } else { 0.0 };
+            approach(
                 prev,
-                ground.inputs[group - 1] * c.steer_limit * c.roles[i][0],
-                c.steer_rate * frame.dt,
+                ground.inputs[group - 1] * vcfg.steer_limit * roles[i][0],
+                vcfg.steer_rate * frame.dt,
             )
         }
         .clamp(-1.25, 1.25);
         let (s, cos) = sin_cos(desired);
-        let t = (cos - c.ackermann * x * s / wheelbase).max(0.15);
+        let t = (cos - vcfg.ackermann * x * s / wheelbase).max(0.15);
         let steer = angle(s, t);
         out.wheels[i] = [rest, steer, w.omega, w.phase];
-        let mut origin = add(b.translation, car.axes.world([x, y, z]));
+
+        let mount_world = b.translation + car.axes.world(Vec3::new(x, y, z));
+        let mut origin = mount_world;
         let mut probe_radius = r;
-        if c.sweep && ground.present {
+        if vcfg.sweep && ground.present {
             probe_radius = (0.5 * ground.width[i]).min(r);
-            origin = sub(origin, mul(up, r - probe_radius));
+            origin -= up * (r - probe_radius);
         }
-        let Some((hit, length, incidence)) = sample(b, c, origin, up, probe_radius, rest) else {
+        hub_centers[i] = mount_world - up * rest;
+
+        let Some((hit, length, incidence)) = sample_suspension(
+            ctx,
+            b,
+            vcfg.mask,
+            vcfg.sweep,
+            origin,
+            up,
+            probe_radius,
+            rest,
+        ) else {
             continue;
         };
-        let idx = if let Some(k) = roads[..road_count]
-            .iter()
-            .position(|road| road.id == hit.id)
-        {
+
+        let clamped_len = length.clamp(rest - travel, rest);
+        hub_centers[i] = mount_world - up * clamped_len;
+
+        // Reuse existing Road slot for same entity & surface, or push a new one.
+        let hit_is_terrain = hit.id == world::physics::GROUND_ID;
+        let hit_key = entity_key(&hit.id);
+        let idx = if hit_is_terrain && hit.surface.is_none() {
+            0
+        } else if let Some(k) = roads.iter().position(|road| {
+            road.key == hit_key
+                && (!hit_is_terrain || hit.surface.is_none())
+                && road.entity_id.as_deref()
+                    == if hit_is_terrain {
+                        None
+                    } else {
+                        Some(hit.id.as_str())
+                    }
+        }) {
             k
         } else {
-            roads[road_count] = Road::from_hit(hit.id);
-            road_count += 1;
-            road_count - 1
+            roads.push(Road::from_hit(
+                &hit,
+                ctx.physics,
+                road_components,
+                cfg,
+                vcfg.terrain,
+            ));
+            roads.len() - 1
         };
+
         let road = &roads[idx];
-        if road.id != psy::GROUND
-            && road.motion.inv_mass == 0.
-            && psy::body(road.id).is_some_and(|body| body.kind == psy::DYNAMIC)
-        {
-            out.contact_limit[i] |= 2;
+        if road.dynamic_without_reaction {
+            out.contact_limit[i] |= wheel_limit::NO_REACTION;
         }
         w.road = idx;
-        w.normal = hit.normal;
-        w.point = hit.point;
-        w.fwd = unit(reject(car.axes.world([s, 0., -t]), w.normal));
-        w.right = cross(w.fwd, w.normal);
-        let support = road.motion.at(w.point);
-        let relative = sub(car.at(w.point), support);
+        w.normal = Vec3::from_array(hit.normal);
+        w.point = Vec3::from_array(hit.point);
+        w.fwd = unit_safe(reject(car.axes.world(Vec3::new(s, 0.0, -t)), w.normal));
+        w.right = w.fwd.cross(w.normal);
+
+        let support_vel = road.motion.at(w.point);
+        let relative = car.at(w.point) - support_vel;
         if !ready {
-            w.omega = dot(relative, w.fwd) / r;
+            w.omega = relative.dot(w.fwd) / r;
         }
         w.compression = rest - length;
-        // Signed compression rate from the contact plane constraint. Loads are
-        // distributed along its normal, including support rotation and belts.
-        let speed = -dot(relative, w.normal) / incidence;
+
+        let speed = -relative.dot(w.normal) / incidence;
         let corner_inv = car.inverse(w.point, w.normal, w.normal)
             + road.motion.inverse(w.point, w.normal, w.normal);
-        let mass = quarter_mass.min(1. / corner_inv.max(1e-8));
+        let mass = quarter_mass.min(1.0 / corner_inv.max(1e-8));
         let k = rate.min(0.35 * mass / (frame.dt * frame.dt));
-        let damper = if speed >= 0. { bump } else { bump * c.rebound };
+        let damper = if speed >= 0.0 {
+            bump
+        } else {
+            bump * vcfg.rebound
+        };
         let damp = damper.min(0.78 * mass / frame.dt);
-        let over = (w.compression - travel).max(0.);
-        let spring = k * (w.compression + c.stop * over);
-        w.cap = (10. * quarter_mass * frame.gravity[1].abs().max(9.81)).min(2_000_000.);
-        w.load = ((spring + damp * speed) / incidence).clamp(0., w.cap);
-        out.wheels[i][0] = length.clamp(rest - travel, rest);
-        out.normals[i] = w.normal;
-        out.points[i] = w.point;
-        out.support[i] = road.id;
+        let over = (w.compression - travel).max(0.0);
+        let spring = k * (w.compression + vcfg.bump_stop * over);
+        w.cap = (10.0 * quarter_mass * frame.gravity.y.abs().max(9.81)).min(2_000_000.0);
+        w.load = ((spring + damp * speed) / incidence).clamp(0.0, w.cap);
+
+        out.wheels[i][0] = clamped_len;
+        out.normals[i] = w.normal.to_array();
+        out.points[i] = w.point.to_array();
+        out.support[i] = road.key;
         out.material[i] = road.material;
-        out.road_speed[i] = support;
+        out.road_speed[i] = support_vel.to_array();
         out.contacts += 1;
     }
-    // Sample the actual world contact of each wheel. The legacy configuration
-    // retains its one body sample when project controls are not bound.
-    let mut atmosphere = [psy::Weather::default(); N];
-    if ground.present && c.count > 0 {
-        psy::weather(&out.points[..c.count], &mut atmosphere[..c.count]);
-    }
-    for i in 0..c.count {
-        out.wet[i] = if ground.source[i] != 0 && frame.tick.saturating_sub(ground.stamp[i]) <= 3 {
+
+    // Sample per-wheel atmosphere wetness and optional WaterField wading wetness/drag.
+    for i in 0..count {
+        let explicit_fresh =
+            ground.source[i] != 0 && frame.tick.saturating_sub(ground.stamp[i]) <= 3;
+        out.wet[i] = if explicit_fresh {
             ground.wet[i]
         } else if ground.present && out.support[i] != 0 {
-            atmosphere[i].wetness.clamp(0., 1.)
+            sample_atmosphere(ctx, cfg, Vec3::from_array(out.points[i])).1
         } else {
-            wet
+            body_wet
         };
-    }
-    for road in &mut roads[..road_count] {
-        if road.motion.inv_mass > 0. {
-            road.motion.v = add(
-                road.motion.v,
-                mul(frame.gravity, road.gravity_scale * frame.dt),
-            );
+
+        if (ground.active & (1 << i)) != 0
+            && (cfg.water_coupling.wheel_water_wetness || cfg.water_coupling.wheel_water_drag > 0.0)
+        {
+            let hub = hub_centers[i];
+            let r = vcfg.mounts[i][3];
+            if let Some((ws, _)) = sample_water(ctx, hub) {
+                let bottom_y = hub.y - r;
+                if ws.height > bottom_y {
+                    let sub = ((ws.height - bottom_y) / (2.0 * r).max(0.01)).clamp(0.0, 1.0);
+                    if cfg.water_coupling.wheel_water_wetness && !explicit_fresh {
+                        out.wet[i] = out.wet[i].max(sub);
+                    }
+                    if cfg.water_coupling.wheel_water_drag > 0.0 {
+                        let v_rel = car.at(hub) - ws.velocity;
+                        let v_mag = sqrt_f32(v_rel.length_squared());
+                        if v_mag > 1e-4 {
+                            let width = if ground.present {
+                                ground.width[i]
+                            } else {
+                                0.22
+                            };
+                            let area = 2.0 * r * width * sub;
+                            let rho = (ws.density * 1000.0).max(1.0);
+                            let raw = -v_rel
+                                * (0.5
+                                    * rho
+                                    * 0.8
+                                    * cfg.water_coupling.wheel_water_drag
+                                    * area
+                                    * v_mag);
+                            let cap = (0.5 * quarter_mass * v_mag / frame.dt).min(1.0e6);
+                            let mag = sqrt_f32(raw.length_squared());
+                            let force = if mag > cap { raw * (cap / mag) } else { raw };
+                            water_drags.push((hub, force));
+                        }
+                    }
+                }
+            }
         }
     }
-    // Equal and opposite axle transfer. A hanging wheel cannot pull on air.
-    for pair in 0..N / 2 {
-        let mut group = (0..c.count).filter(|&i| ground.axle[i] as usize == pair + 1);
+
+    for road in &mut roads {
+        if road.motion.inv_mass > 0.0 {
+            road.motion.v += frame.gravity * (road.gravity_scale * frame.dt);
+        }
+    }
+
+    // Equal and opposite anti-roll bar transfer across paired axles.
+    for pair in 0..MAX_AXLES {
+        let mut group = (0..count).filter(|&i| ground.axle[i] as usize == pair + 1);
         let (Some(i), Some(j)) = (group.next(), group.next()) else {
             continue;
         };
         let a = all[i];
-        let b = all[j];
-        if a.cap > 0. && b.cap > 0. {
-            let shift = (c.bars[pair] * (a.compression - b.compression))
-                .clamp(-a.load.min(b.cap - b.load), b.load.min(a.cap - a.load));
+        let b_w = all[j];
+        if a.cap > 0.0 && b_w.cap > 0.0 {
+            let shift = (vcfg.anti_roll[pair] * (a.compression - b_w.compression))
+                .clamp(-a.load.min(b_w.cap - b_w.load), b_w.load.min(a.cap - a.load));
             all[i].load += shift;
             all[j].load -= shift;
         }
     }
-    for (i, w) in all[..c.count].iter_mut().enumerate() {
+
+    for (i, w) in all[..count].iter_mut().enumerate() {
         let road = &roads[w.road];
-        if w.load <= 0. {
+        if w.load <= 0.0 {
             continue;
         }
-        let weight = quarter_mass * frame.gravity[1].abs().max(1.);
+        let weight = quarter_mass * frame.gravity.y.abs().max(1.0);
         let [peak, slide, tail, bias] = ground.curve[i];
-        let sensitivity = (1. + bias * (1. - w.load / weight)).clamp(0.5, 1.5);
-        let v = sub(car.at(w.point), road.motion.at(w.point));
-        let u = dot(v, w.fwd);
+        let sensitivity = (1.0 + bias * (1.0 - w.load / weight)).clamp(0.5, 1.5);
+        let v = car.at(w.point) - road.motion.at(w.point);
+        let u = v.dot(w.fwd);
         let rim = w.omega * w.radius;
         let s = (rim - u).abs() / u.abs().max(rim.abs()).max(0.5);
-        let loss = ((s - peak) / (slide - peak)).clamp(0., 1.);
-        let falloff = 1. - loss * (1. - tail);
+        let loss = ((s - peak) / (slide - peak)).clamp(0.0, 1.0);
+        let falloff = 1.0 - loss * (1.0 - tail);
+        let wet_loss = road.wet_loss_override.unwrap_or(vcfg.wet_loss);
         let friction =
-            (road.grip * c.rubber[i][1] * sensitivity * falloff * (1. - out.wet[i] * c.wet_loss))
-                .min(4.);
+            (road.grip * vcfg.rubber[i][1] * sensitivity * falloff * (1.0 - out.wet[i] * wet_loss))
+                .min(4.0);
         w.limit = friction * w.load;
         w.resistance = road.rolling * w.load * w.radius;
     }
-    all
+
+    (all, roads, water_drags)
 }

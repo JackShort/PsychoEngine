@@ -1,188 +1,133 @@
-//! Stable spatial bins. Reads never touch another member's in-progress steering result.
-use super::*;
-const H: usize = 1024;
-const OBSTACLES: usize = 32;
-#[derive(Copy, Clone, Default)]
-struct Agent {
-    pos: V,
-    vel: V,
-    radius: f32,
-    half: f32,
-    priority: f32,
-    cell: [i32; 3],
-    fixed: u32,
+//! Collision-aware collective steering, dynamic open-addressing spatial hash grid,
+//! swept-horizon obstacle avoidance, `NavProvider` / `WaterField` / `Terrain` coupling,
+//! stall/reversal diagnostics, and GPU figure buffer preparation.
+//!
+//! Zero `static mut` globals: all spatial-index storage lives inside `SpatialGrid`
+//! owned by `CrowdsState` and rebuilt deterministically on `post_physics` / `restore`.
+
+use crate::controller;
+use crate::formation;
+use crate::math::{
+    DT, Row, V, Z, ZERO, add, canon_row, canon_v3, cos_f32, dot, flat, floor_i32, forward, length,
+    limit, mul, noise, ramp, rotate, rotate_inv, row, side, sin_f32, sqrt_f32, sub, unit,
+};
+use crate::schema::{
+    STATUS_APPROACH, STATUS_ARRIVED, STATUS_ASSIGNED, STATUS_CLOSED, STATUS_IDLE,
+    STATUS_INVALIDATED, STATUS_MOVING, STATUS_OCCUPIED, STATUS_OVERSIZE, STATUS_PASSAGE,
+    STATUS_PLANNING, STATUS_QUEUED, STATUS_REGROUP, STATUS_RETIRED, STATUS_REVERSAL, STATUS_STUCK,
+    STATUS_UNREACHABLE, STATUS_YIELDING,
+};
+use crate::service;
+use crate::sim::{CrowdsState, Group, Member};
+use glam::Vec3;
+use world::physics::{BodyAction, BodyKind, Shape};
+use world::plugin::TickCtx;
+use world::plugin::services::{NavProvider, WaterField};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AgentSnap {
+    pub pos: V,
+    pub vel: V,
+    pub radius: f32,
+    pub half: f32,
+    pub priority: f32,
+    pub cell: [i32; 3],
+    pub fixed: u32,
 }
-#[derive(Copy, Clone, Default)]
-struct Wall {
-    body: psy::Body,
-    margin: f32,
-    weight: f32,
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WallSnap {
+    pub actor_key: u32,
+    pub translation: V,
+    pub rotation: Row,
+    pub velocity: V,
+    /// `1` = Sphere, `2` = Box, `3` = Capsule.
+    pub shape_kind: u8,
+    pub dimensions: V,
+    pub margin: f32,
+    pub weight: f32,
 }
-struct Grid {
-    scale: f32,
-    observers_only: bool,
-    planar: bool,
-    head: [u32; H],
-    next: [u32; N + 1],
-    a: [Agent; N + 1],
-    walls: [Wall; OBSTACLES],
-    n: usize,
+
+#[derive(Clone, Debug)]
+pub struct SpatialGrid {
+    pub scale: f32,
+    pub observers_only: bool,
+    pub planar: bool,
+    pub mask: usize,
+    pub head: Vec<u32>,
+    pub next: Vec<u32>,
+    pub agents: Vec<AgentSnap>,
+    pub walls: Vec<WallSnap>,
 }
-static mut GRID: Grid = unsafe { core::mem::zeroed() };
-const _: () = assert!(H.is_power_of_two() && H > N);
-impl Grid {
-    // At most N occupied cells. An odd probe increment covers the entire
-    // power-of-two table, so every search ends at the requested cell or a vacancy.
-    #[inline(always)]
-    fn slot(&self, cell: [i32; 3]) -> usize {
+
+impl Default for SpatialGrid {
+    fn default() -> Self {
+        Self::with_capacity(256)
+    }
+}
+
+impl SpatialGrid {
+    pub fn with_capacity(max_members: usize) -> Self {
+        let cap = max_members.max(1);
+        let table = (cap * 4).next_power_of_two().max(1024);
+        Self {
+            scale: 1.0,
+            observers_only: false,
+            planar: true,
+            mask: table - 1,
+            head: vec![0; table],
+            next: vec![0; cap + 1],
+            agents: vec![AgentSnap::default(); cap + 1],
+            walls: Vec::new(),
+        }
+    }
+
+    pub fn clear_bins(&mut self) {
+        self.head.fill(0);
+        self.next.fill(0);
+    }
+
+    /// Odd-stride open-addressing probe over the power-of-two table.
+    #[inline]
+    pub fn slot(&self, cell: [i32; 3]) -> usize {
         let [x, y, z] = cell;
-        let mut hash = (x.wrapping_mul(73856093)
-            ^ y.wrapping_mul(19349663)
-            ^ z.wrapping_mul(83492791)) as usize;
+        let mut hash = (x.wrapping_mul(73_856_093)
+            ^ y.wrapping_mul(19_349_663)
+            ^ z.wrapping_mul(83_492_791)) as usize;
         let stride = (hash >> 10) | 1;
         loop {
-            let k = hash & (H - 1);
+            let k = hash & self.mask;
             let id = self.head[k] as usize;
-            if id == 0 || self.a[id].cell == cell {
+            if id == 0 || self.agents[id].cell == cell {
                 return k;
             }
             hash = hash.wrapping_add(stride);
         }
     }
-}
-fn floor(x: f32) -> i32 {
-    let i = x as i32;
-    if (i as f32) > x {
-        i.saturating_sub(1)
-    } else {
-        i
-    }
-}
-impl Grid {
-    fn snapshot(&mut self, w: &mut World) -> i32 {
-        self.scale = 1.;
-        for g in &mut w.group {
-            g.checks = 0;
-            g.updates = 0;
-            g.overlap = 0.;
-            g.soft = 0.;
-            if g.count != 0 {
-                self.scale = self.scale.max(g.radii[1]).max(2. * g.largest)
-            }
-        }
-        // When every binding is observed, nobody reads the pre-step grid.
-        // The post-step grid is still rebuilt from every committed root pose.
-        self.observers_only = w.ids[..w.count as usize]
-            .iter()
-            .all(|&id| w.member[id as usize].owner == 2);
-        let mut changed = false;
-        if !self.observers_only {
-            for i in (0..w.count as usize).rev() {
-                let id = w.ids[i] as usize;
-                let m = &mut w.member[id];
-                if m.enabled == 0 {
-                    continue;
-                }
-                if m.owner == 2 {
-                    self.a[id] = Agent {
-                        pos: m.pos,
-                        vel: m.velocity,
-                        radius: m.radius,
-                        half: m.half,
-                        priority: m.priority,
-                        cell: [0; 3],
-                        fixed: 1,
-                    };
-                    continue;
-                }
-                let Some(body) = psy::body(m.actor) else {
-                    return 43;
-                };
-                if body.flags & psy::ENABLED == 0 {
-                    m.enabled = 0;
-                    m.request = ZERO;
-                    m.accepted = ZERO;
-                    m.personal = 0;
-                    psy::set(m.actor, key("Member"), key("status"), &RETIRED);
-                    service::release(w, id, 9);
-                    state(w, id, RETIRED);
-                    changed = true;
-                    continue;
-                }
-                let g = &w.group[m.group as usize];
-                m.pos = body.translation;
-                m.old = m.pos;
-                let cell = [0; 3];
-                let fixed = (m.group == 0
-                    || g.paused != 0
-                    || g.active == 0 && m.personal == 0 && m.booking.point == 0
-                    || m.booking.occupied != 0) as u32;
-                self.a[id] = Agent {
-                    pos: m.pos,
-                    vel: if body.kind == psy::DYNAMIC {
-                        body.velocity
-                    } else {
-                        m.velocity
-                    },
-                    radius: m.radius,
-                    half: m.half,
-                    priority: m.priority,
-                    cell,
-                    fixed,
-                };
-            }
-        }
-        if changed {
-            recensus(w);
-            formation::schedule(w);
-        }
-        let mut actors = [0; OBSTACLES + 1];
-        let n = psy::members(key("Obstacle"), 0, &mut actors);
-        if n > OBSTACLES {
-            return 46;
-        }
-        for &a in &actors[..n] {
-            if let Some(body) = psy::body(a) {
-                if body.flags & psy::ENABLED == 0 {
-                    continue;
-                }
-                let mut obstacle = Wall {
-                    body,
-                    ..Default::default()
-                };
-                psy::get(a, key("Obstacle"), key("margin"), &mut obstacle.margin);
-                psy::get(a, key("Obstacle"), key("weight"), &mut obstacle.weight);
-                self.walls[self.n] = obstacle;
-                self.n += 1
-            }
-        }
-        0
-    }
-    fn nearest(&self, id: usize, g: &Group, m: &mut Member) -> u32 {
+
+    pub fn nearest(&self, id: usize, g: &Group, m: &mut Member) -> u32 {
         if g.volume != 0 {
             self.nearest_kind::<true>(id, g, m)
         } else {
             self.nearest_kind::<false>(id, g, m)
         }
     }
+
     fn nearest_kind<const VOLUME: bool>(&self, id: usize, g: &Group, m: &mut Member) -> u32 {
-        let a = &self.a[id];
+        let a = &self.agents[id];
         let [x, y, z] = a.cell;
-        // Nonnegative finite squared distances sort in IEEE-754 bit order.
-        // Preserve (distance, stable member ID) ties, with zero as the empty slot.
         const EMPTY: u64 = (f32::MAX.to_bits() as u64) << 32;
         let mut ranks = [EMPTY; 8];
         let radius = g.radii[1];
-        let mut checks = 0;
-        let mut candidates = 0u32;
-        let volume = VOLUME;
         let radius2 = radius * radius;
-        let vertical = &[0, -1, 1][..if self.planar { 1 } else { 3 }];
+        let mut checks = 0u32;
+        let mut candidates = 0u32;
+        let vertical: &[i32] = if self.planar { &[0] } else { &[0, -1, 1] };
+
         'scan: for &dy in vertical {
             for dz in [0, -1, 1] {
                 for dx in [0, -1, 1] {
-                    let (cx, cy, cz) = (x + dx, y + dy, z + dz);
-                    let cell = [cx, cy, cz];
+                    let cell = [x + dx, y + dy, z + dz];
                     let mut q = self.head[self.slot(cell)];
                     while q != 0 {
                         let j = q as usize;
@@ -190,17 +135,14 @@ impl Grid {
                         if j == id || j == m.partner as usize {
                             continue;
                         }
-                        let b = &self.a[j];
+                        let b = &self.agents[j];
                         checks += 1;
                         if checks > 30 {
                             candidates += 1;
                             break 'scan;
                         }
                         let d = sub(a.pos, b.pos);
-                        // Upright capsules use horizontal distance and their own
-                        // pair of half heights. Project before squaring, so a
-                        // tall offset cannot erase a small difference in XZ.
-                        let r = if volume {
+                        let r = if VOLUME {
                             dot(d, d)
                         } else {
                             if d[1].abs() > a.half + b.half {
@@ -216,7 +158,6 @@ impl Grid {
                         if rank >= ranks[7] {
                             continue;
                         }
-                        // Only move occupied slots. An empty tail cannot outrank any candidate.
                         let mut k = (candidates as usize - 1).min(7);
                         while k > 0 && rank < ranks[k - 1] {
                             ranks[k] = ranks[k - 1];
@@ -237,13 +178,14 @@ impl Grid {
             ranks[6] as u32,
             ranks[7] as u32,
         ];
-        m.lost = candidates.saturating_sub(8) + (checks > 30) as u32;
+        m.lost = candidates.saturating_sub(8) + u32::from(checks > 30);
         checks
     }
 }
+
 fn turn(facing: V, want: V, step: f32) -> V {
-    let c = dot(facing, want).clamp(-1., 1.);
-    if step >= core::f32::consts::PI || c >= cos(step) {
+    let c = dot(facing, want).clamp(-1.0, 1.0);
+    if step >= core::f32::consts::PI || c >= cos_f32(step) {
         return want;
     }
     let mut tangent = sub(want, mul(facing, c));
@@ -254,23 +196,37 @@ fn turn(facing: V, want: V, step: f32) -> V {
             side(facing)
         };
     }
-    unit(add(mul(facing, cos(step)), mul(unit(tangent), sin(step))))
+    unit(add(
+        mul(facing, cos_f32(step)),
+        mul(unit(tangent), sin_f32(step)),
+    ))
 }
-fn active(s: u32) -> bool {
+
+fn is_active_status(s: u32) -> bool {
     matches!(
         s,
-        MOVING | APPROACH | PASSAGE | REGROUP | ASSIGNED | STUCK | YIELDING | REVERSAL
+        STATUS_MOVING
+            | STATUS_APPROACH
+            | STATUS_PASSAGE
+            | STATUS_REGROUP
+            | STATUS_ASSIGNED
+            | STATUS_STUCK
+            | STATUS_YIELDING
+            | STATUS_REVERSAL
     )
 }
+
+#[inline]
 fn physical(d: V, volume: bool) -> V {
     if volume { d } else { flat(d) }
 }
-fn interests(grid: &Grid, m: &Member, g: &Group, id: usize, want: V, tick: u32) -> V {
+
+fn interests(grid: &SpatialGrid, m: &Member, g: &Group, id: usize, want: V, tick: u32) -> V {
     let [flee, follow, orbit, wander] = g.influences;
     let [rf, rfollow, ro, rw] = g.distances;
     let speed = g.limits[0];
     let mut result = mul(want, g.seek);
-    if flee != 0. || orbit != 0. {
+    if flee != 0.0 || orbit != 0.0 {
         let d = physical(sub(m.pos, g.interest), g.volume != 0);
         let n = length(d);
         let u = unit(d);
@@ -278,13 +234,15 @@ fn interests(grid: &Grid, m: &Member, g: &Group, id: usize, want: V, tick: u32) 
             result,
             mul(
                 u,
-                speed * (flee * ramp(1. - n / rf) + orbit.abs() * ((ro - n) / ro).clamp(-1., 1.)),
+                speed
+                    * (flee * ramp(1.0 - n / rf.max(0.001))
+                        + orbit.abs() * ((ro - n) / ro.max(0.001)).clamp(-1.0, 1.0)),
             ),
         );
         result = add(result, mul(side(u), orbit * speed));
     }
-    if follow != 0. && g.follow != 0 {
-        let other = grid.a[g.follow as usize];
+    if follow != 0.0 && g.follow != 0 && (g.follow as usize) < grid.agents.len() {
+        let other = grid.agents[g.follow as usize];
         let d = sub(other.pos, m.pos);
         let gap = length(d) - rfollow;
         result = add(
@@ -295,69 +253,70 @@ fn interests(grid: &Grid, m: &Member, g: &Group, id: usize, want: V, tick: u32) 
             ),
         );
     }
-    if wander != 0. {
-        let seed = noise(g.seed ^ (id as u32).wrapping_mul(0x91bdef31)) * 6.2831855;
+    if wander != 0.0 {
+        let seed = noise(g.seed ^ (id as u32).wrapping_mul(0x91bd_ef31)) * core::f32::consts::TAU;
         let t = tick as f32 * DT * rw + seed;
         let d = [
-            sin(t),
+            sin_f32(t),
             if g.volume != 0 {
-                sin(1.25 * t + seed) * 0.5
+                sin_f32(1.25 * t + seed) * 0.5
             } else {
-                0.
+                0.0
             },
-            cos(t * 0.63 + seed),
+            cos_f32(t * 0.63 + seed),
         ];
-        result = add(result, mul(d, wander * speed))
+        result = add(result, mul(d, wander * speed));
     }
     limit(result, speed)
 }
-fn collective(grid: &Grid, id: usize, m: &mut Member, g: &mut Group, want: V) -> V {
+
+fn collective(grid: &SpatialGrid, id: usize, m: &mut Member, g: &mut Group, want: V) -> V {
     let mut alignment = ZERO;
     let mut center = ZERO;
-    let mut weight = 0.;
+    let mut weight = 0.0f32;
     let [space, radius, horizon, _] = g.radii;
     let [separate, cohere, align, avoid] = g.weights;
     let speed = g.limits[0];
     let volume = g.volume != 0;
     let mut correction = ZERO;
-    let a = &grid.a[id];
+    let a = &grid.agents[id];
     for &peer in &m.near {
-        if peer == 0 {
+        if peer == 0 || (peer as usize) >= grid.agents.len() {
             break;
         }
-        let b = &grid.a[peer as usize];
+        let b = &grid.agents[peer as usize];
         let delta = physical(sub(b.pos, a.pos), volume);
         let n = length(delta).max(0.00001);
-        let axis = mul(delta, 1. / n);
+        let axis = mul(delta, 1.0 / n);
         let hit = a.radius + b.radius;
         let preferred = hit + space;
         let share = if b.fixed != 0 {
-            1.
+            1.0
         } else {
-            b.priority / (a.priority + b.priority)
+            b.priority / (a.priority + b.priority).max(1e-6)
         };
         g.overlap = g.overlap.max(hit - n);
         g.soft = g.soft.max(preferred - n);
-        if align != 0. || cohere != 0. {
-            let w = ramp(1. - n / radius);
+        if align != 0.0 || cohere != 0.0 {
+            let w = ramp(1.0 - n / radius.max(0.05));
             center = add(center, mul(delta, w));
             alignment = add(alignment, mul(b.vel, w));
             weight += w;
         }
         if n < preferred {
             let gap = (preferred - n) / space.max(0.01);
-            let critical = (hit + 0.012 - n).max(0.) * 30.;
+            let critical = (hit + 0.012 - n).max(0.0) * 30.0;
             correction = sub(
                 correction,
-                mul(axis, share * (critical + speed * separate * gap.min(1.))),
+                mul(axis, share * (critical + speed * separate * gap.min(1.0))),
             );
         }
-        if horizon <= 0. || avoid == 0. {
+        if horizon <= 0.0 || avoid == 0.0 {
             continue;
         }
         let relative = physical(sub(want, b.vel), volume);
         let approach = dot(relative, axis);
-        if approach <= 0. {
+        if approach <= 0.0 {
             continue;
         }
         let time = (n * approach / dot(relative, relative).max(1e-6)).min(horizon);
@@ -366,21 +325,20 @@ fn collective(grid: &Grid, id: usize, m: &mut Member, g: &mut Group, want: V) ->
         let safe = hit + space * 0.7;
         if predicted < safe {
             m.conflicts += 1;
-            let weight = share * avoid * ramp(1. - time / (horizon + 0.15));
+            let w = share * avoid * ramp(1.0 - time / (horizon + 0.15));
             let head = if predicted < 0.04 || dot(axis, clearance) > 0.92 * predicted {
-                // Both partners prefer their own right when a conflict is head-on.
                 if dot(want, b.vel) < -0.2 * dot(want, want) {
                     side(axis)
                 } else {
-                    mul(axis, -1.)
+                    mul(axis, -1.0)
                 }
             } else {
-                mul(clearance, -1. / predicted)
+                mul(clearance, -1.0 / predicted)
             };
             let demand = ((safe - predicted) / (time + 0.09)).min(speed);
-            correction = add(correction, mul(head, weight * demand * 1.85));
-            let slow = (approach - (n - hit).max(0.) / horizon).max(0.);
-            correction = sub(correction, mul(axis, weight * slow * 0.75))
+            correction = add(correction, mul(head, w * demand * 1.85));
+            let slow = (approach - (n - hit).max(0.0) / horizon).max(0.0);
+            correction = sub(correction, mul(axis, w * slow * 0.75));
         }
     }
     if weight > 0.00001 {
@@ -390,38 +348,37 @@ fn collective(grid: &Grid, id: usize, m: &mut Member, g: &mut Group, want: V) ->
         );
         correction = add(
             correction,
-            mul(sub(mul(alignment, 1. / weight), a.vel), align),
-        )
+            mul(sub(mul(alignment, 1.0 / weight), a.vel), align),
+        );
     }
     correction
 }
-fn boundaries(grid: &Grid, m: &mut Member, g: &Group, want: V) -> V {
+
+fn boundaries(grid: &SpatialGrid, m: &mut Member, g: &Group, want: V) -> V {
     let horizon = g.radii[2].max(0.15);
     let mut adjust = ZERO;
-    for wall in &grid.walls[..grid.n] {
-        let body = &wall.body;
-        let mut q = body.rotation;
-        q[3] = -q[3];
-        let offset = rotate(sub(m.pos, body.translation), q);
-        let velocity = rotate(sub(want, body.velocity), q);
+    for wall in &grid.walls {
+        let offset = rotate_inv(sub(m.pos, wall.translation), wall.rotation);
+        let velocity = rotate_inv(sub(want, wall.velocity), wall.rotation);
         let mut nearest = offset;
         let mut distance = f32::MAX;
-        let mut t = 0.;
-        // Evaluate the swept relative position against a body-space support region.
+        let mut t = 0.0f32;
         for sample in 0..=4 {
             let time = horizon * sample as f32 * 0.25;
             let at = add(offset, mul(velocity, time));
             let mut delta = at;
-            let mut support = 0.;
-            if body.shape == psy::BOX {
+            let mut support = 0.0f32;
+            if wall.shape_kind == 2 {
+                // Box
                 for j in 0..3 {
-                    let d = body.dimensions[j];
+                    let d = wall.dimensions[j];
                     delta[j] -= at[j].clamp(-d, d);
                 }
             } else {
-                support = body.dimensions[0];
-                if body.shape == psy::CAPSULE {
-                    let y = body.dimensions[1];
+                support = wall.dimensions[0];
+                if wall.shape_kind == 3 {
+                    // Capsule
+                    let y = wall.dimensions[1];
                     delta[1] -= at[1].clamp(-y, y);
                 }
             }
@@ -434,100 +391,190 @@ fn boundaries(grid: &Grid, m: &mut Member, g: &Group, want: V) -> V {
         }
         let threshold = m.radius + wall.margin + g.radii[0];
         if distance < threshold {
-            let mut normal = physical(rotate(nearest, body.rotation), g.volume != 0);
+            let mut normal = physical(rotate(nearest, wall.rotation), g.volume != 0);
             if length(normal) < 0.01 {
-                normal = physical(sub(m.pos, body.translation), g.volume != 0)
+                normal = physical(sub(m.pos, wall.translation), g.volume != 0);
             }
             if length(normal) < 0.01 {
-                normal = side(m.facing)
+                normal = side(m.facing);
             }
             let n = unit(normal);
-            let brake = (-dot(n, want)).max(0.);
+            let brake = (-dot(n, want)).max(0.0);
             let push = (threshold - distance) / (0.12 + t);
             let mut correction = mul(n, (brake + push) * wall.weight);
             if brake > 0.4 && length(side(n)) > 0.2 && g.gate.id == 0 {
-                correction = add(correction, mul(side(n), 0.38 * g.limits[0] * wall.weight));
+                correction = add(
+                    correction,
+                    mul(side(n), 0.38 * g.limits[0] * wall.weight),
+                );
             }
             adjust = add(adjust, correction);
-            m.hit = body.id;
+            m.hit = wall.actor_key;
             m.conflicts += 1;
         }
     }
     adjust
 }
-fn dispatch(w: &mut World, id: usize) -> (V, u32) {
-    let m = &mut w.member[id];
-    let g = &w.group[m.group as usize];
-    if m.enabled == 0 {
-        return (m.pos, RETIRED);
+
+/// Optional `NavProvider` + `WaterField` boundary steering for grounded agents.
+/// Keeps walkers inside walkable regions and out of deep water without breaking open-space parity.
+fn service_avoidance(
+    m: &mut Member,
+    g: &Group,
+    requested: V,
+    nav: Option<&dyn NavProvider>,
+    water: Option<&dyn WaterField>,
+    terrain: &world::Terrain,
+    seconds: f32,
+    wade_depth: f32,
+) -> V {
+    if g.volume != 0 || length(flat(requested)) < 0.02 {
+        return requested;
     }
-    if m.order != g.order {
-        m.order = g.order;
-        m.cell = 0;
-        m.next = 0;
-        m.field = 0;
-        m.crossed = 0;
-        m.stall = 0;
-        m.last_remaining = 0.;
-        m.sample = w.tick;
+    let speed = length(flat(requested));
+    let dir = unit(flat(requested));
+    let probe_dist = (m.radius + speed * 0.25).clamp(0.35, 1.5);
+    let foot_y = m.pos[1] - m.half;
+
+    let is_safe = |probe_dir: V| -> bool {
+        let p = add(m.pos, mul(probe_dir, probe_dist));
+        let ground_y = if terrain.has_ground() {
+            terrain.height(p[0], p[2])
+        } else {
+            foot_y
+        };
+        if let Some(n) = nav {
+            if !n.is_walkable(Vec3::new(p[0], ground_y, p[2])) {
+                return false;
+            }
+        }
+        if let Some(w) = water {
+            if let Some(sample) = w.sample(Vec3::new(p[0], ground_y, p[2]), seconds) {
+                if !sample.is_waterfall && (sample.height - ground_y) > wade_depth {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    if is_safe(dir) {
+        return requested;
     }
-    m.hit = 0;
-    m.columns = g.columns;
-    m.conflicts = 0;
+
+    m.conflicts += 1;
+    let right = side(dir);
+    let left = mul(right, -1.0);
+    let diag_r = unit(add(dir, right));
+    let diag_l = unit(add(dir, left));
+    for cand in [diag_r, diag_l, right, left] {
+        if is_safe(cand) {
+            return mul(cand, speed * 0.8);
+        }
+    }
+    ZERO
+}
+
+fn dispatch(state: &mut CrowdsState, id: usize) -> (V, u32) {
+    let gi = state.members[id].group as usize;
+    let g = state.groups[gi];
+    if state.members[id].enabled == 0 {
+        return (state.members[id].pos, STATUS_RETIRED);
+    }
+    {
+        let m = &mut state.members[id];
+        if m.order != g.order {
+            m.order = g.order;
+            m.cell = 0;
+            m.next = 0;
+            m.field = 0;
+            m.crossed = 0;
+            m.stall = 0;
+            m.last_remaining = 0.0;
+            m.sample = state.tick;
+        }
+        m.hit = 0;
+        m.columns = g.columns;
+        m.conflicts = 0;
+    }
     if g.paused != 0 {
-        return (m.pos, CLOSED);
+        return (state.members[id].pos, STATUS_CLOSED);
     }
-    if m.booking.point != 0 {
-        let (goal, status) = service::aim(w, id);
-        let m = &mut w.member[id];
-        let g = &w.group[m.group as usize];
-        if status == ASSIGNED && g.field != 0 && g.active != 0 {
-            let (next, phase) = w.planner.route(m, g, goal);
-            if phase != MOVING {
+    if state.members[id].booking.point != 0 {
+        let (goal, status) = service::aim(state, id);
+        if status == STATUS_ASSIGNED && g.field != 0 && g.active != 0 {
+            let (next, phase) = state
+                .planner
+                .route(&mut state.members[id], &state.groups[gi], goal);
+            if phase != STATUS_MOVING {
                 return (next, phase);
             }
-            if m.next != 0 {
-                return (next, MOVING);
+            if state.members[id].next != 0 {
+                return (next, STATUS_MOVING);
             }
         }
         return (goal, status);
     }
-    if m.group == 0 || g.active == 0 && m.personal == 0 {
-        return (m.pos, IDLE);
+    if state.members[id].group == 0 || (g.active == 0 && state.members[id].personal == 0) {
+        return (state.members[id].pos, STATUS_IDLE);
     }
-    let dest = formation::destination(w, id);
-    let m = &mut w.member[id];
-    let delta = physical(sub(dest, m.pos), g.volume != 0);
-    m.error = length(delta);
-    m.remaining = m.error;
-    if g.field != 0 && m.personal == 0 {
-        return w.planner.route(m, g, dest);
+    let dest = formation::destination(state, id);
+    let delta = physical(sub(dest, state.members[id].pos), g.volume != 0);
+    let err = length(delta);
+    state.members[id].error = err;
+    state.members[id].remaining = err;
+    if g.field != 0 && state.members[id].personal == 0 {
+        return state
+            .planner
+            .route(&mut state.members[id], &state.groups[gi], dest);
     }
     if g.gate.id != 0 {
-        return formation::aim(w, id, dest);
+        return formation::aim(state, id, dest);
     }
-    (dest, MOVING)
+    (dest, STATUS_MOVING)
 }
-fn seek(w: &mut World, grid: &Grid, id: usize) {
-    let (target, mut activity) = dispatch(w, id);
-    let face = service::face(w, id);
-    let m = &mut w.member[id];
-    let g = &mut w.group[m.group as usize];
+
+fn seek(
+    state: &mut CrowdsState,
+    id: usize,
+    nav: Option<&dyn NavProvider>,
+    water: Option<&dyn WaterField>,
+    terrain: &world::Terrain,
+    seconds: f32,
+) {
+    let (target, mut activity) = dispatch(state, id);
+    let face = service::face(state, id);
+    let gi = state.members[id].group as usize;
+    let tick = state.tick;
+    let nav_on = state.config.avoidance.nav_coupling;
+    let water_on = state.config.avoidance.water_coupling;
+    let wade_depth = state.config.avoidance.wade_depth;
+    let water_current_w = state.config.avoidance.water_current_weight;
+
+    // Borrow fields distinctly so Rust borrow checker stays happy without cloning large buffers.
+    let (grid, members, groups) = (&state.grid, &mut state.members, &mut state.groups);
+    let m = &mut members[id];
+    let g = &mut groups[gi];
     let volume = g.volume != 0;
     let [speed, acceleration, turn_rate, stop] = g.limits;
     let d = physical(sub(target, m.pos), volume);
     let distance = length(d);
     if m.booking.point != 0 && m.next == 0 {
         m.remaining = distance;
-        m.error = distance
+        m.error = distance;
     }
-    let walking =
-        active(activity) || activity == OVERSIZE || activity == QUEUED || activity == CLOSED;
+    let walking = is_active_status(activity)
+        || activity == STATUS_OVERSIZE
+        || activity == STATUS_QUEUED
+        || activity == STATUS_CLOSED;
     let constrained = m.booking.point != 0
         || m.next != 0
         || g.gate.id != 0
-        || matches!(activity, INVALIDATED | PLANNING | UNREACHABLE);
-    let threshold = if m.tier == 1 { 2.5 } else { 2. };
+        || matches!(
+            activity,
+            STATUS_INVALIDATED | STATUS_PLANNING | STATUS_UNREACHABLE
+        );
+    let threshold = if m.tier == 1 { 2.5 } else { 2.0 };
     let stride = if constrained || distance < threshold * speed {
         1
     } else {
@@ -542,8 +589,8 @@ fn seek(w: &mut World, grid: &Grid, id: usize) {
     };
     if stride > 1
         && m.tick != 0
-        && g.changed != w.tick
-        && (w.tick + id as u32) % stride != 0
+        && g.changed != tick
+        && (tick + id as u32) % stride != 0
         && activity == m.status
     {
         m.age += 1;
@@ -553,102 +600,137 @@ fn seek(w: &mut World, grid: &Grid, id: usize) {
     let elapsed = DT * (m.age + 1) as f32;
     m.age = 0;
     m.target = target;
-    m.tick = w.tick;
+    m.tick = tick;
     let tol = if m.booking.seat != 0 {
         stop.min(0.045)
     } else {
         stop
     };
-    if activity == MOVING && m.next == 0 && distance <= tol {
-        activity = ARRIVED;
+    if activity == STATUS_MOVING && m.next == 0 && distance <= tol {
+        activity = STATUS_ARRIVED;
     }
-    let should_stop = !walking || activity == ARRIVED || distance <= tol;
+    let should_stop = !walking || activity == STATUS_ARRIVED || distance <= tol;
+
+    // Effective medium current (authored group current + optional live WaterField velocity when submerged).
+    let mut medium_current = g.current;
+    if volume && water_on && water_current_w > 0.0 {
+        if let Some(wf) = water {
+            if let Some(sample) = wf.sample(Vec3::from_array(m.pos), seconds) {
+                if m.pos[1] <= sample.height {
+                    medium_current = add(
+                        medium_current,
+                        mul(sample.velocity.to_array(), water_current_w),
+                    );
+                }
+            }
+        }
+    }
+
     let mut requested = ZERO;
     if !should_stop && g.paused == 0 {
         let target_speed = speed
             .min(distance / DT)
-            .min(sqrt(2. * acceleration * (distance - tol * 0.65).max(0.)));
+            .min(sqrt_f32(2.0 * acceleration * (distance - tol * 0.65).max(0.0)));
         let mut intended = mul(unit(d), target_speed);
-        if activity == MOVING && m.booking.point == 0 {
-            intended = interests(grid, m, g, id, intended, w.tick);
+        if activity == STATUS_MOVING && m.booking.point == 0 {
+            intended = interests(grid, m, g, id, intended, tick);
         }
-        // Subtract the locally measured current before applying the swim/air speed limit.
-        intended = add(limit(sub(intended, g.current), speed), g.current);
-        let controller = physical(intended, volume);
-        if dot(controller, m.wish) < -0.35 * speed * speed {
-            m.reversals = if w.tick - m.reversed > 120 {
+        intended = add(limit(sub(intended, medium_current), speed), medium_current);
+        let controller_wish = physical(intended, volume);
+        if dot(controller_wish, m.wish) < -0.35 * speed * speed {
+            m.reversals = if tick.saturating_sub(m.reversed) > 120 {
                 1
             } else {
                 m.reversals + 1
             };
-            m.reversed = w.tick;
+            m.reversed = tick;
         }
-        m.wish = controller;
+        m.wish = controller_wish;
 
-        let social = collective(grid, id, m, g, controller);
-        let walls = boundaries(grid, m, g, controller);
-        requested = add(controller, add(social, walls));
-        requested = add(limit(sub(requested, g.current), speed), g.current);
+        let social = collective(grid, id, m, g, controller_wish);
+        let walls = boundaries(grid, m, g, controller_wish);
+        requested = add(controller_wish, add(social, walls));
+        requested = add(limit(sub(requested, medium_current), speed), medium_current);
+
+        if nav_on || water_on {
+            requested = service_avoidance(
+                m,
+                g,
+                requested,
+                nav_on.then_some(nav).flatten(),
+                water_on.then_some(water).flatten(),
+                terrain,
+                seconds,
+                wade_depth,
+            );
+        }
     } else {
         m.wish = ZERO;
     }
+
     let deliberate = matches!(
         activity,
-        YIELDING | QUEUED | CLOSED | OCCUPIED | ASSIGNED | PLANNING | INVALIDATED
+        STATUS_YIELDING
+            | STATUS_QUEUED
+            | STATUS_CLOSED
+            | STATUS_OCCUPIED
+            | STATUS_ASSIGNED
+            | STATUS_PLANNING
+            | STATUS_INVALIDATED
     );
-    if !deliberate && active(activity) && m.remaining > tol {
-        if w.tick - m.sample >= 60 {
+    if !deliberate && is_active_status(activity) && m.remaining > tol {
+        if tick.saturating_sub(m.sample) >= 60 {
             m.progress = m.last_remaining - m.remaining;
             m.last_remaining = m.remaining;
-            m.sample = w.tick;
+            m.sample = tick;
             if m.progress < 0.035 {
-                m.stall += 60
+                m.stall += 60;
             } else {
-                m.stall = 0
+                m.stall = 0;
             }
         }
         if m.stall >= 180 {
-            activity = STUCK
+            activity = STATUS_STUCK;
         } else if m.stall >= 60 {
             let sign = if (id + g.seed as usize) % 2 == 0 {
-                1.
+                1.0
             } else {
-                -1.
+                -1.0
             };
             let strength = if m.stall >= 120 { 0.6 } else { 0.24 };
             requested = add(
                 mul(requested, 0.5),
                 mul(side(m.facing), sign * strength * speed),
             );
-            activity = YIELDING
+            activity = STATUS_YIELDING;
         }
-        if m.reversals >= 3 && w.tick - m.reversed < 60 {
-            activity = REVERSAL
+        if m.reversals >= 3 && tick.saturating_sub(m.reversed) < 60 {
+            activity = STATUS_REVERSAL;
         }
     } else {
         m.last_remaining = m.remaining;
-        m.sample = w.tick;
+        m.sample = tick;
         m.stall = 0;
     }
-    if m.last_remaining == 0. {
-        m.last_remaining = m.remaining
+    if m.last_remaining == 0.0 {
+        m.last_remaining = m.remaining;
     }
-    // Controllers own command acceleration. Curb contacts may project a horizontal request
-    // almost to zero for one tick. Feeding that back as desired speed can trap an actor on a riser.
+
     let previous = physical(
-        if m.kind == psy::KINEMATIC {
+        if m.body_kind == 2 {
             m.request
         } else {
-            grid.a[id].vel
+            grid.agents[id].vel
         },
         volume,
     );
     if volume {
-        // Brake before the boundary and bound the final step independently of steering.
-        let lo = (g.bounds[0] - m.pos[1]).min(0.);
-        let hi = (g.bounds[1] - m.pos[1]).max(0.);
-        requested[1] =
-            requested[1].clamp(-sqrt(-2. * acceleration * lo), sqrt(2. * acceleration * hi));
+        let lo = (g.bounds[0] - m.pos[1]).min(0.0);
+        let hi = (g.bounds[1] - m.pos[1]).max(0.0);
+        requested[1] = requested[1].clamp(
+            -sqrt_f32(-2.0 * acceleration * lo),
+            sqrt_f32(2.0 * acceleration * hi),
+        );
     }
     let mut next = add(
         previous,
@@ -657,294 +739,507 @@ fn seek(w: &mut World, grid: &Grid, id: usize) {
             acceleration * elapsed,
         ),
     );
-    if activity == INVALIDATED || activity == UNREACHABLE {
-        next = ZERO
+    if activity == STATUS_INVALIDATED || activity == STATUS_UNREACHABLE {
+        next = ZERO;
     }
     if volume {
         next[1] = next[1].clamp(
-            (g.bounds[0] - m.pos[1]).min(0.) / DT,
-            (g.bounds[1] - m.pos[1]).max(0.) / DT,
-        )
+            (g.bounds[0] - m.pos[1]).min(0.0) / DT,
+            (g.bounds[1] - m.pos[1]).max(0.0) / DT,
+        );
     }
-    let facing = if m.booking.seat != 0 && m.next == 0 && distance < 0.24 {
+    let facing_target = if m.booking.seat != 0 && m.next == 0 && distance < 0.24 {
         face
     } else {
         next
     };
-    if length(facing) > 0.025 {
-        m.facing = turn(m.facing, unit(facing), turn_rate * elapsed);
+    if length(facing_target) > 0.025 {
+        m.facing = turn(m.facing, unit(facing_target), turn_rate * elapsed);
     }
-    m.request = next;
-    m.correction = sub(next, m.wish);
-    state(w, id, activity)
+    m.request = canon_v3(next);
+    m.correction = canon_v3(sub(next, m.wish));
+    state.set_member_status(id, activity);
 }
-pub fn step(w: &mut World) -> i32 {
-    // Scratch is recreated by the SDK for every invocation.
-    let grid = unsafe { &mut *(&raw mut GRID) };
-    let status = grid.snapshot(w);
-    if status != 0 {
-        return status;
-    }
-    w.district.advance(w.tick);
-    service::step(w);
-    w.planner
-        .advance(w.tick, &w.member, &w.ids[..w.count as usize]);
-    if grid.observers_only {
-        return 0;
-    }
-    for j in 0..w.count as usize {
-        let id = w.ids[j] as usize;
-        let m = &w.member[id];
-        if m.enabled == 0 || m.group == 0 || m.owner == 2 {
-            continue;
-        }
-        if w.tick == 1 {
-            // Use the first completed core step to seed the spatial index.
-            state(w, id, PLANNING);
-            continue;
-        }
-        seek(w, grid, id);
-        let m = &w.member[id];
-        if m.kind == psy::DYNAMIC && m.owner == 0 {
-            let Some(body) = psy::body(m.actor) else {
-                return 43;
-            };
-            let delta = physical(
-                sub(m.request, body.velocity),
-                w.group[m.group as usize].volume != 0,
-            );
-            if dot(delta, delta) > 1e-12 {
-                psy::apply(
-                    m.actor,
-                    psy::IMPULSE,
-                    psy::Action {
-                        vector: mul(delta, body.mass),
-                        point: ZERO,
-                    },
-                );
-            }
-        }
-    }
-    for g in &mut w.group[1..] {
-        if g.overlap > 0.001 {
-            g.overlap_ticks += 1
-        }
-    }
-    controller::submit(w)
-}
-pub fn commit(w: &mut World) -> i32 {
-    let code = controller::collect(w);
-    if code != 0 {
-        return code;
-    }
-    let grid = unsafe { &mut *(&raw mut GRID) };
-    grid.scale = 1.;
-    grid.planar = !w.group.iter().any(|g| g.count != 0 && g.volume != 0);
-    for g in &w.group {
+
+/// Pre-physics tick: snapshot bodies & obstacles, advance districts/services/planner,
+/// compute collective steering, and submit dynamic impulses + kinematic moves.
+pub fn step(state: &mut CrowdsState, ctx: &mut TickCtx<'_>) -> world::Result<()> {
+    state.tick = ctx.tick;
+    let seconds = ctx.tick as f32 / world::HZ as f32;
+
+    // Reset per-tick group diagnostics and compute spatial cell scale.
+    state.grid.scale = 1.0;
+    for g in &mut state.groups {
+        g.checks = 0;
+        g.updates = 0;
+        g.overlap = 0.0;
+        g.soft = 0.0;
         if g.count != 0 {
-            grid.scale = grid.scale.max(g.radii[1]).max(2. * g.largest)
+            state.grid.scale = state.grid.scale.max(g.radii[1]).max(2.0 * g.largest);
         }
     }
-    // In a mixed population the horizontal metric can accept an
-    // overlapping upright pair several vertical cells apart. Give only
-    // Y the extra reach. Uniform ground and flight grids stay unchanged.
-    let mut y_scale = grid.scale;
-    if !grid.planar && w.group.iter().any(|g| g.count != 0 && g.volume == 0) {
-        let mut tallest = 0f32;
-        for &id in &w.ids[..w.count as usize] {
-            let m = &w.member[id as usize];
-            if m.enabled != 0 {
-                tallest = tallest.max(m.half)
+
+    state.grid.observers_only = state
+        .ids
+        .iter()
+        .all(|&id| state.members[id as usize].owner == 2);
+
+    let mut retired_any = false;
+    if !state.grid.observers_only {
+        let ids_copy = state.ids.clone();
+        for &id in ids_copy.iter().rev() {
+            let i = id as usize;
+            if state.members[i].enabled == 0 {
+                continue;
+            }
+            if state.members[i].owner == 2 {
+                let m = &state.members[i];
+                state.grid.agents[i] = AgentSnap {
+                    pos: m.pos,
+                    vel: m.velocity,
+                    radius: m.radius,
+                    half: m.half,
+                    priority: m.priority,
+                    cell: [0; 3],
+                    fixed: 1,
+                };
+                continue;
+            }
+            let entity_id = state.members[i].entity_id.clone();
+            let Some(pose) = ctx.physics.pose(&entity_id) else {
+                continue;
+            };
+            let Some(body) = ctx.physics.body(&entity_id) else {
+                continue;
+            };
+            if !pose.enabled {
+                {
+                    let m = &mut state.members[i];
+                    m.enabled = 0;
+                    m.request = ZERO;
+                    m.accepted = ZERO;
+                    m.personal = 0;
+                }
+                service::release(state, i, 9);
+                state.set_member_status(i, STATUS_RETIRED);
+                retired_any = true;
+                continue;
+            }
+            let gi = state.members[i].group as usize;
+            let g = &state.groups[gi];
+            let m = &mut state.members[i];
+            m.pos = pose.translation;
+            m.old = m.pos;
+            let fixed = u32::from(
+                m.group == 0
+                    || g.paused != 0
+                    || (g.active == 0 && m.personal == 0 && m.booking.point == 0)
+                    || m.booking.occupied != 0,
+            );
+            state.grid.agents[i] = AgentSnap {
+                pos: m.pos,
+                vel: if body.kind == BodyKind::Dynamic {
+                    pose.velocity
+                } else {
+                    m.velocity
+                },
+                radius: m.radius,
+                half: m.half,
+                priority: m.priority,
+                cell: [0; 3],
+                fixed,
+            };
+        }
+    }
+
+    if retired_any {
+        state.recensus();
+        formation::schedule(state);
+    }
+
+    // Snapshot active obstacle bodies.
+    state.grid.walls.clear();
+    for obs in &state.obstacles {
+        let Some(body) = ctx.physics.body(&obs.entity_id) else {
+            continue;
+        };
+        let Some(pose) = ctx.physics.pose(&obs.entity_id) else {
+            continue;
+        };
+        if !pose.enabled {
+            continue;
+        }
+        let (shape_kind, dimensions) = match body.shape {
+            Shape::Sphere { radius } => (1u8, [radius, 0.0, 0.0]),
+            Shape::Box { half_extents } => (2u8, half_extents),
+            Shape::Capsule {
+                radius,
+                half_height,
+            } => (3u8, [radius, half_height, 0.0]),
+            _ => continue,
+        };
+        state.grid.walls.push(WallSnap {
+            actor_key: obs.actor_key,
+            translation: pose.translation,
+            rotation: pose.rotation,
+            velocity: pose.velocity,
+            shape_kind,
+            dimensions,
+            margin: obs.margin,
+            weight: obs.weight,
+        });
+    }
+
+    // Advance logical pedestrian strips & junctions.
+    state.district.advance(state.tick);
+
+    // Advance interaction point reservations & occupancy.
+    service::step(state, ctx.physics);
+
+    // Advance flow-field planner.
+    state
+        .planner
+        .advance(state.tick, &state.members, &state.ids);
+
+    if state.grid.observers_only {
+        state.rebuild_gpu_district();
+        return Ok(());
+    }
+
+    let nav = ctx.nav();
+    let water = ctx.water();
+    let terrain = &ctx.stage.terrain;
+
+    let ids_len = state.ids.len();
+    for j in 0..ids_len {
+        let id = state.ids[j] as usize;
+        if state.members[id].enabled == 0
+            || state.members[id].group == 0
+            || state.members[id].owner == 2
+        {
+            continue;
+        }
+        if state.tick == 1 {
+            state.set_member_status(id, STATUS_PLANNING);
+            continue;
+        }
+        seek(state, id, nav, water, terrain, seconds);
+
+        let m = &state.members[id];
+        if m.body_kind == 3 && m.owner == 0 {
+            if let (Some(body), Some(pose)) = (
+                ctx.physics.body(&m.entity_id),
+                ctx.physics.pose(&m.entity_id),
+            ) {
+                if body.kind == BodyKind::Dynamic && pose.enabled {
+                    let delta = physical(
+                        sub(m.request, pose.velocity),
+                        state.groups[m.group as usize].volume != 0,
+                    );
+                    if dot(delta, delta) > 1e-12 {
+                        let impulse = mul(delta, body.mass);
+                        ctx.physics
+                            .apply(&m.entity_id, BodyAction::Impulse(impulse))?;
+                    }
+                }
             }
         }
-        y_scale = y_scale.max(2. * tallest);
     }
+
+    for g in state.groups.iter_mut().skip(1) {
+        if g.overlap > 0.001 {
+            g.overlap_ticks += 1;
+        }
+    }
+
+    controller::submit(state, ctx.physics)?;
+    state.rebuild_gpu_district();
+    Ok(())
+}
+
+/// Post-physics tick: collect kinematic reports, update committed poses & gait phases,
+/// rebuild spatial bins (with height-banded stacked-floor isolation), refresh neighbour
+/// tables & observer social diagnostics, and pack GPU figure rows.
+pub fn commit(state: &mut CrowdsState, ctx: &mut TickCtx<'_>) -> world::Result<()> {
+    state.tick = ctx.tick;
+    controller::collect(state, ctx.physics);
+
+    state.grid.clear_bins();
+    state.grid.scale = 1.0;
+    state.grid.planar = !state.groups.iter().any(|g| g.count != 0 && g.volume != 0);
+    for g in &state.groups {
+        if g.count != 0 {
+            state.grid.scale = state.grid.scale.max(g.radii[1]).max(2.0 * g.largest);
+        }
+    }
+
+    let mut y_scale = state.grid.scale;
+    if !state.grid.planar && state.groups.iter().any(|g| g.count != 0 && g.volume == 0) {
+        let mut tallest = 0.0f32;
+        for &id in &state.ids {
+            let m = &state.members[id as usize];
+            if m.enabled != 0 {
+                tallest = tallest.max(m.half);
+            }
+        }
+        y_scale = y_scale.max(2.0 * tallest);
+    }
+
     let mut low_top = f32::MAX;
     let mut high_base = f32::MIN;
-    let mut tallest = 0f32;
-    let mut due = [0u32; N];
-    let mut scheduled = 0;
-    let mut rows = [[0f32; 4]; 1 + N * 4];
-    let mut count = 0;
-    for &id in &w.ids[..w.count as usize] {
-        let m = &mut w.member[id as usize];
-        if m.enabled == 0 {
+    let mut tallest = 0.0f32;
+    let mut due: Vec<u32> = Vec::with_capacity(state.ids.len());
+    let mut figures: Vec<Row> = Vec::with_capacity(1 + state.ids.len() * 4);
+    figures.push([0.0; 4]);
+    let mut fig_count = 0usize;
+
+    let member_count = state.ids.len();
+    for idx in 0..member_count {
+        let id = state.ids[idx];
+        let i = id as usize;
+        if state.members[i].enabled == 0 {
             continue;
         }
-        let g = &w.group[m.group as usize];
-        if m.owner == 2 {
-            let Some(p) = psy::pose(m.actor) else {
-                return 48;
-            };
-            // Controller roots are read only. Preserve the interval start
-            // just before the committed position replaces the previous pose.
-            m.old = m.pos;
-            m.pos = p.translation;
-            m.facing = forward(p.rotation);
-        } else {
-            let Some(b) = psy::body(m.actor) else {
-                return 43;
-            };
-            m.pos = b.translation;
+        let gi = state.members[i].group as usize;
+        let g = state.groups[gi];
+        let owner = state.members[i].owner;
+        if owner == 2 {
+            if let Some(p) = ctx.poses.get(&state.members[i].entity_id) {
+                let m = &mut state.members[i];
+                m.old = m.pos;
+                m.pos = p.translation;
+                m.facing = forward(p.rotation);
+            }
+        } else if let Some(b) = ctx.physics.pose(&state.members[i].entity_id) {
+            state.members[i].pos = b.translation;
         }
-        m.accepted = sub(m.pos, m.old);
+
+        let m = &mut state.members[i];
+        m.accepted = canon_v3(sub(m.pos, m.old));
         if m.owner == 2 {
             let now = if dot(m.accepted, m.accepted) > 1e-9 {
-                MOVING
+                STATUS_MOVING
             } else {
-                IDLE
+                STATUS_IDLE
             };
             if m.status != now {
                 m.status = now;
-                m.since = w.tick
+                m.since = state.tick;
             }
-            // A passive observer may publish a cheaper, staggered sample. The
-            // controller and private movement integrate at full rate throughout.
-            if w.tick == 1 || (w.tick + id) % m.monitor == 0 {
-                m.tick = w.tick;
+            let mon = m.monitor.max(1);
+            if state.tick == 1 || (state.tick + id) % mon == 0 {
+                m.tick = state.tick;
             }
-            m.age = w.tick - m.tick;
+            m.age = state.tick.saturating_sub(m.tick);
         }
-        m.velocity = mul(m.accepted, 1. / DT);
+        m.velocity = canon_v3(mul(m.accepted, 1.0 / DT));
+
         let cell = [
-            floor(m.pos[0] / grid.scale),
-            if grid.planar {
+            floor_i32(m.pos[0] / state.grid.scale),
+            if state.grid.planar {
                 0
             } else {
-                floor(m.pos[1] / y_scale)
+                floor_i32(m.pos[1] / y_scale)
             },
-            floor(m.pos[2] / grid.scale),
+            floor_i32(m.pos[2] / state.grid.scale),
         ];
-        let k = grid.slot(cell);
-        let i = id as usize;
-        let a = &mut grid.a[i];
-        a.cell = cell;
-        a.pos = m.pos;
-        a.half = m.half;
-        a.radius = m.radius;
-        // Only a planar population larger than the scan cap can
-        // lose a peer to unrelated floors in the same XZ column.
-        if grid.planar && w.count > 30 {
+        let k = state.grid.slot(cell);
+        state.grid.agents[i] = AgentSnap {
+            pos: m.pos,
+            vel: m.velocity,
+            radius: m.radius,
+            half: m.half,
+            priority: m.priority,
+            cell,
+            fixed: state.grid.agents[i].fixed,
+        };
+        if state.grid.planar && member_count > 30 {
             low_top = low_top.min(m.pos[1] + m.half);
             high_base = high_base.max(m.pos[1] - m.half);
             tallest = tallest.max(m.half);
         }
-        a.vel = m.velocity;
-        grid.next[i] = grid.head[k];
-        grid.head[k] = id;
+        state.grid.next[i] = state.grid.head[k];
+        state.grid.head[k] = id;
+
         let delta = physical(m.accepted, g.volume != 0);
         let distance2 = dot(delta, delta);
-        // Match sqrt's zero interval. A stationary stance keeps its phase.
         if distance2 > 1e-16 {
-            let phase = m.phase + sqrt(distance2) / (g.scale * 1.48);
-            m.phase = if phase < 1. { phase } else { phase % 1. };
+            let phase = m.phase + sqrt_f32(distance2) / (g.scale.max(0.02) * 1.48);
+            m.phase = if phase < 1.0 { phase } else { phase % 1.0 };
         }
         if m.owner == 2 && m.age > 0 {
             continue;
         }
         if m.group != 0 {
-            due[scheduled] = id;
-            scheduled += 1;
+            due.push(id);
         }
+
         let motion = if m.owner == 1 { m.request } else { m.velocity };
-        psy::set(
-            m.actor,
-            key("Member"),
-            key("motion"),
-            &row(motion, m.status as f32),
-        );
-        psy::set(m.actor, key("Member"), key("pose"), &row(m.facing, m.phase));
-        psy::set(m.actor, key("Member"), key("status"), &m.status);
-        psy::set(m.actor, key("Member"), key("tick"), &w.tick);
+        m.motion_out = canon_row(row(motion, m.status as f32));
+        m.pose_out = canon_row(row(m.facing, m.phase));
+
         if g.style == 0 || m.owner == 2 {
             continue;
         }
-        let j = 1 + count * 4;
-        count += 1;
-        rows[j] = row(
-            m.pos,
-            if g.style == 2 && m.booking.occupied != 0 && g.field != 0 {
-                7.
-            } else {
-                g.style as f32
-            },
-        );
-        rows[j + 1] = row(m.facing, m.phase);
-        rows[j + 2] = row(g.tint, g.scale);
-        rows[j + 3] = row(m.accepted, id as f32);
+        fig_count += 1;
+        let style_f = if g.style == 2 && m.booking.occupied != 0 && g.field != 0 {
+            7.0
+        } else {
+            g.style as f32
+        };
+        figures.push(row(m.pos, style_f));
+        figures.push(row(m.facing, m.phase));
+        figures.push(row(g.tint, g.scale));
+        figures.push(row(m.accepted, id as f32));
     }
-    // Retain the single-floor stencil when a capsule connects
-    // both extremes, as on a continuous grade. A gap wider than
-    // a diameter cannot have such a connecting member.
+
+    // Stacked multi-floor band isolation for large planar populations (>30 members).
     let stacked = low_top < high_base
-        && (high_base - low_top > 2. * tallest
-            || !w.ids[..w.count as usize].iter().any(|&id| {
+        && (high_base - low_top > 2.0 * tallest
+            || !state.ids.iter().any(|&id| {
                 let i = id as usize;
-                let a = &grid.a[i];
-                w.member[i].enabled != 0
+                let a = &state.grid.agents[i];
+                state.members[i].enabled != 0
                     && a.pos[1] - a.half <= low_top
                     && a.pos[1] + a.half >= high_base
             }));
     if stacked {
-        // Rebuild from this commit's coordinates after a teleport,
-        // lift ride or action. A pair overlapping in height is in
-        // either the same band or adjacent bands. Walk same-band
-        // cells first, leaving the 30-visit and eight-peer caps fixed.
-        let span = (2. * tallest).max(1e-6);
-        grid.head.fill(0);
+        let span = (2.0 * tallest).max(1e-6);
+        state.grid.head.fill(0);
         let mut bands = 0u64;
-        for &id in &w.ids[..w.count as usize] {
+        for &id in &state.ids {
             let i = id as usize;
-            if w.member[i].enabled == 0 {
+            if state.members[i].enabled == 0 {
                 continue;
             }
-            let a = &mut grid.a[i];
-            a.cell[1] = floor(a.pos[1] / span);
+            let a = &mut state.grid.agents[i];
+            a.cell[1] = floor_i32(a.pos[1] / span);
             bands |= 1u64 << ((a.cell[1] as u32) & 63);
             let cell = a.cell;
-            let slot = grid.slot(cell);
-            grid.next[i] = grid.head[slot];
-            grid.head[slot] = id;
+            let slot = state.grid.slot(cell);
+            state.grid.next[i] = state.grid.head[slot];
+            state.grid.head[slot] = id;
         }
-        // Adjacent occupied bands always set adjacent bits. Folding
-        // into 64 bits can only cause extra visits. When all bands
-        // are isolated we can keep the nine-cell XZ stencil.
-        grid.planar = (bands & bands.rotate_left(1)) == 0;
+        state.grid.planar = (bands & bands.rotate_left(1)) == 0;
     }
-    for &id in &due[..scheduled] {
-        let m = &mut w.member[id as usize];
-        let g = &mut w.group[m.group as usize];
-        g.checks += grid.nearest(id as usize, g, m);
+
+    // Refresh neighbour lists and observer social diagnostics.
+    let (grid, members, groups) = (&state.grid, &mut state.members, &mut state.groups);
+    for &id in &due {
+        let i = id as usize;
+        let m = &mut members[i];
+        let g = &mut groups[m.group as usize];
+        g.checks += grid.nearest(i, g, m);
         if m.owner == 2 {
             let mut count = 0u32;
             let mut conflicts = 0u32;
-            let mut minimum = 1000f32;
+            let mut minimum = 1000.0f32;
             for &j in &m.near {
                 if j == 0 {
                     break;
                 }
-                let a = &grid.a[j as usize];
+                let a = &grid.agents[j as usize];
                 let offset = physical(sub(a.pos, m.pos), g.volume != 0);
                 let gap = length(offset) - m.radius - a.radius;
                 minimum = minimum.min(gap);
                 count += 1;
-                if gap < 0.38 && dot(offset, sub(a.vel, m.velocity)) < 0. {
-                    conflicts += 1
+                if gap < 0.38 && dot(offset, sub(a.vel, m.velocity)) < 0.0 {
+                    conflicts += 1;
                 }
             }
             if count == 0 {
-                minimum = 0.
+                minimum = 0.0;
             }
             m.conflicts = conflicts;
-            psy::set(
-                m.actor,
-                key("Member"),
-                key("social"),
-                &[m.near[0] as f32, count as f32, minimum, conflicts as f32],
-            );
+            m.social_out = canon_row([m.near[0] as f32, count as f32, minimum, conflicts as f32]);
         }
     }
-    rows[0] = [count as f32, w.tick as f32, 0., 0.];
-    psy::publish(key("figures"), &rows[..1 + count * 4]);
-    0
+
+    figures[0] = [fig_count as f32, state.tick as f32, 0.0, 0.0];
+    state.gpu_figures = figures;
+    state.rebuild_gpu_district();
+    state.gpu_generation = state.gpu_generation.wrapping_add(1);
+    Ok(())
+}
+
+/// Deterministically rebuild the spatial grid & GPU packets after `restore()` without stepping.
+pub fn rebuild_derived(state: &mut CrowdsState) {
+    state.grid.clear_bins();
+    state.grid.scale = 1.0;
+    state.grid.planar = !state.groups.iter().any(|g| g.count != 0 && g.volume != 0);
+    for g in &state.groups {
+        if g.count != 0 {
+            state.grid.scale = state.grid.scale.max(g.radii[1]).max(2.0 * g.largest);
+        }
+    }
+    let mut y_scale = state.grid.scale;
+    if !state.grid.planar && state.groups.iter().any(|g| g.count != 0 && g.volume == 0) {
+        let mut tallest = 0.0f32;
+        for &id in &state.ids {
+            let m = &state.members[id as usize];
+            if m.enabled != 0 {
+                tallest = tallest.max(m.half);
+            }
+        }
+        y_scale = y_scale.max(2.0 * tallest);
+    }
+
+    let mut figures: Vec<Row> = Vec::with_capacity(1 + state.ids.len() * 4);
+    figures.push([0.0; 4]);
+    let mut fig_count = 0usize;
+
+    for &id in &state.ids {
+        let i = id as usize;
+        let m = &state.members[i];
+        if m.enabled == 0 {
+            continue;
+        }
+        let g = &state.groups[m.group as usize];
+        let cell = [
+            floor_i32(m.pos[0] / state.grid.scale),
+            if state.grid.planar {
+                0
+            } else {
+                floor_i32(m.pos[1] / y_scale)
+            },
+            floor_i32(m.pos[2] / state.grid.scale),
+        ];
+        let k = state.grid.slot(cell);
+        let fixed = u32::from(
+            m.owner == 2
+                || m.group == 0
+                || g.paused != 0
+                || (g.active == 0 && m.personal == 0 && m.booking.point == 0)
+                || m.booking.occupied != 0,
+        );
+        state.grid.agents[i] = AgentSnap {
+            pos: m.pos,
+            vel: m.velocity,
+            radius: m.radius,
+            half: m.half,
+            priority: m.priority,
+            cell,
+            fixed,
+        };
+        state.grid.next[i] = state.grid.head[k];
+        state.grid.head[k] = id;
+
+        if g.style != 0 && m.owner != 2 {
+            fig_count += 1;
+            let style_f = if g.style == 2 && m.booking.occupied != 0 && g.field != 0 {
+                7.0
+            } else {
+                g.style as f32
+            };
+            figures.push(row(m.pos, style_f));
+            figures.push(row(m.facing, m.phase));
+            figures.push(row(g.tint, g.scale));
+            figures.push(row(m.accepted, id as f32));
+        }
+    }
+
+    figures[0] = [fig_count as f32, state.tick as f32, 0.0, 0.0];
+    state.gpu_figures = figures;
+    state.rebuild_gpu_district();
+    state.gpu_generation = state.gpu_generation.wrapping_add(1);
 }

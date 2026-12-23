@@ -1,213 +1,375 @@
-//! Reverse Dijkstra on sparse directed corridor samples. Zero is not a vertex.
-use super::*;
-const INF: f32 = 1e20;
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Node {
-    pos: V,
-    floor: u32,
-    head: u32,
-    valid: u32,
+//! Reverse Dijkstra flow-field planner over sparse directed corridor graphs
+//! and native `world::Stage::walk` navigation surface import.
+//!
+//! Uses dynamic `Vec` storage (eliminating the legacy fixed 384 KiB static cap)
+//! while preserving 1-based vertex/edge/field handles and 100% Psychoscript parity.
+
+use crate::math::{V, ZERO, dot, flat, fnv1a_key, length, sub, unit};
+use crate::schema::{
+    DEFAULT_MAX_EDGES, DEFAULT_MAX_FIELDS, DEFAULT_MAX_NODES, NAV_BLOCKED, NAV_DIAGONAL, NAV_LINK,
+    NAV_LIVE, NAV_TERRAIN, NAV_UNAVAILABLE, NAV_VOLUME, NAV_WADE, STATUS_ARRIVED,
+    STATUS_INVALIDATED, STATUS_MOVING, STATUS_OVERSIZE, STATUS_PLANNING, STATUS_UNREACHABLE,
+};
+use crate::sim::{Ack, Group, Member};
+use serde_json::{Value, json};
+use world::{Physics, Stage};
+
+pub const INF: f32 = 1.0e20;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavProfileInfo {
+    pub profile: u32,
+    pub tick: u32,
+    pub flags: u32,
+    pub cell_count: u32,
+    pub edge_count: u32,
+    pub link_count: u32,
+    pub radius: f32,
+    pub body_height: f32,
+    pub clearance_radius: f32,
+    pub static_revision: [u32; 8],
+    pub live_revision: [u32; 8],
 }
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Edge {
-    from: u32,
-    to: u32,
-    cost: f32,
-    width: f32,
-    flags: u32,
-    open: u32,
-    next: u32,
-    link: u32,
-    blocker: u32,
-    attributes: u32,
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavNode {
+    pub pos: V,
+    pub floor: u32,
+    pub head: u32,
+    pub valid: u32,
 }
-#[repr(C)]
-struct Field {
-    goal: u32,
-    profile: u32,
-    region: u32,
-    policy: u32,
-    allow: u32,
-    radius: f32,
-    budget: u32,
-    interval: u32,
-    smoothing: f32,
-    penalty: f32,
-    threshold: f32,
-    start: u32,
-    status: u32,
-    revision: u32,
-    hits: u32,
-    invalidations: u32,
-    expansions: u32,
-    work: u32,
-    visits: u32,
-    dist: [f32; C + 1],
-    link: [u32; C + 1],
-    done: [u8; C + 1],
-    density: [f32; C + 1],
-    prior: [u32; C + 1],
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NavEdge {
+    pub from: u32,
+    pub to: u32,
+    pub cost: f32,
+    pub width: f32,
+    pub flags: u32,
+    pub open: u32,
+    pub next: u32,
+    pub link: u32,
+    pub blocker: u32,
+    pub attributes: u32,
 }
-#[repr(C)]
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlowField {
+    pub goal: u32,
+    pub profile: u32,
+    pub region: u32,
+    pub policy: u32,
+    pub allow: u32,
+    pub radius: f32,
+    pub budget: u32,
+    pub interval: u32,
+    pub smoothing: f32,
+    pub penalty: f32,
+    pub threshold: f32,
+    pub start: u32,
+    pub status: u32,
+    pub revision: u32,
+    pub hits: u32,
+    pub invalidations: u32,
+    pub expansions: u32,
+    pub work: u32,
+    pub visits: u32,
+    pub dist: Vec<f32>,
+    pub link: Vec<u32>,
+    pub done: Vec<u8>,
+    pub density: Vec<f32>,
+    pub prior: Vec<u32>,
+}
+
+impl FlowField {
+    pub fn new(max_nodes: usize) -> Self {
+        let len = max_nodes + 1;
+        Self {
+            goal: 0,
+            profile: 0,
+            region: 0,
+            policy: 0,
+            allow: 0,
+            radius: 0.0,
+            budget: 8,
+            interval: 0,
+            smoothing: 0.4,
+            penalty: 0.0,
+            threshold: 0.12,
+            start: 0,
+            status: 0,
+            revision: 0,
+            hits: 0,
+            invalidations: 0,
+            expansions: 0,
+            work: 0,
+            visits: 0,
+            dist: vec![INF; len],
+            link: vec![0; len],
+            done: vec![0; len],
+            density: vec![0.0; len],
+            prior: vec![0; len],
+        }
+    }
+
+    pub fn reset(&mut self, tick: u32, revision: u32, stale: bool) {
+        self.dist.fill(INF);
+        if (self.goal as usize) < self.dist.len() {
+            self.dist[self.goal as usize] = 0.0;
+        }
+        self.link.fill(0);
+        self.done.fill(0);
+        self.work = 0;
+        self.visits = 0;
+        self.revision = revision;
+        self.status = if stale {
+            STATUS_INVALIDATED
+        } else {
+            STATUS_PLANNING
+        };
+        self.start = tick;
+        if stale {
+            self.invalidations += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Planner {
-    n: u32,
-    e: u32,
-    revision: u32,
-    cursor: u32,
-    nav: psy::NavProfile,
-    available: u32,
-    blocked: u32,
-    accepted: u32,
-    nodes: [Node; C + 1],
-    edges: [Edge; E + 1],
-    field: [Field; F + 1],
-    alias: [u32; F + 1],
+    pub max_nodes: usize,
+    pub max_edges: usize,
+    pub max_fields: usize,
+    pub expansions_per_tick: u32,
+    pub n: u32,
+    pub e: u32,
+    pub revision: u32,
+    pub cursor: u32,
+    pub nav: NavProfileInfo,
+    pub available: u32,
+    pub blocked: u32,
+    pub accepted: u32,
+    pub nodes: Vec<NavNode>,
+    pub edges: Vec<NavEdge>,
+    pub fields: Vec<FlowField>,
+    pub alias: Vec<u32>,
 }
-fn reset(f: &mut Field, tick: u32, revision: u32, stale: bool) {
-    f.dist.fill(INF);
-    f.dist[f.goal as usize] = 0.;
-    f.link.fill(0);
-    f.done.fill(0);
-    f.work = 0;
-    f.visits = 0;
-    f.revision = revision;
-    f.status = if stale { INVALIDATED } else { PLANNING };
-    f.start = tick;
-    if stale {
-        f.invalidations += 1
+
+impl Default for Planner {
+    fn default() -> Self {
+        Self::with_capacities(
+            DEFAULT_MAX_NODES,
+            DEFAULT_MAX_EDGES,
+            DEFAULT_MAX_FIELDS,
+            24,
+        )
     }
 }
+
 impl Planner {
-    pub fn compatible(&self, id: usize, profile: u32) -> bool {
-        self.field[self.alias[id] as usize].profile == profile
+    pub fn with_capacities(
+        max_nodes: usize,
+        max_edges: usize,
+        max_fields: usize,
+        expansions_per_tick: u32,
+    ) -> Self {
+        let max_nodes = max_nodes.max(1);
+        let max_edges = max_edges.max(1);
+        let max_fields = max_fields.max(1);
+        Self {
+            max_nodes,
+            max_edges,
+            max_fields,
+            expansions_per_tick: expansions_per_tick.max(1),
+            n: 0,
+            e: 0,
+            revision: 0,
+            cursor: 0,
+            nav: NavProfileInfo::default(),
+            available: 0,
+            blocked: 0,
+            accepted: 0,
+            nodes: vec![NavNode::default(); max_nodes + 1],
+            edges: vec![NavEdge::default(); max_edges + 1],
+            fields: (0..=max_fields).map(|_| FlowField::new(max_nodes)).collect(),
+            alias: vec![0; max_fields + 1],
+        }
     }
-    fn invalidate(&mut self, tick: u32, link: u32, reopen: bool) {
+
+    pub fn compatible(&self, id: usize, profile: u32) -> bool {
+        if id == 0 || id > self.max_fields {
+            return false;
+        }
+        let k = self.alias[id] as usize;
+        k > 0 && k <= self.max_fields && self.fields[k].profile == profile
+    }
+
+    pub fn invalidate(&mut self, tick: u32, link: u32, reopen: bool) {
         self.revision += 1;
-        for field in &mut self.field[1..] {
+        for field in &mut self.fields[1..] {
             if field.goal == 0 {
                 continue;
             }
-            if link == 0 || reopen || field.status != MOVING || field.link.contains(&link) {
-                reset(field, tick, self.revision, true);
+            if link == 0
+                || reopen
+                || field.status != STATUS_MOVING
+                || field.link.contains(&link)
+            {
+                field.reset(tick, self.revision, true);
             } else {
                 field.revision = self.revision;
             }
         }
     }
-    pub fn edit(&mut self, t: u32, tick: u32) -> Ack {
-        if t == key("surface") {
-            return self.import(tick);
-        }
-        if self.nav.profile != 0 && t != key("flowField") {
+
+    /// Add or overwrite a batch of 1-based corridor nodes.
+    pub fn set_nodes(
+        &mut self,
+        first: usize,
+        count: usize,
+        points: &[V],
+        floors: &[u32],
+        tick: u32,
+    ) -> Ack {
+        if self.nav.profile != 0 {
             return Err((18, self.nav.profile));
         }
-        if t == key("nodes") {
-            let p: [V; 32] = input("points");
-            let floor: [u32; 32] = input("floors");
-            let offset = idx("first");
-            let n = idx("count");
-            if offset + n > C + 1 {
-                return Err((6, C as u32));
-            }
-            for j in 0..n {
-                self.nodes[offset + j] = Node {
-                    pos: p[j],
-                    floor: floor[j],
-                    valid: 1,
-                    ..self.nodes[offset + j]
-                };
-            }
-            self.n = self.n.max((offset + n - 1) as u32);
-            self.invalidate(tick, 0, false);
-            return Ok(self.revision);
+        if first == 0 || count == 0 || first + count > self.max_nodes + 1 {
+            return Err((6, self.max_nodes as u32));
         }
-        if t == key("links") {
-            let rows: [Row; 32] = input("rows");
-            let masks: [u32; 32] = input("flags");
-            let off = idx("first");
-            let n = idx("count");
-            if off + n > E + 1 {
-                return Err((6, E as u32));
-            }
-            for j in 0..n {
-                let [a, b, cost, width] = rows[j];
-                let valid = |v: f32| {
-                    v > 0.
-                        && v <= C as f32
-                        && v as usize as f32 == v
-                        && self.nodes[v as usize].valid != 0
-                };
-                if !valid(a) || !valid(b) || a == b || cost <= 0. || width <= 0. || cost > 100000. {
-                    return Err((7, (off + j) as u32));
-                }
-            }
-            for j in 0..n {
-                let [a, b, cost, width] = rows[j];
-                self.edges[off + j] = Edge {
-                    from: a as u32,
-                    to: b as u32,
-                    cost,
-                    width,
-                    flags: masks[j],
-                    open: 1,
-                    next: 0,
-                    ..Default::default()
-                };
-            }
-            self.e = self.e.max((off + n - 1) as u32);
-            for node in &mut self.nodes[..=self.n as usize] {
-                node.head = 0
-            }
-            for i in (1..=self.e as usize).rev() {
-                let edge = &mut self.edges[i];
-                if edge.to == 0 {
-                    continue;
-                }
-                let head = &mut self.nodes[edge.to as usize].head;
-                edge.next = *head;
-                *head = i as u32;
-            }
-            self.invalidate(tick, 0, false);
-            return Ok(self.revision);
+        if points.len() < count {
+            return Err((4, count as u32));
         }
-        if t == key("link") {
-            let id = idx("id");
-            let open = u("open");
-            if self.edges[id].from == 0 {
-                return Err((7, id as u32));
-            }
-            if open != self.edges[id].open {
-                self.edges[id].open = open;
-                self.invalidate(tick, id as u32, open != 0)
-            }
-            return Ok(self.revision);
+        for j in 0..count {
+            let floor = floors.get(j).copied().unwrap_or(0);
+            self.nodes[first + j] = NavNode {
+                pos: points[j],
+                floor,
+                valid: 1,
+                ..self.nodes[first + j]
+            };
         }
-        if t != key("flowField") {
-            return Err((20, t));
+        self.n = self.n.max((first + count - 1) as u32);
+        self.invalidate(tick, 0, false);
+        Ok(self.revision)
+    }
+
+    /// Add or overwrite a batch of 1-based directed corridor edges.
+    pub fn set_links(
+        &mut self,
+        first: usize,
+        count: usize,
+        rows: &[[f32; 4]],
+        masks: &[u32],
+        tick: u32,
+    ) -> Ack {
+        if self.nav.profile != 0 {
+            return Err((18, self.nav.profile));
         }
-        let id = idx("field");
-        let goal = idx("goal");
-        let profile = u("profile");
-        if self.nodes[goal].valid == 0 {
+        if first == 0 || count == 0 || first + count > self.max_edges + 1 {
+            return Err((6, self.max_edges as u32));
+        }
+        if rows.len() < count {
+            return Err((4, count as u32));
+        }
+        for j in 0..count {
+            let [a, b, cost, width] = rows[j];
+            let valid = |v: f32| {
+                v > 0.0
+                    && v <= self.max_nodes as f32
+                    && (v as usize) as f32 == v
+                    && self.nodes[v as usize].valid != 0
+            };
+            if !valid(a)
+                || !valid(b)
+                || a == b
+                || !cost.is_finite()
+                || !width.is_finite()
+                || cost <= 0.0
+                || width <= 0.0
+                || cost > 100_000.0
+            {
+                return Err((7, (first + j) as u32));
+            }
+        }
+        for j in 0..count {
+            let [a, b, cost, width] = rows[j];
+            let flags = masks.get(j).copied().unwrap_or(0);
+            self.edges[first + j] = NavEdge {
+                from: a as u32,
+                to: b as u32,
+                cost,
+                width,
+                flags,
+                open: 1,
+                next: 0,
+                ..Default::default()
+            };
+        }
+        self.e = self.e.max((first + count - 1) as u32);
+        for node in &mut self.nodes[..=self.n as usize] {
+            node.head = 0;
+        }
+        for i in (1..=self.e as usize).rev() {
+            let edge = &mut self.edges[i];
+            if edge.to == 0 {
+                continue;
+            }
+            let to = edge.to as usize;
+            let head = &mut self.nodes[to].head;
+            edge.next = *head;
+            *head = i as u32;
+        }
+        self.invalidate(tick, 0, false);
+        Ok(self.revision)
+    }
+
+    /// Open or close a single authored edge (refused on imported engine walk surfaces).
+    pub fn set_link_open(&mut self, id: usize, open: bool, tick: u32) -> Ack {
+        if self.nav.profile != 0 {
+            return Err((18, self.nav.profile));
+        }
+        if id == 0 || id > self.max_edges || self.edges[id].from == 0 {
+            return Err((7, id as u32));
+        }
+        let open_u = u32::from(open);
+        if open_u != self.edges[id].open {
+            self.edges[id].open = open_u;
+            self.invalidate(tick, id as u32, open);
+        }
+        Ok(self.revision)
+    }
+
+    /// Configure or alias a reverse-Dijkstra flow field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_flow_field(
+        &mut self,
+        id: usize,
+        goal: usize,
+        profile: u32,
+        radius: f32,
+        region: u32,
+        policy: u32,
+        allow: u32,
+        budget: u32,
+        interval: u32,
+        smoothing: f32,
+        penalty: f32,
+        threshold: f32,
+        tick: u32,
+    ) -> Ack {
+        if id == 0 || id > self.max_fields {
+            return Err((6, self.max_fields as u32));
+        }
+        if goal == 0 || goal > self.max_nodes || self.nodes[goal].valid == 0 {
             return Err((7, goal as u32));
         }
         if self.nav.profile != 0
-            && (self.nav.profile != profile || f("radius") > self.nav.radius + 0.0001)
+            && (self.nav.profile != profile || radius > self.nav.radius + 0.0001)
         {
             return Err((5, self.nav.profile));
         }
-        let region = u("region");
-        let policy = u("policy");
-        let radius = f("radius");
-        let allow = u("allow");
-        let interval = u("interval");
-        let smoothing = f("smoothing");
-        let penalty = f("penalty");
-        let threshold = f("threshold");
-        for k in 1..=F {
-            let field = &mut self.field[k];
+        for k in 1..=self.max_fields {
+            let field = &mut self.fields[k];
             if field.goal == goal as u32
                 && field.profile == profile
                 && field.region == region
@@ -225,19 +387,20 @@ impl Planner {
             }
         }
         // Reuse a cache row only when there are no remaining public aliases to it.
-        let Some(k) = (1..=F).find(|k| !(1..=F).any(|i| i != id && self.alias[i] == *k as u32))
-        else {
-            return Err((6, F as u32));
+        let Some(k) = (1..=self.max_fields).find(|&k| {
+            !(1..=self.max_fields).any(|i| i != id && self.alias[i] == k as u32)
+        }) else {
+            return Err((6, self.max_fields as u32));
         };
         self.alias[id] = k as u32;
-        let p = &mut self.field[k];
+        let p = &mut self.fields[k];
         p.goal = goal as u32;
         p.profile = profile;
         p.region = region;
         p.policy = policy;
         p.allow = allow;
         p.radius = radius;
-        p.budget = u("budget");
+        p.budget = budget.max(1);
         p.interval = interval;
         p.smoothing = smoothing;
         p.penalty = penalty;
@@ -246,22 +409,286 @@ impl Planner {
         p.invalidations = 0;
         p.expansions = 0;
         p.prior.fill(0);
-        p.density.fill(0.);
-        reset(p, tick, self.revision, false);
+        p.density.fill(0.0);
+        p.reset(tick, self.revision, false);
         Ok(k as u32)
     }
+
+    /// Import the engine's baked/live walk navigation surface directly from `stage.walk`.
+    pub fn import_surface(
+        &mut self,
+        stage: &Stage,
+        physics: &Physics,
+        tick: u32,
+        index: usize,
+        ignore: Option<&str>,
+        baked: bool,
+    ) -> Ack {
+        if baked {
+            if let Some(ign) = ignore {
+                return Err((4, fnv1a_key(ign)));
+            }
+        }
+        let Some(mesh) = stage.walk.as_ref().ok().and_then(|o| o.as_deref()) else {
+            return Err((17, index as u32));
+        };
+        let Some((profile_name, profile_cfg)) = mesh.config.profiles.iter().nth(index) else {
+            return Err((17, index as u32));
+        };
+        let token = fnv1a_key(profile_name);
+        if self.n != 0 && self.nav.profile != token {
+            return Err((18, self.nav.profile));
+        }
+
+        let inspected = mesh
+            .inspect(&stage.terrain, physics, profile_name, ignore, false)
+            .map_err(|_| (17, token))?;
+
+        let static_rev = parse_revision_words(
+            inspected["meshRevision"].as_str().unwrap_or_default(),
+        );
+        let live_rev = if baked {
+            [0u32; 8]
+        } else {
+            parse_revision_words(
+                inspected["navigationRevision"].as_str().unwrap_or_default(),
+            )
+        };
+
+        let link_list = inspected["links"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if link_list.len() > 32 {
+            return Err((6, link_list.len() as u32));
+        }
+
+        // First page to discover total cell count and check capacity before replacing.
+        let first_page = mesh
+            .page(
+                &stage.terrain,
+                physics,
+                profile_name,
+                ignore,
+                "cells",
+                (0, 256),
+            )
+            .map_err(|_| (17, token))?;
+        let total_cells = first_page["total"].as_u64().unwrap_or(0) as usize;
+        if total_cells > self.max_nodes {
+            return Err((6, total_cells as u32));
+        }
+
+        let mut flags = if baked { 0 } else { NAV_LIVE };
+        if profile_cfg.terrain {
+            flags |= NAV_TERRAIN;
+        }
+        if profile_cfg.wade_depth.is_some() {
+            flags |= NAV_WADE;
+        }
+        if !profile_cfg.medium.is_walk() {
+            flags |= NAV_VOLUME;
+        }
+
+        let clearance_radius = profile_cfg.radius + profile_cfg.padding;
+
+        // Collect all cell pages and count edges before mutating self.
+        let mut all_rows: Vec<Value> = Vec::with_capacity(total_cells);
+        if let Some(rows) = first_page["rows"].as_array() {
+            all_rows.extend(rows.iter().cloned());
+        }
+        let mut offset = all_rows.len();
+        while offset < total_cells {
+            let page = mesh
+                .page(
+                    &stage.terrain,
+                    physics,
+                    profile_name,
+                    ignore,
+                    "cells",
+                    (offset, 256.min(total_cells - offset)),
+                )
+                .map_err(|_| (17, token))?;
+            let Some(rows) = page["rows"].as_array() else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            all_rows.extend(rows.iter().cloned());
+            offset = all_rows.len();
+        }
+
+        let total_edges: usize = all_rows
+            .iter()
+            .map(|r| r["edges"].as_array().map_or(0, Vec::len))
+            .sum();
+        if total_edges > self.max_edges {
+            return Err((6, total_edges as u32));
+        }
+
+        let new_nav = NavProfileInfo {
+            profile: token,
+            tick,
+            flags,
+            cell_count: total_cells as u32,
+            edge_count: total_edges as u32,
+            link_count: link_list.len() as u32,
+            radius: profile_cfg.radius,
+            body_height: profile_cfg.height,
+            clearance_radius,
+            static_revision: static_rev,
+            live_revision: live_rev,
+        };
+
+        // Cached static/live revision pair avoids copying unchanged rows.
+        if self.nav.profile == token
+            && self.nav.static_revision == static_rev
+            && self.nav.live_revision == live_rev
+        {
+            self.nav = new_nav;
+            return Ok(token);
+        }
+
+        // Pre-parse link metadata (width, key, open, blocker, hop).
+        struct LinkMeta {
+            id_key: u32,
+            width: f32,
+            hop: bool,
+            blocked_live: bool,
+            blocker_key: u32,
+        }
+        let mut link_metas = Vec::with_capacity(link_list.len());
+        for l in link_list {
+            let id_key = l["id"].as_str().map(fnv1a_key).unwrap_or(0);
+            let width = l["width"].as_f64().unwrap_or((clearance_radius * 2.0) as f64) as f32;
+            let kind_str = l["kind"].as_str().unwrap_or("");
+            let hop = matches!(kind_str, "jump" | "drop" | "climb" | "ladder");
+            let blocked_live = !baked && l["open"].as_bool() == Some(false);
+            let blocker_key = l["blocked"]["body"]
+                .as_str()
+                .map(fnv1a_key)
+                .unwrap_or(0);
+            link_metas.push(LinkMeta {
+                id_key,
+                width,
+                hop,
+                blocked_live,
+                blocker_key,
+            });
+        }
+
+        self.n = total_cells as u32;
+        self.e = total_edges as u32;
+        self.nav = new_nav;
+        self.nodes.fill(NavNode::default());
+        self.edges.fill(NavEdge::default());
+        self.available = 0;
+        self.blocked = 0;
+        self.accepted = 0;
+
+        // First pass: populate nodes.
+        for (i, row) in all_rows.iter().enumerate() {
+            let removed = row["removed"].as_bool().unwrap_or(false);
+            let blocked_live = !baked && !row["blocked"].is_null();
+            let free = !removed && !blocked_live;
+            self.available += u32::from(free);
+            let floor = [
+                row["foot"][0].as_f64().unwrap_or(0.0) as f32,
+                row["foot"][1].as_f64().unwrap_or(0.0) as f32,
+                row["foot"][2].as_f64().unwrap_or(0.0) as f32,
+            ];
+            let support = row["support"].as_str().map(fnv1a_key).unwrap_or(0);
+            self.nodes[i + 1] = NavNode {
+                pos: floor,
+                floor: support,
+                valid: u32::from(free),
+                head: 0,
+            };
+        }
+
+        // Second pass: populate directed edges and reverse adjacency list.
+        let mut edge_idx = 0usize;
+        for (i, row) in all_rows.iter().enumerate() {
+            let from = (i + 1) as u32;
+            let Some(edges) = row["edges"].as_array() else {
+                continue;
+            };
+            for edge in edges {
+                edge_idx += 1;
+                let to = edge["to"].as_u64().unwrap_or(0) as u32 + 1;
+                let cost_mm = edge["cost"].as_u64().unwrap_or(1).max(1) as f32;
+                let mut width = clearance_radius * 2.0;
+                let mut e_flags = if baked { 0 } else { NAV_LIVE };
+                if !edge["sides"].is_null() {
+                    e_flags |= NAV_DIAGONAL;
+                }
+                let mut link_key = 0u32;
+                let mut blocker_key = 0u32;
+                let mut edge_blocked = false;
+                if let Some(lk) = edge["link"].as_u64() {
+                    e_flags |= NAV_LINK;
+                    if let Some(meta) = link_metas.get(lk as usize) {
+                        width = meta.width;
+                        link_key = meta.id_key;
+                        if meta.hop {
+                            e_flags |= NAV_UNAVAILABLE | NAV_BLOCKED;
+                            edge_blocked = true;
+                        } else if meta.blocked_live {
+                            e_flags |= NAV_BLOCKED;
+                            blocker_key = meta.blocker_key;
+                            edge_blocked = true;
+                        }
+                    } else {
+                        // Generated traversal hop (index >= config.links.len()).
+                        e_flags |= NAV_UNAVAILABLE | NAV_BLOCKED;
+                        edge_blocked = true;
+                    }
+                }
+                let free = !edge_blocked
+                    && self.nodes[from as usize].valid != 0
+                    && (to as usize) <= total_cells
+                    && self.nodes[to as usize].valid != 0;
+                if !free {
+                    e_flags |= NAV_BLOCKED;
+                }
+                self.accepted += u32::from(free);
+                self.blocked += u32::from(!free);
+
+                let to_usize = (to as usize).min(self.max_nodes);
+                self.edges[edge_idx] = NavEdge {
+                    from,
+                    to,
+                    cost: cost_mm * 0.001,
+                    width,
+                    flags: 0,
+                    open: u32::from(free),
+                    next: self.nodes[to_usize].head,
+                    link: link_key,
+                    blocker: blocker_key,
+                    attributes: e_flags,
+                };
+                self.nodes[to_usize].head = edge_idx as u32;
+            }
+        }
+        self.e = edge_idx as u32;
+        self.nav.edge_count = self.e;
+        self.invalidate(tick, 0, true);
+        Ok(token)
+    }
+
     fn expand(&mut self, k: usize) {
-        let p = &mut self.field[k];
+        let p = &mut self.fields[k];
         let mut best = INF;
-        let mut v = 0;
+        let mut v = 0usize;
         for j in 1..=self.n as usize {
             if p.done[j] == 0 && p.dist[j] < best {
                 best = p.dist[j];
-                v = j
+                v = j;
             }
         }
         if v == 0 {
-            p.status = MOVING;
+            p.status = STATUS_MOVING;
             return;
         }
         p.done[v] = 1;
@@ -273,16 +700,15 @@ impl Planner {
             let edge = &self.edges[link as usize];
             let j = edge.from as usize;
             if edge.open != 0
-                && edge.width >= 2. * p.radius
-                && edge.flags & !p.allow == 0
+                && edge.width >= 2.0 * p.radius
+                && (edge.flags & !p.allow) == 0
                 && p.done[j] == 0
             {
                 let extra = (p.penalty * p.density[v]).min(p.penalty);
-                // A cost for leaving the last tree makes route changes hysteretic.
                 let change = if p.prior[j] != 0 && p.prior[j] != link {
                     p.threshold
                 } else {
-                    0.
+                    0.0
                 };
                 let candidate = best + edge.cost + extra + change;
                 if candidate < p.dist[j] || (candidate == p.dist[j] && link < p.link[j]) {
@@ -293,72 +719,83 @@ impl Planner {
             link = edge.next;
         }
     }
-    pub fn advance(&mut self, tick: u32, members: &[Member; N + 1], ids: &[u32]) {
-        let mut pending = 0;
-        for k in 1..=F {
-            let p = &mut self.field[k];
+
+    pub fn advance(&mut self, tick: u32, members: &[Member], ids: &[u32]) {
+        let mut pending = 0usize;
+        for k in 1..=self.max_fields {
+            let p = &mut self.fields[k];
             p.work = 0;
             if p.goal == 0 {
                 continue;
             }
             if self.nodes[p.goal as usize].valid == 0 && tick > p.start {
-                p.status = UNREACHABLE;
+                p.status = STATUS_UNREACHABLE;
                 continue;
             }
-            if p.status == INVALIDATED && tick > p.start {
-                p.status = PLANNING
+            if p.status == STATUS_INVALIDATED && tick > p.start {
+                p.status = STATUS_PLANNING;
             }
-            if p.status == MOVING && p.interval != 0 && tick - p.start >= p.interval {
-                let mut qty = [0u32; C + 1];
+            if p.status == STATUS_MOVING && p.interval != 0 && tick.saturating_sub(p.start) >= p.interval {
+                let mut qty = vec![0u32; self.n as usize + 1];
                 for &i in ids {
                     let m = &members[i as usize];
-                    if m.enabled != 0 && self.alias[m.field as usize] == k as u32 {
-                        qty[m.cell as usize] += 1
+                    if m.enabled != 0
+                        && (m.field as usize) < self.alias.len()
+                        && self.alias[m.field as usize] == k as u32
+                        && (m.cell as usize) < qty.len()
+                    {
+                        qty[m.cell as usize] += 1;
                     }
                 }
-                for (j, &n) in qty[..=self.n as usize].iter().enumerate() {
-                    p.density[j] += p.smoothing * (n as f32 / 4. - p.density[j]);
+                for (j, &count) in qty.iter().enumerate() {
+                    p.density[j] += p.smoothing * (count as f32 / 4.0 - p.density[j]);
                 }
                 p.prior.copy_from_slice(&p.link);
-                reset(p, tick, self.revision, false);
+                p.reset(tick, self.revision, false);
             }
-            if p.status == PLANNING {
-                pending += 1
+            if p.status == STATUS_PLANNING {
+                pending += 1;
             }
         }
-        // Per-field allowances also share this global round-robin budget.
-        let mut remaining = 24;
+        let mut remaining = self.expansions_per_tick;
+        let max_f = self.max_fields as u32;
         while remaining > 0 && pending > 0 {
-            self.cursor = self.cursor % F as u32 + 1;
+            self.cursor = self.cursor % max_f + 1;
             let k = self.cursor as usize;
-            let p = &self.field[k];
-            if p.status != PLANNING || p.work >= p.budget {
+            let p = &self.fields[k];
+            if p.status != STATUS_PLANNING || p.work >= p.budget {
                 continue;
             }
             self.expand(k);
             remaining -= 1;
-            let p = &self.field[k];
-            if p.status != PLANNING || p.work >= p.budget {
-                pending -= 1
+            let p = &self.fields[k];
+            if p.status != STATUS_PLANNING || p.work >= p.budget {
+                pending -= 1;
             }
         }
     }
+
     pub fn route(&self, m: &mut Member, g: &Group, dest: V) -> (V, u32) {
-        let p = &self.field[self.alias[g.field as usize] as usize];
+        let field_slot = if (g.field as usize) < self.alias.len() {
+            self.alias[g.field as usize] as usize
+        } else {
+            0
+        };
+        let p = &self.fields[field_slot];
         m.field = g.field;
-        if p.status == INVALIDATED || p.goal == 0 {
+        if field_slot == 0 || p.status == STATUS_INVALIDATED || p.goal == 0 {
             m.next = 0;
-            return (m.pos, INVALIDATED);
+            return (m.pos, STATUS_INVALIDATED);
         }
         if p.radius < m.radius - 0.0001 || p.profile != g.profile {
             m.next = 0;
-            return (m.pos, OVERSIZE);
+            return (m.pos, STATUS_OVERSIZE);
         }
         if self.nodes[p.goal as usize].valid == 0
-            || m.cell != 0 && self.nodes[m.cell as usize].valid == 0
+            || (m.cell != 0 && self.nodes[m.cell as usize].valid == 0)
         {
             m.next = 0;
-            return (m.pos, UNREACHABLE);
+            return (m.pos, STATUS_UNREACHABLE);
         }
         if m.cell == 0 {
             let mut best = INF;
@@ -382,236 +819,149 @@ impl Planner {
             }
         }
         let j = m.cell as usize;
-        if p.done[j] == 0 {
+        if j == 0 || j >= p.done.len() || p.done[j] == 0 {
             m.next = 0;
             return (
                 m.pos,
-                if p.status == MOVING {
-                    UNREACHABLE
+                if p.status == STATUS_MOVING {
+                    STATUS_UNREACHABLE
                 } else {
-                    PLANNING
+                    STATUS_PLANNING
                 },
             );
         }
         if m.cell == p.goal {
             m.next = 0;
-            return (dest, MOVING);
+            return (dest, STATUS_MOVING);
         }
         let edge = self.edges[p.link[j] as usize];
         if edge.open == 0 || edge.from != m.cell {
             m.next = 0;
-            return (m.pos, INVALIDATED);
+            return (m.pos, STATUS_INVALIDATED);
         }
         m.next = edge.to;
         let pos = self.nodes[edge.to as usize].pos;
         let delta = sub(pos, m.pos);
         m.remaining =
             length(if g.volume != 0 { delta } else { flat(delta) }) + p.dist[edge.to as usize];
-        (pos, MOVING)
+        (pos, STATUS_MOVING)
     }
-    pub fn inspect(&self, w: &World, t: u32) {
-        if t == key("surfaceInfo") {
-            let p = &self.nav;
-            output("tick", p.tick);
-            output("profile", p.profile);
-            output("cells", p.cell_count);
-            output("edges", p.edge_count);
-            output("links", p.link_count);
-            output("accepted", self.accepted);
-            output("available", self.available);
-            output("blocked", self.blocked);
-            output("revision", self.revision);
-            output("radius", p.radius);
-            output("height", p.body_height);
-            output("staticRevision", p.static_revision);
-            output("liveRevision", p.live_revision);
-            return;
-        }
-        if t == key("edge") {
-            let edge = &self.edges[idx("id")];
-            output("source", edge.from);
-            output("target", edge.to);
-            output("open", edge.open);
-            output("cost", edge.cost);
-            output("width", edge.width);
-            output("link", edge.link);
-            output("blocker", edge.blocker);
-            output("flags", edge.attributes);
-            return;
-        }
-        let k = self.alias[idx("field")] as usize;
-        let p = &self.field[k];
-        output("revision", p.revision);
-        if t == key("flowCell") {
-            let j = idx("id");
-            let done = p.done[j] != 0;
-            let status = if done {
-                if j as u32 == p.goal { ARRIVED } else { MOVING }
-            } else if p.status == MOVING {
-                UNREACHABLE
+
+    pub fn query_surface_info(&self) -> Value {
+        let p = &self.nav;
+        json!({
+            "tick": p.tick,
+            "profile": p.profile,
+            "cells": p.cell_count,
+            "edges": p.edge_count,
+            "links": p.link_count,
+            "accepted": self.accepted,
+            "available": self.available,
+            "blocked": self.blocked,
+            "revision": self.revision,
+            "radius": p.radius,
+            "height": p.body_height,
+            "staticRevision": p.static_revision,
+            "liveRevision": p.live_revision,
+        })
+    }
+
+    pub fn query_edge(&self, id: usize) -> Value {
+        let edge = self.edges.get(id).copied().unwrap_or_default();
+        json!({
+            "source": edge.from,
+            "target": edge.to,
+            "open": edge.open != 0,
+            "cost": edge.cost,
+            "width": edge.width,
+            "link": edge.link,
+            "blocker": edge.blocker,
+            "flags": edge.attributes,
+        })
+    }
+
+    pub fn query_flow_cell(&self, field_handle: usize, id: usize) -> Value {
+        let k = self.alias.get(field_handle).copied().unwrap_or(0) as usize;
+        let p = &self.fields[k.min(self.max_fields)];
+        let done = id < p.done.len() && p.done[id] != 0;
+        let status = if done {
+            if id as u32 == p.goal {
+                STATUS_ARRIVED
             } else {
-                p.status
-            };
-            let next = if done {
-                self.edges[p.link[j] as usize].to
-            } else {
-                0
-            };
-            output("status", status);
-            output("distance", if done { p.dist[j] } else { -1. });
-            output("link", if done { p.link[j] } else { 0 });
-            output("next", next);
-            let node = self.nodes[j];
-            output("point", node.pos);
-            output("floor", node.floor);
-            output("density", p.density[j]);
-            output(
-                "direction",
-                if next != 0 {
-                    unit(sub(self.nodes[next as usize].pos, node.pos))
-                } else {
-                    ZERO
-                },
-            );
-            output("settled", done as u32);
-            return;
-        }
-        output("field", k as u32);
-        output("status", p.status);
-        output("goal", p.goal);
-        output(
-            "age",
-            if p.status == MOVING {
-                0
-            } else {
-                w.tick.saturating_sub(p.start)
-            },
-        );
-        output("hits", p.hits);
-        output("expansions", p.expansions);
-        output("invalidations", p.invalidations);
-        output("work", p.work);
-        output(
-            "waiting",
-            self.field
-                .iter()
-                .filter(|q| q.status == PLANNING || q.status == INVALIDATED)
-                .count() as u32,
-        );
-        output(
-            "shared",
-            w.group[1..]
-                .iter()
-                .filter(|g| g.active != 0 && self.alias[g.field as usize] == k as u32)
-                .count() as u32,
-        );
+                STATUS_MOVING
+            }
+        } else if p.status == STATUS_MOVING {
+            STATUS_UNREACHABLE
+        } else {
+            p.status
+        };
+        let link_id = if done { p.link[id] } else { 0 };
+        let next = if done && (link_id as usize) < self.edges.len() {
+            self.edges[link_id as usize].to
+        } else {
+            0
+        };
+        let node = self.nodes.get(id).copied().unwrap_or_default();
+        let dir = if next != 0 && (next as usize) < self.nodes.len() {
+            unit(sub(self.nodes[next as usize].pos, node.pos))
+        } else {
+            ZERO
+        };
+        json!({
+            "status": status,
+            "revision": p.revision,
+            "distance": if done { p.dist[id] } else { -1.0 },
+            "next": next,
+            "link": link_id,
+            "direction": dir,
+            "floor": node.floor,
+            "settled": done,
+            "density": p.density.get(id).copied().unwrap_or(0.0),
+            "point": node.pos,
+        })
+    }
+
+    pub fn query_planner(&self, field_handle: usize, groups: &[Group], tick: u32) -> Value {
+        let k = self.alias.get(field_handle).copied().unwrap_or(0) as usize;
+        let p = &self.fields[k.min(self.max_fields)];
+        let waiting = self
+            .fields
+            .iter()
+            .skip(1)
+            .filter(|q| q.status == STATUS_PLANNING || q.status == STATUS_INVALIDATED)
+            .count() as u32;
+        let shared = groups
+            .iter()
+            .skip(1)
+            .filter(|g| {
+                g.active != 0
+                    && (g.field as usize) < self.alias.len()
+                    && self.alias[g.field as usize] == k as u32
+            })
+            .count() as u32;
+        json!({
+            "status": p.status,
+            "revision": p.revision,
+            "field": k as u32,
+            "age": if p.status == STATUS_MOVING { 0 } else { tick.saturating_sub(p.start) },
+            "hits": p.hits,
+            "expansions": p.expansions,
+            "invalidations": p.invalidations,
+            "work": p.work,
+            "goal": p.goal,
+            "waiting": waiting,
+            "shared": shared,
+        })
     }
 }
 
-// A complete import is one atomic host invocation. All indices in package
-// queries use one-based handles. External support and door keys pass through.
-impl Planner {
-    fn import(&mut self, tick: u32) -> Ack {
-        let index = idx("index");
-        let ignore = u("ignore");
-        let flags = if u("baked") != 0 { psy::NAV_BAKED } else { 0 };
-        if flags != 0 && ignore != 0 {
-            return Err((4, ignore));
-        }
-        let mut profile = [psy::NavProfile::default()];
-        if psy::navigation(0, 0, psy::NAV_BAKED, index, &mut profile) != 1 {
-            return Err((17, index as u32));
-        }
-        let token = profile[0].profile;
-        // Prevent an active handle from being silently rebound to another map.
-        if self.n != 0 && self.nav.profile != token {
-            return Err((18, self.nav.profile));
-        }
-        if psy::navigation(token, ignore, flags, 0, &mut profile) != 1 {
-            return Err((17, token));
-        }
-        let p = profile[0];
-        if p.cell_count > C as u32 {
-            return Err((6, p.cell_count));
-        }
-        if p.edge_count > E as u32 {
-            return Err((6, p.edge_count));
-        }
-        if p.link_count > 32 {
-            return Err((6, p.link_count));
-        }
-        if self.nav.static_revision == p.static_revision
-            && self.nav.live_revision == p.live_revision
-            && self.nav.profile == token
-        {
-            self.nav = p;
-            return Ok(token);
-        }
-        let mut doors = [psy::NavLink::default(); 32];
-        let nl = psy::navigation(token, ignore, flags, 0, &mut doors);
-        assert_eq!(nl, p.link_count as usize);
-        self.n = p.cell_count;
-        self.e = p.edge_count;
-        self.nav = p;
-        self.nodes.fill(Node::default());
-        self.edges.fill(Edge::default());
-        self.available = 0;
-        self.blocked = 0;
-        self.accepted = 0;
-        let mut cells = [psy::NavCell::default(); 128];
-        let mut start = 0;
-        while start < self.n as usize {
-            let n = psy::navigation(token, ignore, flags, start, &mut cells);
-            assert!(n > 0);
-            for cell in &cells[..n] {
-                let free = (cell.flags & psy::NAV_BLOCKED == 0) as u32;
-                self.available += free;
-                self.nodes[cell.cell as usize + 1] = Node {
-                    pos: cell.floor,
-                    floor: cell.support,
-                    valid: free,
-                    head: 0,
-                };
-            }
-            start += n
-        }
-        let mut edges = [psy::NavEdge::default(); 128];
-        start = 0;
-        while start < self.e as usize {
-            let n = psy::navigation(token, ignore, flags, start, &mut edges);
-            assert!(n > 0);
-            for (j, edge) in edges[..n].iter().enumerate() {
-                let from = edge.from + 1;
-                let to = edge.to + 1;
-                let mut width = p.clearance_radius * 2.;
-                if edge.link != 0 {
-                    if let Some(link) = doors[..nl].iter().find(|x| x.id == edge.link) {
-                        width = link.width
-                    }
-                }
-                let free = edge.flags & psy::NAV_BLOCKED == 0
-                    && self.nodes[from as usize].valid != 0
-                    && self.nodes[to as usize].valid != 0;
-                self.accepted += free as u32;
-                self.blocked += (!free) as u32;
-                let index = (start + j + 1) as u32;
-                self.edges[index as usize] = Edge {
-                    from,
-                    to,
-                    cost: (edge.cost_mm.max(1) as f32) * 0.001,
-                    width,
-                    flags: 0,
-                    open: free as u32,
-                    next: self.nodes[to as usize].head,
-                    link: edge.link,
-                    blocker: edge.blocked_by,
-                    attributes: edge.flags,
-                };
-                self.nodes[to as usize].head = index;
-            }
-            start += n
-        }
-        self.invalidate(tick, 0, true);
-        Ok(token)
+fn parse_revision_words(hex_str: &str) -> [u32; 8] {
+    let Ok(hash) = blake3::Hash::from_hex(hex_str) else {
+        return [0; 8];
+    };
+    let mut words = [0u32; 8];
+    for (word, chunk) in words.iter_mut().zip(hash.as_bytes().chunks_exact(4)) {
+        *word = u32::from_le_bytes(chunk.try_into().unwrap());
     }
+    words
 }

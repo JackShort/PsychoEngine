@@ -1,479 +1,664 @@
-//! Physical authority lives on core dynamic bodies. A plugin action drives
-//! forces/torque or hands off momentum. The adapter only poses the visual.
-use crate::{geometry::*, *};
-const PUPPET: u32 = key("Puppet");
-const DRIVE: u32 = key("Drive");
-fn read<T: psy::Words>(id: u32, k: &str) -> T {
-    component(id, PUPPET, k)
-}
-fn get<T: psy::Words>(id: u32, k: &str) -> T {
-    component(id, DRIVE, k)
-}
-fn save<T: psy::Words>(id: u32, k: &str, value: T) {
-    write(id, PUPPET, k, &value)
-}
-fn emit<T: psy::Words>(id: u32, k: &str, value: T) {
-    write(id, DRIVE, k, &value)
-}
-fn length_ok(id: u32, refs: &[u32; 16], n: usize) -> bool {
-    if n == 0 || n > 16 || read::<u32>(id, "root") as usize >= n || psy::pose(id).is_none() {
-        return false;
-    }
-    for (i, &body) in refs[..n].iter().enumerate() {
-        if body == 0 || refs[..i].contains(&body) || get::<u32>(body, "puppet") != id {
-            return false;
-        }
-        let Some(record) = psy::body(body) else {
-            return false;
-        };
-        if record.kind != psy::DYNAMIC || record.flags & psy::ENABLED == 0 {
-            return false;
-        }
-    }
-    true
-}
-fn request(id: u32, release: bool) -> u32 {
-    let n = read::<u32>(id, "count") as usize;
-    let bodies: [u32; 16] = read(id, "bodies");
-    if !length_ok(id, &bodies, n) {
-        return 1;
-    }
-    let tick = psy::frame().tick;
-    let before = read::<u32>(id, "mask");
-    if release {
-        if read::<u32>(id, "owner") != 1 {
-            return 2;
-        }
-        save(id, "mode", 3u32);
-    } else {
-        let mask = param::<u32>("mask");
-        let strength = param::<f32>("strength");
-        let root = read::<u32>(id, "root");
-        if mask >= (1 << n) {
-            return 3;
-        }
-        if (mask != 0 && strength <= 0.)
-            || (mask & (1 << root) != 0 && (mask != (1 << n) - 1 || strength < 1.))
-        {
-            return 4;
-        }
-        if read::<u32>(id, "owner") == 1 && mask & (1 << root) == 0 {
-            return 5;
-        }
-        let full = mask & (1 << root) != 0;
-        save(id, "mask", mask);
-        save(id, "strength", strength);
-        save(id, "owner", full as u32);
-        save(id, "mode", if full { 2u32 } else { 1u32 });
-        save(id, "blocked", 0u32);
-        save(id, "linear", param::<V3>("linear"));
-        save(id, "angular", param::<V3>("angular"));
-    }
-    for &body in &bodies[..n] {
-        emit(body, "initial", get::<f32>(body, "weight"))
-    }
-    save(id, "prior", before);
-    save(id, "start", tick);
-    save(id, "span", param::<u32>("ticks"));
-    0
-}
-pub fn command(k: u32) -> bool {
-    if k == key("physical") || k == key("recover") {
-        let code = request(param("actor"), k == key("recover"));
-        output("accepted", (code == 0) as u32);
-        output("code", code);
-        return true;
-    }
-    if k != key("physicalState") {
-        return false;
-    }
-    let id = param("actor");
-    for name in [
-        "mode", "owner", "mask", "blocked", "faceUp", "clip", "support",
-    ] {
-        output(name, read::<u32>(id, name))
-    }
-    output("transition", read::<f32>(id, "transition"));
-    output("align", read::<V3>(id, "align"));
-    output("heading", read::<V4>(id, "heading"));
-    output("tick", read::<u32>(id, "sampleTick"));
-    true
-}
-fn inertia(body: &psy::Body, v: V3) -> V3 {
-    let local = rot(qinv(body.rotation), v);
+//! Physical reactions & active ragdoll puppet controller (`Puppet` + `Drive`).
+//!
+//! Drives core dynamic bodies directly via `world::Physics::apply` (PD springs, momentum
+//! handoff impulses, passive parent-relative angular cone reactions), evaluates recovery
+//! clearance via `PhysicsQuery::Ray` + `PhysicsQuery::Overlap`, and projects rigid body
+//! poses cleanly into solved rig joints during `Animation`.
+
+use crate::bindings::{ActorJointCache, driving_pose};
+use crate::math::{
+    ActorPose, FORWARD, IDENTITY, UP, V3, actor_pose, add, clamp_swing_quat, cross, dot,
+    length, lerp, limited, normalized, qinv, qmix, qmul, rot, row, saturate, scale,
+    signed_angle_2d, smooth, sub, turn, turn_vector, xyz,
+};
+use crate::schema::{
+    DriveComponent, MAX_RIG_JOINTS, PostureComponent, PuppetComponent, RigComponent,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use world::arcade::Presentation;
+use world::physics::{
+    BodyAction, BodyKind, GROUND_ID, Physics, PhysicsQuery, QueryFilter, Shape,
+};
+use world::{Result, Terrain};
+
+fn body_inertia_world(physics: &Physics, id: &str, v: V3) -> V3 {
+    let Some(body) = physics.body(id) else {
+        return v;
+    };
+    let Some(pose) = physics.pose(id) else {
+        return v;
+    };
+    let principal = body.principal_inertia();
+    let local = rot(qinv(pose.rotation), v);
     rot(
-        body.rotation,
-        core::array::from_fn(|k| body.inertia[k] * local[k]),
+        pose.rotation,
+        std::array::from_fn(|k| principal[k] * local[k]),
     )
 }
-fn turn_vector(from: V4, to: V4) -> V3 {
-    let q = qmul(to, qinv(from));
-    scale(xyz(q), if q[3] < 0. { -2. } else { 2. })
+
+fn validate_puppet_bodies(
+    puppet_id: &str,
+    puppet: &PuppetComponent,
+    drives: &BTreeMap<String, DriveComponent>,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+) -> bool {
+    let n = puppet.count as usize;
+    if n == 0
+        || n > 16
+        || puppet.root as usize >= n
+        || actor_pose(puppet_id, physics, poses).is_none()
+    {
+        return false;
+    }
+    for i in 0..n {
+        let Some(body_id) = puppet.bodies[i].as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if puppet.bodies[..i]
+            .iter()
+            .any(|prev| prev.as_deref() == Some(body_id))
+        {
+            return false;
+        }
+        if drives
+            .get(body_id)
+            .and_then(|d| d.puppet.as_deref())
+            != Some(puppet_id)
+        {
+            return false;
+        }
+        let Some(body) = physics.body(body_id) else {
+            return false;
+        };
+        let Some(pose) = physics.pose(body_id) else {
+            return false;
+        };
+        if body.kind != BodyKind::Dynamic || !pose.enabled {
+            return false;
+        }
+    }
+    true
 }
 
-fn drive(
-    id: u32,
-    b: &psy::Body,
-    frame: psy::Pose,
+#[allow(clippy::too_many_arguments)]
+fn drive_body(
+    puppet_id: &str,
+    puppet: &PuppetComponent,
+    body_id: &str,
+    frame: ActorPose,
     tick: u32,
     weight: f32,
     entry: bool,
     dt: f32,
-) -> bool {
-    let d = b.id;
-    let (end, target) = if get::<u32>(d, "followBase") != 0 {
-        let joint = get::<u32>(d, "joint") as usize;
-        let Some((position, q)) = bindings::driving_pose(id, joint) else {
-            return false;
+    drives: &mut BTreeMap<String, DriveComponent>,
+    rigs: &BTreeMap<String, RigComponent>,
+    postures: &BTreeMap<String, PostureComponent>,
+    pose_cache: &BTreeMap<String, ActorJointCache>,
+    physics: &mut Physics,
+    poses: &BTreeMap<String, Presentation>,
+) -> Result<()> {
+    let drv_snapshot = drives
+        .get(body_id)
+        .ok_or_else(|| format!("Drive {body_id}: missing Drive component"))?
+        .clone();
+    let body_mass = physics
+        .body(body_id)
+        .ok_or_else(|| format!("Drive {body_id}: missing physics Body"))?
+        .mass;
+    let body_pose = physics
+        .pose(body_id)
+        .ok_or_else(|| format!("Drive {body_id}: missing physics Pose"))?
+        .clone();
+
+    let (end, target) = if drv_snapshot.follow_base {
+        let Some((pos, q)) = driving_pose(
+            puppet_id,
+            drv_snapshot.joint as usize,
+            rigs,
+            postures,
+            pose_cache,
+            physics,
+            poses,
+        ) else {
+            return Err(format!(
+                "Drive {body_id}: followBase failed to sample joint {}",
+                drv_snapshot.joint
+            ));
         };
-        let r = qmul(q, qinv(get(d, "jointRotation")));
-        (sub(position, rot(r, get(d, "offset"))), r)
+        let r = qmul(q, qinv(drv_snapshot.joint_rotation));
+        (sub(pos, rot(r, drv_snapshot.offset)), r)
     } else {
         (
-            world(&frame, get(d, "point")),
-            qmul(frame.rotation, get(d, "orientation")),
+            frame.world_point(drv_snapshot.point),
+            qmul(frame.rotation.to_array(), drv_snapshot.orientation),
         )
     };
-    // Passive cone around the authored parent-space neutral orientation.
-    // A bounded torque pair remains active when all motors are released.
-    let mut reaction = [0.; 3];
-    let mut violation = 0.;
-    let relative = get::<u32>(d, "relativeTo");
-    if relative != 0 {
-        if relative == d || get::<u32>(relative, "puppet") != id {
-            return false;
+
+    // Passive cone around the parent-space neutral orientation.
+    let mut reaction = [0.0; 3];
+    let mut violation = 0.0f32;
+    if let Some(rel_id) = drv_snapshot.relative_to.as_deref().filter(|s| !s.is_empty()) {
+        if rel_id == body_id
+            || drives.get(rel_id).and_then(|d| d.puppet.as_deref()) != Some(puppet_id)
+        {
+            return Err(format!("Drive {body_id}: invalid relativeTo {rel_id}"));
         }
-        let Some(parent) = psy::body(relative) else {
-            return false;
-        };
-        let desired = qmul(parent.rotation, get(d, "rest"));
-        let q = qmul(b.rotation, qinv(desired));
-        let axis = scale(xyz(q), if q[3] < 0. { -1. } else { 1. });
-        let [cone, k, c, bound] = get::<V4>(d, "cone");
-        let angle = 2. * matcher::angle([0., 1.], [length(axis), q[3].abs()]).abs();
-        violation = (angle - cone).max(0.);
-        if violation > 0. && bound > 0. {
-            let spin = sub(b.angular_velocity, parent.angular_velocity);
+        let parent_pose = physics
+            .pose(rel_id)
+            .ok_or_else(|| format!("Drive {body_id}: missing parent body {rel_id}"))?
+            .clone();
+        let desired = qmul(parent_pose.rotation, drv_snapshot.rest);
+        let q = qmul(body_pose.rotation, qinv(desired));
+        let axis = scale(xyz(q), if q[3] < 0.0 { -1.0 } else { 1.0 });
+        let [cone, k, c, bound] = drv_snapshot.cone;
+        let angle = 2.0 * signed_angle_2d([0.0, 1.0], [length(axis), q[3].abs()]).abs();
+        violation = (angle - cone).max(0.0);
+        if violation > 0.0 && bound > 0.0 {
+            let spin = sub(body_pose.angular_velocity, parent_pose.angular_velocity);
             let u = normalized(axis, UP);
-            let torque = (violation * k + c * dot(spin, u)).max(0.);
-            reaction = limited(inertia(b, scale(u, -torque)), bound);
-            psy::torque(d, reaction);
-            psy::torque(relative, scale(reaction, -1.));
+            let torque_mag = (violation * k + c * dot(spin, u)).max(0.0);
+            reaction = limited(body_inertia_world(physics, body_id, scale(u, -torque_mag)), bound);
+            let _ = physics.apply(body_id, BodyAction::Torque(reaction));
+            let _ = physics.apply(rel_id, BodyAction::Torque(scale(reaction, -1.0)));
         }
     }
-    emit(d, "reaction", reaction);
-    emit(d, "violation", violation);
-    let prior = get::<u32>(d, "ready") != 0;
-    let [k, c, twist, brake] = get::<V4>(d, "stiffness");
-    let [force_limit, torque_limit, v_max, w_max] = get::<V4>(d, "clamp");
-    let v = if prior {
-        scale(sub(end, get(d, "animated")), 1. / dt)
+
+    let [k, c, twist, brake] = drv_snapshot.stiffness;
+    let [force_limit, torque_limit, v_max, w_max] = drv_snapshot.clamp;
+    let v = if drv_snapshot.ready {
+        scale(sub(end, drv_snapshot.animated), 1.0 / dt)
     } else {
-        [0.; 3]
+        [0.0; 3]
     };
-    let w = if prior {
-        scale(turn_vector(get(d, "previous"), target), 1. / dt)
+    let w = if drv_snapshot.ready {
+        scale(turn_vector(drv_snapshot.previous, target), 1.0 / dt)
     } else {
-        [0.; 3]
+        [0.0; 3]
     };
-    let mut velocity = b.velocity;
-    let mut spin = b.angular_velocity;
+    let mut velocity = body_pose.velocity;
+    let mut spin = body_pose.angular_velocity;
+    let mut handoff = drv_snapshot.handoff;
+    let mut handoff_spin = drv_snapshot.spin;
     if entry {
-        let angular = read(id, "angular");
         let travel = add(
-            read(id, "linear"),
-            cross(angular, sub(end, frame.translation)),
+            puppet.linear,
+            cross(puppet.angular, sub(end, frame.translation.to_array())),
         );
         velocity = limited(add(v, travel), v_max);
-        spin = limited(add(w, angular), w_max);
-        psy::impulse(d, scale(sub(velocity, b.velocity), b.mass));
-        psy::apply(
-            d,
-            psy::ANGULAR_IMPULSE,
-            psy::Action {
-                vector: inertia(b, sub(spin, b.angular_velocity)),
-                point: [0.; 3],
-            },
-        );
-        emit(d, "handoff", velocity);
-        emit(d, "spin", spin);
+        spin = limited(add(w, puppet.angular), w_max);
+        let lin_imp = scale(sub(velocity, body_pose.velocity), body_mass);
+        let ang_imp = body_inertia_world(physics, body_id, sub(spin, body_pose.angular_velocity));
+        let _ = physics.apply(body_id, BodyAction::Impulse(lin_imp));
+        let _ = physics.apply(body_id, BodyAction::AngularImpulse(ang_imp));
+        handoff = velocity;
+        handoff_spin = spin;
     }
-    let gain = 1. - weight;
+
+    let gain = 1.0 - weight;
     let f = scale(
         add(
-            scale(sub(end, b.translation), k),
+            scale(sub(end, body_pose.translation), k),
             scale(sub(v, velocity), c),
         ),
-        b.mass * gain,
+        body_mass * gain,
     );
     let r = scale(
         add(
-            scale(turn_vector(b.rotation, target), twist),
+            scale(turn_vector(body_pose.rotation, target), twist),
             scale(sub(w, spin), brake),
         ),
         gain,
     );
     let force = limited(f, force_limit);
-    let torque = limited(inertia(b, r), torque_limit);
-    if gain > 0. {
-        psy::force(d, force);
-        psy::torque(d, torque)
+    let torque = limited(body_inertia_world(physics, body_id, r), torque_limit);
+    if gain > 0.0 {
+        let _ = physics.apply(body_id, BodyAction::Force(force));
+        let _ = physics.apply(body_id, BodyAction::Torque(torque));
     }
-    emit(d, "force", force);
-    emit(d, "torque", torque);
-    emit(d, "weight", weight);
-    emit(d, "animated", end);
-    emit(d, "previous", target);
-    emit(d, "ready", 1u32);
-    emit(d, "sourceTick", tick);
-    true
+
+    if let Some(drv) = drives.get_mut(body_id) {
+        drv.reaction = reaction;
+        drv.violation = violation;
+        drv.handoff = handoff;
+        drv.spin = handoff_spin;
+        drv.force = force;
+        drv.torque = torque;
+        drv.weight = weight;
+        drv.animated = end;
+        drv.previous = target;
+        drv.ready = true;
+        drv.source_tick = tick;
+    }
+    Ok(())
 }
 
-fn clearance(id: u32, body: &psy::Body) -> u32 {
-    let [radius, half, raise] = read::<V3>(id, "clearance");
-    let layer = read::<u32>(id, "worldMask");
-    let mut ray = psy::Query {
-        kind: psy::RAY,
-        layer: u32::MAX,
-        mask: layer,
-        ignore: body.id,
-        flags: psy::QUERY_TERRAIN,
-        position: add(body.translation, [0., 0.18, 0.]),
-        displacement: [0., -raise - 1.55, 0.],
-        rotation: IDENTITY,
-        ..Default::default()
+fn clearance_check(
+    puppet: &mut PuppetComponent,
+    root_body_id: &str,
+    physics: &Physics,
+    terrain: &Terrain,
+) -> u32 {
+    let Some(body_pose) = physics.pose(root_body_id) else {
+        return 1;
     };
-    let mut hits = [psy::Hit::default(); 2];
-    if psy::cast(&ray, &mut hits) == 0 || hits[0].normal[1] < 0.67 {
+    let [radius, half, raise] = puppet.clearance;
+    let layer = puppet.world_mask;
+    let ray = PhysicsQuery::Ray {
+        origin: add(body_pose.translation, [0.0, 0.18, 0.0]),
+        direction: [0.0, -1.0, 0.0],
+        distance: raise + 1.55,
+        filter: QueryFilter {
+            layer: u32::MAX,
+            mask: layer,
+            ignore: Some(root_body_id.to_owned()),
+            sensors: false,
+            terrain: true,
+            limit: 2,
+            hit_regions: false,
+        },
+    };
+    let Ok(hits) = physics.query(terrain, &ray) else {
+        return 1;
+    };
+    let Some(floor) = hits.first() else {
+        return 1;
+    };
+    if floor.normal[1] < 0.67 {
         return 1;
     }
-    let floor = hits[0];
-    let contact = add(floor.point, [0., raise, 0.]);
-    ray.kind = psy::OVERLAP;
-    ray.shape = psy::CAPSULE;
-    ray.dimensions = [radius, half, 0.];
-    ray.position = add(floor.point, [0., radius + half + 0.025, 0.]);
-    ray.displacement = [0.; 3];
-    ray.flags = 0;
-    if psy::cast(&ray, &mut hits) > 0 {
+    let contact = add(floor.point, [0.0, raise, 0.0]);
+    let overlap = PhysicsQuery::Overlap {
+        shape: Shape::Capsule {
+            radius,
+            half_height: half,
+        },
+        translation: add(floor.point, [0.0, radius + half + 0.025, 0.0]),
+        rotation: IDENTITY,
+        filter: QueryFilter {
+            layer: u32::MAX,
+            mask: layer,
+            ignore: Some(root_body_id.to_owned()),
+            sensors: false,
+            terrain: false,
+            limit: 2,
+            hit_regions: false,
+        },
+    };
+    if physics
+        .query(terrain, &overlap)
+        .is_ok_and(|ov| !ov.is_empty())
+    {
         return 2;
     }
-    let orientation = rot(body.rotation, read(id, "axis"));
-    let face_up = dot(orientation, floor.normal) > 0.;
-    let clips: [u32; 2] = read(id, "recoveryClips");
-    let clip = clips[(!face_up) as usize];
+    let orientation = rot(body_pose.rotation, puppet.axis);
+    let face_up = dot(orientation, floor.normal) > 0.0;
+    let clip = puppet.recovery_clips[usize::from(!face_up)];
     if clip == 0 {
         return 3;
     }
-    let along = rot(body.rotation, UP);
-    let direction = scale([along[0], 0., along[2]], if face_up { -1. } else { 1. });
+    let along = rot(body_pose.rotation, UP);
+    let direction = scale([along[0], 0.0, along[2]], if face_up { -1.0 } else { 1.0 });
     let heading = turn(FORWARD, normalized(direction, FORWARD));
-    save(id, "align", contact);
-    save(id, "heading", heading);
-    save(id, "faceUp", face_up as u32);
-    save(
-        id,
-        "support",
-        if floor.id == psy::GROUND { 0 } else { floor.id },
-    );
-    save(id, "clip", clip);
+    puppet.align = contact;
+    puppet.heading = heading;
+    puppet.face_up = face_up;
+    puppet.support = if floor.id == GROUND_ID {
+        None
+    } else {
+        Some(floor.id.clone())
+    };
+    puppet.clip = clip;
     0
 }
 
-fn simulate(id: u32, f: psy::Frame, post: bool) -> bool {
-    let bodies: [u32; 16] = read(id, "bodies");
-    let n = read::<u32>(id, "count") as usize;
-    if !length_ok(id, &bodies, n) {
-        return false;
-    }
-    let Some(frame) = psy::pose(id) else {
-        return false;
-    };
-    let mode = read::<u32>(id, "mode");
-    let mask = read::<u32>(id, "mask");
-    let start = read::<u32>(id, "start");
-    let span = read::<u32>(id, "span");
-    let prior = read::<u32>(id, "prior");
-    let strength = read::<f32>(id, "strength");
-    let progress = if span == 0 {
-        1.
-    } else {
-        smooth(f.tick.saturating_sub(start) as f32 / span as f32)
-    };
-    let mut recovery = 0;
-    let root = bodies[read::<u32>(id, "root") as usize];
-    if post && mode == 3 {
-        recovery = clearance(id, &psy::body(root).unwrap());
-        save(id, "blocked", recovery);
-        if recovery == 0 {
-            save(id, "mode", 4u32);
-            save(id, "owner", 2u32);
-            save(id, "start", f.tick);
-            save(id, "mask", 0u32);
-        } else {
-            save(id, "mode", 5u32)
+/// Pre-physics puppet PD actuation and momentum handoff.
+#[allow(clippy::too_many_arguments)]
+pub fn update_pre_physics(
+    tick: u32,
+    dt: f32,
+    puppets: &mut BTreeMap<String, PuppetComponent>,
+    drives: &mut BTreeMap<String, DriveComponent>,
+    rigs: &BTreeMap<String, RigComponent>,
+    postures: &BTreeMap<String, PostureComponent>,
+    pose_cache: &BTreeMap<String, ActorJointCache>,
+    physics: &mut Physics,
+    poses: &BTreeMap<String, Presentation>,
+) -> Result<()> {
+    for (puppet_id, puppet) in puppets.iter() {
+        if !validate_puppet_bodies(puppet_id, puppet, drives, physics, poses) {
+            return Err(format!("Puppet {puppet_id}: invalid dynamic Drive body configuration"));
         }
-    }
-    for (index, &d) in bodies[..n].iter().enumerate() {
-        let b = psy::body(d).unwrap();
-        if !post {
-            let enter = start == f.tick && prior & (1 << index) == 0 && mask & (1 << index) != 0;
-            let weight = if mode == 3 || mode == 5 {
-                get(d, "weight")
+        let frame = actor_pose(puppet_id, physics, poses).unwrap();
+        let progress = if puppet.span == 0 {
+            1.0
+        } else {
+            smooth(tick.saturating_sub(puppet.start) as f32 / puppet.span as f32)
+        };
+        let n = puppet.count as usize;
+        for index in 0..n {
+            let body_id = puppet.bodies[index].as_deref().unwrap();
+            let enter = puppet.start == tick
+                && puppet.prior & (1 << index) == 0
+                && puppet.mask & (1 << index) != 0;
+            let weight = if puppet.mode == 3 || puppet.mode == 5 {
+                drives[body_id].weight
             } else {
-                let blend = if mask & (1 << index) != 0 {
-                    strength
+                let blend = if puppet.mask & (1 << index) != 0 {
+                    puppet.strength
                 } else {
-                    0.
+                    0.0
                 };
-                let initial = get::<f32>(d, "initial");
+                let initial = drives[body_id].initial;
                 saturate(initial + (blend - initial) * progress)
             };
-            if !drive(id, &b, frame, f.tick, weight, enter, f.dt) {
-                return false;
-            }
-        } else {
-            let weight = get(d, "weight");
-            if mode == 3 && recovery == 0 {
-                emit(d, "frozen", b.translation);
-                emit(d, "held", b.rotation)
-            }
-            let target = if mode == 4 {
-                get(d, "frozen")
-            } else {
-                b.translation
-            };
-            let rotation = if mode == 4 {
-                get(d, "held")
-            } else {
-                b.rotation
-            };
-            emit(d, "solved", lerp(get(d, "animated"), target, weight));
-            emit(d, "rotation", qmix(get(d, "previous"), rotation, weight));
+            drive_body(
+                puppet_id, puppet, body_id, frame, tick, weight, enter, dt, drives, rigs, postures,
+                pose_cache, physics, poses,
+            )?;
         }
     }
-    if post {
-        save(id, "sampleTick", f.tick);
-        save(id, "transition", progress);
-        if (mode == 4 || mode == 1 && mask == 0) && progress == 1. {
-            save(id, "mode", 0u32);
-            save(id, "owner", 0u32)
-        }
-    }
-    true
-}
-pub fn update(post: bool) -> i32 {
-    let mut ids = [0; ACTORS + 1];
-    let n = psy::members(PUPPET, 0, &mut ids);
-    if n > ACTORS {
-        return 22;
-    }
-    let f = psy::frame();
-    for &id in &ids[..n] {
-        if !simulate(id, f, post) {
-            return 23;
-        }
-    }
-    0
+    Ok(())
 }
 
-// Quaternion cone projection. x stays inside [0, π/2]. The cosine series
-// avoids a host trigonometry dependency and is accurate to 1e−6 here.
-fn clamp_joint(reference: V4, goal: V4, cone: f32) -> (V4, bool) {
-    let x = 0.5 * cone.clamp(0., 3.141593);
-    let s = x * x;
-    let threshold = (1.
-        + s * (-0.5 + s * (1. / 24. + s * (-1. / 720. + s * (1. / 40320. - s / 3628800.)))))
-        .clamp(0., 1.);
-    let r = normalized(qmul(goal, qinv(reference)), IDENTITY);
-    if r[3].abs() >= threshold {
-        return (goal, false);
+/// Post-physics recovery clearance and solved physical body capture.
+pub fn update_post_physics(
+    tick: u32,
+    puppets: &mut BTreeMap<String, PuppetComponent>,
+    drives: &mut BTreeMap<String, DriveComponent>,
+    physics: &Physics,
+    terrain: &Terrain,
+    poses: &BTreeMap<String, Presentation>,
+) -> Result<()> {
+    for (puppet_id, puppet) in puppets.iter_mut() {
+        if !validate_puppet_bodies(puppet_id, puppet, drives, physics, poses) {
+            return Err(format!("Puppet {puppet_id}: invalid dynamic Drive body configuration"));
+        }
+        let n = puppet.count as usize;
+        let progress = if puppet.span == 0 {
+            1.0
+        } else {
+            smooth(tick.saturating_sub(puppet.start) as f32 / puppet.span as f32)
+        };
+        let mode = puppet.mode;
+        let mut recovery = 0u32;
+        if mode == 3 {
+            let root_body = puppet.bodies[puppet.root as usize].as_deref().unwrap().to_owned();
+            recovery = clearance_check(puppet, &root_body, physics, terrain);
+            puppet.blocked = recovery;
+            if recovery == 0 {
+                puppet.mode = 4;
+                puppet.owner = 2;
+                puppet.start = tick;
+                puppet.mask = 0;
+            } else {
+                puppet.mode = 5;
+            }
+        }
+        for index in 0..n {
+            let body_id = puppet.bodies[index].as_deref().unwrap();
+            let b = physics.pose(body_id).unwrap();
+            if let Some(drv) = drives.get_mut(body_id) {
+                let weight = drv.weight;
+                if mode == 3 && recovery == 0 {
+                    drv.frozen = b.translation;
+                    drv.held = b.rotation;
+                }
+                let target = if mode == 4 { drv.frozen } else { b.translation };
+                let rotation = if mode == 4 { drv.held } else { b.rotation };
+                drv.solved = lerp(drv.animated, target, weight);
+                drv.rotation = qmix(drv.previous, rotation, weight);
+            }
+        }
+        puppet.sample_tick = tick;
+        puppet.transition = progress;
+        if (mode == 4 || (mode == 1 && puppet.mask == 0)) && progress == 1.0 {
+            puppet.mode = 0;
+            puppet.owner = 0;
+        }
     }
-    let axis = normalized(xyz(r), UP);
-    let size = root(1. - threshold * threshold);
-    let clipped = row(scale(axis, if r[3] < 0. { -size } else { size }), threshold);
-    (normalized(qmul(clipped, reference), goal), true)
+    Ok(())
 }
 
-// Replace the world pose of each active rigid body once, propagate its
-// delta through the descendant branch, then let child bodies take ownership.
-// An ordinary unaffiliated actor is free of any body lookup.
-pub fn project(
-    id: u32,
-    frame: &psy::Pose,
-    count: usize,
-    p: &mut [V4; 48],
-    q: &mut [V4; 48],
-) -> Result<u32, u32> {
-    let n = read::<u32>(id, "count") as usize;
-    let mode = read::<u32>(id, "mode");
-    if n == 0 || mode == 0 {
-        return Ok(0);
-    }
-    let refs: [u32; 16] = read(id, "bodies");
-    let mut by_joint = [0u32; 48];
-    for &body in &refs[..n] {
-        let j = get::<u32>(body, "joint") as usize;
-        if j >= count || by_joint[j] != 0 {
-            return Err(14);
-        }
-        by_joint[j] = body
-    }
-    let old = *p;
-    let basis = *q;
-    let mut active = 0;
-    let mut owned = 0u64;
-    for j in 0..count {
-        let link = p[j][3] as usize;
-        if link > 0 && owned & (1 << (link - 1)) != 0 {
-            let k = link - 1;
-            let turn = qmul(q[k], qinv(basis[k]));
-            let here = add(xyz(p[k]), rot(turn, sub(xyz(old[j]), xyz(old[k]))));
-            p[j] = row(here, p[j][3]);
-            q[j] = qmul(turn, basis[j]);
-            owned |= 1 << j;
-        }
-        let d = by_joint[j];
-        if d == 0 {
+/// Project active physical `Puppet`/`Drive` bodies onto solved `Posture` joints with cone clamping.
+pub fn project_all(
+    puppets: &BTreeMap<String, PuppetComponent>,
+    drives: &mut BTreeMap<String, DriveComponent>,
+    rigs: &BTreeMap<String, RigComponent>,
+    postures: &mut BTreeMap<String, PostureComponent>,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+) -> Result<BTreeMap<String, u32>> {
+    let mut driven_counts = BTreeMap::new();
+    for (actor_id, puppet) in puppets {
+        if puppet.count == 0 || puppet.mode == 0 {
             continue;
         }
-        let w = get::<f32>(d, "weight");
-        if w <= 0. {
+        let Some(posture) = postures.get_mut(actor_id) else {
+            continue;
+        };
+        let Some(rig) = posture.rig.as_deref().and_then(|r| rigs.get(r)) else {
+            continue;
+        };
+        let count = (rig.joints as usize).min(MAX_RIG_JOINTS);
+        if posture.achieved.len() < count || posture.orientation.len() < count {
             continue;
         }
-        let body = psy::body(d).ok_or(15u32)?;
-        let at = if mode == 4 {
-            get(d, "frozen")
-        } else {
-            body.translation
-        };
-        let direction = if mode == 4 {
-            get(d, "held")
-        } else {
-            body.rotation
-        };
-        let origin = add(at, rot(direction, get(d, "offset")));
-        let turn = qmul(direction, get(d, "jointRotation"));
-        let desired = qmix(q[j], qmul(qinv(frame.rotation), turn), w);
-        let parent = get::<u32>(d, "relativeTo");
-        if parent != 0 && link > 0 {
-            let k = link - 1;
-            if by_joint[k] != parent {
-                return Err(16);
+        let frame = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
+        let n = (puppet.count as usize).min(16);
+        let mut by_joint: [Option<String>; MAX_RIG_JOINTS] = std::array::from_fn(|_| None);
+        for i in 0..n {
+            let Some(body_id) = puppet.bodies[i].as_deref().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(drv) = drives.get(body_id) else {
+                continue;
+            };
+            let j = drv.joint as usize;
+            if j >= count || by_joint[j].is_some() {
+                return Err(format!("Puppet {actor_id}: duplicate or invalid Drive joint {j}"));
             }
-            // Keep the segment length exact. Parent motion already placed
-            // the pivot, even on partial blends and interrupted recoveries.
-            let parent_body = qmul(q[k], qinv(get(parent, "jointRotation")));
-            let neutral = qmul(qmul(parent_body, get(d, "rest")), get(d, "jointRotation"));
-            let (solved, hit) = clamp_joint(neutral, desired, get::<V4>(d, "cone")[0]);
-            q[j] = solved;
-            emit(d, "projected", hit as u32);
-        } else {
-            p[j] = row(lerp(xyz(p[j]), local(frame, origin), w), p[j][3]);
-            q[j] = desired;
+            by_joint[j] = Some(body_id.to_owned());
         }
-        owned |= 1 << j;
-        active += 1;
+
+        let old = posture.achieved.clone();
+        let basis = posture.orientation.clone();
+        let mut active = 0u32;
+        let mut owned = 0u64;
+        for j in 0..count {
+            let link = posture.achieved[j][3] as usize;
+            if link > 0 && owned & (1u64 << (link - 1)) != 0 {
+                let k = link - 1;
+                let turn_q = qmul(posture.orientation[k], qinv(basis[k]));
+                let here = add(
+                    xyz(posture.achieved[k]),
+                    rot(turn_q, sub(xyz(old[j]), xyz(old[k]))),
+                );
+                posture.achieved[j] = row(here, posture.achieved[j][3]);
+                posture.orientation[j] = qmul(turn_q, basis[j]);
+                owned |= 1u64 << j;
+            }
+            let Some(body_id) = by_joint[j].as_deref() else {
+                continue;
+            };
+            let drv = drives[body_id].clone();
+            if drv.weight <= 0.0 {
+                continue;
+            }
+            let Some(body_pose) = physics.pose(body_id) else {
+                return Err(format!("Puppet {actor_id}: missing physics pose for {body_id}"));
+            };
+            let at = if puppet.mode == 4 {
+                drv.frozen
+            } else {
+                body_pose.translation
+            };
+            let direction = if puppet.mode == 4 {
+                drv.held
+            } else {
+                body_pose.rotation
+            };
+            let origin = add(at, rot(direction, drv.offset));
+            let turn_q = qmul(direction, drv.joint_rotation);
+            let desired = qmix(
+                posture.orientation[j],
+                qmul(qinv(frame.rotation.to_array()), turn_q),
+                drv.weight,
+            );
+            if let Some(parent_id) = drv.relative_to.as_deref().filter(|s| !s.is_empty())
+                && link > 0
+            {
+                let k = link - 1;
+                if by_joint[k].as_deref() != Some(parent_id) {
+                    return Err(format!(
+                        "Puppet {actor_id}: relativeTo parent {parent_id} mismatch at joint {j}"
+                    ));
+                }
+                let parent_joint_rot = drives
+                    .get(parent_id)
+                    .map_or(IDENTITY, |p| p.joint_rotation);
+                let parent_body = qmul(posture.orientation[k], qinv(parent_joint_rot));
+                let neutral = qmul(qmul(parent_body, drv.rest), drv.joint_rotation);
+                let (solved, hit) = clamp_swing_quat(neutral, desired, drv.cone[0]);
+                posture.orientation[j] = solved;
+                if let Some(d_mut) = drives.get_mut(body_id) {
+                    d_mut.projected = hit;
+                }
+            } else {
+                posture.achieved[j] = row(
+                    lerp(xyz(posture.achieved[j]), frame.local_point(origin), drv.weight),
+                    posture.achieved[j][3],
+                );
+                posture.orientation[j] = desired;
+            }
+            owned |= 1u64 << j;
+            active += 1;
+        }
+        driven_counts.insert(actor_id.clone(), active);
     }
-    Ok(active)
+    Ok(driven_counts)
+}
+
+/// Handle `physical` and `recover` Psychoscript commands.
+#[allow(clippy::too_many_arguments)]
+pub fn handle_command(
+    method: &str,
+    args: &Value,
+    tick: u32,
+    puppets: &mut BTreeMap<String, PuppetComponent>,
+    drives: &mut BTreeMap<String, DriveComponent>,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+) -> Result<Value> {
+    let actor = args.get("actor").and_then(Value::as_str).unwrap_or("");
+    let release = method == "recover";
+    let Some(puppet) = puppets.get_mut(actor) else {
+        return Ok(json!({"accepted": false, "code": 1}));
+    };
+    if !validate_puppet_bodies(actor, puppet, drives, physics, poses) {
+        return Ok(json!({"accepted": false, "code": 1}));
+    }
+    let before = puppet.mask;
+    let n = puppet.count as usize;
+    let ticks = args
+        .get("ticks")
+        .and_then(Value::as_u64)
+        .unwrap_or(if release { 30 } else { 6 }) as u32;
+    if ticks > 600 || (release && ticks < 2) {
+        return Err(format!("character-animation.{method}: ticks out of bounds"));
+    }
+
+    if release {
+        if puppet.owner != 1 {
+            return Ok(json!({"accepted": false, "code": 2}));
+        }
+        puppet.mode = 3;
+    } else {
+        let mask = args.get("mask").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let strength = args.get("strength").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let linear: V3 = match args.get("linear") {
+            Some(v) => world::parse_json_value(v)
+                .map_err(|e| format!("physical.linear: {e}"))?,
+            None => [0.0; 3],
+        };
+        let angular: V3 = match args.get("angular") {
+            Some(v) => world::parse_json_value(v)
+                .map_err(|e| format!("physical.angular: {e}"))?,
+            None => [0.0; 3],
+        };
+        if !strength.is_finite()
+            || !(0.0..=1.0).contains(&strength)
+            || !linear.iter().all(|x| x.is_finite() && x.abs() <= 200.0)
+            || !angular.iter().all(|x| x.is_finite() && x.abs() <= 200.0)
+        {
+            return Err("character-animation.physical: parameter out of bounds".into());
+        }
+        let full_mask = (1u32 << n) - 1;
+        if mask > full_mask {
+            return Ok(json!({"accepted": false, "code": 3}));
+        }
+        let root_bit = 1u32 << puppet.root;
+        if (mask != 0 && strength <= 0.0)
+            || (mask & root_bit != 0 && (mask != full_mask || strength < 1.0))
+        {
+            return Ok(json!({"accepted": false, "code": 4}));
+        }
+        if puppet.owner == 1 && mask & root_bit == 0 {
+            return Ok(json!({"accepted": false, "code": 5}));
+        }
+        let full = mask & root_bit != 0;
+        puppet.mask = mask;
+        puppet.strength = strength;
+        puppet.owner = u32::from(full);
+        puppet.mode = if full { 2 } else { 1 };
+        puppet.blocked = 0;
+        puppet.linear = linear;
+        puppet.angular = angular;
+    }
+
+    for i in 0..n {
+        if let Some(body_id) = puppet.bodies[i].as_deref()
+            && let Some(drv) = drives.get_mut(body_id)
+        {
+            drv.initial = drv.weight;
+        }
+    }
+    puppet.prior = before;
+    puppet.start = tick;
+    puppet.span = ticks;
+    Ok(json!({"accepted": true, "code": 0}))
+}
+
+/// Handle `physicalState` Psychoscript query.
+pub fn query_state(args: &Value, puppets: &BTreeMap<String, PuppetComponent>) -> Value {
+    let actor = args.get("actor").and_then(Value::as_str).unwrap_or("");
+    let Some(p) = puppets.get(actor) else {
+        return json!({
+            "mode": 0,
+            "owner": 0,
+            "mask": 0,
+            "transition": 0.0,
+            "faceUp": false,
+            "clip": 0,
+            "blocked": 0,
+            "support": null,
+            "align": [0.0, 0.0, 0.0],
+            "heading": IDENTITY,
+            "tick": 0,
+        });
+    };
+    json!({
+        "mode": p.mode,
+        "owner": p.owner,
+        "mask": p.mask,
+        "transition": p.transition,
+        "faceUp": p.face_up,
+        "clip": p.clip,
+        "blocked": p.blocked,
+        "support": p.support,
+        "align": p.align,
+        "heading": p.heading,
+        "tick": p.sample_tick,
+    })
 }

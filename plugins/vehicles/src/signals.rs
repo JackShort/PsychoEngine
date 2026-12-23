@@ -1,384 +1,510 @@
-//! State owned by an assembly. The pre-step produces measured loads and the
-//! post-step derives body accelerations from the actual engine integration.
-use crate::{
-    Body, Frame, MAX_CARS, N, Report, VEHICLE, arg, key, math::*, parts, psy, read, result, write,
+//! Vehicle ownership, event ring buffer, post-physics kinematics, telemetry,
+//! runtime tuning/detach/activate edits, fleet batching, and budget queries.
+
+use crate::ground::StepReport;
+use crate::math::{Axes, BodySnapshot, Q, StepFrame, norm_f32, norm_q, norm_v, sqrt_f32};
+use crate::schema::{
+    MAX_EVENTS, MAX_FLEET_BATCH, N, VehicleEntry, VehiclesConfig, event_kind, part_kind,
 };
-pub const GROUND: u32 = key("Ground");
-pub const DRIVE: u32 = key("Drive");
-pub fn get<T: psy::Words + Default>(id: u32, component: u32, k: u32) -> T {
-    let mut data = T::default();
-    psy::get(id, component, k, &mut data);
-    data
-}
-pub fn set<T: psy::Words>(id: u32, component: u32, k: u32, data: &T) {
-    psy::set(id, component, k, data)
-}
-pub fn has(id: u32, c: u32, k: u32) -> bool {
-    let mut value = 0u32;
-    psy::get(id, c, k, &mut value)
-}
-pub fn power<T: psy::Words + Default>(id: u32, k: u32) -> T {
-    get(id, DRIVE, k)
-}
-pub fn ground<T: psy::Words + Default>(id: u32, k: u32) -> T {
-    get(id, GROUND, k)
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// Append one event into the vehicle's 16-entry ring buffer.
+pub fn push_event(entry: &mut VehicleEntry, kind: u32, part: u32, tick: u32) {
+    let seq = entry.runtime.sequence.wrapping_add(1);
+    entry.runtime.events[(seq as usize - 1) & (MAX_EVENTS - 1)] =
+        [seq as f32, kind as f32, part as f32, tick as f32];
+    entry.runtime.sequence = seq;
 }
 
-pub fn event(id: u32, kind: u32, part: u32, tick: u32) {
-    let seq = read::<u32>(id, key("sequence")) + 1;
-    let mut events = read::<[Q; 16]>(id, key("events"));
-    events[(seq as usize - 1) & 15] = [seq as f32, kind as f32, part as f32, tick as f32];
-    write(id, key("events"), &events);
-    write(id, key("sequence"), &seq);
-}
-pub fn events(id: u32) {
-    let after = arg::<u32>(key("after"));
-    let top = read::<u32>(id, key("sequence"));
-    let floor = top.saturating_sub(16);
+/// Page one event after `after` cursor from the 16-entry ring buffer.
+pub fn events_query_json(entry: &VehicleEntry, after: u32) -> Value {
+    let top = entry.runtime.sequence;
+    let floor = top.saturating_sub(MAX_EVENTS as u32);
     let next = after.max(floor);
     let found = next < top;
-    let entries = read::<[Q; 16]>(id, key("events"));
     let [seq, kind, part, tick] = if found {
-        entries[next as usize & 15]
+        entry.runtime.events[next as usize & (MAX_EVENTS - 1)]
     } else {
-        [0.; 4]
+        [0.0; 4]
     };
-    result(key("found"), found as u32);
-    result(key("sequence"), seq as u32);
-    result(key("id"), part as u32);
-    result(key("kind"), kind as u32);
-    result(key("tick"), tick as u32);
-    result(key("more"), (found && next + 1 < top) as u32);
-    result(key("truncated"), (after < floor) as u32);
+    json!({
+        "found": found,
+        "sequence": seq as u32,
+        "id": part as u32,
+        "kind": kind as u32,
+        "tick": tick as u32,
+        "more": found && next + 1 < top,
+        "truncated": after < floor,
+    })
 }
-pub fn budget() -> i32 {
-    let mut ids = [0u32; MAX_CARS + 1];
-    let n = psy::members(VEHICLE, 0, &mut ids);
-    let (mut wheels, mut parts, mut probes) = (0, 0, 0);
-    for &id in &ids[..n] {
-        let count = read::<u32>(id, key("count")) as usize;
-        let (mounted, hover) = parts::counts(id);
+
+/// Compute aggregate demand and configured budget bounds across all active vehicles.
+pub fn budget_query_json(
+    vehicles: &BTreeMap<String, VehicleEntry>,
+    cfg: &VehiclesConfig,
+    tick: u32,
+) -> Value {
+    let n = vehicles.len();
+    let (mut wheels, mut parts, mut probes) = (0usize, 0usize, 0usize);
+    for entry in vehicles.values() {
+        let count = entry.vehicle.count as usize;
+        let (mounted, hover) = entry
+            .parts
+            .as_ref()
+            .map_or((0, 0), |p| (p.config.count as usize, p.config.hover_count()));
         wheels += count;
         parts += mounted;
         probes += count + hover;
     }
-    let fuel = n * 22500 + wheels * 12500 + parts * 4200;
-    result(key("tick"), psy::frame().tick);
-    result(key("vehicles"), n as u32);
-    result(key("parts"), parts as u32);
-    result(key("wheels"), wheels as u32);
-    result(key("probes"), probes as u32);
-    result(key("maxVehicles"), MAX_CARS as u32);
-    result(key("maxParts"), N as u32);
-    result(key("maxWheels"), N as u32);
-    result(key("maxProbes"), 128u32);
-    result(key("estimatedFuel"), fuel as u32);
-    result(
-        key("withinBounds"),
-        (n <= MAX_CARS && probes <= 128 && fuel <= 2500000) as u32,
-    );
-    0
+    let fuel = (n as u64) * 22_500 + (wheels as u64) * 12_500 + (parts as u64) * 4_200;
+    let b = &cfg.budgets;
+    let within = n <= b.max_vehicles && probes <= b.max_probes && fuel <= b.max_fuel;
+    json!({
+        "tick": tick,
+        "vehicles": n as u32,
+        "parts": parts as u32,
+        "wheels": wheels as u32,
+        "probes": probes as u32,
+        "maxVehicles": b.max_vehicles as u32,
+        "maxParts": b.max_parts as u32,
+        "maxWheels": b.max_wheels as u32,
+        "maxProbes": b.max_probes as u32,
+        "estimatedFuel": fuel as u32,
+        "withinBounds": within,
+    })
 }
-pub fn pre(b: &Body, f: &Frame, out: &Report, ids: &[u32; N]) {
-    let id = b.id;
-    let ready = read::<u32>(id, key("ready")) != 0;
-    let old = read::<u32>(id, key("contacts"));
-    let mut air = read::<Q>(id, key("landing"));
-    if !ready {
-        air = [0.; 4]
-    }
-    air[1] = 0.;
-    if out.contacts == 0 {
-        air[0] += f.dt;
+
+/// Record pre-physics airtime/touchdown/contact-loss events and baseline velocity.
+pub fn pre(entry: &mut VehicleEntry, b: &BodySnapshot, frame: &StepFrame, out: &StepReport, ids: &[u32; N]) {
+    let ready = entry.runtime.ready;
+    let old_contacts = entry.runtime.contacts;
+    let mut air = if !ready {
+        [0.0; 4]
     } else {
-        if ready && old == 0 {
-            air[1] = out.forces.iter().map(|r| r[2]).sum::<f32>() * f.dt;
+        entry.runtime.landing
+    };
+    air[1] = 0.0;
+    if out.contacts == 0 {
+        air[0] += frame.dt;
+    } else {
+        if ready && old_contacts == 0 {
+            air[1] = out.forces.iter().map(|r| r[2]).sum::<f32>() * frame.dt;
             air[2] = air[0];
             air[3] = air[1];
-            event(id, 1, 0, f.tick);
+            push_event(entry, event_kind::TOUCHDOWN, 0, frame.tick);
         }
-        air[0] = 0.;
+        air[0] = 0.0;
     }
-    if ready && old != 0 {
-        let last = read::<[u32; N]>(id, key("support"));
+    if ready && old_contacts != 0 {
+        let last_support = entry.runtime.support;
         for i in 0..N {
-            if last[i] != 0 && out.support[i] == 0 && out.contact_limit[i] & 1 == 0 {
-                event(id, 2, ids[i], f.tick);
+            if last_support[i] != 0 && out.support[i] == 0 && (out.contact_limit[i] & 1 == 0) {
+                push_event(entry, event_kind::CONTACT_LOST, ids[i], frame.tick);
             }
         }
     }
-    write(
-        id,
-        key("previous"),
-        &[b.velocity[0], b.velocity[1], b.velocity[2], out.wet[0]],
-    );
-    write(id, key("tick"), &f.tick);
-    write(id, key("assisted"), &out.assisted);
-    write(id, key("landing"), &air);
-}
-pub fn post(b: &Body, f: &Frame) {
-    let id = b.id;
-    let axes = Axes::of(b.rotation);
-    let [x, y, z, _] = read::<Q>(id, key("previous"));
-    let a = mul(sub(b.velocity, [x, y, z]), 1. / f.dt);
-    let proper = mul(sub(a, mul(f.gravity, b.gravity_scale)), 1. / 9.81);
-    let rates = axes.local(b.angular_velocity);
-    let v = axes.local(b.velocity);
-    let radius = if rates[1].abs() > 0.0001 {
-        v[2] / rates[1]
-    } else {
-        0.
-    };
-    write(id, key("resultTick"), &f.tick);
-    write(id, key("acceleration"), &axes.local(a));
-    write(id, key("properG"), &axes.local(proper));
-    write(id, key("rates"), &rates);
-    write(id, key("kinematics"), &[-v[2], norm(v), radius, v[0]]);
+    entry.runtime.previous = norm_q([b.velocity.x, b.velocity.y, b.velocity.z, out.wet[0]]);
+    entry.runtime.tick = frame.tick;
+    entry.runtime.assisted = norm_q(out.assisted);
+    entry.runtime.landing = norm_q(air);
 }
 
-pub fn telemetry(id: u32) {
-    let motion = read::<Q>(id, key("kinematics"));
-    let landing = read::<Q>(id, key("landing"));
-    let rates = read::<V>(id, key("rates"));
-    let model = power::<u32>(id, key("model"));
-    let count = read::<u32>(id, key("count")) as usize;
-    let has_motor = read::<[Q; N]>(id, key("roles"))[..count]
-        .iter()
-        .any(|r| r[1] > 0.);
-    for k in [
-        key("tick"),
-        key("resultTick"),
-        key("owner"),
-        key("sequence"),
-    ] {
-        result(k, read::<u32>(id, k))
-    }
-    result(key("magnitude"), motion[1]);
-    result(key("signedSpeed"), motion[0]);
-    result(key("radius"), motion[2]);
-    result(key("turning"), (rates[1].abs() > 0.0001) as u32);
-    result(key("airtime"), landing[0]);
-    result(key("landingImpulse"), landing[1]);
-    result(key("rates"), rates);
-    result(key("assisted"), read::<Q>(id, key("assisted")));
-    for k in [key("acceleration"), key("properG")] {
-        result(k, read::<V>(id, k))
-    }
-    result(key("requested"), read::<Q>(id, key("controls")));
-    result(key("rpmAvailable"), (has_motor && model != 3) as u32);
-    for k in [
-        key("gear"),
-        key("pendingGear"),
-        key("shaft"),
-        key("engagement"),
-        key("engineTorque"),
-        key("axleTorque"),
-        key("model"),
-        key("automatic"),
-    ] {
-        result(k, power::<u32>(id, k))
-    }
-    result(key("shiftPhase"), power::<f32>(id, key("phase")));
-    result(key("clutchSlip"), power::<f32>(id, key("slip")));
+/// Derive post-integration local accelerations, proper-G, angular rates, and turn radius.
+pub fn post(entry: &mut VehicleEntry, b: &BodySnapshot, frame: &StepFrame) {
+    let axes = Axes::of(b.rotation);
+    let [px, py, pz, _] = entry.runtime.previous;
+    let prev_v = glam::Vec3::new(px, py, pz);
+    let a = (b.velocity - prev_v) / frame.dt;
+    let proper = (a - frame.gravity * b.gravity_scale) / 9.81;
+    let rates = axes.local(b.angular_velocity);
+    let v = axes.local(b.velocity);
+    let radius = if rates.y.abs() > 0.0001 {
+        v.z / rates.y
+    } else {
+        0.0
+    };
+    entry.runtime.result_tick = frame.tick;
+    entry.runtime.acceleration = norm_v(axes.local(a).to_array());
+    entry.runtime.proper_g = norm_v(axes.local(proper).to_array());
+    entry.runtime.rates = norm_v(rates.to_array());
+    entry.runtime.kinematics = norm_q([-v.z, sqrt_f32(v.length_squared()), radius, v.x]);
 }
-pub fn advance_owner(id: u32, tick: u32) {
-    let transfer = read::<u32>(id, key("handoverTick"));
-    let hold = read::<u32>(id, key("hold"));
-    let stale = hold > 0 && tick.saturating_sub(read::<u32>(id, key("inputTick"))) > hold;
+
+/// Build the full 35-field `telemetry` query JSON response.
+pub fn telemetry_query_json(entry: &VehicleEntry) -> Value {
+    let rt = &entry.runtime;
+    let motion = rt.kinematics;
+    let landing = rt.landing;
+    let rates = rt.rates;
+    let count = (entry.vehicle.count as usize).min(N);
+    let has_motor = entry.vehicle.roles[..count].iter().any(|r| r[1] > 0.0);
+
+    let (
+        model,
+        automatic,
+        gear,
+        pending_gear,
+        shift_phase,
+        clutch_slip,
+        shaft,
+        engagement,
+        engine_torque,
+        axle_torque,
+    ) = match &entry.drive {
+        Some(d) => (
+            d.config.model,
+            d.config.automatic,
+            d.config.gear,
+            d.config.pending_gear,
+            d.runtime.phase,
+            d.runtime.slip,
+            d.runtime.shaft,
+            d.runtime.engagement,
+            d.runtime.engine_torque,
+            d.runtime.axle_torque,
+        ),
+        None => (0, false, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    };
+
+    json!({
+        "speed": rt.speed,
+        "lateralSpeed": rt.lateral_speed,
+        "yawRate": rt.yaw_rate,
+        "rack": rt.rack,
+        "contacts": rt.contacts,
+        "motorRPM": rt.motor_rpm,
+        "driveKW": rt.drive_kw,
+        "downforce": rt.downforce,
+        "drag": rt.drag,
+        "tick": rt.tick,
+        "resultTick": rt.result_tick,
+        "magnitude": motion[1],
+        "signedSpeed": motion[0],
+        "acceleration": rt.acceleration,
+        "properG": rt.proper_g,
+        "rates": rates,
+        "radius": motion[2],
+        "turning": rates[1].abs() > 0.0001,
+        "airtime": landing[0],
+        "landingImpulse": landing[1],
+        "owner": entry.vehicle.owner,
+        "requested": entry.vehicle.controls,
+        "assisted": rt.assisted,
+        "rpmAvailable": has_motor && model != 3,
+        "gear": gear,
+        "pendingGear": pending_gear,
+        "shiftPhase": shift_phase,
+        "clutchSlip": clutch_slip,
+        "shaft": shaft,
+        "engagement": engagement,
+        "engineTorque": engine_torque,
+        "axleTorque": axle_torque,
+        "model": model,
+        "automatic": automatic,
+        "sequence": rt.sequence,
+    })
+}
+
+/// Expire stale controls when `hold > 0` and commit any scheduled ownership transfer.
+pub fn advance_owner(entry: &mut VehicleEntry, tick: u32) {
+    let transfer = entry.runtime.handover_tick;
+    let hold = entry.vehicle.hold;
+    let stale = hold > 0 && tick.saturating_sub(entry.runtime.input_tick) > hold;
     let change = transfer != 0 && tick >= transfer;
     if stale || change {
-        write(id, key("controls"), &[0f32; 4]);
-        if has(id, GROUND, key("active")) {
-            set(id, GROUND, key("groupInputs"), &[0f32; 3]);
+        entry.vehicle.controls = [0.0; 4];
+        if let Some(g) = &mut entry.ground {
+            g.config.group_inputs = [0.0; 3];
         }
     }
     if change {
-        let owner = read::<u32>(id, key("pendingOwner"));
-        write(id, key("owner"), &owner);
-        write(id, key("pendingOwner"), &0u32);
-        write(id, key("handoverTick"), &0u32);
-        if has(id, parts::PARTS, key("owner")) {
-            set(id, parts::PARTS, key("owner"), &owner);
-            set(id, parts::PARTS, key("controls"), &[[0f32; 2]; N]);
-            set(id, parts::PARTS, key("applied"), &[[0f32; 2]; N]);
+        let new_owner = entry.runtime.pending_owner;
+        entry.vehicle.owner = new_owner;
+        entry.runtime.pending_owner = 0;
+        entry.runtime.handover_tick = 0;
+        if let Some(p) = &mut entry.parts {
+            p.config.owner = new_owner;
+            p.config.controls = [[0.0; 2]; N];
+            p.runtime.applied = [[0.0; 2]; N];
         }
-        event(id, 6, owner, tick);
+        push_event(entry, event_kind::OWNER_CHANGED, new_owner, tick);
     }
-}
-pub fn edit(id: u32, token: u32) -> u32 {
-    let t = psy::frame().tick;
-    if token == key("handover") {
-        let when = arg::<u32>(key("at"));
-        if when < t || read::<u32>(id, key("handoverTick")) != 0 {
-            return 5;
-        }
-        write(id, key("pendingOwner"), &arg::<u32>(key("to")));
-        write(id, key("handoverTick"), &when);
-        advance_owner(id, t);
-        return 0;
-    }
-    if token == key("setAssists") {
-        for k in [key("abs"), key("traction"), key("stability")] {
-            let value = arg::<f32>(k);
-            if value >= 0. {
-                write(id, k, &value)
-            }
-        }
-        return 0;
-    }
-    if token == key("setGroup") {
-        if !has(id, GROUND, key("active")) {
-            return 1;
-        }
-        let mut inputs = ground::<V>(id, key("groupInputs"));
-        inputs[arg::<u32>(key("group")) as usize - 1] = arg::<f32>(key("steer"));
-        set(id, GROUND, key("groupInputs"), &inputs);
-        write(id, key("inputTick"), &t);
-        return 0;
-    }
-    let part = arg::<u32>(key("id"));
-    let wheel = arg::<u32>(key("wheel")) != 0;
-    let component = if wheel { GROUND } else { parts::PARTS };
-    let n = if wheel {
-        read::<u32>(id, key("count"))
-    } else {
-        get::<u32>(id, component, key("count"))
-    } as usize;
-    let names = get::<[u32; N]>(id, component, key("ids"));
-    let Some(i) = names[..n].iter().position(|&k| k == part && k != 0) else {
-        return 1;
-    };
-    let mut mask = get::<u32>(id, component, key("active"));
-    if token == key("tune") {
-        if mask & (1 << i) == 0 {
-            return 3;
-        }
-        let field = arg::<u32>(key("field"));
-        let value = arg::<Q>(key("value"));
-        return tune(id, wheel, i, field, value);
-    }
-    let detach = token == key("detach");
-    if detach != (mask & (1 << i) != 0) {
-        return 3;
-    }
-    mask ^= 1 << i;
-    let mut removed = get::<[u32; N]>(id, component, key("detached"));
-    removed[i] = if detach { t } else { 0 };
-    set(id, component, key("active"), &mask);
-    set(id, component, key("detached"), &removed);
-    if wheel {
-        let mut wheels = read::<[Q; N]>(id, key("wheels"));
-        wheels[i] = [0.; 4];
-        write(id, key("wheels"), &wheels);
-    } else {
-        for k in [key("controls"), key("applied")] {
-            let mut values = get::<[[f32; 2]; N]>(id, component, k);
-            values[i] = [0.; 2];
-            set(id, component, k, &values);
-        }
-    }
-    event(id, if detach { 4 } else { 5 }, part, t);
-    0
 }
 
-fn tune(id: u32, wheel: bool, i: usize, field: u32, v: Q) -> u32 {
-    let valid = if wheel {
-        match field {
-            1 => {
-                v[0] >= 0.02
-                    && v[0] <= 4.
-                    && v[1] >= 0.
-                    && v[1] <= v[0]
-                    && v[2] > 0.
-                    && v[3] >= 0.
-                    && v.iter().all(|&x| x <= 500000.)
-            }
-            2 => v[0] >= 0.01 && v.iter().all(|&x| x >= 0. && x <= 300.),
-            3 => v.iter().all(|&x| x.abs() <= 4.),
-            _ => false,
-        }
-    } else {
-        let kind = get::<[u32; N]>(id, parts::PARTS, key("kind"))[i];
-        match field {
-            1 if kind == 2 || kind == 5 => {
-                v[0] > 0.
-                    && v[0] <= 1e5
-                    && (0.01..=0.78).contains(&v[1])
-                    && v[2] >= 0.
-                    && v[2] <= 1.4
-                    && v[3].abs() <= 1.4
-            }
-            1 if kind == 6 => {
-                v[0] > 0.
-                    && v[0] < get::<[Q; N]>(id, parts::PARTS, key("extra"))[i][0]
-                    && v[3] > 0.
-                    && v.iter().all(|&x| x >= 0. && x <= 1e7)
-            }
-            1 => {
-                v[0] > 0.
-                    && v[0] <= 1e7
-                    && v[1] >= 0.
-                    && v[1] <= 1e7
-                    && v[2] >= 0.
-                    && v[2] <= 1.
-                    && v[3] >= 0.
-                    && v[3] <= 1.4
-            }
-            2 => v.iter().all(|&x| x.abs() <= 8.),
-            3 => v.iter().all(|&x| x >= 0. && x <= 10.),
-            _ => false,
-        }
-    };
-    if !valid {
+/// Schedule an ownership transfer (`handover` command).
+pub fn cmd_handover(entry: &mut VehicleEntry, tick: u32, to: u32, at: u32) -> u32 {
+    if !(1..=16_777_215).contains(&to) {
         return 6;
     }
-    let keys = if wheel {
-        [key("struts"), key("rubber"), key("roles")]
-    } else {
-        [key("tuning"), key("lift"), key("drag")]
-    };
-    let k = keys[field as usize - 1];
-    let c = if wheel { VEHICLE } else { parts::PARTS };
-    let mut row = get::<[Q; N]>(id, c, k);
-    row[i] = v;
-    set(id, c, k, &row);
+    if at < tick || entry.runtime.handover_tick != 0 {
+        return 5;
+    }
+    entry.runtime.pending_owner = to;
+    entry.runtime.handover_tick = at;
+    advance_owner(entry, tick);
     0
 }
 
-// Batch a driving frame to avoid reserving an entire hook budget for each
-// target. Preflight all slots first, including ownership at a pending handoff.
-pub fn fleet() -> u32 {
-    let n = arg::<u32>(key("count")) as usize;
-    let targets = arg::<[u32; MAX_CARS]>(key("targets"));
-    let inputs = arg::<[Q; MAX_CARS]>(key("inputs"));
-    let owner = arg::<u32>(key("owner"));
-    let t = psy::frame().tick;
-    for i in 0..n {
-        let id = targets[i];
-        if id == 0 || targets[..i].contains(&id) || !has(id, VEHICLE, key("owner")) {
+/// Update optional driver assist strengths (`setAssists` command).
+pub fn cmd_set_assists(entry: &mut VehicleEntry, abs: f32, traction: f32, stability: f32) -> u32 {
+    if !abs.is_finite() || !traction.is_finite() || !stability.is_finite() {
+        return 6;
+    }
+    if abs > 1.0 || traction > 1.0 || stability > 1.0 {
+        return 6;
+    }
+    if abs >= 0.0 {
+        entry.vehicle.abs = norm_f32(abs);
+    }
+    if traction >= 0.0 {
+        entry.vehicle.traction = norm_f32(traction);
+    }
+    if stability >= 0.0 {
+        entry.vehicle.stability = norm_f32(stability);
+    }
+    0
+}
+
+/// Set a secondary steering group's input (`setGroup` command).
+pub fn cmd_set_group(entry: &mut VehicleEntry, tick: u32, group: u32, steer: f32) -> u32 {
+    if !(1..=3).contains(&group) || !steer.is_finite() || !(-1.0..=1.0).contains(&steer) {
+        return 6;
+    }
+    let Some(g) = &mut entry.ground else {
+        return 1;
+    };
+    g.config.group_inputs[group as usize - 1] = norm_f32(steer);
+    entry.runtime.input_tick = tick;
+    0
+}
+
+/// Toggle wheel or module activation (`detach` / `activate` commands).
+pub fn cmd_toggle_part(
+    entry: &mut VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    wheel: bool,
+    detach: bool,
+) -> u32 {
+    if part_id == 0 {
+        return 1;
+    }
+    if wheel {
+        let count = (entry.vehicle.count as usize).min(N);
+        let Some(g) = &mut entry.ground else {
+            return 1;
+        };
+        let Some(i) = g.config.ids[..count]
+            .iter()
+            .position(|&k| k == part_id && k != 0)
+        else {
+            return 1;
+        };
+        let currently_active = (g.config.active & (1 << i)) != 0;
+        if detach != currently_active {
+            return 3;
+        }
+        g.config.active ^= 1 << i;
+        g.runtime.detached[i] = if detach { tick } else { 0 };
+        entry.runtime.wheels[i] = [0.0; 4];
+        push_event(
+            entry,
+            if detach {
+                event_kind::DETACHED
+            } else {
+                event_kind::ACTIVATED
+            },
+            part_id,
+            tick,
+        );
+        0
+    } else {
+        let Some(p) = &mut entry.parts else {
+            return 1;
+        };
+        let count = (p.config.count as usize).min(N);
+        let Some(i) = p.config.ids[..count]
+            .iter()
+            .position(|&k| k == part_id && k != 0)
+        else {
+            return 1;
+        };
+        let currently_active = (p.config.active & (1 << i)) != 0;
+        if detach != currently_active {
+            return 3;
+        }
+        p.config.active ^= 1 << i;
+        p.runtime.detached[i] = if detach { tick } else { 0 };
+        p.config.controls[i] = [0.0; 2];
+        p.runtime.applied[i] = [0.0; 2];
+        push_event(
+            entry,
+            if detach {
+                event_kind::DETACHED
+            } else {
+                event_kind::ACTIVATED
+            },
+            part_id,
+            tick,
+        );
+        0
+    }
+}
+
+/// Live-retune one mutable 4-vector on an active wheel or module (`tune` command).
+pub fn cmd_tune(
+    entry: &mut VehicleEntry,
+    part_id: u32,
+    wheel: bool,
+    field: u32,
+    v: Q,
+) -> u32 {
+    if part_id == 0 || !v.iter().all(|x| x.is_finite()) {
+        return if part_id == 0 { 1 } else { 6 };
+    }
+    if wheel {
+        let count = (entry.vehicle.count as usize).min(N);
+        let Some(g) = &entry.ground else {
+            return 1;
+        };
+        let Some(i) = g.config.ids[..count]
+            .iter()
+            .position(|&k| k == part_id && k != 0)
+        else {
+            return 1;
+        };
+        if (g.config.active & (1 << i)) == 0 {
+            return 3;
+        }
+        let valid = match field {
+            1 => {
+                v[0] >= 0.02
+                    && v[0] <= 4.0
+                    && v[1] >= 0.0
+                    && v[1] <= v[0]
+                    && v[2] > 0.0
+                    && v[3] >= 0.0
+                    && v.iter().all(|&x| x <= 500_000.0)
+            }
+            2 => v[0] >= 0.01 && v.iter().all(|&x| (0.0..=300.0).contains(&x)),
+            3 => v.iter().all(|&x| x.abs() <= 4.0),
+            _ => false,
+        };
+        if !valid {
+            return 6;
+        }
+        let v = norm_q(v);
+        match field {
+            1 => entry.vehicle.struts[i] = v,
+            2 => entry.vehicle.rubber[i] = v,
+            3 => entry.vehicle.roles[i] = v,
+            _ => return 6,
+        }
+        0
+    } else {
+        let Some(p) = &mut entry.parts else {
+            return 1;
+        };
+        let count = (p.config.count as usize).min(N);
+        let Some(i) = p.config.ids[..count]
+            .iter()
+            .position(|&k| k == part_id && k != 0)
+        else {
+            return 1;
+        };
+        if (p.config.active & (1 << i)) == 0 {
+            return 3;
+        }
+        let kind = p.config.kind[i];
+        let valid = match field {
+            1 if kind == part_kind::WING || kind == part_kind::RUDDER => {
+                v[0] > 0.0
+                    && v[0] <= 1e5
+                    && (0.01..=0.78).contains(&v[1])
+                    && (0.0..=1.4).contains(&v[2])
+                    && v[3].abs() <= 1.4
+            }
+            1 if kind == part_kind::HOVER => {
+                v[0] > 0.0
+                    && v[0] < p.config.extra[i][0]
+                    && v[3] > 0.0
+                    && v.iter().all(|&x| (0.0..=1e7).contains(&x))
+            }
+            1 => {
+                v[0] > 0.0
+                    && v[0] <= 1e7
+                    && (0.0..=1e7).contains(&v[1])
+                    && (0.0..=1.0).contains(&v[2])
+                    && (0.0..=1.4).contains(&v[3])
+            }
+            2 => v.iter().all(|&x| x.abs() <= 8.0),
+            3 => v.iter().all(|&x| (0.0..=10.0).contains(&x)),
+            _ => false,
+        };
+        if !valid {
+            return 6;
+        }
+        let v = norm_q(v);
+        match field {
+            1 => p.config.tuning[i] = v,
+            2 => p.config.lift[i] = v,
+            3 => p.config.drag[i] = v,
+            _ => return 6,
+        }
+        0
+    }
+}
+
+/// Atomic preflighted fleet driving command (up to `MAX_FLEET_BATCH` unique targets).
+pub fn cmd_fleet(
+    vehicles: &mut BTreeMap<String, VehicleEntry>,
+    tick: u32,
+    count: usize,
+    targets: &[Option<String>],
+    inputs: &[Q],
+    owner: u32,
+) -> u32 {
+    if count == 0 || count > MAX_FLEET_BATCH || count > targets.len() || count > inputs.len() {
+        return 6;
+    }
+    // Preflight every target before mutating any vehicle.
+    for i in 0..count {
+        let Some(id) = targets[i].as_deref() else {
+            return 1;
+        };
+        if id.is_empty() || targets[..i].iter().any(|prev| prev.as_deref() == Some(id)) {
             return 1;
         }
-        let at = read::<u32>(id, key("handoverTick"));
-        let k = if at != 0 && t >= at {
-            key("pendingOwner")
-        } else {
-            key("owner")
+        let Some(entry) = vehicles.get(id) else {
+            return 1;
         };
-        if read::<u32>(id, k) != owner {
+        let at = entry.runtime.handover_tick;
+        let effective_owner = if at != 0 && tick >= at {
+            entry.runtime.pending_owner
+        } else {
+            entry.vehicle.owner
+        };
+        if effective_owner != owner {
             return 2;
         }
-        if inputs[i][0] < 0. && power::<u32>(id, key("model")) != 0 {
+        let inp = inputs[i];
+        if !inp.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)) {
+            return 6;
+        }
+        if inp[0] < 0.0 && entry.drive.is_some() {
             return 7;
         }
-        if inputs[i][2] < 0. || inputs[i][3] < 0. {
+        if inp[2] < 0.0 || inp[3] < 0.0 {
             return 6;
         }
     }
-    for i in 0..n {
-        let id = targets[i];
-        advance_owner(id, t);
-        write(id, key("inputTick"), &t);
-        write(id, key("controls"), &inputs[i]);
+    for i in 0..count {
+        let id = targets[i].as_deref().unwrap();
+        let entry = vehicles.get_mut(id).unwrap();
+        advance_owner(entry, tick);
+        entry.runtime.input_tick = tick;
+        entry.vehicle.controls = norm_q(inputs[i]);
     }
     0
 }

@@ -1,296 +1,336 @@
-//! Propulsion, aerofoils, submerged control surfaces and hover probes.
-use crate::{Body, Frame, N, ack, arg, contact::Road, key, math::*, psy, result};
-pub const PARTS: u32 = key("Parts");
-const THRUSTER: u32 = 1;
-const WING: u32 = 2;
-const AIR_PROP: u32 = 3;
-const SCREW: u32 = 4;
-const RUDDER: u32 = 5;
-const HOVER: u32 = 6;
-const WATER: u32 = 3;
-const OCEAN: u32 = 4;
-const VACUUM: u32 = 5;
-const MISSING_MEDIUM: u32 = 1;
-const DRY: u32 = 2;
-const CAPPED: u32 = 4;
-const STALL: u32 = 8;
-const DETACHED: u32 = 16;
-const EXPIRED: u32 = 32;
-const NO_SUPPORT: u32 = 64;
-const NO_REACTION: u32 = 128;
-const INACTIVE: u32 = 256;
+//! Modular propulsion, aerofoils, submerged control surfaces, and hover cushions.
+//!
+//! Supports all 6 part kinds (`THRUSTER`, `WING`, `AIR_PROP`, `SCREW`, `RUDDER`,
+//! `HOVER`) with propwash linking, native `AtmosphereField` wind sampling, native
+//! `WaterField` automatic marine coupling (with explicit `setMedium` precedence),
+//! and direct `world::Physics` hover probes + reaction forces.
+
+use crate::contact::Road;
+use crate::ground::{sample_atmosphere, sample_water};
+use crate::math::{
+    BodySnapshot, Motion, Q, StepFrame, V, angle, approach, norm_f32, norm_q, norm_v, reject,
+    sin_cos, sqrt_f32, unit_safe,
+};
+use crate::schema::{
+    N, PartsEntry, RoadComponent, VehicleEntry, VehiclesConfig, medium_provider, part_kind,
+    part_limit,
+};
+use glam::Vec3;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use world::physics::{PhysicsQuery, QueryFilter};
+use world::plugin::TickCtx;
+use world::{BodyAction, Shape};
+
 type Pair = [f32; 2];
 
-fn get<T: psy::Words + Default>(id: u32, k: u32) -> T {
-    let mut data = T::default();
-    psy::get(id, PARTS, k, &mut data);
-    data
+fn is_water_part(kind: u32) -> bool {
+    kind == part_kind::SCREW || kind == part_kind::RUDDER
 }
-fn set<T: psy::Words>(id: u32, k: u32, x: &T) {
-    psy::set(id, PARTS, k, x)
+
+pub fn slot_index(parts: &PartsEntry, part_id: u32) -> Option<usize> {
+    let n = (parts.config.count as usize).min(N);
+    parts.config.ids[..n].iter().position(|&k| k == part_id)
 }
-fn put<T: Copy + Default>(id: u32, k: u32, j: usize, x: T)
-where
-    [T; N]: psy::Words,
-{
-    let mut row: [T; N] = get(id, k);
-    row[j] = x;
-    set(id, k, &row)
-}
-fn water(kind: u32) -> bool {
-    kind == SCREW || kind == RUDDER
-}
-pub fn index(id: u32, part: u32) -> Option<usize> {
-    let n = get::<u32>(id, key("count")) as usize;
-    get::<[u32; N]>(id, key("ids"))[..n]
-        .iter()
-        .position(|&k| k == part)
-}
-pub fn reset(id: u32) {
-    if get::<u32>(id, key("count")) > 0 {
-        set(id, key("controls"), &[[0f32; 2]; N]);
-        set(id, key("applied"), &[[0f32; 2]; N]);
-        set(id, key("motion"), &[[0f32; 4]; N]);
-        set(id, key("provider"), &[0u32; N]);
-        set(id, key("inputTick"), &[0u32; N]);
+
+pub fn reset(entry: &mut VehicleEntry) {
+    let Some(p) = &mut entry.parts else {
+        return;
+    };
+    if p.config.count > 0 {
+        p.config.controls = [[0.0; 2]; N];
+        p.runtime.applied = [[0.0; 2]; N];
+        p.runtime.motion = [[0.0; 4]; N];
+        p.runtime.provider = [0; N];
+        p.runtime.input_tick = [0; N];
     }
 }
-pub fn controls(id: u32, token: u32) -> i32 {
-    let count = get::<u32>(id, key("count")) as usize;
-    if token == key("setChannels") {
-        if arg::<u32>(key("owner")) != get::<u32>(id, key("owner")) {
-            return ack(2);
-        }
-        let mask = arg::<u32>(key("mask"));
-        if mask >> count != 0 || mask & get::<u32>(id, key("active")) != mask {
-            return ack(3);
-        }
-        let values = arg::<[Pair; N]>(key("values"));
-        let mut inputs = get::<[Pair; N]>(id, key("controls"));
-        let mut stamps = get::<[u32; N]>(id, key("inputTick"));
-        for i in 0..count {
-            if mask & (1 << i) != 0 {
-                inputs[i] = values[i];
-                stamps[i] = psy::frame().tick
+
+pub fn cmd_set_channels(
+    entry: &mut VehicleEntry,
+    tick: u32,
+    owner: u32,
+    mask: u32,
+    values: &[Pair],
+) -> u32 {
+    let Some(p) = &mut entry.parts else {
+        return 1;
+    };
+    let count = (p.config.count as usize).min(N);
+    if owner != p.config.owner {
+        return 2;
+    }
+    if mask == 0
+        || (count < 32 && (mask >> count) != 0)
+        || (mask & p.config.active) != mask
+    {
+        return 3;
+    }
+    for i in 0..count {
+        if (mask & (1 << i)) != 0 {
+            let Some(&pair) = values.get(i) else {
+                return 6;
+            };
+            if !pair.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)) {
+                return 6;
             }
         }
-        set(id, key("controls"), &inputs);
-        set(id, key("inputTick"), &stamps);
-        return ack(0);
     }
-    let part = arg::<u32>(key("id"));
-    if token == key("setInputs") {
-        let Some(j) = index(id, part) else {
-            return ack(1);
-        };
-        if arg::<u32>(key("owner")) != get::<u32>(id, key("owner")) {
-            return ack(2);
+    for i in 0..count {
+        if (mask & (1 << i)) != 0 {
+            let [a, b] = values[i];
+            p.config.controls[i] = [norm_f32(a), norm_f32(b)];
+            p.runtime.input_tick[i] = tick;
         }
-        if get::<u32>(id, key("active")) & (1 << j) == 0 {
-            return ack(3);
-        }
-        put(id, key("controls"), j, arg::<Pair>(key("value")));
-        put(id, key("inputTick"), j, psy::frame().tick);
-        return ack(0);
     }
-    if token == key("setMedium") {
-        let (provider, stamp, water_sample) = (
-            arg::<u32>(key("provider")),
-            arg::<u32>(key("stamp")),
-            arg::<u32>(key("water")) != 0,
-        );
-        if stamp > psy::frame().tick
-            || (water_sample && matches!(provider, 2 | VACUUM))
-            || (!water_sample && matches!(provider, WATER | OCEAN))
-        {
-            return ack(4);
-        }
-        let ids = get::<[u32; N]>(id, key("ids"));
-        let kinds = get::<[u32; N]>(id, key("kind"));
-        let mut kinds_out = get::<[u32; N]>(id, key("provider"));
-        let mut stamps = get::<[u32; N]>(id, key("stamp"));
-        let mut heights = get::<[f32; N]>(id, key("height"));
-        let mut flows = get::<[V; N]>(id, key("flow"));
-        let mut wet = get::<[f32; N]>(id, key("wetness"));
-        let mut changed = false;
-        for j in 0..count {
-            if (part == 0 || ids[j] == part) && water(kinds[j]) == water_sample {
-                if stamp < stamps[j] && kinds_out[j] != 0 {
-                    return ack(4);
-                }
-                changed = true;
-                kinds_out[j] = provider;
-                stamps[j] = stamp;
-                heights[j] = arg(key("height"));
-                flows[j] = arg(key("velocity"));
-                wet[j] = arg(key("wetness"));
-            }
-        }
-        if !changed {
-            return ack(1);
-        }
-        set(id, key("provider"), &kinds_out);
-        set(id, key("stamp"), &stamps);
-        set(id, key("height"), &heights);
-        set(id, key("flow"), &flows);
-        set(id, key("wetness"), &wet);
-        return ack(0);
-    }
-    let found = index(id, part);
-    let i = found.unwrap_or(0);
-    let yes = found.is_some();
-    result(key("found"), yes as u32);
-    result(key("id"), part);
-    result(
-        key("kind"),
-        if yes {
-            get::<[u32; N]>(id, key("kind"))[i]
-        } else {
-            0
-        },
-    );
-    result(key("tick"), get::<u32>(id, key("tick")));
-    result(
-        key("active"),
-        (yes && get::<u32>(id, key("active")) & (1 << i) != 0) as u32,
-    );
-    for (k, to) in [
-        (key("available"), key("available")),
-        (key("limit"), key("limit")),
-        (key("body"), key("support")),
-        (key("source"), key("provider")),
-        (key("sourceTick"), key("stamp")),
-    ] {
-        result(to, if yes { get::<[u32; N]>(id, k)[i] } else { 0 });
-    }
-    for k in [
-        key("force"),
-        key("point"),
-        key("moment"),
-        key("velocity"),
-        key("relative"),
-    ] {
-        result(
-            k,
-            if yes {
-                get::<[V; N]>(id, k)[i]
-            } else {
-                [0f32; 3]
-            },
-        );
-    }
-    for (k, to) in [
-        (key("applied"), key("control")),
-        (key("controls"), key("requested")),
-    ] {
-        result(
-            to,
-            if yes {
-                get::<[Pair; N]>(id, k)[i]
-            } else {
-                [0f32; 2]
-            },
-        );
-    }
-    let [angle, speed, immersion, spin] = if yes {
-        get::<[Q; N]>(id, key("motion"))[i]
-    } else {
-        [0.; 4]
-    };
-    let [attack, stall, thrust, clearance] = if yes {
-        get::<[Q; N]>(id, key("state"))[i]
-    } else {
-        [0.; 4]
-    };
-    result(key("angle"), angle);
-    result(key("speed"), speed);
-    result(key("immersion"), immersion);
-    result(key("spin"), spin);
-    result(key("attack"), attack);
-    result(key("stall"), stall as u32);
-    result(key("thrust"), thrust);
-    result(key("clearance"), clearance);
     0
 }
+
+pub fn cmd_set_inputs(
+    entry: &mut VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    owner: u32,
+    value: Pair,
+) -> u32 {
+    if !value.iter().all(|v| v.is_finite() && (-1.0..=1.0).contains(v)) {
+        return 6;
+    }
+    let Some(p) = &mut entry.parts else {
+        return 1;
+    };
+    let Some(j) = slot_index(p, part_id) else {
+        return 1;
+    };
+    if owner != p.config.owner {
+        return 2;
+    }
+    if (p.config.active & (1 << j)) == 0 {
+        return 3;
+    }
+    p.config.controls[j] = [norm_f32(value[0]), norm_f32(value[1])];
+    p.runtime.input_tick[j] = tick;
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cmd_set_medium(
+    entry: &mut VehicleEntry,
+    tick: u32,
+    part_id: u32,
+    provider: u32,
+    stamp: u32,
+    height: f32,
+    velocity: V,
+    wetness: f32,
+    water_sample: bool,
+) -> u32 {
+    if !height.is_finite()
+        || !(-100_000.0..=100_000.0).contains(&height)
+        || !velocity.iter().all(|v| v.is_finite() && (-1000.0..=1000.0).contains(v))
+        || !wetness.is_finite()
+        || !(0.0..=1.0).contains(&wetness)
+        || provider > medium_provider::VACUUM
+    {
+        return 6;
+    }
+    if stamp > tick
+        || (water_sample && matches!(provider, medium_provider::ATMOSPHERE | medium_provider::VACUUM))
+        || (!water_sample && matches!(provider, medium_provider::WATER | medium_provider::OCEAN))
+    {
+        return 4;
+    }
+    let Some(p) = &mut entry.parts else {
+        return 1;
+    };
+    let count = (p.config.count as usize).min(N);
+    let mut kinds_out = p.runtime.provider;
+    let mut stamps = p.runtime.stamp;
+    let mut heights = p.runtime.height;
+    let mut flows = p.runtime.flow;
+    let mut wet = p.runtime.wetness;
+    let mut changed = false;
+    for j in 0..count {
+        if (part_id == 0 || p.config.ids[j] == part_id)
+            && is_water_part(p.config.kind[j]) == water_sample
+        {
+            if stamp < stamps[j] && kinds_out[j] != 0 {
+                return 4;
+            }
+            changed = true;
+            kinds_out[j] = provider;
+            stamps[j] = stamp;
+            heights[j] = norm_f32(height);
+            flows[j] = norm_v(velocity);
+            wet[j] = norm_f32(wetness);
+        }
+    }
+    if !changed {
+        return 1;
+    }
+    p.runtime.provider = kinds_out;
+    p.runtime.stamp = stamps;
+    p.runtime.height = heights;
+    p.runtime.flow = flows;
+    p.runtime.wetness = wet;
+    0
+}
+
+/// Build the full 25-field `part` query JSON response.
+pub fn part_query_json(entry: &VehicleEntry, part_id: u32) -> Value {
+    let Some(p) = &entry.parts else {
+        return missing_part_json(part_id, 0);
+    };
+    let Some(i) = slot_index(p, part_id) else {
+        return missing_part_json(part_id, p.runtime.tick);
+    };
+    let active = (p.config.active & (1 << i)) != 0;
+    let [angle_v, speed, immersion_v, spin] = p.runtime.motion[i];
+    let [attack, stall, thrust, clearance] = p.runtime.state[i];
+    json!({
+        "found": true,
+        "id": part_id,
+        "kind": p.config.kind[i],
+        "active": active,
+        "available": p.runtime.available[i] != 0,
+        "provider": p.runtime.source[i],
+        "stamp": p.runtime.source_tick[i],
+        "tick": p.runtime.tick,
+        "force": p.runtime.force[i],
+        "point": p.runtime.point[i],
+        "moment": p.runtime.moment[i],
+        "velocity": p.runtime.velocity[i],
+        "relative": p.runtime.relative[i],
+        "control": p.runtime.applied[i],
+        "requested": p.config.controls[i],
+        "angle": angle_v,
+        "speed": speed,
+        "immersion": immersion_v,
+        "attack": attack,
+        "stall": stall != 0.0,
+        "thrust": thrust,
+        "spin": spin,
+        "limit": p.runtime.limit[i],
+        "support": p.runtime.body[i],
+        "clearance": clearance,
+    })
+}
+
+fn missing_part_json(part_id: u32, tick: u32) -> Value {
+    json!({
+        "found": false,
+        "id": part_id,
+        "kind": 0u32,
+        "active": false,
+        "available": false,
+        "provider": 0u32,
+        "stamp": 0u32,
+        "tick": tick,
+        "force": [0.0, 0.0, 0.0],
+        "point": [0.0, 0.0, 0.0],
+        "moment": [0.0, 0.0, 0.0],
+        "velocity": [0.0, 0.0, 0.0],
+        "relative": [0.0, 0.0, 0.0],
+        "control": [0.0, 0.0],
+        "requested": [0.0, 0.0],
+        "angle": 0.0f32,
+        "speed": 0.0f32,
+        "immersion": 0.0f32,
+        "attack": 0.0f32,
+        "stall": false,
+        "thrust": 0.0f32,
+        "spin": 0.0f32,
+        "limit": 0u32,
+        "support": 0u32,
+        "clearance": 0.0f32,
+    })
+}
+
 #[derive(Default)]
 struct FrameData {
     applied: [Pair; N],
     motion: [Q; N],
     state: [Q; N],
-    force: [V; N],
-    point: [V; N],
-    moment: [V; N],
-    velocity: [V; N],
-    relative: [V; N],
+    force: [Vec3; N],
+    point: [Vec3; N],
+    moment: [Vec3; N],
+    velocity: [Vec3; N],
+    relative: [Vec3; N],
     limit: [u32; N],
     body: [u32; N],
     source: [u32; N],
     stamp: [u32; N],
     available: [u32; N],
-    axis: [V; N],
-    normal: [V; N],
+    axis: [Vec3; N],
+    normal: [Vec3; N],
 }
+
 impl FrameData {
-    fn store(&self, id: u32, tick: u32) {
-        set(id, key("tick"), &tick);
-        set(id, key("applied"), &self.applied);
-        set(id, key("force"), &self.force);
-        set(id, key("point"), &self.point);
-        set(id, key("moment"), &self.moment);
-        set(id, key("velocity"), &self.velocity);
-        set(id, key("relative"), &self.relative);
-        set(id, key("motion"), &self.motion);
-        set(id, key("state"), &self.state);
-        set(id, key("limit"), &self.limit);
-        set(id, key("body"), &self.body);
-        set(id, key("source"), &self.source);
-        set(id, key("sourceTick"), &self.stamp);
-        set(id, key("available"), &self.available);
+    fn store_into(&self, p: &mut PartsEntry, tick: u32) {
+        p.runtime.tick = tick;
+        p.runtime.applied = self.applied.map(|[a, b]| [norm_f32(a), norm_f32(b)]);
+        p.runtime.force = self.force.map(|v| norm_v(v.to_array()));
+        p.runtime.point = self.point.map(|v| norm_v(v.to_array()));
+        p.runtime.moment = self.moment.map(|v| norm_v(v.to_array()));
+        p.runtime.velocity = self.velocity.map(|v| norm_v(v.to_array()));
+        p.runtime.relative = self.relative.map(|v| norm_v(v.to_array()));
+        p.runtime.motion = self.motion.map(norm_q);
+        p.runtime.state = self.state.map(norm_q);
+        p.runtime.limit = self.limit;
+        p.runtime.body = self.body;
+        p.runtime.source = self.source;
+        p.runtime.source_tick = self.stamp;
+        p.runtime.available = self.available;
     }
 }
 
 fn immersion(depth: f32, radius: f32) -> f32 {
-    let x = (depth / radius.max(0.001)).clamp(-1., 1.);
-    if x.abs() >= 1. {
-        return if x < 0. { 0. } else { 1. };
+    let x = (depth / radius.max(0.001)).clamp(-1.0, 1.0);
+    if x.abs() >= 1.0 {
+        return if x < 0.0 { 0.0 } else { 1.0 };
     }
-    let h = sqrt(1. - x * x);
-    0.5 + (angle(x, h) + x * h) / core::f32::consts::PI
+    let h = sqrt_f32(1.0 - x * x);
+    0.5 + (angle(x, h) + x * h) / std::f32::consts::PI
 }
 
 fn curve(q: Q, alpha: f32, stall: f32) -> f32 {
-    let a = alpha.abs().min(core::f32::consts::FRAC_PI_2);
+    let a = alpha.abs().min(std::f32::consts::FRAC_PI_2);
     let (idx, u) = if a < stall {
         (0, a / stall)
-    } else if a < 2. * stall {
-        (1, a / stall - 1.)
+    } else if a < 2.0 * stall {
+        (1, a / stall - 1.0)
     } else {
         (
             2,
-            (a - 2. * stall) / (core::f32::consts::FRAC_PI_2 - 2. * stall),
+            (a - 2.0 * stall) / (std::f32::consts::FRAC_PI_2 - 2.0 * stall),
         )
     };
     q[idx] + u * (q[idx + 1] - q[idx])
 }
+
 fn limit_speed(old: f32, requested: f32, rate: f32, dt: f32) -> f32 {
-    if rate <= 0. {
+    if rate <= 0.0 {
         requested
     } else {
         approach(old, requested, rate * dt)
     }
 }
-// Feed forward the projected static weight, then control the measured gap.
-// Evaluate both body velocities at the same patch on a moving platform.
-fn hover(
+
+#[allow(clippy::too_many_arguments)]
+fn hover_probe(
     i: usize,
-    b: &Body,
+    ctx: &TickCtx<'_>,
+    cfg: &VehiclesConfig,
+    road_components: &BTreeMap<String, RoadComponent>,
+    b: &BodySnapshot,
     car: &Motion,
-    f: &Frame,
+    f: &StepFrame,
     out: &mut FrameData,
     k: Q,
     p: Q,
     count: f32,
     mask: u32,
+    reactions: &mut Vec<(String, Vec3, Vec3)>,
 ) {
     let point = out.point[i];
     let axis = out.axis[i];
@@ -300,305 +340,410 @@ fn hover(
     out.source[i] = 0;
     out.stamp[i] = f.tick;
     out.available[i] = 0;
-    let query = psy::Query {
-        kind: if radius > 0. { psy::SWEEP } else { psy::RAY },
-        shape: psy::SPHERE,
-        position: point,
-        rotation: [0., 0., 0., 1.],
-        dimensions: [radius, 0., 0.],
-        displacement: mul(axis, -range),
+
+    let query_mask = mask & b.mask;
+    if query_mask == 0 {
+        out.limit[i] |= part_limit::NO_SUPPORT;
+        return;
+    }
+    let filter = QueryFilter {
         layer: b.layer,
-        mask: mask & b.mask,
-        ignore: b.id,
-        flags: psy::QUERY_TERRAIN,
+        mask: query_mask,
+        ignore: Some(b.id.clone()),
+        sensors: false,
+        terrain: true,
+        limit: 8,
+        hit_regions: false,
     };
-    let mut hits = [psy::Hit::default(); 8];
-    let n = if query.mask == 0 {
-        0
+    let query = if radius > 0.0 {
+        PhysicsQuery::Sweep {
+            shape: Shape::Sphere { radius },
+            translation: point.to_array(),
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            displacement: (-axis * range).to_array(),
+            filter,
+        }
     } else {
-        psy::cast(&query, &mut hits)
+        PhysicsQuery::Ray {
+            origin: point.to_array(),
+            direction: unit_safe(-axis).to_array(),
+            distance: range,
+            filter,
+        }
     };
-    for h in &hits[..n] {
-        let incidence = dot(h.normal, axis);
-        if incidence < 0.35 || h.sensor != 0 {
+
+    let Ok(hits) = ctx.physics.query(&ctx.stage.terrain, &query) else {
+        out.limit[i] |= part_limit::NO_SUPPORT;
+        return;
+    };
+
+    for h in hits {
+        let normal = Vec3::from_array(h.normal);
+        let incidence = normal.dot(axis);
+        if incidence < 0.35 || h.sensor {
             continue;
         }
         let gap = h.distance + (radius - h.penetration) / incidence;
         if gap > range {
             continue;
         }
-        let road = if h.id == psy::GROUND {
-            Road::default()
-        } else {
-            Road::from_hit(h.id)
-        };
-        let speed = road.motion.at(h.point);
-        let relative = sub(car.at(h.point), speed);
-        let weight = (-b.mass * b.gravity_scale * dot(f.gravity, axis) / count).max(0.);
+        let road = Road::from_hit(&h, ctx.physics, road_components, cfg, [1.0, 0.015]);
+        let hit_pt = Vec3::from_array(h.point);
+        let speed = road.motion.at(hit_pt);
+        let relative = car.at(hit_pt) - speed;
+        let weight = (-b.mass * b.gravity_scale * f.gravity.dot(axis) / count).max(0.0);
         let mass = (b.mass / count).min(
-            1. / (car.inverse(point, axis, axis) + road.motion.inverse(h.point, axis, axis))
+            1.0 / (car.inverse(point, axis, axis) + road.motion.inverse(hit_pt, axis, axis))
                 .max(1e-8),
         );
-        let k = stiffness.min(0.35 * mass / (f.dt * f.dt));
-        let d = damping.min(0.75 * mass / f.dt);
-        let closing = -dot(relative, h.normal) / incidence;
-        let push = (weight + k * (target - gap) + d * closing) * out.applied[i][0].max(0.);
-        let load = push.clamp(0., cap);
+        let stiff = stiffness.min(0.35 * mass / (f.dt * f.dt));
+        let damp = damping.min(0.75 * mass / f.dt);
+        let closing = -relative.dot(normal) / incidence;
+        let push = (weight + stiff * (target - gap) + damp * closing) * out.applied[i][0].max(0.0);
+        let load = push.clamp(0.0, cap);
         if push > cap {
-            out.limit[i] |= CAPPED;
+            out.limit[i] |= part_limit::CAPPED;
         }
-        out.body[i] = h.id;
+        out.body[i] = road.key;
         out.velocity[i] = speed;
         out.relative[i] = relative;
-        out.state[i] = [0., 0., load, gap];
-        out.motion[i] = [0., -closing, 0., 0.];
+        out.state[i] = [0.0, 0.0, load, gap];
+        out.motion[i] = [0.0, -closing, 0.0, 0.0];
         out.available[i] = 1;
-        out.force[i] = mul(axis, load);
-        if road.motion.inv_mass > 0. {
-            psy::force_at(h.id, mul(axis, -load), h.point)
-        } else if h.id != psy::GROUND
-            && psy::body(h.id).is_some_and(|body| body.kind == psy::DYNAMIC)
-        {
-            out.limit[i] |= NO_REACTION;
+        out.force[i] = axis * load;
+        if road.motion.inv_mass > 0.0 {
+            if let Some(target_id) = road.entity_id {
+                reactions.push((target_id, -axis * load, hit_pt));
+            }
+        } else if road.dynamic_without_reaction {
+            out.limit[i] |= part_limit::NO_REACTION;
         }
         return;
     }
-    out.limit[i] |= NO_SUPPORT;
+
+    out.limit[i] |= part_limit::NO_SUPPORT;
 }
-pub fn counts(id: u32) -> (usize, usize) {
-    let n = get::<u32>(id, key("count")) as usize;
+
+/// Evaluate all modular parts on `entry` and apply forces directly to `ctx.physics`.
+pub fn update(
+    ctx: &mut TickCtx<'_>,
+    cfg: &VehiclesConfig,
+    road_components: &BTreeMap<String, RoadComponent>,
+    b: &BodySnapshot,
+    car: &Motion,
+    entry: &mut VehicleEntry,
+    frame: &StepFrame,
+) -> world::Result<()> {
+    let Some(p) = &mut entry.parts else {
+        return Ok(());
+    };
+    let n = (p.config.count as usize).min(N);
     if n == 0 {
-        return (0, 0);
+        return Ok(());
     }
-    let kinds = get::<[u32; N]>(id, key("kind"));
-    (n, kinds[..n].iter().filter(|&&k| k == HOVER).count())
-}
-pub fn update(b: &Body, car: &Motion, frame: &Frame) -> i32 {
-    let id = b.id;
-    let (n, hover_count) = counts(id);
-    if n == 0 {
-        return 0;
-    }
-    let ids = get::<[u32; N]>(id, key("ids"));
-    let kinds = get::<[u32; N]>(id, key("kind"));
-    let points = get::<[V; N]>(id, key("mounts"));
-    let axes = get::<[V; N]>(id, key("axes"));
-    let ups = get::<[V; N]>(id, key("up"));
-    let tuning = get::<[Q; N]>(id, key("tuning"));
-    let extra = get::<[Q; N]>(id, key("extra"));
-    let lift = get::<[Q; N]>(id, key("lift"));
-    let drag = get::<[Q; N]>(id, key("drag"));
-    let old_motion = get::<[Q; N]>(id, key("motion"));
-    let old_values = get::<[Pair; N]>(id, key("applied"));
-    let values = get::<[Pair; N]>(id, key("controls"));
-    let inputs = get::<[u32; N]>(id, key("inputTick"));
-    let max_hold = get::<u32>(id, key("hold"));
-    let mask = get::<u32>(id, key("mask"));
-    let enabled = get::<u32>(id, key("active"));
-    let detached = get::<[u32; N]>(id, key("detached"));
-    let provider = get::<[u32; N]>(id, key("provider"));
-    let stamp = get::<[u32; N]>(id, key("stamp"));
-    let heights = get::<[f32; N]>(id, key("height"));
-    let flows = get::<[V; N]>(id, key("flow"));
-    let wind = get::<V>(id, key("wind"));
+    let hover_count = p.config.hover_count();
+    let ids = p.config.ids;
+    let kinds = p.config.kind;
+    let points = p.config.mounts;
+    let axes = p.config.axes;
+    let ups = p.config.up;
+    let tuning = p.config.tuning;
+    let extra = p.config.extra;
+    let lift = p.config.lift;
+    let drag = p.config.drag;
+    let old_motion = p.runtime.motion;
+    let old_values = p.runtime.applied;
+    let values = p.config.controls;
+    let inputs = p.runtime.input_tick;
+    let max_hold = p.config.hold;
+    let mask = p.config.mask;
+    let enabled = p.config.active;
+    let detached = p.runtime.detached;
+    let provider = p.runtime.provider;
+    let stamp = p.runtime.stamp;
+    let heights = p.runtime.height;
+    let flows = p.runtime.flow;
+    let wind = Vec3::from_array(p.config.wind);
+
     let mut out = FrameData::default();
+    let mut reactions: Vec<(String, Vec3, Vec3)> = Vec::new();
+    let mut self_forces: Vec<(Vec3, Vec3)> = Vec::new();
+
     for i in 0..n {
+        let ax_local = Vec3::from_array(axes[i]);
         if ids[i] == 0
             || ids[..i].contains(&ids[i])
-            || !(THRUSTER..=HOVER).contains(&kinds[i])
-            || norm(axes[i]) < 1e-5
+            || !(part_kind::THRUSTER..=part_kind::HOVER).contains(&kinds[i])
+            || sqrt_f32(ax_local.length_squared()) < 1e-5
         {
-            return 21;
+            return Err(format!("vehicles.parts(21): invalid part header at slot {i}"));
         }
-        out.point[i] = add(b.translation, car.axes.world(points[i]));
-        out.axis[i] = unit(car.axes.world(axes[i]));
-        out.normal[i] = unit(reject(car.axes.world(ups[i]), out.axis[i]));
+        out.point[i] = b.translation + car.axes.world(Vec3::from_array(points[i]));
+        out.axis[i] = unit_safe(car.axes.world(ax_local));
+        out.normal[i] = unit_safe(reject(
+            car.axes.world(Vec3::from_array(ups[i])),
+            out.axis[i],
+        ));
     }
-    let mut air = [psy::Weather::default(); N];
-    psy::weather(&out.point[..n], &mut air[..n]);
-    // Resolve actuators first so wash links are independent of array order.
+
+    // Pass 1: Resolve propulsion and hover actuators before foils so propwash is order-independent.
     for i in 0..n {
-        if enabled & (1 << i) == 0 {
-            out.limit[i] = if detached[i] > 0 { DETACHED } else { INACTIVE };
+        if (enabled & (1 << i)) == 0 {
+            out.limit[i] = if detached[i] > 0 {
+                part_limit::DETACHED
+            } else {
+                part_limit::INACTIVE
+            };
             continue;
         }
         let kind = kinds[i];
         let k = tuning[i];
-        let p = extra[i];
+        let ex = extra[i];
         let target = if max_hold > 0 && frame.tick.saturating_sub(inputs[i]) > max_hold {
-            out.limit[i] |= EXPIRED;
-            [0.; 2]
+            out.limit[i] |= part_limit::EXPIRED;
+            [0.0; 2]
         } else {
             values[i]
         };
-        let foil = matches!(kind, WING | RUDDER);
+        let foil = matches!(kind, part_kind::WING | part_kind::RUDDER);
         let rate = if foil {
-            p[3]
-        } else if kind == HOVER {
-            0.
+            ex[3]
+        } else if kind == part_kind::HOVER {
+            0.0
         } else {
             k[1]
         };
         for j in 0..2 {
             out.applied[i][j] = limit_speed(old_values[i][j], target[j], rate, frame.dt);
         }
-        if kind == HOVER {
-            if k[0] <= 0. || k[1] < 0. || k[2] < 0. || k[3] <= 0. || p[0] <= k[0] || p[1] < 0. {
-                return 23;
+        if kind == part_kind::HOVER {
+            if k[0] <= 0.0 || k[1] < 0.0 || k[2] < 0.0 || k[3] <= 0.0 || ex[0] <= k[0] || ex[1] < 0.0
+            {
+                return Err(format!("vehicles.parts(23): invalid hover parameters at slot {i}"));
             }
-            hover(i, b, car, frame, &mut out, k, p, hover_count as f32, mask);
+            hover_probe(
+                i,
+                ctx,
+                cfg,
+                road_components,
+                b,
+                car,
+                frame,
+                &mut out,
+                k,
+                ex,
+                hover_count as f32,
+                mask,
+                &mut reactions,
+            );
             continue;
         }
-        if foil && norm(out.normal[i]) < 0.99 {
-            return 22;
+        if foil && sqrt_f32(out.normal[i].length_squared()) < 0.99 {
+            return Err(format!("vehicles.parts(22): foil up vector parallel to axis at slot {i}"));
         }
+
         let fresh = provider[i] != 0 && stamp[i] <= frame.tick && frame.tick - stamp[i] <= 3;
-        if water(kind) {
-            if !fresh {
-                out.limit[i] |= MISSING_MEDIUM;
+        let mut resolved_medium = Vec3::ZERO;
+        let resolved_source;
+        let mut resolved_stamp = frame.tick;
+
+        if is_water_part(kind) {
+            let radius = if foil { ex[0] } else { ex[2] };
+            if radius <= 0.0 {
+                return Err(format!("vehicles.parts(24): water part requires positive radius at slot {i}"));
+            }
+            if fresh {
+                let cover = immersion(heights[i] - out.point[i].y, radius);
+                out.motion[i][2] = cover;
+                if cover == 0.0 {
+                    out.limit[i] |= part_limit::DRY;
+                }
+                resolved_source = provider[i];
+                resolved_stamp = stamp[i];
+                resolved_medium = Vec3::from_array(flows[i]);
+            } else if cfg.water_coupling.auto_water_parts
+                && let Some((ws, wf_provider)) = sample_water(ctx, out.point[i])
+            {
+                let cover = immersion(ws.height - out.point[i].y, radius);
+                out.motion[i][2] = cover;
+                if cover == 0.0 {
+                    out.limit[i] |= part_limit::DRY;
+                }
+                resolved_source = wf_provider;
+                resolved_stamp = frame.tick;
+                resolved_medium = ws.velocity;
+            } else {
+                out.limit[i] |= part_limit::MISSING_MEDIUM;
                 if provider[i] != 0 {
-                    out.limit[i] |= EXPIRED;
+                    out.limit[i] |= part_limit::EXPIRED;
                 }
                 continue;
             }
-            let radius = if foil { p[0] } else { p[2] };
-            if radius <= 0. {
-                return 24;
-            }
-            let cover = immersion(heights[i] - out.point[i][1], radius);
-            out.motion[i][2] = cover;
-            if cover == 0. {
-                out.limit[i] |= DRY;
-            }
-        } else if kind == THRUSTER {
-            out.motion[i][2] = 1.;
-        } else if fresh && provider[i] == VACUUM {
-            out.limit[i] |= MISSING_MEDIUM;
+        } else if kind == part_kind::THRUSTER {
+            out.motion[i][2] = 1.0;
+            resolved_source = medium_provider::VACUUM;
+        } else if fresh && provider[i] == medium_provider::VACUUM {
+            out.limit[i] |= part_limit::MISSING_MEDIUM;
             continue;
         } else {
-            out.motion[i][2] = 1.;
+            out.motion[i][2] = 1.0;
+            if fresh {
+                resolved_source = provider[i];
+                resolved_stamp = stamp[i];
+                resolved_medium = Vec3::from_array(flows[i]);
+            } else {
+                let (atmo_wind, _) = sample_atmosphere(ctx, cfg, out.point[i]);
+                resolved_source = if cfg.wind_coupling.auto_atmosphere && ctx.atmosphere().is_some()
+                {
+                    medium_provider::ATMOSPHERE
+                } else {
+                    medium_provider::PROJECT
+                };
+                resolved_medium = wind + atmo_wind;
+            }
         }
+
         out.available[i] = 1;
-        out.source[i] = if kind == THRUSTER {
-            VACUUM
-        } else if fresh {
-            provider[i]
-        } else {
-            1
-        };
-        out.stamp[i] = if fresh { stamp[i] } else { frame.tick };
-        let medium = if kind == THRUSTER {
-            [0.; 3]
-        } else if fresh {
-            flows[i]
-        } else {
-            add(wind, air[i].volume_velocity)
-        };
-        out.velocity[i] = medium;
-        out.relative[i] = sub(car.at(out.point[i]), medium);
+        out.source[i] = resolved_source;
+        out.stamp[i] = resolved_stamp;
+        out.velocity[i] = resolved_medium;
+        out.relative[i] = car.at(out.point[i]) - resolved_medium;
+
         if foil {
             continue;
         }
-        if k[0] <= 0.
-            || k[1] < 0.
-            || !(0.0..=1.).contains(&k[2])
+        if k[0] <= 0.0
+            || k[1] < 0.0
+            || !(0.0..=1.0).contains(&k[2])
             || !(0.0..=1.4).contains(&k[3])
-            || (k[3] > 0. && norm(out.normal[i]) < 0.99)
+            || (k[3] > 0.0 && sqrt_f32(out.normal[i].length_squared()) < 0.99)
         {
-            return 25;
+            return Err(format!("vehicles.parts(25): invalid propulsion tuning at slot {i}"));
         }
+
         let demand = out.applied[i][0];
-        let fraction = if demand < 0. { demand * k[2] } else { demand };
+        let fraction = if demand < 0.0 { demand * k[2] } else { demand };
         let steer = k[3] * out.applied[i][1];
         let (s, c) = sin_cos(steer);
-        let dir = add(
-            mul(out.axis[i], c),
-            mul(cross(out.axis[i], out.normal[i]), s),
-        );
+        let dir = out.axis[i] * c + out.axis[i].cross(out.normal[i]) * s;
         out.axis[i] = dir;
-        let speed = dot(out.relative[i], dir);
-        let advance = if p[0] > 0. {
-            (1. - speed * fraction.signum() / p[0]).clamp(0., 1.)
+        let speed = out.relative[i].dot(dir);
+        let advance = if ex[0] > 0.0 {
+            (1.0 - speed * fraction.signum() / ex[0]).clamp(0.0, 1.0)
         } else {
-            1.
+            1.0
         };
         let thrust = k[0] * fraction * advance * out.motion[i][2];
-        let spin = (old_motion[i][3] + fraction * p[1] * core::f32::consts::TAU * frame.dt / 60.)
-            % core::f32::consts::TAU;
-        out.force[i] = mul(dir, thrust);
+        let spin = (old_motion[i][3] + fraction * ex[1] * std::f32::consts::TAU * frame.dt / 60.0)
+            % std::f32::consts::TAU;
+        out.force[i] = dir * thrust;
         out.state[i][2] = thrust;
         out.motion[i] = [steer, speed, out.motion[i][2], spin];
     }
+
+    // Pass 2: Evaluate aerofoils/rudders (with propwash) and collect wrenches.
     for i in 0..n {
         if out.available[i] == 0 {
             continue;
         }
         let kind = kinds[i];
-        if matches!(kind, WING | RUDDER) {
+        if matches!(kind, part_kind::WING | part_kind::RUDDER) {
             let [area, stall, range, offset] = tuning[i];
             let [_radius, wash, induced, _response] = extra[i];
-            if area <= 0. || !(0.01..=0.78).contains(&stall) || range < 0. || induced < 0. {
-                return 26;
+            if area <= 0.0 || !(0.01..=0.78).contains(&stall) || range < 0.0 || induced < 0.0 {
+                return Err(format!("vehicles.parts(26): invalid foil parameters at slot {i}"));
             }
-            if wash != 0. {
-                let Some(j) = ids[..n].iter().position(|&k| k as f32 == wash) else {
-                    return 27;
+            if wash != 0.0 {
+                let Some(j) = ids[..n].iter().position(|&id| id as f32 == wash) else {
+                    return Err(format!("vehicles.parts(27): unknown wash source at slot {i}"));
                 };
-                if (kind == WING && kinds[j] != AIR_PROP) || (kind == RUDDER && kinds[j] != SCREW) {
-                    return 27;
+                if (kind == part_kind::WING && kinds[j] != part_kind::AIR_PROP)
+                    || (kind == part_kind::RUDDER && kinds[j] != part_kind::SCREW)
+                {
+                    return Err(format!("vehicles.parts(27): mismatched wash medium at slot {i}"));
                 }
                 let power = out.state[j][2] / tuning[j][0].max(1e-6);
-                let jet = mul(
-                    out.axis[j],
-                    extra[j][3] * power.signum() * sqrt(power.abs()),
-                );
-                out.velocity[i] = sub(out.velocity[i], jet);
-                out.relative[i] = add(out.relative[i], jet);
+                let jet = out.axis[j] * (extra[j][3] * power.signum() * sqrt_f32(power.abs()));
+                out.velocity[i] -= jet;
+                out.relative[i] += jet;
             }
             let deflect = range * out.applied[i][0];
             let tangent = out.axis[i];
             let normal = out.normal[i];
-            let axial = dot(out.relative[i], tangent);
-            let vertical = dot(out.relative[i], normal);
-            let speed = sqrt(axial * axial + vertical * vertical);
-            let alpha = if axial < 0. {
-                core::f32::consts::FRAC_PI_2
+            let axial = out.relative[i].dot(tangent);
+            let vertical = out.relative[i].dot(normal);
+            let speed = sqrt_f32(axial * axial + vertical * vertical);
+            let alpha = if axial < 0.0 {
+                std::f32::consts::FRAC_PI_2
             } else {
                 angle(-vertical, axial) + offset + deflect
             };
-            let cl = curve(lift[i], alpha, stall);
-            let cl = if alpha < 0. { 2. * lift[i][0] - cl } else { cl };
+            let cl_raw = curve(lift[i], alpha, stall);
+            let cl = if alpha < 0.0 {
+                2.0 * lift[i][0] - cl_raw
+            } else {
+                cl_raw
+            };
             let cd = curve(drag[i], alpha, stall) + induced * cl * cl;
-            let density = if kind == RUDDER { 1000. } else { 1.225 };
+            let density = if kind == part_kind::RUDDER {
+                1000.0
+            } else {
+                1.225
+            };
             let q = 0.5 * density * area * speed * speed * out.motion[i][2];
-            let stream = unit(add(mul(tangent, axial), mul(normal, vertical)));
-            let direction = unit(add(mul(normal, axial), mul(tangent, -vertical)));
-            let raw = sub(mul(direction, q * cl), mul(stream, q * cd));
-            // A small waterfoil can encounter a very large dynamic pressure.
-            // Bound one-step velocity change at the patch using effective mass.
-            let u = unit(raw);
+            let stream = unit_safe(tangent * axial + normal * vertical);
+            let lift_dir = unit_safe(normal * axial - tangent * vertical);
+            let raw = lift_dir * (q * cl) - stream * (q * cd);
+            let u = unit_safe(raw);
             let inverse = car.inverse(out.point[i], u, u).max(1e-8);
             let cap = 0.5 * speed / (frame.dt * inverse);
-            out.force[i] = if norm(raw) > cap {
-                out.limit[i] |= CAPPED;
-                mul(u, cap)
+            let raw_len = sqrt_f32(raw.length_squared());
+            out.force[i] = if raw_len > cap {
+                out.limit[i] |= part_limit::CAPPED;
+                u * cap
             } else {
                 raw
             };
             if alpha.abs() >= stall && speed > 0.01 {
-                out.limit[i] |= STALL;
+                out.limit[i] |= part_limit::STALL;
             }
             out.motion[i][0] = deflect;
             out.motion[i][1] = speed;
             out.state[i][0] = alpha;
-            out.state[i][1] = if out.limit[i] & STALL != 0 { 1. } else { 0. };
+            out.state[i][1] = if (out.limit[i] & part_limit::STALL) != 0 {
+                1.0
+            } else {
+                0.0
+            };
         }
+
         let force = out.force[i];
-        if norm(force) > 0. {
-            out.moment[i] = cross(sub(out.point[i], car.x), force);
-            psy::force_at(id, force, out.point[i]);
+        if sqrt_f32(force.length_squared()) > 0.0 {
+            out.moment[i] = (out.point[i] - car.x).cross(force);
+            self_forces.push((force, out.point[i]));
         }
     }
-    out.store(id, frame.tick);
-    0
+
+    // Apply collected forces directly to `ctx.physics`.
+    for (force, point) in self_forces {
+        ctx.physics.apply(
+            &b.id,
+            BodyAction::ForceAt {
+                force: force.to_array(),
+                point: point.to_array(),
+            },
+        )?;
+    }
+    for (target_id, force, point) in reactions {
+        ctx.physics.apply(
+            &target_id,
+            BodyAction::ForceAt {
+                force: force.to_array(),
+                point: point.to_array(),
+            },
+        )?;
+    }
+
+    out.store_into(p, frame.tick);
+    Ok(())
 }

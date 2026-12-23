@@ -1,148 +1,298 @@
-// Project cloth nodes onto solver geometry obtained from the public ABI.
-// Collision partners are explicit. We never scan the entire scene per panel.
-use crate::{Config, math::*, pattern::*, psy};
-#[derive(Clone, Copy, Default)]
+//! Rigid body, analytical config collider, and terrain contact projection for cloth.
+
+use crate::pattern::N;
+use crate::schema::{
+    ClothColliderConfig, EntityPose, PanelFabric, rotate_xyzw, unrotate_xyzw, vec_len,
+};
+use glam::{Quat, Vec3};
+use world::physics::Shape;
+use world::{Physics, Terrain};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ObstacleShape {
+    #[default]
+    None = 0,
+    Sphere = 1,
+    Box = 2,
+    Capsule = 3,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Contact {
-    pub normal: V,
-    pub motion: V,
+    pub normal: Vec3,
+    pub motion: Vec3,
     pub depth: f32,
 }
-#[derive(Clone, Copy, Default)]
+
+#[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
-    pub center: V,
-    pub q: Quat,
-    pub half: V,
-    pub linear: V,
-    pub angular: V,
-    pub shape: u32,
+    pub center: Vec3,
+    pub q: [f32; 4],
+    pub half: Vec3,
+    pub linear: Vec3,
+    pub angular: Vec3,
+    pub shape: ObstacleShape,
 }
-impl Obstacle {
-    fn read(id: u32) -> Self {
-        Self::filtered(id, 0, 0)
+
+impl Default for Obstacle {
+    fn default() -> Self {
+        Self {
+            center: Vec3::ZERO,
+            q: [0.0, 0.0, 0.0, 1.0],
+            half: Vec3::ZERO,
+            linear: Vec3::ZERO,
+            angular: Vec3::ZERO,
+            shape: ObstacleShape::None,
+        }
     }
-    pub fn filtered(id: u32, layer: u32, mask: u32) -> Self {
-        if id != 0 {
-            if let Some(b) = psy::body(id) {
-                if b.flags & (psy::ENABLED | psy::SENSOR) == psy::ENABLED
-                    && (layer == 0 || (layer & b.mask != 0 && mask & b.layer != 0))
-                    && matches!(b.shape, psy::SPHERE | psy::CAPSULE | psy::BOX)
+}
+
+impl Obstacle {
+    pub fn read(physics: &Physics, id: Option<&str>) -> Self {
+        Self::filtered(physics, id, 0, 0)
+    }
+
+    pub fn filtered(physics: &Physics, id: Option<&str>, layer: u32, mask: u32) -> Self {
+        let Some(id) = id else {
+            return Self::default();
+        };
+        let (Some(body), Some(pose)) = (physics.body(id), physics.pose(id)) else {
+            return Self::default();
+        };
+        if !pose.enabled || !body.enabled || body.sensor {
+            return Self::default();
+        }
+        if layer != 0 && (layer & body.mask == 0 || mask & body.layer == 0) {
+            return Self::default();
+        }
+        let (shape, half) = match body.shape {
+            Shape::Sphere { radius } => (ObstacleShape::Sphere, Vec3::new(radius, 0.0, 0.0)),
+            Shape::Capsule {
+                radius,
+                half_height,
+            } => (
+                ObstacleShape::Capsule,
+                Vec3::new(radius, half_height, 0.0),
+            ),
+            Shape::Box { half_extents } => (ObstacleShape::Box, Vec3::from_array(half_extents)),
+            _ => return Self::default(),
+        };
+        Self {
+            center: Vec3::from_array(pose.translation),
+            q: pose.rotation,
+            half,
+            linear: Vec3::from_array(pose.velocity),
+            angular: Vec3::from_array(pose.angular_velocity),
+            shape,
+        }
+    }
+
+    /// Build an analytical collider from `ClothConfig.colliders`, optionally tracking a scene entity.
+    pub fn from_config(
+        col: &ClothColliderConfig,
+        pose_of: &impl Fn(&str) -> Option<EntityPose>,
+    ) -> Self {
+        match col {
+            ClothColliderConfig::Sphere {
+                follow,
+                center,
+                radius,
+                ..
+            } => {
+                let mut c = Vec3::from_array(*center);
+                let mut q = [0.0, 0.0, 0.0, 1.0];
+                if let Some(id) = follow.as_deref()
+                    && let Some(p) = pose_of(id)
                 {
-                    return Self {
-                        center: V::from(b.translation),
-                        q: b.rotation,
-                        half: V::from(b.dimensions),
-                        linear: V::from(b.velocity),
-                        angular: V::from(b.angular_velocity),
-                        shape: b.shape,
-                    };
+                    c = p.translation + rotate_xyzw(c, p.rotation);
+                    q = p.rotation;
+                }
+                Self {
+                    center: c,
+                    q,
+                    half: Vec3::new(*radius, 0.0, 0.0),
+                    linear: Vec3::ZERO,
+                    angular: Vec3::ZERO,
+                    shape: ObstacleShape::Sphere,
+                }
+            }
+            ClothColliderConfig::Capsule {
+                follow,
+                a,
+                b,
+                radius,
+                ..
+            } => {
+                let mut pa = Vec3::from_array(*a);
+                let mut pb = Vec3::from_array(*b);
+                if let Some(id) = follow.as_deref()
+                    && let Some(p) = pose_of(id)
+                {
+                    pa = p.translation + rotate_xyzw(pa, p.rotation);
+                    pb = p.translation + rotate_xyzw(pb, p.rotation);
+                }
+                let mid = (pa + pb) * 0.5;
+                let axis = pb - pa;
+                let half_h = vec_len(axis) * 0.5;
+                let q = if half_h > 1e-6 {
+                    let dir = axis / (2.0 * half_h);
+                    Quat::from_rotation_arc(Vec3::Y, dir).to_array()
+                } else {
+                    [0.0, 0.0, 0.0, 1.0]
+                };
+                Self {
+                    center: mid,
+                    q,
+                    half: Vec3::new(*radius, half_h, 0.0),
+                    linear: Vec3::ZERO,
+                    angular: Vec3::ZERO,
+                    shape: ObstacleShape::Capsule,
                 }
             }
         }
-        Self::default()
     }
+
     #[inline(always)]
-    pub fn project(&self, x: V, margin: f32) -> Contact {
+    pub fn project(&self, x: Vec3, margin: f32) -> Contact {
         let r = x - self.center;
-        self.project_local(r, r.unrotate(self.q), margin)
+        self.project_local(r, unrotate_xyzw(r, self.q), margin)
     }
+
     #[inline(always)]
-    pub fn project_local(&self, r: V, p: V, margin: f32) -> Contact {
+    pub fn project_local(&self, r: Vec3, p: Vec3, margin: f32) -> Contact {
         let h = self.half;
-        let (normal, depth) = if self.shape == psy::BOX {
-            let d = p - V(
-                p.0.clamp(-h.0, h.0),
-                p.1.clamp(-h.1, h.1),
-                p.2.clamp(-h.2, h.2),
-            );
-            if d.sq() >= margin * margin {
-                return Contact::default();
-            }
-            if d.sq() > 1e-12 {
-                let l = d.len();
-                (d * (1. / l), margin - l)
-            } else {
-                let a = h.0 - p.0.abs();
-                let b = h.1 - p.1.abs();
-                let c = h.2 - p.2.abs();
-                if a <= b && a <= c {
-                    (V(1f32.copysign(p.0), 0., 0.), a + margin)
-                } else if b < c {
-                    (V(0., 1f32.copysign(p.1), 0.), b + margin)
+        let (normal, depth) = match self.shape {
+            ObstacleShape::None => return Contact::default(),
+            ObstacleShape::Box => {
+                let clamped = Vec3::new(
+                    p.x.clamp(-h.x, h.x),
+                    p.y.clamp(-h.y, h.y),
+                    p.z.clamp(-h.z, h.z),
+                );
+                let d = p - clamped;
+                if d.length_squared() >= margin * margin {
+                    return Contact::default();
+                }
+                if d.length_squared() > 1e-12 {
+                    let l = vec_len(d);
+                    (d * (1.0 / l), margin - l)
                 } else {
-                    (V(0., 0., 1f32.copysign(p.2)), c + margin)
+                    let a = h.x - p.x.abs();
+                    let b = h.y - p.y.abs();
+                    let c = h.z - p.z.abs();
+                    if a <= b && a <= c {
+                        (Vec3::new(1.0f32.copysign(p.x), 0.0, 0.0), a + margin)
+                    } else if b < c {
+                        (Vec3::new(0.0, 1.0f32.copysign(p.y), 0.0), b + margin)
+                    } else {
+                        (Vec3::new(0.0, 0.0, 1.0f32.copysign(p.z)), c + margin)
+                    }
                 }
             }
-        } else {
-            let half = if self.shape == psy::CAPSULE { h.1 } else { 0. };
-            let d = p - V(0., p.1.clamp(-half, half), 0.);
-            let radius = h.0 + margin;
-            if d.sq() >= radius * radius {
-                return Contact::default();
-            }
-            let l = d.len();
-            (
-                if l > 1e-6 {
-                    d * (1. / l)
+            ObstacleShape::Sphere | ObstacleShape::Capsule => {
+                let half = if self.shape == ObstacleShape::Capsule {
+                    h.y
                 } else {
-                    V(0., 0., 1.)
-                },
-                radius - l,
-            )
+                    0.0
+                };
+                let d = p - Vec3::new(0.0, p.y.clamp(-half, half), 0.0);
+                let radius = h.x + margin;
+                if d.length_squared() >= radius * radius {
+                    return Contact::default();
+                }
+                let l = vec_len(d);
+                (
+                    if l > 1e-6 {
+                        d * (1.0 / l)
+                    } else {
+                        Vec3::Z
+                    },
+                    radius - l,
+                )
+            }
         };
         Contact {
-            normal: normal.rotate(self.q),
+            normal: rotate_xyzw(normal, self.q),
             motion: self.linear + self.angular.cross(r),
             depth,
         }
     }
 }
-pub struct Environment {
-    objects: [Obstacle; 3],
-    count: usize,
-    ground: [psy::Surface; N],
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GroundSample {
+    pub has_ground: bool,
+    pub height: f32,
+    pub normal: Vec3,
 }
-impl Environment {
-    pub fn load(c: &Config, owner: u32, x: &[V; N]) -> Self {
-        let mut ground = [psy::Surface::default(); N];
-        if c.terrain != 0 {
-            let mut p = [[0f32; 2]; N];
-            for i in 0..N {
-                p[i] = [x[i].0, x[i].2];
-            }
-            psy::surface(&p, &mut ground);
-        }
-        let this = if c.collide_owner != 0 { owner } else { 0 };
-        // Cull empty slots once per panel, preserving contact order.
-        let mut objects = [Obstacle::default(); 3];
-        let mut count = 0;
-        for id in [this, c.supports[0], c.supports[1]] {
-            let obstacle = Obstacle::read(id);
-            if obstacle.shape != 0 {
-                objects[count] = obstacle;
-                count += 1;
-            }
+
+impl GroundSample {
+    #[inline]
+    pub fn sample(terrain: &Terrain, x: f32, z: f32) -> Self {
+        if !terrain.has_ground() {
+            return Self::default();
         }
         Self {
-            objects,
-            count,
-            ground,
+            has_ground: true,
+            height: terrain.height(x, z),
+            normal: terrain.normal(x, z),
         }
     }
+}
+
+pub struct Environment {
+    objects: Vec<Obstacle>,
+    ground: [GroundSample; N],
+}
+
+impl Environment {
+    pub fn load(
+        c: &PanelFabric,
+        owner: &str,
+        x: &[Vec3; N],
+        physics: &Physics,
+        terrain: &Terrain,
+        extra_colliders: &[Obstacle],
+    ) -> Self {
+        let mut ground = [GroundSample::default(); N];
+        if c.terrain && terrain.has_ground() {
+            for i in 0..N {
+                ground[i] = GroundSample::sample(terrain, x[i].x, x[i].z);
+            }
+        }
+        let mut objects = Vec::with_capacity(3 + extra_colliders.len());
+        let this = if c.collide_owner { Some(owner) } else { None };
+        for id in [this, c.supports[0].as_deref(), c.supports[1].as_deref()] {
+            let obstacle = Obstacle::read(physics, id);
+            if obstacle.shape != ObstacleShape::None {
+                objects.push(obstacle);
+            }
+        }
+        objects.extend(
+            extra_colliders
+                .iter()
+                .copied()
+                .filter(|o| o.shape != ObstacleShape::None),
+        );
+        Self { objects, ground }
+    }
+
     #[inline(always)]
-    pub fn project(&self, q: &mut V, i: usize, c: &Config) -> Contact {
+    pub fn project(&self, q: &mut Vec3, i: usize, c: &PanelFabric) -> Contact {
         let mut hit = Contact::default();
         let floor = self.ground[i];
-        if floor.ground != 0 && q.1 < floor.height + c.clearance {
+        if floor.has_ground && q.y < floor.height + c.clearance {
             hit = Contact {
-                normal: V::from(floor.normal),
-                motion: ZERO,
-                depth: floor.height + c.clearance - q.1,
+                normal: floor.normal,
+                motion: Vec3::ZERO,
+                depth: floor.height + c.clearance - q.y,
             };
-            q.1 = floor.height + c.clearance;
+            q.y = floor.height + c.clearance;
         }
-        for o in &self.objects[..self.count] {
+        for o in &self.objects {
             let next = o.project(*q, c.clearance);
-            if next.depth > 0. {
+            if next.depth > 0.0 {
                 *q += next.normal * next.depth;
                 if next.depth > hit.depth {
                     hit = next;

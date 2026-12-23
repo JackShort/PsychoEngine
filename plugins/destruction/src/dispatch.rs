@@ -1,79 +1,109 @@
-//! A proposal for the next script step becomes authoritative only alongside
-//! the exact actor switch. A mismatch rolls back the physics and script tick.
-use super::*;
-use events::Event;
-use graph::{take, Poses};
+//! Two-phase topology handoff (`before` / `pre_physics`) and contact/lifecycle observation
+//! (`after` / `post_physics`) directly over `world::Physics`.
 
-fn same(owners: &[u32; N], id: u32) -> u32 {
-    let mut bits = 0;
-    for i in 0..N {
-        if owners[i] == id {
-            bits |= 1 << i
+use crate::contact;
+use crate::damage;
+use crate::events::{self, Event, Observations};
+use crate::graph::{Flags, Graph, Layout, Poses, take};
+use crate::schema::NodeComponent;
+use crate::sim::CollectionRuntime;
+use crate::timeline;
+use crate::{AUTHORITY, CONFLICT, MALFORMED, MISSING, N, RANGE, STALE, entity_key};
+use glam::Vec3;
+use std::collections::BTreeMap;
+use world::physics::{BodyAction, BodyKind, ContactEvent, ContactPhase};
+use world::plugin::services::WaterField;
+use world::{Physics, Terrain};
+
+fn same_owner_bits(owners: &[Option<String>; N], actor: &str) -> u32 {
+    let mut bits = 0u32;
+    for (i, o) in owners.iter().enumerate() {
+        if o.as_deref() == Some(actor) {
+            bits |= 1u32 << i;
         }
     }
     bits
 }
+
 fn check_body(
-    collection: u32,
-    body: u32,
+    collection_id: &str,
+    body_id: &str,
     mask: u32,
     dynamic: bool,
     active: bool,
+    physics: &Physics,
+    nodes: &BTreeMap<String, NodeComponent>,
 ) -> Result<(), u32> {
-    let x = psy::body(body).ok_or(MISSING)?;
-    if (x.flags & psy::ENABLED != 0) != active {
+    let body = physics.body(body_id).ok_or(MISSING)?;
+    let pose = physics.pose(body_id).ok_or(MISSING)?;
+    if pose.enabled != active {
         return Err(CONFLICT);
     }
-    if x.kind
-        != if dynamic {
-            psy::DYNAMIC
-        } else {
-            psy::KINEMATIC
-        }
-    {
+    let expected_kind = if dynamic {
+        BodyKind::Dynamic
+    } else {
+        BodyKind::Kinematic
+    };
+    if body.kind != expected_kind {
         return Err(MALFORMED);
     }
-    if read(body, NODE, key("owner")) != collection || read(body, NODE, key("members")) != mask {
+    let node = nodes.get(body_id).ok_or(AUTHORITY)?;
+    if node.owner.as_deref() != Some(collection_id) || node.members != mask {
         return Err(AUTHORITY);
     }
     Ok(())
 }
 
-fn verify(g: &Graph, owners: &[u32; N]) -> Result<(), u32> {
+fn verify(
+    rt: &CollectionRuntime,
+    g: &Graph,
+    owners: &[Option<String>; N],
+    physics: &Physics,
+    nodes: &BTreeMap<String, NodeComponent>,
+) -> Result<(), u32> {
     for i in 0..g.len {
-        let mask = same(owners, g.pool[i]);
+        let Some(ref pool_id) = g.pool[i] else {
+            return Err(MALFORMED);
+        };
+        let mask = same_owner_bits(owners, pool_id);
         if mask != 0 && mask != g.masks[i] {
             return Err(CONFLICT);
         }
-        check_body(g.id, g.pool[i], g.masks[i], true, mask != 0)?;
+        check_body(&rt.id, pool_id, g.masks[i], true, mask != 0, physics, nodes)?;
     }
     for i in 0..g.n {
-        if g.hold[i] != 0 {
-            check_body(g.id, g.hold[i], 1 << i, false, owners[i] == g.hold[i])?;
+        if let Some(ref hold_id) = g.hold[i] {
+            check_body(
+                &rt.id,
+                hold_id,
+                1u32 << i,
+                false,
+                owners[i].as_deref() == Some(hold_id.as_str()),
+                physics,
+                nodes,
+            )?;
         }
     }
     Ok(())
 }
 
-#[inline(never)]
-fn announce(g: &Graph, tick: u32, next: &graph::Layout, plan: Flags, pins: u32) {
-    let id = g.id;
-    let previous = g.owners();
-    let failed = Flags::load(id, key("failed"));
-    let mut log = History::new(id, tick);
-    let positions = Poses::read(g, next.owners);
-    let part_ids: [u32; N] = rows(id, COLLECTION, key("part"));
-    let local: [V; N] = rows(id, COLLECTION, key("local"));
-    let materials: [u32; N] = rows(id, COLLECTION, key("material"));
-    let centres: [V; B] = rows(id, LINKS, key("centre"));
-    let kinds: [u32; B] = rows(id, LINKS, key("material"));
-    let input: [f32; B] = rows(id, LINKS, key("input"));
-    let weight: [f32; B] = rows(id, LINKS, key("weight"));
-    let causes: [u32; B] = rows(id, LINKS, key("cause"));
-    let mut detached = 0;
-    let mut moved = 0;
-    let mut origin = [0; N];
-    let pin_causes: [u32; N] = rows(id, STATE, key("planPinCause"));
+fn announce(
+    rt: &mut CollectionRuntime,
+    g: &Graph,
+    tick: u32,
+    next: &Layout,
+    plan: Flags,
+    pins: u32,
+    physics: &Physics,
+) {
+    let previous = rt.now_owners();
+    let failed = Flags(rt.links.failed);
+    let positions = Poses::read(rt, &next.owners, physics);
+    let mut detached = 0u32;
+    let mut moved = 0u32;
+    let mut origin = [0u32; N];
+    let pin_causes = rt.dispatch.plan_pin_cause.clone();
+
     for k in 0..g.b {
         if plan.has(k) == failed.has(k) {
             continue;
@@ -82,49 +112,66 @@ fn announce(g: &Graph, tick: u32, next: &graph::Layout, plan: Flags, pins: u32) 
         let i = take(&mut edge);
         let j = take(&mut edge);
         let broken = plan.has(k);
-        log.push(Event {
-            kind: if broken {
-                events::BREAK
-            } else {
-                events::REPAIR
+        let cause = rt.links.cause.get(k).copied().unwrap_or(0);
+        let inp = rt.links.input.get(k).copied().unwrap_or(0.0);
+        let w = rt.links.weight.get(k).copied().unwrap_or(0.0);
+        let centre = rt.links.centre.get(k).copied().unwrap_or([0.0; 3]);
+        let mat = rt.links.material.get(k).copied().unwrap_or(0);
+        events::push_regular(
+            &mut rt.history,
+            tick,
+            Event {
+                kind: if broken { events::BREAK } else { events::REPAIR },
+                part: g.part_ids[i],
+                bond: g.bonds[k],
+                point: positions.world(i, centre),
+                cause,
+                material: mat,
+                input: inp,
+                applied: inp * w,
             },
-            part: part_ids[i],
-            bond: g.bonds[k],
-            point: positions.world(i, centres[k]),
-            cause: causes[k],
-            material: kinds[k],
-            input: input[k],
-            applied: input[k] * weight[k],
-        });
+        );
         if broken {
-            origin[i] = causes[k];
-            origin[j] = causes[k];
+            origin[i] = cause;
+            origin[j] = cause;
         }
     }
-    let previous_pins = read(id, STATE, key("pins"));
-    let restoring = read(id, STATE, key("restoring"));
+
+    let previous_pins = rt.dispatch.pins;
+    let restoring = rt.dispatch.restoring;
     for i in 0..g.n {
-        let bit = 1 << i;
-        let point = positions.world(i, local[i]);
-        let event = Event {
-            part: part_ids[i],
+        let bit = 1u32 << i;
+        let local = rt.collection.local.get(i).copied().unwrap_or([0.0; 3]);
+        let point = positions.world(i, local);
+        let mat = rt.collection.material.get(i).copied().unwrap_or(0);
+        let base_event = Event {
+            part: g.part_ids[i],
             point,
-            material: materials[i],
+            material: mat,
             ..Default::default()
         };
         if restoring & bit != 0 {
-            log.push(Event {
-                kind: events::RESTORE,
-                ..event
-            });
+            events::push_regular(
+                &mut rt.history,
+                tick,
+                Event {
+                    kind: events::RESTORE,
+                    ..base_event
+                },
+            );
         } else if (previous_pins ^ pins) & bit != 0 {
-            origin[i] = pin_causes[i];
-            log.push(Event {
-                kind: events::ANCHOR,
-                cause: pin_causes[i],
-                applied: if pins & bit != 0 { 1. } else { 0. },
-                ..event
-            });
+            let pc = pin_causes.get(i).copied().unwrap_or(0);
+            origin[i] = pc;
+            events::push_regular(
+                &mut rt.history,
+                tick,
+                Event {
+                    kind: events::ANCHOR,
+                    cause: pc,
+                    applied: if pins & bit != 0 { 1.0 } else { 0.0 },
+                    ..base_event
+                },
+            );
         }
         if previous[i] == next.owners[i] {
             continue;
@@ -133,307 +180,374 @@ fn announce(g: &Graph, tick: u32, next: &graph::Layout, plan: Flags, pins: u32) 
         if next.supported & bit != 0 || detached & bit != 0 {
             continue;
         }
-        let members = same(&next.owners, next.owners[i]);
+        let Some(ref next_actor) = next.owners[i] else {
+            continue;
+        };
+        let members = same_owner_bits(&next.owners, next_actor);
         detached |= members;
         let cause = (0..g.n)
             .find_map(|k| {
-                if members & (1 << k) != 0 && origin[k] != 0 {
+                if members & (1u32 << k) != 0 && origin[k] != 0 {
                     Some(origin[k])
                 } else {
                     None
                 }
             })
             .unwrap_or(0);
-        log.push(Event {
-            kind: events::DETACH,
-            cause,
-            ..event
-        });
+        events::push_regular(
+            &mut rt.history,
+            tick,
+            Event {
+                kind: events::DETACH,
+                cause,
+                ..base_event
+            },
+        );
     }
-    put_u(
-        id,
-        STATE,
-        key("sleep"),
-        read(id, STATE, key("sleep")) & !moved,
-    );
-    put_u(
-        id,
-        STATE,
-        key("landed"),
-        read(id, STATE, key("landed")) & !moved,
-    );
-    put_u(id, STATE, key("moved"), moved);
-    log.save();
+
+    rt.dispatch.sleep &= !moved;
+    rt.dispatch.landed &= !moved;
+    rt.submerged &= !moved;
+    rt.dispatch.moved = moved;
 }
 
-fn accept(g: &Graph, tick: u32) -> Result<(), u32> {
-    let id = g.id;
-    if read(id, STATE, key("commit")) != tick {
+fn accept(
+    rt: &mut CollectionRuntime,
+    g: &Graph,
+    tick: u32,
+    physics: &Physics,
+    terrain: &Terrain,
+    nodes: &BTreeMap<String, NodeComponent>,
+) -> Result<(), u32> {
+    if rt.dispatch.commit != tick {
         return Err(MISSING);
     }
-    let cancelled = read(id, STATE, key("abort"));
-    let restoring = read(id, STATE, key("restoring"));
+    let cancelled = rt.dispatch.abort;
+    let restoring = rt.dispatch.restoring;
     if cancelled != 0 {
         if restoring == 0 {
             return Err(CONFLICT);
         }
-        let owners = g.owners();
-        verify(g, &owners)?;
-        let failed = Flags::load(id, key("failed"));
-        let pins = read(id, STATE, key("pins"));
-        failed.save(id, key("goal"));
-        put(id, STATE, key("plan"), &failed.0);
-        put(id, STATE, key("next"), &owners);
-        put_u(
-            id,
-            STATE,
-            key("nextSupported"),
-            read(id, STATE, key("supported")),
-        );
-        put_u(id, STATE, key("goalPins"), pins);
-        put_u(id, STATE, key("planPins"), pins);
-        put_u(id, STATE, key("status"), cancelled);
-        put_u(id, STATE, key("lastCode"), cancelled);
-        for k in [
-            key("moved"),
-            key("commit"),
-            key("effective"),
-            key("restoring"),
-            key("abort"),
-            key("lastAffected"),
-            key("lastTick"),
-        ] {
-            put_u(id, STATE, k, 0);
-        }
+        let owners = rt.now_owners();
+        verify(rt, g, &owners, physics, nodes)?;
+        let failed = rt.links.failed;
+        let pins = rt.dispatch.pins;
+        rt.links.goal = failed;
+        rt.dispatch.plan = failed;
+        rt.dispatch.next = owners.to_vec();
+        rt.dispatch.next_supported = rt.dispatch.supported;
+        rt.dispatch.goal_pins = pins;
+        rt.dispatch.plan_pins = pins;
+        rt.dispatch.status = cancelled;
+        rt.dispatch.last_code = cancelled;
+        rt.dispatch.moved = 0;
+        rt.dispatch.commit = 0;
+        rt.dispatch.effective = 0;
+        rt.dispatch.restoring = 0;
+        rt.dispatch.abort = 0;
+        rt.dispatch.last_affected = 0;
+        rt.dispatch.last_tick = 0;
         return Ok(());
     }
-    let failed = Flags(rows(id, STATE, key("plan")));
-    let pins = read(id, STATE, key("planPins"));
+    let failed = Flags(rt.dispatch.plan);
+    let pins = rt.dispatch.plan_pins;
     let next = g.solve(failed, pins)?;
-    if next.owners != g.planned() || next.supported != read(id, STATE, key("nextSupported")) {
+    if next.owners != rt.next_owners() || next.supported != rt.dispatch.next_supported {
         return Err(CONFLICT);
     }
-    verify(g, &next.owners)?;
+    verify(rt, g, &next.owners, physics, nodes)?;
     if restoring != 0 {
-        damage::finish_restore(g, restoring, tick)?
+        damage::finish_restore(rt, g, restoring, tick, physics, terrain)?;
     }
-    announce(g, tick, &next, failed, pins);
-    failed.save(id, key("failed"));
-    put(id, STATE, key("now"), &next.owners);
-    put_u(id, STATE, key("load"), next.count);
-    put_u(id, STATE, key("supported"), next.supported);
-    put_u(id, STATE, key("pins"), pins);
-    put_u(
-        id,
-        STATE,
-        key("topology"),
-        read(id, STATE, key("topology")) + 1,
-    );
-    put_u(id, STATE, key("restoring"), 0);
-    put_u(id, STATE, key("effective"), 0);
-    put_u(id, STATE, key("commit"), 0);
+    announce(rt, g, tick, &next, failed, pins, physics);
+    rt.links.failed = failed.0;
+    rt.dispatch.now = next.owners.to_vec();
+    rt.dispatch.load = next.count;
+    rt.dispatch.supported = next.supported;
+    rt.dispatch.pins = pins;
+    rt.dispatch.topology = rt.dispatch.topology.wrapping_add(1);
+    rt.dispatch.restoring = 0;
+    rt.dispatch.effective = 0;
+    rt.dispatch.commit = 0;
     Ok(())
 }
 
-fn propose(g: &Graph, tick: u32) -> Result<(), u32> {
-    let id = g.id;
-    let failed = Flags::load(id, key("failed"));
-    let goal = Flags::load(id, key("goal"));
-    let pins = read(id, STATE, key("goalPins"));
-    let changing = pins ^ read(id, STATE, key("pins"));
-    let restore = read(id, STATE, key("restoring")) != 0;
+fn propose(rt: &mut CollectionRuntime, g: &Graph, tick: u32) -> Result<(), u32> {
+    let failed = Flags(rt.links.failed);
+    let goal = Flags(rt.links.goal);
+    let pins = rt.dispatch.goal_pins;
+    let changing = pins ^ rt.dispatch.pins;
+    let restore = rt.dispatch.restoring != 0;
     let pending = failed.changed(goal).count() + changing.count_ones();
-    put_u(id, STATE, key("pending"), pending);
+    rt.dispatch.pending = pending;
     if pending == 0 && !restore {
         return Ok(());
     }
     let step = if restore { goal } else { g.next(failed, goal) };
     let next = g.solve(step, pins)?;
-    put(id, STATE, key("next"), &next.owners);
-    put_u(id, STATE, key("nextSupported"), next.supported);
-    put(id, STATE, key("plan"), &step.0);
-    put_u(id, STATE, key("planPins"), pins);
-    put(
-        id,
-        STATE,
-        key("planPinCause"),
-        &rows::<u32, N>(id, STATE, key("pinCause")),
-    );
-    put_u(id, STATE, key("effective"), tick + 1);
+    rt.dispatch.next = next.owners.to_vec();
+    rt.dispatch.next_supported = next.supported;
+    rt.dispatch.plan = step.0;
+    rt.dispatch.plan_pins = pins;
+    rt.dispatch.plan_pin_cause = rt.dispatch.pin_cause.clone();
+    rt.dispatch.effective = tick + 1;
     Ok(())
 }
 
-#[inline(never)]
-pub fn before(id: u32, tick: u32) -> Result<(), u32> {
-    let g = Graph::load(id);
-    let waiting = read(id, STATE, key("effective"));
-    if read(id, STATE, key("stateTick")) == 0 {
+/// Pre-physics step: validate/commit handoffs, apply queued impulses, tick scheduled fields,
+/// and propose the next rate-bounded topology transition.
+pub fn before(
+    rt: &mut CollectionRuntime,
+    tick: u32,
+    physics: &mut Physics,
+    terrain: &Terrain,
+    nodes: &BTreeMap<String, NodeComponent>,
+) -> Result<(), u32> {
+    rt.normalize();
+    let g = Graph::from_runtime(rt);
+    let waiting = rt.dispatch.effective;
+    if rt.dispatch.state_tick == 0 {
         g.validate()?;
-        let initial = g.solve(Flags::load(id, key("failed")), read(id, STATE, key("pins")))?;
-        if initial.owners != g.owners() || initial.supported != read(id, STATE, key("supported")) {
+        let initial = g.solve(Flags(rt.links.failed), rt.dispatch.pins)?;
+        if initial.owners != rt.now_owners() || initial.supported != rt.dispatch.supported {
             return Err(CONFLICT);
         }
-        verify(&g, &initial.owners)?;
-        put_u(id, STATE, key("load"), initial.count);
+        verify(rt, &g, &initial.owners, physics, nodes)?;
+        rt.dispatch.load = initial.count;
     }
     if waiting != 0 {
         if waiting != tick {
             return Err(STALE);
         }
-        accept(&g, tick)?;
-    } else if read(id, STATE, key("moved")) != 0 {
-        put_u(id, STATE, key("moved"), 0);
+        accept(rt, &g, tick, physics, terrain, nodes)?;
+    } else if rt.dispatch.moved != 0 {
+        rt.dispatch.moved = 0;
     }
-    let impulse = read(id, STATE, key("impulsePart"));
+
+    let impulse = rt.dispatch.impulse_part;
     if impulse != 0 {
         if !g.valid(impulse) || impulse.count_ones() != 1 {
             return Err(RANGE);
         }
-        let actor = g.owners()[impulse.trailing_zeros() as usize];
-        let value = scalar(id, STATE, key("impulse"));
-        let point = scalar(id, STATE, key("impulsePoint"));
-        psy::impulse_at(actor, value, point);
-        put_u(id, STATE, key("impulsePart"), 0);
+        let owners = rt.now_owners();
+        if let Some(ref actor) = owners[impulse.trailing_zeros() as usize] {
+            let value = rt.dispatch.impulse;
+            let point = rt.dispatch.impulse_point;
+            physics
+                .apply(
+                    actor,
+                    BodyAction::ImpulseAt {
+                        impulse: value,
+                        point,
+                    },
+                )
+                .map_err(|_| RANGE)?;
+        }
+        rt.dispatch.impulse_part = 0;
     }
-    let parent = read(id, COLLECTION, key("support"));
-    if parent != 0 && !psy::body(parent).is_some_and(|x| x.flags & psy::ENABLED != 0) {
-        g.preflight(Flags::load(id, key("goal")), 0, false)?;
-        put_u(id, STATE, key("goalPins"), 0);
+
+    if let Some(ref parent) = rt.collection.support
+        && !physics.pose(parent).is_some_and(|x| x.enabled)
+    {
+        g.preflight(rt, Flags(rt.links.goal), 0, false)?;
+        rt.dispatch.goal_pins = 0;
     }
-    if read(id, STATE, key("restoring")) == 0 {
-        timeline::schedule(&g, tick);
+
+    if rt.dispatch.restoring == 0 {
+        timeline::schedule(rt, &g, tick);
     }
-    propose(&g, tick)?;
-    put_u(id, STATE, key("stateTick"), tick);
+    propose(rt, &g, tick)?;
+    rt.dispatch.state_tick = tick;
     Ok(())
 }
 
-#[inline(never)]
-pub fn after(id: u32, tick: u32) -> Result<(), u32> {
-    let g = Graph::load(id);
-    let owners = g.owners();
-    let mut log = events::Observations::new(id, tick, g.n);
-    let mut landed = read(id, STATE, key("landed"));
-    let mut asleep = read(id, STATE, key("sleep"));
-    let part: [u32; N] = rows(id, COLLECTION, key("part"));
-    let material: [u32; N] = rows(id, COLLECTION, key("material"));
-    let mut count = 0;
-    let mut dropped = 0;
-    let mut loads = contact::Impacts::new(&g);
-    let mut seen = 0;
-    let mut overflow = 0;
-    let table = contact::OwnerMap::new(&owners[..g.n]);
-    let mut contacts = [psy::Contact::default(); contact::PAGE];
+/// Post-physics step: observe sleep/wake transitions, rank contacts, emit CONTACT/LAND/ENTER
+/// events, and accumulate normal contact impulses onto incident structural bonds.
+pub fn after(
+    rt: &mut CollectionRuntime,
+    tick: u32,
+    physics: &Physics,
+    water_field: Option<&dyn WaterField>,
+    couple_ocean: bool,
+    min_impact_floor: f32,
+) -> Result<(), u32> {
+    rt.normalize();
+    let g = Graph::from_runtime(rt);
+    let owners = rt.now_owners();
+    let mut log = Observations::new(tick, g.n);
+    let mut landed = rt.dispatch.landed;
+    let mut asleep = rt.dispatch.sleep;
+    let mut submerged = rt.submerged;
+    let mut count = 0u32;
+    let mut dropped = 0u32;
+    let mut loads = contact::Impacts::new(rt, &g, min_impact_floor);
+    let mut seen = 0u32;
+    let mut overflow = 0u32;
+    let all_events = physics.events();
+    let splash_enabled = couple_ocean
+        && water_field.is_some()
+        && rt.debris.as_ref().is_some_and(|d| d.splash);
+    let seconds = tick as f32 / world::HZ as f32;
+
+    let mut actor_contacts: Vec<(&ContactEvent, bool)> = Vec::with_capacity(contact::PAGE);
+
     for i in 0..g.n {
-        if seen & 1 << i != 0 {
+        if seen & (1u32 << i) != 0 {
             continue;
         }
-        let actor = owners[i];
-        let members = same(&owners, actor);
+        let Some(ref actor) = owners[i] else {
+            return Err(MISSING);
+        };
+        let members = same_owner_bits(&owners, actor);
         seen |= members;
-        let body = psy::body(actor).ok_or(MISSING)?;
-        if body.flags & psy::ENABLED == 0 {
+
+        let body = physics.body(actor).ok_or(MISSING)?;
+        let pose = physics.pose(actor).ok_or(MISSING)?;
+        if !pose.enabled {
             return Err(CONFLICT);
         }
-        let dynamic = body.kind == psy::DYNAMIC;
-        let sleeping = body.flags & psy::SLEEPING != 0;
-        let event = Event {
-            part: part[i],
-            material: material[i],
-            point: body.translation,
+        let dynamic = body.kind == BodyKind::Dynamic;
+        let sleeping = pose.sleeping;
+        let part_i = g.part_ids[i];
+        let mat_i = rt.collection.material.get(i).copied().unwrap_or(0);
+        let base_event = Event {
+            part: part_i,
+            material: mat_i,
+            point: pose.translation,
             ..Default::default()
         };
+
         if dynamic && sleeping != (asleep & members != 0) {
             if sleeping {
-                asleep |= members
+                asleep |= members;
             } else {
-                asleep &= !members
+                asleep &= !members;
             }
-            log.push(Event {
-                kind: if sleeping {
-                    events::SLEEP
-                } else {
-                    events::WAKE
+            log.push(
+                &mut rt.history,
+                Event {
+                    kind: if sleeping { events::SLEEP } else { events::WAKE },
+                    ..base_event
                 },
-                ..event
-            });
+            );
         }
-        let n = psy::contacts(actor, 0, &mut contacts);
-        if n == contact::PAGE {
-            let mut extra = [psy::Contact::default(); 1];
-            overflow += (psy::contacts(actor, contact::PAGE, &mut extra) > 0) as u32;
-        }
-        if !dynamic {
-            // Supported neighbours do not compete with external impacts.
-            for c in &mut contacts[..n] {
-                let other = if c.a == actor { c.b } else { c.a };
-                if table.owner(&owners, other).is_some() {
-                    c.sensor = 1
+
+        // Optional Ocean WaterField splash entry detection for dynamic fragments.
+        if dynamic && splash_enabled {
+            if let Some(wf) = water_field {
+                let pt = Vec3::from(pose.translation);
+                let in_water = wf
+                    .sample(pt, seconds)
+                    .is_some_and(|s| pt.y <= s.height);
+                if in_water && (submerged & members == 0) {
+                    submerged |= members;
+                    log.push(
+                        &mut rt.history,
+                        Event {
+                            kind: events::ENTER,
+                            ..base_event
+                        },
+                    );
+                } else if !in_water && (submerged & members != 0) {
+                    submerged &= !members;
                 }
             }
         }
-        let (mut chosen, omitted) = contact::choose(&contacts[..n]);
+
+        actor_contacts.clear();
+        let mut total_for_actor = 0usize;
+        for c in all_events {
+            if c.a == *actor || c.b == *actor {
+                total_for_actor += 1;
+                if actor_contacts.len() < contact::PAGE {
+                    let other = if c.a == *actor { &c.b } else { &c.a };
+                    let sibling_ignore =
+                        !dynamic && contact::find_owner_part(&owners[..g.n], other).is_some();
+                    actor_contacts.push((c, sibling_ignore));
+                }
+            }
+        }
+        if total_for_actor > contact::PAGE {
+            overflow += 1;
+        }
+
+        let (mut chosen, omitted) = contact::choose(&actor_contacts);
         dropped += omitted;
         while chosen != 0 {
             let k = chosen.trailing_zeros() as usize;
             chosen &= chosen - 1;
-            let contact = &contacts[k];
-            let other = if contact.a == actor {
-                contact.b
+            let (contact_ev, _) = actor_contacts[k];
+            let other = if contact_ev.a == *actor {
+                contact_ev.b.as_str()
             } else {
-                contact.a
+                contact_ev.a.as_str()
             };
-            let sibling = table.owner(&owners, other);
-            // Adjacent supported leaves already touch at their structural
-            // boundary. A kinematic contact between them is not an impact.
+            let sibling = contact::find_owner_part(&owners[..g.n], other);
             if !dynamic && sibling.is_some() {
                 continue;
             }
             let first = sibling.is_none_or(|j| owners[j] == g.hold[j] || i < j);
             if first {
-                count += 1
+                count += 1;
             }
-            let begin = contact.phase == psy::BEGIN && first;
+            let begin = contact_ev.phase == ContactPhase::Begin && first;
             let landing = dynamic
                 && landed & members == 0
-                && contact.normal[1].abs() >= 0.55
-                && contact.point[1] <= body.translation[1]
-                && contact.impulse > 0.;
+                && contact_ev.normal[1].abs() >= 0.55
+                && contact_ev.point[1] <= pose.translation[1]
+                && contact_ev.impulse > 0.0;
             if !begin && !landing {
                 continue;
             }
-            let member = loads.member(&g, &owners, members, contact.point);
+            let member = loads.member(rt, &owners, members, contact_ev.point, physics);
             let hit = Event {
-                point: contact.point,
-                input: contact.impulse,
-                cause: other,
-                part: part[member],
-                material: material[member],
-                ..event
+                point: contact_ev.point,
+                input: contact_ev.impulse,
+                cause: entity_key(other),
+                part: g.part_ids[member],
+                material: rt.collection.material.get(member).copied().unwrap_or(0),
+                ..base_event
             };
             if begin {
-                log.push(Event {
-                    kind: events::CONTACT,
-                    ..hit
-                });
-                loads.add(&g, &owners, i, sibling, contact.point, contact.impulse);
+                log.push(
+                    &mut rt.history,
+                    Event {
+                        kind: events::CONTACT,
+                        ..hit
+                    },
+                );
+                loads.add(
+                    rt,
+                    &g,
+                    &owners,
+                    i,
+                    sibling,
+                    contact_ev.point,
+                    contact_ev.impulse,
+                    physics,
+                );
             }
             if landing {
-                log.push(Event {
-                    kind: events::LAND,
-                    ..hit
-                });
+                log.push(
+                    &mut rt.history,
+                    Event {
+                        kind: events::LAND,
+                        ..hit
+                    },
+                );
                 landed |= members;
             }
         }
     }
-    loads.finish(&g, tick);
-    let appended = log.save();
-    put_u(id, STATE, key("contactCount"), count);
-    put_u(id, STATE, key("truncated"), dropped);
-    put_u(id, STATE, key("extraContacts"), appended);
-    put_u(id, STATE, key("overflowBodies"), overflow);
-    put_u(id, STATE, key("landed"), landed);
-    put_u(id, STATE, key("sleep"), asleep);
+
+    loads.finish(rt, &g, tick);
+    let appended = log.finish(&mut rt.history, &mut rt.contact_tail);
+    rt.dispatch.contact_count = count;
+    rt.dispatch.truncated = dropped;
+    rt.dispatch.extra_contacts = appended;
+    rt.dispatch.overflow_bodies = overflow;
+    rt.dispatch.landed = landed;
+    rt.dispatch.sleep = asleep;
+    rt.submerged = submerged;
     Ok(())
 }

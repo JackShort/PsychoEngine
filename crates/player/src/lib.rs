@@ -7,7 +7,17 @@ pub use render::*;
 ///
 /// Safe to call multiple times; global plugin registries are idempotent by `PluginId`.
 pub fn register_plugins() {
+    pe_atmosphere::register_all();
     pe_ocean::register_all();
+    pe_vfx::register_all();
+    pe_animation::register_all();
+    pe_cloth::register_all();
+    pe_fluids::register_all();
+    pe_vegetation::register_all();
+    pe_audio::register_all();
+    pe_vehicles::register_all();
+    pe_destruction::register_all();
+    pe_crowds::register_all();
 }
 
 /// Register all statically compiled first-party plugins for the browser target.

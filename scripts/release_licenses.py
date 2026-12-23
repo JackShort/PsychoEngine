@@ -29,6 +29,16 @@ WORKSPACE_MANIFESTS = {
     "desktop": "crates/desktop/Cargo.toml",
     "pe-macros": "crates/pe-macros/Cargo.toml",
     "pe-ocean": "plugins/ocean/Cargo.toml",
+    "pe-atmosphere": "plugins/atmosphere/Cargo.toml",
+    "pe-vfx": "plugins/vfx/Cargo.toml",
+    "pe-cloth": "plugins/cloth/Cargo.toml",
+    "pe-fluids": "plugins/fluids/Cargo.toml",
+    "pe-vegetation": "plugins/vegetation/Cargo.toml",
+    "pe-audio": "plugins/audio/Cargo.toml",
+    "pe-animation": "plugins/character-animation/Cargo.toml",
+    "pe-vehicles": "plugins/vehicles/Cargo.toml",
+    "pe-destruction": "plugins/destruction/Cargo.toml",
+    "pe-crowds": "plugins/crowds/Cargo.toml",
 }
 WORKSPACE = set(WORKSPACE_MANIFESTS)
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"

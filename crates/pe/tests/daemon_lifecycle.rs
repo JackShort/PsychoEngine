@@ -198,9 +198,23 @@ fn assert_structured_fault(op: &str, err: &anyhow::Error) -> Value {
     v
 }
 
+fn register_all_plugins() {
+    pe_atmosphere::register_all();
+    pe_ocean::register_all();
+    pe_vfx::register_all();
+    pe_animation::register_all();
+    pe_cloth::register_all();
+    pe_fluids::register_all();
+    pe_vegetation::register_all();
+    pe_audio::register_all();
+    pe_vehicles::register_all();
+    pe_destruction::register_all();
+    pe_crowds::register_all();
+}
+
 #[test]
 fn daemon_survives_hostile_requests_and_recovers_after_kill() {
-    pe_ocean::register_all();
+    register_all_plugins();
     let trial = TrialDir::new("life");
     let actor = "life";
     let mut daemon = DaemonGuard::spawn(&trial, actor, "d1");

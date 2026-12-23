@@ -1,46 +1,119 @@
-//! Snapshot-only queries. Pagination cursors are ordinals in the current
-//! committed version, never raw memory offsets.
-use super::*;
-fn page(found: bool, k: u32, tick: u32, next: u32, more: bool) {
-    out("found", found as u32);
-    out("id", k);
-    out("tick", tick);
-    out("next", next);
-    out("more", more as u32)
+//! Read-only snapshot queries matching `api/extensions.d.ts` (13 queries).
+//!
+//! Pagination cursors are ordinals in the current committed version, never raw
+//! memory offsets.
+
+use crate::edit::{FIELDS, FLOW, PRECIP, arg_u32, arg_vec3};
+use crate::field::{
+    Reading, Vec3, at, bank, box_distance, flow, hash, id, id_at, key, local, scale, sub, weight,
+    xyz,
+};
+use crate::schema::{CAP, CLOUD, EVENT, REGION, SURFACE, U24, UNSUPPORTED_FIELD_V1_BITS};
+use crate::sim::AtmosphereState;
+use serde_json::{Map, Value, json};
+
+fn insert_page(
+    map: &mut Map<String, Value>,
+    found: bool,
+    item_id: u32,
+    tick: u32,
+    next: u32,
+    more: bool,
+) {
+    map.insert("found".into(), json!(found));
+    map.insert("id".into(), json!(item_id));
+    map.insert("tick".into(), json!(tick));
+    map.insert("next".into(), json!(next));
+    map.insert("more".into(), json!(more));
 }
-impl State {
-    fn sample(&self, batch: bool) {
-        out("tick", self.tick);
-        out("active", self.active);
+
+impl AtmosphereState {
+    pub fn query_json(&self, method: &str, args: &Value) -> world::Result<Value> {
+        match method {
+            "attachment" => Ok(self.attachment_query(args)),
+            "sample" => Ok(self.sample_query(args, false)),
+            "sampleBatch" => Ok(self.sample_query(args, true)),
+            "status" => Ok(self.status_query()),
+            "budget" => Ok(self.budget_query()),
+            "field" => Ok(self.field_query(args)),
+            "events" => Ok(self.events_query(args)),
+            "branch" => Ok(self.branch_query(args)),
+            "inspect" => Ok(self.inspect_query(REGION, false, args)),
+            "profile" => Ok(self.inspect_query(REGION, true, args)),
+            "cloud" => Ok(self.inspect_query(CLOUD, false, args)),
+            "surface" => Ok(self.inspect_query(SURFACE, false, args)),
+            "contribution" => Ok(self.contribution_query(args)),
+            _ => Err(format!("unknown plugin query atmosphere.{method}")),
+        }
+    }
+
+    fn sample_query(&self, args: &Value, batch: bool) -> Value {
+        let mut map = Map::new();
+        map.insert("tick".into(), json!(self.tick));
+        map.insert("active".into(), json!(self.active));
         let mut v = [Reading::default(); 4];
         if batch {
-            let x: [Vec3; 4] = arg("points");
-            let n = uint("size");
-            for j in 0..n as usize {
-                v[j] = self.evaluate(x[j], false)
+            let mut pts = [[0.0f32; 3]; 4];
+            if let Some(arr) = args.get("points").and_then(Value::as_array) {
+                for (j, item) in arr.iter().take(4).enumerate() {
+                    if let Some(p) = item.as_array()
+                        && p.len() >= 3
+                    {
+                        pts[j] = [
+                            p[0].as_f64().unwrap_or(0.0) as f32,
+                            p[1].as_f64().unwrap_or(0.0) as f32,
+                            p[2].as_f64().unwrap_or(0.0) as f32,
+                        ];
+                    }
+                }
             }
-            out("size", n);
+            let n = arg_u32(args, "size", 0).min(4);
+            for j in 0..n as usize {
+                v[j] = self.evaluate(pts[j], false);
+            }
+            map.insert("size".into(), json!(n));
         } else {
-            v[0] = self.evaluate(vec3("point"), false);
-            out("scriptWind", self.baseline()[0]);
-            out("version", self.revision);
-            out("seed", self.seed());
-            out("unsupported", UNSUPPORTED);
+            let pt = arg_vec3(args, "point", [0.0; 3]);
+            v[0] = self.evaluate(pt, false);
+            map.insert("scriptWind".into(), json!(self.baseline()[0]));
+            map.insert("version".into(), json!(self.revision));
+            map.insert("seed".into(), json!(self.seed()));
+            map.insert("unsupported".into(), json!(UNSUPPORTED_FIELD_V1_BITS));
         }
+
         macro_rules! item {
-            ($name:literal,$member:ident) => {
+            ($name:literal, $member:ident) => {
                 if batch {
-                    out($name, core::array::from_fn::<_, 4, _>(|j| v[j].$member))
+                    map.insert(
+                        $name.into(),
+                        json!([v[0].$member, v[1].$member, v[2].$member, v[3].$member]),
+                    );
                 } else {
-                    out($name, v[0].$member)
+                    map.insert($name.into(), json!(v[0].$member));
+                }
+            };
+            (bool $name:literal, $member:ident) => {
+                if batch {
+                    map.insert(
+                        $name.into(),
+                        json!([
+                            v[0].$member != 0,
+                            v[1].$member != 0,
+                            v[2].$member != 0,
+                            v[3].$member != 0
+                        ]),
+                    );
+                } else {
+                    map.insert($name.into(), json!(v[0].$member != 0));
                 }
             };
         }
+
         item!("mean", mean);
         item!("gust", gust);
         item!("flow", flow);
         item!("wind", wind);
-        item!("windAvailable", vector);
+        item!(bool "windAvailable", vector);
         item!("rain", rain);
         item!("snow", snow);
         item!("hail", hail);
@@ -54,79 +127,107 @@ impl State {
         item!("wetness", wet);
         item!("standing", standing);
         item!("snowCover", cover);
-        item!("surfaceAvailable", surface);
-        item!("sheltered", sheltered);
+        item!(bool "surfaceAvailable", surface);
+        item!(bool "sheltered", sheltered);
         item!("clipped", clipped);
+
+        Value::Object(map)
     }
-    fn status(&self) {
+
+    pub fn status_query(&self) -> Value {
         let n = self.resolution;
         let span = xyz(self.p[1]);
-        let spacing: Vec3 = core::array::from_fn(|a| {
+        let spacing: Vec3 = std::array::from_fn(|a| {
             if n[a] <= 1 {
-                0.
+                0.0
             } else {
                 span[a] / (n[a] - 1) as f32
             }
         });
-        out("tick", self.tick);
-        out("active", self.active);
-        out("published", self.published * self.active);
-        out("regions", self.n[0].saturating_sub(1));
-        out("clouds", self.n[1]);
-        out("surfaces", self.n[2]);
-        out("events", self.n[3]);
-        out("cells", self.cells());
-        out("seed", self.seed());
-        out("version", self.revision);
-        out("mask", self.mask * self.active);
-        out("effects", self.p[3][0] as u32);
-        out("layers", self.p[3][3] as u32);
-        out("rebuilds", self.rebuilds);
-        out("windAxis", self.axis);
-        out("flashGain", self.p[3][1]);
-        out("resolution", n.map(|i| i as f32));
-        out("requested", self.requested.map(|i| i as f32));
-        out("center", xyz(self.p[0]));
-        out("span", span);
-        out("spacing", spacing);
-        out("fade", self.p[5][3]);
-        out("clipped", self.clipped * self.active);
-        out("script", self.baseline());
-        out("unsupported", UNSUPPORTED);
-        out("owner", key("atmosphere"));
+        let active_u = u32::from(self.active);
+        json!({
+            "tick": self.tick,
+            "active": self.active,
+            "published": self.published * active_u,
+            "regions": self.n[0].saturating_sub(1),
+            "clouds": self.n[1],
+            "surfaces": self.n[2],
+            "events": self.n[3],
+            "cells": self.cells(),
+            "seed": self.seed(),
+            "version": self.revision,
+            "mask": self.mask * active_u,
+            "effects": self.p[3][0] as u32,
+            "layers": self.p[3][3] as u32,
+            "rebuilds": self.rebuilds,
+            "windAxis": self.axis,
+            "flashGain": self.p[3][1],
+            "resolution": n.map(|i| i as f32),
+            "requested": self.requested.map(|i| i as f32),
+            "center": xyz(self.p[0]),
+            "span": span,
+            "spacing": spacing,
+            "fade": self.p[5][3],
+            "clipped": self.clipped * active_u,
+            "script": self.baseline(),
+            "unsupported": UNSUPPORTED_FIELD_V1_BITS,
+            "owner": key("atmosphere"),
+        })
     }
-    fn budget(&self) {
-        out("tick", self.tick);
-        out("steps", self.steps);
-        out("cells", self.cells());
-        out("updates", self.updates);
-        out("work", self.work);
-        out("hostCalls", self.calls);
-        out("climateBytes", 48 * self.active + 32 * self.cells());
-        out("stormBytes", 4096 * self.active);
-        out("travelBytes", self.travel_len * 16);
-        out("lightBytes", self.light_count * 64);
-        out("rebuilds", self.rebuilds);
-        out("rendererCostAvailable", 0u32);
-        out("limited", (self.resolution != self.requested) as u32);
-        out(
-            "activeTransitions",
-            self.transitions.iter().filter(|t| t.field != 0).count() as u32,
-        );
+
+    pub fn budget_query(&self) -> Value {
+        let active_u = u32::from(self.active);
+        json!({
+            "tick": self.tick,
+            "steps": self.steps,
+            "cells": self.cells(),
+            "updates": self.updates,
+            "work": self.work,
+            "hostCalls": self.calls,
+            "climateBytes": 48 * active_u + 32 * self.cells(),
+            "stormBytes": 4096 * active_u,
+            "travelBytes": self.travel_len * 16,
+            "lightBytes": self.light_count * 64,
+            "rebuilds": self.rebuilds,
+            "rendererCostAvailable": false,
+            "limited": self.resolution != self.requested,
+            "activeTransitions": self.transitions.iter().filter(|t| t.field != 0).count() as u32,
+        })
     }
-    fn inspect(&self, g: usize, profile: bool) {
-        let k = uint("id");
+
+    fn field_query(&self, args: &Value) -> Value {
+        let pt = arg_vec3(args, "point", [0.0; 3]);
+        let r = self.sample_grid_field(pt);
+        json!({
+            "tick": r.tick,
+            "weight": r.weight,
+            "inside": r.inside,
+            "mask": r.mask,
+            "clipped": r.clipped,
+            "density": r.lanes[0],
+            "extinction": r.lanes[1],
+            "wind": r.lanes[2],
+            "clouds": r.lanes[3],
+            "rain": r.lanes[4],
+            "snow": r.lanes[5],
+            "direct": r.lanes[6],
+            "ambient": r.lanes[7],
+        })
+    }
+
+    fn inspect_query(&self, g: usize, profile: bool, args: &Value) -> Value {
+        let k = arg_u32(args, "id", 0);
         let i = if k == 0 {
-            uint("cursor") as usize
+            arg_u32(args, "cursor", 0) as usize
         } else {
             self.find(g, k).unwrap_or(CAP + 1)
         };
         let found = i < self.n[g] as usize;
-        let mut empty = [[0.; 4]; 13];
+        let mut empty = [[0.0; 4]; 13];
         if g == REGION {
-            empty[3][3] = 1.
+            empty[3][3] = 1.0;
         } else if g == SURFACE {
-            empty[2][3] = 1.
+            empty[2][3] = 1.0;
         }
         let r = if found {
             &self.p[at(g, i)..]
@@ -134,7 +235,9 @@ impl State {
             &empty[..]
         };
         let next = if found { i as u32 + 1 } else { self.n[g] };
-        page(
+        let mut map = Map::new();
+        insert_page(
+            &mut map,
             found,
             r[0][id_at(g)] as u32,
             self.tick,
@@ -142,35 +245,38 @@ impl State {
             next < self.n[g],
         );
         if profile {
-            out("authored", r[12][3] as u32);
+            map.insert("authored".into(), json!(r[12][3] != 0.0));
+            let src = if found && r[12][3] == 0.0 {
+                &self.p[12..]
+            } else {
+                r
+            };
             for d in PRECIP {
-                d.inspect(if found && r[12][3] == 0. {
-                    &self.p[12..]
-                } else {
-                    r
-                })
+                d.inspect_to_map(src, &mut map);
             }
         } else {
             for d in FIELDS[g] {
-                d.inspect(r)
+                d.inspect_to_map(r, &mut map);
             }
             if g == REGION {
-                out("mask", r[0][2] as u32);
-                out("seed", r[2][3] as u32);
+                map.insert("mask".into(), json!(r[0][2] as u32));
+                map.insert("seed".into(), json!(r[2][3] as u32));
                 for d in FLOW {
-                    d.inspect(r)
+                    d.inspect_to_map(r, &mut map);
                 }
             }
             if g == CLOUD {
-                out("featureSeed", r[0][2] as u32);
-                out("rebuilds", r[5][2] as u32)
+                map.insert("featureSeed".into(), json!(r[0][2] as u32));
+                map.insert("rebuilds".into(), json!(r[5][2] as u32));
             }
         }
+        Value::Object(map)
     }
-    fn events(&self) {
-        let start = uint("from");
-        let end = uint("to");
-        let cursor = uint("cursor") as usize;
+
+    fn events_query(&self, args: &Value) -> Value {
+        let start = arg_u32(args, "from", 0);
+        let end = arg_u32(args, "to", U24);
+        let cursor = arg_u32(args, "cursor", 0) as usize;
         let matches = |&j: &usize| {
             let t = self.p[at(EVENT, j) + 1][0] as u32;
             t >= start && t <= end
@@ -178,66 +284,75 @@ impl State {
         let mut all = (cursor..self.n[EVENT] as usize).filter(matches);
         let found = all.next();
         let more = all.next().is_some();
-        let empty = [[0.; 4]; 5];
+        let empty = [[0.0; 4]; 5];
         let r = if let Some(i) = found {
             &self.p[at(EVENT, i)..]
         } else {
             &empty[..]
         };
-        page(
+        let mut map = Map::new();
+        insert_page(
+            &mut map,
             found.is_some(),
             r[0][3] as u32,
             r[1][0] as u32,
             found.map_or(self.n[EVENT], |i| i as u32 + 1),
             more,
         );
-        out("point", xyz(r[0]));
-        out("seed", r[1][1] as u32);
-        out("height", r[1][2]);
-        out("flash", r[1][3]);
-        out("intensity", r[2][0]);
-        out("attack", r[2][1] as u32);
-        out("decay", r[2][2] as u32);
-        out("thunderTick", r[2][3] as u32);
-        out("branchId", r[3][0] as u32);
-        out("flashId", r[3][1] as u32);
-        out("soundId", r[3][2] as u32);
-        out("cue", r[3][3] as u32);
-        out("lightLumens", r[4][1]);
-        out("lightRadius", r[4][2]);
-        out("emittedLumens", r[4][3]);
+        map.insert("point".into(), json!(xyz(r[0])));
+        map.insert("seed".into(), json!(r[1][1] as u32));
+        map.insert("height".into(), json!(r[1][2]));
+        map.insert("flash".into(), json!(r[1][3]));
+        map.insert("intensity".into(), json!(r[2][0]));
+        map.insert("attack".into(), json!(r[2][1] as u32));
+        map.insert("decay".into(), json!(r[2][2] as u32));
+        map.insert("thunderTick".into(), json!(r[2][3] as u32));
+        map.insert("branchId".into(), json!(r[3][0] as u32));
+        map.insert("flashId".into(), json!(r[3][1] as u32));
+        map.insert("soundId".into(), json!(r[3][2] as u32));
+        map.insert("cue".into(), json!(r[3][3] as u32));
+        map.insert("lightLumens".into(), json!(r[4][1]));
+        map.insert("lightRadius".into(), json!(r[4][2]));
+        map.insert("emittedLumens".into(), json!(r[4][3]));
+        Value::Object(map)
     }
-    fn branch(&self) {
-        let k = uint("id");
+
+    fn branch_query(&self, args: &Value) -> Value {
+        let k = arg_u32(args, "id", 0);
+        let idx = arg_u32(args, "index", 0);
         let found = self.find(EVENT, k);
-        let mut seed = 0;
-        let mut branch = 0;
-        let mut tick = 0;
+        let mut seed = 0u32;
+        let mut branch = 0u32;
+        let mut tick = 0u32;
         if let Some(i) = found {
             let b = at(EVENT, i);
             seed = self.p[b + 4][0] as u32;
             tick = self.p[b + 1][0] as u32;
-            branch = (hash(seed ^ uint("index")) & U24).max(1);
+            branch = (hash(seed ^ idx) & U24).max(1);
         }
-        out("found", found.is_some() as u32);
-        out("id", k);
-        out("tick", tick);
-        out("seed", seed);
-        out("branchId", branch);
+        json!({
+            "found": found.is_some(),
+            "id": k,
+            "tick": tick,
+            "seed": seed,
+            "branchId": branch,
+        })
     }
-    fn contribution(&self) {
-        let x = vec3("point");
-        let cursor = uint("cursor") as usize;
-        let g = uint("kind") as usize - 1;
+
+    fn contribution_query(&self, args: &Value) -> Value {
+        let x = arg_vec3(args, "point", [0.0; 3]);
+        let cursor = arg_u32(args, "cursor", 0) as usize;
+        let kind = arg_u32(args, "kind", 1).clamp(1, 3);
+        let g = (kind - 1) as usize;
         let mut found = None;
         let mut more = false;
-        let mut t = 0.;
-        let mut cloud = 0.;
-        let mut shadow = 0.;
-        if self.active != 0 {
+        let mut t = 0.0;
+        let mut cloud = 0.0;
+        let mut shadow = 0.0;
+        if self.active {
             for j in cursor..self.n[g] as usize {
                 let b = at(g, j);
-                let mut density = (0., 0.);
+                let mut density = (0.0, 0.0);
                 let influence = match g {
                     REGION => weight(&self.p, b, x),
                     CLOUD => {
@@ -245,21 +360,21 @@ impl State {
                             continue;
                         }
                         density = bank(&self.p, b, x, self.p[3][2]);
-                        if density.0 <= 0. && density.1 <= 0. {
+                        if density.0 <= 0.0 && density.1 <= 0.0 {
                             continue;
                         }
-                        1.
+                        1.0
                     }
                     _ => {
                         let r = &self.p[b..];
                         let p = local(sub(x, xyz(r[0])), r[2]);
-                        if box_distance(p, xyz(r[1])) < 0. {
+                        if box_distance(p, xyz(r[1])) < 0.0 {
                             continue;
                         }
-                        1.
+                        1.0
                     }
                 };
-                if influence == 0. {
+                if influence == 0.0 {
                     continue;
                 }
                 if found.is_some() {
@@ -271,11 +386,11 @@ impl State {
                 found = Some(j);
             }
         }
-        let empty = [[0.; 4]; 13];
+        let empty = [[0.0; 4]; 13];
         let mut r = &empty[..];
         let mut surface = &empty[..];
-        let mut velocity = [0.; 3];
-        let mut seed = 0;
+        let mut velocity = [0.0; 3];
+        let mut seed = 0u32;
         if let Some(j) = found {
             let b = at(g, j);
             if g == REGION {
@@ -283,65 +398,36 @@ impl State {
                 velocity = scale(flow(&self.p, b, x), t);
                 seed = r[2][3] as u32;
             } else if g == CLOUD {
-                seed = self.p[b][2] as u32
+                seed = self.p[b][2] as u32;
             } else {
-                surface = &self.p[b..]
+                surface = &self.p[b..];
             }
         }
-        page(
+        let mut map = Map::new();
+        insert_page(
+            &mut map,
             found.is_some(),
             found.map_or(0, |j| id(&self.p, g, j)),
             self.tick,
             found.map_or(self.n[g], |i| i as u32 + 1),
             more,
         );
-        out("kind", g as u32 + 1);
-        out("weight", t);
-        out("mask", r[0][2] as u32);
-        out("priority", r[0][3] as i32);
-        out("flow", velocity);
-        out("mean", xyz(r[4]));
-        out("seed", seed);
-        out("rain", r[8][0]);
-        out("snow", r[8][1]);
-        out("hail", r[8][2]);
-        out("cloud", cloud);
-        out("shadow", shadow);
-        out("sheltered", surface[1][3] as u32);
-        out("wetness", surface[3][0]);
-        out("standing", surface[3][1]);
-        out("snowCover", surface[3][2]);
-    }
-    pub fn query(&self, token: u32) -> bool {
-        if token == key("attachment") {
-            self.attachment()
-        } else if token == key("sample") {
-            self.sample(false)
-        } else if token == key("sampleBatch") {
-            self.sample(true)
-        } else if token == key("status") {
-            self.status()
-        } else if token == key("budget") {
-            self.budget()
-        } else if token == key("field") {
-            self.field(vec3("point"))
-        } else if token == key("events") {
-            self.events()
-        } else if token == key("branch") {
-            self.branch()
-        } else if token == key("inspect") {
-            self.inspect(REGION, false)
-        } else if token == key("profile") {
-            self.inspect(REGION, true)
-        } else if token == key("cloud") {
-            self.inspect(CLOUD, false)
-        } else if token == key("surface") {
-            self.inspect(SURFACE, false)
-        } else if token == key("contribution") {
-            self.contribution()
-        } else {
-            return false;
-        }
-        true
+        map.insert("kind".into(), json!(kind));
+        map.insert("weight".into(), json!(t));
+        map.insert("mask".into(), json!(r[0][2] as u32));
+        map.insert("priority".into(), json!(r[0][3] as i32));
+        map.insert("flow".into(), json!(velocity));
+        map.insert("mean".into(), json!(xyz(r[4])));
+        map.insert("seed".into(), json!(seed));
+        map.insert("rain".into(), json!(r[8][0]));
+        map.insert("snow".into(), json!(r[8][1]));
+        map.insert("hail".into(), json!(r[8][2]));
+        map.insert("cloud".into(), json!(cloud));
+        map.insert("shadow".into(), json!(shadow));
+        map.insert("sheltered".into(), json!(surface[1][3] != 0.0));
+        map.insert("wetness".into(), json!(surface[3][0]));
+        map.insert("standing".into(), json!(surface[3][1]));
+        map.insert("snowCover".into(), json!(surface[3][2]));
+        Value::Object(map)
     }
 }

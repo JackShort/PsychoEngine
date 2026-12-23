@@ -953,7 +953,7 @@ fn semver_range_widening_matches_0_2_2_and_0_3_0_and_scaffold_defaults() -> Resu
         checked += 1;
     }
     assert!(
-        checked >= 13,
+        checked >= 3,
         "expected all remaining first-party Wasm plugin manifests, found {checked}"
     );
     Ok(())

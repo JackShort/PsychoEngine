@@ -1,51 +1,50 @@
-//! Integrate three overlapping 45-tick precipitation cohorts in the fixed
-//! simulation. No renderer state crosses frames. Each region owns 16 rows:
-//! metadata, then 3 x (rain/snow/hail displacement, origin, planar flow).
-//! Stable IDs survive priority edits, insertions and deletion of other rows.
-use super::*;
-const CHANNEL: u32 = key("travel");
-const STRIDE: usize = 16;
-const LIFE: u32 = 45;
-pub const COUNT: usize = (CAP + 1) * STRIDE;
-const DT: f32 = 1. / 60.;
+//! Integrate three overlapping 45-tick precipitation cohorts in the fixed simulation.
+//!
+//! No renderer state crosses frames. Each region owns 16 `vec4f` rows: metadata,
+//! then 3 x (rain/snow/hail displacement, origin, planar flow). Stable IDs survive
+//! priority edits, insertions, and deletion of other rows.
+
+use crate::field::{Row, add, at, blend, dot, gust, length, local, row, scale, smooth, xyz};
+use crate::schema::{REGION, TRAVEL_LIFE, TRAVEL_ROWS, TRAVEL_STRIDE, U24};
+use crate::sim::AtmosphereState;
+use std::f32::consts::TAU;
+
+pub const COUNT: usize = TRAVEL_ROWS;
+const STRIDE: usize = TRAVEL_STRIDE;
+const LIFE: u32 = TRAVEL_LIFE;
+const DT: f32 = 1.0 / 60.0;
 
 fn accumulate(prev: Row, velocity: Row, age: u32, known: bool) -> Row {
     if age == 0 {
-        return [0.; 4];
+        return [0.0; 4];
     }
     if !known {
         return velocity.map(|v| v * (age as f32 * DT));
     }
-    core::array::from_fn(|i| prev[i] + velocity[i] * DT)
+    std::array::from_fn(|i| prev[i] + velocity[i] * DT)
 }
 
-// Integrate a cyclic phase in turns. The supported radius and velocity
-// envelope bounds a single increment even on the smallest authored vortex.
+/// Integrate a cyclic phase in turns `[0, 1)`.
 fn turns(previous: f32, rate: f32) -> f32 {
     let x = previous + rate * DT;
-    let fraction = x - (x as i32) as f32;
-    if fraction < 0. {
-        fraction + 1.
-    } else {
-        fraction
-    }
+    let f = x - libm::floorf(x);
+    if f < 0.0 { f + 1.0 } else { f }
 }
 
-impl State {
+impl AtmosphereState {
     pub fn update_travel(&mut self, t: u32) {
-        if self.active == 0 || self.p[3][0] as u32 & 18 == 0 {
-            if self.travel_len != 0 || self.dirty != 0 {
-                psy::publish_bytes(CHANNEL, &[]);
-                self.calls += 1;
+        if !self.active || (self.p[3][0] as u32 & 18) == 0 {
+            if self.travel_len != 0 {
+                self.travel.fill([0.0; 4]);
+                self.travel_len = 0;
             }
-            self.travel_len = 0;
             return;
         }
         let old = self.travel;
         let p = &self.p;
         let g = at(REGION, 0);
         let len = self.n[REGION] as usize;
-        let global_seed = if p[g][2] as u32 & 1536 != 0 {
+        let global_seed = if (p[g][2] as u32 & 1536) != 0 {
             p[g + 2][3]
         } else {
             self.seed() as f32
@@ -53,16 +52,16 @@ impl State {
         for j in 0..len {
             let b = at(REGION, j);
             let h = j * STRIDE;
-            let id = p[b][0];
+            let region_id = p[b][0];
             let prior = (0..self.travel_len as usize)
                 .step_by(STRIDE)
-                .find(|&x| old[x][0] == id);
+                .find(|&x| old[x][0] == region_id);
             let start = prior.unwrap_or(0);
             let known = prior.is_some();
             let m = p[b][2] as u32;
-            let chosen = |mask| if m & mask != 0 { b } else { g };
+            let chosen = |mask: u32| if (m & mask) != 0 { b } else { g };
             let center = if j == 0 { xyz(p[0]) } else { xyz(p[b + 1]) };
-            let seed = if m & 1536 != 0 {
+            let seed = if (m & 1536) != 0 {
                 p[b + 2][3]
             } else {
                 global_seed
@@ -83,18 +82,15 @@ impl State {
             let speed = p[q + 11];
             let response = p[q + 12];
             let flow = p[b + 6];
-            // Reserve unused lanes of the flow integrals for a continuous
-            // cosmetic tracer. Six bands cover differential rotation while
-            // the radial coordinate and particle seeds remain continuous.
-            let tracer = self.p[3][0] as u32 & 16 != 0 && j != 0;
-            let previous = if known { old[start] } else { [0.; 4] };
-            let mut meta = [id, (t % LIFE) as f32, 0., 0.];
+            let tracer = (self.p[3][0] as u32 & 16) != 0 && j != 0;
+            let previous = if known { old[start] } else { [0.0; 4] };
+            let mut meta = [region_id, (t % LIFE) as f32, 0.0, 0.0];
             if tracer {
-                let speed = length([flow[1], flow[2], 0.]);
+                let spd = length([flow[1], flow[2], 0.0]);
                 let axis = local(xyz(p[b + 7]), p[b + 3]);
                 let span = dot(axis.map(f32::abs), xyz(p[b + 2])).max(0.1);
-                meta[2] = turns(previous[2], speed * 0.27 / span);
-                let ratio = flow[1] / speed.max(0.02);
+                meta[2] = turns(previous[2], spd * 0.27 / span);
+                let ratio = flow[1] / spd.max(0.02);
                 meta[3] = if known {
                     blend(previous[3], ratio, 0.125)
                 } else {
@@ -122,26 +118,27 @@ impl State {
                     xyz(old[src + 3])
                 };
                 self.travel[dst + 3] = row(origin, generation as f32);
-                let mut integral = accumulate(old[src + 4], [flow[1], flow[2], 0., 0.], age, known);
+                let mut integral =
+                    accumulate(old[src + 4], [flow[1], flow[2], 0.0, 0.0], age, known);
                 for side in 0..2 {
                     integral[2 + side] = if tracer {
                         let band = 2 * c + side;
-                        let u = 0.07 + 0.67 * ((band as f32 + 0.5) / 6.);
-                        let taper = (1. - smooth(u)) / (1. + p[b + 7][3] * u);
-                        let rate =
-                            flow[2] * taper / ((flow[3] * u).max(0.02) * core::f32::consts::TAU);
-                        let before = if known { old[src + 4][2 + side] } else { 0. };
+                        let u = 0.07 + 0.67 * ((band as f32 + 0.5) / 6.0);
+                        let taper = (1.0 - smooth(u)) / (1.0 + p[b + 7][3] * u);
+                        let rate = flow[2] * taper / ((flow[3] * u).max(0.02) * TAU);
+                        let before = if known { old[src + 4][2 + side] } else { 0.0 };
                         turns(before, rate)
                     } else {
-                        0.
+                        0.0
                     };
                 }
                 self.travel[dst + 4] = integral;
             }
         }
         let count = len * STRIDE;
+        if count < TRAVEL_ROWS {
+            self.travel[count..].fill([0.0; 4]);
+        }
         self.travel_len = count as u32;
-        psy::publish(CHANNEL, &self.travel[..count]);
-        self.calls += 1;
     }
 }

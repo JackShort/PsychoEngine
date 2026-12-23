@@ -1,6 +1,12 @@
-// The grid has two independent leaves. Each has its own copy of the seam
-// nodes and no triangles, bending stencils or shear links span a torn row.
-use crate::{Config, math::*};
+//! Procedural 7×8 split-leaf cloth grid topology.
+//!
+//! Each grid has two independent leaves sharing a breakable central seam.
+//! Each leaf owns its own copy of the seam nodes so no triangles, bending
+//! stencils, or shear links ever span a torn seam row.
+
+use crate::schema::PanelFabric;
+use glam::Vec3;
+
 pub const SIZE: usize = 6;
 pub const HALF: usize = SIZE / 2;
 pub const LEAF: usize = HALF + 1;
@@ -10,8 +16,10 @@ pub const N: usize = ROWS * STRIDE;
 pub const CELLS: usize = SIZE * SIZE;
 pub const EDGES: usize = SIZE * (ROWS + STRIDE) + 2 * CELLS;
 pub const CURVES: usize = (SIZE - 2) * ROWS + (SIZE - 1) * STRIDE;
-#[derive(Clone, Copy)]
+
+#[derive(Clone, Copy, Debug)]
 pub struct Link(pub usize, pub usize, pub usize);
+
 pub static LINKS: [Link; EDGES] = links();
 pub static TRIPLES: [Link; CURVES] = triples();
 
@@ -39,6 +47,7 @@ const fn links() -> [Link; EDGES] {
     assert!(k == EDGES);
     out
 }
+
 const fn triples() -> [Link; CURVES] {
     let mut out = [Link(0, 0, 0); CURVES];
     let mut i = 0;
@@ -57,6 +66,7 @@ const fn triples() -> [Link; CURVES] {
     assert!(k == CURVES);
     out
 }
+
 pub fn fixed(mask: u32, i: usize) -> bool {
     let x = i % STRIDE;
     let y = i / STRIDE;
@@ -85,26 +95,29 @@ pub fn fixed(mask: u32, i: usize) -> bool {
     });
     mask & flags != 0
 }
+
 pub fn node(column: usize, row: usize, right: bool) -> usize {
     row * STRIDE + column + usize::from(column > HALF || (column == HALF && right))
 }
-pub fn shape(c: &Config, i: usize) -> V {
+
+pub fn shape(c: &PanelFabric, i: usize) -> Vec3 {
     let x = i % STRIDE;
     let col = x - usize::from(x >= LEAF);
-    let u = col as f32 / HALF as f32 - 1.;
+    let u = col as f32 / HALF as f32 - 1.0;
     let v = (i / STRIDE) as f32 / SIZE as f32;
     let width = c.width + (c.hem - c.width) * v;
     let pleat = (if col == 0 || col == SIZE {
-        0.
+        0.0
     } else if col % 2 == 0 {
-        -1.
+        -1.0
     } else {
-        1.
+        1.0
     }) * c.pleat;
-    let z = c.trail * v * v - c.wrap * u * u + c.camber * (1. - u * u) + pleat;
-    V(u * width * 0.5, -c.height * v, z)
+    let z = c.trail * v * v - c.wrap * u * u + c.camber * (1.0 - u * u) + pleat;
+    Vec3::new(u * width * 0.5, -c.height * v, z)
 }
-pub fn mass(c: &Config, i: usize) -> f32 {
+
+pub fn mass(c: &PanelFabric, i: usize) -> f32 {
     // Integrate a quarter cell's mass onto each adjacent node. The twin
     // seam particles each carry only their own half of a joined edge.
     let row = i / STRIDE;
@@ -112,7 +125,7 @@ pub fn mass(c: &Config, i: usize) -> f32 {
     let v = row as f32 / SIZE as f32;
     let dx = (c.width + (c.hem - c.width) * v) / SIZE as f32;
     let dy = c.height / SIZE as f32;
-    let wr = if row == 0 || row == SIZE { 0.5 } else { 1. };
-    let wc = if col == 0 || col == HALF { 0.5 } else { 1. };
+    let wr = if row == 0 || row == SIZE { 0.5 } else { 1.0 };
+    let wc = if col == 0 || col == HALF { 0.5 } else { 1.0 };
     c.density * dx * dy * wr * wc
 }

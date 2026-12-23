@@ -1,0 +1,845 @@
+use crate::cook::{self, Files};
+use crate::engine;
+use crate::modules::{compiler, runtime as ir};
+use crate::plan::SLOTS;
+use crate::schema::{
+    self, VfxBudgets, VfxConfig, VfxInstanceSpec, VfxSourceComponent,
+};
+use crate::sim::VfxState;
+use crate::VfxPlugin;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use world::levels::Carry;
+use world::plugin::services::PluginLight;
+use world::plugin::{InitCtx, PluginRegistry, QueryCtx, SimPlugin, TickCtx};
+use world::{Landform, Physics, PhysicsConfig, Project, Stage, Terrain, Water};
+
+fn empty_project() -> Project {
+    let mut proj = world::fixtures::example();
+    proj.game.terrain = Some(Terrain {
+        form: Landform::Void,
+        water: Water::Dry,
+        ..Default::default()
+    });
+    proj.scene.entities.clear();
+    proj
+}
+
+fn blank_entity(id: &str) -> world::Entity {
+    let mut e = world::fixtures::example().scene.entities.into_iter().next().unwrap();
+    e.id = id.into();
+    e.components.plugin_data.clear();
+    e.components.extensions.clear();
+    e
+}
+
+fn project_with_vfx(cfg: VfxConfig) -> Project {
+    let mut proj = empty_project();
+    proj.game
+        .plugin_configs
+        .insert("vfx".into(), serde_json::to_value(cfg).unwrap());
+    proj
+}
+
+fn native_light_effect_doc() -> Value {
+    json!({
+        "schema": 1,
+        "id": "torch_lights",
+        "seed": 42,
+        "emitters": [{
+            "id": "lanterns",
+            "capacity": 32,
+            "spawn": {
+                "rate": 0,
+                "bursts": [{"time": 0.0, "count": 4}]
+            },
+            "shape": {"type": "point", "at": [0.0, 1.5, 0.0]},
+            "init": {
+                "life": 2.0,
+                "width": 0.3,
+                "velocity": [0.5, 0.2, 0.0],
+                "tint": [1.0, 0.65, 0.25, 0.8]
+            },
+            "render": [{
+                "type": "light",
+                "transport": "native",
+                "lumens": 1500.0,
+                "radius": 6.0,
+                "priority": 25,
+                "scattering": 0.3
+            }]
+        }]
+    })
+}
+
+// ============================================================================
+// 1. Pure-Rust SHA-256 Determinism & Parity
+// ============================================================================
+
+#[test]
+fn sha256_matches_fips_180_4_vectors() {
+    assert_eq!(
+        crate::sha256::hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        crate::sha256::hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(
+        crate::sha256::hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+}
+
+#[cfg(feature = "author")]
+#[test]
+fn sha256_matches_sha2_crate_across_lengths() {
+    use sha2::{Digest, Sha256};
+    for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 120, 128, 513] {
+        let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let expected = format!("{:x}", Sha256::digest(&data));
+        assert_eq!(crate::sha256::hex(&data), expected, "mismatch at len {len}");
+    }
+}
+
+// ============================================================================
+// 2. Module Compiler, VIR1 Runtime, and Generated WGSL Validation
+// ============================================================================
+
+#[test]
+fn module_compiler_vir1_runtime_and_wgsl_validation() {
+    let def = json!({
+        "version": 1,
+        "id": "swirl_cool",
+        "stage": "particleUpdate",
+        "attributes": {
+            "heat": {"type": "number", "slot": 0, "initial": 1.0, "min": 0.0, "max": 2.0}
+        },
+        "inputs": {
+            "decay": {"type": "number", "value": 0.5},
+            "lift": {"type": "vec3", "value": [0.0, 2.0, 0.0]}
+        },
+        "writes": ["velocity", "size", "heat"],
+        "source": "function swirl_cool(p, inputs, dt) { const nextHeat = clamp(p.heat - inputs.decay * dt, 0, 2); const v = p.velocity + inputs.lift * (dt * nextHeat); return { velocity: v, size: max(0.05, p.size * (0.5 + 0.5 * nextHeat)), heat: nextHeat }; }"
+    });
+    let (program, report) = compiler::compile(&def).expect("compile custom module");
+    assert!(report["instructions"].as_u64().unwrap() > 0);
+    let wgsl = report["wgsl"].as_str().expect("generated WGSL");
+    assert!(wgsl.contains("fn vfx_mod_swirl_cool("), "unexpected generated WGSL:\n{wgsl}");
+    let full_wgsl = format!(
+        "struct VfxParticle {{ position:vec3f, previous:vec3f, velocity:vec3f, age:f32, life:f32, size:f32, rotation:f32, tint:vec4f, attrs:vec4f, }}\n{wgsl}"
+    );
+    validate_wgsl("generated_custom_module.wgsl", &full_wgsl);
+
+    let mut p = ir::Particle {
+        position: [0.0, 1.0, 0.0],
+        previous: [0.0, 1.0, 0.0],
+        velocity: [1.0, 0.0, 0.0],
+        age: 0.1,
+        life: 2.0,
+        size: 0.4,
+        rotation: 0.0,
+        tint: [1.0, 0.5, 0.2, 1.0],
+        attrs: [1.0, 0.0, 0.0, 0.0],
+    };
+    let ok = ir::evaluate_bound(&program, &mut p, 1.0 / 60.0, 0, &[]);
+    assert!(ok, "VIR1 runtime evaluation failed");
+    assert!(p.attrs[0] < 1.0 && p.attrs[0] > 0.98);
+    assert!(p.velocity[1] > 0.02);
+    assert!(p.size > 0.05 && p.size <= 0.4);
+}
+
+#[test]
+fn module_compiler_rejects_loops_and_undeclared_writes() {
+    let bad_loop = json!({
+        "version": 1,
+        "id": "bad",
+        "stage": "particleUpdate",
+        "writes": ["size"],
+        "source": "function bad(p, inputs, dt) { for (let i = 0; i < 4; i++) {} return { size: p.size }; }"
+    });
+    assert!(compiler::compile(&bad_loop).is_err());
+
+    let bad_write = json!({
+        "version": 1,
+        "id": "bad_w",
+        "stage": "particleUpdate",
+        "writes": ["size"],
+        "source": "function bad_w(p, inputs, dt) { return { velocity: p.velocity }; }"
+    });
+    assert!(compiler::compile(&bad_write).is_err());
+}
+
+// ============================================================================
+// 3. Presets, Schema Validation, Legacy Fallback & Dormancy
+// ============================================================================
+
+#[test]
+fn all_eight_stock_presets_compile_and_simulate_deterministically() {
+    let names = cook::preset_names();
+    assert_eq!(names.len(), 8);
+    for name in names {
+        let doc = cook::preset_doc(name).unwrap_or_else(|e| panic!("preset {name}: {e}"));
+        let compiled = cook::compile_doc(&doc, &Files::new())
+            .unwrap_or_else(|e| panic!("compile preset {name}: {e}"));
+        assert!(compiled.plan.emitter_count >= 1);
+        assert!(compiled.plan.encoded_len() <= std::mem::size_of::<crate::plan::Plan>());
+
+        // Deterministic fixed-tick step check across two independent states
+        let mut s1 = engine::State::boxed_empty();
+        let mut s2 = engine::State::boxed_empty();
+        let r1 = s1.start(&compiled.plan, 0, 1, 7, [0.0, 1.0, 0.0], 0);
+        let r2 = s2.start(&compiled.plan, 0, 1, 7, [0.0, 1.0, 0.0], 0);
+        assert_eq!(r1, r2);
+        assert_eq!(r1.status, engine::ACCEPTED);
+        for tick in 1..=20 {
+            s1.step(&compiled.plan, tick, &mut engine::Empty);
+            s2.step(&compiled.plan, tick, &mut engine::Empty);
+        }
+        let mut b1 = Vec::new();
+        let mut b2 = Vec::new();
+        s1.encode_canonical(&compiled.plan, &mut b1);
+        s2.encode_canonical(&compiled.plan, &mut b2);
+        assert_eq!(b1, b2, "nondeterministic step on preset {name}");
+    }
+}
+
+#[test]
+fn dormancy_component_lookup_and_legacy_extensions_fallback() {
+    let dry = empty_project();
+    assert!(!VfxPlugin.is_active(&dry));
+    assert!(VfxPlugin.validate_project(&dry).is_empty());
+
+    // Disabled config keeps plugin dormant
+    let disabled = project_with_vfx(VfxConfig {
+        enabled: false,
+        preset: Some("campfire".into()),
+        ..Default::default()
+    });
+    assert!(!VfxPlugin.is_active(&disabled));
+
+    // Entity with native PluginData["vfx.Source"] activates VFX cleanly
+    let mut ent_proj = empty_project();
+    let mut e = blank_entity("torch_1");
+    e.components.plugin_data.insert(
+        VfxSourceComponent::COMPONENT_NAME.into(),
+        serde_json::to_value(VfxSourceComponent {
+            rate: 12.0,
+            capacity: 64,
+            light_lumens: 800.0,
+            light_radius: 5.0,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    ent_proj.scene.entities.push(e);
+    assert!(VfxPlugin.is_active(&ent_proj));
+    assert!(VfxPlugin.validate_project(&ent_proj).is_empty());
+
+    // Legacy Extensions["vfx"]["Decal"] fallback also activates and validates
+    let mut legacy_proj = empty_project();
+    let mut le = blank_entity("scorch_mark");
+    le.components.extensions.insert(
+        "vfx".into(),
+        BTreeMap::from([(
+            "Decal".into(),
+            json!({
+                "size": [2.0, 0.4, 2.0],
+                "opacity": 0.9,
+                "filterMode": "allow",
+                "materialIds": [2, 5]
+            }),
+        )]),
+    );
+    legacy_proj.scene.entities.push(le);
+    assert!(VfxPlugin.is_active(&legacy_proj));
+    assert!(VfxPlugin.validate_project(&legacy_proj).is_empty());
+    let bundle = schema::compile_project_vfx(&legacy_proj).unwrap();
+    assert!(!bundle.compiled.surfaces.is_empty(), "filtered decal must emit surfaces table");
+}
+
+// ============================================================================
+// 4. SimPlugin Lifecycle, Snapshot/Restore, LightFeed, & Psychoscript API
+// ============================================================================
+
+#[test]
+fn sim_plugin_snapshot_restore_light_feed_and_psychoscript_parity() {
+    let cfg = VfxConfig {
+        enabled: true,
+        effect: Some(native_light_effect_doc()),
+        instances: vec![VfxInstanceSpec {
+            position: [2.0, 1.0, -3.0],
+            seed: 99,
+            priority: 10,
+            ..Default::default()
+        }],
+        budgets: VfxBudgets {
+            max_slots: SLOTS as u32,
+            max_lights: 8,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let proj = project_with_vfx(cfg);
+    assert!(VfxPlugin.is_active(&proj));
+    assert!(VfxPlugin.validate_project(&proj).is_empty());
+
+    // Schema exposes 21 commands + 8 queries = 29 methods and 3 PluginComponents
+    let schema = VfxPlugin.script_schema();
+    assert_eq!(schema.methods.len(), 29);
+    assert_eq!(schema.components.len(), 3);
+
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &proj.game.plugin_configs["vfx"],
+        seed: 123,
+    };
+    let mut boxed = VfxPlugin.init(&init_ctx).unwrap();
+
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states = BTreeMap::new();
+    let reg = PluginRegistry::new();
+
+    for tick in 1..=5u32 {
+        let mut tctx = TickCtx {
+            tick,
+            dt: 1.0 / 60.0,
+            seed: 123,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &reg,
+        };
+        VfxPlugin.pre_physics(boxed.as_mut(), &mut tctx).unwrap();
+        VfxPlugin.post_physics(boxed.as_mut(), &mut tctx).unwrap();
+    }
+
+    // LightFeed exposes dynamic native point lights with previous_position & previous_lumens continuity
+    let feed = VfxPlugin.light_feed(boxed.as_ref()).expect("VfxPlugin must expose LightFeed");
+    let mut lights: Vec<PluginLight> = Vec::new();
+    feed.collect_lights(&mut lights);
+    assert_eq!(lights.len(), 4, "4 native torch burst particles should emit 4 dynamic lights");
+    for l in &lights {
+        assert_eq!(l.priority, 25);
+        assert!((l.radius - 6.0).abs() < 1e-4);
+        assert!(l.lumens > 1000.0);
+        assert!(l.previous_lumens > 1000.0, "previous_lumens continuity across ticks");
+        assert!((l.position.x - l.previous_position.x).abs() > 1e-4, "motion continuity");
+    }
+
+    // Canonical binary snapshot/restore with magic b"PEVX" and -0.0 normalization
+    let snap = boxed.snapshot();
+    assert_eq!(&snap[0..4], b"PEVX");
+    assert_eq!(u32::from_le_bytes(snap[4..8].try_into().unwrap()), 1);
+
+    let mut fresh = VfxPlugin.init(&init_ctx).unwrap();
+    fresh.restore(&snap).unwrap();
+    assert_eq!(fresh.snapshot(), snap, "snapshot -> restore -> snapshot must be byte-identical");
+
+    // Verify LightFeed & packed GPU outputs were rebuilt on restore
+    let mut restored_lights = Vec::new();
+    VfxPlugin
+        .light_feed(fresh.as_ref())
+        .unwrap()
+        .collect_lights(&mut restored_lights);
+    assert_eq!(restored_lights.len(), lights.len());
+    let s_orig = boxed.as_any().downcast_ref::<VfxState>().unwrap();
+    let s_rest = fresh.as_any().downcast_ref::<VfxState>().unwrap();
+    assert_eq!(s_orig.packed_rows, s_rest.packed_rows);
+
+    // Reject truncated/corrupted snapshots
+    assert!(fresh.restore(&snap[..16]).is_err());
+    let mut bad_magic = snap.clone();
+    bad_magic[0] = b'X';
+    assert!(fresh.restore(&bad_magic).is_err());
+
+    // Verify Carry transfers state only when "vfx" is listed in carry.extensions
+    let mut carried_no = VfxPlugin.init(&init_ctx).unwrap();
+    VfxPlugin
+        .carry(boxed.as_ref(), carried_no.as_mut(), &Carry::default())
+        .unwrap();
+    assert_eq!(carried_no.as_any().downcast_ref::<VfxState>().unwrap().tick, 0);
+
+    let mut carry_yes = Carry::default();
+    carry_yes.extensions.insert("vfx".into());
+    let mut carried_ok = VfxPlugin.init(&init_ctx).unwrap();
+    VfxPlugin
+        .carry(boxed.as_ref(), carried_ok.as_mut(), &carry_yes)
+        .unwrap();
+    assert_eq!(carried_ok.snapshot(), snap);
+
+    // Exercise Psychoscript runtime commands & queries
+    let handle;
+    {
+        let mut tctx = TickCtx {
+            tick: 6,
+            dt: 1.0 / 60.0,
+            seed: 123,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &reg,
+        };
+        let play_r = VfxPlugin
+            .script_command(
+                boxed.as_mut(),
+                "play",
+                &json!({"request": 500, "seed": 77, "position": [0.0, 2.0, 0.0]}),
+                &mut tctx,
+            )
+            .unwrap();
+        assert_eq!(play_r["status"], engine::ACCEPTED);
+        handle = play_r["handle"].as_u64().unwrap() as u32;
+        assert!(handle > 0);
+
+        let burst_r = VfxPlugin
+            .script_command(
+                boxed.as_mut(),
+                "burst",
+                &json!({"handle": handle, "request": 501, "emitter": "lanterns", "count": 2}),
+                &mut tctx,
+            )
+            .unwrap();
+        assert_eq!(burst_r["status"], engine::QUEUED);
+
+        assert_eq!(
+            VfxPlugin
+                .script_command(boxed.as_mut(), "priority", &json!({"handle": handle, "priority": 90}), &mut tctx)
+                .unwrap()["status"],
+            engine::ACCEPTED
+        );
+        assert_eq!(
+            VfxPlugin
+                .script_command(boxed.as_mut(), "place", &json!({"handle": handle, "position": [1.0, 3.0, 2.0]}), &mut tctx)
+                .unwrap()["status"],
+            engine::ACCEPTED
+        );
+        assert_eq!(
+            VfxPlugin
+                .script_command(boxed.as_mut(), "comfort", &json!({"handle": handle, "reducedFlash": true}), &mut tctx)
+                .unwrap()["status"],
+            engine::ACCEPTED
+        );
+        VfxPlugin.post_physics(boxed.as_mut(), &mut tctx).unwrap();
+    }
+
+    let qctx = QueryCtx {
+        tick: 6,
+        seed: 123,
+        stage: &stage,
+        physics: &physics,
+        poses: &poses,
+        states: &other_states,
+        registry: &reg,
+    };
+    let insp = VfxPlugin
+        .script_query(boxed.as_ref(), "inspect", &json!({"handle": handle}), &qctx)
+        .unwrap();
+    assert_eq!(insp["status"], engine::ACCEPTED);
+    assert_eq!(insp["priority"], 90);
+    assert_eq!(insp["reducedFlash"], 1);
+
+    let st = VfxPlugin
+        .script_query(boxed.as_ref(), "stats", &json!({"emitter": "lanterns"}), &qctx)
+        .unwrap();
+    assert_eq!(st["status"], engine::ACCEPTED);
+    assert!(st["live"].as_u64().unwrap() >= 6);
+
+    let ls = VfxPlugin
+        .script_query(boxed.as_ref(), "lightStats", &json!({}), &qctx)
+        .unwrap();
+    assert_eq!(ls["status"], engine::ACCEPTED);
+    assert_eq!(ls["submitted"], 4, "reducedFlash suppresses lights on handle 2 while handle 1 emits 4");
+    assert!(ls["policy"].as_u64().unwrap() >= 2);
+
+    let pt = VfxPlugin
+        .script_query(boxed.as_ref(), "particle", &json!({"emitter": "lanterns", "index": 0}), &qctx)
+        .unwrap();
+    assert_eq!(pt["status"], engine::ACCEPTED);
+
+    let samp = VfxPlugin
+        .script_query(
+            boxed.as_ref(),
+            "sample",
+            &json!({"emitter": "lanterns", "seed": 1, "ordinal": 0, "position": [0.0, 1.0, 0.0], "ageTicks": 10}),
+            &qctx,
+        )
+        .unwrap();
+    assert_eq!(samp["status"], engine::ACCEPTED);
+
+    // Reconfigure dynamically onto a modified compatible plan
+    let mut updated_doc = native_light_effect_doc();
+    updated_doc["emitters"][0]["capacity"] = json!(48);
+    {
+        let mut tctx = TickCtx {
+            tick: 7,
+            dt: 1.0 / 60.0,
+            seed: 123,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &reg,
+        };
+        let rec = VfxPlugin
+            .script_command(boxed.as_mut(), "reconfigure", &json!({"effect": updated_doc}), &mut tctx)
+            .unwrap();
+        assert_eq!(rec["status"], engine::ACCEPTED);
+        assert_eq!(rec["keptInstances"], 2);
+    }
+}
+
+// ============================================================================
+// 5. AuthorPlugin, 28 Native Commands, Patch Ops & Flipbook PNG Baking
+// ============================================================================
+
+#[cfg(feature = "author")]
+mod author_tests {
+    use super::*;
+    use crate::author::{apply_vfx_edit, cook_handle, register_vfx_commands};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use ::engine::plugin::{AuthorPlugin, CommandRegistry, SchemaRegistry};
+
+    fn make_solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, width, height);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let pixels: Vec<u8> = std::iter::repeat_n(rgba, (width * height) as usize)
+                .flatten()
+                .collect();
+            writer.write_image_data(&pixels).unwrap();
+            writer.finish().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn author_plugin_registers_schemas_commands_and_patch_ops() {
+        let mut schemas = SchemaRegistry::new();
+        VfxPlugin.register_schemas(&mut schemas).unwrap();
+        assert_eq!(schemas.len(), 3);
+        for name in ["vfx.Emitter", "vfx.Source", "vfx.Decal"] {
+            assert!(schemas.get(name).is_some(), "missing schema {name}");
+        }
+
+        let mut cmds = CommandRegistry::new();
+        register_vfx_commands(&mut cmds).unwrap();
+        assert_eq!(cmds.len(), 28, "expected vfx.configure + vfx.clear + 26 cooker/baker methods");
+        for name in [
+            "vfx.configure",
+            "vfx.clear",
+            "vfx.describe",
+            "vfx.list",
+            "vfx.create",
+            "vfx.validate",
+            "vfx.read",
+            "vfx.patch",
+            "vfx.derive",
+            "vfx.rebase",
+            "vfx.flatten",
+            "vfx.compose",
+            "vfx.resource",
+            "vfx.sample",
+            "vfx.previewBirth",
+            "vfx.previewDisplay",
+            "vfx.inspect",
+            "vfx.profile",
+            "vfx.report",
+            "vfx.explain",
+            "vfx.baseline",
+            "vfx.check",
+            "vfx.diff",
+            "vfx.publish",
+            "vfx.sheet",
+            "vfx.visibility",
+            "vfx.bake",
+            "vfx.clip",
+        ] {
+            assert!(cmds.get(name).is_some(), "missing command {name}");
+        }
+
+        // Transactional patch_op: vfx.configure + validate + vfx.clear
+        let mut proj = empty_project();
+        VfxPlugin
+            .patch_op("vfx.configure", &json!({"value": {"preset": "campfire"}}), &mut proj)
+            .unwrap()
+            .unwrap();
+        assert!(proj.game.plugin_configs.contains_key("vfx"));
+        let mut issues = Vec::new();
+        AuthorPlugin::validate_project(&VfxPlugin, &proj, &mut issues);
+        assert!(issues.is_empty(), "unexpected validation issues: {issues:?}");
+
+        let cleared = apply_vfx_edit(&mut proj, "vfx.clear", &json!({})).unwrap();
+        assert_eq!(cleared["cleared"], true);
+        assert!(!proj.game.plugin_configs.contains_key("vfx"));
+        assert!(VfxPlugin.patch_op("vfx.clear", &json!({}), &mut proj).unwrap().is_err());
+    }
+
+    #[test]
+    fn author_cooker_workflows_and_png_flipbook_atlas_bake() {
+        // 1. describe & list
+        let desc = cook_handle("describe", &json!({"topic": "overview"})).unwrap();
+        assert_eq!(desc["ok"], true);
+        let runtime_doc = cook_handle("describe", &json!({"topic": "runtime"})).unwrap();
+        assert!(runtime_doc["report"]["details"]["methods"].is_object());
+
+        let list = cook_handle("list", &json!({})).unwrap();
+        assert_eq!(list["report"]["presets"].as_array().unwrap().len(), 8);
+
+        // 2. create + patch + derive + flatten
+        let created = cook_handle("create", &json!({"preset": "campfire"})).unwrap();
+        let digest = created["report"]["digest"].as_str().unwrap().to_string();
+        let patched = cook_handle(
+            "patch",
+            &json!({
+                "preset": "campfire",
+                "expected": digest,
+                "changes": [{"path": "emitters/glow/capacity", "value": 96}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(patched["ok"], true);
+
+        let derived = cook_handle(
+            "derive",
+            &json!({
+                "id": "blue_campfire",
+                "preset": "campfire",
+                "expected": digest,
+                "changes": [{"path": "emitters/glow/capacity", "value": 80}]
+            }),
+        )
+        .unwrap();
+        assert_eq!(derived["report"]["id"], "blue_campfire");
+
+        // 3. compose multi-member library
+        let composed = cook_handle(
+            "compose",
+            &json!({
+                "id": "hearth_and_falls",
+                "members": [
+                    {"id": "fire", "preset": "campfire"},
+                    {"id": "water", "preset": "waterfall"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(composed["report"]["members"].as_array().unwrap().len(), 2);
+
+        // 4. deterministic report & publish
+        let rep = cook_handle("report", &json!({"preset": "waterfall", "seconds": 1.0})).unwrap();
+        assert!(rep["report"]["measurement"]["emitters"].is_object());
+
+        let pub_res = cook_handle("publish", &json!({"preset": "leaves"})).unwrap();
+        assert!(pub_res["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "asset"));
+
+        // 5. Native flipbook PNG atlas bake (png 0.18 decode + gutter extrude + encode)
+        let f0 = make_solid_png(4, 4, [255, 64, 0, 255]);
+        let f1 = make_solid_png(4, 4, [0, 128, 255, 255]);
+        let baked = cook_handle(
+            "bake",
+            &json!({
+                "preset": "campfire",
+                "files": {
+                    "frame0": STANDARD.encode(&f0),
+                    "frame1": STANDARD.encode(&f1)
+                },
+                "atlas": {
+                    "camera": {"eye": [0, 1, 4], "target": [0, 1, 0], "fov": 45},
+                    "width": 4,
+                    "height": 4,
+                    "padding": 1,
+                    "fps": 12,
+                    "columns": 2,
+                    "images": ["frame0", "frame1"],
+                    "alpha": "straight"
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(baked["report"]["bake"]["status"], "baked");
+        assert_eq!(baked["report"]["bake"]["size"], json!([12, 6]));
+        let atlas_prod = baked["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "atlas")
+            .expect("baked atlas PNG product");
+        let atlas_bytes = STANDARD
+            .decode(atlas_prod["base64"].as_str().unwrap())
+            .unwrap();
+        let decoder = png::Decoder::new(std::io::Cursor::new(atlas_bytes.as_slice()));
+        let reader = decoder.read_info().unwrap();
+        assert_eq!(reader.info().width, 12);
+        assert_eq!(reader.info().height, 6);
+    }
+}
+
+// ============================================================================
+// 6. Naga WGSL Validation of ALL Native Shaders + Live wgpu Pipeline Validation
+// ============================================================================
+
+fn validate_wgsl(name: &str, src: &str) {
+    assert!(
+        !src.contains("oe:repeat"),
+        "shader {name} still contains forbidden // oe:repeat macro"
+    );
+    assert!(
+        !src.contains("oe.screen.zw"),
+        "shader {name} still contains forbidden oe.screen.zw"
+    );
+    let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
+        panic!("WGSL parse error in {name}:\n{}", e.emit_to_string(src))
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator.validate(&module).unwrap_or_else(|e| {
+        panic!(
+            "WGSL validation error in {name}:\n{}",
+            e.emit_to_string(src)
+        )
+    });
+}
+
+#[test]
+fn all_compute_and_common_wgsl_shaders_validate_with_naga_and_no_legacy_macros() {
+    let common = include_str!("../shaders/common.wgsl");
+    let with_common = |src: &str| format!("{common}\n{src}");
+
+    let compute_shaders: [(&str, String); 9] = [
+        ("common.wgsl", common.to_string()),
+        ("generate.wgsl", with_common(include_str!("../shaders/generate.wgsl"))),
+        ("publish.wgsl", with_common(include_str!("../shaders/publish.wgsl"))),
+        ("display.wgsl", with_common(include_str!("../shaders/display.wgsl"))),
+        ("reset.wgsl", with_common(include_str!("../shaders/reset.wgsl"))),
+        ("classify.wgsl", with_common(include_str!("../shaders/classify.wgsl"))),
+        ("rank.wgsl", with_common(include_str!("../shaders/rank.wgsl"))),
+        ("link.wgsl", with_common(include_str!("../shaders/link.wgsl"))),
+        ("accumulate.wgsl", with_common(include_str!("../shaders/accumulate.wgsl"))),
+    ];
+    for (name, src) in &compute_shaders {
+        validate_wgsl(name, src);
+    }
+
+    // Also verify raw draw shader files have zero oe:repeat / oe.screen.zw
+    for (name, raw) in [
+        ("light.wgsl", include_str!("../shaders/light.wgsl")),
+        ("mesh.wgsl", include_str!("../shaders/mesh.wgsl")),
+        ("veil.wgsl", include_str!("../shaders/veil.wgsl")),
+        ("sheets.wgsl", include_str!("../shaders/sheets.wgsl")),
+        ("receiver.wgsl", include_str!("../shaders/receiver.wgsl")),
+        ("trail.wgsl", include_str!("../shaders/trail.wgsl")),
+    ] {
+        assert!(!raw.contains("oe:repeat"), "{name} contains oe:repeat");
+        assert!(!raw.contains("oe.screen.zw"), "{name} contains oe.screen.zw");
+    }
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn all_14_linked_wgsl_shaders_validate_with_naga_and_render_dormancy() {
+    use render::plugin::RenderPlugin;
+
+    let all = crate::render::shaders::all_linked_shaders();
+    assert_eq!(all.len(), 14);
+    for (name, src) in &all {
+        validate_wgsl(name, src);
+    }
+
+    let dry = empty_project();
+    assert!(!RenderPlugin::is_active(&VfxPlugin, &dry));
+    let active = project_with_vfx(VfxConfig {
+        preset: Some("campfire".into()),
+        ..Default::default()
+    });
+    assert!(RenderPlugin::is_active(&VfxPlugin, &active));
+}
+
+#[cfg(all(feature = "render", not(target_arch = "wasm32")))]
+#[test]
+fn wgpu_all_vfx_pipelines_bind_groups_and_resize_validate() {
+    use render::plugin::{FrameView, GpuCtx, RenderPlugin, create_plugin_frame_bind_group_layout};
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NoopWake;
+    impl Wake for NoopWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    fn wait<F: std::future::Future>(f: F) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                return v;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+    else {
+        return;
+    };
+    let Ok((device, queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let group0_layout = create_plugin_frame_bind_group_layout(&device);
+    let gpu = GpuCtx {
+        device: &device,
+        queue: &queue,
+        hdr_format: wgpu::TextureFormat::Rgba16Float,
+        depth_format: wgpu::TextureFormat::Depth32Float,
+        extent: [64, 64],
+        frame_bind_group_layout: &group0_layout,
+    };
+
+    let proj = project_with_vfx(VfxConfig {
+        preset: Some("campfire".into()),
+        instances: vec![VfxInstanceSpec::default()],
+        ..Default::default()
+    });
+    let mut render_inst = VfxPlugin.create(&gpu, &proj).unwrap();
+    assert_eq!(render_inst.report()["computePipelines"], 8);
+    assert_eq!(render_inst.report()["renderPipelines"], 8);
+
+    // Prepare against live VfxState and resize targets cleanly
+    let init_ctx = InitCtx {
+        project: &proj,
+        config: &proj.game.plugin_configs["vfx"],
+        seed: 7,
+    };
+    let sim_state = VfxPlugin.init(&init_ctx).unwrap();
+    let frame = FrameView {
+        screen: glam::Vec4::new(64.0, 64.0, 1.0 / 64.0, 1.0 / 64.0),
+        ..Default::default()
+    };
+    render_inst.prepare(&gpu, Some(sim_state.as_ref()), &frame);
+    render_inst.resize(&gpu, [128, 96]);
+    assert_eq!(render_inst.report()["extent"], json!([128, 96]));
+
+    let err = wait(scope.pop());
+    assert!(
+        err.is_none(),
+        "pe-vfx wgpu pipeline/bind-group validation failed: {err:?}"
+    );
+}

@@ -1,190 +1,300 @@
-//! Only the source observations cross into presentation. The game never
-//! allocates physical slots, collisions or save records for individual chips.
-use super::*;
-const EFFECT: u32 = key("Debris");
-const CAP: usize = 64;
-// Keep tiny journals in small stack buffers. The full ring remains valid
-// for arbitrarily many wraps. The host verifies slices in whole elements.
-const SMALL: usize = 16;
-fn column<T: Element, const L: usize>(id: u32, component: u32, k: u32, n: usize) -> [T; L] {
-    if L == H && n == H {
-        return rows(id, component, k);
-    }
-    let mut dst = [T::default(); L];
-    read_part(id, component, k, 0, &mut dst[..n]);
-    dst
+//! Cosmetic GPU debris packet publisher, cue/retire commands, landing forecast,
+//! and per-source fragment policy lookup.
+//!
+//! Only compact 128-byte source packets (`DebrisPacket = [[f32; 4]; 8]`) cross into
+//! WebGPU presentation; individual chips never allocate physics bodies or save rows.
+
+use crate::damage::{self, sqrt_f32};
+use crate::events::{self, Event};
+use crate::pages::Cursor;
+use crate::requests::{self, arg_bool, arg_f32, arg_u32, arg_vec3};
+use crate::schema::FragmentPolicyComponent;
+use crate::sim::CollectionRuntime;
+use crate::{
+    ABSENT, H, ID, MALFORMED, MAX_DEBRIS_PACKETS, N, NO_MATCH, RANGE, Reply, STALE,
+};
+use glam::Vec3;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use world::plugin::services::AtmosphereField;
+
+/// 128-byte impact packet (`8 * vec4f`) consumed by `fragmentPose.wgsl`,
+/// `fragmentShade.wgsl`, and `fragmentDraw.wgsl`.
+pub type DebrisPacket = [[f32; 4]; 8];
+
+pub const EXPIRED: u32 = 1;
+pub const CLEANED: u32 = 2;
+pub const NO_SOURCE: u32 = 3;
+pub const REDUCED: u32 = 4;
+
+fn emits(kind: u32) -> bool {
+    matches!(
+        kind,
+        events::BREAK | events::DETACH | events::LAND | events::BURST | events::ENTER
+    )
 }
-const CHANNEL: u32 = key("impacts");
-type Packet = [Q; 8];
 
-const EXPIRED: u32 = 1;
-const CLEANED: u32 = 2;
-const NO_SOURCE: u32 = 3;
-const REDUCED: u32 = 4;
+fn policy_select(policy: Option<&FragmentPolicyComponent>, source_key: u32) -> Result<Option<(u32, u32)>, u32> {
+    let Some(p) = policy else {
+        return Ok(None);
+    };
+    let len = p.length as usize;
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > N + crate::B || p.keys.len() < len || p.styles.len() < len || p.counts.len() < len {
+        return Err(RANGE);
+    }
+    if p.keys[0] == 0 || p.keys[..len].windows(2).any(|w| w[0] >= w[1]) {
+        return Err(MALFORMED);
+    }
+    let Ok(i) = p.keys[..len].binary_search(&source_key) else {
+        return Ok(None);
+    };
+    Ok(Some((p.styles[i], p.counts[i])))
+}
 
-pub fn command(id: u32, method: u32, tick: u32) -> Reply {
-    let revision = read(id, EFFECT, key("revision"));
-    if revision == 0 {
+pub fn command(rt: &mut CollectionRuntime, method: &str, args: &Value, tick: u32) -> Reply {
+    let Some(ref mut debris) = rt.debris else {
+        return Reply::fail(ABSENT);
+    };
+    if debris.revision == 0 {
         return Reply::fail(ABSENT);
     }
-    if revision != number(key("revision")) {
+    if debris.revision != arg_u32(args, "revision") {
         return Reply::fail(STALE);
     }
-    let n = number(key("request"));
-    let old = read(id, EFFECT, key("lastRequest"));
+    let n = arg_u32(args, "request");
+    let old = debris.last_request;
     if n == 0 || n < old {
         return Reply::fail(ID);
     }
-    let payload = requests::signature(method);
+    let payload = requests::signature(method, args);
+    let mid = requests::method_id(method);
     if n == old {
-        if payload != rows(id, EFFECT, key("lastPayload"))
-            || read(id, EFFECT, key("lastMethod")) != method
-        {
+        if debris.last_payload.as_slice() != payload.as_slice() || debris.last_method != mid {
             return Reply::fail(ID);
         }
-        return Reply::ok(
-            read(id, EFFECT, key("lastAffected")),
-            read(id, EFFECT, key("lastTick")),
-        );
+        return Reply::ok(debris.last_affected, debris.last_tick);
     }
-    if !psy::get(id, HISTORY, key("sequence"), &mut 0u32) {
-        return Reply::fail(MISSING);
-    }
-    let answer = if method == key("cue") {
-        cue(id, tick)
+    let answer = if method == "cue" {
+        cue(rt, args, tick)
     } else {
-        retire(id, tick)
+        retire(rt, args, tick)
     };
-    if answer.code == 0 {
-        put(id, EFFECT, key("lastPayload"), &payload);
-        put_u(id, EFFECT, key("lastMethod"), method);
-        put_u(id, EFFECT, key("lastRequest"), n);
-        put_u(id, EFFECT, key("lastTick"), answer.tick);
-        put_u(id, EFFECT, key("lastAffected"), answer.count);
+    if answer.code == 0
+        && let Some(ref mut d) = rt.debris
+    {
+        d.last_payload = payload.to_vec();
+        d.last_method = mid;
+        d.last_request = n;
+        d.last_tick = answer.tick;
+        d.last_affected = answer.count;
     }
     answer
 }
 
-#[inline(never)]
-fn cue(id: u32, tick: u32) -> Reply {
-    let material = number(key("material"));
-    let choices: [u32; 16] = rows(id, EFFECT, key("materials"));
-    if material == 0 || !choices.contains(&material) {
+fn cue(rt: &mut CollectionRuntime, args: &Value, tick: u32) -> Reply {
+    let material = arg_u32(args, "material");
+    let Some(ref debris) = rt.debris else {
+        return Reply::fail(ABSENT);
+    };
+    if material == 0 || !debris.materials.contains(&material) {
         return Reply::fail(NO_MATCH);
     }
-    let mut log = History::new(id, tick);
-    let water = number(key("water")) != 0;
-    log.push(events::Event {
-        kind: if water { events::ENTER } else { events::BURST },
-        material,
-        point: arg(key("point")),
-        part: number(key("part")),
-        cause: number(key("cause")),
-        ..Default::default()
-    });
-    log.save();
+    let water = arg_bool(args, "water");
+    events::push_regular(
+        &mut rt.history,
+        tick,
+        Event {
+            kind: if water { events::ENTER } else { events::BURST },
+            material,
+            point: arg_vec3(args, "point"),
+            part: arg_u32(args, "part"),
+            cause: arg_u32(args, "cause"),
+            ..Default::default()
+        },
+    );
     Reply::ok(1, tick)
 }
 
-// An unchanged journal cannot generate new packets once every retained
-// emitter has permanently expired or been retired. Count *all* emitting
-// slots, including a stale prefix after contact overflow. That upper bound
-// can only force the full scan. Never elide active, reduced or zero-budget
-// sources; their lifetime and admission counters must continue to advance.
-fn exhausted(id: u32, head: u32) -> bool {
-    if head != read(id, EFFECT, key("through")) || read(id, EFFECT, key("sources")) != 0 {
-        return false;
+fn retire(rt: &mut CollectionRuntime, args: &Value, tick: u32) -> Reply {
+    let material = arg_u32(args, "material");
+    let p = Vec3::from(arg_vec3(args, "point"));
+    let extent = arg_vec3(args, "extent");
+    let shape = arg_u32(args, "shape");
+    let through = arg_u32(args, "through");
+    let head = rt.history.sequence;
+    if through > head || shape > 2 {
+        return Reply::fail(RANGE);
     }
-    let retired = read(id, EFFECT, key("cleaned"));
-    let expired = read(id, EFFECT, key("expired"));
-    let slots = (read(id, EFFECT, key("regular")) as usize).min(H);
-    let kinds: [u32; H] = prefix(id, HISTORY, key("kind"), slots);
-    let count = kinds[..slots].iter().filter(|k| emits(**k)).count();
-    expired.checked_add(retired) == Some(count as u32)
+    if let Err(code) = damage::distance(shape, [0.0; 3], extent) {
+        return Reply::fail(code);
+    }
+    rt.history.normalize();
+    let Some(ref mut debris) = rt.debris else {
+        return Reply::fail(ABSENT);
+    };
+    debris.normalize();
+    let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
+    let mut count = 0u32;
+    for offset in 0..H as u32 {
+        let Some((seq, i)) = log.latest_regular(offset) else {
+            break;
+        };
+        if (through != 0 && seq > through) || !emits(rt.history.kind[i]) {
+            continue;
+        }
+        if debris.generation[i] == seq && matches!(debris.reason[i], EXPIRED | CLEANED | NO_SOURCE)
+        {
+            continue;
+        }
+        if material != 0 && rt.history.material[i] != material {
+            continue;
+        }
+        let diff = (Vec3::from(rt.history.point[i]) - p).to_array();
+        if damage::distance(shape, diff, extent).is_ok_and(|x| x <= 1.0) {
+            if debris.generation[i] != seq
+                || debris.admitted[i] != 0
+                || debris.reason[i] != CLEANED
+            {
+                debris.generation[i] = seq;
+                debris.admitted[i] = 0;
+                debris.reason[i] = CLEANED;
+                debris.last_change[i] = tick;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Reply::fail(NO_MATCH);
+    }
+    Reply::ok(count, tick)
 }
 
-#[inline(never)]
-fn collect(id: u32, tick: u32, dst: &mut [Packet]) -> Result<usize, u32> {
-    let physics: Q = scalar(id, EFFECT, key("physics"));
-    let control: Q = scalar(id, EFFECT, key("cleanup"));
-    if physics[0] <= 0.
-        || physics[2] <= 0.
+fn make_packet(
+    target_id: &str,
+    source: u32,
+    stamp: u32,
+    point: [f32; 3],
+    appearance: [f32; 4],
+    finish: [f32; 4],
+    launch: [f32; 4],
+    physics: [f32; 4],
+    control: [f32; 4],
+    floor: f32,
+    requested: u32,
+    cap: u32,
+    cues: u32,
+    drift: [f32; 3],
+    water_entry: bool,
+    lease: f32,
+) -> DebrisPacket {
+    let salt = events::event_id(target_id, source);
+    let z = if drift[1] == 0.0 { -8192.0 } else { drift[2] };
+    let mut packet = [
+        [point[0], point[1], point[2], (stamp & 65_535) as f32],
+        appearance,
+        launch,
+        physics,
+        control,
+        [
+            floor,
+            (salt & 0x00ff_ffff) as f32,
+            requested as f32,
+            cap as f32,
+        ],
+        [cues as f32, drift[0], z, (salt >> 24) as f32],
+        finish,
+    ];
+    if water_entry {
+        packet[1] = [0.62, 0.82, 0.88, 3.0];
+        packet[2] = [0.0, 2.05, 0.0, 1.65];
+        packet[3] = [physics[0].min(0.033), 7.0, 9.81, 0.0];
+        packet[4] = [5.0, 0.02, lease, 1.0];
+        packet[5][0] = point[1];
+        packet[6][0] = -1.0;
+        packet[7] = [0.12, 0.0, 0.73, 0.03];
+    }
+    packet
+}
+
+fn collect_mut(
+    rt: &mut CollectionRuntime,
+    tick: u32,
+    allowed: usize,
+    out: &mut Vec<DebrisPacket>,
+    atmosphere_field: Option<&dyn AtmosphereField>,
+    couple_atmosphere: bool,
+) -> Result<usize, u32> {
+    rt.history.normalize();
+    let Some(ref mut debris) = rt.debris else {
+        return Ok(0);
+    };
+    if debris.revision == 0 {
+        return Ok(0);
+    }
+    debris.normalize();
+    let physics = debris.physics;
+    let control = debris.cleanup;
+    if physics[0] <= 0.0
+        || physics[2] <= 0.0
         || !(0.0..=1.0).contains(&physics[3])
-        || control[0] < 0.
-        || control[1] < 0.
-        || control[2] <= 0.
-        || control[2] > 60.
+        || control[0] < 0.0
+        || control[1] < 0.0
+        || control[2] <= 0.0
+        || control[2] > 60.0
     {
         return Err(RANGE);
     }
-    let policy = Policy::load(id)?;
-    let head = read(id, HISTORY, key("sequence"));
-    if head == 0 || exhausted(id, head) {
+    // Validate FragmentPolicy if present.
+    if let Some(ref p) = rt.fragment_policy {
+        let _ = policy_select(Some(p), 0)?;
+    }
+
+    let head = rt.history.sequence;
+    if head == 0 {
         return Ok(0);
     }
-    let log = pages::Cursor::at_head(id, head);
-    if log.regular <= SMALL as u32 {
-        packetize::<SMALL>(id, tick, dst, physics, control, policy.as_ref(), log)
+    let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
+    let wind = debris.wind;
+    let wind_vector = if debris.air_tick != 0 && debris.air_tick.checked_add(1) == Some(tick) {
+        [debris.air[0] * wind, 1.0, debris.air[2] * wind]
+    } else if couple_atmosphere
+        && let Some(atmo) = atmosphere_field
+    {
+        let origin = Vec3::from(rt.collection.rest);
+        let sample = atmo.sample(origin, tick as f32 / world::HZ as f32);
+        [sample.wind.x * wind, 1.0, sample.wind.z * wind]
     } else {
-        packetize::<H>(id, tick, dst, physics, control, policy.as_ref(), log)
-    }
-}
-
-#[inline(never)]
-fn packetize<const L: usize>(
-    id: u32,
-    tick: u32,
-    dst: &mut [Packet],
-    physics: Q,
-    control: Q,
-    policy: Option<&Policy>,
-    log: pages::Cursor,
-) -> Result<usize, u32> {
-    let mut written = 0;
-    let n = (log.regular as usize).min(H);
-    let ticks: [u32; L] = column(id, HISTORY, key("tick"), n);
-    let kinds: [u32; L] = column(id, HISTORY, key("kind"), n);
-    let points: [V; L] = column(id, HISTORY, key("point"), n);
-    let materials: [u32; L] = column(id, HISTORY, key("material"), n);
-    let rule_n = if policy.is_some() { n } else { 0 };
-    let parts: [u32; L] = column(id, HISTORY, key("part"), rule_n);
-    let bonds: [u32; L] = column(id, HISTORY, key("bond"), rule_n);
-    let palette: [u32; 16] = rows(id, EFFECT, key("materials"));
-    let styles: [Q; 16] = rows(id, EFFECT, key("styles"));
-    let finish: [Q; 16] = rows(id, EFFECT, key("finish"));
-    let counts: [u32; 16] = rows(id, EFFECT, key("counts"));
-    let launch: Q = scalar(id, EFFECT, key("launch"));
-    let floor: f32 = scalar(id, EFFECT, key("floor"));
-    let wind: f32 = scalar(id, EFFECT, key("wind"));
-    let cues = read(id, EFFECT, key("cues"));
-    let stamp = read(id, EFFECT, key("airTick"));
-    let air: V = scalar(id, EFFECT, key("air"));
-    let wind_vector = if stamp != 0 && stamp.checked_add(1) == Some(tick) {
-        [air[0] * wind, 1., air[2] * wind]
-    } else {
-        [wind, 0., 0.]
+        [wind, 0.0, 0.0]
     };
-    let water = read(id, EFFECT, key("splash")) != 0;
-    let mut budget = read(id, EFFECT, key("capacity"));
-    let mut w = Window::<L>::read(id, log.regular);
-    let mut live = 0;
+
+    let water = debris.splash;
+    let mut budget = debris.capacity;
+    let launch = debris.launch;
+    let floor = debris.floor;
+    let cues = debris.cues;
+    let mut live = 0u32;
     let (mut assigned, mut dropped, mut expired, mut cleaned, mut evicted) =
         (0u32, 0u32, 0u32, 0u32, 0u32);
-    for seq in 0..H as u32 {
-        let Some((source, i)) = log.latest_regular(seq) else {
+    let mut written = 0usize;
+
+    for offset in 0..H as u32 {
+        let Some((source, i)) = log.latest_regular(offset) else {
             break;
         };
-        let stamp = ticks[i];
-        if stamp > tick || !emits(kinds[i]) {
+        let stamp = rt.history.tick[i];
+        let kind = rt.history.kind[i];
+        if stamp > tick || !emits(kind) {
             continue;
         }
-
-        let previous = w.seq[i] == source;
+        let previous = debris.generation[i] == source;
         if !previous {
-            w.drift[i] = wind_vector;
+            debris.drift[i] = wind_vector;
         }
-        let water_entry = water && kinds[i] == events::ENTER;
-        if previous && w.reason[i] == CLEANED {
+        let water_entry = water && kind == events::ENTER;
+        if previous && debris.reason[i] == CLEANED {
             cleaned += 1;
             continue;
         }
@@ -193,421 +303,420 @@ fn packetize<const L: usize>(
         } else {
             control[2]
         };
-        if (tick - stamp) as f32 > lease * 60. + 1. || previous && w.reason[i] == EXPIRED {
-            w.update(i, source, 0, EXPIRED, tick);
+        if (tick - stamp) as f32 > lease * 60.0 + 1.0
+            || (previous && debris.reason[i] == EXPIRED)
+        {
+            if !previous || debris.admitted[i] != 0 || debris.reason[i] != EXPIRED {
+                debris.generation[i] = source;
+                debris.admitted[i] = 0;
+                debris.reason[i] = EXPIRED;
+                debris.last_change[i] = tick;
+            }
             expired += 1;
             continue;
         }
-        let Some(index) = palette.iter().position(|c| *c == materials[i]) else {
+        let mat = rt.history.material[i];
+        let Some(index) = debris.materials.iter().position(|&c| c == mat && c != 0) else {
             continue;
         };
-        let mut appearance = styles[index];
-        let mut requested = counts[index];
-        if let Some((style, n)) =
-            policy.and_then(|p| p.select(if bonds[i] != 0 { bonds[i] } else { parts[i] }))
-        {
+        let mut appearance = debris.styles[index];
+        let mut requested = debris.counts[index];
+        let rule_key = if rt.history.bond[i] != 0 {
+            rt.history.bond[i]
+        } else {
+            rt.history.part[i]
+        };
+        if let Some((style, n)) = policy_select(rt.fragment_policy.as_ref(), rule_key)? {
             appearance[3] = style as f32;
             requested = n;
         }
         if requested == 0 {
             continue;
         }
-        if written == dst.len() || previous && w.reason[i] == NO_SOURCE {
-            w.update(i, source, 0, NO_SOURCE, tick);
+        if written == allowed || (previous && debris.reason[i] == NO_SOURCE) {
+            if !previous || debris.admitted[i] != 0 || debris.reason[i] != NO_SOURCE {
+                debris.generation[i] = source;
+                debris.admitted[i] = 0;
+                debris.reason[i] = NO_SOURCE;
+                debris.last_change[i] = tick;
+            }
             evicted += 1;
             dropped += requested;
             continue;
         }
-        // Never resurrect chips shed for a fresher source. Screen-space and
-        // profile culling affect presentation only and use the same lane IDs.
-        let upper = if previous { w.admitted[i] } else { 32 };
+        let upper = if previous { debris.admitted[i] } else { 32 };
         let cap = requested.min(upper).min(budget).min(32);
-        w.update(
-            i,
-            source,
-            cap,
-            if cap < requested { REDUCED } else { 0 },
-            tick,
-        );
+        let reason = if cap < requested { REDUCED } else { 0 };
+        if !previous || debris.admitted[i] != cap || debris.reason[i] != reason {
+            debris.generation[i] = source;
+            debris.admitted[i] = cap;
+            debris.reason[i] = reason;
+            debris.last_change[i] = tick;
+        }
         budget -= cap;
         live += u32::from(cap > 0);
         assigned += cap;
         dropped += requested - cap;
-        let p = points[i];
-        let salt = events::event_id(id, source);
-        let drift = w.drift[i];
-        // Acceleration is bounded by 4,000 m/s². The reserved value
-        // requests the legacy scene wind multiplier on the render side.
-        let z = if drift[1] == 0. { -8192. } else { drift[2] };
-        let mut packet = [
-            [p[0], p[1], p[2], (stamp & 65535) as f32],
+
+        let packet = make_packet(
+            &rt.id,
+            source,
+            stamp,
+            rt.history.point[i],
             appearance,
+            debris.finish[index],
             launch,
             physics,
             control,
-            [
-                floor,
-                (salt & 0x00ff_ffff) as f32,
-                requested as f32,
-                cap as f32,
-            ],
-            [cues as f32, drift[0], z, (salt >> 24) as f32],
-            finish[index],
-        ];
-        if water_entry {
-            // A short-lived droplet cloud, with no attributed ground impacts.
-            // Negative quota tag removes a droplet immediately on re-entry.
-            packet[1] = [0.62, 0.82, 0.88, 3.];
-            packet[2] = [0., 2.05, 0., 1.65];
-            packet[3] = [physics[0].min(0.033), 7., 9.81, 0.];
-            packet[4] = [5., 0.02, lease, 1.];
-            packet[5][0] = p[1];
-            packet[6][0] = -1.;
-            packet[7] = [0.12, 0., 0.73, 0.03];
-        }
-        dst[written] = packet;
+            floor,
+            requested,
+            cap,
+            cues,
+            debris.drift[i],
+            water_entry,
+            lease,
+        );
+        out.push(packet);
         written += 1;
     }
-    w.save();
-    for (k, value) in [
-        (key("sources"), live),
-        (key("allocated"), assigned),
-        (key("dropped"), dropped),
-        (key("expired"), expired),
-        (key("cleaned"), cleaned),
-        (key("evicted"), evicted),
-        (key("through"), log.seq),
-        (key("regular"), log.regular),
-        (key("lost"), log.lost),
-        (key("extraFrom"), log.begin),
-        (key("extraTo"), log.end),
-    ] {
-        if read(id, EFFECT, k) != value {
-            put_u(id, EFFECT, k, value);
-        }
-    }
+
+    debris.sources = live;
+    debris.allocated = assigned;
+    debris.dropped = dropped;
+    debris.expired = expired;
+    debris.cleaned = cleaned;
+    debris.evicted = evicted;
+    debris.through = log.seq;
+    debris.regular = log.regular;
+    debris.lost = log.lost;
+    debris.extra_from = log.begin;
+    debris.extra_to = log.end;
+
     Ok(written)
 }
-#[inline(never)]
-pub fn publish(tick: u32) -> Result<(), u32> {
-    let mut ids = [0; MAX + 1];
-    let count = psy::members(EFFECT, 0, &mut ids);
-    if count > MAX {
-        return Err(LIMIT);
-    }
-    if count == 0 {
-        return Ok(());
-    }
-    let mut data = [[[0.; 4]; 8]; CAP];
-    let mut written = 0;
-    for (k, &id) in ids[..count].iter().enumerate() {
-        // Equal guaranteed shares. Unused earlier slots flow to later emitters.
-        let allowed = (CAP - written) / (count - k);
-        written += collect(id, tick, &mut data[written..written + allowed])?;
-    }
-    psy::publish(CHANNEL, &data[..written]);
-    Ok(())
-}
-struct Window<const L: usize> {
-    id: u32,
-    slots: usize,
-    seq: [u32; L],
-    admitted: [u32; L],
-    reason: [u32; L],
-    last: [u32; L],
-    drift: [V; L],
-    dirty: bool,
-}
-impl<const L: usize> Window<L> {
-    fn read(id: u32, regular: u32) -> Self {
-        let slots = (regular as usize).min(H);
-        Self {
-            id,
-            slots,
-            seq: column(id, EFFECT, key("generation"), slots),
-            admitted: column(id, EFFECT, key("admitted"), slots),
-            reason: column(id, EFFECT, key("reason"), slots),
-            last: column(id, EFFECT, key("lastChange"), slots),
-            drift: column(id, EFFECT, key("drift"), slots),
-            dirty: false,
-        }
-    }
-    fn update(&mut self, i: usize, seq: u32, cap: u32, reason: u32, tick: u32) {
-        if self.seq[i] == seq && self.admitted[i] == cap && self.reason[i] == reason {
-            return;
-        }
-        self.seq[i] = seq;
-        self.admitted[i] = cap;
-        self.reason[i] = reason;
-        self.last[i] = tick;
-        self.dirty = true;
-    }
-    fn save(&mut self) {
-        if self.dirty {
-            // The SDK writes entire fields. Reload exactly the previously
-            // ignored suffix before committing, including nonzero padding.
-            let n = self.slots;
-            let id = self.id;
-            save_column(id, key("generation"), n, &mut self.seq);
-            save_column(id, key("admitted"), n, &mut self.admitted);
-            save_column(id, key("reason"), n, &mut self.reason);
-            save_column(id, key("lastChange"), n, &mut self.last);
-            save_column(id, key("drift"), n, &mut self.drift);
-        }
-    }
-}
-#[inline(never)]
-fn save_column<T: Element, const L: usize>(id: u32, k: u32, n: usize, src: &mut [T; L]) {
-    if L == H {
-        read_part(id, EFFECT, k, n, &mut src[n..]);
-        put(id, EFFECT, k, src);
-    } else {
-        let mut dst = [T::default(); H];
-        dst[..n].copy_from_slice(&src[..n]);
-        read_part(id, EFFECT, k, n, &mut dst[n..]);
-        put(id, EFFECT, k, &dst);
-    }
-}
-fn emits(kind: u32) -> bool {
-    matches!(
-        kind,
-        events::BREAK | events::DETACH | events::LAND | events::BURST | events::ENTER
-    )
-}
 
-#[inline(never)]
-fn retire(id: u32, tick: u32) -> Reply {
-    let material = number(key("material"));
-    let p: V = arg(key("point"));
-    let extent: V = arg(key("extent"));
-    let shape = number(key("shape"));
-    let through = number(key("through"));
-    let head = read(id, HISTORY, key("sequence"));
-    if through > head {
-        return Reply::fail(RANGE);
+/// Publish up to `max_packets` (<= 64) GPU debris packets across all debris-enabled collections.
+pub fn publish(
+    collections: &mut BTreeMap<String, CollectionRuntime>,
+    tick: u32,
+    max_packets: usize,
+    atmosphere_field: Option<&dyn AtmosphereField>,
+    couple_atmosphere: bool,
+) -> Result<Vec<DebrisPacket>, u32> {
+    let cap = max_packets.min(MAX_DEBRIS_PACKETS);
+    let active_ids: Vec<String> = collections
+        .iter()
+        .filter(|(_, rt)| rt.has_debris())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if active_ids.is_empty() || cap == 0 {
+        return Ok(Vec::new());
     }
-    if let Err(code) = damage::distance(shape, [0.; 3], extent) {
-        return Reply::fail(code);
-    }
-    let log = pages::Cursor::at_head(id, head);
-    let slots = (log.regular as usize).min(H);
-    let kinds: [u32; H] = column(id, HISTORY, key("kind"), slots);
-    let points: [V; H] = column(id, HISTORY, key("point"), slots);
-    let materials: [u32; H] = column(
-        id,
-        HISTORY,
-        key("material"),
-        if material != 0 { slots } else { 0 },
-    );
-    let mut w = Window::<H>::read(id, log.regular);
-    let mut count = 0;
-    for offset in 0..H as u32 {
-        let Some((seq, i)) = log.latest_regular(offset) else {
+    let count = active_ids.len();
+    let mut packets = Vec::with_capacity(cap);
+    for (k, id) in active_ids.iter().enumerate() {
+        let remaining = cap.saturating_sub(packets.len());
+        if remaining == 0 {
             break;
+        }
+        let allowed = (remaining / (count - k)).max(1).min(remaining);
+        if let Some(rt) = collections.get_mut(id) {
+            let _ = collect_mut(
+                rt,
+                tick,
+                allowed,
+                &mut packets,
+                atmosphere_field,
+                couple_atmosphere,
+            )?;
+        }
+    }
+    Ok(packets)
+}
+
+/// Pure read-only rebuild of derived GPU `debris_packets` after binary snapshot restore.
+pub fn rebuild_packets(
+    collections: &BTreeMap<String, CollectionRuntime>,
+    tick: u32,
+    max_packets: usize,
+) -> Vec<DebrisPacket> {
+    let cap = max_packets.min(MAX_DEBRIS_PACKETS);
+    let active: Vec<&CollectionRuntime> = collections
+        .values()
+        .filter(|rt| rt.has_debris())
+        .collect();
+    if active.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let count = active.len();
+    let mut packets = Vec::with_capacity(cap);
+    for (k, rt) in active.iter().enumerate() {
+        let remaining = cap.saturating_sub(packets.len());
+        if remaining == 0 {
+            break;
+        }
+        let allowed = (remaining / (count - k)).max(1).min(remaining);
+        let Some(ref debris) = rt.debris else {
+            continue;
         };
-        if through != 0 && seq > through || !emits(kinds[i]) {
+        if rt.history.sequence == 0 {
             continue;
         }
-        if w.seq[i] == seq && matches!(w.reason[i], EXPIRED | CLEANED | NO_SOURCE) {
-            continue;
-        }
-        if material != 0 && materials[i] != material {
-            continue;
-        }
-        if damage::distance(shape, sub(points[i], p), extent).is_ok_and(|x| x <= 1.) {
-            w.update(i, seq, 0, CLEANED, tick);
-            count += 1;
+        let log = Cursor::new(&rt.id, &rt.history, &rt.contact_tail);
+        let mut written = 0usize;
+        for offset in 0..H as u32 {
+            if written >= allowed {
+                break;
+            }
+            let Some((source, i)) = log.latest_regular(offset) else {
+                break;
+            };
+            if i >= rt.history.kind.len() || i >= debris.generation.len() {
+                continue;
+            }
+            let stamp = rt.history.tick[i];
+            let kind = rt.history.kind[i];
+            if stamp > tick || !emits(kind) {
+                continue;
+            }
+            if debris.generation[i] != source
+                || matches!(debris.reason[i], EXPIRED | CLEANED | NO_SOURCE)
+            {
+                continue;
+            }
+            let mat = rt.history.material[i];
+            let Some(index) = debris.materials.iter().position(|&c| c == mat && c != 0) else {
+                continue;
+            };
+            let mut appearance = debris.styles[index];
+            let mut requested = debris.counts[index];
+            let rule_key = if rt.history.bond[i] != 0 {
+                rt.history.bond[i]
+            } else {
+                rt.history.part[i]
+            };
+            if let Ok(Some((style, n))) = policy_select(rt.fragment_policy.as_ref(), rule_key) {
+                appearance[3] = style as f32;
+                requested = n;
+            }
+            if requested == 0 {
+                continue;
+            }
+            let water_entry = debris.splash && kind == events::ENTER;
+            let lease = if water_entry {
+                debris.cleanup[2].min(0.55)
+            } else {
+                debris.cleanup[2]
+            };
+            packets.push(make_packet(
+                &rt.id,
+                source,
+                stamp,
+                rt.history.point[i],
+                appearance,
+                debris.finish[index],
+                debris.launch,
+                debris.physics,
+                debris.cleanup,
+                debris.floor,
+                requested,
+                debris.admitted[i],
+                debris.cues,
+                debris.drift[i],
+                water_entry,
+                lease,
+            ));
+            written += 1;
         }
     }
-    if count == 0 {
-        return Reply::fail(NO_MATCH);
-    }
-    w.save();
-    Reply::ok(count, tick)
+    packets
 }
 
-pub fn bursts(id: u32) {
-    let head = read(id, HISTORY, key("sequence"));
-    bit(key("available"), read(id, EFFECT, key("revision")) != 0);
-    result(key("sequence"), head);
-    result(
-        key("oldest"),
-        if head == 0 {
-            0
-        } else {
-            read(id, HISTORY, key("lost")) + 1
-        },
-    );
-    for k in [
-        key("sources"),
-        key("allocated"),
-        key("dropped"),
-        key("expired"),
-        key("cleaned"),
-        key("evicted"),
-        key("through"),
-    ] {
-        result(k, read(id, EFFECT, k));
-    }
-}
-/// Same 24 high bits as the WebGPU chip random stream.
-fn random(seed: u32, offset: u32) -> f32 {
-    let mut bits = seed.wrapping_add(offset).wrapping_add(0x9e3779b9);
-    bits = (bits ^ (bits >> 16)).wrapping_mul(0x85ebca6b);
-    bits = (bits ^ (bits >> 13)).wrapping_mul(0xc2b2ae35);
-    ((bits ^ (bits >> 16)) >> 8) as f32 * (1. / 16777216.)
-}
-
-/// Predict the first floor crossing for each attributed lane. Never a physics
-/// contact. The harness or script supplies wind for optional horizontal drift.
-/// A timeline sample is indexed from the source tick at 48 kHz.
-#[inline(never)]
-pub fn landings(id: u32) {
-    let seq = number(key("sequence"));
-    let wind: f32 = arg(key("wind"));
-    let witness = pages::Cursor::new(id).emitter(seq);
-    let (stamp, source, i, event) = witness.unwrap_or_default();
-    let lane = |field| -> u32 {
-        let mut value = 0;
-        read_part(id, EFFECT, field, i, core::slice::from_mut(&mut value));
-        value
-    };
-    let ok = witness.is_some() && lane(key("generation")) == seq;
-    let launch: Q = scalar(id, EFFECT, key("launch"));
-    let physics: Q = scalar(id, EFFECT, key("physics"));
-    let control: Q = scalar(id, EFFECT, key("cleanup"));
-    let floor: f32 = scalar(id, EFFECT, key("floor"));
-    let cap = if ok { lane(key("admitted")).min(32) } else { 0 };
-    let splash = ok && event.kind == events::ENTER && read(id, EFFECT, key("splash")) != 0;
-    let mut drift = [0f32; 3];
-    if ok {
-        read_part(
-            id,
-            EFFECT,
-            key("drift"),
-            i,
-            core::slice::from_mut(&mut drift),
-        );
-    }
-    let [gain, measured, z] = drift;
-    let x = if measured == 0. { wind * gain } else { gain };
-    result(key("drift"), [x, 0., z]);
-    bit(key("splash"), splash);
-    let mut points = [[0.; 3]; N];
-    let mut times = [0u32; N];
-    let mut lanes = 0u32;
-    let cues = if splash {
-        0
+pub fn bursts(rt: Option<&CollectionRuntime>) -> Value {
+    if let Some(rt) = rt
+        && let Some(ref d) = rt.debris
+        && d.revision != 0
+    {
+        let head = rt.history.sequence;
+        json!({
+            "available": true,
+            "sequence": head,
+            "oldest": if head == 0 { 0 } else { rt.history.lost + 1 },
+            "sources": d.sources,
+            "allocated": d.allocated,
+            "dropped": d.dropped,
+            "expired": d.expired,
+            "cleaned": d.cleaned,
+            "evicted": d.evicted,
+            "through": d.through,
+        })
     } else {
-        read(id, EFFECT, key("cues"))
-    };
-    for lane in 0..cap.min(cues) {
-        let seed = source.wrapping_add(lane * 1447);
-        let size = physics[0] * (0.54 + 0.65 * random(seed, 5));
-        let life = control[2] * (0.77 + 0.23 * random(seed, 26));
-        let jitter = [11, 7, 2].map(|k| random(seed, k) * 2. - 1.);
-        let v = plus([launch[0], launch[1], launch[2]], sign(jitter, launch[3]));
-        let y = floor + 0.34 * size;
-        let ground = (event.point[1] - y).max(0.);
-        let g = physics[2].max(0.01);
-        let speed = damage::sqrt((v[1] * v[1] + 2. * g * ground).max(0.00001));
-        let t = ((speed + v[1]) / g).max(0.);
-        if t >= life {
-            continue;
-        }
-        lanes |= 1 << lane;
-        points[lane as usize] = [
-            event.point[0] + v[0] * t + 0.5 * x * t * t,
-            y,
-            event.point[2] + v[2] * t + 0.5 * z * t * t,
-        ];
-        times[lane as usize] = (t * 48000. + 0.5) as u32;
-    }
-    bit(key("available"), ok);
-    bit(key("cosmetic"), true);
-    result(key("source"), source);
-    result(key("tick"), stamp);
-    result(key("part"), event.part);
-    result(key("material"), event.material);
-    result(key("cause"), event.cause);
-    result(key("admitted"), cap);
-    result(key("reason"), if ok { lane(key("reason")) } else { 0 });
-    result(
-        key("lastChange"),
-        if ok { lane(key("lastChange")) } else { 0 },
-    );
-    result(key("count"), lanes.count_ones());
-    result(key("lanes"), lanes);
-    result(key("offsetSamples"), times);
-    result(key("points"), points);
-}
-// The material ID is a gameplay filter. Retain it when only one joint
-// requests a different cosmetic response. Empty policy has no charge for
-// table transfers and still supports old projects without this component.
-const POLICY: u32 = key("FragmentPolicy");
-const RULES: usize = N + B;
-struct Policy {
-    len: usize,
-    keys: [u32; RULES],
-    styles: [u32; RULES],
-    counts: [u32; RULES],
-}
-impl Policy {
-    fn load(id: u32) -> Result<Option<Self>, u32> {
-        let len = read(id, POLICY, key("length")) as usize;
-        if len == 0 {
-            return Ok(None);
-        };
-        if len > RULES {
-            return Err(RANGE);
-        }
-        let keys: [u32; RULES] = prefix(id, POLICY, key("keys"), len);
-        if keys[0] == 0 || keys[..len].windows(2).any(|k| k[0] >= k[1]) {
-            return Err(MALFORMED);
-        }
-        Ok(Some(Self {
-            len,
-            keys,
-            styles: prefix(id, POLICY, key("styles"), len),
-            counts: prefix(id, POLICY, key("counts"), len),
-        }))
-    }
-    fn select(&self, id: u32) -> Option<(u32, u32)> {
-        let i = self.keys[..self.len].binary_search(&id).ok()?;
-        Some((self.styles[i], self.counts[i]))
+        json!({
+            "available": false,
+            "sequence": 0,
+            "oldest": 0,
+            "sources": 0,
+            "allocated": 0,
+            "dropped": 0,
+            "expired": 0,
+            "cleaned": 0,
+            "evicted": 0,
+            "through": 0,
+        })
     }
 }
 
-pub fn emission(id: u32) {
-    let material = number(key("material"));
-    let bond = number(key("bond"));
-    let source = if bond != 0 { bond } else { number(key("part")) };
-    let policy = Policy::load(id);
-    let palette: [u32; 16] = rows(id, EFFECT, key("materials"));
-    let mut tint = [0.; 4];
-    let mut finish = [0.; 4];
-    let mut count = 0;
+pub fn emission(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
+    let material = arg_u32(args, "material");
+    let bond = arg_u32(args, "bond");
+    let source = if bond != 0 {
+        bond
+    } else {
+        arg_u32(args, "part")
+    };
+    let mut tint = [0.0f32; 4];
+    let mut finish = [0.0f32; 4];
+    let mut count = 0u32;
     let mut ready = false;
     let mut special = false;
-    if let (Some(i), Ok(table)) = (
-        palette.iter().position(|&k| k != 0 && k == material),
-        policy,
-    ) {
-        tint = rows::<Q, 16>(id, EFFECT, key("styles"))[i];
-        finish = rows::<Q, 16>(id, EFFECT, key("finish"))[i];
-        count = rows::<u32, 16>(id, EFFECT, key("counts"))[i];
+
+    if let Some(rt) = rt
+        && let Some(ref d) = rt.debris
+        && d.revision != 0
+        && let Some(i) = d.materials.iter().position(|&k| k != 0 && k == material)
+        && let Ok(rule) = policy_select(rt.fragment_policy.as_ref(), source)
+    {
+        tint = d.styles.get(i).copied().unwrap_or([0.0; 4]);
+        finish = d.finish.get(i).copied().unwrap_or([0.0; 4]);
+        count = d.counts.get(i).copied().unwrap_or(0);
         ready = true;
-        if let Some((style, n)) = table.as_ref().and_then(|p| p.select(source)) {
+        if let Some((style, n)) = rule {
             special = true;
             tint[3] = style as f32;
             count = n;
         }
     }
-    result(key("source"), source);
-    bit(key("available"), ready);
-    bit(key("specific"), special);
-    result(key("style"), tint[3] as u32);
-    result(key("count"), count);
-    result(key("finish"), finish);
-    result(key("color"), [tint[0], tint[1], tint[2]]);
+
+    json!({
+        "available": ready,
+        "source": source,
+        "specific": special,
+        "count": count,
+        "style": tint[3] as u32,
+        "color": [tint[0], tint[1], tint[2]],
+        "finish": finish,
+    })
+}
+
+/// Same 24 high bits as `chip_random` in `shaders/fragmentPose.wgsl`.
+pub fn chip_random(seed: u32, offset: u32) -> f32 {
+    let mut bits = seed.wrapping_add(offset).wrapping_add(0x9e37_79b9);
+    bits = (bits ^ (bits >> 16)).wrapping_mul(0x85eb_ca6b);
+    bits = (bits ^ (bits >> 13)).wrapping_mul(0xc2b2_ae35);
+    ((bits ^ (bits >> 16)) >> 8) as f32 * (1.0 / 16_777_216.0)
+}
+
+/// Predict the first floor crossing for each attributed cosmetic lane (48 kHz offsets).
+pub fn landings(rt: Option<&CollectionRuntime>, args: &Value) -> Value {
+    let seq = arg_u32(args, "sequence");
+    let wind = arg_f32(args, "wind");
+    let Some(rt) = rt else {
+        return empty_landings();
+    };
+    let Some(ref d) = rt.debris else {
+        return empty_landings();
+    };
+    let witness = Cursor::new(&rt.id, &rt.history, &rt.contact_tail).emitter(seq);
+    let (stamp, source, i, event) = witness.unwrap_or_default();
+    let gen_i = d.generation.get(i).copied().unwrap_or(0);
+    let ok = witness.is_some() && gen_i == seq;
+    let cap = if ok {
+        d.admitted.get(i).copied().unwrap_or(0).min(32)
+    } else {
+        0
+    };
+    let splash = ok && event.kind == events::ENTER && d.splash;
+    let drift = if ok {
+        d.drift.get(i).copied().unwrap_or([0.0; 3])
+    } else {
+        [0.0; 3]
+    };
+    let [gain, measured, z] = drift;
+    let x = if measured == 0.0 { wind * gain } else { gain };
+
+    let mut points = [[0.0f32; 3]; N];
+    let mut times = [0u32; N];
+    let mut lanes = 0u32;
+    let cues = if splash { 0 } else { d.cues };
+    let launch = d.launch;
+    let physics = d.physics;
+    let control = d.cleanup;
+    let floor = d.floor;
+
+    for lane in 0..cap.min(cues) {
+        let seed = source.wrapping_add(lane * 1447);
+        let size = physics[0] * (0.54 + 0.65 * chip_random(seed, 5));
+        let life = control[2] * (0.77 + 0.23 * chip_random(seed, 26));
+        let jitter = Vec3::new(
+            chip_random(seed, 11) * 2.0 - 1.0,
+            chip_random(seed, 7) * 2.0 - 1.0,
+            chip_random(seed, 2) * 2.0 - 1.0,
+        );
+        let v = Vec3::new(launch[0], launch[1], launch[2]) + jitter * launch[3];
+        let y = floor + 0.34 * size;
+        let ground = (event.point[1] - y).max(0.0);
+        let g = physics[2].max(0.01);
+        let speed = sqrt_f32((v.y * v.y + 2.0 * g * ground).max(0.00001));
+        let t = ((speed + v.y) / g).max(0.0);
+        if t >= life {
+            continue;
+        }
+        lanes |= 1u32 << lane;
+        points[lane as usize] = [
+            event.point[0] + v.x * t + 0.5 * x * t * t,
+            y,
+            event.point[2] + v.z * t + 0.5 * z * t * t,
+        ];
+        times[lane as usize] = (t * 48_000.0 + 0.5) as u32;
+    }
+
+    json!({
+        "available": ok,
+        "cosmetic": true,
+        "source": source,
+        "tick": stamp,
+        "part": event.part,
+        "material": event.material,
+        "cause": event.cause,
+        "admitted": cap,
+        "reason": if ok { d.reason.get(i).copied().unwrap_or(0) } else { 0 },
+        "lastChange": if ok { d.last_change.get(i).copied().unwrap_or(0) } else { 0 },
+        "drift": [x, 0.0, z],
+        "splash": splash,
+        "count": lanes.count_ones(),
+        "lanes": lanes,
+        "offsetSamples": times.to_vec(),
+        "points": points.to_vec(),
+    })
+}
+
+fn empty_landings() -> Value {
+    json!({
+        "available": false,
+        "cosmetic": true,
+        "source": 0,
+        "tick": 0,
+        "part": 0,
+        "material": 0,
+        "cause": 0,
+        "admitted": 0,
+        "reason": 0,
+        "lastChange": 0,
+        "drift": [0.0, 0.0, 0.0],
+        "splash": false,
+        "count": 0,
+        "lanes": 0,
+        "offsetSamples": vec![0u32; N],
+        "points": vec![[0.0f32; 3]; N],
+    })
 }

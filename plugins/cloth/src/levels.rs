@@ -1,154 +1,140 @@
-// Explicit cosmetic quality tiers share one owner, render mesh and scatter.
-// All authoritative sheets and assets without a range keep their old path.
-use crate::{
-    indexed::{LIVE, Packet, SURFACE, Sheet, VERTS},
-    key,
-    math::V,
-    psy,
-    records::Data,
-};
+//! Cosmetic LOD quality tier switching (`QualityRange`) with zero global mutable state.
 
-const RECORD: u32 = key("QualityRange");
-static mut SAVED: core::mem::MaybeUninit<Sheet> = core::mem::MaybeUninit::uninit();
+use crate::indexed::{DeformationPacket, Sheet};
+use crate::records::{Data, EntityClothRecords, VERTS};
+use crate::schema::{QualityRangeComponent, pack_vec4, sqrt_f32, vec_len};
+use glam::Vec3;
+use world::Result;
 
-pub fn select(id: u32, resolving: bool) -> Result<u32, i32> {
-    let mut distance = 0f32;
-    if !psy::get(id, RECORD, key("distance"), &mut distance) {
+pub fn select(qr: Option<&QualityRangeComponent>, resolving: bool) -> Result<u32> {
+    let Some(qr) = qr else {
         return Ok(0);
+    };
+    if qr.near >= qr.far {
+        return Err("cloth QualityRange requires near < far".into());
     }
-    let (mut near, mut far, mut selected) = (0f32, 0f32, 0u32);
-    if !psy::get(id, RECORD, key("near"), &mut near)
-        || !psy::get(id, RECORD, key("far"), &mut far)
-        || !psy::get(id, RECORD, key("selected"), &mut selected)
-        || near >= far
-    {
-        return Err(83);
-    }
-    // The last distance update wins, without transfer between commands.
     if !resolving {
-        return Ok(1 + selected);
+        return Ok(1 + u32::from(qr.selected));
     }
-    Ok(1 + u32::from(if selected == 0 {
-        distance >= far
+    let lower = if !qr.selected {
+        qr.distance >= qr.far
     } else {
-        distance > near
-    }))
+        qr.distance > qr.near
+    };
+    Ok(1 + u32::from(lower))
 }
 
-pub fn validate(id: u32, d: &mut Data) -> Result<(), i32> {
+pub fn validate(rec: &EntityClothRecords, d: &mut Data) -> Result<()> {
     if d.level == 0 {
         return Ok(());
     }
-    let (mut upper, mut lower) = (0u32, 0u32);
-    let (mut count, mut upper_count, mut lower_count) = (0u32, 0u32, 0u32);
-    let (mut a, mut b) = (0u32, 0u32);
-    let high_curves = psy::get(id, key("EdgeCurves"), key("vertices"), &mut a);
-    let low_curves = psy::get(id, key("LowerEdgeCurves"), key("vertices"), &mut b);
-    psy::get(id, RECORD, key("reconstruct"), &mut count);
+    let qr = rec
+        .quality_range
+        .as_ref()
+        .ok_or("cloth QualityRange missing during level validation")?;
+    let high_curves = rec.edge_curves.as_ref();
+    let low_curves = rec.lower_edge_curves.as_ref();
+    let count = qr.reconstruct;
     if count > 0 {
-        if !high_curves
-            || !low_curves
-            || a != b
-            || a != d.render.vertices
-            || !psy::get(id, SURFACE, key("vertices"), &mut upper_count)
-            || !psy::get(id, key("LowerSurface"), key("vertices"), &mut lower_count)
-            || count != upper_count
-            || lower_count >= count
+        let (Some(hc), Some(lc), Some(us), Some(ls)) = (
+            high_curves,
+            low_curves,
+            rec.surface.as_ref(),
+            rec.lower_surface.as_ref(),
+        ) else {
+            return Err("cloth QualityRange reconstruct requires EdgeCurves, LowerEdgeCurves, Surface, and LowerSurface".into());
+        };
+        if hc.vertices != lc.vertices
+            || hc.vertices != d.render.vertices
+            || count != us.vertices
+            || ls.vertices >= count
         {
-            return Err(90);
+            return Err("cloth QualityRange reconstruct vertex count mismatch".into());
         }
         if d.level == 2 {
             d.display = count;
         }
-    } else if high_curves || low_curves {
-        return Err(90);
+    } else if high_curves.is_some() || low_curves.is_some() {
+        return Err("cloth QualityRange with EdgeCurves requires reconstruct > 0".into());
     }
-    if !psy::get(id, SURFACE, key("authority"), &mut upper)
-        || !psy::get(id, key("LowerSurface"), key("authority"), &mut lower)
-        || upper != 0
-        || lower != 0
-        || d.surface.authority != 0
-        || d.small != 0
-        || (d.playback.enabled != 0 && !crate::distance::enabled(id))
+
+    let (Some(us), Some(ls)) = (rec.surface.as_ref(), rec.lower_surface.as_ref()) else {
+        return Err("cloth QualityRange requires both Surface and LowerSurface".into());
+    };
+    if us.authority
+        || ls.authority
+        || d.surface.authority
+        || d.small
+        || (d.playback.enabled && !crate::distance::enabled(Some(qr)))
     {
-        return Err(84);
+        return Err("cloth QualityRange requires cosmetic-only full-layout surfaces".into());
     }
-    let mut identity = [0u32; 4];
     let k = 2 * (d.level - 1) as usize;
-    if !psy::get(id, RECORD, key("identity"), &mut identity)
-        || identity[k] != d.surface.topology
-        || identity[k + 1] != d.surface.binding
-        || identity[0] == identity[2]
+    if qr.identity[k] != d.surface.topology
+        || qr.identity[k + 1] != d.surface.binding
+        || qr.identity[0] == qr.identity[2]
         || d.surface.quality != d.level - 1
     {
-        return Err(85);
+        return Err("cloth QualityRange identity/quality mismatch".into());
     }
     Ok(())
 }
 
-pub fn store(old: &Sheet) {
-    // One guest invocation at a time. This is scratch outside persistent
-    // state and is consumed synchronously by restore before the next owner.
-    unsafe {
-        core::ptr::copy_nonoverlapping(old, (&raw mut SAVED).cast::<Sheet>(), 1);
-    }
-}
-fn project(old: &Sheet, ids: u32, [b, c, h]: [f32; 3]) -> Result<(V, V, Option<usize>), i32> {
+fn project(old: &Sheet, ids: u32, [b, c, h]: [f32; 3]) -> Result<(Vec3, Vec3, Option<usize>)> {
     if ids >> 24 != 0 {
-        return Err(86);
+        return Err("cloth QualityRange projection packed indices overflow".into());
     }
     let [i, k, l] = [ids & 255, (ids >> 8) & 255, (ids >> 16) & 255].map(|x| x as usize);
-    let a = 1. - b - c;
+    let a = 1.0 - b - c;
     if i.max(k).max(l) >= old.n as usize
-        || a.abs() > 2.
-        || b.abs() > 2.
-        || c.abs() > 2.
+        || a.abs() > 2.0
+        || b.abs() > 2.0
+        || c.abs() > 2.0
         || h.abs() > 0.1
     {
-        return Err(86);
+        return Err("cloth QualityRange projection weights or indices out of bounds".into());
     }
-    // Vertices retained by the simplifier are exact copies. In particular
-    // no value can blend two sides of a seam or move a retained mount.
     if i == k && k == l {
-        if b != 0. || c != 0. || h != 0. {
-            return Err(86);
+        if b != 0.0 || c != 0.0 || h != 0.0 {
+            return Err("cloth QualityRange direct vertex copy must have zero barycentric offsets".into());
         }
         return Ok((old.x[i], old.v[i], Some(i)));
     }
     if i == k || k == l || l == i {
-        return Err(86);
+        return Err("cloth QualityRange degenerate projection triangle".into());
     }
-    let mix = |v: &[V; VERTS]| v[i] * a + v[k] * b + v[l] * c;
+    let mix = |v: &[Vec3; VERTS]| v[i] * a + v[k] * b + v[l] * c;
     let (mut x, mut v) = (mix(&old.x), mix(&old.v));
-    if h != 0. && old.tick != 0 {
-        // Differentiate the offset normal to preserve angular transport.
+    if h != 0.0 && old.tick != 0 {
         let (u, w) = (old.x[k] - old.x[i], old.x[l] - old.x[i]);
         let n = u.cross(w);
-        let length = n.len();
+        let length = vec_len(n);
         if length <= 1e-8 {
-            return Err(87);
+            return Err("cloth QualityRange degenerate projection normal".into());
         }
-        let unit = n * (1. / length);
+        let unit = n * (1.0 / length);
         let dn = (old.v[k] - old.v[i]).cross(w) + u.cross(old.v[l] - old.v[i]);
         x += unit * h;
         v += (dn - unit * unit.dot(dn)) * (h / length);
     }
-    if x.sq() > 1e10 || v.sq() > 1e8 {
-        return Err(87);
+    if x.length_squared() > 1e10 || v.length_squared() > 1e8 {
+        return Err("cloth QualityRange projected state out of bounds".into());
     }
     Ok((x, v, None))
 }
-#[inline(never)]
-pub fn restore(p: &mut Sheet, d: &Data) -> Result<(), i32> {
-    let old = unsafe { &*(&raw const SAVED).cast::<Sheet>() };
+
+pub fn restore(
+    p: &mut Sheet,
+    old: &Sheet,
+    d: &Data,
+    qr: &QualityRangeComponent,
+) -> Result<()> {
     let reducing = d.level == 2;
     let from = if reducing { 0 } else { 2 };
-    let mut identity = [0u32; 4];
-    if !psy::get(p.owner, RECORD, key("identity"), &mut identity)
-        || old.owner != p.owner
-        || old.authority != 0
-        || old.topology != identity[from]
-        || old.binding != identity[from + 1]
+    if old.owner != p.owner
+        || old.authority
+        || old.topology != qr.identity[from]
+        || old.binding != qr.identity[from + 1]
         || old.mounts != p.mounts
         || old.seams != p.seams
         || old.rv != p.rv
@@ -156,22 +142,12 @@ pub fn restore(p: &mut Sheet, d: &Data) -> Result<(), i32> {
         || old.n == p.n
         || (old.n > p.n) != reducing
     {
-        return Err(85);
+        return Err("cloth QualityRange incompatible tier transfer".into());
     }
-    let mut indices = [0u32; VERTS];
-    let mut weights = [[0f32; 3]; VERTS];
-    if !psy::get(
-        p.owner,
-        RECORD,
-        key(if reducing { "outward" } else { "inward" }),
-        &mut indices,
-    ) || !psy::get(
-        p.owner,
-        RECORD,
-        key(if reducing { "toLower" } else { "toUpper" }),
-        &mut weights,
-    ) {
-        return Err(86);
+    let indices = if reducing { &qr.outward } else { &qr.inward };
+    let weights = if reducing { &qr.to_lower } else { &qr.to_upper };
+    if indices.len() < p.n as usize || weights.len() < p.n as usize {
+        return Err("cloth QualityRange transfer map shorter than target vertex count".into());
     }
     for j in 0..p.n as usize {
         let (x, v, source) = project(old, indices[j], weights[j])?;
@@ -182,32 +158,30 @@ pub fn restore(p: &mut Sheet, d: &Data) -> Result<(), i32> {
             p.pinned[j] = old.pinned[i];
         } else {
             if reducing || d.anchors.slots[j] != 0 {
-                return Err(88);
+                return Err("cloth QualityRange cannot interpolate anchored or reduced vertex".into());
             }
             p.target[j] = x;
         }
     }
-    // Edit masks must exist at both levels. An incompatible named edit
-    // is a failed transition and the host rolls back the entire tick.
     for edit in &old.edits {
         if edit.property != 0 && !crate::surface::material_target(d, edit.region, edit.property) {
-            return Err(89);
+            return Err("cloth QualityRange material edit target missing on destination tier".into());
         }
     }
     for i in 0..p.mounts as usize {
         if p.bind[i].id != old.bind[i].id {
-            return Err(88);
+            return Err("cloth QualityRange attachment ID mismatch across tiers".into());
         }
-        p.bind[i] = old.bind[i];
+        p.bind[i] = old.bind[i].clone();
     }
     for i in 0..p.seams as usize {
         let (seam, prev) = (p.weld[i], old.weld[i]);
         if seam.id != prev.id || seam.segment != prev.segment || seam.duration != prev.duration {
-            return Err(88);
+            return Err("cloth QualityRange stitch mismatch across tiers".into());
         }
         let exact = |dest: u32, src: u32| indices[dest as usize] == src * 0x010101;
         if !exact(seam.a, prev.a) || !exact(seam.b, prev.b) {
-            return Err(88);
+            return Err("cloth QualityRange stitch vertex mapping mismatch".into());
         }
         p.weld[i] = crate::indexed::Stitch {
             a: seam.a,
@@ -218,8 +192,7 @@ pub fn restore(p: &mut Sheet, d: &Data) -> Result<(), i32> {
     p.events = old.events;
     p.history = old.history;
     p.broken = old.broken;
-    p.previous = old.previous;
-    // Filtered airflow uses last tick's wind even on a mesh change.
+    p.previous = old.previous.clone();
     p.m = old.m;
     p.edits = old.edits;
     p.origin = old.origin;
@@ -229,39 +202,46 @@ pub fn restore(p: &mut Sheet, d: &Data) -> Result<(), i32> {
     p.restart = old.restart;
     Ok(())
 }
-// A development channel, never an authoritative method result. Position
-// and velocity at the chosen material point are sampled before integration.
+
+/// Optional quality transition trace collected per tick.
+#[derive(Clone, Debug, Default)]
 pub struct Trace {
-    rows: [[[u32; 4]; 4]; LIVE],
-    errors: [[[u32; 4]; 3]; LIVE],
-    count: usize,
+    pub rows: Vec<[[u32; 4]; 4]>,
+    pub errors: Vec<[[u32; 4]; 3]>,
 }
+
 impl Trace {
-    pub fn new() -> Self {
-        Self {
-            rows: [[[0; 4]; 4]; LIVE],
-            errors: [[[0; 4]; 3]; LIVE],
-            count: 0,
-        }
-    }
-    pub fn commit(&mut self, p: &Sheet, d: &Data, tick: u32, prev: u32) -> Result<(), i32> {
+    pub fn commit(
+        &mut self,
+        p: &Sheet,
+        old: Option<&Sheet>,
+        d: &Data,
+        qr: Option<&mut QualityRangeComponent>,
+        tick: u32,
+        prev: u32,
+    ) -> Result<()> {
         if d.level == 0 {
             return Ok(());
         }
-        self.errors[self.count][0] = [tick, p.owner, prev, p.topology];
+        let qr = qr.ok_or("cloth QualityRange missing during commit")?;
+        let owner_tok = crate::schema::fnv1a_32(&p.owner);
+        let mut err_row = [[0u32; 4]; 3];
+        err_row[0] = [tick, owner_tok, prev, p.topology];
         if prev != 0 && prev != p.topology {
-            self.measure(p, d)?;
+            if let Some(old_sheet) = old {
+                measure(p, old_sheet, d, qr, &mut err_row)?;
+            }
         }
-        let mut marker = [0u32; 2];
         let level = d.level - 1;
-        if !psy::get(p.owner, RECORD, key("marker"), &mut marker) || marker[level as usize] >= p.n {
-            return Err(86);
+        let marker = qr.marker[level as usize];
+        if marker >= p.n {
+            return Err("cloth QualityRange marker index out of bounds".into());
         }
-        psy::set(p.owner, RECORD, key("selected"), &level);
-        let j = marker[level as usize] as usize;
+        qr.selected = level != 0;
+        let j = marker as usize;
         let mut pins = 0u32;
         for (i, item) in p.bind[..p.mounts as usize].iter().enumerate() {
-            pins |= item.attached << i
+            pins |= u32::from(item.attached) << i;
         }
         let mut fingerprint = 0u32;
         let mut edits = 0u32;
@@ -271,98 +251,83 @@ impl Trace {
             }
             edits += 1;
             for k in [item.region, item.property, item.value.to_bits()] {
-                fingerprint = (fingerprint ^ k).wrapping_mul(16777619);
+                fingerprint = (fingerprint ^ k).wrapping_mul(16_777_619);
             }
         }
         let mut opening = 0u32;
         for i in 0..p.events as usize {
             let event = p.weld[p.history[i] as usize];
             for k in [event.id, event.segment, event.at, event.cause] {
-                opening = (opening ^ k).wrapping_mul(16777619);
+                opening = (opening ^ k).wrapping_mul(16_777_619);
             }
         }
-        let row = &mut self.rows[self.count];
-        row[0] = [tick, p.owner, p.topology, p.binding];
+        let mut row = [[0u32; 4]; 4];
+        row[0] = [tick, owner_tok, p.topology, p.binding];
         row[1] = [
             p.n,
             level,
             pins,
             edits | (p.events << 8) | (p.pinned[j] << 16),
         ];
-        row[2] = p.x[j].packed(0.).map(f32::to_bits);
+        row[2] = pack_vec4(p.x[j], 0.0).map(f32::to_bits);
         row[2][3] = fingerprint;
-        row[3] = p.v[j].packed(0.).map(f32::to_bits);
+        row[3] = pack_vec4(p.v[j], 0.0).map(f32::to_bits);
         row[3][3] = opening;
-        self.count += 1;
+        self.rows.push(row);
+        self.errors.push(err_row);
         Ok(())
-    }
-    #[inline(never)]
-    fn measure(&mut self, p: &Sheet, d: &Data) -> Result<(), i32> {
-        // Project the transferred state back onto the old mesh, before
-        // integration, to isolate transfer error from the next wind step.
-        let old = unsafe { &*(&raw const SAVED).cast::<Sheet>() };
-        let reducing = d.level == 2;
-        let mut indices = [0u32; VERTS];
-        let mut weights = [[0f32; 3]; VERTS];
-        if !psy::get(
-            p.owner,
-            RECORD,
-            key(if reducing { "inward" } else { "outward" }),
-            &mut indices,
-        ) || !psy::get(
-            p.owner,
-            RECORD,
-            key(if reducing { "toUpper" } else { "toLower" }),
-            &mut weights,
-        ) {
-            return Err(86);
-        }
-        let mut sum = [0f32; 2];
-        let mut peak = [0f32; 2];
-        let mut worst = [0u32; 2];
-        let mut kept = 0u32;
-        for i in 0..old.n as usize {
-            let (x, v, direct) = project(p, indices[i], weights[i])?;
-            let error = [(x - old.x[i]).sq(), (v - old.v[i]).sq()];
-            if direct.is_some() {
-                if error != [0., 0.] {
-                    return Err(86);
-                }
-                kept += 1;
-            }
-            for k in 0..2 {
-                sum[k] += error[k];
-                if error[k] > peak[k] {
-                    peak[k] = error[k];
-                    worst[k] = i as u32
-                }
-            }
-        }
-        let row = &mut self.errors[self.count];
-        row[1] = [old.n, kept, worst[0], worst[1]];
-        row[2] = [
-            peak[0],
-            peak[1],
-            sum[0] / (old.n as f32),
-            sum[1] / (old.n as f32),
-        ]
-        .map(|x| crate::math::root(x).to_bits());
-        Ok(())
-    }
-
-    pub fn publish(self) {
-        psy::publish(key("qualityError"), &self.errors[..self.count]);
-        psy::publish(key("qualityTrace"), &self.rows[..self.count]);
     }
 }
 
-// Version 1 maps name a physical triangle. In a reconstructed presentation
-// version 2 uses a triangle expressed in base 96, with 0..255 reserved for
-// old face IDs. The integer is exactly representable in an f32 lane.
+fn measure(
+    p: &Sheet,
+    old: &Sheet,
+    d: &Data,
+    qr: &QualityRangeComponent,
+    row: &mut [[u32; 4]; 3],
+) -> Result<()> {
+    let reducing = d.level == 2;
+    let indices = if reducing { &qr.inward } else { &qr.outward };
+    let weights = if reducing { &qr.to_upper } else { &qr.to_lower };
+    if indices.len() < old.n as usize || weights.len() < old.n as usize {
+        return Err("cloth QualityRange inverse map too short".into());
+    }
+    let mut sum = [0.0f32; 2];
+    let mut peak = [0.0f32; 2];
+    let mut worst = [0u32; 2];
+    let mut kept = 0u32;
+    for i in 0..old.n as usize {
+        let (x, v, direct) = project(p, indices[i], weights[i])?;
+        let error = [(x - old.x[i]).length_squared(), (v - old.v[i]).length_squared()];
+        if direct.is_some() {
+            if error != [0.0, 0.0] {
+                return Err("cloth QualityRange direct copy error nonzero".into());
+            }
+            kept += 1;
+        }
+        for k in 0..2 {
+            sum[k] += error[k];
+            if error[k] > peak[k] {
+                peak[k] = error[k];
+                worst[k] = i as u32;
+            }
+        }
+    }
+    row[1] = [old.n, kept, worst[0], worst[1]];
+    row[2] = [
+        peak[0],
+        peak[1],
+        sum[0] / (old.n as f32),
+        sum[1] / (old.n as f32),
+    ]
+    .map(|x| sqrt_f32(x).to_bits());
+    Ok(())
+}
+
 #[inline(always)]
 pub fn valid_triangle(d: &Data, tri: f32) -> bool {
     if d.display == 0 {
-        return tri >= 0. && tri < d.surface.triangles as f32;
+        return tri >= 0.0 && tri < d.surface.triangles as f32;
     }
     let raw = tri as u32;
     if !(256..256 + 96 * 96 * 96).contains(&raw) {
@@ -373,93 +338,91 @@ pub fn valid_triangle(d: &Data, tri: f32) -> bool {
     a.max(b).max(c) < d.display && a != b && b != c && c != a
 }
 
-fn old_point(out: &Packet, i: usize) -> V {
+fn old_point(out: &DeformationPacket, i: usize) -> Vec3 {
     let row = out[104 + i];
-    V::from([row[0], row[1], row[2]].map(f32::from_bits))
+    Vec3::new(
+        f32::from_bits(row[0]),
+        f32::from_bits(row[1]),
+        f32::from_bits(row[2]),
+    )
 }
 
-// Fill the unused tail of the deformation packet with render-only points.
-// Interactions, structural overlays and reported counts use the physical
-// prefix. No extra physical points, engine imports or GPU buffers are needed.
-#[inline(never)]
 pub fn presentation(
     p: &Sheet,
+    old: Option<&Sheet>,
     d: &Data,
+    qr: Option<&QualityRangeComponent>,
     prior_topology: u32,
-    out: &mut Packet,
-    normal: &[V; VERTS],
-) -> Result<(), i32> {
+    out: &mut DeformationPacket,
+    normal: &[Vec3; VERTS],
+) -> Result<()> {
     if d.display == 0 {
         return Ok(());
     }
     if p.n >= d.display || d.display > VERTS as u32 {
-        return Err(90);
+        return Err("cloth QualityRange invalid reconstruct display count".into());
     }
-    let mut up = [0u32; VERTS];
-    let mut down = [0u32; VERTS];
-    let mut weights = [[0f32; 3]; VERTS];
-    if !psy::get(p.owner, RECORD, key("inward"), &mut up)
-        || !psy::get(p.owner, RECORD, key("outward"), &mut down)
-        || !psy::get(p.owner, RECORD, key("toUpper"), &mut weights)
+    let qr = qr.ok_or("cloth QualityRange missing for presentation reconstruct")?;
+    if qr.inward.len() < d.display as usize
+        || qr.outward.len() < p.n as usize
+        || qr.to_upper.len() < d.display as usize
     {
-        return Err(86);
+        return Err("cloth QualityRange reconstruct tables too short".into());
     }
     let transferred = prior_topology != 0 && prior_topology != p.topology;
     let before = if transferred {
-        // init stored the high-tier input synchronously before this owner
-        // changed mesh. Preserve the original material points for motion.
-        let previous = unsafe { &*(&raw const SAVED).cast::<Sheet>() };
+        let previous = old.ok_or("cloth QualityRange missing previous high-tier sheet")?;
         if previous.owner != p.owner
             || previous.n != d.display
             || previous.topology != prior_topology
         {
-            return Err(90);
+            return Err("cloth QualityRange previous sheet topology mismatch".into());
         }
         Some(previous)
     } else {
         None
     };
-    let reset = f32::from_bits(out[7][3]) < 0.;
+    let reset = f32::from_bits(out[7][3]) < 0.0;
     let mut next = p.n as usize;
     for k in 0..d.display as usize {
-        let packed = up[k];
-        let (now, _, source) = project(p, packed, weights[k])?;
+        let packed = qr.inward[k];
+        let (now, _, source) = project(p, packed, qr.to_upper[k])?;
         if let Some(low) = source {
-            if down[low] != (k as u32) * 0x010101 {
-                return Err(86);
+            if qr.outward[low] != (k as u32) * 0x010101 {
+                return Err("cloth QualityRange outward mapping mismatch".into());
             }
             continue;
         }
         if next >= d.display as usize {
-            return Err(90);
+            return Err("cloth QualityRange reconstructed vertex overflow".into());
         }
         let [i, j, l] =
             [packed & 255, (packed >> 8) & 255, (packed >> 16) & 255].map(|v| v as usize);
-        let [b, c, h] = weights[k];
-        let a = 1. - b - c;
+        let [b, c, h] = qr.to_upper[k];
+        let a = 1.0 - b - c;
         let prior = if reset {
             now
-        } else if let Some(old) = before {
-            old.x[k]
+        } else if let Some(prev) = before {
+            prev.x[k]
         } else {
             let (u, v, w) = (old_point(out, i), old_point(out, j), old_point(out, l));
             let n = (v - u).cross(w - u);
-            u * a + v * b + w * c + (n * (1. / n.len().max(1e-8))) * h
+            u * a + v * b + w * c + (n * (1.0 / vec_len(n).max(1e-8))) * h
         };
         let mut n = normal[i] * a + normal[j] * b + normal[l] * c;
-        if n.sq() < 1e-10 {
+        if n.length_squared() < 1e-10 {
             n = (p.x[j] - p.x[i]).cross(p.x[l] - p.x[i]);
         }
-        n = n * (1. / n.len().max(1e-8));
-        let depth = (p.depth[i] * a + p.depth[j] * b + p.depth[l] * c).max(0.);
-        let strain = (p.strain[i] * a + p.strain[j] * b + p.strain[l] * c).max(0.);
-        out[8 + next] = now.packed(0.).map(f32::to_bits);
-        out[104 + next] = prior.packed(depth).map(f32::to_bits);
-        out[200 + next] = n.packed(strain).map(f32::to_bits);
+        n *= 1.0 / vec_len(n).max(1e-8);
+        let depth = (p.depth[i] * a + p.depth[j] * b + p.depth[l] * c).max(0.0);
+        let strain = (p.strain[i] * a + p.strain[j] * b + p.strain[l] * c).max(0.0);
+        out[8 + next] = pack_vec4(now, 0.0).map(f32::to_bits);
+        out[104 + next] = pack_vec4(prior, depth).map(f32::to_bits);
+        out[200 + next] = pack_vec4(n, strain).map(f32::to_bits);
         next += 1;
     }
     if next != d.display as usize {
-        return Err(90);
+        return Err("cloth QualityRange incomplete display reconstruction".into());
     }
     out[4][3] = 2 | (d.display << 8);
     Ok(())

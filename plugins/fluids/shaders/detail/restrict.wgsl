@@ -1,63 +1,74 @@
 // Sum each brick's residual and its links to the three lower neighbours.
-// Together these form the coarse system for one constant shift per brick.
-var<workgroup> sums:array<vec4f,256>;
-var<workgroup> loose:array<f32,256>;
-fn wide(m:u32,axis:u32) -> f32 {return f32((m>>(8u*axis))&255u)*(1./255.);}
-struct Part {links:vec4f,free:f32}
-// Links are zero unless the lower neighbour lies in another fluid brick.
-fn part(g:Grid,c:vec3i) -> Part {
-    var out:Part;
-    let i=cellIndex(g,vec3u(c));
-    let own=mask[i];
-    if (((own>>24u)&3u)!=1u){return out;}
-    let w=1./(g.d*g.d);
-    let p=press[i];
-    var r=-rhs[i];
-    // oe:repeat 6 j
-    let axis=j>>1u;
-    let up=(j&1u)==1u;
-    var e=vec3i(0);
-    e[axis]=select(-1,1,up);
-    let n=c+e;
-    var a=0.;
-    var q=0.;
-    var fluid=false;
-    if (holds(g,n)){
-        let k=cellIndex(g,vec3u(n));
-        let m=mask[k];
-        a=w[axis]*select(wide(own,axis),wide(m,axis),up);
-        fluid=((m>>24u)&3u)==1u;
-        if (fluid){q=press[k];}
-        if (fluid && !up && (k>>9u)!=(i>>9u)){out.links[axis+1u]=a;}
-    }else{
-        a=w[axis]*select(wide(own,axis),select(0.,1.,((g.open>>j)&1u)!=0u),up);
+@group(0) @binding(0) var<uniform> fu: FluidsUniform;
+@group(0) @binding(1) var<storage, read> spec: array<vec4f>;
+@group(0) @binding(2) var<storage, read> mask: array<u32>;
+@group(0) @binding(3) var<storage, read> press: array<f32>;
+@group(0) @binding(4) var<storage, read> rhs: array<f32>;
+@group(0) @binding(5) var<storage, read_write> bricks: array<vec4f>;
+
+var<workgroup> sums: array<vec4f, 256>;
+var<workgroup> loose: array<f32, 256>;
+
+fn wide(m: u32, axis: u32) -> f32 { return f32((m >> (8u * axis)) & 255u) * (1.0 / 255.0); }
+struct Part { links: vec4f, free: f32 }
+
+fn part(g: Grid, c: vec3i) -> Part {
+    var out: Part;
+    let i = cellIndex(g, vec3u(c));
+    let own = mask[i];
+    if (((own >> 24u) & 3u) != 1u) { return out; }
+    let w = 1.0 / (g.d * g.d);
+    let p = press[i];
+    var r = -rhs[i];
+    for (var j = 0u; j < 6u; j++) {
+        let axis = j >> 1u;
+        let up = (j & 1u) == 1u;
+        var e = vec3i(0);
+        e[axis] = select(-1, 1, up);
+        let n = c + e;
+        var a = 0.0;
+        var q = 0.0;
+        var fluid = false;
+        if (holds(g, n)) {
+            let k = cellIndex(g, vec3u(n));
+            let m = mask[k];
+            a = w[axis] * select(wide(own, axis), wide(m, axis), up);
+            fluid = ((m >> 24u) & 3u) == 1u;
+            if (fluid) { q = press[k]; }
+            if (fluid && !up && (k >> 9u) != (i >> 9u)) { out.links[axis + 1u] = a; }
+        } else {
+            a = w[axis] * select(wide(own, axis), select(0.0, 1.0, ((g.open >> j) & 1u) != 0u), up);
+        }
+        r += a * (q - p);
+        if (!fluid) { out.free += a; }
     }
-    r+=a*(q-p);
-    if (!fluid){out.free+=a;}
-    // oe:end
-    out.links.x=r;
+    out.links.x = r;
     return out;
 }
-@compute @workgroup_size(8,8,4)
-fn cs_main(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_id) l:vec3u,@builtin(local_invocation_index) lane:u32){
-    let brick=id.x+32u*id.y;
-    let s=siteOf(brick,l);
-    var a:Part;
-    var b:Part;
-    if (s.ok){
-        a=part(s.g,vec3i(s.c));
-        b=part(s.g,vec3i(s.c)+vec3i(0,0,4));
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_main(@builtin(workgroup_id) id: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let brick = id.x + 32u * id.y;
+    let s = siteOf(brick, l);
+    var a: Part;
+    var b: Part;
+    if (s.ok) {
+        a = part(s.g, vec3i(s.c));
+        b = part(s.g, vec3i(s.c) + vec3i(0, 0, 4));
     }
-    sums[lane]=a.links+b.links;
-    loose[lane]=a.free+b.free;
+    sums[lane] = a.links + b.links;
+    loose[lane] = a.free + b.free;
     workgroupBarrier();
-    // oe:repeat 8 t
-    let stride=1u<<t;
-    if (lane%(2u*stride)==0u){sums[lane]+=sums[lane+stride];loose[lane]+=loose[lane+stride];}
-    workgroupBarrier();
-    // oe:end
-    if (lane==0u){
-        bricks[4u*brick]=sums[0];
-        bricks[4u*brick+1u]=vec4f(loose[0],0.,0.,0.);
+    for (var t = 0u; t < 8u; t++) {
+        let stride = 1u << t;
+        if (lane % (2u * stride) == 0u) {
+            sums[lane] += sums[lane + stride];
+            loose[lane] += loose[lane + stride];
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        bricks[4u * brick] = sums[0];
+        bricks[4u * brick + 1u] = vec4f(loose[0], 0.0, 0.0, 0.0);
     }
 }

@@ -1,64 +1,48 @@
-// Optional presentation geometry. No generated point enters the solver.
-// The map is immutable. The stitched-node mask changes at tear boundaries.
-use crate::{
-    indexed::{LIVE, Sheet},
-    key, psy,
-    records::Data,
-};
+//! Presentation-only cubic edge-curve GPU packet builder (dynamic slot count).
 
-const STRIDE: usize = 130;
-type Lane = [[u32; 4]; STRIDE];
-static mut CHANNEL: [Lane; LIVE] = [[[0; 4]; STRIDE]; LIVE];
+use crate::indexed::Sheet;
+use crate::records::Data;
+use crate::schema::fnv1a_32;
+use world::Result;
 
+pub const CURVE_STRIDE: usize = 130;
+pub type CurveLane = [[u32; 4]; CURVE_STRIDE];
+
+#[derive(Clone, Debug, Default)]
 pub struct Curves {
-    slots: &'static mut [Lane; LIVE],
-    end: usize,
+    pub slots: Vec<CurveLane>,
 }
+
 impl Curves {
-    // The single threaded guest is entered once per committed tick.
-    pub fn begin() -> Self {
-        let slots = unsafe { &mut *(&raw mut CHANNEL) };
-        for slot in slots.iter_mut() {
-            slot[0] = [0; 4];
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            slots: vec![[[0; 4]; CURVE_STRIDE]; capacity],
         }
-        Self { slots, end: 0 }
     }
 
-    pub fn panel(&mut self, slot: usize, p: &Sheet, d: &Data) -> Result<(), i32> {
-        let playback = &d.playback;
-        let record = if d.display > 0 {
-            key("LowerEdgeCurves")
-        } else {
-            key("EdgeCurves")
-        };
-        let count = p.n.max(d.display);
-        let mut topology = 0u32;
-        if !psy::get(p.owner, record, key("topology"), &mut topology) {
+    pub fn panel(&mut self, slot: usize, p: &Sheet, d: &Data) -> Result<()> {
+        let Some(ec) = &d.edge_curves else {
             return Ok(());
+        };
+        let playback = &d.playback;
+        let count = p.n.max(d.display);
+        if ec.topology != p.topology || ec.vertices != p.rv {
+            return Err("cloth EdgeCurves topology or vertex count mismatch".into());
         }
-        let mut amount = 0f32;
-        let mut vertices = 0u32;
-        let mut mapping = [0u32; 512];
-        if topology != p.topology
-            || !psy::get(p.owner, record, key("vertices"), &mut vertices)
-            || vertices != p.rv
-            || !psy::get(p.owner, record, key("amount"), &mut amount)
-            || !psy::get(p.owner, record, key("map"), &mut mapping)
-        {
-            return Err(80);
+        if slot >= self.slots.len() {
+            self.slots.resize(slot + 1, [[0; 4]; CURVE_STRIDE]);
         }
+        let owner_token = fnv1a_32(&p.owner);
         let row = &mut self.slots[slot];
-        row[0] = [p.owner, p.topology, p.binding, amount.to_bits()];
+        row[0] = [owner_token, p.topology, p.binding, ec.amount.to_bits()];
         row[1] = [0; 4];
-        // Cached poses can be sampled in any order, including after a tear.
-        // Reject an unavailable or stale damage map instead of guessing.
-        let use_cache = playback.enabled != 0;
+        let use_cache = playback.enabled;
         let opened = (playback.opened[0] as u64) | ((playback.opened[1] as u64) << 32);
         if use_cache
             && (opened.count_ones() != playback.events
                 || (p.seams < 64 && (opened >> p.seams) != 0))
         {
-            return Err(82);
+            return Err("cloth EdgeCurves playback stitch damage mismatch".into());
         }
         for (k, stitch) in p.weld[..p.seams as usize].iter().enumerate() {
             let closed = if use_cache {
@@ -72,7 +56,7 @@ impl Curves {
                 }
             }
         }
-        for (i, &word) in mapping[..p.rv as usize].iter().enumerate() {
+        for (i, &word) in ec.map[..p.rv as usize].iter().enumerate() {
             if word != 0
                 && (!(1..=11).contains(&(word >> 28))
                     || (word & 127) >= count
@@ -81,15 +65,10 @@ impl Curves {
                     || ((word >> 21) & 127) >= count
                     || ((word >> 7) & 127) == ((word >> 14) & 127))
             {
-                return Err(81);
+                return Err("cloth EdgeCurves stencil word out of range".into());
             }
             row[2 + i / 4][i % 4] = word;
         }
-        self.end = slot + 1;
         Ok(())
-    }
-
-    pub fn publish(self) {
-        psy::publish(key("edgeCurves"), &self.slots[..self.end]);
     }
 }

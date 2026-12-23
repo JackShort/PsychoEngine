@@ -1,0 +1,894 @@
+//! Comprehensive test suite for `pe-fluids`:
+//! - Coarse & high-resolution native grids (>320 cells, >96 parcels) across all 5 solvers
+//! - Fire, smoke, liquid, mud presets & detailed 3D GPU specification packing
+//! - Thermal blackbody `LightFeed` emission & centroid tracking
+//! - Deterministic binary `snapshot`/`restore` bit-exact replay (`b"PEFL"` v1)
+//! - Full 29-method Psychoscript API parity (`fluids.d.ts` / `METHODS.md`)
+//! - Entity `PluginData["fluids.*"]` + legacy `Extensions["fluids"]` fallback & dormant zero-cost
+//! - Authoring cooker (`feature = "author"`): all 10 `fluids.*` commands, schemas, `patch_op`
+//! - Render (`feature = "render"`): `naga` validation of ALL 30 WGSL shaders + live `wgpu` pipeline & lazy `DetailGpu` verification
+
+use crate::FluidsPlugin;
+use crate::schema::{
+    FluidColliderComponent, FluidDomainComponent, FluidEmitterComponent, FluidFieldComponent,
+    FluidWatcherComponent, FluidsConfig, GPU_FLOW_ROWS_PER_SLOT, SOLVER_FLIP2D, SOLVER_FLIP3D,
+    SOLVER_GAS2D, SOLVER_GAS3D, SOLVER_SHALLOW, project_uses_fluids,
+};
+use crate::sim::FluidsState;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use world::plugin::services::{LightFeed, PluginLight};
+use world::plugin::{InitCtx, PluginId, PluginRegistry, PluginState, QueryCtx, SimPlugin, TickCtx};
+use world::{Entity, Project};
+
+fn empty_project() -> Project {
+    let mut p = world::fixtures::example();
+    p.game.plugin_configs.clear();
+    for e in &mut p.scene.entities {
+        e.components.plugin_data.clear();
+        e.components.extensions.clear();
+    }
+    p
+}
+
+fn step_state(state: &mut FluidsState, project: &Project, ticks: u32) {
+    let stage = world::Stage::from_project(project);
+    let mut physics = world::Physics::new(world::PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states: BTreeMap<PluginId, Box<dyn PluginState>> = BTreeMap::new();
+    let registry = PluginRegistry::default();
+    let plugin = FluidsPlugin;
+    for t in 1..=ticks {
+        let mut ctx = TickCtx {
+            tick: state.tick + 1,
+            dt: 1.0 / world::HZ as f32,
+            seed: 41,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &registry,
+        };
+        let _ = t;
+        plugin.pre_physics(state, &mut ctx).unwrap();
+        plugin.post_physics(state, &mut ctx).unwrap();
+    }
+}
+
+fn run_cmd(state: &mut FluidsState, project: &Project, method: &str, args: Value) -> Value {
+    let stage = world::Stage::from_project(project);
+    let mut physics = world::Physics::new(world::PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    let other_states: BTreeMap<PluginId, Box<dyn PluginState>> = BTreeMap::new();
+    let registry = PluginRegistry::default();
+    let mut ctx = TickCtx {
+        tick: state.tick.max(1),
+        dt: 1.0 / world::HZ as f32,
+        seed: 41,
+        stage: &stage,
+        physics: &mut physics,
+        poses: &mut poses,
+        other_states: &other_states,
+        registry: &registry,
+    };
+    FluidsPlugin
+        .script_command(state, method, &args, &mut ctx)
+        .unwrap()
+}
+
+fn run_query(state: &FluidsState, project: &Project, method: &str, args: Value) -> Value {
+    let stage = world::Stage::from_project(project);
+    let physics = world::Physics::new(world::PhysicsConfig::default()).unwrap();
+    let poses = BTreeMap::new();
+    let states: BTreeMap<PluginId, Box<dyn PluginState>> = BTreeMap::new();
+    let registry = PluginRegistry::default();
+    let ctx = QueryCtx {
+        tick: state.tick,
+        seed: 41,
+        stage: &stage,
+        physics: &physics,
+        poses: &poses,
+        states: &states,
+        registry: &registry,
+    };
+    FluidsPlugin
+        .script_query(state, method, &args, &ctx)
+        .unwrap()
+}
+
+#[test]
+fn dormant_activation_and_entity_component_fallback() {
+    let mut proj = empty_project();
+    assert!(!FluidsPlugin.is_active(&proj));
+    assert!(!project_uses_fluids(&proj));
+
+    // Enabling via pluginConfigs activates plugin
+    proj.game.plugin_configs.insert("fluids".into(), json!({}));
+    assert!(FluidsPlugin.is_active(&proj));
+
+    // Explicitly disabling returns dormant
+    proj.game
+        .plugin_configs
+        .insert("fluids".into(), json!(false));
+    assert!(!FluidsPlugin.is_active(&proj));
+    proj.game.plugin_configs.clear();
+
+    // Entity PluginData["fluids.Domain"] activates plugin
+    let mut ent = Entity {
+        id: "basin_entity".into(),
+        name: "Basin".into(),
+        parent: None,
+        tags: Vec::new(),
+        components: world::Components::default(),
+    };
+    ent.components.plugin_data.insert(
+        "fluids.Domain".into(),
+        serde_json::to_value(FluidDomainComponent {
+            region: 7,
+            solver: SOLVER_SHALLOW,
+            initial_volume: 1.5,
+            ..FluidDomainComponent::default()
+        })
+        .unwrap(),
+    );
+    proj.scene.entities.push(ent);
+    assert!(FluidsPlugin.is_active(&proj));
+
+    // Legacy Extensions["fluids"]["Emitter"] fallback attaches to region 7
+    let mut em_ent = Entity {
+        id: "tap_legacy".into(),
+        name: "Tap".into(),
+        parent: None,
+        tags: Vec::new(),
+        components: world::Components::default(),
+    };
+    let mut legacy_map = BTreeMap::new();
+    legacy_map.insert(
+        "Emitter".into(),
+        json!({
+            "region": 7,
+            "id": 9,
+            "flowM3s": 0.25,
+            "velocity": [0.0, 0.0, 1.0]
+        }),
+    );
+    em_ent
+        .components
+        .extensions
+        .insert("fluids".into(), legacy_map);
+    proj.scene.entities.push(em_ent);
+
+    let ctx = InitCtx {
+        project: &proj,
+        config: &Value::Null,
+        seed: 7,
+    };
+    let boxed = FluidsPlugin.init(&ctx).unwrap();
+    let state = boxed.as_any().downcast_ref::<FluidsState>().unwrap();
+    assert_eq!(state.regions.len(), 1);
+    assert_eq!(state.regions[0].domain.id, 7);
+    assert_eq!(state.regions[0].sources.len(), 1);
+    assert_eq!(state.regions[0].sources[0].id, 9);
+}
+
+#[test]
+fn native_large_grid_removes_wasm_caps_and_packs_gpu_cleanly() {
+    let proj = empty_project();
+    let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 13).unwrap();
+
+    // Create a 12x12x12 = 1728-cell (>320 old Wasm cap!) FLIP3D region with 256 parcels (>96 old Wasm cap!)
+    let ack = run_cmd(
+        &mut state,
+        &proj,
+        "create",
+        json!({
+            "region": 1,
+            "solver": SOLVER_FLIP3D,
+            "mode": 3,
+            "size": [6.0, 6.0, 6.0],
+            "resolution": [12, 12, 12],
+            "particles": 256,
+            "maxSubsteps": 4,
+            "maxSpeed": 8.0,
+            "center": [0.0, 3.0, 0.0]
+        }),
+    );
+    assert_eq!(ack["accepted"], true, "large native FLIP3D rejected: {ack}");
+    assert_eq!(state.regions[0].cells.len(), 1728);
+    assert_eq!(state.regions[0].parcels.len(), 256);
+
+    // Add emitter & step 10 ticks
+    let em = run_cmd(
+        &mut state,
+        &proj,
+        "emitter",
+        json!({
+            "region": 1,
+            "id": 1,
+            "shape": 1,
+            "center": [0.0, 4.0, 0.0],
+            "velocity": [1.0, 0.0, 0.0],
+            "flowM3s": 0.4
+        }),
+    );
+    assert_eq!(em["accepted"], true);
+    step_state(&mut state, &proj, 10);
+
+    let vol = run_query(&state, &proj, "volume", json!({"region": 1}));
+    assert_eq!(vol["liquid"], true);
+    assert!(vol["contained"].as_f64().unwrap() > 0.0);
+    assert!(vol["particles"].as_u64().unwrap() > 0);
+
+    // Verify GPU presentation packet safely downsampled to <=320 cells and <=96 parcels
+    let header_shape = state.gpu_flow[0].rows[3];
+    let gpu_cells = header_shape[0] * header_shape[1] * header_shape[2];
+    assert!(gpu_cells <= 320.0 && gpu_cells > 0.0);
+    assert!(header_shape[3] <= 96.0);
+}
+
+#[test]
+fn all_five_solvers_run_and_satisfy_queries() {
+    let proj = empty_project();
+    let cases = [
+        (SOLVER_GAS2D, [6, 6, 1], 0, 0.0, 0.5, 0.6),
+        (SOLVER_GAS3D, [4, 5, 4], 0, 0.0, 0.6, 0.8),
+        (SOLVER_SHALLOW, [6, 1, 6], 0, 1.2, 0.0, 0.0),
+        (SOLVER_FLIP2D, [6, 6, 1], 48, 0.0, 0.0, 0.0),
+        (SOLVER_FLIP3D, [4, 4, 4], 64, 0.0, 0.0, 0.0),
+    ];
+    for (solver, res, particles, init_vol, init_c, init_h) in cases {
+        let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 99).unwrap();
+        let ack = run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({
+                "region": 1,
+                "solver": solver,
+                "size": [4.0, 4.0, 4.0],
+                "resolution": res,
+                "particles": particles,
+                "maxSubsteps": 2,
+                "initialVolume": init_vol,
+                "initialConcentration": init_c,
+                "initialHeat": init_h,
+                "center": [0.0, 2.0, 0.0]
+            }),
+        );
+        assert_eq!(ack["accepted"], true, "solver {solver} create failed: {ack}");
+        if solver >= SOLVER_FLIP2D {
+            run_cmd(
+                &mut state,
+                &proj,
+                "emitter",
+                json!({"region": 1, "id": 1, "center": [0.0, 3.0, 0.0], "flowM3s": 0.2, "velocity": [0.5, -1.0, 0.0]}),
+            );
+        }
+        step_state(&mut state, &proj, 6);
+        let sample = run_query(
+            &state,
+            &proj,
+            "sample",
+            json!({"region": 1, "point": [0.0, 2.0, 0.0]}),
+        );
+        assert_eq!(sample["found"], true);
+        assert_eq!(sample["inside"], true);
+        assert_eq!(sample["solver"], solver);
+
+        let prof = run_query(&state, &proj, "profile", json!({"region": 1}));
+        assert_eq!(prof["found"], true);
+        assert_eq!(prof["steps"], 6);
+    }
+}
+
+#[test]
+fn thermal_radiator_publishes_light_feed_and_tracks_motion() {
+    let proj = empty_project();
+    let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 17).unwrap();
+
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({
+                "region": 1,
+                "solver": SOLVER_GAS3D,
+                "mode": 3,
+                "size": [2.0, 3.0, 2.0],
+                "resolution": [4, 6, 4],
+                "center": [0.0, 1.5, 0.0],
+                "initialConcentration": 0.8,
+                "initialHeat": 0.9,
+                "maxSubsteps": 2
+            }),
+        )["accepted"],
+        true
+    );
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "radiator",
+            json!({
+                "region": 1,
+                "enabled": true,
+                "ambientK": 300.0,
+                "fullHeatK": 2100.0,
+                "areaPerM3": 0.02,
+                "emissivity": 0.8,
+                "cutoffLux": 1.0,
+                "maxRadius": 8.0,
+                "scattering": 0.35,
+                "priority": 12
+            }),
+        )["accepted"],
+        true
+    );
+
+    step_state(&mut state, &proj, 3);
+
+    // Verify LightFeed exposes a live warm fire light
+    let mut lights: Vec<PluginLight> = Vec::new();
+    state.collect_lights(&mut lights);
+    assert_eq!(lights.len(), 1);
+    assert_eq!(lights[0].id, 1);
+    assert_eq!(lights[0].priority, 12);
+    assert!(lights[0].lumens > 1.0);
+    assert!(lights[0].radius >= 0.1 && lights[0].radius <= 8.0);
+    assert!(lights[0].color.x >= lights[0].color.z, "fire light should be warm");
+
+    // Verify radiation query agrees
+    let rad = run_query(&state, &proj, "radiation", json!({"region": 1}));
+    assert_eq!(rad["found"], true);
+    assert_eq!(rad["enabled"], true);
+    assert_eq!(rad["published"], true);
+    assert!(rad["lumens"].as_f64().unwrap() > 1.0);
+    assert!(rad["powerW"].as_f64().unwrap() > 10.0);
+
+    // Move region and check centroid tracks new world location
+    let old_x = lights[0].position.x;
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "move",
+            json!({"region": 1, "center": [5.0, 1.5, 0.0]}),
+        )["accepted"],
+        true
+    );
+    step_state(&mut state, &proj, 1);
+    lights.clear();
+    state.collect_lights(&mut lights);
+    assert_eq!(lights.len(), 1);
+    assert!(lights[0].position.x > old_x + 4.0);
+
+    // Disable radiator -> extinguishes LightFeed immediately
+    assert_eq!(
+        run_cmd(&mut state, &proj, "radiator", json!({"region": 1, "enabled": false}))["accepted"],
+        true
+    );
+    lights.clear();
+    state.collect_lights(&mut lights);
+    assert!(lights.is_empty());
+}
+
+#[test]
+fn deterministic_snapshot_restore_bit_exact_replay() {
+    let proj = empty_project();
+    let cfg_json: Value =
+        serde_json::from_str(include_str!("data/presets/campfire.json")).unwrap();
+    let cfg: FluidsConfig = serde_json::from_value(cfg_json).unwrap();
+
+    let mut run_a = FluidsState::from_project(&proj, cfg.clone(), 42).unwrap();
+    step_state(&mut run_a, &proj, 15);
+    let snap = run_a.snapshot();
+    assert_eq!(&snap[0..4], b"PEFL");
+
+    // Continue run_a for 20 more ticks
+    step_state(&mut run_a, &proj, 20);
+    let final_a = run_a.snapshot();
+
+    // Restore into fresh run_b and advance the same 20 ticks
+    let mut run_b = FluidsState::from_project(&proj, FluidsConfig::default(), 0).unwrap();
+    run_b.restore(&snap).unwrap();
+    assert_eq!(run_b.snapshot(), snap, "snapshot round-trip must be bit-exact");
+
+    step_state(&mut run_b, &proj, 20);
+    let final_b = run_b.snapshot();
+    assert_eq!(final_a, final_b, "restored replay must be bit-exact");
+
+    // Reject corrupted magic & truncated snapshots
+    let mut bad = snap.clone();
+    bad[0] = b'X';
+    assert!(run_b.restore(&bad).is_err());
+    assert!(run_b.restore(&snap[..12]).is_err());
+}
+
+#[test]
+fn all_nine_presets_parse_validate_and_step() {
+    let proj = empty_project();
+    let presets = [
+        ("fire", include_str!("data/presets/fire.json")),
+        ("flood", include_str!("data/presets/flood.json")),
+        ("fountain", include_str!("data/presets/fountain.json")),
+        ("volcano", include_str!("data/presets/volcano.json")),
+        ("vortex", include_str!("data/presets/vortex.json")),
+        ("campfire", include_str!("data/presets/campfire.json")),
+        ("blaze", include_str!("data/presets/blaze.json")),
+        ("burst", include_str!("data/presets/burst.json")),
+        ("mud", include_str!("data/presets/mud.json")),
+    ];
+    for (name, raw) in presets {
+        let cfg: FluidsConfig = serde_json::from_str(raw)
+            .unwrap_or_else(|e| panic!("preset {name} deserialize failed: {e}"));
+        cfg.validate()
+            .unwrap_or_else(|e| panic!("preset {name} validate failed: {e}"));
+        let mut state = FluidsState::from_project(&proj, cfg, 41)
+            .unwrap_or_else(|e| panic!("preset {name} init failed: {e}"));
+        step_state(&mut state, &proj, 5);
+        assert!(
+            !state.regions.is_empty(),
+            "preset {name} should create at least 1 region"
+        );
+        let is_detail = matches!(name, "campfire" | "blaze" | "burst" | "mud");
+        assert_eq!(state.has_detail(), is_detail, "preset {name} detail mismatch");
+        assert_eq!(
+            state.gpu_detail.is_some(),
+            is_detail,
+            "preset {name} gpu_detail cache mismatch"
+        );
+    }
+}
+
+#[test]
+fn full_psychoscript_command_and_query_parity() {
+    let proj = empty_project();
+    let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 7).unwrap();
+
+    // Schema exposes all 29 methods and all 5 components
+    let schema = FluidsPlugin.script_schema();
+    assert_eq!(schema.methods.len(), 29);
+    assert_eq!(schema.components.len(), 5);
+
+    // 1. validate
+    let val = run_query(
+        &state,
+        &proj,
+        "validate",
+        json!({"region": 1, "solver": 3, "size": [4, 2, 4], "resolution": [4, 1, 4]}),
+    );
+    assert_eq!(val["accepted"], true);
+
+    // 2. create two shallow regions for release/transfer + detail + watch + field + flux + slice
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({"region": 1, "solver": 3, "size": [4, 2, 4], "resolution": [4, 1, 4], "center": [-2, 1, 0], "initialVolume": 8.0, "openFaces": 2}),
+        )["accepted"],
+        true
+    );
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({"region": 2, "solver": 3, "size": [4, 2, 4], "resolution": [4, 1, 4], "center": [2, 1, 0], "initialVolume": 0.0}),
+        )["accepted"],
+        true
+    );
+
+    // 3. material, emitter, drain, setFlow, collider, watch, field, boundary
+    assert_eq!(run_cmd(&mut state, &proj, "material", json!({"region": 1, "density": 1025.0, "roughness": 0.12}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "emitter", json!({"region": 1, "id": 10, "center": [-2, 1, 0], "flowM3s": 0.5}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "setFlow", json!({"region": 1, "source": 10, "flowM3s": 0.25}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "drain", json!({"region": 2, "id": 11, "center": [2, 1, 0], "flowM3s": 0.1}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "collider", json!({"region": 1, "id": 20, "shape": 1, "center": [-0.5, 1, 0], "half": [0.6, 0.8, 0.6]}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "watch", json!({"region": 1, "id": 30, "center": [-2, 0.25, 0], "half": [0.4, 0.2, 0.4], "enter": 0.5, "exit": 0.2}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "field", json!({"region": 1, "id": 40, "kind": 5, "center": [-2, 1, 0], "half": [2, 2, 2], "vector": [1, 0, 0], "strength": 2.0}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "boundary", json!({"region": 1, "face": 1, "provider": 4, "height": 0.5, "velocity": [0.2, 0, 0], "stamp": 0}))["accepted"], true);
+
+    // 4. detail + nozzle + detailInfo
+    assert_eq!(run_cmd(&mut state, &proj, "detail", json!({"region": 1, "enabled": true, "share": 1, "foam": 1.1, "capacity": 10.0}))["accepted"], true);
+    assert_eq!(run_cmd(&mut state, &proj, "nozzle", json!({"region": 1, "source": 10, "shape": 2, "center": [-2, 1, 0], "half": [0.1, 0.1, 0.1]}))["accepted"], true);
+    let dinfo = run_query(&state, &proj, "detailInfo", json!({"region": 1}));
+    assert_eq!(dinfo["found"], true);
+    assert_eq!(dinfo["enabled"], true);
+    assert_eq!(dinfo["liquid"], true);
+    assert!(dinfo["particles"].as_u64().unwrap() > 0);
+
+    step_state(&mut state, &proj, 4);
+
+    // 5. Queries: inspect, contact, sampleBatch, flux, slice, fieldAt
+    let insp = run_query(&state, &proj, "inspect", json!({"region": 1, "source": 10}));
+    assert_eq!(insp["sourceFound"], true);
+    assert!((insp["flowM3s"].as_f64().unwrap() - 0.25).abs() < 1e-5);
+
+    let cont = run_query(&state, &proj, "contact", json!({"region": 1, "id": 30}));
+    assert_eq!(cont["found"], true);
+    assert_eq!(cont["samples"], 27);
+
+    let batch = run_query(
+        &state,
+        &proj,
+        "sampleBatch",
+        json!({"region": 1, "points": [[-2, 0.2, 0], [-1.5, 0.2, 0], [10, 10, 10], [-2, 1.8, 0]]}),
+    );
+    assert_eq!(batch["inside"][0], true);
+    assert_eq!(batch["inside"][2], false);
+
+    let flx = run_query(
+        &state,
+        &proj,
+        "flux",
+        json!({"region": 1, "center": [-2, 0.25, 0], "axis": [1, 0, 0], "extent": [2, 1, 0]}),
+    );
+    assert_eq!(flx["available"], true);
+    assert_eq!(flx["samples"], 16);
+
+    let slc = run_query(&state, &proj, "slice", json!({"region": 1, "start": 0, "particles": false}));
+    assert_eq!(slc["count"], 16);
+
+    let fa = run_query(&state, &proj, "fieldAt", json!({"region": 1, "point": [-2, 1, 0], "id": 40}));
+    assert_eq!(fa["found"], true);
+    assert!(fa["acceleration"][0].as_f64().unwrap() > 0.0);
+
+    // 6. release + transfer idempotency & conflict detection
+    let rel1 = run_cmd(
+        &mut state,
+        &proj,
+        "release",
+        json!({"source": 1, "destination": 2, "gate": 20, "event": 77, "stamp": 1, "volume": 2.0, "spill": false}),
+    );
+    assert_eq!(rel1["accepted"], true);
+    // Exact replay increments duplicates
+    let rel_dup = run_cmd(
+        &mut state,
+        &proj,
+        "release",
+        json!({"source": 1, "destination": 2, "gate": 20, "event": 77, "stamp": 1, "volume": 2.0, "spill": false}),
+    );
+    assert_eq!(rel_dup["accepted"], true);
+    // Changed terms on same event ID returns code 8
+    let rel_bad = run_cmd(
+        &mut state,
+        &proj,
+        "release",
+        json!({"source": 1, "destination": 2, "gate": 20, "event": 77, "stamp": 1, "volume": 3.0, "spill": false}),
+    );
+    assert_eq!(rel_bad["accepted"], false);
+    assert_eq!(rel_bad["code"], 8);
+
+    let tr = run_query(&state, &proj, "transfer", json!({"event": 77}));
+    assert_eq!(tr["found"], true);
+    assert_eq!(tr["duplicates"], 1);
+    assert!(tr["credited"].as_f64().unwrap() > 1.9);
+
+    // 7. gas visibility query + visual-only cacheFrame
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({"region": 3, "solver": 2, "mode": 3, "size": [2, 2, 2], "resolution": [3, 3, 3], "initialConcentration": 0.5}),
+        )["accepted"],
+        true
+    );
+    let vis = run_query(
+        &state,
+        &proj,
+        "visibility",
+        json!({"region": 3, "start": [-1, 0, 0], "end": [1, 0, 0], "steps": 8}),
+    );
+    assert_eq!(vis["available"], true);
+    assert!(vis["opticalDepth"].as_f64().unwrap() > 0.0);
+    assert!(vis["transmittance"].as_f64().unwrap() < 1.0);
+
+    // Visual-only cacheFrame
+    assert_eq!(
+        run_cmd(
+            &mut state,
+            &proj,
+            "create",
+            json!({"region": 4, "solver": 2, "mode": 1, "size": [2, 2, 2], "resolution": [2, 2, 2], "material": 5}),
+        )["accepted"],
+        true
+    );
+    let mut rows = vec![[0.0f32; 4]; GPU_FLOW_ROWS_PER_SLOT];
+    rows[0] = [4.0, 2.0, 1.0, 10.0];
+    rows[1] = [0.0, 0.0, 0.0, 5.0];
+    rows[2] = [2.0, 2.0, 2.0, 0.0];
+    rows[3] = [2.0, 2.0, 2.0, 0.0];
+    rows[4] = [0.0, 0.0, 0.0, 1.0];
+    rows[7] = [1.33, 0.2, 0.7, 0.0];
+    let cf = run_cmd(
+        &mut state,
+        &proj,
+        "cacheFrame",
+        json!({
+            "region": 4,
+            "first": &rows[0..212],
+            "second": &rows[212..424],
+            "third": &rows[424..636],
+            "fourth": &rows[636..848],
+        }),
+    );
+    assert_eq!(cf["accepted"], true, "cacheFrame rejected: {cf}");
+    let insp4 = run_query(&state, &proj, "inspect", json!({"region": 4}));
+    assert_eq!(insp4["cached"], true);
+    assert_eq!(insp4["cacheTick"], 10);
+}
+
+#[test]
+fn component_validation_covers_all_five_structs() {
+    assert!(FluidDomainComponent::default().validate().is_ok());
+    assert!(FluidEmitterComponent::default().validate().is_ok());
+    assert!(FluidColliderComponent::default().validate().is_ok());
+    assert!(FluidFieldComponent::default().validate().is_ok());
+    assert!(FluidWatcherComponent::default().validate().is_ok());
+
+    let mut bad_watch = FluidWatcherComponent::default();
+    bad_watch.enter = 0.2;
+    bad_watch.exit = 0.5;
+    assert!(bad_watch.validate().is_err());
+}
+
+// ============================================================================
+// Authoring / Cooker Tests (`feature = "author"`)
+// ============================================================================
+
+#[cfg(feature = "author")]
+mod author_tests {
+    use super::*;
+    use crate::author::{PRESETS, cook_handle};
+    use engine::plugin::{AuthorPlugin, CommandRegistry, SchemaRegistry};
+
+    #[test]
+    fn author_registers_all_commands_and_schemas() {
+        let mut cmds = CommandRegistry::new();
+        FluidsPlugin.register_commands(&mut cmds).unwrap();
+        for expected in [
+            "fluids.describe",
+            "fluids.create",
+            "fluids.edit",
+            "fluids.translate",
+            "fluids.validate",
+            "fluids.budget",
+            "fluids.compile",
+            "fluids.configure",
+            "fluids.clear",
+            "fluids.inspect",
+        ] {
+            assert!(cmds.get(expected).is_some(), "missing command {expected}");
+        }
+
+        let mut schemas = SchemaRegistry::new();
+        FluidsPlugin.register_schemas(&mut schemas).unwrap();
+        for expected in [
+            "fluids.Domain",
+            "fluids.Emitter",
+            "fluids.Collider",
+            "fluids.Field",
+            "fluids.Watcher",
+        ] {
+            assert!(schemas.get(expected).is_some(), "missing schema {expected}");
+        }
+    }
+
+    #[test]
+    fn cooker_handles_all_nine_presets_and_edit_translate_patch_op() {
+        let desc = cook_handle("describe", &json!({})).unwrap();
+        assert_eq!(desc["id"], "fluids");
+        assert_eq!(desc["presets"].as_array().unwrap().len(), 9);
+
+        for name in PRESETS {
+            let compiled = cook_handle(
+                "compile",
+                &json!({"preset": name, "entities": ["baffle"]}),
+            )
+            .unwrap_or_else(|e| panic!("compile preset {name} failed: {e}"));
+            assert_eq!(compiled["ok"], true);
+            assert!(compiled["plan"]["calls"].is_array());
+            assert!(compiled["pluginConfig"]["regions"].is_array());
+            let detailed = matches!(name, "campfire" | "blaze" | "burst" | "mud");
+            assert_eq!(compiled["allocation"].get("detail").is_some(), detailed);
+        }
+
+        // JSON Pointer atomic edit + expected SHA-256 check
+        let created = cook_handle("create", &json!({"preset": "flood"})).unwrap();
+        let sha = created["documentSha256"].as_str().unwrap();
+        let edited = cook_handle(
+            "edit",
+            &json!({
+                "source": created["source"],
+                "expected": sha,
+                "ops": [
+                    {"op": "replace", "path": "/regions/0/emitters/0/flowM3s", "value": 1.25}
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(edited["source"]["regions"][0]["emitters"][0]["flowM3s"], 1.25);
+
+        // Translate shifts world coordinates cleanly
+        let moved = cook_handle(
+            "translate",
+            &json!({"preset": "vortex", "offset": [3.0, 1.0, -2.0]}),
+        )
+        .unwrap();
+        let orig = cook_handle("create", &json!({"preset": "vortex"})).unwrap();
+        let ox = orig["source"]["regions"][0]["center"][0].as_f64().unwrap();
+        let mx = moved["source"]["regions"][0]["center"][0].as_f64().unwrap();
+        assert!((mx - (ox + 3.0)).abs() < 1e-6);
+
+        // Invalid validate returns ok: false with issues instead of error
+        let bad = cook_handle("validate", &json!({"source": {"schema": 1, "name": "bad", "regions": []}})).unwrap();
+        assert_eq!(bad["ok"], false);
+        assert!(!bad["issues"].as_array().unwrap().is_empty());
+
+        // patch_op configures and clears game.pluginConfigs["fluids"]
+        let mut proj = empty_project();
+        FluidsPlugin
+            .patch_op("fluids.configure", &json!({"preset": "campfire"}), &mut proj)
+            .unwrap()
+            .unwrap();
+        assert!(proj.game.plugin_configs.contains_key("fluids"));
+        assert!(FluidsPlugin.is_active(&proj));
+
+        FluidsPlugin
+            .patch_op("fluids.clear", &json!({}), &mut proj)
+            .unwrap()
+            .unwrap();
+        assert!(!proj.game.plugin_configs.contains_key("fluids"));
+        assert!(!FluidsPlugin.is_active(&proj));
+    }
+}
+
+// ============================================================================
+// Render & WGSL Validation Tests (`feature = "render"`)
+// ============================================================================
+
+#[cfg(feature = "render")]
+mod render_tests {
+    use super::*;
+    use crate::render::{FluidsRenderInstance, shaders};
+    use render::plugin::{
+        FrameView, GpuCtx, RenderPlugin, RenderPluginInstance, RenderStage,
+        create_plugin_frame_bind_group_layout,
+    };
+
+    #[test]
+    fn naga_validates_all_30_wgsl_shaders_with_zero_legacy_macros() {
+        let all = shaders::all_linked_shaders();
+        assert_eq!(all.len(), 30, "expected all 30 coarse + detail shaders");
+
+        for (name, src) in &all {
+            assert!(
+                !src.contains("oe:repeat"),
+                "{name} still contains legacy oe:repeat macro"
+            );
+            assert!(
+                !src.contains("oe.screen.zw"),
+                "{name} still contains legacy oe.screen.zw"
+            );
+
+            let module = naga::front::wgsl::parse_str(src).unwrap_or_else(|e| {
+                panic!(
+                    "WGSL parse error in {name}:\n{}",
+                    e.emit_to_string(src)
+                )
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&module).unwrap_or_else(|e| {
+                panic!(
+                    "WGSL naga validation error in {name}:\n{}",
+                    e.emit_to_string(src)
+                )
+            });
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_wgpu_pipelines_and_lazy_detail_allocation() {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        fn wait<F: std::future::Future>(f: F) -> F::Output {
+            let mut f = std::pin::pin!(f);
+            let waker = Waker::from(Arc::new(NoopWake));
+            let mut cx = Context::from_waker(&waker);
+            loop {
+                if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+                    return v;
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return; // No GPU adapter on headless CI
+        };
+        let Ok((device, queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("pe-fluids test device"),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let frame_bgl = create_plugin_frame_bind_group_layout(&device);
+        let gpu = GpuCtx {
+            device: &device,
+            queue: &queue,
+            hdr_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: wgpu::TextureFormat::Depth32Float,
+            extent: [128, 72],
+            frame_bind_group_layout: &frame_bgl,
+        };
+
+        // 1. Dormant project is inactive
+        let dormant = empty_project();
+        assert!(!<FluidsPlugin as RenderPlugin>::is_active(&FluidsPlugin, &dormant));
+        assert_eq!(
+            <FluidsPlugin as RenderPlugin>::stages(&FluidsPlugin),
+            &[RenderStage::PreCompute, RenderStage::Translucent]
+        );
+
+        // 2. Coarse-only project allocates ONLY CoarseGpu (lazy detail == false!)
+        let mut coarse_proj = empty_project();
+        coarse_proj.game.plugin_configs.insert(
+            "fluids".into(),
+            serde_json::from_str(include_str!("data/presets/flood.json")).unwrap(),
+        );
+        assert!(<FluidsPlugin as RenderPlugin>::is_active(
+            &FluidsPlugin,
+            &coarse_proj
+        ));
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut coarse_inst = FluidsRenderInstance::new(&gpu, &coarse_proj).unwrap();
+        assert!(
+            !coarse_inst.has_detail_gpu(),
+            "coarse-only project must NOT allocate DetailGpu"
+        );
+        let err = wait(scope.pop());
+        assert!(err.is_none(), "CoarseGpu wgpu validation error: {err:?}");
+
+        // 3. Runtime detail activation lazily allocates all 21 DetailGpu pipelines with zero errors!
+        let mut detail_proj = empty_project();
+        detail_proj.game.plugin_configs.insert(
+            "fluids".into(),
+            serde_json::from_str(include_str!("data/presets/campfire.json")).unwrap(),
+        );
+        let detail_cfg = FluidsConfig::from_project(&detail_proj).unwrap().unwrap();
+        let mut detail_state = FluidsState::from_project(&detail_proj, detail_cfg, 41).unwrap();
+        step_state(&mut detail_state, &detail_proj, 2);
+        assert!(detail_state.has_detail_active);
+
+        let scope2 = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let frame = FrameView::default();
+        coarse_inst.prepare(&gpu, Some(&detail_state), &frame);
+        assert!(
+            coarse_inst.has_detail_gpu(),
+            "prepare() must lazily allocate DetailGpu when detail activates"
+        );
+        coarse_inst.resize(&gpu, [256, 144]);
+        let report = coarse_inst.report();
+        assert_eq!(report["detailAllocated"], true);
+        assert_eq!(report["detailActive"], true);
+        let err2 = wait(scope2.pop());
+        assert!(err2.is_none(), "DetailGpu wgpu validation error: {err2:?}");
+    }
+}

@@ -1,436 +1,517 @@
-//! Lightweight gaze for full rosters. A stable placement owns one joint.
-//! Authoring chooses the forward frame, optional moving target and marker.
-use crate::{geometry::*, *};
-const LAYER: u32 = key("Attention");
-const CAP: usize = 256;
-fn read<T: psy::Words>(id: u32, k: &str) -> T {
-    component(id, LAYER, k)
-}
-fn emit<T: psy::Words>(id: u32, k: &str, v: T) {
-    write(id, LAYER, k, &v)
-}
-const MEMBER: u32 = key("AttentionMember");
-const STYLE: u32 = key("AttentionStyle");
+//! Rate-limited, critically damped gaze layer (`Attention`, `AttentionPlan`,
+//! `AttentionStyle`, `AttentionMember`) with spatial budget scheduling,
+//! heading-history bearing reconstruction, and `gazeState` inspection.
 
-// A shared style carries immutable mesh and response settings. Timings,
-// filters, ownership and any captured points still belong to one actor.
-// The host already checkpoints the whole Store and rolls it back on failure.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct State {
-    id: u32,
-    sample: u32,
-    source: u32,
-    captured: u32,
-    history_tick: u32,
-    requested: [f32; 2],
-    motion: V4,
-    history: [f32; 2],
-    incoming: V3,
-    prior: V3,
-    solved: V3,
+use crate::bindings::{ActorJointCache, apply_attention_to_cache};
+use crate::impl_bin_struct;
+use crate::math::{
+    ActorPose, UP, V2, V3, V4, actor_pose, axis_angle_quat, fnv1a_32, hash_u32, len_sq, norm_quat,
+    qinv, qmul, qnorm, quat_from_mat4, rot, signed_angle_2d, sqrt_f32, sub,
+};
+use crate::schedule::{self, HeadingHistory};
+use crate::schema::{
+    AttentionComponent, AttentionMemberComponent, AttentionPlanComponent, AttentionStyleComponent,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::f32::consts::FRAC_PI_2;
+use world::Result;
+use world::arcade::Presentation;
+use world::physics::Physics;
+
+/// Per-actor gaze filter and marker observation state (persisted for shared-style members).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GazeFilterState {
+    pub sample_tick: u32,
+    pub source_tick: u32,
+    pub observed_tick: u32,
+    pub history_tick: u32,
+    pub requested: V2,
+    pub motion: V4,
+    pub history: V2,
+    pub incoming: V3,
+    pub prior: V3,
+    pub solved: V3,
 }
-impl State {
-    fn read_control(id: u32, fresh: bool) -> Self {
+
+impl_bin_struct!(GazeFilterState {
+    sample_tick,
+    source_tick,
+    observed_tick,
+    history_tick,
+    requested,
+    motion,
+    history,
+    incoming,
+    prior,
+    solved
+});
+
+impl GazeFilterState {
+    fn from_individual(a: &AttentionComponent, fresh: bool) -> Self {
         Self {
-            id,
-            sample: read(id, "sampleTick"),
-            source: if fresh { read(id, "sourceTick") } else { 0 },
-            motion: read(id, "motion"),
-            requested: read(id, "requested"),
-            ..Default::default()
+            sample_tick: a.sample_tick,
+            source_tick: if fresh { a.source_tick } else { 0 },
+            observed_tick: a.observed_tick,
+            history_tick: a.history_tick,
+            requested: a.requested,
+            motion: a.motion,
+            history: a.history,
+            incoming: a.incoming,
+            prior: a.prior,
+            solved: a.solved,
         }
     }
-    fn read_all(id: u32) -> Self {
-        Self {
-            captured: read(id, "observedTick"),
-            history_tick: read(id, "historyTick"),
-            incoming: read(id, "incoming"),
-            prior: read(id, "prior"),
-            solved: read(id, "solved"),
-            history: read(id, "history"),
-            ..Self::read_control(id, true)
-        }
-    }
-    fn commit(&self, tick: u32, watch: bool, fresh: bool) {
-        let id = self.id;
+
+    fn commit_to_individual(&self, a: &mut AttentionComponent, tick: u32, watch: bool, fresh: bool) {
         if fresh {
-            emit(id, "historyTick", self.history_tick);
-            emit(id, "history", self.history);
+            a.history_tick = self.history_tick;
+            a.history = self.history;
         }
-        if self.sample == tick {
-            emit(id, "sampleTick", self.sample);
-            emit(id, "requested", self.requested);
+        if self.sample_tick == tick {
+            a.sample_tick = self.sample_tick;
+            a.requested = self.requested;
         }
-        emit(id, "motion", self.motion);
-        emit(id, "sourceTick", self.source);
+        a.motion = self.motion;
+        a.source_tick = self.source_tick;
         if watch {
-            emit(id, "incoming", self.incoming)
+            a.incoming = self.incoming;
         }
     }
 }
 
-#[repr(C)]
-pub struct Roster {
-    // One-based references with at most 1/2 load. The component owns the
-    // membership. Re-entries reuse the same deterministic filter history.
-    table: [u32; CAP * 2],
-    count: u32,
-    rows: [State; CAP],
+/// Unbounded deterministic shared-style gaze roster (`BTreeMap` replaces 256-slot hash table).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GazeRoster {
+    pub rows: BTreeMap<String, GazeFilterState>,
 }
-impl Roster {
-    fn locate(&self, id: u32) -> usize {
-        let mut index = id.wrapping_mul(0x9e3779b9).wrapping_shr(23) as usize;
-        while self.table[index] != 0 {
-            let row = (self.table[index] - 1) as usize;
-            if self.rows[row].id == id {
-                break;
-            }
-            index = (index + 1) & (CAP * 2 - 1);
+
+impl_bin_struct!(GazeRoster { rows });
+
+impl GazeRoster {
+    pub fn inspect(
+        &self,
+        args: &Value,
+        attentions: &BTreeMap<String, AttentionComponent>,
+        members: &BTreeMap<String, AttentionMemberComponent>,
+    ) -> Value {
+        let actor = args.get("actor").and_then(Value::as_str).unwrap_or("");
+        if let Some(m) = members.get(actor) {
+            let filter = self.rows.get(actor).cloned().unwrap_or_default();
+            return json!({
+                "found": m.cadence > 0,
+                "shared": true,
+                "style": m.style,
+                "cadence": m.cadence,
+                "capture": m.capture,
+                "sampleTick": filter.sample_tick,
+                "sourceTick": filter.source_tick,
+                "observedTick": filter.observed_tick,
+                "historyTick": filter.history_tick,
+                "motion": filter.motion,
+                "requested": filter.requested,
+                "history": filter.history,
+                "incoming": filter.incoming,
+                "solved": filter.solved,
+                "prior": filter.prior,
+            });
         }
-        index
-    }
-    fn find(&self, id: u32) -> State {
-        let slot = self.table[self.locate(id)];
-        if slot == 0 {
-            State::default()
-        } else {
-            self.rows[(slot - 1) as usize]
+        if let Some(a) = attentions.get(actor) {
+            return json!({
+                "found": a.cadence > 0,
+                "shared": false,
+                "style": null,
+                "cadence": a.cadence,
+                "capture": a.capture,
+                "sampleTick": a.sample_tick,
+                "sourceTick": a.source_tick,
+                "observedTick": a.observed_tick,
+                "historyTick": a.history_tick,
+                "motion": a.motion,
+                "requested": a.requested,
+                "history": a.history,
+                "incoming": a.incoming,
+                "solved": a.solved,
+                "prior": a.prior,
+            });
         }
-    }
-    fn enter(&mut self, id: u32) -> Option<&mut State> {
-        let index = self.locate(id);
-        if self.table[index] == 0 {
-            if self.count as usize >= CAP {
-                return None;
-            }
-            self.rows[self.count as usize] = State {
-                id,
-                ..Default::default()
-            };
-            self.count += 1;
-            self.table[index] = self.count;
-        }
-        Some(&mut self.rows[(self.table[index] - 1) as usize])
-    }
-    pub fn inspect(&self, id: u32) {
-        let mut style = 0u32;
-        let shared = id != 0 && get(id, MEMBER, key("style"), &mut style);
-        let layer = if shared { MEMBER } else { LAYER };
-        let cadence = component::<u32>(id, layer, "cadence");
-        let filter = if shared {
-            self.find(id)
-        } else {
-            State::read_all(id)
-        };
-        output("found", (cadence > 0) as u32);
-        output("shared", shared as u32);
-        output("style", style);
-        output("cadence", cadence);
-        output("capture", component::<u32>(id, layer, "capture"));
-        output("sampleTick", filter.sample);
-        output("sourceTick", filter.source);
-        output("observedTick", filter.captured);
-        output("historyTick", filter.history_tick);
-        output("motion", filter.motion);
-        output("requested", filter.requested);
-        output("history", filter.history);
-        output("incoming", filter.incoming);
-        output("solved", filter.solved);
-        output("prior", filter.prior);
+        json!({
+            "found": false,
+            "shared": false,
+            "style": null,
+            "cadence": 0,
+            "capture": false,
+            "sampleTick": 0,
+            "sourceTick": 0,
+            "observedTick": 0,
+            "historyTick": 0,
+            "motion": [0.0, 0.0, 0.0, 0.0],
+            "requested": [0.0, 0.0],
+            "history": [0.0, 0.0],
+            "incoming": [0.0, 0.0, 0.0],
+            "solved": [0.0, 0.0, 0.0],
+            "prior": [0.0, 0.0, 0.0],
+        })
     }
 }
 
-#[derive(Clone, Copy)]
-struct Input {
-    entity: u32,
-    kind: u32,
+#[derive(Clone)]
+struct GazeConfig {
+    placement: [u32; 4],
+    basis: V4,
+    point: V3,
+    target: Option<String>,
+    limits: V2,
+    response: V2,
+    noise: f32,
+    weight: f32,
 }
-impl Input {
-    fn field<T: psy::Words>(&self, k: &str) -> T {
-        component(self.entity, self.kind, k)
+
+impl From<&AttentionComponent> for GazeConfig {
+    fn from(a: &AttentionComponent) -> Self {
+        Self {
+            placement: a.placement,
+            basis: a.basis,
+            point: a.point,
+            target: a.target.clone(),
+            limits: a.limits,
+            response: a.response,
+            noise: a.noise,
+            weight: a.weight,
+        }
     }
 }
 
-fn spin(a: f32, axis: V3) -> V4 {
-    // Half angle stays within ±0.75 rad. Normalize after polynomial evaluation.
-    let x = 0.5 * a;
-    let s = x * x;
-    row(
-        scale(axis, x * (1. - s * (1. / 6. - s / 120.))),
-        1. - s * (0.5 - s * (1. / 24. - s / 720.)),
-    )
+impl From<&AttentionStyleComponent> for GazeConfig {
+    fn from(s: &AttentionStyleComponent) -> Self {
+        Self {
+            placement: s.placement,
+            basis: s.basis,
+            point: s.point,
+            target: s.target.clone(),
+            limits: s.limits,
+            response: s.response,
+            noise: s.noise,
+            weight: s.weight,
+        }
+    }
 }
+
+#[allow(clippy::too_many_arguments)]
 fn pursue(
-    id: u32,
+    actor_id: &str,
     seed: u32,
     tick: u32,
-    core: &psy::JointRead,
-    mesh: [u32; 8],
-    pins: [u32; 4],
     gain: f32,
     fresh: bool,
     watch: bool,
-    history: &schedule::History,
-    config: Input,
-    state: &mut State,
+    history: &HeadingHistory,
+    cfg: &GazeConfig,
+    state: &mut GazeFilterState,
     period: u32,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    pose_cache: &mut BTreeMap<String, ActorJointCache>,
 ) -> i32 {
-    if core.tick != tick || core.flags & psy::JOINT_FIXED != 0 {
-        return 71;
-    }
-    let [part, asset, node, tip] = pins;
-    let elapsed = state.sample;
-    let basis = config.field::<V4>("basis");
+    let [_part, _asset, node, tip] = cfg.placement;
+    let root = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
+    let (origin, base_world_rot) = if let Some(cache) = pose_cache.get(actor_id)
+        && let Some(m) = cache.matrix(node)
+    {
+        (m.w_axis.truncate().to_array(), quat_from_mat4(&m))
+    } else {
+        (root.translation.to_array(), root.rotation.to_array())
+    };
+    let incoming_tip = if watch {
+        if let Some(cache) = pose_cache.get(actor_id)
+            && let Some(m) = cache.matrix(tip)
+        {
+            m.w_axis.truncate().to_array()
+        } else {
+            let tip_local = [0.0, 0.0, 0.2];
+            root.world_point(tip_local)
+        }
+    } else {
+        [0.0; 3]
+    };
+
+    let basis = qnorm(cfg.basis);
     let mut requested = state.requested;
     let mut motion = state.motion;
-    // Reconstruct only the angular filter when a slot resumes. Share the
-    // ordinary current-direction fallback with moving targets. Grounded
-    // observers can optionally recover prior bearing from ranked root poses.
     let steps = if fresh {
-        tick.saturating_sub(state.source).clamp(1, 60)
+        tick.saturating_sub(state.source_tick).clamp(1, 60)
     } else {
         1
     };
+    let actor_key = fnv1a_32(actor_id);
     let mut bearing = None;
-    if fresh || elapsed == 0 || tick.wrapping_add(id) % period == 0 {
-        let target = config.field::<u32>("target");
-        let point = config.field::<V3>("point");
-        let objective = if target == 0 {
-            point
-        } else {
-            let Some(owner) = psy::pose(target) else {
-                return 72;
-            };
-            world(&owner, point)
+    if fresh || state.sample_tick == 0 || tick.wrapping_add(actor_key) % period == 0 {
+        let objective = match cfg.target.as_deref().filter(|s| !s.is_empty()) {
+            None => cfg.point,
+            Some(target_id) => {
+                let Some(owner) = actor_pose(target_id, physics, poses) else {
+                    return 72;
+                };
+                owner.world_point(cfg.point)
+            }
         };
-        let origin = [core.current[12], core.current[13], core.current[14]];
-        let face = qmul(bindings::quat(&core.current), basis);
+        let face = qmul(base_world_rot, basis);
         let direction = rot(qinv(face), sub(objective, origin));
         let [x, y, z] = direction;
-        let r = root(x * x + z * z);
-        let mut yaw = matcher::angle([0., 1.], [x, z]);
-        // Retain the prior turn side through a small rear-facing deadband.
-        if z < 0. && x.abs() < r * 0.14 && yaw * requested[0] < 0. {
+        let r = sqrt_f32(x * x + z * z);
+        let mut yaw = signed_angle_2d([0.0, 1.0], [x, z]);
+        if z < 0.0 && x.abs() < r * 0.14 && yaw * requested[0] < 0.0 {
             yaw = -yaw;
         }
-        requested = [yaw, matcher::angle([0., 1.], [y, r])];
+        requested = [yaw, signed_angle_2d([0.0, 1.0], [y, r])];
         if fresh {
-            if target == 0 && yaw.abs() < core::f32::consts::FRAC_PI_2 {
-                bearing = history.bearing(id, tick, point);
+            if cfg.target.as_deref().is_none_or(str::is_empty) && yaw.abs() < FRAC_PI_2 {
+                bearing = history.bearing(actor_id, tick, cfg.point);
             }
-            let (span, delta) = bearing.unwrap_or((0, 0.));
+            let (span, delta) = bearing.unwrap_or((0, 0.0));
             state.history_tick = tick;
             state.history = [span as f32, delta];
         }
-        state.sample = tick;
+        state.sample_tick = tick;
         state.requested = requested;
     }
-    let [yaw, pitch] = config.field::<[f32; 2]>("limits");
-    let [frequency, speed] = config.field::<[f32; 2]>("response");
-    let strength = config.field::<f32>("noise");
-    let h = frequency / 60.;
-    let damping = 1. / (1. + h * (1. + h * (0.5 + h / 6.)));
+
+    let [yaw_lim, pitch_lim] = cfg.limits;
+    let [frequency, speed] = cfg.response;
+    let strength = cfg.noise;
+    let h = frequency / world::HZ as f32;
+    let damping = 1.0 / (1.0 + h * (1.0 + h * (0.5 + h / 6.0)));
     for skipped in (0..steps).rev() {
-        let glance = hash(seed ^ id ^ hash(tick.saturating_sub(skipped) / 31));
-        let mut velocity = [0.; 2];
-        let mut goal = [0.; 2];
+        let glance = hash_u32(seed ^ actor_key ^ hash_u32(tick.saturating_sub(skipped) / 31));
+        let mut velocity = [0.0f32; 2];
+        let mut goal = [0.0f32; 2];
         let mut direction = requested;
-        if skipped > 0 {
-            if let Some((span, delta)) = bearing {
-                let phase = tick.saturating_sub(skipped).wrapping_add(id) % period;
-                let age = (skipped + phase).min(span);
-                direction[0] += delta * (age as f32 / span as f32);
-            }
+        if skipped > 0
+            && let Some((span, delta)) = bearing
+        {
+            let phase = tick.saturating_sub(skipped).wrapping_add(actor_key) % period;
+            let age = (skipped + phase).min(span);
+            direction[0] += delta * (age as f32 / span as f32);
         }
         for k in 0..2 {
-            let offset = ((glance >> (k * 16)) & 65535) as f32 / 32767.5 - 1.;
-            let limit = [yaw, pitch][k];
+            let offset = ((glance >> (k * 16)) & 65_535) as f32 / 32_767.5 - 1.0;
+            let limit = [yaw_lim, pitch_lim][k];
             goal[k] = (direction[k] + offset * strength).clamp(-limit, limit);
             let delta = goal[k] - motion[k];
-            // Implicit decay of a critically damped spring, in radians/second.
-            velocity[k] = (motion[2 + k] * (1. - h) + frequency * h * delta) * damping;
+            velocity[k] = (motion[2 + k] * (1.0 - h) + frequency * h * delta) * damping;
         }
-        let max_scale = speed / root(len_sq(velocity)).max(0.000001);
+        let max_scale = speed / sqrt_f32(len_sq(velocity)).max(1e-6);
         for k in 0..2 {
-            let limit = [yaw, pitch][k];
-            let next = (motion[k] + velocity[k] * max_scale.min(1.) / 60.).clamp(-limit, limit);
-            motion[2 + k] = (next - motion[k]) * 60.;
+            let limit = [yaw_lim, pitch_lim][k];
+            let next = (motion[k] + velocity[k] * max_scale.min(1.0) / world::HZ as f32)
+                .clamp(-limit, limit);
+            motion[2 + k] = (next - motion[k]) * world::HZ as f32;
             motion[k] = next;
         }
     }
-    let seek = qmul(spin(motion[0], UP), spin(-motion[1], [1., 0., 0.]));
-    let applied = qmul(core.rotation, qmul(qmul(basis, seek), qinv(basis)));
-    let weight = config.field::<f32>("weight") * gain;
-    if weight > 0. {
-        psy::joint_write(
-            id,
-            part,
-            asset,
+
+    let seek = qmul(
+        axis_angle_quat(UP, motion[0]),
+        axis_angle_quat([1.0, 0.0, 0.0], -motion[1]),
+    );
+    let weight = (cfg.weight * gain).clamp(0.0, 1.0);
+    if weight > 0.0 {
+        let full_rot = qnorm(qmul(base_world_rot, qmul(qmul(basis, seek), qinv(basis))));
+        let blended = crate::math::qmix(base_world_rot, full_rot, weight);
+        apply_attention_to_cache(
+            actor_id,
             node,
-            &psy::JointWrite {
-                version: psy::JOINT_VERSION,
-                stage: psy::AFTER_IK,
-                mesh_id: mesh,
-                rotation: normalized(applied, IDENTITY),
-                weights: [0., weight, 0.],
-                ..Default::default()
-            },
+            tip,
+            tick,
+            norm_quat(blended),
+            pose_cache,
+            root,
         );
     }
+
     state.motion = motion;
-    state.source = tick;
+    state.source_tick = tick;
     if watch {
-        let point = match psy::joint_read(id, part, asset, tip, mesh, psy::JOINT_CORE) {
-            Ok(r) => r,
-            Err(status) => return 60 + status as i32,
-        };
-        state.incoming = [point.current[12], point.current[13], point.current[14]];
+        state.incoming = incoming_tip;
     }
     0
 }
 
-pub fn update(capture: bool, history: &mut schedule::History, roster: &mut Roster) -> i32 {
-    const PLAN: u32 = key("AttentionPlan");
-    let mut plans = [0; 2];
-    let count = psy::members(PLAN, 0, &mut plans);
-    if count > 1 {
-        return 74;
+/// Run the spatial attention scheduler and damped gaze solver (`capture == false` in `Animation`,
+/// `capture == true` in `PostPhysics`).
+#[allow(clippy::too_many_arguments)]
+pub fn update(
+    tick: u32,
+    seed: u32,
+    capture: bool,
+    plans: &mut BTreeMap<String, AttentionPlanComponent>,
+    attentions: &mut BTreeMap<String, AttentionComponent>,
+    styles: &BTreeMap<String, AttentionStyleComponent>,
+    members: &BTreeMap<String, AttentionMemberComponent>,
+    history: &mut HeadingHistory,
+    roster: &mut GazeRoster,
+    physics: &Physics,
+    poses: &BTreeMap<String, Presentation>,
+    pose_cache: &mut BTreeMap<String, ActorJointCache>,
+) -> Result<()> {
+    if plans.len() > 1 {
+        return Err("character-animation: at most one AttentionPlan is allowed (code 74)".into());
     }
-    // Preserve dynamically toggled recording and avoid a second full
-    // selection pass when the animation stage had no observation requests.
-    let previous = if count == 1 {
-        component::<u32>(plans[0], PLAN, "watchers")
+    let plan_owner = plans.keys().next().cloned();
+    let previous_watchers = plan_owner
+        .as_deref()
+        .and_then(|o| plans.get(o))
+        .map_or(0, |p| p.watchers);
+    if plan_owner.is_some() && capture && previous_watchers == 0 {
+        return Ok(());
+    }
+    let shared = plan_owner
+        .as_deref()
+        .is_some_and(|o| members.contains_key(o));
+
+    // Enforce consistent layout mode across the scene.
+    if !capture {
+        if shared && !attentions.is_empty() {
+            return Err("character-animation: mixed Attention and AttentionMember layout (code 79)".into());
+        }
+        if !shared && !members.is_empty() {
+            return Err("character-animation: mixed AttentionMember without shared plan owner (code 79)".into());
+        }
+    }
+
+    if plan_owner.is_none() && attentions.is_empty() {
+        return Ok(());
+    }
+
+    let cast: BTreeSet<String> = if shared {
+        members.keys().cloned().collect()
     } else {
-        0
+        attentions.keys().cloned().collect()
     };
-    if count == 1 && capture && previous == 0 {
-        return 0;
-    }
-    let shared = count == 1 && get(plans[0], MEMBER, key("style"), &mut 0u32);
-    let layer = if shared { MEMBER } else { LAYER };
-    // Never silently discard an existing per-actor layer. The owner must
-    // identify one scheduling mode for the whole population.
-    if !capture && psy::members(if shared { LAYER } else { MEMBER }, 0, &mut [0u32; 1]) != 0 {
-        return 79;
-    }
-    let mut ids = [0; CAP + 1];
-    let n = if count == 0 {
-        psy::members(LAYER, 0, &mut ids)
-    } else {
-        0
-    };
-    if count == 0 && n == 0 {
-        return 0;
-    }
-    if n > CAP {
-        return 70;
-    }
-    let tick = psy::frame().tick;
-    let seed = if capture { 0 } else { psy::seed() };
-    let selected = if count == 1 {
-        match schedule::select(plans[0], PLAN, tick, layer, capture, history) {
-            Ok(window) => Some(window),
-            Err(code) => return code,
+
+    let selected = if let Some(owner) = plan_owner.as_deref() {
+        let plan = plans.get_mut(owner).unwrap();
+        match schedule::select(owner, plan, tick, &cast, capture, history, physics, poses) {
+            Ok(w) => Some(w),
+            Err(code) => {
+                return Err(format!(
+                    "character-animation: AttentionPlan scheduling failed with status {code}"
+                ));
+            }
         }
     } else {
         None
     };
+
     let mut watchers = 0u32;
-    let mut apply = |id: u32, gain: f32, fresh: bool| -> i32 {
-        let watch = component::<u32>(id, layer, "capture") != 0;
-        if capture && !watch {
-            return 0;
-        }
-        let config = if shared {
-            let style = component::<u32>(id, MEMBER, "style");
-            if style == 0 {
+    let mut apply = |actor_id: &str, gain: f32, fresh: bool| -> i32 {
+        let (watch, cadence, cfg) = if shared {
+            let Some(m) = members.get(actor_id) else {
+                return 81;
+            };
+            if capture && !m.capture {
+                return 0;
+            }
+            let Some(style_id) = m.style.as_deref().filter(|s| !s.is_empty()) else {
+                return 81;
+            };
+            let Some(s) = styles.get(style_id) else {
+                return 81;
+            };
+            if m.cadence == 0 {
                 return 81;
             }
-            Input {
-                entity: style,
-                kind: STYLE,
-            }
+            (m.capture, m.cadence, GazeConfig::from(s))
         } else {
-            Input {
-                entity: id,
-                kind: LAYER,
+            let Some(a) = attentions.get(actor_id) else {
+                return 0;
+            };
+            if capture && !a.capture {
+                return 0;
             }
+            if a.cadence == 0 {
+                return 81;
+            }
+            (a.capture, a.cadence, GazeConfig::from(a))
         };
-        let mut pins = [0u32; 4];
-        if !get(config.entity, config.kind, key("placement"), &mut pins) {
-            return if shared { 81 } else { 0 };
-        }
-        let [part, asset, node, tip] = pins;
-        let mesh = config.field::<[u32; 8]>("mesh");
+
+        let tip = cfg.placement[3];
         if capture {
-            let point = match psy::joint_read(id, part, asset, tip, mesh, psy::JOINT_SOLVED) {
-                Ok(r) => r,
-                Err(status) => return 60 + status as i32,
+            let (solved_p, prior_p, obs_tick) = if let Some(cache) = pose_cache.get(actor_id)
+                && let Some(cur) = cache.matrix(tip)
+            {
+                let prev = cache.previous_matrix(tip).unwrap_or(cur);
+                (
+                    cur.w_axis.truncate().to_array(),
+                    prev.w_axis.truncate().to_array(),
+                    cache.tick,
+                )
+            } else {
+                let root = actor_pose(actor_id, physics, poses).unwrap_or(ActorPose::IDENTITY);
+                let p = root.translation.to_array();
+                (p, p, tick)
             };
-            if point.tick != tick {
-                return 73;
-            }
-            let solved = [point.current[12], point.current[13], point.current[14]];
-            let prior = [point.previous[12], point.previous[13], point.previous[14]];
             if shared {
-                let Some(state) = roster.enter(id) else {
-                    return 80;
-                };
-                state.solved = solved;
-                state.prior = prior;
-                state.captured = point.tick;
-            } else {
-                emit(id, "solved", solved);
-                emit(id, "prior", prior);
-                emit(id, "observedTick", point.tick);
+                let entry = roster.rows.entry(actor_id.to_owned()).or_default();
+                entry.solved = solved_p;
+                entry.prior = prior_p;
+                entry.observed_tick = obs_tick;
+            } else if let Some(a) = attentions.get_mut(actor_id) {
+                a.solved = solved_p;
+                a.prior = prior_p;
+                a.observed_tick = obs_tick;
             }
+            0
         } else {
-            let core = match psy::joint_read(id, part, asset, node, mesh, psy::JOINT_CORE) {
-                Ok(r) => r,
-                Err(status) => return 60 + status as i32,
-            };
-            watchers += watch as u32;
-            let mut temporary;
-            let state = if shared {
-                let Some(state) = roster.enter(id) else {
-                    return 80;
-                };
-                state
+            watchers += u32::from(watch);
+            if shared {
+                let state = roster.rows.entry(actor_id.to_owned()).or_default();
+                pursue(
+                    actor_id, seed, tick, gain, fresh, watch, history, &cfg, state, cadence,
+                    physics, poses, pose_cache,
+                )
             } else {
-                temporary = State::read_control(id, fresh);
-                &mut temporary
-            };
-            let period = component::<u32>(id, layer, "cadence");
-            if period == 0 {
-                return 81;
-            }
-            let code = pursue(
-                id, seed, tick, &core, mesh, pins, gain, fresh, watch, history, config, state,
-                period,
-            );
-            if !shared && code == 0 {
-                state.commit(tick, watch, fresh);
-            }
-            if code != 0 {
-                return code;
+                let Some(a) = attentions.get_mut(actor_id) else {
+                    return 0;
+                };
+                let mut temp = GazeFilterState::from_individual(a, fresh);
+                let code = pursue(
+                    actor_id, seed, tick, gain, fresh, watch, history, &cfg, &mut temp, cadence,
+                    physics, poses, pose_cache,
+                );
+                if code == 0 {
+                    temp.commit_to_individual(a, tick, watch, fresh);
+                }
+                code
             }
         }
-        0
     };
-    if let Some(window) = selected {
-        let code = window.visit(tick, apply);
-        if code == 0 && !capture && previous != watchers {
-            write(plans[0], PLAN, "watchers", &watchers);
+
+    let code = if let Some(window) = selected {
+        let c = window.visit(tick, apply);
+        if c == 0
+            && !capture
+            && let Some(owner) = plan_owner.as_deref()
+            && let Some(plan) = plans.get_mut(owner)
+        {
+            plan.watchers = watchers;
         }
-        code
+        c
     } else {
-        for &id in &ids[..n] {
-            let code = apply(id, 1., false);
-            if code != 0 {
-                return code;
+        let mut err = 0;
+        for id in &cast {
+            err = apply(id, 1.0, false);
+            if err != 0 {
+                break;
             }
         }
-        0
+        err
+    };
+
+    if code != 0 {
+        return Err(format!(
+            "character-animation: attention solver failed with status {code}"
+        ));
     }
+    Ok(())
 }

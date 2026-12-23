@@ -1,62 +1,140 @@
-//! An accepted request may be retried with exactly the same typed payload.
-//! Storing the whole normalized argument avoids lossy digest collisions.
-use super::*;
+//! Normalized idempotent request signatures for destruction commands.
+//! Storing the whole normalized argument tuple avoids lossy digest collisions
+//! and canonicalizes `-0.0` to `+0.0`.
+
+use serde_json::Value;
 
 pub type Signature = [u32; 20];
 
-fn number_bits(k: u32) -> u32 {
-    let value: f32 = arg(k);
-    if value == 0. { 0 } else { value.to_bits() }
-}
-fn vector(k: u32) -> [u32; 3] {
-    arg::<V>(k).map(|v| if v == 0. { 0 } else { v.to_bits() })
+pub const METHOD_APPLY: u32 = 1;
+pub const METHOD_DETACH: u32 = 2;
+pub const METHOD_ANCHOR: u32 = 3;
+pub const METHOD_CONNECT: u32 = 4;
+pub const METHOD_RESTORE: u32 = 5;
+pub const METHOD_IMPULSE: u32 = 6;
+pub const METHOD_CUE: u32 = 7;
+pub const METHOD_RETIRE: u32 = 8;
+pub const METHOD_CANCEL: u32 = 9;
+pub const METHOD_COMMIT: u32 = 10;
+pub const METHOD_ABORT_RESTORE: u32 = 11;
+
+pub fn method_id(name: &str) -> u32 {
+    match name {
+        "apply" => METHOD_APPLY,
+        "detach" => METHOD_DETACH,
+        "anchor" => METHOD_ANCHOR,
+        "connect" => METHOD_CONNECT,
+        "restore" => METHOD_RESTORE,
+        "impulse" => METHOD_IMPULSE,
+        "cue" => METHOD_CUE,
+        "retire" => METHOD_RETIRE,
+        "cancel" => METHOD_CANCEL,
+        "commit" => METHOD_COMMIT,
+        "abortRestore" => METHOD_ABORT_RESTORE,
+        _ => 0,
+    }
 }
 
-pub fn signature(method: u32) -> Signature {
-    let mut words = [0; 20];
-    if method == key("apply") {
-        words[0] = number(key("group"));
-        words[1] = number(key("bond"));
-        words[2..5].copy_from_slice(&vector(key("point")));
-        words[5..8].copy_from_slice(&vector(key("extent")));
-        words[8] = number(key("world"));
-        words[9] = number(key("shape"));
-        words[10] = number_bits(key("falloff"));
-        words[11] = number(key("material"));
-        words[12] = number(key("mode"));
-        words[13] = number_bits(key("amount"));
-        words[14] = number(key("cause"));
-        words[15] = number(key("delay"));
-        words[16] = number(key("duration"));
-    } else if method == key("detach") {
-        words[0] = number(key("group"));
-        words[1] = number(key("bond"));
-        words[2] = number(key("cause"));
-    } else if method == key("anchor") {
-        words[0] = number(key("group"));
-        words[1] = number(key("release"));
-    } else if method == key("connect") {
-        words[0] = number(key("bond"));
-    } else if method == key("restore") {
-        words[0] = number(key("group"));
-    } else if method == key("impulse") {
-        words[0] = number(key("group"));
-        words[1..4].copy_from_slice(&vector(key("point")));
-        words[4..7].copy_from_slice(&vector(key("vector")));
-    } else if method == key("cue") {
-        words[0..3].copy_from_slice(&vector(key("point")));
-        words[3] = number(key("material"));
-        words[4] = number(key("part"));
-        words[5] = number(key("cause"));
-        words[6] = number(key("water"));
-    } else if method == key("retire") {
-        words[0..3].copy_from_slice(&vector(key("point")));
-        words[3..6].copy_from_slice(&vector(key("extent")));
-        words[6] = number(key("material"));
-        words[7] = number(key("shape"));
-        words[8] = number(key("through"));
-    } else if method == key("cancel") {
-        words[0] = number(key("field"));
+pub fn f32_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+pub fn vec3_bits(v: [f32; 3]) -> [u32; 3] {
+    v.map(f32_bits)
+}
+
+pub fn arg_u32(args: &Value, key: &str) -> u32 {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+pub fn arg_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn arg_f32(args: &Value, key: &str) -> f32 {
+    args.get(key)
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+pub fn arg_vec3(args: &Value, key: &str) -> [f32; 3] {
+    let Some(arr) = args.get(key).and_then(Value::as_array) else {
+        return [0.0; 3];
+    };
+    if arr.len() != 3 {
+        return [0.0; 3];
+    }
+    let mut out = [0.0f32; 3];
+    for (i, v) in arr.iter().enumerate() {
+        let Some(x) = v.as_f64().map(|n| n as f32).filter(|n| n.is_finite()) else {
+            return [0.0; 3];
+        };
+        out[i] = x;
+    }
+    out
+}
+
+pub fn signature(method: &str, args: &Value) -> Signature {
+    let mut words = [0u32; 20];
+    match method {
+        "apply" => {
+            words[0] = arg_u32(args, "group");
+            words[1] = arg_u32(args, "bond");
+            words[2..5].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
+            words[5..8].copy_from_slice(&vec3_bits(arg_vec3(args, "extent")));
+            words[8] = u32::from(arg_bool(args, "world"));
+            words[9] = arg_u32(args, "shape");
+            words[10] = f32_bits(arg_f32(args, "falloff"));
+            words[11] = arg_u32(args, "material");
+            words[12] = arg_u32(args, "mode");
+            words[13] = f32_bits(arg_f32(args, "amount"));
+            words[14] = arg_u32(args, "cause");
+            words[15] = arg_u32(args, "delay");
+            words[16] = arg_u32(args, "duration");
+        }
+        "detach" => {
+            words[0] = arg_u32(args, "group");
+            words[1] = arg_u32(args, "bond");
+            words[2] = arg_u32(args, "cause");
+        }
+        "anchor" => {
+            words[0] = arg_u32(args, "group");
+            words[1] = u32::from(arg_bool(args, "release"));
+        }
+        "connect" => {
+            words[0] = arg_u32(args, "bond");
+        }
+        "restore" => {
+            words[0] = arg_u32(args, "group");
+        }
+        "impulse" => {
+            words[0] = arg_u32(args, "group");
+            words[1..4].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
+            words[4..7].copy_from_slice(&vec3_bits(arg_vec3(args, "vector")));
+        }
+        "cue" => {
+            words[0..3].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
+            words[3] = arg_u32(args, "material");
+            words[4] = arg_u32(args, "part");
+            words[5] = arg_u32(args, "cause");
+            words[6] = u32::from(arg_bool(args, "water"));
+        }
+        "retire" => {
+            words[0..3].copy_from_slice(&vec3_bits(arg_vec3(args, "point")));
+            words[3..6].copy_from_slice(&vec3_bits(arg_vec3(args, "extent")));
+            words[6] = arg_u32(args, "material");
+            words[7] = arg_u32(args, "shape");
+            words[8] = arg_u32(args, "through");
+        }
+        "cancel" => {
+            words[0] = arg_u32(args, "field");
+        }
+        _ => {}
     }
     words
 }

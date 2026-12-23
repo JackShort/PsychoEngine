@@ -1,112 +1,96 @@
-//! Read-only world observations stamped with their committed tick.
-use super::*;
-pub fn run(w: &World, t: u32) -> bool {
-    if t == key("crossing") || t == key("population") || t == key("pedestrians") {
-        w.district.query(t, w.tick)
-    } else if t == key("flowCell")
-        || t == key("planner")
-        || t == key("edge")
-        || t == key("surfaceInfo")
-    {
-        w.planner.inspect(w, t)
-    } else if t == key("controller") {
-        controller::inspect(w, idx("id"))
-    } else if t == key("trace") {
-        trace(w, idx("id"))
-    } else if t == key("inspect") {
-        group(w, idx("group"))
-    } else if t == key("queue") {
-        service::inspect(w)
-    } else if t == key("density") {
-        density(w)
-    } else if t == key("page") {
-        page(w)
-    } else if t == key("events") {
-        let after = u("after");
-        let next = after.saturating_add(1);
-        let earliest = w.sequence.saturating_sub(RING as u32 - 1).max(1);
-        let item = if next > w.sequence {
-            Event::default()
-        } else {
-            w.events[((next.max(earliest) - 1) as usize) % RING]
-        };
-        output("sequence", item.sequence);
-        output("tick", item.tick);
-        output("id", item.id);
-        output("generation", item.generation);
-        output("kind", item.kind);
-        output("source", item.source);
-        output("value", item.value);
-        output("latest", w.sequence);
-        output("lost", earliest.saturating_sub(next))
-    } else {
-        return false;
-    }
-    true
+//! Read-only world observation queries stamped with committed simulation state.
+//! Implements exact Psychoscript parity for `trace`, `inspect`, `page`, `density`,
+//! and `events` (and delegates `controller`, `queue`, `planner`, `surfaceInfo`, `edge`,
+//! `flowCell`, `crossing`, `population`, `pedestrians` to their owning modules).
+
+use crate::math::{ZERO, add, length, mul, row, sub, unit};
+use crate::schema::{
+    EVENT_RING_SIZE, STATUS_ARRIVED, STATUS_CLOSED, STATUS_INVALIDATED, STATUS_OCCUPIED,
+    STATUS_OVERSIZE, STATUS_PLANNING, STATUS_QUEUED, STATUS_UNAVAILABLE, STATUS_UNREACHABLE,
+    STATUS_YIELDING,
+};
+use crate::sim::{CrowdEvent, CrowdsState};
+use serde_json::{Value, json};
+
+#[inline]
+fn is_waiting(s: u32) -> bool {
+    matches!(
+        s,
+        STATUS_PLANNING
+            | STATUS_INVALIDATED
+            | STATUS_QUEUED
+            | STATUS_YIELDING
+            | STATUS_CLOSED
+            | STATUS_UNAVAILABLE
+    )
 }
-fn trace(w: &World, id: usize) {
-    let m = &w.member[id];
+
+pub fn trace(state: &CrowdsState, id: usize) -> Value {
+    let m = state.members.get(id).cloned().unwrap_or_default();
     let b = m.booking;
-    output("id", if m.actor != 0 { id as u32 } else { 0 });
-    output("generation", m.generation);
-    output("group", m.group);
-    output("slot", m.slot);
-    output("status", m.status);
-    output("since", m.since);
-    output("position", m.pos);
-    output("velocity", m.velocity);
-    output("wish", m.wish);
-    output("requested", m.request);
-    output("accepted", m.accepted);
-    output("facing", m.facing);
-    output("phase", m.phase);
-    output("target", m.target);
-    output("correction", m.correction);
-    output("error", m.error);
-    output("remaining", m.remaining);
-    output("neighbours", m.near);
-    output("truncated", m.lost);
-    output("conflicts", m.conflicts);
-    output("blockedBy", m.hit);
-    output("progress", m.progress);
-    output("reversals", m.reversals);
-    output("stalled", m.stall);
-    output("crossed", m.crossed);
-    output("lane", m.lane);
-    output("columns", m.columns);
-    output("tier", m.tier);
-    output("age", m.age);
-    output("field", m.field);
-    output("cell", m.cell);
-    output("next", m.next);
-    output("order", m.order);
-    output("point", b.point);
-    output("rank", b.rank);
-    output("seat", b.seat);
-    output("token", b.token);
-    output("expiry", b.expiry);
-    output("occupied", b.occupied);
-    output("tick", w.tick);
+    json!({
+        "id": if m.actor_key != 0 { id as u32 } else { 0u32 },
+        "generation": m.generation,
+        "group": m.group,
+        "slot": m.slot,
+        "status": m.status,
+        "since": m.since,
+        "position": m.pos,
+        "velocity": m.velocity,
+        "wish": m.wish,
+        "requested": m.request,
+        "accepted": m.accepted,
+        "facing": m.facing,
+        "phase": m.phase,
+        "target": m.target,
+        "correction": m.correction,
+        "error": m.error,
+        "remaining": m.remaining,
+        "neighbours": m.near,
+        "truncated": m.lost,
+        "conflicts": m.conflicts,
+        "blockedBy": m.hit,
+        "progress": m.progress,
+        "reversals": m.reversals,
+        "stalled": m.stall,
+        "crossed": m.crossed,
+        "lane": m.lane,
+        "columns": m.columns,
+        "tier": m.tier,
+        "age": m.age,
+        "field": m.field,
+        "cell": m.cell,
+        "next": m.next,
+        "order": m.order,
+        "point": b.point,
+        "rank": b.rank,
+        "seat": b.seat,
+        "token": b.token,
+        "expiry": b.expiry,
+        "occupied": b.occupied != 0,
+        "tick": state.tick,
+    })
 }
-fn page(w: &World) {
-    let first = idx("first");
+
+pub fn page(state: &CrowdsState, first: usize) -> Value {
     let mut ids = [0u32; 32];
     let mut points = [ZERO; 32];
-    let mut velocities = [[0f32; 4]; 32];
-    let mut poses = velocities;
-    let mut detail = velocities;
-    let mut services = velocities;
+    let mut motions = [[0.0f32; 4]; 32];
+    let mut poses = [[0.0f32; 4]; 32];
+    let mut detail = [[0.0f32; 4]; 32];
+    let mut services = [[0.0f32; 4]; 32];
     for j in 0..32 {
-        if first + j > N {
+        let idx = first + j;
+        if idx == 0 || idx >= state.members.len() {
             break;
         }
-        let m = &w.member[first + j];
-        if m.actor == 0 {
+        let m = &state.members[idx];
+        if m.actor_key == 0 {
             continue;
         }
-        ids[j] = (first + j) as u32;
+        ids[j] = idx as u32;
         points[j] = m.pos;
-        velocities[j] = row(m.velocity, m.status as f32);
+        motions[j] = row(m.velocity, m.status as f32);
         poses[j] = row(m.facing, m.phase);
         detail[j] = [m.slot as f32, m.columns as f32, m.crossed as f32, m.error];
         let b = m.booking;
@@ -117,150 +101,189 @@ fn page(w: &World) {
             b.occupied as f32,
         ];
     }
-    output("ids", ids);
-    output("positions", points);
-    output("motions", velocities);
-    output("poses", poses);
-    output("detail", detail);
-    output("services", services);
-    output("tick", w.tick)
+    json!({
+        "ids": ids,
+        "positions": points,
+        "motions": motions,
+        "poses": poses,
+        "detail": detail,
+        "services": services,
+        "tick": state.tick,
+    })
 }
-fn waiting(s: u32) -> bool {
-    matches!(
-        s,
-        PLANNING | INVALIDATED | QUEUED | YIELDING | CLOSED | UNAVAILABLE
-    )
-}
-fn density(w: &World) {
-    let center = v("center");
-    let r = v("radii");
-    let group = u("group");
-    let volume = u("volume");
+
+pub fn density(
+    state: &CrowdsState,
+    center: [f32; 3],
+    radii: [f32; 3],
+    volume: bool,
+    group: u32,
+) -> Value {
     let mut count = 0u32;
     let mut wait = 0u32;
     let mut age = 0u32;
     let mut velocity = ZERO;
-    let mut speed = 0.;
-    for &id in &w.ids[..w.count as usize] {
-        let m = &w.member[id as usize];
-        if m.enabled == 0 || group != 0 && m.group != group {
+    let mut speed = 0.0f32;
+    for &id in &state.ids {
+        let m = &state.members[id as usize];
+        if m.enabled == 0 || (group != 0 && m.group != group) {
             continue;
         }
         let d = sub(m.pos, center);
-        if d[0].abs() > r[0] || d[1].abs() > r[1] || d[2].abs() > r[2] {
+        if d[0].abs() > radii[0] || d[1].abs() > radii[1] || d[2].abs() > radii[2] {
             continue;
         }
         count += 1;
         velocity = add(velocity, m.velocity);
         speed += length(m.velocity);
-        if waiting(m.status) {
+        if is_waiting(m.status) {
             wait += 1;
-            age = age.max(w.tick - m.since)
+            age = age.max(state.tick.saturating_sub(m.since));
         }
     }
-    let scale = 1. / count.max(1) as f32;
-    let area = 4. * r[0] * r[2] * if volume == 0 { 1. } else { 2. * r[1] };
-    output("count", count);
-    output("density", count as f32 / area);
-    output("velocity", mul(velocity, scale));
-    output("speed", speed * scale);
-    output("waiting", wait);
-    output("age", age);
+    let scale = 1.0 / count.max(1) as f32;
+    let area = (4.0 * radii[0] * radii[2] * if volume { 2.0 * radii[1] } else { 1.0 }).max(1e-6);
+    json!({
+        "count": count,
+        "density": count as f32 / area,
+        "velocity": mul(velocity, scale),
+        "speed": speed * scale,
+        "waiting": wait,
+        "age": age,
+    })
 }
-fn group(w: &World, gi: usize) {
-    let g = &w.group[gi];
+
+pub fn group(state: &CrowdsState, gi: usize) -> Value {
+    let g = state.groups.get(gi).copied().unwrap_or_default();
     let mut total = 0u32;
-    let mut n = [0u32; 20];
+    let mut states = [0u32; 20];
     let mut center = ZERO;
     let mut heading = ZERO;
-    let mut spread = 0f32;
-    let mut error = 0.;
+    let mut spread = 0.0f32;
+    let mut error = 0.0f32;
     let mut earliest = f32::MAX;
-    let mut latest = 0f32;
+    let mut latest = 0.0f32;
     let mut age = 0u32;
     let mut wait = 0u32;
-    let mut blocker = 0;
+    let mut blocker = 0u32;
     let mut columns = g.columns;
     let mut restored = 0u32;
     let mut neighbours = 0u32;
     let mut conflicts = 0u32;
     let mut lost = 0u32;
-    for &id in &w.ids[..w.count as usize] {
-        let m = &w.member[id as usize];
+
+    for &id in &state.ids {
+        let m = &state.members[id as usize];
         if m.group as usize != gi || m.enabled == 0 {
             continue;
         }
         total += 1;
-        n[m.status as usize] += 1;
+        if (m.status as usize) < states.len() {
+            states[m.status as usize] += 1;
+        }
         center = add(center, m.pos);
         heading = add(heading, m.facing);
         let eta = m.remaining / g.limits[0].max(0.001);
         earliest = earliest.min(eta);
         latest = latest.max(eta);
         error += m.error;
-        if waiting(m.status) {
+        if is_waiting(m.status) {
             wait += 1;
         }
-        if blocker == 0 && m.status != ARRIVED && m.status != OCCUPIED {
+        if blocker == 0 && m.status != STATUS_ARRIVED && m.status != STATUS_OCCUPIED {
             blocker = id;
         }
         if m.columns != 0 {
-            columns = columns.min(m.columns)
+            columns = columns.min(m.columns);
         }
         if m.crossed != 0 && m.columns == g.columns {
-            restored += 1
+            restored += 1;
         }
         age = age.max(m.age);
-        neighbours += m.near.iter().filter(|x| **x != 0).count() as u32;
+        neighbours += m.near.iter().filter(|&&x| x != 0).count() as u32;
         conflicts += m.conflicts;
         lost += m.lost;
     }
-    let inv = 1. / total.max(1) as f32;
+
+    let inv = 1.0 / total.max(1) as f32;
     center = mul(center, inv);
-    for &id in &w.ids[..w.count as usize] {
-        let m = &w.member[id as usize];
+    for &id in &state.ids {
+        let m = &state.members[id as usize];
         if m.group as usize == gi && m.enabled != 0 {
-            spread = spread.max(length(sub(m.pos, center)))
+            spread = spread.max(length(sub(m.pos, center)));
         }
     }
-    let arrived = n[ARRIVED as usize] + n[OCCUPIED as usize];
-    let denied = n[UNREACHABLE as usize] + n[OVERSIZE as usize];
-    let eligible = if g.policy == 1 { total - denied } else { total };
+    let arrived = states[STATUS_ARRIVED as usize] + states[STATUS_OCCUPIED as usize];
+    let denied = states[STATUS_UNREACHABLE as usize] + states[STATUS_OVERSIZE as usize];
+    let eligible = if g.policy == 1 {
+        total.saturating_sub(denied)
+    } else {
+        total
+    };
     let met = if g.policy == 2 {
-        g.leader != 0 && w.member[g.leader as usize].status == ARRIVED
+        g.leader != 0
+            && (g.leader as usize) < state.members.len()
+            && state.members[g.leader as usize].status == STATUS_ARRIVED
     } else {
         arrived as f32 >= g.quorum * eligible as f32
     };
-    output("tick", w.tick);
-    output("members", total);
-    output("arrived", arrived);
-    output("waiting", wait);
-    output("unreachable", denied);
-    output("states", n);
-    output("crossings", g.crossings);
-    output("columns", columns);
-    output("restored", restored);
-    output("blocking", blocker);
-    output("center", center);
-    output("heading", unit(heading));
-    output("spread", spread);
-    output("meanError", error * inv);
-    output("cohesion", length(heading) * inv);
-    output("eta", [earliest.min(latest), latest]);
-    output("done", (met && eligible > 0) as u32);
-    output("reassigned", g.reassigned);
-    output("vacant", g.vacant);
-    output("leader", g.leader);
-    output("order", g.order);
-    output("field", g.field);
-    output("neighbours", neighbours);
-    output("checks", g.checks);
-    output("truncated", lost);
-    output("conflicts", conflicts);
-    output("updates", g.updates);
-    output("oldest", age);
-    output("overlap", g.overlap);
-    output("overlapTicks", g.overlap_ticks);
-    output("spacing", g.soft);
-    output("events", w.sequence)
+
+    json!({
+        "tick": state.tick,
+        "members": total,
+        "arrived": arrived,
+        "waiting": wait,
+        "unreachable": denied,
+        "states": states,
+        "crossings": g.crossings,
+        "columns": columns,
+        "restored": restored,
+        "blocking": blocker,
+        "center": center,
+        "heading": unit(heading),
+        "spread": spread,
+        "meanError": error * inv,
+        "cohesion": length(heading) * inv,
+        "eta": [earliest.min(latest), latest],
+        "done": met && eligible > 0,
+        "reassigned": g.reassigned,
+        "vacant": g.vacant,
+        "leader": g.leader,
+        "order": g.order,
+        "field": g.field,
+        "neighbours": neighbours,
+        "checks": g.checks,
+        "truncated": lost,
+        "conflicts": conflicts,
+        "updates": g.updates,
+        "oldest": age,
+        "overlap": g.overlap,
+        "overlapTicks": g.overlap_ticks,
+        "spacing": g.soft,
+        "events": state.sequence,
+    })
+}
+
+pub fn events(state: &CrowdsState, after: u32) -> Value {
+    let next = after.saturating_add(1);
+    let earliest = state
+        .sequence
+        .saturating_sub(EVENT_RING_SIZE as u32 - 1)
+        .max(1);
+    let item = if next > state.sequence || state.sequence == 0 {
+        CrowdEvent::default()
+    } else {
+        state.events[((next.max(earliest) - 1) as usize) % EVENT_RING_SIZE]
+    };
+    json!({
+        "sequence": item.sequence,
+        "tick": item.tick,
+        "id": item.id,
+        "generation": item.generation,
+        "kind": item.kind,
+        "source": item.source,
+        "value": item.value,
+        "latest": state.sequence,
+        "lost": earliest.saturating_sub(next),
+    })
 }

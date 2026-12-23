@@ -1,0 +1,349 @@
+#![deny(clippy::all)]
+//! End-to-end integration tests verifying all 11 compiled Tier 1 Group A plugins
+//! registered together inside `pe`:
+//! `pe-ocean`, `pe-atmosphere`, `pe-vfx`, `pe-cloth`, `pe-fluids`, `pe-vegetation`,
+//! `pe-audio`, `pe-animation`, `pe-vehicles`, `pe-destruction`, and `pe-crowds`.
+
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "pe-group-a-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        Self(root.canonicalize().unwrap())
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn register_all_group_a() {
+    pe_atmosphere::register_all();
+    pe_ocean::register_all();
+    pe_vfx::register_all();
+    pe_animation::register_all();
+    pe_cloth::register_all();
+    pe_fluids::register_all();
+    pe_vegetation::register_all();
+    pe_audio::register_all();
+    pe_vehicles::register_all();
+    pe_destruction::register_all();
+    pe_crowds::register_all();
+}
+
+const ALL_PLUGIN_IDS: [&str; 11] = [
+    "ocean",
+    "atmosphere",
+    "vfx",
+    "cloth",
+    "fluids",
+    "vegetation",
+    "audio",
+    "character-animation",
+    "vehicles",
+    "destruction",
+    "crowds",
+];
+
+fn call(root: &Path, session: Option<&str>, op: &str, args: Option<Value>) -> Value {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_engine"));
+    cmd.env("ENGINE_STATE", root.join("state"))
+        .env_remove("ENGINE_SOCKET")
+        .env_remove("ENGINE_SESSION");
+    if let Some(sid) = session {
+        cmd.args(["--session", sid]);
+    }
+    cmd.arg(op);
+    if let Some(payload) = args {
+        cmd.arg(payload.to_string());
+    }
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "{op} failed (status {:?})\nstdout: {stdout}\nstderr: {stderr}",
+        out.status.code()
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("{op} returned non-JSON: {e}\nstdout: {stdout}"))
+}
+
+#[test]
+fn pe_api_registers_all_eleven_plugins_without_command_collisions() {
+    let tmp = TempDir::new("api");
+
+    let api = call(&tmp.0, None, "api", None);
+    let commands = api["commands"].as_array().expect("commands array");
+
+    let mut seen = HashSet::new();
+    for cmd in commands {
+        let name = cmd["name"].as_str().expect("command name");
+        assert!(
+            seen.insert(name.to_string()),
+            "duplicate command registered in pe api: {name}"
+        );
+    }
+
+    let required_ops = [
+        "ocean.describe",
+        "water.configure",
+        "water.clear",
+        "atmosphere.describe",
+        "atmosphere.configure",
+        "atmosphere.clear",
+        "vfx.describe",
+        "vfx.configure",
+        "vfx.clear",
+        "cloth.describe",
+        "cloth.configure",
+        "cloth.clear",
+        "fluids.describe",
+        "fluids.configure",
+        "fluids.clear",
+        "vegetation.describe",
+        "vegetation.configure",
+        "vegetation.clear",
+        "audio.describe",
+        "audio.configure",
+        "audio.clear",
+        "animation.describe",
+        "animation.configure",
+        "animation.clear",
+        "vehicles.describe",
+        "vehicles.configure",
+        "vehicles.clear",
+        "destruction.describe",
+        "destruction.configure",
+        "destruction.clear",
+        "crowds.describe",
+        "crowds.configure",
+        "crowds.clear",
+    ];
+    for op in required_ops {
+        assert!(
+            seen.contains(op),
+            "pe api missing compiled plugin command {op}"
+        );
+    }
+
+    // Every plugin's sessionless `.describe` runs natively via Rust without Wasm.
+    for op in [
+        "ocean.describe",
+        "atmosphere.describe",
+        "vfx.describe",
+        "cloth.describe",
+        "fluids.describe",
+        "vegetation.describe",
+        "audio.describe",
+        "animation.describe",
+        "vehicles.describe",
+        "destruction.describe",
+        "crowds.describe",
+    ] {
+        let desc = call(&tmp.0, None, op, Some(json!({})));
+        assert!(
+            desc.is_object(),
+            "{op} must return a JSON object; got {desc}"
+        );
+    }
+
+    // Every plugin exposes at least one compiled `PluginComponent` in `schema.list`.
+    let schemas = call(&tmp.0, None, "schema.list", Some(json!({})));
+    let comps: Vec<&str> = schemas["components"]
+        .as_array()
+        .expect("components list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for (label, prefixes) in [
+        ("ocean", &["ocean."][..]),
+        ("atmosphere", &["atmosphere."][..]),
+        ("vfx", &["vfx."][..]),
+        ("cloth", &["cloth."][..]),
+        ("fluids", &["fluids."][..]),
+        ("vegetation", &["vegetation."][..]),
+        ("audio", &["audio."][..]),
+        ("character-animation", &["character-animation.", "animation."][..]),
+        ("vehicles", &["vehicles."][..]),
+        ("destruction", &["destruction."][..]),
+        ("crowds", &["crowds."][..]),
+    ] {
+        assert!(
+            comps
+                .iter()
+                .any(|c| prefixes.iter().any(|p| c.starts_with(p))),
+            "schema.list missing any component for plugin {label}; got {comps:?}"
+        );
+    }
+}
+
+#[test]
+fn all_eleven_plugins_topologically_order_and_stay_dormant_on_blank_project() {
+    register_all_group_a();
+
+    let reg = world::plugin::global_sim_registry();
+    for id in ALL_PLUGIN_IDS {
+        assert!(
+            reg.get(id).is_some(),
+            "global SimPlugin registry missing {id}"
+        );
+    }
+    let order: Vec<&'static str> = reg.iter().map(|p| p.id()).collect();
+
+    let pos = |id: &str| {
+        order
+            .iter()
+            .position(|&x| x == id)
+            .unwrap_or_else(|| panic!("{id} missing from topological order {order:?}"))
+    };
+
+    // Atmosphere precedes ocean and every weather consumer.
+    for consumer in [
+        "ocean",
+        "audio",
+        "cloth",
+        "crowds",
+        "destruction",
+        "fluids",
+        "vegetation",
+        "vehicles",
+        "vfx",
+    ] {
+        assert!(
+            pos("atmosphere") < pos(consumer),
+            "atmosphere must tick before {consumer}; order={order:?}"
+        );
+    }
+
+    // Ocean precedes every water-field consumer.
+    for consumer in [
+        "audio",
+        "crowds",
+        "destruction",
+        "fluids",
+        "vegetation",
+        "vehicles",
+        "vfx",
+    ] {
+        assert!(
+            pos("ocean") < pos(consumer),
+            "ocean must tick before {consumer}; order={order:?}"
+        );
+    }
+
+    // Character animation (`PoseProvider`) precedes cloth and crowds.
+    for consumer in ["cloth", "crowds"] {
+        assert!(
+            pos("character-animation") < pos(consumer),
+            "character-animation must tick before {consumer}; order={order:?}"
+        );
+    }
+
+    // Dormancy invariant: a blank project allocates ZERO runtime plugin state across all 11 plugins.
+    let dry = engine::project::template("blank").unwrap();
+    let module = engine::project::compile(&dry).unwrap();
+    let mut run = engine::project::run(&dry, &module, 1, world::PLAYER_NONE).unwrap();
+    run.advance(4).unwrap();
+    for id in ALL_PLUGIN_IDS {
+        assert!(
+            run.plugin_state(id).is_none(),
+            "plugin {id} must remain dormant on a blank project"
+        );
+    }
+}
+
+#[test]
+fn multi_plugin_coexecution_and_snapshot_restore_are_deterministic() {
+    register_all_group_a();
+
+    let mut project = engine::project::template("blank").unwrap();
+    for id in ALL_PLUGIN_IDS {
+        project.game.plugin_configs.insert(id.to_string(), json!({}));
+    }
+    engine::project::validate(&project).expect("default multi-plugin project must validate");
+
+    let module = engine::project::compile(&project).unwrap();
+
+    // Baseline uninterrupted 16-tick run with all 11 plugins active simultaneously.
+    let mut baseline = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();
+    for id in ALL_PLUGIN_IDS {
+        assert!(
+            baseline.plugin_state(id).is_some(),
+            "plugin {id} should be active when present in pluginConfigs"
+        );
+    }
+    baseline.advance(16).unwrap();
+    let baseline_digest = baseline.state.digest();
+
+    // Split run: 8 ticks -> binary plugin snapshot + State checkpoint -> restore into fresh run -> 8 more ticks.
+    let mut split = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();
+    split.advance(8).unwrap();
+    let snaps = split
+        .state
+        .play
+        .as_ref()
+        .expect("play state")
+        .native_states
+        .snapshot_map();
+    assert_eq!(
+        snaps.len(),
+        ALL_PLUGIN_IDS.len(),
+        "expected binary snapshots for all 11 plugins"
+    );
+    for id in ALL_PLUGIN_IDS {
+        assert!(
+            snaps.get(id).is_some_and(|b| !b.is_empty()),
+            "expected non-empty binary snapshot for plugin {id}"
+        );
+    }
+    let checkpoint = split.state.clone();
+    let checkpoint_digest = split.state.digest();
+
+    let mut restored = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();
+    world::network_view::restore_verified_state(&mut restored, checkpoint, &checkpoint_digest)
+        .unwrap();
+    restored
+        .state
+        .play
+        .as_mut()
+        .expect("play state")
+        .native_states
+        .restore_from_snapshots(&snaps)
+        .unwrap();
+    restored.advance(8).unwrap();
+
+    assert_eq!(
+        restored.state.digest(),
+        baseline_digest,
+        "all-11-plugin snapshot/restore replay digest must match uninterrupted baseline bit-for-bit"
+    );
+
+    // Deterministic Recording replay parity with all 11 plugins active.
+    let recording = baseline.recording();
+    let mut replayed = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();
+    replayed.restore(&recording).unwrap();
+    assert_eq!(
+        replayed.state.digest(),
+        baseline_digest,
+        "recording replay digest must match uninterrupted 16-tick baseline"
+    );
+}

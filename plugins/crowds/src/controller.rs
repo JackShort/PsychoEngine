@@ -1,9 +1,16 @@
-//! Stage one kinematic intent per actor. Solver output and intentions remain distinct.
-use super::*;
+//! Native kinematic character-controller intent submission (`BodyAction::MoveAndSlide`)
+//! and post-physics movement/contact report collection (`pose.movement`).
 
-#[repr(C)]
-#[derive(Default, Copy, Clone)]
-pub struct Contact {
+use crate::math::{DT, V, fnv1a_key, mul};
+use crate::schema::{
+    MOVEMENT_BLOCKED, MOVEMENT_GROUNDED, MOVEMENT_READY, MOVEMENT_STEPPED,
+};
+use crate::sim::CrowdsState;
+use serde_json::{Value, json};
+use world::physics::{BodyAction, BodyKind, CharacterMove, Physics};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContactReport {
     pub tick: u32,
     pub flags: u32,
     pub normal: V,
@@ -13,128 +20,140 @@ pub struct Contact {
     pub hits: u32,
     pub total: u32,
 }
-const WIDTH: usize = 32;
-#[repr(C)]
-struct Batch {
-    ids: [u32; WIDTH],
-    keys: [u32; WIDTH],
-    moves: [psy::Move; WIDTH],
-    result: [psy::Movement; WIDTH],
-    hits: [psy::Hit; WIDTH * 16],
-}
-static mut BATCH: Batch = unsafe { core::mem::zeroed() };
 
-pub fn submit(w: &World) -> i32 {
-    let buf = unsafe { &mut *(&raw mut BATCH) };
-    let mut count = 0;
-    for &id in &w.ids[..w.count as usize] {
-        let m = &w.member[id as usize];
-        if m.enabled == 0 || m.group == 0 || m.kind != psy::KINEMATIC || m.owner != 0 {
+/// Stage one `BodyAction::MoveAndSlide` per active owned kinematic member before physics.
+pub fn submit(state: &CrowdsState, physics: &mut Physics) -> world::Result<()> {
+    for &id in &state.ids {
+        let m = &state.members[id as usize];
+        if m.enabled == 0 || m.group == 0 || m.owner != 0 || m.body_kind != 2 {
             continue;
         }
-        let g = &w.group[m.group as usize];
+        let Some(body) = physics.body(&m.entity_id) else {
+            continue;
+        };
+        if body.kind != BodyKind::Kinematic || body.sensor {
+            continue;
+        }
+        if !physics.pose(&m.entity_id).is_some_and(|p| p.enabled) {
+            continue;
+        }
+        let g = &state.groups[m.group as usize];
         let mut displacement = mul(m.request, DT);
         if g.volume == 0 {
             displacement[1] = -0.002;
         }
-        let [step, snap, slope, slides] = g.motor;
-        let mut intent = psy::Move::new(m.actor, displacement);
-        intent.step_height = step;
-        intent.snap_distance = if g.volume == 0 { snap } else { 0. };
-        intent.max_slope_degrees = slope;
-        intent.max_slides = slides as u32;
-        intent.flags = if g.carry != 0 { psy::MOVE_CARRY } else { 0 };
-        buf.moves[count] = intent;
-        count += 1;
-        if count == WIDTH {
-            if psy::move_batch(&buf.moves) != WIDTH {
-                return 51;
-            }
-            count = 0
-        }
-    }
-    if count > 0 && psy::move_batch(&buf.moves[..count]) != count {
-        return 51;
-    }
-    0
-}
-fn receive(w: &mut World, buf: &mut Batch, n: usize) -> i32 {
-    if psy::movement(
-        &buf.keys[..n],
-        &mut buf.result[..n],
-        &mut buf.hits[..n * 16],
-    ) != n
-    {
-        return 52;
-    }
-    for i in 0..n {
-        let id = buf.ids[i] as usize;
-        let result = &buf.result[i];
-        if result.entity != buf.keys[i] || result.tick != w.tick {
-            return 53;
-        }
-        let range = result.first_hit as usize..(result.first_hit + result.hit_count) as usize;
-        let mut blocker = 0;
-        for hit in &buf.hits[range] {
-            if hit.id != result.support && hit.normal[1] < 0.66 && hit.sensor == 0 {
-                blocker = hit.id;
-                break;
-            }
-        }
-        w.reports[id] = Contact {
-            tick: result.tick,
-            flags: result.flags,
-            normal: result.normal,
-            support: result.support,
-            blocker,
-            accepted: result.displacement,
-            hits: result.hit_count,
-            total: result.total_hits,
+        let [step_height, snap_distance, max_slope_degrees, slides] = g.motor;
+        let move_cmd = CharacterMove {
+            displacement,
+            step_height: step_height.clamp(0.0, 2.0),
+            snap_distance: if g.volume == 0 {
+                snap_distance.clamp(0.0, 2.0)
+            } else {
+                0.0
+            },
+            max_slope_degrees: max_slope_degrees.clamp(0.0, 89.0),
+            carry: g.carry != 0,
+            max_slides: (slides as u8).clamp(1, 8),
+            ..Default::default()
         };
-        if blocker != 0 {
-            w.member[id].hit = blocker
-        }
+        physics.apply(&m.entity_id, BodyAction::MoveAndSlide(move_cmd))?;
     }
-    0
+    Ok(())
 }
-pub fn collect(w: &mut World) -> i32 {
-    let buf = unsafe { &mut *(&raw mut BATCH) };
-    let mut n = 0;
-    for i in 0..w.count as usize {
-        let id = w.ids[i] as usize;
-        let m = &w.member[id];
-        if m.enabled == 0 || m.kind != psy::KINEMATIC {
+
+/// Collect committed kinematic movement/contact reports from `physics.pose().movement`.
+pub fn collect(state: &mut CrowdsState, physics: &Physics) {
+    for idx in 0..state.ids.len() {
+        let id = state.ids[idx] as usize;
+        let m = &state.members[id];
+        if m.enabled == 0 || m.body_kind != 2 {
             continue;
         }
-        buf.ids[n] = id as u32;
-        buf.keys[n] = m.actor;
-        n += 1;
-        if n == WIDTH {
-            let code = receive(w, buf, n);
-            if code != 0 {
-                return code;
+        let Some(pose) = physics.pose(&m.entity_id) else {
+            continue;
+        };
+        let mut report = ContactReport {
+            tick: state.tick,
+            ..Default::default()
+        };
+        if pose.enabled {
+            if let Some(mov) = &pose.movement {
+                let mut flags = MOVEMENT_READY;
+                if mov.grounded {
+                    flags |= MOVEMENT_GROUNDED;
+                }
+                if mov.blocked {
+                    flags |= MOVEMENT_BLOCKED;
+                }
+                if mov.stepped {
+                    flags |= MOVEMENT_STEPPED;
+                }
+                let support = mov.support.as_deref().map_or(0, fnv1a_key);
+                let mut blocker = 0u32;
+                for hit in &mov.hits {
+                    let hit_key = fnv1a_key(&hit.id);
+                    if hit_key != support && hit.normal[1] < 0.66 && !hit.sensor {
+                        blocker = hit_key;
+                        break;
+                    }
+                }
+                report = ContactReport {
+                    tick: state.tick,
+                    flags,
+                    normal: mov.normal,
+                    support,
+                    blocker,
+                    accepted: mov.displacement,
+                    hits: mov.hits.len() as u32,
+                    total: mov.hits.len() as u32,
+                };
+                if blocker != 0 {
+                    state.members[id].hit = blocker;
+                }
             }
-            n = 0;
         }
+        state.reports[id] = report;
     }
-    if n == 0 { 0 } else { receive(w, buf, n) }
 }
-pub fn inspect(w: &World, id: usize) {
-    let m = &w.member[id];
-    let c = &w.reports[id];
-    output("id", if m.actor == 0 { 0 } else { id as u32 });
-    output("owner", m.owner);
-    output("tick", c.tick);
-    output("flags", c.flags);
-    output("normal", c.normal);
-    output("support", c.support);
-    output("blocker", c.blocker);
-    output("hits", c.hits);
-    output("total", c.total);
+
+/// Build the `controller({id})` read-only query response.
+pub fn inspect(state: &CrowdsState, id: usize) -> Value {
+    if id == 0 || id >= state.members.len() {
+        return json!({
+            "id": 0u32,
+            "owner": 0u32,
+            "tick": 0u32,
+            "flags": 0u32,
+            "normal": [0.0, 0.0, 0.0],
+            "support": 0u32,
+            "blocker": 0u32,
+            "hits": 0u32,
+            "total": 0u32,
+            "requested": [0.0, 0.0, 0.0],
+            "accepted": [0.0, 0.0, 0.0],
+        });
+    }
+    let m = &state.members[id];
+    let c = &state.reports[id];
     let mut requested = mul(m.request, DT);
-    if m.owner == 0 && m.kind == psy::KINEMATIC && w.group[m.group as usize].volume == 0 {
+    if m.owner == 0
+        && m.body_kind == 2
+        && (m.group as usize) < state.groups.len()
+        && state.groups[m.group as usize].volume == 0
+    {
         requested[1] = -0.002;
     }
-    output("requested", requested);
-    output("accepted", c.accepted)
+    json!({
+        "id": if m.actor_key == 0 { 0u32 } else { id as u32 },
+        "owner": m.owner,
+        "tick": c.tick,
+        "flags": c.flags,
+        "normal": c.normal,
+        "support": c.support,
+        "blocker": c.blocker,
+        "hits": c.hits,
+        "total": c.total,
+        "requested": requested,
+        "accepted": c.accepted,
+    })
 }

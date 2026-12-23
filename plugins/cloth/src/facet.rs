@@ -1,77 +1,69 @@
-// Recover swept capsule contacts away from every particle. In the capsule
-// frame a translating triangle sweeps past a stationary line segment. Each
-// point on the spine reaches the offset face at an affine time. Clip the
-// resulting segment by that time interval and the triangle's three edges.
-// The axial domain is continuous, including both hemispherical cap centres.
-// For deforming triangles use a constant mean displacement for detection,
-// and the actual predicted positions for the separating plane projection.
-use super::{Contact, Obstacle, Sheet, Surface, Work, record};
-use crate::{indexed::VERTS, math::*, psy};
+//! Swept capsule-to-triangle collision recovery for indexed cloth meshes.
+
+use crate::collision::{Sheet, record};
+use crate::contact::{Contact, Obstacle};
+use crate::records::{EntityClothRecords, Surface, VERTS};
+use crate::schema::{rotate_xyzw, unrotate_xyzw, vec_len, vec_limit};
+use crate::surface::{Work, authorized};
+use glam::Vec3;
+use std::collections::BTreeMap;
+use world::Physics;
+use world::physics::BodyAction;
 
 struct Interval(f32, f32);
+
 impl Interval {
-    // Intersect with (1-u)*a+u*b >= 0. Track the range rather than testing
-    // a fixed collection of spine points, which can miss a narrow band.
     #[inline]
     fn trim(&mut self, a: f32, b: f32) -> bool {
-        if a < 0. {
-            if b < 0. {
+        if a < 0.0 {
+            if b < 0.0 {
                 return false;
             }
             self.0 = self.0.max(a / (a - b));
-        } else if b < 0. {
+        } else if b < 0.0 {
             self.1 = self.1.min(a / (a - b));
         }
         self.0 <= self.1
     }
 }
 
-// The offset half-planes in a fast clip meet at sharp corners. Real caps
-// are round. Before accepting a grazing clip, compare the triangle to the
-// finite swept spine, i.e. the parallelogram between ±axis and ±axis-delta.
-// Reject if any separating axis has more than radius of clearance.
-fn rim_overlap(tri: [V; 3], axis: V, delta: V, radius: f32) -> bool {
-    // A vertex within the swept spine's radius proves overlap before
-    // the edge and vertex separating-axis search. Both coefficients are
-    // clamped. This is a real point of the parallelogram even when its
-    // sides are skewed. A miss here never rejects a possible contact.
-    let axial_scale = 1. / axis.sq().max(1e-12);
-    let travel_scale = 1. / delta.sq().max(1e-12);
+fn rim_overlap(tri: [Vec3; 3], axis: Vec3, delta: Vec3, radius: f32) -> bool {
+    let axial_scale = 1.0 / axis.length_squared().max(1e-12);
+    let travel_scale = 1.0 / delta.length_squared().max(1e-12);
     for point in tri {
-        let u = (point.dot(axis) * axial_scale).clamp(-1., 1.);
+        let u = (point.dot(axis) * axial_scale).clamp(-1.0, 1.0);
         let arm = point - axis * u;
-        let t = (-arm.dot(delta) * travel_scale).clamp(0., 1.);
-        if (arm + delta * t).sq() < radius * radius {
+        let t = (-arm.dot(delta) * travel_scale).clamp(0.0, 1.0);
+        if (arm + delta * t).length_squared() < radius * radius {
             return true;
         }
     }
     let radius2 = (radius + 1e-6) * (radius + 1e-6);
-    let separated = |n: V| {
+    let separated = |n: Vec3| {
         let a = tri[0].dot(n);
         let b = tri[1].dot(n);
         let c = tri[2].dot(n);
         let travel = -delta.dot(n);
         let half = axis.dot(n).abs();
-        let gap = (a.min(b).min(c) - travel.max(0.)).max(travel.min(0.) - a.max(b).max(c)) - half;
-        gap > 0. && gap * gap > radius2 * n.sq()
+        let gap =
+            (a.min(b).min(c) - travel.max(0.0)).max(travel.min(0.0) - a.max(b).max(c)) - half;
+        gap > 0.0 && gap * gap > radius2 * n.length_squared()
     };
-    let distance = |v: V, p: V, e: V| {
+    let distance = |v: Vec3, p: Vec3, e: Vec3| {
         let r = v - p;
-        r - e * (r.dot(e) / e.sq().max(1e-12)).clamp(0., 1.)
+        r - e * (r.dot(e) / e.length_squared().max(1e-12)).clamp(0.0, 1.0)
     };
     let [a, b, c] = tri;
     if separated(axis.cross(delta)) || separated((b - a).cross(c - a)) {
         return false;
     }
-    let bottom = axis * (-1.);
-    let exit = delta * (-1.);
+    let bottom = -axis;
+    let exit = -delta;
     for (p, q) in [(a, b), (b, c), (c, a)] {
         let edge = q - p;
         if separated(edge.cross(axis)) || separated(edge.cross(delta)) {
             return false;
         }
-        // The remaining closest pairs have a vertex and a closed edge.
-        // Clamping the segment parameter includes all vertex pairs.
         for tip in [axis, bottom] {
             if separated(distance(p, tip, exit))
                 || separated(distance(tip, p, edge))
@@ -81,7 +73,7 @@ fn rim_overlap(tri: [V; 3], axis: V, delta: V, radius: f32) -> bool {
             }
         }
         for root in [bottom, bottom + exit] {
-            if separated(distance(p, root, axis * 2.)) {
+            if separated(distance(p, root, axis * 2.0)) {
                 return false;
             }
         }
@@ -91,30 +83,27 @@ fn rim_overlap(tri: [V; 3], axis: V, delta: V, radius: f32) -> bool {
 
 #[inline(always)]
 fn outside(a: f32, b: f32, c: f32, movement: f32, half: f32, radius: f32) -> bool {
-    // The hull of the translated triangle projects to one interval per
-    // world axis. Preserve the final clip's tolerance at both endpoints.
-    let r = half.abs() + radius + (1. + movement.abs()) * 2e-5;
-    let hi = r - movement.min(0.);
-    let lo = -r - movement.max(0.);
+    let r = half.abs() + radius + (1.0 + movement.abs()) * 2e-5;
+    let hi = r - movement.min(0.0);
+    let lo = -r - movement.max(0.0);
     (a > hi && b > hi && c > hi) || (a < lo && b < lo && c < lo)
 }
 
-fn plane(tri: [V; 3], delta: V, axis: V, radius: f32) -> Option<(V, f32)> {
+fn plane(tri: [Vec3; 3], delta: Vec3, axis: Vec3, radius: f32) -> Option<(Vec3, f32)> {
     let [a, b, c] = tri;
-    // Bound the identical centre-motion approximation used by the exact
-    // clip below. Keep individual contact callbacks and final projection.
-    if outside(a.0, b.0, c.0, delta.0, axis.0, radius)
-        || outside(a.2, b.2, c.2, delta.2, axis.2, radius)
-        || outside(a.1, b.1, c.1, delta.1, axis.1, radius)
+    if outside(a.x, b.x, c.x, delta.x, axis.x, radius)
+        || outside(a.z, b.z, c.z, delta.z, axis.z, radius)
+        || outside(a.y, b.y, c.y, delta.y, axis.y, radius)
     {
         return None;
     }
     let raw = (b - a).cross(c - a);
-    if raw.sq() < 1e-14 {
+    if raw.length_squared() < 1e-14 {
         return None;
     }
-    let unit = raw * (1. / raw.len());
-    let normal = unit * 1f32.copysign(unit.dot(a));
+    let raw_len = vec_len(raw);
+    let unit = raw * (1.0 / raw_len);
+    let normal = unit * 1.0f32.copysign(unit.dot(a));
     let advance = -normal.dot(delta);
     if advance <= 1e-6 {
         return None;
@@ -125,32 +114,26 @@ fn plane(tri: [V; 3], delta: V, axis: V, radius: f32) -> Option<(V, f32)> {
     if distance > advance + extent + 1e-6 {
         return None;
     }
-    // If the interval begins in contact, retain the original side even
-    // when the spine crosses the plane in this very substep.
     let d = distance - radius.min(distance);
     let t0 = (d + axial) / advance;
     let t1 = (d - axial) / advance;
-    let mut domain = Interval(0., 1.);
+    let mut domain = Interval(0.0, 1.0);
     if !domain.trim(t0 + 1e-5, t1 + 1e-5) || !domain.trim(1.00001 - t0, 1.00001 - t1) {
         return None;
     }
-    let lo = axis * (-1.) - delta * t0;
+    let lo = -axis - delta * t0;
     let hi = axis - delta * t1;
-    // Components normal to the face drop out of the three edge tests.
     let mut centre = Interval(domain.0, domain.1);
     let mut direct = true;
-    let eps = raw.len() * 1e-5;
+    let eps = raw_len * 1e-5;
     for (x, y) in [(a, b), (b, c), (c, a)] {
         let side = unit.cross(y - x);
-        // Include grazing side contacts and the terminal footprint. A
-        // centreline-only clip can leave the neighbouring facet crossing
-        // a cap during diagonal travel, even after the witness clears.
         direct = direct && centre.trim((lo - x).dot(side) + eps, (hi - x).dot(side) + eps);
-        let skin = radius * side.len() + eps;
-        let slide = (-delta.dot(side)).max(0.);
+        let skin = radius * vec_len(side) + eps;
+        let slide = (-delta.dot(side)).max(0.0);
         if !domain.trim(
-            (lo - x).dot(side) + skin + slide * (1. - t0).max(0.),
-            (hi - x).dot(side) + skin + slide * (1. - t1).max(0.),
+            (lo - x).dot(side) + skin + slide * (1.0 - t0).max(0.0),
+            (hi - x).dot(side) + skin + slide * (1.0 - t1).max(0.0),
         ) {
             return None;
         }
@@ -161,63 +144,58 @@ fn plane(tri: [V; 3], delta: V, axis: V, radius: f32) -> Option<(V, f32)> {
     Some((normal, extent))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn capsule(
     w: &mut Work,
     p: &mut Sheet,
     s: &Surface,
     from: Obstacle,
     to: Obstacle,
-    id: u32,
+    support_id: Option<&str>,
     h: f32,
+    records: &BTreeMap<String, EntityClothRecords>,
+    physics: &mut Physics,
 ) {
     let count = p.n as usize;
-    let radius = to.half.0;
-    let axis = V(0., to.half.1, 0.).rotate(to.q);
-    let mut prior = [ZERO; VERTS];
-    let mut motion = [ZERO; VERTS];
-    // An inclined long capsule can cover a large world-space AABB.
-    // Project once per vertex onto the axis transverse to its travel.
-    // A face translates by its actual mean displacement below, so the
-    // projection bound is exact for the same clip used in plane().
+    let radius = to.half.x;
+    let axis = rotate_xyzw(Vec3::new(0.0, to.half.y, 0.0), to.q);
+    let mut prior = [Vec3::ZERO; VERTS];
+    let mut motion = [Vec3::ZERO; VERTS];
     let side = axis.cross(to.center - from.center);
-    let side = if side.sq() > 1e-10 {
-        side * (1. / side.len())
+    let side = if side.length_squared() > 1e-10 {
+        side * (1.0 / vec_len(side))
     } else {
-        ZERO
+        Vec3::ZERO
     };
     let width = axis.dot(side).abs();
-    let mut cross_track = [0f32; VERTS];
-    let mut peak = 0f32;
+    let mut cross_track = [0.0f32; VERTS];
+    let mut peak = 0.0f32;
     let same = from.q == to.q;
-    // Both samples live in axes of the final capsule. The stored motion
-    // is immutable during projection, so one face does not hide the next.
     for i in 0..count {
         let rel = p.x[i] - from.center;
         prior[i] = if same {
             rel
         } else {
-            rel.unrotate(from.q).rotate(to.q)
+            rotate_xyzw(unrotate_xyzw(rel, from.q), to.q)
         };
         cross_track[i] = prior[i].dot(side);
         motion[i] = w.x[i] - to.center - prior[i];
-        peak = peak.max(motion[i].sq());
+        peak = peak.max(motion[i].length_squared());
     }
-    // The particle path remains active even when no fast crossing is possible.
     if peak < 0.25 * radius * radius {
         return;
     }
-    let feedback = s.return_impulse > 0.
-        && id != 0
-        && p.authority != 0
-        && crate::surface::authorized(p.owner, id);
-    let mut reaction = ZERO;
-    let mut mass = 0.;
+    let feedback = s.return_impulse > 0.0
+        && p.authority
+        && support_id.is_some_and(|id| authorized(&p.owner, id, records, physics));
+    let mut reaction = Vec3::ZERO;
+    let mut mass = 0.0f32;
     let mut touched = [false; VERTS];
     for f in 0..s.triangles as usize {
         let ids = [0, 1, 2].map(|j| s.faces[f * 3 + j] as usize);
         let [a, b, c] = ids;
-        let delta = (motion[a] + motion[b] + motion[c]) * (1. / 3.);
-        if delta.sq() < 0.25 * radius * radius {
+        let delta = (motion[a] + motion[b] + motion[c]) * (1.0 / 3.0);
+        if delta.length_squared() < 0.25 * radius * radius {
             continue;
         }
         let pad = w.materials[a][1]
@@ -237,15 +215,13 @@ pub fn capsule(
         let Some((normal, offset)) = plane(ids.map(|i| prior[i]), delta, axis, radius + pad) else {
             continue;
         };
-        // Use a common support plane. Projecting just the barycentric
-        // witness can still leave an adjacent point inside the capsule.
         for i in ids {
             let arm = w.x[i] - to.center;
             let depth = offset - arm.dot(normal);
             if depth <= 1e-6 {
                 continue;
             }
-            if w.inverse[i] == 0. {
+            if w.inverse[i] == 0.0 {
                 p.stats.residual = p.stats.residual.max(depth);
                 continue;
             }
@@ -262,10 +238,10 @@ pub fn capsule(
             ) {
                 break;
             }
-            w.collisions.paired[i] |= id != 0;
+            w.collisions.paired[i] |= support_id.is_some();
             if feedback {
                 let m = p.masses[i];
-                let relative = (w.x[i] - p.x[i]) * (1. / h) - local;
+                let relative = (w.x[i] - p.x[i]) * (1.0 / h) - local;
                 reaction -= normal * (m * (depth / h).max(-relative.dot(normal)));
                 if !touched[i] {
                     touched[i] = true;
@@ -279,16 +255,18 @@ pub fn capsule(
             break;
         }
     }
-    if feedback && mass > 0. {
-        // The rigid endpoint has already integrated. Feed back one reduced
-        // mass impulse for the accepted patch, once per support and substep.
-        let body = psy::body(id).unwrap().mass;
-        let impulse = (reaction * (s.return_impulse * body / (body + mass))).limit(150.);
-        psy::impulse(id, impulse.xyz());
-        // A rigid endpoint is fixed for the position solve. Share the
-        // reduced normal speed for the velocity solve. Full transfer then
-        // conserves linear momentum for a free patch and normal impact.
-        let correction = impulse * (1. / body);
+    if feedback
+        && mass > 0.0
+        && let Some(id) = support_id
+        && let Some(body) = physics.body(id)
+    {
+        let body_mass = body.mass;
+        let impulse = vec_limit(
+            reaction * (s.return_impulse * body_mass / (body_mass + mass)),
+            150.0,
+        );
+        let _ = physics.apply(id, BodyAction::Impulse(impulse.to_array()));
+        let correction = impulse * (1.0 / body_mass);
         for (i, active) in touched.iter().enumerate().take(count) {
             if *active {
                 w.collisions.exchange[i] += correction;

@@ -1,79 +1,149 @@
-// Skeletal pose contract. Every pin explicitly identifies a bound visual,
-// asset and rig node. An entity pose is never substituted for a joint.
-use crate::{math::*, psy, records::Anchors};
-pub fn sample(a: &Anchors, k: usize, body: u32, space: u32) -> Result<psy::BonePose, i32> {
-    if !(2..=3).contains(&space) || a.assets[k] == 0 || a.parts[k] == 0 {
-        return Err(46);
-    }
-    let mut hash = [0; 8];
-    hash.copy_from_slice(&a.mesh_words[8 * k..8 * k + 8]);
-    let pose = psy::bone(body, a.parts[k], a.assets[k], a.nodes[k], hash)
-        .map_err(|code| 70 + code as i32)?;
-    let want = if space == 2 {
-        psy::BONE_SOCKET
-    } else {
-        psy::BONE_JOINT
-    };
-    if pose.flags & want == 0 {
-        return Err(78);
-    }
-    Ok(pose)
+//! Skeletal bone/socket pose sampling via `world::plugin::services::PoseProvider`.
+//!
+//! Tracks per-`(entity, joint)` world matrices across ticks so continuous
+//! bone-anchored cloth pins have exact current and previous transforms without
+//! global mutable state.
+
+use crate::records::Anchors;
+use glam::{Mat4, Vec3};
+use std::collections::BTreeMap;
+use world::Result;
+use world::plugin::services::PoseProvider;
+
+/// Sampled skeletal bone/socket transform for one tick.
+#[derive(Clone, Copy, Debug)]
+pub struct BonePose {
+    pub node: u32,
+    pub tick: u32,
+    pub previous_tick: u32,
+    pub visible: bool,
+    pub current: [f32; 16],
+    pub previous: [f32; 16],
 }
-fn axes(m: &[f32; 16]) -> [V; 3] {
+
+impl Default for BonePose {
+    fn default() -> Self {
+        let id = Mat4::IDENTITY.to_cols_array();
+        Self {
+            node: 0,
+            tick: 0,
+            previous_tick: 0,
+            visible: true,
+            current: id,
+            previous: id,
+        }
+    }
+}
+
+/// Deterministic history of previous-tick bone world matrices keyed by `(entity_id, joint_index)`.
+#[derive(Clone, Debug, Default)]
+pub struct BoneHistory {
+    pub entries: BTreeMap<(String, u32), (u32, [f32; 16])>,
+}
+
+impl BoneHistory {
+    /// Snapshot current matrix from `PoseProvider` and return `(current, previous, previous_tick)`.
+    pub fn sample_joint(
+        &mut self,
+        provider: Option<&dyn PoseProvider>,
+        entity: &str,
+        node: u32,
+        tick: u32,
+    ) -> Result<BonePose> {
+        let Some(provider) = provider else {
+            return Err(format!(
+                "cloth skeletal anchor on {entity} joint {node} requires an active PoseProvider"
+            ));
+        };
+        let Some(mat) = provider.joint_world_matrix(entity, node) else {
+            return Err(format!(
+                "cloth skeletal anchor joint {node} not found on entity {entity}"
+            ));
+        };
+        let current = mat.to_cols_array();
+        if !current.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "cloth skeletal anchor joint {node} on {entity} returned non-finite matrix"
+            ));
+        }
+        let key = (entity.to_string(), node);
+        let (previous_tick, previous) = match self.entries.get(&key) {
+            Some(&(prev_t, prev_m)) if prev_t == tick => (prev_t.saturating_sub(1), prev_m),
+            Some(&(prev_t, prev_m)) => (prev_t, prev_m),
+            None => (tick.saturating_sub(1), current),
+        };
+        if self.entries.get(&key).is_none_or(|&(prev_t, _)| prev_t != tick) {
+            self.entries.insert(key, (tick, current));
+        }
+        Ok(BonePose {
+            node,
+            tick,
+            previous_tick,
+            visible: true,
+            current,
+            previous,
+        })
+    }
+
+    /// Peek a joint matrix without mutating history (used by validation/attach commands).
+    pub fn probe_joint(
+        provider: Option<&dyn PoseProvider>,
+        entity: &str,
+        node: u32,
+    ) -> Result<[f32; 16]> {
+        let Some(provider) = provider else {
+            return Err(format!(
+                "cloth skeletal anchor on {entity} joint {node} requires an active PoseProvider"
+            ));
+        };
+        let Some(mat) = provider.joint_world_matrix(entity, node) else {
+            return Err(format!(
+                "cloth skeletal anchor joint {node} not found on entity {entity}"
+            ));
+        };
+        let arr = mat.to_cols_array();
+        if !arr.iter().all(|v| v.is_finite()) {
+            return Err("non-finite skeletal bone matrix".into());
+        }
+        Ok(arr)
+    }
+}
+
+/// Sample a skeletal anchor slot `k` for `body` in space `2` (socket) or `3` (bone).
+pub fn sample(
+    a: &Anchors,
+    k: usize,
+    body: &str,
+    space: u32,
+    tick: u32,
+    provider: Option<&dyn PoseProvider>,
+    history: &mut BoneHistory,
+) -> Result<BonePose> {
+    if !(2..=3).contains(&space) {
+        return Err("skeletal anchor requires space 2 (socket) or 3 (bone)".into());
+    }
+    history.sample_joint(provider, body, a.nodes[k], tick)
+}
+
+#[inline]
+fn axes(m: &[f32; 16]) -> [Vec3; 3] {
     [
-        V(m[0], m[1], m[2]),
-        V(m[4], m[5], m[6]),
-        V(m[8], m[9], m[10]),
+        Vec3::new(m[0], m[1], m[2]),
+        Vec3::new(m[4], m[5], m[6]),
+        Vec3::new(m[8], m[9], m[10]),
     ]
 }
-pub fn point(m: &[f32; 16], point: V) -> V {
+
+#[inline]
+pub fn point(m: &[f32; 16], p: Vec3) -> Vec3 {
     let [x, y, z] = axes(m);
-    x * point.0 + y * point.1 + z * point.2 + V(m[12], m[13], m[14])
+    x * p.x + y * p.y + z * p.z + Vec3::new(m[12], m[13], m[14])
 }
-pub fn normal(m: &[f32; 16], n: V) -> V {
-    // Cofactors transform the orientation through non-uniform model scale.
+
+#[inline]
+pub fn normal(m: &[f32; 16], n: Vec3) -> Vec3 {
+    // Cofactors transform orientation through non-uniform scale cleanly.
     let [x, y, z] = axes(m);
-    let sign = 1f32.copysign(x.dot(y.cross(z)));
-    (y.cross(z) * n.0 + z.cross(x) * n.1 + x.cross(y) * n.2) * sign
-}
-
-// A compact recording of the actual joint inputs to each committed solve.
-// ABI 1. Eight routing words, mesh identity, tick flags and two matrices.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-struct Sample {
-    routing: [u32; 4], // owner, attachment, target entity, space
-    address: [u32; 4], // version, part, asset, node
-    pose: psy::BonePose,
-}
-const _: () = assert!(core::mem::size_of::<Sample>() == 208);
-static mut RECORDS: [Sample; 64] = [unsafe { core::mem::zeroed() }; 64];
-static mut COUNT: usize = 0;
-
-pub fn record(
-    owner: u32,
-    anchor: &Anchors,
-    index: usize,
-    body: u32,
-    space: u32,
-    pose: psy::BonePose,
-) {
-    // Each hook begins in a new store. At most 4 sheets × 16 mounts.
-    unsafe {
-        RECORDS[COUNT] = Sample {
-            routing: [owner, anchor.ids[index], body, space],
-            address: [1, anchor.parts[index], anchor.assets[index], pose.node],
-            pose,
-        };
-        COUNT += 1;
-    }
-}
-
-pub fn publish() {
-    unsafe {
-        let records = &*(&raw const RECORDS);
-        // repr(C), all scalar words, compile-time zero padding check above.
-        let bytes = core::slice::from_raw_parts(records.as_ptr().cast::<u8>(), COUNT * 208);
-        psy::publish_bytes(crate::key("poses"), bytes);
-    }
+    let sign = 1.0f32.copysign(x.dot(y.cross(z)));
+    (y.cross(z) * n.x + z.cross(x) * n.y + x.cross(y) * n.z) * sign
 }
