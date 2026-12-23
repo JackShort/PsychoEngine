@@ -121,6 +121,27 @@ fn a_moving_hero_crosses_many_cells_without_a_scripted_transition() {
     }
 }
 
+/// The ground of a live region reaches as far as its cells: five of 256 m, as
+/// a traveller has around it, go 640 m each way. Bodies land on it and rays hit it out to its edge.
+#[test]
+fn bodies_and_rays_meet_the_ground_of_large_cells() {
+    for size in [128, 256, 1024] {
+        let mut p = world(IDLE, [0, 0, 0], 9, size, [60., 0., 0.]);
+        p.game.play.as_mut().unwrap().physics.gravity = [0., -10., 0.];
+        let mut r = run(&p);
+        r.advance(420).unwrap_or_else(|e| panic!("cells of {size} m: {e}"));
+        let ground = &r.nav.stage.as_ref().unwrap().terrain;
+        let field = ground.field.as_ref().unwrap();
+        let edge = field.origin[0].abs() - 2. * field.spacing;
+        let physics = &r.state.play.as_ref().unwrap().physics;
+        let hero = physics.pose("hero").unwrap().translation;
+        assert!((hero[1] - 0.4 - ground.height(hero[0], hero[2])).abs() < 0.5, "cells of {size} m: {hero:?}");
+        let ray = crate::physics::PhysicsQuery::Ray { origin: [edge, 60., edge], direction: [0., -1., 0.], distance: 100., filter: Default::default() };
+        let hits = physics.query(ground, &ray).unwrap();
+        assert!((hits[0].point[1] - ground.height(edge, edge)).abs() < 0.01, "cells of {size} m: {hits:?}");
+    }
+}
+
 #[test]
 fn rebasing_keeps_millimetres_at_the_ends_of_the_address_range() {
     for start in [[i32::MAX - 40, 0, i32::MIN + 40], [i32::MIN + 40, -7, i32::MAX - 40]] {

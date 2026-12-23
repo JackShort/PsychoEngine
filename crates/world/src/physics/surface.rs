@@ -30,7 +30,7 @@ pub(in crate::physics) fn check(t: &Terrain) -> Result<()> {
                 || !(2..=513).contains(&f.rows)
                 || f.cm.len() != f.columns * f.rows
                 || !(0.25..=128.).contains(&f.spacing)
-                || !f.origin.iter().all(|x| x.abs() <= 512.)
+                || !t.placed(f, 512.)
         })
     {
         return Err("Invalid terrain sampling dimensions".into());

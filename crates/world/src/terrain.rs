@@ -156,10 +156,7 @@ impl Terrain{
         return Err(if large{"Terrain brushes on a landscape: radius 0.5–4096 m, core fraction 0–0.99 and height ±2000 m"}else{"At most 128 terrain brushes, radius 0.5–256 m, core fraction 0–0.99 and height ±40 m"}.into())
     }
     if let Some(f)=&self.field{
-        let origin_ok=if let Some(p)=&self.cell_patch{
-            f.columns==(p.segments*p.span) as usize+3&&f.rows==f.columns&&p.spacing==f.spacing&&f.origin==[-((f.columns/2)as f32)*f.spacing;2]
-        }else{point(&f.origin)};
-        if !origin_ok||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||!large&&f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
+        if !self.placed(f,limit(512.,crate::landscape::REACH))||!(0.25..=128.).contains(&f.spacing)||!(2..=513).contains(&f.rows)||!(2..=513).contains(&f.columns)||f.rows*f.columns!=f.cm.len()||!large&&f.cm.iter().any(|cm|!(-8000..=8000).contains(cm)){
             return Err("Expected 2–513 rows and columns of signed centimetres (±8000), spacing 0.25–128 m".into())
         }
     }
@@ -168,6 +165,13 @@ impl Terrain{
         if !l.layers.is_empty()&&self.surfaces.is_none(){return Err("Painted layers lie on terrain.surfaces.ground. Configure terrain.surfaces first".into())}
     }
     Ok(())
+ }
+ /// Whether a height field starts where it may: an authored one within
+ /// `reach`, the ground of a live region where its cells begin.
+ pub(crate) fn placed(&self,f:&HeightField,reach:f32)->bool{
+    if let Some(p)=&self.cell_patch{
+        f.columns==(p.segments*p.span) as usize+3&&f.rows==f.columns&&p.spacing==f.spacing&&f.origin==[-((f.columns/2)as f32)*f.spacing;2]
+    }else{f.origin.iter().all(|x|x.abs()<=reach)}
  }
  /// Call after changing any field of a terrain that may have been sampled.
  pub fn changed(&mut self){if let Some(l)=&mut self.landscape{l.forget()}}
