@@ -1,5 +1,5 @@
-//! Occlusion for film under graphMix.spatial. The take is replayed once more
-//! and each cut is measured against its own source ticks, from the listener's
+//! Occlusion for film under graphMix.spatial. What the film shows is replayed once
+//! more and each cut is measured against its own source ticks, from the listener's
 //! eye, with the same probe as audio.render. The mixer only receives rows.
 use super::*;
 use world::audio::{Acoustic, Bank, Probe, Request, RoomPose, RoomTracker, TICK, Trigger, Zone};
@@ -169,29 +169,23 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
         lanes.push(Lane { probe: Probe::live(bank).context("occlusion probe")?, steps, next: 0, fed: 0, end: b });
     }
     let mut rows = Vec::new();
-    let last = lanes.iter().filter_map(|l| l.steps.last()).map(|s| s.0).max();
-    if let Some(last) = last.filter(|_| voices.iter().any(|v| v.2.at.is_some())) {
-        let r = &d.take.recording;
-        let mut run = project::run(d.p, &d.take.code, r.seed, r.seat)?;
-        for command in &r.inputs {
-            run.enqueue(command.clone()).map_err(anyhow::Error::msg)?;
-        }
-        for tick in 0..=last {
-            if tick != 0 {
-                ensure!(run.advance(1).map_err(anyhow::Error::msg)? == tick, "simulation ended before required tick {tick}");
-            }
-            let scene = run.state.play.as_ref().zip(run.nav.stage.as_deref());
-            for lane in &mut lanes {
-                while let Some(&(t, s, eye)) = lane.steps.get(lane.next)
-                    && t == tick
-                {
-                    lane.next += 1;
-                    lane.probe.frame(run.frame_shift());
-                    lane.step(bank, &voices, (s, eye), d.take.rooms.get(t as usize), scene, &mut rows)?;
+    if voices.iter().any(|v| v.2.at.is_some()) {
+        let heard = lanes.iter().flat_map(|l| l.steps.iter().map(|s| s.0)).collect::<BTreeSet<_>>();
+        for tick in heard {
+            d.take.visit(tick, |run| {
+                let scene = run.state.play.as_ref().zip(run.nav.stage.as_deref());
+                for lane in &mut lanes {
+                    while let Some(&(t, s, eye)) = lane.steps.get(lane.next)
+                        && t == tick
+                    {
+                        lane.next += 1;
+                        lane.probe.frame(run.frame_shift());
+                        lane.step(bank, &voices, (s, eye), d.take.rooms.get(t as usize), scene, &mut rows)?;
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
-        ensure!(run.state.digest() == d.take.hashes[last as usize], "occlusion replay left the take at tick {last}");
     }
     let mut report = json!({"measured":0,"rays":0,"peakRaysPerTick":0,"deferred":0});
     for mut lane in lanes {

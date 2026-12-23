@@ -23,6 +23,7 @@ mod audio;
 mod audit;
 mod clearance;
 pub use clearance::camera_arm;
+mod checkpoint;
 mod clip;
 mod clock;
 mod delivery;
@@ -63,6 +64,7 @@ pub struct CinemaPlugin;
 /// Register `CinemaPlugin` globally as an `engine::plugin::AuthorPlugin` and
 /// `CinemaJobHandler` as the `engine::jobs::FilmJobHandler`.
 pub fn register_author() {
+    checkpoint::pin();
     engine::plugin::register_global_author_plugin(CinemaPlugin);
     engine::jobs::register_film_handler(CinemaJobHandler);
 }

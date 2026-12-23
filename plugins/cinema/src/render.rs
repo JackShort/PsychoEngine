@@ -27,7 +27,7 @@ pub(super) fn pinned_take(db:&Db, app:&Path, plan: &Plan, p: &Project, code: &[u
         Some(store::read(&db.sql, &plan.build_revision)?)
     } else { None };
     let models = authored.as_ref().map(|authored| acting::Source {meta:&meta, authored});
-    let take = Take::record(p, code, seq, p, &input, models)?;
+    let take = Take::record(p, code, seq, p, &input, models, Some(&plan::takes(db)?))?;
     ensure!(
         world::fingerprint(&take.hashes) == plan.state_hash && take.event_hash == plan.event_hash,
         "state or event ledger changed"

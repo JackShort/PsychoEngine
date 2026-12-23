@@ -62,7 +62,7 @@ struct Target {
     offset: Vec3,
     annotation: Value,
 }
-struct Exposure {
+pub(super) struct Exposure {
     current: Option<Presentation>,
     previous: Option<Presentation>,
     enabled: bool,
@@ -75,7 +75,8 @@ pub(super) struct Catalog {
     keys: Vec<evaluator::Key>,
     models: Vec<art::visual::Model>,
     targets: BTreeMap<String, Target>,
-    history: BTreeMap<String, Vec<Exposure>>,
+    /// Entities with a bound rig, in the order of `expose`.
+    posed: BTreeSet<String>,
     seconds_per_frame: f64,
 }
 pub(super) fn needed(seq: &Sequence) -> bool {
@@ -319,7 +320,7 @@ impl Catalog {
                     format!("binding {id} has unknown or ambiguous rig node {label}")
                 })?
             };
-            bank.history.entry(b.entity.clone()).or_default();
+            bank.posed.insert(b.entity.clone());
             let annotation = json!({"asset":model.source,"part":a.part,"node":model.rig.nodes[node].name,
                 "index":node,"role":a.role,"socket":a.socket,"controller":part.anchor.controller,
                 "localOffset":b.offset});
@@ -362,8 +363,9 @@ impl Catalog {
         Ok(bank)
     }
 
-    pub fn commit(&mut self, state: &world::State, bytes: &mut usize) -> Result<()> {
-        for (entity, frames) in &mut self.history {
+    pub fn expose(&self, state: &world::State) -> Result<Vec<Exposure>> {
+        let mut out = Vec::with_capacity(self.posed.len());
+        for entity in &self.posed {
             let actor = self
                 .parts
                 .range((entity.clone(), String::new())..)
@@ -385,21 +387,9 @@ impl Catalog {
                 }
                 exposure.history = host.joint_layers.actor(key(entity));
             }
-            *bytes += std::mem::size_of::<Exposure>();
-            for p in [&exposure.current, &exposure.previous]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(a) = &p.animation {
-                    *bytes += serde_json::to_vec(a)?.len() * 2;
-                }
-            }
-            if !exposure.history.is_empty() {
-                *bytes += serde_json::to_vec(&exposure.history)?.len() * 2;
-            }
-            frames.push(exposure);
+            out.push(exposure);
         }
-        Ok(())
+        Ok(out)
     }
     pub fn annotation(&self, id: &str) -> Option<&Value> {
         self.targets.get(id).map(|t| &t.annotation)
@@ -453,7 +443,7 @@ impl Catalog {
         &self,
         id: &str,
         tick: u32,
-        ordinal: usize,
+        exposed: &[Exposure],
         alpha: f32,
         shot: &Shot,
         frame: f64,
@@ -464,8 +454,8 @@ impl Catalog {
         let (entity, path) = &t.address;
         let part = &self.parts[&t.address];
         let model = &self.models[part.slot];
-        let sample = self.history[entity]
-            .get(ordinal)
+        let sample = (self.posed.iter().position(|e| e == entity))
+            .and_then(|i| exposed.get(i))
             .context("rig sample outside take")?;
         let controller = part.anchor.controller.as_deref();
         let direct = controller == Some(entity.as_str());

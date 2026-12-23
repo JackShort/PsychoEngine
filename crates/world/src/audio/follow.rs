@@ -211,6 +211,15 @@ impl RoomTracker {
         let zones = zones.iter().filter(|z| z.entity.is_some()).cloned().collect();
         (!rooms.is_empty()).then_some(Self { zones, shifted: false, rooms, tick: None, visit: None })
     }
+    /// Go on after the tick that `run` is at, for which another tracker of the same zones
+    /// reported `rooms`.
+    pub fn resume(&mut self, run: &crate::Run, rooms: &[RoomPose]) {
+        for (z, (_, room)) in self.zones.iter().zip(&mut self.rooms) {
+            *room = rooms.iter().find(|r| r.zone == z.id).cloned();
+        }
+        self.tick = Some(run.state.tick);
+        self.visit = run.state.play.as_ref().and_then(|g| g.level.as_ref()).map(|l| l.serial);
+    }
     /// Poses count from where the level opened, like the places of sounds.
     pub fn tick(&mut self, run: &crate::Run, tick: u32) -> Vec<RoomPose> {
         let Some(game) = &run.state.play else { return vec![] };

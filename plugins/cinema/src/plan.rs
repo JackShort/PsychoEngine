@@ -384,7 +384,7 @@ pub(super) fn inspect(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value
     } else { None };
     let models = meta.as_deref().zip(authored.as_ref())
         .map(|(meta, authored)| acting::Source {meta, authored});
-    let take = Take::record(&p, &code, &seq, &source, a, models)?;
+    let take = Take::record(&p, &code, &seq, &source, a, models, Some(&takes(db)?))?;
     let [w, h] = seq.aspect.unwrap_or([16, 9]);
     let factor = (1920 / w).min(1080 / h).max(1);
     let width = a.int("width", w * factor)?;
@@ -435,6 +435,10 @@ pub(super) fn folder(db: &Db, id: &str) -> Result<PathBuf> {
         "invalid film plan ID"
     );
     project::local(&db.root, &format!(".engine/films/{id}"))
+}
+/// Checkpoints of the takes that the films of this project show.
+pub(super) fn takes(db: &Db) -> Result<PathBuf> {
+    project::local(&db.root, ".engine/takes")
 }
 pub(super) fn root(id: &str) -> String {
     format!(".engine/films/{id}")
@@ -546,7 +550,7 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     }
     let meta = project::local(&dir, &format!("app-{build}/scenery.json"))?;
     let take = Take::record(&p, &code, &sequence, &source, a,
-        Some(acting::Source {meta:&meta, authored:&authored}))?;
+        Some(acting::Source {meta:&meta, authored:&authored}), Some(&takes(db)?))?;
     let director = Director {
         p: &p,
         seq: &sequence,

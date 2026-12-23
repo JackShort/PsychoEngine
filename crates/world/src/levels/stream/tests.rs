@@ -932,6 +932,56 @@ fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
     assert!(format!("{said:?}").contains("empty Driver"), "{said:?}");
 }
 
+/// The JSON of one state is all that a run and its rooms need to go on, through cells and shifts.
+#[test]
+fn a_run_resumes_from_the_state_that_a_digest_covered() {
+    let go = r#"return {step(f){return {state:{n:(f.state.n||0)+(f.input.right||0)},
+        actors:{hero:{velocity:[f.tick<300?40:-40,0,0]}},events:f.tick%40===0?[{kind:"mile",detail:{n:f.state.n}}]:[]}}}"#;
+    let mut p = world(go, [0, 0, 0], 64, 32, [40., 0., 0.]);
+    let zones = json!([{"id":"clinic","entity":"post","center":[0,1,0],"halfExtents":[4,2,3]}]);
+    p.game.play.as_mut().unwrap().audio =
+        json!({"graphs":{"clap":{"duration":0.05,"nodes":[{"id":"n","type":"noise"}]}},"graphMix":{"zones":zones}});
+    let bank = crate::audio::Bank::compile(&p.game.play.as_ref().unwrap().audio).unwrap();
+    let tracker = || crate::audio::RoomTracker::new(bank.zones()).unwrap();
+    let start = || {
+        let mut r = run(&p);
+        for tick in [5, 210] {
+            let input = json!({"right":tick as f32 / 210.});
+            r.enqueue(crate::Command { id: format!("go{tick}"), tick, input, ..Default::default() }).unwrap();
+        }
+        r
+    };
+    let (mut whole, mut rooms) = (start(), tracker());
+    let mut rows = vec![];
+    for tick in 0..=560 {
+        if tick > 0 {
+            whole.step().unwrap()
+        }
+        let state = serde_json::to_vec(&whole.state).unwrap();
+        rows.push((state, rooms.tick(&whole, tick), whole.frame_shift(), whole.events.len()));
+    }
+    let fades = (1..560).filter(|&t| rows[t].1.first().is_some_and(|r| r.level < 1.)).collect::<Vec<_>>();
+    assert!(fades.len() > 10 && rows[100].2 != rows[300].2);
+    // Forward, back, and in the middle of a fade.
+    let mut r = start();
+    for from in [200, 480, 40, fades[5]] {
+        r.resume(&rows[from].0).unwrap();
+        let mut rooms = tracker();
+        rooms.resume(&r, &rows[from].1);
+        for tick in from + 1..(from + 90).min(561) {
+            r.step().unwrap();
+            assert_eq!(r.state.digest(), crate::digest(&rows[tick].0), "{from} {tick}");
+            assert_eq!((rooms.tick(&r, tick as u32), r.frame_shift()), (rows[tick].1.clone(), rows[tick].2), "{from} {tick}");
+            assert_eq!(r.events.len(), rows[tick].3 - rows[from].3, "{from} {tick}");
+        }
+    }
+    // Bytes that this engine would not write itself are refused.
+    let mut spaced = rows[200].0.clone();
+    spaced.push(b' ');
+    assert!(r.resume(&spaced).is_err());
+    assert!(r.resume(&rows[200].0[..900]).is_err());
+}
+
 /// A sound that plays, waits or moves stays where it is in the world, and so does its listener.
 #[test]
 fn sounds_play_on_while_the_frame_origin_moves() {

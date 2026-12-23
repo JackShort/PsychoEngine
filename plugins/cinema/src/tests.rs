@@ -250,7 +250,7 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     let rt_player = world::sequence::SequencePlayer::load(&p, rt_seq).unwrap();
     let rt_sample = rt_player.evaluate(&p, &run, 12.0).unwrap();
 
-    let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+    let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
     let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
     let film_sample = director.describe(12).unwrap();
     let film_cam = &film_sample["views"][0]["camera"];
@@ -278,7 +278,7 @@ fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
         }))
         .unwrap();
         seq.validate(&p).unwrap();
-        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
         let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
         let sample = director.describe(12).unwrap();
         let eye = sample["views"][0]["camera"]["eye"][1].as_f64().unwrap();
@@ -299,16 +299,21 @@ fn the_listener_of_a_film_jumps_with_the_games_camera() {
     for (shot, wanted) in [(json!({"camera":"game"}), vec![0, 24]), (json!({"tracks":{"eye":[0,3,9],"target":[0,3,0]}}), vec![0])] {
         let mut shot = shot;
         shot["id"] = json!("a");
-        shot["range"] = json!([0, 48]);
+        shot["range"] = json!([0, 120]);
         let seq: timeline::Sequence = serde_json::from_value(json!({
             "version":1,"title":"Cuts","fps":[24,1],"sensorMm":36,"aspect":[16,9],"shots":[shot]
         }))
         .unwrap();
-        let take = clock::Take::record(&p, &code, &seq, &p, &json!({}), None).unwrap();
-        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
-        let mix = director.audio(&Settings::new(&json!({"outputs":["png","wav"]}), &seq, false).unwrap()).unwrap();
-        let cuts = mix["listeners"].as_array().unwrap().iter().enumerate().filter(|(_, l)| l["cut"] == true).map(|(i, _)| i);
-        assert_eq!(cuts.collect::<Vec<_>>(), wanted);
+        let folder = takes_folder();
+        // The second take reads the cut from a checkpoint.
+        for _ in 0..2 {
+            let take = clock::Take::record(&p, &code, &seq, &p, &json!({}), None, Some(&folder)).unwrap();
+            let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+            let mix = director.audio(&Settings::new(&json!({"outputs":["png","wav"]}), &seq, false).unwrap()).unwrap();
+            let cuts = mix["listeners"].as_array().unwrap().iter().enumerate().filter(|(_, l)| l["cut"] == true).map(|(i, _)| i);
+            assert_eq!(cuts.collect::<Vec<_>>(), wanted);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
 
@@ -355,7 +360,7 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
         }))
         .unwrap();
         seq.validate(&p).unwrap();
-        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
         let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
         let cameras = (0..48).map(|f| director.camera(&seq.shots[0], f64::from(f)).unwrap()).collect::<Vec<_>>();
         // At 40 m/s the hero is a frame further in 1.67 m.
@@ -390,4 +395,225 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
             assert_eq!(glam::DVec3::from(lamp), glam::dvec3(35., 4., 0.) + moved);
         }
     }
+}
+
+/// Two games whose shots need much of what came before them. One moves its frame, with a room and
+/// a sound tied to the hero. The other changes its level twice.
+fn histories() -> [Project; 2] {
+    let mut streamed = project::template("blank").unwrap();
+    streamed.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
+    streamed.game.play = Some(serde_json::from_value(json!({"state":{"x":0},"physics":{"gravity":[0,-9.8,0]},
+        "levels":{"version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],"scenes":{"start":{}},
+            "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+                "terrain":{"segments":16,"seed":9,"relief":0,"ridges":0},
+                "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true}}},
+        "audio":{"graphs":{"hum":{"duration":4,"nodes":[{"id":"n","type":"noise","seed":5}]}},
+            "graphMix":{"spatial":{"occlusion":{}},
+                "zones":[{"id":"cabin","entity":"hero","center":[0,0,0],"halfExtents":[4,2,3]}]}}}))
+        .unwrap());
+    let mut tour = project::template("blank").unwrap();
+    tour.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
+    tour.game.play = Some(serde_json::from_value(json!({"state":{"x":0},"physics":{"gravity":[0,-9.8,0]},
+        "levels":{"version":1,"initial":"dock","shared":["camera","hero"],"references":["hero"],
+            "scenes":{"dock":{},"hall":{"tags":["indoors"]}}},
+        "audio":{"cues":{"hum":{"preset":"tap"}}}}))
+        .unwrap());
+    for (p, z) in [(&mut streamed, 0.), (&mut tour, 1.)] {
+        p.game.tick_limit = 2000;
+        p.scene.entities = serde_json::from_value(json!([
+            {"id":"camera","name":"Eye","components":{"Transform":{"translation":[40,6,9]},"Camera":{"target":[30,0,0],"fov":55}}},
+            {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,z]},
+                "Body":{"kind":"kinematic","shape":{"type":"sphere","radius":0.4}},"Driver":{}}},
+            {"id":"crate","name":"Crate","components":{"Transform":{"translation":[9,5,-2]},"Driver":{},
+                "Body":{"shape":{"type":"box","halfExtents":[0.5,0.5,0.5]}}}},
+            {"id":"desk","name":"Desk","tags":["indoors"],"components":{"Transform":{"translation":[3,1,-2]},
+                "Body":{"kind":"static","shape":{"type":"box","halfExtents":[1,1,1]}}}}
+        ]))
+        .unwrap();
+        if z == 0. {
+            p.scene.entities.retain(|e| e.id != "desk");
+        }
+        let source = r#"return {step(f){
+            const [x,y,z]=f.actors.hero.translation, step=(f.input.right||0)/2, levels=f.level.id!=="start"
+            return {state:{x:f.state.x+step},ui:{tension:(f.tick%200)/200},actors:{hero:{translation:[x+step,y,z]}},
+                camera:{eye:[x,6,z+9],target:[x,3,z],fov:50+f.tick%7},
+                sounds:f.tick%50===0?[{cue:"hum",at:[x+3,3,z]}]:[],
+                ...(levels&&f.tick===130?{level:{to:"hall",carry:{entities:["hero"],state:["x"]}}}:{}),
+                ...(levels&&f.tick===200?{level:{to:"dock",carry:{entities:["hero"],state:["x"]}}}:{})}}}"#;
+        p.scripts.insert(p.game.rules.clone(), source.into());
+    }
+    [streamed, tour]
+}
+fn played(p: &Project, seed: u32, inputs: &[(u32, f32)], ticks: u32) -> (Vec<u8>, Value) {
+    let code = world::cook_rules(&engine::kit::program(p).unwrap()).unwrap();
+    let mut run = world::Run::new(p, &code, seed, 0).unwrap();
+    for (tick, right) in inputs {
+        run.enqueue(world::Command { id: format!("go{tick}"), tick: *tick, input: json!({"right":right}), ..Default::default() })
+            .unwrap();
+    }
+    run.advance(ticks).unwrap();
+    (code, json!({"recording": run.recording()}))
+}
+fn late_shot(p: &Project, shot: Value) -> Sequence {
+    let mut shot = shot;
+    shot["id"] = json!("a");
+    shot["range"] = json!([0, 24]);
+    let seq: Sequence = serde_json::from_value(json!({
+        "version":1,"title":"Late","fps":[24,1],"sensorMm":36,"aspect":[16,9],"startTick":250,"shots":[shot]
+    }))
+    .unwrap();
+    seq.validate(p).unwrap();
+    seq
+}
+/// Everything a film takes from its take, and the stretches replayed for it, before and after.
+fn filmed(p: &Project, code: &[u8], seq: &Sequence, a: &Value, folder: Option<&Path>) -> (String, [Vec<usize>; 2]) {
+    let take = clock::Take::record(p, code, seq, p, a, None, folder).unwrap();
+    let opening = take.replayed();
+    let director = clock::Director { p, seq, take: &take, width: 1280, height: 720 };
+    director.check().unwrap();
+    let settings = Settings::new(&json!({"outputs":["png","wav"]}), seq, false).unwrap();
+    let frames = (0..seq.end()).map(|f| director.describe(f).unwrap()).collect::<Vec<_>>();
+    let all = json!([take.hashes, take.event_hash, take.recording, take.levels.changes(), frames, director.audio(&settings).unwrap()]);
+    (all.to_string(), [opening, take.replayed()])
+}
+fn takes_folder() -> PathBuf {
+    let sql = rusqlite::Connection::open_in_memory().unwrap();
+    std::env::temp_dir().join(store::token(&sql, "takes").unwrap())
+}
+const RIDE: [(u32, f32); 3] = [(1, 1.), (150, -0.5), (380, 1.)];
+
+#[test]
+fn checkpoints_spare_the_replay_and_change_nothing_else() {
+    for (p, other) in histories().into_iter().zip(["hero", "crate"]) {
+        let (code, a) = played(&p, 7, &RIDE, 500);
+        let damped = json!({"follow":"hero","lookAt":"hero","dampingFrames":6,"tracks":{"eye":[0,3,8],"target":[0,1,0]}});
+        let seq = late_shot(&p, damped);
+        let folder = takes_folder();
+        let all = (0..=4).collect::<Vec<_>>();
+        let (plain, seen) = filmed(&p, &code, &seq, &a, None);
+        assert_eq!(seen, [all.clone(), all.clone()]);
+        let film: Value = serde_json::from_str(&plain).unwrap();
+        if other == "crate" {
+            assert_eq!(film[3].as_array().unwrap().len(), 3, "three level visits");
+        } else {
+            assert!(film[5]["occlusion"]["measured"].as_u64() > Some(0) && film[5]["rooms"] != Value::Null);
+        }
+        let (first, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert!(first == plain && seen[0] == all, "{seen:?}");
+        // The shot lies in the third stretch of two seconds.
+        let (second, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert!(second == plain, "{}", p.game.name);
+        assert_eq!(seen, [vec![4], vec![2, 4]]);
+        // Another shot of the same game asks for other things of the same ticks.
+        for shot in [
+            json!({"camera":"camera","tracks":{"clearance":1}}),
+            json!({"lookAt":other,"tracks":{"eye":[0,9,8],"target":[0,1,0]}}),
+        ] {
+            let mut p = p.clone();
+            p.documents.insert("cut".into(), shot.clone());
+            let seq = late_shot(&p, shot);
+            let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+            assert_eq!(seen, [vec![4], vec![2, 4]]);
+            assert!(film == filmed(&p, &code, &seq, &a, None).0);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
+#[test]
+fn a_checkpoint_serves_one_game_seed_and_seat() {
+    let [_, p] = histories();
+    let folder = takes_folder();
+    let seq = late_shot(&p, json!({"camera":"camera"}));
+    let (code, a) = played(&p, 7, &RIDE, 500);
+    filmed(&p, &code, &seq, &a, Some(&folder));
+    // Until an input differs, another take is the same take.
+    for (inputs, ticks, from) in [
+        ([RIDE[0], RIDE[1], (380, 0.2)], 500, 3),
+        ([RIDE[0], RIDE[1], (360, 0.2)], 500, 2),
+        ([RIDE[0], (150, -0.4), RIDE[2]], 500, 1),
+        (RIDE, 620, 4),
+        (RIDE, 400, 3),
+    ] {
+        let (_, a) = played(&p, 7, &inputs, ticks);
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen[0], (from..=ticks as usize / 120).collect::<Vec<_>>(), "{inputs:?}");
+        assert!(film == filmed(&p, &code, &seq, &a, None).0, "{inputs:?}");
+    }
+    let mut raised = p.clone();
+    raised.scene.entities.iter_mut().find(|e| e.id == "crate").unwrap().components.transform.translation[1] = 6.;
+    let mut rewritten = p.clone();
+    rewritten.scripts.values_mut().for_each(|s| *s = s.replace("f.tick%7", "f.tick%5"));
+    let mut renamed = p.clone();
+    renamed.scene.entities[2].name = "Box".into();
+    for (label, p, seed) in [("content", raised, 7), ("code", rewritten, 7), ("name", renamed, 7), ("seed", p.clone(), 8)] {
+        let (code, a) = played(&p, seed, &RIDE, 500);
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen[0].len(), 5, "{label}");
+        assert!(film == filmed(&p, &code, &seq, &a, None).0, "{label}");
+    }
+    let names = |program, seat| {
+        let mut run = world::Run::new(&p, &code, 7, 0).unwrap();
+        run.initial.player = seat;
+        checkpoint::names(program, &p, &run, None, 500).unwrap()
+    };
+    let own = names("this build", 0);
+    for other in [names("another build", 0), names("this build", 1)] {
+        assert!(own.len() == 4 && own.iter().zip(&other).all(|(a, b)| a != b));
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+#[test]
+fn a_damaged_checkpoint_counts_as_missing() {
+    let [_, p] = histories();
+    let folder = takes_folder();
+    let seq = late_shot(&p, json!({"camera":"camera"}));
+    let (code, a) = played(&p, 7, &RIDE, 500);
+    let (plain, _) = filmed(&p, &code, &seq, &a, Some(&folder));
+    let mut files = fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files.len(), 4);
+    let whole = fs::read(&files[2]).unwrap();
+    let mut flipped = whole.clone();
+    flipped[whole.len() / 2] ^= 1;
+    let neighbor = fs::read(&files[1]).unwrap();
+    for (label, bytes) in [("cut off", &whole[..whole.len() - 1]), ("empty", &[]), ("flipped", &flipped), ("misplaced", &neighbor)] {
+        fs::write(&files[2], bytes).unwrap();
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen[0], [2, 3, 4], "{label}");
+        assert!(film == plain, "{label}");
+        assert!(fs::read(&files[2]).unwrap() == whole, "{label}: not written again");
+    }
+    // A plan uses all files of its take at once, and what is too old to fit goes.
+    let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+    let old = folder.join("00000120-old");
+    fs::File::create(&old).unwrap().set_len(256 << 20).unwrap();
+    for file in files.iter().chain([&old]) {
+        fs::File::options().write(true).open(file).unwrap().set_modified(past).unwrap();
+    }
+    filmed(&p, &code, &seq, &a, Some(&folder));
+    let times = files.iter().map(|f| fs::metadata(f).unwrap().modified().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert!(!old.exists() && times.len() == 1 && !times.contains(&past));
+    // Without a folder to write to, everything is replayed.
+    fs::remove_dir_all(&folder).unwrap();
+    fs::write(&folder, "a file").unwrap();
+    assert!(filmed(&p, &code, &seq, &a, Some(&folder)).0 == plain);
+    fs::remove_file(folder).unwrap();
+}
+/// A named take has no digest at its end, so its last stretch is played again to compare.
+#[test]
+fn a_named_take_proves_its_last_checkpoint() {
+    let [_, mut p] = histories();
+    let folder = takes_folder();
+    let seq = late_shot(&p, json!({"camera":"camera"}));
+    let (code, a) = played(&p, 7, &RIDE, 500);
+    p.routes.insert("ride".into(), json!({"kind":"input","seed":7,"seat":0,"ticks":500,"commands":a["recording"]["inputs"]}));
+    let a = json!({"take":"ride"});
+    let (plain, _) = filmed(&p, &code, &seq, &a, None);
+    let ends = seq.take_end() as usize / 120;
+    for from in [0, ends - 1] {
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen[0], (from..=ends).collect::<Vec<_>>());
+        assert!(film == plain);
+    }
+    fs::remove_dir_all(folder).unwrap();
 }

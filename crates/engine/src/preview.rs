@@ -21,6 +21,7 @@ use std::{
 
 mod frame;
 mod stage;
+pub use stage::prune_dir;
 mod trial;
 
 /// The key under which a preview keeps the cooked files of `p`.

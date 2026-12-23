@@ -372,6 +372,14 @@ fn multi_plugin_coexecution_and_snapshot_restore_are_deterministic() {
         "all-11-plugin snapshot/restore replay digest must match uninterrupted baseline bit-for-bit"
     );
 
+    // The JSON that a digest covers is enough to go on from, plugins included.
+    let bytes = serde_json::to_vec(&split.state).unwrap();
+    let mut resumed = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();
+    resumed.resume(&bytes).unwrap();
+    assert_eq!(resumed.state.digest(), checkpoint_digest);
+    resumed.advance(8).unwrap();
+    assert_eq!(resumed.state.digest(), baseline_digest);
+
     // Deterministic Recording replay parity with all 11 plugins active.
     let recording = baseline.recording();
     let mut replayed = engine::project::run(&project, &module, 42, world::PLAYER_NONE).unwrap();

@@ -769,7 +769,9 @@ fn entry_mtime(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-fn prune_dir(dir: &Path, max_keep: usize, keep_names: &[&str]) -> Result<Vec<String>> {
+/// Remove the oldest entries of a cache folder until at most `max_keep` are left, and until
+/// its files fit in `max_bytes`. Of files with one time, the last by name go first.
+pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str]) -> Result<Vec<String>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -786,12 +788,18 @@ fn prune_dir(dir: &Path, max_keep: usize, keep_names: &[&str]) -> Result<Vec<Str
             continue;
         }
         let path = item.path();
-        entries.push((entry_mtime(&path), name, path));
+        let bytes = item.metadata().map_or(0, |m| if m.is_file() { m.len() } else { 0 });
+        entries.push((entry_mtime(&path), name, path, bytes));
     }
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let keep_other = max_keep.saturating_sub(protected);
     let mut removed = Vec::new();
-    for (_, name, path) in entries.into_iter().skip(keep_other) {
+    let mut total = 0;
+    for (i, (_, name, path, bytes)) in entries.into_iter().enumerate() {
+        total += bytes;
+        if i < keep_other && total <= max_bytes {
+            continue;
+        }
         let ok = if path.is_dir() {
             fs::remove_dir_all(&path).is_ok()
         } else {
@@ -1072,8 +1080,8 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     if let Some((_, _, ref ui_cache_name)) = ui_cached {
         keep_cache.push(ui_cache_name.as_str());
     }
-    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, &keep_cache);
-    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, &[stage_id.as_str()]) {
+    let _ = prune_dir(&cache_root, MAX_CACHE_ENTRIES, u64::MAX, &keep_cache);
+    if let Ok(pruned) = prune_dir(&stages_root, MAX_STAGES, u64::MAX, &[stage_id.as_str()]) {
         for old in pruned {
             let _ = db
                 .sql
@@ -1104,6 +1112,23 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn a_pruned_cache_keeps_the_newest_files_that_fit() -> Result<()> {
+        let temp = TempDirGuard::empty("prune")?;
+        let now = SystemTime::now();
+        let old = now - std::time::Duration::from_secs(60);
+        for (name, bytes, time) in [("a", 10, old), ("b", 10, now), ("c", 10, now), ("d", 10, now)] {
+            fs::write(temp.0.join(name), vec![0; bytes])?;
+            fs::File::options().write(true).open(temp.0.join(name))?.set_modified(time)?;
+        }
+        assert!(prune_dir(&temp.0, 4, 40, &[])?.is_empty());
+        // The old file goes first, then the last of those with one time.
+        assert_eq!(prune_dir(&temp.0, 4, 39, &[])?, ["a"]);
+        assert_eq!(prune_dir(&temp.0, 4, 20, &[])?, ["d"]);
+        assert_eq!(prune_dir(&temp.0, 1, 20, &[])?, ["c"]);
+        Ok(())
     }
 
     fn open_session(db: &Db) -> Result<Session> {

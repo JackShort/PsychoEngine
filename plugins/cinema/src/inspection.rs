@@ -282,7 +282,7 @@ impl<'a> Inspector<'a> {
         item["depthMeters"] = json!(center.z);
         item["focusErrorMeters"] = json!(center.z - c.focus);
         if self.review.has("clearance") {
-            let (line, physical) = self.scene(d, c.tick)?.sight(d, s, frame, c, at, &shape.entity);
+            let (line, physical) = self.scene(d, c.tick)?.sight(d, s, frame, c, at, &shape.entity)?;
             item["sightLine"] = line;
             if let Some(physical) = physical {
                 item["physicalSightLine"] = physical;
@@ -400,7 +400,7 @@ impl<'a> Inspector<'a> {
             view["safe"] = json!(safe);
             if self.review.has("clearance") {
                 view["clearance"] = self.scene(d,camera.tick)?
-                    .measure(d, shot, frame, last.as_ref(), &camera, self.review.radius)
+                    .measure(d, shot, frame, last.as_ref(), &camera, self.review.radius)?
                     .result;
             }
             let mut subjects = vec![];

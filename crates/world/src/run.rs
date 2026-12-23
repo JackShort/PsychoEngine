@@ -322,6 +322,25 @@ impl Run{
     if fresh.recording()!=*r{return Err("recording_mismatch".into())}
     *self=fresh; Ok(())
  }
+ /// Go on from `state`, the JSON that the digest of an earlier run covered. That run must have
+ /// had the same build, project, code, seed and seat, and the same inputs up to its tick.
+ /// Its events don't come back. After an error only `reset` makes this run usable again.
+ pub fn resume(&mut self,state:&[u8])->Result<()>{
+    if !self.transitions.is_empty()||!self.edits.is_empty(){return Err("a run with live edits cannot resume".into())}
+    let mut next:State=serde_json::from_slice(state).map_err(|e|e.to_string())?;
+    // Plugin states decode to plain bytes. Live ones take them in.
+    if let (Some(play),Some(opening))=(&mut next.play,&self.initial.play){
+        let mut live=opening.native_states.clone();
+        live.restore_from_snapshots(&play.native_states.snapshot_map())?;
+        play.native_states=live;
+    }
+    next.invariant()?;
+    if serde_json::to_vec(&next).map_err(|e|e.to_string())?!=state{return Err("the state does not survive a round trip".into())}
+    self.rewind_rules(None)?;
+    self.horizon=self.horizon.max(next.tick);self.state=next;
+    self.loading=None;self.cache.clear();self.events.clear();self.receipts.clear();self.paused_error=None;
+    self.sync_level()
+ }
  fn fork_empty(&self)->Result<Self>{
     Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
         rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})

@@ -17,8 +17,9 @@ struct Track {
     id: String,
     subject: Subject,
     bounds: Box3,
-    keys: Vec<[f32; 6]>,
 }
+/// Lower and upper corner of a moving box in one tick, not finite while it is hidden.
+pub(super) type Extent = [f32; 6];
 pub(super) struct Moving {
     tracks: Vec<Track>,
 }
@@ -49,7 +50,6 @@ impl Moving {
                 id,
                 subject,
                 bounds,
-                keys: Vec::with_capacity(ticks as usize + 1),
             });
             Ok(())
         };
@@ -69,36 +69,37 @@ impl Moving {
         }
         Ok(Self { tracks })
     }
-    pub fn key(&mut self, p: &Project, state: &world::State) {
-        for t in &mut self.tracks {
-            let Some(pose) = t.subject.pose(p, state) else {
-                t.keys.push([f32::NAN; 6]);
-                continue;
+    pub fn extents(&self, state: &world::State) -> Vec<Extent> {
+        let extent = |t: &Track| {
+            let Some(pose) = t.subject.pose(state) else {
+                return [f32::NAN; 6];
             };
             let b = transform(t.bounds, pose);
-            t.keys.push([
+            [
                 b.lo.x as f32,
                 b.lo.y as f32,
                 b.lo.z as f32,
                 b.hi.x as f32,
                 b.hi.y as f32,
                 b.hi.z as f32,
-            ]);
-        }
+            ]
+        };
+        self.tracks.iter().map(extent).collect()
     }
 }
 impl Track {
-    fn sample(&self, t: f64, shot: &Shot, frame: f64) -> Option<Box3> {
-        let [x, y, z, r, s, w] = self.keys[t.floor() as usize];
+    /// Where it is a fraction `t` of the way from one extent to the next.
+    fn sample(&self, [from, to]: [Extent; 2], t: f64, shot: &Shot, frame: f64) -> Option<Box3> {
+        let [x, y, z, r, s, w] = from;
         if !x.is_finite() {
             return None;
         }
-        let [a, b, c, d, e, f] = self.keys[t.ceil() as usize];
+        let [a, b, c, d, e, f] = to;
         let mut lo = Vec3::new(x, y, z).as_dvec3();
         let mut hi = Vec3::new(r, s, w).as_dvec3();
         if a.is_finite() {
-            lo = lo.lerp(Vec3::new(a, b, c).as_dvec3(), t.fract());
-            hi = hi.lerp(Vec3::new(d, e, f).as_dvec3(), t.fract());
+            lo = lo.lerp(Vec3::new(a, b, c).as_dvec3(), t);
+            hi = hi.lerp(Vec3::new(d, e, f).as_dvec3(), t);
         }
         if let Some(layer) = shot.actors.get(&self.id) {
             if layer
@@ -210,27 +211,30 @@ impl Scene {
         a: &Camera,
         b: &Camera,
         frame: u32,
-    ) -> Vec<(&'a str, Box3, Box3)> {
+    ) -> Result<Vec<(&'a str, Box3, Box3)>> {
         let obstacles = &take.levels.scene(b.tick).obstacles;
         let mut all = Vec::with_capacity(self.boxes.len() + obstacles.tracks.len());
         for (id, bounds) in &self.boxes {
             all.push((id.as_str(), *bounds, *bounds));
         }
-        for track in &obstacles.tracks {
+        let ([a0, a1], ta) = take.extents(a)?;
+        let ([b0, b1], tb) = take.extents(b)?;
+        for (i, track) in obstacles.tracks.iter().enumerate() {
             if self.mesh.as_ref().is_some_and(|m|m.covers(&track.id)) { continue; }
-            let Some(end) = track.sample(take.levels.local_time(b), shot, frame as f64) else {
+            let Some(end) = track.sample([b0[i], b1[i]], tb, shot, frame as f64) else {
                 continue;
             };
             let start = track
                 .sample(
-                    take.levels.local_time(a),
+                    [a0[i], a1[i]],
+                    ta,
                     shot,
                     frame.saturating_sub(1).max(shot.range[0]) as f64,
                 )
                 .unwrap_or(end);
             all.push((track.id.as_str(), start, end));
         }
-        all
+        Ok(all)
     }
     pub fn measure(
         &self,
@@ -240,9 +244,9 @@ impl Scene {
         prev: Option<&Camera>,
         c: &Camera,
         radius: f64,
-    ) -> Test {
+    ) -> Result<Test> {
         let start = prev.unwrap_or(c);
-        let blockers = self.blockers(d.take, shot, start, c, frame);
+        let blockers = self.blockers(d.take, shot, start, c, frame)?;
         let floor = d.take.levels.scene(c.tick).project(d.p).game.terrain();
         let ground = (floor.form != world::Landform::Void).then_some(floor);
         let mut best = Sweep::empty();
@@ -295,7 +299,7 @@ impl Scene {
             result["nearestSource"] = json!(nearest.as_deref().map(source));
             result["blockerSource"] = json!(obstacle.as_deref().map(source));
         }
-        Test { result }
+        Ok(Test { result })
     }
     /// Return the sight line used for obstruction review and, for a directed
     /// depth interval, the corresponding physical line starting at the eye.
@@ -307,13 +311,13 @@ impl Scene {
         c: &Camera,
         at: DVec3,
         ignore: &str,
-    ) -> (Value, Option<Value>) {
+    ) -> Result<(Value, Option<Value>)> {
         let len = c.eye.distance(at);
         if len <= 1e-8 {
-            return (json!({"status":"unavailable"}), None);
+            return Ok((json!({"status":"unavailable"}), None));
         }
         let floor = d.take.levels.scene(c.tick).project(d.p).game.terrain();
-        let obstacles = self.blockers(d.take, shot, c, c, frame);
+        let obstacles = self.blockers(d.take, shot, c, c, frame)?;
         let trace = |start: DVec3, skip: f64| {
             // All reported distances retain the eye as their origin. Segment
             // fractions are local to the surviving piece of the ray.
@@ -347,12 +351,12 @@ impl Scene {
         };
         let physical = trace(c.eye, 0.);
         if !c.planes.enabled {
-            return (physical, None);
+            return Ok((physical, None));
         }
         let z = View::new(c).local(at).z;
         if z < c.planes.near || z > c.planes.far {
             let state = if z < c.planes.near { "beforeNear" } else { "beyondFar" };
-            return (json!({"status":state,"distanceMeters":len}), Some(physical));
+            return Ok((json!({"status":state,"distanceMeters":len}), Some(physical)));
         }
         // Plane distances are axial, while trace distances are radial.
         let u = c.planes.near / z;
@@ -363,7 +367,7 @@ impl Scene {
             trace(c.eye.lerp(at, u), skip)
         };
         visible["startMeters"] = json!(skip);
-        (visible, Some(physical))
+        Ok((visible, Some(physical)))
     }
 }
 pub(super) struct Test {

@@ -1,10 +1,13 @@
 //! Restore trusted inputs once, sample continuous camera bindings in film time
-//! and keep discrete decisions on the committed source tick. Only per-binding
-//! poses and the digest ledger survive this pass over the world.
+//! and keep discrete decisions on the committed source tick. Digests and events
+//! of every tick survive this pass over the world, and checkpoints to replay the
+//! stretches that a shot shows.
 use super::*;
 use glam::{DQuat, DVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use timeline::{BUSES, Shot};
+use checkpoint::{Ledger, Mark, STEP, Shelf};
+use std::cell::{Cell, OnceCell, RefCell};
 
 #[path="sound.rs"]
 mod sound;
@@ -60,7 +63,7 @@ impl Subject {
         }
         Ok(Self::Scene(Pose::matrix(art::scene::entity_matrix(p, e))))
     }
-    pub fn pose(&self, _p: &Project, s: &world::State) -> Option<Pose> {
+    pub fn pose(&self, s: &world::State) -> Option<Pose> {
         match self {
             Self::Driver(id, m) => {
                 let pose = s.presentation(id, 1.)?;
@@ -83,20 +86,47 @@ struct Event {
     id: String,
     data: Value,
 }
+/// One tick of the stretches that a film shows.
+pub(super) struct Row {
+    lens: Option<world::Lens>,
+    weather: Option<world::climate::Weather>,
+    tension: f64,
+    /// In the order of `Take::names`.
+    poses: Vec<Option<Pose>>,
+    rigs: Vec<acting::Exposure>,
+    pub extents: Vec<clearance::Extent>,
+}
+impl Row {
+    fn read(names: &[String], scene: &levels::Scene, s: &world::State) -> Result<Self> {
+        let game = s.play.as_ref();
+        Ok(Self {
+            lens: game.map(|g| g.camera.clone()),
+            weather: game.and_then(|g| g.weather.clone()),
+            tension: game.and_then(|g| g.ui["tension"].as_f64()).unwrap_or(0.).clamp(0., 1.),
+            poses: names.iter().map(|id| scene.pose(id, s)).collect(),
+            rigs: scene.rigs.expose(s)?,
+            extents: scene.obstacles.extents(s),
+        })
+    }
+}
 pub(super) struct Take {
     horizons: stabilize::Cache,
     pub levels: levels::Track,
     pub recording: Recording,
     pub hashes: Vec<String>,
     pub event_hash: String,
-    /// Rules of the take, for a second replay that measures film occlusion.
-    code: Vec<u8>,
-    poses: BTreeMap<String, Vec<Option<Pose>>>,
-    lenses: Vec<world::Lens>,
+    /// The bindings that have a pose.
+    names: Vec<String>,
+    /// By stretch of `STEP` ticks. A missing one is replayed when it is first read.
+    rows: Vec<OnceCell<Vec<Row>>>,
+    run: RefCell<world::Run>,
+    /// The state at the start of each stretch but the first.
+    states: Vec<checkpoint::State>,
+    /// A checkpoint has let this take down, so it replays from the start.
+    doubt: Cell<bool>,
     /// How often a listener at the game's camera had jumped by each tick.
     jumps: Vec<u32>,
     events: Vec<Event>,
-    tension: Vec<f64>,
     /// Zones tied to an entity, and where they stand at each tick.
     zones: Vec<world::audio::Zone>,
     rooms: Vec<Vec<world::audio::RoomPose>>,
@@ -104,13 +134,83 @@ pub(super) struct Take {
     shifts: Vec<u32>,
     /// How far the frame of a streamed level had moved by each tick.
     frames: Vec<[f32; 3]>,
-    weather: Vec<Option<world::climate::Weather>>,
+}
+/// What the sequence and the recording ask of a take.
+struct Order<'a> {
+    layout: levels::Layout<'a>,
+    begin: &'a dyn Fn() -> Result<world::Run>,
+    names: Vec<String>,
+    pinned: Option<&'a Recording>,
+}
+/// Bring `run` to `tick`, from the checkpoint before it if that is ahead.
+fn reach(run: &mut world::Run, states: &[checkpoint::State], tick: u32) -> Result<()> {
+    let index = (tick / STEP) as usize;
+    if let Some(state) = states[..index.min(states.len())].last()
+        && (run.state.tick > tick || run.state.tick < index as u32 * STEP)
+    {
+        state.resume(run)?;
+    }
+    ensure!(run.state.tick <= tick, "the take is past tick {tick}");
+    let at = run.advance(tick - run.state.tick).map_err(anyhow::Error::msg)?;
+    ensure!(at == tick, "simulation ended before required tick {tick}");
+    Ok(())
 }
 impl Take {
     /// What a place in the frame of tick `from` gains in the frame of `tick`. A level visit starts anew.
     pub(super) fn moved(&self, from: u32, tick: u32) -> DVec3 {
         let at = |t: u32| Vec3::from_array(self.frames[t as usize]).as_dvec3();
         at(tick) - if self.levels.continuous(from, tick) { at(from) } else { DVec3::ZERO }
+    }
+    /// Show `see` the simulation at `tick`. Going forward is cheapest.
+    pub(super) fn visit(&self, tick: u32, see: impl FnOnce(&world::Run) -> Result<()>) -> Result<()> {
+        let hash = self.hashes.get(tick as usize).context("tick outside the take")?;
+        let mut run = self.run.borrow_mut();
+        let mut go = |states: &[checkpoint::State], fresh: bool| -> Result<()> {
+            if fresh || run.state.tick > tick && (tick < STEP || states.is_empty()) {
+                self.restart(&mut run)?;
+            }
+            reach(&mut run, states, tick)?;
+            ensure!(run.state.digest() == *hash, "the replay left the take at tick {tick}");
+            Ok(())
+        };
+        if self.doubt.get() || go(&self.states, false).is_err() {
+            go(&[], !self.doubt.replace(true))?;
+        }
+        see(&run)
+    }
+    fn restart(&self, run: &mut world::Run) -> Result<()> {
+        run.reset(self.recording.seed, self.recording.seat).map_err(anyhow::Error::msg)?;
+        for command in &self.recording.inputs {
+            run.enqueue(command.clone()).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
+    pub(super) fn row(&self, tick: u32) -> Result<&Row> {
+        let first = tick / STEP * STEP;
+        let cell = self.rows.get((tick / STEP) as usize).context("tick outside the take")?;
+        if cell.get().is_none() {
+            let mut rows = vec![];
+            for t in first..=(first + STEP - 1).min(self.recording.ticks) {
+                self.visit(t, |run| {
+                    rows.push(Row::read(&self.names, self.levels.scene(t), &run.state)?);
+                    Ok(())
+                })?;
+            }
+            let _ = cell.set(rows);
+        }
+        cell.get().and_then(|rows| rows.get((tick - first) as usize)).context("tick outside the take")
+    }
+    /// The stretches held in memory.
+    #[cfg(test)]
+    pub(super) fn replayed(&self) -> Vec<usize> {
+        (0..self.rows.len()).filter(|&i| self.rows[i].get().is_some()).collect()
+    }
+    /// Moving boxes on both sides of a camera's time, and how far it is between them.
+    pub(super) fn extents(&self, c: &Camera) -> Result<([&[clearance::Extent]; 2], f64)> {
+        let t = self.levels.local_time(c);
+        let last = if c.entry.is_none() { c.tick } else { self.levels.ordinal(c.tick) as u32 };
+        let at = |t: f64| Ok::<_, anyhow::Error>(&self.row(c.tick - (last - t as u32))?.extents[..]);
+        Ok(([at(t.floor())?, at(t.ceil())?], t.fract()))
     }
     pub fn record(
         p: &Project,
@@ -119,6 +219,7 @@ impl Take {
         source: &Project,
         a: &Value,
         models: Option<acting::Source<'_>>,
+        folder: Option<&Path>,
     ) -> Result<Self> {
         ensure!(
             ["take", "recording", "recordingText"]
@@ -173,7 +274,7 @@ impl Take {
                 "named take ends before the sequence"
             );
         }
-        let commands = match pinned.as_ref() {
+        let commands: Vec<world::Command> = match pinned.as_ref() {
             Some(r) => r.inputs.clone(),
             None => route
                 .get("commands")
@@ -182,11 +283,15 @@ impl Take {
                 .transpose()?
                 .unwrap_or_default(),
         };
-        for command in commands {
-            if pinned.is_some() || command.tick <= ticks {
-                run.enqueue(command).map_err(anyhow::Error::msg)?;
+        let fill = |run: &mut world::Run| -> Result<()> {
+            for command in &commands {
+                if pinned.is_some() || command.tick <= ticks {
+                    run.enqueue(command.clone()).map_err(anyhow::Error::msg)?;
+                }
             }
-        }
+            Ok(())
+        };
+        fill(&mut run)?;
         let mut ids = seq
             .shots
             .iter()
@@ -197,7 +302,6 @@ impl Take {
         let review = inspection::Review::new(a)?;
         ids.extend(review.subjects.iter().cloned());
         let mut bindings = BTreeMap::new();
-        let mut poses = BTreeMap::new();
         for id in ids {
             let b = seq
                 .bindings
@@ -222,89 +326,136 @@ impl Take {
                 }
                 Err(_) => continue,
             };
-            bindings.insert(id.clone(), b);
-            poses.insert(id, Vec::with_capacity(ticks as usize + 1));
+            bindings.insert(id, b);
         }
-        let layout = levels::Layout {
-            source: p, seq, models, bindings, clearance: review.has("clearance"), ticks,
+        let begin = || -> Result<world::Run> {
+            let mut run = project::run(p, code, seed, seat)?;
+            fill(&mut run)?;
+            Ok(run)
         };
+        let order = Order {
+            names: bindings.keys().cloned().collect(),
+            layout: levels::Layout {
+                source: p, seq, models, bindings, clearance: review.has("clearance"), ticks,
+            },
+            begin: &begin,
+            pinned: pinned.as_ref(),
+        };
+        let tracker = occlusion::rooms(p, &seq.audio)?;
+        let mut shelf = Shelf::open(folder, p, &run, tracker.as_ref(), ticks)?;
+        let marks = shelf.load();
+        let known = !marks.is_empty();
+        let take = match Self::follow(&order, run, tracker, &mut shelf, marks) {
+            // Without the checkpoints it is either right, or wrong for its own reasons.
+            Err(_) if known => Self::follow(&order, (order.begin)()?, occlusion::rooms(p, &seq.audio)?, &mut shelf, vec![]),
+            done => done,
+        }?;
+        shelf.trim();
+        Ok(take)
+    }
+    /// Go on from the last of `marks` to the end, and add the checkpoints on the way.
+    fn follow(order: &Order, mut run: world::Run, mut tracker: Option<world::audio::RoomTracker>, shelf: &mut Shelf, mut marks: Vec<Mark>) -> Result<Self> {
+        let (layout, names) = (&order.layout, &order.names);
+        let ticks = layout.ticks;
         let mut levels = levels::Track::default();
-        let mut hashes = Vec::with_capacity(ticks as usize + 1);
-        let mut lenses = Vec::new();
-        let mut jumps: Vec<u32> = Vec::new();
-        let mut events = Vec::new();
-        let mut tension = Vec::new();
-        let mut weather = Vec::new();
-        let mut tracker = occlusion::rooms(p, &seq.audio)?;
-        let mut rooms = Vec::new();
-        let mut shifts: Vec<u32> = Vec::new();
-        let mut frames = Vec::with_capacity(ticks as usize + 1);
-        for tick in 0..=ticks {
-            let previous = run.events.len();
-            if tick != 0 {
-                ensure!(
-                    run.advance(1).map_err(anyhow::Error::msg)? == tick,
-                    "simulation ended before required tick {tick}"
-                );
-            }
-            let s = &run.state;
-            levels.commit(&layout, &run, &mut poses)?;
-            hashes.push(s.digest());
-            frames.push(run.frame_shift());
-            if let Some(game) = &s.play {
-                lenses.push(game.camera.clone());
-                jumps.push(jumps.last().map_or(0, |n| n + u32::from(run.jumps())));
-                weather.push(game.weather.clone());
-                if let Some(tracker) = &mut tracker {
-                    rooms.push(tracker.tick(&run, tick));
-                    shifts.push(shifts.last().map_or(0, |n| n + u32::from(tracker.shifted)));
-                }
-                tension.push(game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.));
-            } else {
-                tension.push(0.);
-            }
-            for (i, event) in run.events.iter().enumerate().skip(previous) {
-                let data = if event.kind == "audio" {
-                    serde_json::from_str(&event.detail)?
-                } else if let Some(cue) =
-                    seq.audio["events"].get(&event.kind).and_then(Value::as_str)
-                {
-                    json!({"cue":cue,"at":Value::Null})
-                } else {
-                    continue;
-                };
-                events.push(Event {
-                    tick,
-                    id: format!("event-{i}"),
-                    data,
-                });
-            }
+        let mut ledger = Ledger::default();
+        let mut states = vec![];
+        levels.enter(layout, &run)?;
+        ledger.note(&run, 0, tracker.as_mut(), 0);
+        // A recording ends with a digest to compare. Any other take goes over
+        // its last known stretch again to show that it still agrees.
+        let mut proof = if order.pinned.is_none() { marks.pop() } else { None };
+        for mark in marks {
+            ledger.append(mark.ledger);
+            states.push(mark.state);
         }
+        let start = states.len() as u32 * STEP;
+        ensure!(ledger.hashes.len() == start as usize + 1, "incomplete checkpoints");
+        for (tick, visit) in (0..=start).zip(&ledger.visits) {
+            // What is bound to a level counts from its first visit.
+            if !levels.knows(visit.as_ref().map(|v| v.0.as_str())) {
+                reach(&mut run, &states, tick)?;
+                ensure!(run.state.digest() == ledger.hashes[tick as usize], "a checkpoint has left the take");
+                levels.enter(layout, &run)?;
+            }
+            levels.commit(visit.as_ref())?;
+        }
+        reach(&mut run, &states, start)?;
+        if let Some(tracker) = tracker.as_mut().filter(|_| start > 0) {
+            tracker.resume(&run, ledger.rooms.last().context("incomplete checkpoints")?);
+        }
+        let rows = (0..=ticks / STEP).map(|_| OnceCell::new()).collect::<Vec<_>>();
+        let mut stretch = vec![Row::read(names, levels.scene(start), &run.state)?];
+        let mut part = Ledger::default();
+        let mut shifts = ledger.shifts.last().copied().unwrap_or(0);
+        for tick in start + 1..=ticks {
+            let previous = run.events.len();
+            ensure!(
+                run.advance(1).map_err(anyhow::Error::msg)? == tick,
+                "simulation ended before required tick {tick}"
+            );
+            levels.enter(layout, &run)?;
+            part.note(&run, previous, tracker.as_mut(), shifts);
+            levels.commit(part.visits.last().and_then(Option::as_ref))?;
+            shifts = part.shifts.last().copied().unwrap_or(0);
+            if tick % STEP == 0 {
+                let index = states.len();
+                let _ = rows[index].set(std::mem::take(&mut stretch));
+                let mark = Mark { ledger: std::mem::take(&mut part), state: checkpoint::State::of(&run)? };
+                match proof.take() {
+                    Some(old) => ensure!(old.ledger.hashes == mark.ledger.hashes, "a checkpoint has left the take"),
+                    None => shelf.keep(index, &mark),
+                }
+                states.push(mark.state);
+                ledger.append(mark.ledger);
+            }
+            stretch.push(Row::read(names, levels.scene(tick), &run.state)?);
+        }
+        let _ = rows[(ticks / STEP) as usize].set(stretch);
+        ledger.append(part);
         run.state.invariant().map_err(anyhow::Error::msg)?;
         let recording = run.recording();
         ensure!(
-            pinned
-                .as_ref()
-                .is_none_or(|expected| *expected == recording),
+            order.pinned.is_none_or(|expected| *expected == recording),
             "recording integrity or state mismatch"
         );
+        let raw = ledger.events.iter()
+            .map(|(tick, kind, detail)| world::Event::new(*tick, kind, detail))
+            .collect::<Vec<_>>();
+        let mut events = Vec::new();
+        for (i, event) in raw.iter().enumerate() {
+            let data = if event.kind == "audio" {
+                serde_json::from_str(&event.detail)?
+            } else if let Some(cue) =
+                layout.seq.audio["events"].get(&event.kind).and_then(Value::as_str)
+            {
+                json!({"cue":cue,"at":Value::Null})
+            } else {
+                continue;
+            };
+            events.push(Event {
+                tick: event.tick,
+                id: format!("event-{i}"),
+                data,
+            });
+        }
         Ok(Self {
-            horizons: stabilize::Cache::new(seq),
+            horizons: stabilize::Cache::new(layout.seq),
             levels,
             recording,
-            hashes,
-            event_hash: world::fingerprint(&run.events),
-            code: code.to_vec(),
-            lenses,
-            jumps,
+            hashes: ledger.hashes,
+            event_hash: world::fingerprint(&raw),
+            names: names.clone(),
+            rows,
+            run: RefCell::new(run),
+            states,
+            doubt: Cell::new(false),
+            jumps: ledger.jumps.iter().scan(0, |n, jump| { *n += u32::from(*jump); Some(*n) }).collect(),
             events,
-            tension,
             zones: tracker.map(|t| t.zones).unwrap_or_default(),
-            rooms,
-            shifts,
-            frames,
-            weather,
-            poses,
+            rooms: ledger.rooms,
+            shifts: ledger.shifts,
+            frames: ledger.frames,
         })
     }
     pub fn subject(
@@ -314,12 +465,12 @@ impl Take {
         shot: &Shot,
         frame: f64,
     ) -> Result<(&framing::Shape, Pose)> {
-        let keys = self.poses.get(id).context("unresolved subject")?;
+        let index = self.names.binary_search_by(|name| name.as_str().cmp(id)).ok().context("unresolved subject")?;
         let left = raw.floor() as usize;
         // Visibility transitions are discrete in Presentation::sample. Match
         // the committed draw tick when a pooled actor appears or disappears.
         let right = raw.ceil() as usize;
-        let b = keys[right].with_context(|| {
+        let b = self.row(right as u32)?.poses[index].with_context(|| {
             format!(
                 "shot {} frame {frame:.3}: subject {id} unavailable at tick {right}",
                 shot.id
@@ -327,7 +478,7 @@ impl Take {
         })?;
         let shape = self.levels.scene(right as u32).shapes.get(id).context("unresolved binding")?;
         let (mut a, joined) = (b, self.levels.continuous(left as u32, right as u32));
-        if let Some(key) = keys[left].filter(|_| joined) {
+        if let Some(key) = self.row(left as u32)?.poses[index].filter(|_| joined) {
             a = key;
             a.at += self.moved(left as u32, right as u32);
         }
@@ -359,7 +510,7 @@ impl Take {
         let (shape, mut pose) = self.subject(id, raw, shot, frame)?;
         let tick = raw.ceil() as u32;
         if let Some(target) = self.levels.scene(tick).rigs.anchor(
-            id, tick, self.levels.ordinal(tick), self.levels.alpha(raw) as f32, shot, frame,
+            id, tick, &self.row(tick)?.rigs, self.levels.alpha(raw) as f32, shot, frame,
         )? {
             return Ok(target);
         }
@@ -602,9 +753,8 @@ impl Director<'_> {
         let mut roll = 0.;
         if let Some(id) = shot.camera.as_deref() {
             let fov = if id == "game" {
-                let keys = &self.take.lenses;
-                let lens = keys[tick as usize]
-                    .interpolated(&keys[tick.saturating_sub(1) as usize], alpha as f32);
+                let lens = |tick| self.take.row(tick)?.lens.as_ref().context("missing game camera");
+                let lens = lens(tick)?.interpolated(lens(tick.saturating_sub(1))?, alpha as f32);
                 eye = Vec3::from_array(lens.eye).as_dvec3();
                 target = Vec3::from_array(lens.target).as_dvec3();
                 roll = lens.roll as f64;
@@ -667,12 +817,7 @@ impl Director<'_> {
         // Preserve weather authored through gameplay on the committed tick.
         // Only explicitly keyed film tracks override that live environment.
         let fallback = world::climate::Weather::from(&project.game.environment);
-        let env = self
-            .take
-            .weather
-            .get(tick as usize)
-            .and_then(Option::as_ref)
-            .unwrap_or(&fallback);
+        let env = self.take.row(tick)?.weather.as_ref().unwrap_or(&fallback);
         let number = |name: &str, default: f64, lo: f64, hi: f64| {
             bounded(name, shot.number(name, frame, default), lo, hi)
         };
@@ -995,7 +1140,7 @@ impl Director<'_> {
                 continue;
             }
             let mut listener = json!({"sample":self.seq.sample(frame),"eye":eye.to_array(),"target":target.to_array(),"roll":c.roll,
-                "gains":c.gains,"cut":frame==s.range[0]&&s.dissolve==0||self.level_cut(s,c.tick,frame),"tension":self.take.tension[c.tick as usize]});
+                "gains":c.gains,"cut":frame==s.range[0]&&s.dissolve==0||self.level_cut(s,c.tick,frame),"tension":self.take.row(c.tick)?.tension});
             if let Some(axes) = c.steady {
                 // Both mixers receive the final banked up axis, exactly as
                 // the image does. Do not apply the roll a second time.

@@ -11,7 +11,6 @@ pub(super) struct Track {
     frames: Vec<Key>,
     changes: Vec<Change>,
     moving_samples: usize,
-    rig_bytes: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +46,9 @@ pub(super) struct Layout<'a> {
 }
 
 impl Scene {
+    pub fn pose(&self, binding: &str, s: &world::State) -> Option<Pose> {
+        self.subjects.get(binding)?.pose(s)
+    }
     pub fn project<'a>(&'a self, source: &'a Project) -> &'a Project {
         self.projection.as_ref().unwrap_or(source)
     }
@@ -147,60 +149,42 @@ impl Scene {
 }
 
 impl Track {
-    pub fn commit(
-        &mut self,
-        layout: &Layout<'_>,
-        run: &world::Run,
-        poses: &mut BTreeMap<String, Vec<Option<Pose>>>,
-    ) -> Result<()> {
-        let s = &run.state;
-        let level = run.active_level();
-        let id = level.map(|v| v.id.as_str());
-        let entered = level.map_or(0, |v| v.entered);
-        let index = match self.scenes.iter().position(|scene| scene.id() == id) {
-            Some(i) => i,
-            None => {
-                let i = self.scenes.len();
-                self.scenes.push(Scene::new(layout, run)?);
-                i
-            }
-        };
-        let scene = &mut self.scenes[index];
+    /// Resolve the level that `run` is in, unless an earlier visit already has.
+    pub fn enter(&mut self, layout: &Layout<'_>, run: &world::Run) -> Result<()> {
+        if !self.knows(run.active_level().map(|v| v.id.as_str())) {
+            self.scenes.push(Scene::new(layout, run)?);
+        }
+        Ok(())
+    }
+    pub fn knows(&self, level: Option<&str>) -> bool {
+        self.scenes.iter().any(|scene| scene.id() == level)
+    }
+    /// Append a tick spent in `visit`, a level and the tick it was entered at.
+    pub fn commit(&mut self, visit: Option<&(String, u32)>) -> Result<()> {
+        let id = visit.map(|v| v.0.as_str());
+        let entered = visit.map_or(0, |v| v.1);
+        let index = (self.scenes.iter().position(|scene| scene.id() == id))
+            .context("unresolved film level")?;
         if let Some(level) = id
-            && entered == s.tick
+            && entered as usize == self.frames.len()
         {
             self.changes.push(Change {
                 level: level.to_owned(),
                 tick: entered,
             });
         }
-        let key = Key {
+        let scene = &mut self.scenes[index];
+        self.frames.push(Key {
             scene: index,
             ordinal: scene.recorded,
             entered,
-        };
-        ensure!(
-            s.tick as usize == self.frames.len(),
-            "incomplete film history"
-        );
-        self.frames.push(key);
+        });
         scene.recorded += 1;
         self.moving_samples += scene.obstacles.count();
         ensure!(
             self.moving_samples <= 4_000_000,
             "moving clearance checks exceed 96 MB, use a shorter take"
         );
-        let p = scene.projection.as_ref().unwrap_or(layout.source);
-        scene.rigs.commit(s, &mut self.rig_bytes)?;
-        scene.obstacles.key(p, s);
-        for (binding, history) in poses {
-            history.push(
-                scene
-                    .subjects
-                    .get(binding)
-                    .and_then(|subject| subject.pose(p, s)),
-            );
-        }
         Ok(())
     }
     pub fn scene(&self, tick: u32) -> &Scene {
