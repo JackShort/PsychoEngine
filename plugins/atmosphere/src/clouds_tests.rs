@@ -208,23 +208,22 @@ fn gpu() -> Option<(Device, Queue)> {
             ..Default::default()
         }),
     ) {
-        Ok(a) => a,
+        Ok(adapter) => adapter,
         Err(e) => {
-            eprintln!("[clouds_tests] adapter unavailable: {e}");
+            crate::tests::without_gpu(e);
             return None;
         }
     };
     let info = adapter.get_info();
     eprintln!("[clouds_tests] using GPU adapter: {} ({:?})", info.name, info.backend);
-    let (device, queue) = wait(
+    let opened = wait(
         None,
         adapter.request_device(&w::DeviceDescriptor {
             label: Some("volumetric cloud test device"),
             ..Default::default()
         }),
-    )
-    .ok()?;
-    Some((device, queue))
+    );
+    Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
 }
 
 fn read_buffer(d: &Device, buf: &Buffer) -> Vec<u8> {

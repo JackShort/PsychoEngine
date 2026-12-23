@@ -1098,14 +1098,15 @@ fn wgpu_all_10_pipelines_and_bind_groups_validate_against_core_group0() {
     }
 
     let instance = wgpu::Instance::default();
-    let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-    else {
-        return;
+    let adapter = match wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
+        Ok(adapter) => adapter,
+        Err(e) => {
+            without_gpu(e);
+            return;
+        }
     };
-    let Ok((device, queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-    else {
-        return;
-    };
+    let opened = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()));
+    let (device, queue) = opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}"));
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let group0_layout = create_plugin_frame_bind_group_layout(&device);
@@ -1274,4 +1275,15 @@ fn wgpu_all_10_pipelines_and_bind_groups_validate_against_core_group0() {
         err.is_none(),
         "pe-atmosphere wgpu pipeline/bind-group validation failed: {err:?}"
     );
+}
+
+/// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so
+/// this writes past it. `PSYCHOENGINE_TESTS_NEED_GPU=1` makes the missing card a failure.
+#[cfg(all(feature = "render", not(target_arch = "wasm32")))]
+pub(crate) fn without_gpu(why: impl std::fmt::Display) {
+    let need = std::env::var("PSYCHOENGINE_TESTS_NEED_GPU").is_ok_and(|v| v == "1");
+    assert!(!need, "no graphics card for this test, and PSYCHOENGINE_TESTS_NEED_GPU=1 asks for one: {why}");
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("test");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{test}: skipped without a graphics card: {why}\n").as_bytes());
 }

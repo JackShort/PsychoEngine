@@ -4266,6 +4266,16 @@ pub(crate) mod tests {
         }
     }
 
+    /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so
+    /// this writes past it. `PSYCHOENGINE_TESTS_NEED_GPU=1` makes the missing card a failure.
+    fn without_gpu(why: impl std::fmt::Display) {
+        let need = std::env::var("PSYCHOENGINE_TESTS_NEED_GPU").is_ok_and(|v| v == "1");
+        assert!(!need, "no graphics card for this test, and PSYCHOENGINE_TESTS_NEED_GPU=1 asks for one: {why}");
+        let thread = std::thread::current();
+        let test = thread.name().unwrap_or("test");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("{test}: skipped without a graphics card: {why}\n").as_bytes());
+    }
+
     /// The graphics card, for each test that needs one. A machine without a fit one skips the test and
     /// says so. A card that is fit and does not open is a fault.
     ///
@@ -4278,13 +4288,13 @@ pub(crate) mod tests {
         let adapter = match wait(None, instance.request_adapter(&options)) {
             Ok(adapter) => adapter,
             Err(e) => {
-                eprintln!("skipped without a graphics card: {e}");
+                without_gpu(e);
                 return None;
             }
         };
         let info = adapter.get_info();
         if !w::Limits::default().check_limits(&adapter.limits()) {
-            eprintln!("skipped, {} on {} has too low limits", info.name, info.backend);
+            without_gpu(format!("{} on {} has too low limits", info.name, info.backend));
             return None;
         }
         let desc = w::DeviceDescriptor { label: Some("cloth test device"), ..Default::default() };

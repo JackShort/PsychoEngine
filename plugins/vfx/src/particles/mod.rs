@@ -623,14 +623,15 @@ mod tests {
         }
 
         let instance = w::Instance::default();
-        let Ok(adapter) = wait(instance.request_adapter(&w::RequestAdapterOptions::default()))
-        else {
-            return;
+        let adapter = match wait(instance.request_adapter(&w::RequestAdapterOptions::default())) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                crate::tests::without_gpu(e);
+                return;
+            }
         };
-        let Ok((device, queue)) = wait(adapter.request_device(&w::DeviceDescriptor::default()))
-        else {
-            return;
-        };
+        let opened = wait(adapter.request_device(&w::DeviceDescriptor::default()));
+        let (device, queue) = opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}"));
 
         let host = VfxParticleHost;
         let pipelines = host.create_pipelines(&device);

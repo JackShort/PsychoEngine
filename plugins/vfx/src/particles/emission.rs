@@ -1631,24 +1631,17 @@ mod tests {
 
     fn gpu() -> Option<(Device, Queue)> {
         let instance = w::Instance::default();
-        let adapter = wait(
-            None,
-            instance.request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }),
-        )
-        .ok()?;
-        wait(
-            None,
-            adapter.request_device(&w::DeviceDescriptor {
-                label: Some("emission test device"),
-                ..Default::default()
-            }),
-        )
-        .ok()
+        let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
+        let adapter = match wait(None, instance.request_adapter(&options)) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                crate::tests::without_gpu(e);
+                return None;
+            }
+        };
+        let desc = w::DeviceDescriptor { label: Some("emission test device"), ..Default::default() };
+        let opened = wait(None, adapter.request_device(&desc));
+        Some(opened.unwrap_or_else(|e| panic!("the graphics card did not open: {e}")))
     }
 
     fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
@@ -1682,10 +1675,7 @@ mod tests {
 
     #[test]
     fn gpu_world_space_trail_90_deg_turn_rate_cut_pause_and_replay() {
-        let Some((d, q)) = gpu() else {
-            eprintln!("[emission::tests] skipping GPU test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
         let config = world::particles::Config {
             space: world::particles::Space::World,
             capacity: 256,
@@ -1935,10 +1925,7 @@ mod tests {
 
     #[test]
     fn gpu_stateful_turbulence_bvh_bounce_sub_emitter_and_ribbons() {
-        let Some((d, q)) = gpu() else {
-            eprintln!("[emission::tests] skipping GPU test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
         let spark_wall_cfg = world::particles::Config {
             capacity: 32,
             lifetime: 2.0,
