@@ -112,6 +112,7 @@ mod quality;mod cascades;mod decals;
 #[doc(hidden)]
 pub mod bends;
 mod skin;
+mod glossy;
 mod shadows;
 #[doc(hidden)]
 pub mod rig;

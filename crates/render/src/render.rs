@@ -208,6 +208,8 @@ struct Programs{
     skin:Option<RenderPipeline>,
     /// Streamed ground under lamps, from the first lamp on.
     lit_ground:Option<far_field::Pipelines>,
+    /// Reflections of glossy surfaces. Present with their attachment.
+    glossy:Option<crate::glossy::Programs>,
     /// Shared `@group(0)` bind group layout exposed to compiled `RenderPlugin`s.
     plugin_frame_layout:w::BindGroupLayout,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
@@ -245,6 +247,7 @@ impl Programs{
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
+       glossy:signals.keep().map(|keep|crate::glossy::Programs::new(d,keep)),
        particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),
        compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
@@ -646,6 +649,8 @@ struct Targets{
     taa:[BindGroup;2],spatial:BindGroup,
     /// The skin filter's inputs: light on skin and scene depth.
     skin:Option<BindGroup>,
+    /// Half-resolution reflections, made for the first live frame.
+    glossy:Option<crate::glossy::Targets>,
     /// Lazy Visibility Buffer targets for compute-rasterized small clusters.
     vis:Option<crate::visbuffer::VisTargets>,
     /// Lazy thin G-buffer targets (`2 × Rgba32Uint` = 32 B/sample) for deferred
@@ -684,6 +689,24 @@ impl Targets{
         water:&water.view,
     };
     r.fx.create_dust_groups(d,&p.particles,&ctx)
+ }
+ /// What a glossy ray lights its hits with.
+ fn glossy_scene<'a>(p:&'a Programs,r:&'a Persistent)->Vec<w::BindGroupEntry<'a>>{
+    let t=&r.transport;
+    vec![buf(0,&r.uniform),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),sample(23,&p.tile),
+        buf(28,&t.lights),buf(29,&t.cluster_words),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),tex(37,&r.distant.image.view),
+        tex(39,&r.shadow.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view())]
+ }
+ /// The targets of the glossy reflection pass, which a film and a compact
+ /// picture never ask for. Returns whether the pass can run.
+ pub(super) fn ensure_glossy(&mut self,d:&Device,p:&Programs,r:&Persistent)->bool{
+    let s=&self.signals;
+    let (Some(programs),Some(notes),Some(separated))=(&p.glossy,s.glossy.as_ref().or(s.scatter.as_ref()),s.indirect.as_ref().or(s.scatter.as_ref()))else{return false};
+    if self.glossy.is_none(){
+        let inputs=crate::glossy::Inputs{uniform:&r.uniform,depth:&self.depth.view,color:&self.color.view,motion:&self.motion.view,notes:&notes.view,separated:&separated.view};
+        self.glossy=Some(crate::glossy::Targets::new(d,programs,[self.color.width,self.color.height],&inputs,&Self::glossy_scene(p,r)));
+    }
+    true
  }
  pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
     let (program,models)=p.kind(Kind::Resolve).zip(r.world.visuals.as_ref())?;
@@ -757,6 +780,7 @@ impl Targets{
     self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi);
     self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace);
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
+    if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r));}
     self.dust=Self::dust_group(d,p,r,&self.depth,&self.water);
     (self.refract,self.viewmodel_refract)=Self::refract_groups(d,p,&self.scene,&self.depth);
     (self.custom_refract,self.custom_viewmodel_refract)=Self::custom_refract_groups(d,p,&self.scene,&self.depth);
@@ -964,7 +988,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Box::new(Self{signals,skin,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
+    Box::new(Self{signals,skin,glossy:None,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -975,9 +999,11 @@ impl Targets{
      &self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water].into_iter()
         .chain(self.viewmodel_depth.iter()).chain(self.particles.iter().flat_map(|v|[&v.image,&v.hidden]))
         .chain(self.signals.iter()).chain(&self.custom.images).map(|i|i.bytes).sum::<usize>()
+        +self.glossy_bytes()
         +self.vis.as_ref().map_or(0,|v|v.bytes)
         +self.custom_gbuf.as_ref().map_or(0,|c|c.bytes)
  }
+ fn glossy_bytes(&self)->usize{self.glossy.as_ref().map_or(0,|g|g.images().iter().map(|i|i.bytes).sum())}
  fn allocations(&self)->[&Image;21]{[&self.scene,&self.color,&self.motion,&self.depth,&self.hiz,&self.wide,&self.contact,&self.contact_trace,&self.ssgi_trace,&self.ssgi,&self.water,&self.history[0],&self.history[1],&self.post.blur,&self.post.vel_tile,&self.post.vel_max,&self.post.dof_coc,&self.post.dof_near_tile,&self.post.dof_near,&self.post.dof_far,&self.bloom]}
 }
 
@@ -1499,7 +1525,7 @@ impl Plan{
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
-         .with_indirect(!compact).with_land(land);
+         .with_indirect(!compact).with_glossy(!compact&&crate::glossy::pays(&context.device)).with_land(land);
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
@@ -2064,6 +2090,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       #[cfg(not(target_arch="wasm32"))]
       let (live_active,live_freeze,live_wants_shadows)=(false,false,false);
       let want_freeze=camera.freeze_shadow_attribution||live_freeze;
+      let glossy_budget=camera.gpu_budget_mib.or(self.render_budgets.total_set.then_some(self.render_budgets.gpu_budget_mib));
+      let glossy_fits=f.occlusion_range.w>0.&&self.program.glossy.is_some()&&glossy_budget.is_none_or(|mib|{
+          let missing=std::iter::once(&self.targets).chain(self.subs.iter().map(|s|&s.targets)).filter(|t|t.glossy.is_none())
+              .map(|t|crate::glossy::Targets::bytes([t.color.width,t.color.height])).sum::<usize>();
+          self.non_cache_bytes(None)+missing<=mib as usize*1048576
+      });
       let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
@@ -2088,6 +2120,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // neither the mark nor the pass costs anything.
       let flesh=r.world.visuals.as_ref().map_or(0.,|v|v.flesh());
       f.shading[1]=(self.targets.skin.is_some()&&quality.has(quality::SUBSURFACE)&&camera.debug==0&&flesh>=crate::skin::NEAR[0])as u32;
+      // Glossy surfaces leave their reflections to a pass of their own.
+      // They keep a ray per pixel where its targets do not fit.
+      if !glossy_fits{
+          self.targets.glossy=None;
+          for sub in &mut self.subs{sub.targets.glossy=None;}
+      }
+      let glossy=glossy_fits&&camera.debug==0&&self.targets.ensure_glossy(&self.device,&self.program,r)
+          &&self.subs.iter_mut().all(|sub|sub.targets.ensure_glossy(&self.device,&self.program,r));
+      if !glossy{f.occlusion_range.w=0.;}
       let vis_active=quality.has(quality::VIS_BUFFER)&&!matches!(f.settings[2],4|12)&&!live_active
           &&r.world.visuals.as_ref().is_some_and(|m|m.vis_supported);
       r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active);
@@ -2450,7 +2491,7 @@ impl Renderer{
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"customGbuf","bytes":cg.bytes}));}
       }
       if let Some(capture)=self.film.as_ref(){bytes+=capture.bytes();}
-      for img in self.targets.allocations().into_iter().chain(self.targets.viewmodel_depth.iter()).chain(self.targets.particles.iter().flat_map(|v|v.images())).chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
+      for img in self.targets.allocations().into_iter().chain(self.targets.glossy.iter().flat_map(|g|g.images())).chain(self.targets.viewmodel_depth.iter()).chain(self.targets.particles.iter().flat_map(|v|v.images())).chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
           bytes+=img.bytes;
           if let Some(a)=list.as_deref_mut(){
               a.push(json!({"id":img.name,"bytes":img.bytes,"width":img.width,"height":img.height,"format":format!("{:?}",img.texture.format())}))
@@ -2547,6 +2588,9 @@ impl Renderer{
       // Probe rays trace in the indirect pass and reflections in the forward pass.
       let traced=&self.steady.transport.traced;
       let mesh=&mut report["meshTracing"];
+      mesh["glossyPass"]["drawn"]=json!(self.frame.occlusion_range.w>0.);
+      mesh["glossyPass"]["targetBytes"]=json!(self.targets.glossy_bytes());
+      if let Some((frame,ms))=pass(12){mesh["glossyPass"]["timing"]=json!({"frame":frame,"computeMs":ms,"source":"timestamp-query"});}
       mesh["enabled"]=json!(self.quality.has(quality::MESH_TRACING)&&traced.tree>0);
       mesh["scene"]=crate::traced::summary_with_refits(&traced.summary,traced.rows,traced.capacity,self.compact,traced.reason.as_deref(),traced.tlas_refits);
       #[cfg(not(target_arch="wasm32"))]
@@ -3167,11 +3211,14 @@ impl Renderer{
         journal.add(Pass::CustomGbuf);
         self.record_custom_gbuf(e,cg,&v.depth.view);
     }
+    let glossy=p.glossy.as_ref().zip(v.glossy.as_ref()).filter(|_|self.frame.occlusion_range.w>0.&&!ids);
+    // Skin light also holds the notes of glossy surfaces.
+    let light_kept=self.frame.shading[1]&1!=0||glossy.is_some();
     {
         journal.add(Pass::Forward);
         encoded|=1<<4;
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward"),timestamp_writes:render(4),
-            color_attachments:&v.forward_attachments(separate_depth,self.frame.shading[1]&1!=0,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
+            color_attachments:&v.forward_attachments(separate_depth,light_kept,!ids&&self.frame.settings[2]==0)[..p.signals.formats().len()],depth_stencil_attachment:depth,..Default::default()});
         if !separate_depth{self.record_coverage(&mut pass,ids);}
         if !ids{
         self.record_scenery(&mut pass,i);
@@ -3196,10 +3243,19 @@ impl Renderer{
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
             pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward continuation"),timestamp_writes:None,
-                color_attachments:&v.continue_forward_attachments(self.frame.shading[1]&1!=0,self.frame.settings[2]==0)[..p.signals.formats().len()],
+                color_attachments:&v.continue_forward_attachments(light_kept,self.frame.settings[2]==0)[..p.signals.formats().len()],
                 depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
         }
         pass.set_pipeline(&p.sky);pass.set_bind_group(0,&b.sky,&[]);pass.draw(0..3,0..1);
+        if let Some((programs,targets))=glossy{
+            drop(pass);
+            journal.add(Pass::Glossy);
+            targets.record(e,programs,i,&v.color.view,compute(crate::timing::Timer::lighting_pair(12)));
+            // Transparent surfaces go on over the result.
+            pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sky and forward after reflections"),timestamp_writes:None,
+                color_attachments:&v.continue_forward_attachments(self.frame.shading[1]&1!=0,self.frame.settings[2]==0)[..p.signals.formats().len()],
+                depth_stencil_attachment:z_load(&v.depth.view),..Default::default()});
+        }
         if let Some(((m,_),_))=models{
             // Glass in view ends the pass here: the transparent surfaces
             // then draw over a copy of the opaque scene and read its depth.

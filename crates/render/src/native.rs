@@ -392,6 +392,31 @@ impl Renderer {
     pub fn interface_pixels_now(&self) -> JsResult<Vec<u8>> {
         wait(Some(&self.device), self.layer_bytes())
     }
+    /// The mean of the last two resolved pictures, in linear light.
+    #[cfg(test)]
+    pub(crate) fn resolved_now(&self) -> Vec<f32> {
+        let mut sum = vec![];
+        for image in &self.targets.history {
+            let row = (image.width * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let usage = w::BufferUsages::MAP_READ | w::BufferUsages::COPY_DST;
+            let back = crate::gpu::empty(&self.device, "resolved picture", usage, (row * image.height) as usize);
+            let mut cmd = self.device.create_command_encoder(&Default::default());
+            let layout = w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None };
+            cmd.copy_texture_to_buffer(image.texture.as_image_copy(), w::TexelCopyBufferInfo { buffer: &back, layout }, image.texture.size());
+            self.queue.submit([cmd.finish()]);
+            back.map_async(w::MapMode::Read, .., |r| r.unwrap());
+            self.device.poll(w::PollType::wait_indefinitely()).unwrap();
+            let bytes = back.get_mapped_range(..).unwrap();
+            let lines = bytes.chunks(row as usize).flat_map(|line| line[..image.width as usize * 8].as_chunks::<2>().0);
+            let half = lines.map(|&b| 0.5 * half::f16::from_le_bytes(b).to_f32());
+            if sum.is_empty() {
+                sum = half.collect();
+            } else {
+                sum.iter_mut().zip(half).for_each(|(a, b)| *a += b);
+            }
+        }
+        sum
+    }
     /// Synchronously accumulate path-traced reference samples on the last committed frame.
     pub fn reference_frame_now(&self, game: &Game, text: &str) -> JsResult<diagnostics::ReferenceOutput> {
         wait(Some(&self.device), self.reference_frame_data(game, text))

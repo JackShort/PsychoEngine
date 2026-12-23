@@ -31,7 +31,7 @@ use world::materials::{
 /// `forward_lru`) so undo/redo of a Master WGSL edit resolves as a 0 ms hit.
 const LRU_CAPACITY: usize = 96;
 
-/// Maps `opaque::Demand` to the exact 6-bit index (`0..64`) matching
+/// Maps `opaque::Demand` to the exact 7-bit index (`0..128`) matching
 /// `opaque::Demand::formats()`.
 pub(super) fn signals_mask(s: opaque::Demand) -> usize {
     s.normals as usize
@@ -39,7 +39,8 @@ pub(super) fn signals_mask(s: opaque::Demand) -> usize {
         | ((s.material_ids as usize) << 2)
         | ((s.feedback as usize) << 3)
         | ((s.scatter as usize) << 4)
-        | ((s.indirect as usize) << 5)
+        | ((s.glossy as usize) << 5)
+        | ((s.indirect as usize) << 6)
 }
 
 /// Environment key for lean lighting-free `custom_gbuf.wgsl` modules.
@@ -66,6 +67,7 @@ impl GbufEnvKey {
             presentation_sim: self.has_pres_sim,
             scatter: false,
             feedback: self.feedback,
+            glossy: false,
             indirect: false,
             land: false,
         }
@@ -146,7 +148,8 @@ impl ForwardEnvKey {
             | (u16::from(s.scatter) << 4)
             | (u16::from(s.feedback) << 5)
             | (u16::from(s.indirect) << 6)
-            | (u16::from(s.land) << 7);
+            | (u16::from(s.land) << 7)
+            | (u16::from(s.glossy) << 8);
         let env_bits: u8 = u8::from(self.detail)
             | (u8::from(self.rtt) << 1)
             | (u8::from(self.ray_queries) << 2);
@@ -420,7 +423,7 @@ impl MasterTelemetry {
 }
 
 /// Format-specific coverage pipelines for a `GbufMasterPrograms` entry,
-/// indexed by `signals_mask` (`0..64`) so `gbuf_model` and shadow pipelines
+/// indexed by `signals_mask` (`0..128`) so `gbuf_model` and shadow pipelines
 /// never recompile when `signals.scatter` / `signals.indirect` change.
 struct GbufCoverageVariant {
     solid_coverage: OnceLock<RenderPipeline>,
@@ -453,7 +456,7 @@ pub(super) struct GbufMasterPrograms {
     gbuf_model: OnceLock<RenderPipeline>,
     shadow_opaque: [OnceLock<RenderPipeline>; 2],
     shadow_cutout: [OnceLock<RenderPipeline>; 2],
-    coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 64]>,
+    coverage_variants: Box<[OnceLock<GbufCoverageVariant>; 128]>,
     telemetry: Mutex<MasterTelemetry>,
 }
 

@@ -2,6 +2,7 @@
 //! Resolve tags at the coverage test (alpha-tested cutouts included), and
 //! write final world shading normals in the opaque forward pass. Surface
 //! IDs share the coverage test. No signal needs a second geometry pass.
+use crate::glossy::Keep;
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -24,18 +25,24 @@ pub(super) struct Demand {
     /// (`Rgba16Uint`, 8 B/sample) for clean SSR replacement & near-field SSGI
     /// in tile memory without disabling TBDR Early-Z/HSR.
     pub indirect: bool,
+    /// Normal and roughness of the pixels that leave their reflection to
+    /// glossy.rs. `keep` says where they go. An attachment of their own is
+    /// signed, because the pipelines take every unsigned word for a tag of
+    /// the coverage test.
+    pub glossy: bool,
     /// A level's ground is a landscape, drawn by land.rs. Other games link
     /// the same shader as before.
     pub land: bool,
 }
 
 /// Attachment formats for every combination of the optional signals, in the
-/// order normals, IDs, material IDs, tile feedback, skin light, indirect G-buffer.
-const fn layout(bits: usize) -> ([TextureFormat; 8], usize) {
-    use TextureFormat::{R32Uint, Rgba16Uint, Rgba8Unorm};
-    let mut out = [HDR; 8];
+/// order normals, IDs, material IDs, tile feedback, skin light, glossy notes,
+/// indirect G-buffer.
+const fn layout(bits: usize) -> ([TextureFormat; 9], usize) {
+    use TextureFormat::{R32Sint, R32Uint, Rgba16Uint, Rgba8Unorm};
+    let mut out = [HDR; 9];
     let mut n = 2;
-    let kinds = [Rgba8Unorm, R32Uint, R32Uint, R32Uint, HDR, Rgba16Uint];
+    let kinds = [Rgba8Unorm, R32Uint, R32Uint, R32Uint, HDR, R32Sint, Rgba16Uint];
     let mut i = 0;
     while i < kinds.len() {
         if bits & (1 << i) != 0 {
@@ -46,10 +53,10 @@ const fn layout(bits: usize) -> ([TextureFormat; 8], usize) {
     }
     (out, n)
 }
-static LAYOUTS: [([TextureFormat; 8], usize); 64] = {
-    let mut table = [([HDR; 8], 0); 64];
+static LAYOUTS: [([TextureFormat; 9], usize); 128] = {
+    let mut table = [([HDR; 9], 0); 128];
     let mut i = 0;
-    while i < 64 {
+    while i < 128 {
         table[i] = layout(i);
         i += 1;
     }
@@ -88,6 +95,15 @@ const LAND_TILE: &str = "var top=0u;
         code=virtual_round(land_slots[top]-1u,turned*land_rates[top],footprint*land_rates[top]);
         if code!=0u{return code;}
     }";
+/// Which pixels leave their reflection to glossy.rs. The frame gives the
+/// roughness that starts it, or zero for a picture without the pass. Up to
+/// half as much again, blocks of two by two pixels change over at random,
+/// so that a roughness map shows no edge between the two. Coats,
+/// brushed metal, fibres, skin, glass and held equipment keep their rays.
+const GLOSSY_HELD: &str = "if f.occlusion_range.w>0.&&spec_rough>=f.occlusion_range.w*(1.25+.5*note_noise(floor(s.pos_xy*.5)))&&spec_rough<f.mesh_reach.z
+        &&!(has_coat||hair||flesh||canopy||is_viewmodel||(deep&&(living||lobe_axis.w>0.))||layer.family==2u||s.detail_iris>0.)
+        &&max(split.x,max(split.y,split.z))>MESH_SHARE.x{glossy_note=note_surface(n,spec_rough);}";
+const DITHER: &str = "let u=note_noise(s.pos_xy);ambient_spec=note_light(ambient_spec,u);spec_weight=note_weight(spec_weight,-u);";
 impl Demand {
     /// Enable `deformation.wgsl` shader linking for live presentation cloth/groom
     /// simulation and native `VertexDeform` plugins without changing MRT attachment layouts.
@@ -116,6 +132,25 @@ impl Demand {
             && self.bytes() + 8 * self.scatter as usize + 4 * self.feedback as usize + 8 <= SAMPLE_BYTES;
         self
     }
+    /// Adds the notes for the glossy reflection pass last, so that they never
+    /// push out anything else.
+    pub fn with_glossy(mut self, held: bool) -> Self {
+        let taken = self.bytes() + 8 * (self.scatter as usize + self.indirect as usize) + 4 * self.feedback as usize;
+        self.glossy = held && (self.indirect && self.scatter || (self.indirect || self.scatter) && taken + 4 <= SAMPLE_BYTES);
+        self
+    }
+    /// Where the glossy pass finds its notes and the light it replaces.
+    pub fn keep(&self) -> Option<Keep> {
+        self.glossy.then_some(match (self.scatter, self.indirect) {
+            (false, _) => Keep::Apart,
+            (true, true) => Keep::NoteInSkin,
+            (true, false) => Keep::LightInSkin,
+        })
+    }
+    /// Whether the glossy notes have an attachment of their own.
+    pub fn notes_apart(&self) -> bool {
+        self.keep().is_some_and(|k| k != Keep::NoteInSkin)
+    }
     pub fn with_land(mut self, held: bool) -> Self {
         self.land = held;
         self
@@ -139,7 +174,8 @@ impl Demand {
             | (self.material_ids as usize) << 2
             | (self.feedback as usize) << 3
             | (self.scatter as usize) << 4
-            | (self.indirect as usize) << 5;
+            | (self.notes_apart() as usize) << 5
+            | (self.indirect as usize) << 6;
         let (formats, n) = &LAYOUTS[bits];
         &formats[..*n]
     }
@@ -158,7 +194,7 @@ impl Demand {
         } else {
             source
         };
-        if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback && !self.indirect {
+        if !self.normals && !self.ids && !self.material_ids && !self.scatter && !self.feedback && !self.indirect && !self.glossy {
             return source;
         }
         let mut fields = String::new();
@@ -198,6 +234,27 @@ impl Demand {
             skin = "o.scatter=scatter;";
             vis.push_str("out.scatter=shaded.scatter;");
         }
+        let mut glossy = "";
+        let mut held = "";
+        let mut packed = String::new();
+        let mut source = source;
+        if self.glossy {
+            if self.notes_apart() {
+                let index = self.formats().len() - 1 - self.indirect as usize;
+                fields.push_str(&format!("@location({index}) glossyNote:i32,"));
+                glossy = "o.glossyNote=bitcast<i32>(glossy_note);";
+                vis.push_str("out.glossyNote=shaded.glossyNote;");
+            }
+            held = GLOSSY_HELD;
+            packed = match self.keep() {
+                Some(Keep::NoteInSkin) => format!("if glossy_note!=0u{{{DITHER}scatter=note_in_light(glossy_note);}}"),
+                Some(Keep::LightInSkin) => "if glossy_note!=0u{
+           scatter=specular_in_light(Specular(ambient_spec*through,note_weight(spec_weight*through,note_noise(s.pos_xy))));}"
+                    .into(),
+                _ => format!("if glossy_note!=0u{{{DITHER}}}"),
+            };
+            source = [include_str!("shaders/surface_note.wgsl"), &source].join("\n");
+        }
         let mut indirect = "";
         if self.indirect {
             let index = self.formats().len() - 1;
@@ -211,6 +268,9 @@ impl Demand {
             .replace("/*OE_COVERAGE_ID*/", &id)
             .replace("/*OE_NORMAL_OUT*/", normal)
             .replace("/*OE_SCATTER_OUT*/", skin)
+            .replace("/*OE_GLOSSY_HELD*/", held)
+            .replace("/*OE_GLOSSY_DITHER*/", &packed)
+            .replace("/*OE_GLOSSY_OUT*/", glossy)
             .replace("/*OE_INDIRECT_OUT*/", indirect)
             .replace("/*OE_VIS_SIGNALS*/", &vis)
     }
@@ -234,6 +294,8 @@ impl Demand {
             feedback: self.feedback
                 .then(|| Image::new(d, "virtual.feedback", width, height, TextureFormat::R32Uint)),
             scatter: self.scatter.then(|| Image::new(d, "skin.scatter", width, height, HDR)),
+            glossy: self.notes_apart()
+                .then(|| Image::new(d, "glossy.notes", width, height, TextureFormat::R32Sint)),
             indirect: self
                 .indirect
                 .then(|| Image::new(d, "indirect.gbuf", width, height, TextureFormat::Rgba16Uint)),
@@ -247,6 +309,7 @@ pub(super) struct Maps {
     pub material_ids: Option<Image>,
     pub feedback: Option<Image>,
     pub scatter: Option<Image>,
+    pub glossy: Option<Image>,
     pub indirect: Option<Image>,
 }
 impl Maps {
@@ -256,6 +319,7 @@ impl Maps {
             .iter()
             .chain(self.coverage())
             .chain(self.scatter.iter())
+            .chain(self.glossy.iter())
             .chain(self.indirect.iter())
     }
     /// Tags the coverage test writes, tile feedback included.
@@ -264,6 +328,9 @@ impl Maps {
     }
     fn holds_scatter(&self, image: &Image) -> bool {
         self.scatter.as_ref().is_some_and(|s| std::ptr::eq(s, image))
+    }
+    fn holds_glossy(&self, image: &Image) -> bool {
+        self.glossy.as_ref().is_some_and(|s| std::ptr::eq(s, image))
     }
     pub(super) fn holds_indirect(&self, image: &Image) -> bool {
         self.indirect.as_ref().is_some_and(|s| std::ptr::eq(s, image))
@@ -297,7 +364,7 @@ pub(super) fn forward_attachments<'a>(
             a.ops.load = w::LoadOp::Clear(w::Color::TRANSPARENT);
         }
         if (!scatter && signals.holds_scatter(img))
-            || (!keep_indirect && signals.holds_indirect(img))
+            || (!keep_indirect && (signals.holds_indirect(img) || signals.holds_glossy(img)))
         {
             a.ops.store = w::StoreOp::Discard;
         }
@@ -496,6 +563,51 @@ mod tests {
                 assert!(linked.contains(&format!("@location({last}) indirect:vec4u,")), "mask={mask}");
             }
             valid(&crate::gpu::shader_source::link(&linked, true));
+        }
+    }
+
+    /// Skin light holds what does not fit, so worlds with skin get the pass
+    /// without a wider sample, also when they stream tiles.
+    #[test]
+    fn glossy_notes_push_nothing_out_and_link_a_valid_shader() {
+        let source = super::super::graphics::forward(None, true, true, false);
+        for mask in 0..32 {
+            let base = Demand { normals: mask & 1 != 0, ids: mask & 2 != 0, material_ids: mask & 4 != 0, ..Demand::default() }
+                .with_skin(mask & 8 != 0)
+                .with_feedback(mask & 16 != 0)
+                .with_indirect(true);
+            let wide = base.with_glossy(true);
+            assert!(!base.with_glossy(false).glossy);
+            let room = cost(base.formats()) + 4 <= SAMPLE_BYTES;
+            let keep = match (base.scatter, base.indirect) {
+                (false, true) if room => Some(Keep::Apart),
+                (true, true) => Some(Keep::NoteInSkin),
+                (true, false) if room => Some(Keep::LightInSkin),
+                _ => None,
+            };
+            assert_eq!(wide.keep(), keep, "mask={mask}");
+            assert_eq!((wide.scatter, wide.feedback, wide.indirect), (base.scatter, base.feedback, base.indirect), "mask={mask}");
+            assert!(cost(wide.formats()) <= SAMPLE_BYTES, "mask={mask}");
+            let linked = wide.link(source.clone());
+            let at = wide.formats().iter().position(|&f| f == TextureFormat::R32Sint);
+            assert_eq!(at.is_some(), matches!(keep, Some(Keep::Apart | Keep::LightInSkin)), "mask={mask}");
+            assert_eq!(linked.contains("scatter=note_in_light(glossy_note);"), keep == Some(Keep::NoteInSkin), "mask={mask}");
+            assert_eq!(linked.contains("scatter=specular_in_light("), keep == Some(Keep::LightInSkin), "mask={mask}");
+            if let Some(at) = at {
+                assert!(linked.contains(&format!("@location({at}) glossyNote:i32,")), "mask={mask}");
+            }
+            valid(&crate::gpu::shader_source::link(&linked, true));
+        }
+        // What games hold: neither, skin, tiles, and both.
+        for (skin, tiles, keep) in [
+            (false, false, Keep::Apart),
+            (true, false, Keep::NoteInSkin),
+            (false, true, Keep::Apart),
+            (true, true, Keep::LightInSkin),
+        ] {
+            let world = Demand::default().with_skin(skin).with_feedback(tiles).with_indirect(true).with_glossy(true);
+            assert_eq!(world.keep(), Some(keep));
+            valid(&crate::gpu::shader_source::link(&crate::glossy::source(keep), true));
         }
     }
 

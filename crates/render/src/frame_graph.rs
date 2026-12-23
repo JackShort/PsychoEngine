@@ -19,6 +19,7 @@ pub(super) enum Pass {
     VisRaster,
     CustomGbuf,
     Forward,
+    Glossy,
     Subsurface,
     Refraction,
     Volume,
@@ -446,6 +447,9 @@ impl Renderer {
                         if let Some(light) = &t.signals.scatter {
                             outputs.push(light.name);
                         }
+                        if let Some(notes) = &t.signals.glossy {
+                            outputs.push(notes.name);
+                        }
                         if let Some(indirect) = &t.signals.indirect {
                             outputs.push(indirect.name);
                         }
@@ -463,6 +467,19 @@ impl Renderer {
                         &["draw lists", "materials", "lights", "probes current"],
                     )
                 }
+                // Reflections of glossy surfaces, on screen first and traced
+                // where the screen has no answer.
+                Pass::Glossy => out.stage(
+                    "glossyReflections",
+                    "compute",
+                    match t.signals.glossy.is_some().then_some(t.signals.indirect.is_some()) {
+                        Some(true) => &["glossy.notes", "indirect.gbuf", "depth", "opaque"],
+                        Some(false) => &["glossy.notes", "skin.scatter", "depth", "opaque"],
+                        None => &["skin.scatter", "indirect.gbuf", "depth", "opaque"],
+                    },
+                    &["opaque"],
+                    &["lights", "probes current"],
+                ),
                 // Runs only with skin near enough for its light to spread
                 // across pixels. Transparent surfaces draw after it.
                 Pass::Subsurface => out.stage(

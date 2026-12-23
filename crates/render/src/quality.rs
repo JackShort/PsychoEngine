@@ -124,6 +124,9 @@ pub struct Overrides {
     pub subsurface: Option<bool>,
     pub strands: Option<bool>,
     pub mesh_tracing: Option<bool>,
+    /// Half-resolution reflections of glossy surfaces; `false` keeps a ray
+    /// per pixel in the forward pass.
+    pub glossy_pass: Option<bool>,
     pub local_soft_shadows: Option<bool>,
     pub area_lights: Option<bool>,
     pub local_shadow_maps: Option<bool>,
@@ -210,6 +213,9 @@ impl Quality {
         } else {
             ([48., 0.2, 0.42, 1024.], 4096, 128)
         };
+        // Films keep a ray per pixel: they have the time, and no filter to
+        // agree with from one subframe to the next.
+        let glossy = if features & MESH_TRACING != 0 && !offline && request.glossy_pass.unwrap_or(true) { crate::glossy::SMOOTH } else { 0. };
         let proxy_lamp_visits = if offline { 0 } else if compact { 192 } else { 256 };
         // Like the sun, the compact profiles keep a fixed comparison.
         if request.local_soft_shadows.unwrap_or(true) && !compact {
@@ -279,7 +285,7 @@ impl Quality {
             proxy_lamp_visits,
             compact,
             occlusion: [radius, 1., slices, steps],
-            occlusion_range: [80., 112., (reach * height).max(8.), 0.],
+            occlusion_range: [80., 112., (reach * height).max(8.), glossy],
         }
     }
     /// Apply the display preference after the per-draw shading overrides.
@@ -328,6 +334,7 @@ impl Quality {
             "maxRadiusPx":crate::skin::LIMIT,"appliesTo":"diffuse light on skin family surfaces near the camera"},
             "meshTracing":{"requested":self.has(MESH_TRACING),"probeVisits":self.mesh_visits,"reflectionReachM":self.mesh[0],
             "reflectionRoughness":[self.mesh[1],self.mesh[2]],"reflectionVisits":self.mesh[3],"lampVisits":self.mesh_lamp_visits,
+            "glossyPass":{"enabled":self.occlusion_range[3]>0.,"fromRoughness":self.occlusion_range[3],"resolution":"half"},
             "appliesTo":"irradiance probe rays, glossy reflections, and bright proxy-shadowed lamp rays against static opaque models and scenery; box proxies elsewhere"},
             "localSoftShadows":{"enabled":self.has(LOCAL_SOFT),"method":"blocker search and variable disk",
                 "blockerTaps":if self.has(LOCAL_SOFT){self.local_taps()[0]}else{0},"comparisonTaps":if self.has(LOCAL_SOFT){self.local_taps()[1]}else if self.compact{1}else{4},

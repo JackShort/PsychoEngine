@@ -134,12 +134,14 @@ pub(super) struct Group{
     models:bool,graph:Option<world::graphics::Graph>,forward:ForwardFeatures,
     kinds:Kinds,resolve:bool,
     masters:Option<custom_pipelines::PreparedReconcile>,
+    /// Another place for the notes of glossy surfaces, if the shape has one.
+    keep:Option<crate::glossy::Keep>,
 }
-type Compiled=(SurfacePrograms,Option<custom_pipelines::CompileBatchOutput>);
+type Compiled=(SurfacePrograms,Option<custom_pipelines::CompileBatchOutput>,Option<crate::glossy::Programs>);
 impl Group{
     fn compile(&self,d:&Device)->Compiled{
         (SurfacePrograms::new(d,self.models,self.graph.as_ref(),self.shape.signals,self.forward,self.shape.detail,self.shape.rtt,self.kinds,self.resolve),
-            self.masters.as_ref().map(|m|m.compile(d)))
+            self.masters.as_ref().map(|m|m.compile(d)),self.keep.map(|keep|crate::glossy::Programs::new(d,keep)))
     }
 }
 
@@ -185,8 +187,8 @@ impl Targets{
     /// whether that was enough.
     fn add_feedback(&mut self,d:&Device,signals:&opaque::Demand)->bool{
         let s=&self.signals;
-        let rest=[s.normals.is_some(),s.ids.is_some(),s.material_ids.is_some(),s.scatter.is_some(),s.indirect.is_some()]
-            ==[signals.normals,signals.ids,signals.material_ids,signals.scatter,signals.indirect];
+        let rest=[s.normals.is_some(),s.ids.is_some(),s.material_ids.is_some(),s.scatter.is_some(),s.glossy.is_some(),s.indirect.is_some()]
+            ==[signals.normals,signals.ids,signals.material_ids,signals.scatter,signals.notes_apart(),signals.indirect];
         if rest&&signals.feedback&&s.feedback.is_none(){
             self.signals.feedback=opaque::Demand{feedback:true,..Default::default()}.allocate(d,self.color.width,self.color.height).feedback;
         }
@@ -223,7 +225,7 @@ impl Renderer{
         let more=self.lacking().or(self.ahead.without(self.known()));
         if !more.any(){return None}
         let p=&self.program;
-        let mut signals=p.signals.with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact);
+        let mut signals=p.signals.with_glossy(false).with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact).with_glossy(p.signals.glossy);
         signals.land|=more.land;
         signals.presentation_sim|=more.sim;
         let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt};
@@ -236,6 +238,7 @@ impl Renderer{
         let env=custom_pipelines::ForwardEnvKey::new(shape.signals,p.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref()));
         Some(Group{shape,from:p.lighting.clone(),models:p.visuals.is_some(),forward:p.forward,
             kinds:p.held().union(self.first.shared(self.missing())),resolve:p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready(),
+            keep:shape.signals.keep().filter(|&k|p.glossy.as_ref().is_none_or(|g|g.keep!=k)),
             masters:p.custom.ahead(graph.as_ref(),env),graph})
     }
     /// Whether nothing else has changed or added surface pipelines since.
@@ -245,11 +248,12 @@ impl Renderer{
             &&(group.resolve||!p.surface.custom_resolve_ready())
     }
     /// Draw with the wider group from the next frame on.
-    fn widen(&mut self,Shape{signals,rtt,..}:Shape,(surface,masters):Compiled){
+    fn widen(&mut self,Shape{signals,rtt,..}:Shape,(surface,masters,glossy):Compiled){
         if rtt{self.steady.rtt.allocate(&self.device,&self.program,self.compact);}
         let p=&mut self.program;
         p.signals=signals;
         p.surface=surface;
+        if glossy.is_some()||signals.keep().is_none(){p.glossy=glossy;}
         if let Some(masters)=masters{p.custom.keep(masters);}
         let env=p.env_key();
         p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);

@@ -121,6 +121,11 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     assert_eq!(fwd_tiles.matches(walk).count(), 1);
     let fwd_traced = ["enable wgpu_ray_query;", &fwd_tiles.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
     out.extend(survey("forward+tiles+rays", &fwd_traced));
+    // Reflections of glossy surfaces trace in a compute pass of their own.
+    let notes = "@group(1) @binding(2) var surface_notes:texture_2d<i32>;fn noted(px:vec2i)->u32{return bitcast<u32>(textureLoad(surface_notes,px,0).r);}
+        @group(1) @binding(7) var separated:texture_2d<u32>;fn specular_at(px:vec2i)->Specular{let s=unpack_indirect_gbuf(textureLoad(separated,px,0));return Specular(s.env_spec,s.spec_weight);}";
+    let glossy = lit(&[include_str!("../src/shaders/surface_note.wgsl"), &include_str!("../src/shaders/glossy.wgsl").replace("/*NOTES*/", notes)].join("\n"));
+    out.extend(survey("glossy", &glossy));
     out.extend(survey("image", &image_formation()));
     // Streamed ground under lamps keeps its own bindings in group 1.
     let ground = include_str!("../src/shaders/far_field.wgsl").replace("@group(0)", "@group(1)");

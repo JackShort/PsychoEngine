@@ -28,6 +28,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 3 | 0 | 1 | 8,560 B |
 | Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
+| Glossy reflections `glossy_trace` | 8 | 3 | 4 | 2 | 3 | 44,032 B |
+| Glossy reflections `glossy_filter` / `glossy_settle` / `glossy_apply` | 4 / 6 / 4 | 0 / 1 / 0 | 0 | 1 / 1 / 0 | 1 | 11,440 B |
 | Image formation `compose` | 12 | 3 | 5 | 0 | 3 | 44,032 B |
 | Image formation `compose_lit` (separated SSR + SSGI) | 14 | 3 | 5 | 0 | 3 | 44,032 B |
 | Screen-space GI `ssgi_half` / `ssgi_filter` | 5 / 2 | 1 / 0 | 0 | 1 | 1 | 8,560 B |

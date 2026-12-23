@@ -42,10 +42,12 @@ fn plan_surface_reconcile(
     let skin_on = current_signals.scatter || (!compact && want_skin);
     let tiles_on = current_signals.feedback || (!compact && want_tiles);
     let next_signals = current_signals
+        .with_glossy(false)
         .with_indirect(false)
         .with_skin(skin_on)
         .with_feedback(tiles_on)
-        .with_indirect(!compact);
+        .with_indirect(!compact)
+        .with_glossy(current_signals.glossy);
     let targets_rebuilt = next_signals != current_signals;
     let base_pipelines_rebuilt = targets_rebuilt
         || next_visuals != has_visuals
@@ -140,6 +142,10 @@ impl Renderer {
             p.signals = plan.next_signals;
             if plan.add_skin_pipeline {
                 p.skin = Some(crate::skin::pipeline(&self.device));
+            }
+            // Skin that arrives moves the notes of glossy surfaces.
+            if p.glossy.as_ref().map(|g| g.keep) != p.signals.keep() {
+                p.glossy = p.signals.keep().map(|keep| crate::glossy::Programs::new(&self.device, keep));
             }
             p.surface = SurfacePrograms::new(
                 &self.device,
@@ -766,8 +772,8 @@ mod tests {
 
     #[test]
     fn reconcile_surface_programs_coalesces_transitions_and_preserves_warm_targets() {
-        let base = opaque::Demand::default().with_indirect(true);
-        assert!(base.indirect && !base.scatter && !base.feedback);
+        let base = opaque::Demand::default().with_indirect(true).with_glossy(true);
+        assert!(base.indirect && base.glossy && !base.scatter && !base.feedback);
 
         // 1. Hot-swapping models/materials with no new features rebuilds neither pipelines nor targets.
         let noop = plan_surface_reconcile(base, true, false, false, false, true, false, false, false, false, false);
@@ -779,6 +785,8 @@ mod tests {
         let both = plan_surface_reconcile(base, true, false, false, false, true, true, true, false, false, false);
         assert!(both.base_pipelines_rebuilt && both.targets_rebuilt && both.add_skin_pipeline);
         assert!(both.next_signals.scatter && both.next_signals.feedback && !both.next_signals.indirect);
+        // The notes of glossy surfaces trade places with the light they replace.
+        assert_eq!(both.next_signals.keep(), Some(crate::glossy::Keep::LightInSkin));
         // A second identical swap after admission is a clean zero-hitch no-op.
         let steady = plan_surface_reconcile(both.next_signals, true, false, false, false, true, true, true, false, false, false);
         assert!(!steady.base_pipelines_rebuilt && !steady.targets_rebuilt && !steady.add_skin_pipeline);

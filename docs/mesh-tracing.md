@@ -8,6 +8,8 @@ On the standard profile the renderer traces rays against the triangles of a leve
 r.draw(game, JSON.stringify({eye, target, fov, shading: {meshTracing: false}}))
 ```
 
+`shading: {glossyPass: false}` keeps the traced scene and only switches off the [pass for glossy surfaces](#a-pass-for-glossy-surfaces).
+
 As with the other [lighting depth](lighting-depth.md) features, the member can only remove work: the compact profile cannot be asked to trace. `renderer.report().shading.meshTracing` holds:
 
 | Field | Meaning |
@@ -16,6 +18,7 @@ As with the other [lighting depth](lighting-depth.md) features, the member can o
 | `enabled` | The last draw traced meshes: tracing was requested and the level holds traced rows. |
 | `probeVisits`, `reflectionReachM`, `reflectionRoughness`, `reflectionVisits`, `lampVisits` | The profile values in the settings table below. |
 | `scene` | What the level holds: `instances`, `dynamicInstances`, `models`, `triangles`, `texturedTriangles`, `tlasRefits`, `rows`, `capacityRows`, `bytes`, `buildMs`, `cookedTrees` (model trees fitted from a plan in the package), `coveredScenery`, `refusedTriangles` and `rowBudget`. `unavailable` says why there is nothing to trace. |
+| `glossyPass` | `enabled` by the profile and the draw, `fromRoughness`, whether the last frame has `drawn` it, and the `targetBytes` it holds. |
 | `timing` | `indirectMs` of the indirect pass, which holds every probe and box reflection update, and `forwardMs` of the forward pass, which holds the traced reflections, with the frame they were measured on. Neither is the tracing alone: compare a draw with `meshTracing: false`. |
 
 ## Design
@@ -109,11 +112,44 @@ Probe relocation still moves a probe out of a proxy box, except out of a covered
 
 ## Reflections
 
+Surfaces of roughness 0.08 to 0.42 get their reflection from [a pass of their own](#a-pass-for-glossy-surfaces). The rest of this section holds for smoother surfaces, and for all where that pass does not run.
+
 Opaque surfaces trace one ray along the reflected direction, spread by roughness and turned per pixel and with the temporal jitter. A hit replaces the box-projected reflection probes, lit with the sun and its shadow, lamps and the probe field; a miss keeps the box probes and the sky. The weight fades with roughness, over the last quarter of the reach, and with the size of the reflection in the pixel: where the reflection's weight is under 4 percent in every channel nothing is traced, and it reaches full weight at 10 percent. This leaves out the head-on reflections of most dielectrics. An anisotropic lobe fades by its roughness along its stretch, so brushed metal takes its reflection from the probes ([materials](materials.md#anisotropy)). A clear coat traces its own ray, mirrored about the coat's normal without the base layer's anisotropy and weighted by the coat's Fresnel term times its weight. An eye's cornea does the same about the eyeball's smooth normal. Both reflect about 2 to 4 percent head-on, so like other dielectrics they reach the 4 percent threshold only toward grazing angles; their head-on catchlights come from lamps and the reflection probes.
 
 Where no traced hit or box probe covers the reflection, and no filtered sky dome is set, its light comes from the probe field. The field is read about the lobe's dominant direction, which leans from the mirror direction toward the normal as the lobe widens (Lagarde and de Rousiers 2014). The read uses the same taps and visibility weights as the diffuse read at the normal. The weight is the GGX lobe's directional albedo, `lobe_albedo` in `global.wgsl`. That function is a polynomial fit of the height-correlated Smith lobe that the reference integrates, within 7 percent at a reflectance of 0.04 and within 0.06 for metals. With a filtered dome, the dome's split-sum lookup supplies the weight, and the sky replaces the field where it is open.
 
 The screen-space reflection march in the composite runs as before. Where it misses, it used to blend toward a probe estimate; with traced reflections active it keeps the forward result, which already holds the traced hit.
+
+### A pass for glossy surfaces
+
+A ray per pixel along a narrowed cone is noisy on rough metal and makes its reflections too sharp. Where rays walk the traced scene in software, as in browsers, the forward pass of the standard profile therefore only notes the normal and roughness of such a pixel, and three compute steps at half resolution find its reflection (`glossy.rs`, `shaders/glossy.wgsl`):
+
+1. **Trace.** Each half-resolution pixel draws one direction from the GGX lobe (visible normals, bounded so that few directions fall under the surface: Eto and Tokuyoshi 2023). The ray marches through the opaque scene on screen. Only where the screen has no sure answer does it go through the traced scene.
+2. **Share.** Each pixel averages 13 rays of its neighbours. A ray counts by what the pixel's own lobe would reflect from that hit, divided by the density the ray was drawn with, and only if it started on the same plane with a similar normal. Bright hits are pressed together first, so that a lamp found by one ray in many leaves no dot.
+3. **Settle.** The result blends with the last frames, looked up where the surface was and where the reflected picture was; the closer of the two wins and is clipped to the neighbourhood.
+
+A last draw puts the result in place of the sky and probe reflection that the forward pass wrote, at full resolution and before skin, glass and fog volumes. Where rays hit nothing, the sky and the probes stay. From roughness 0.3 the probes take over gradually, as before.
+
+A graphics card that traces the forward pass with ray queries needs as long with this pass as without it, so nothing of it is created there. Elsewhere these keep a ray per pixel: surfaces under roughness 0.08 (from there to 0.12 a growing share of 2 × 2 pixel blocks changes over, so that a roughness texture shows no edge), clear coats, glass, hair, skin, foliage, brushed metal and held equipment; films, the compact profile, diagnostic views and pictures drawn into a texture; and any frame whose `gpuBudgetMiB` has no room for the targets, which take 10 bytes a pixel, 35 MiB at 1440p. The notes take 4 more bytes a pixel in the forward pass. A world with skin keeps them in the skin light instead, which only skin pixels use. With skin and virtual tiles together a sample has no room for the separated specular light that the pass replaces, so there the skin light holds that, and the notes have their 4 bytes (`Keep` in `glossy.rs`).
+
+`glossy_tests.rs` compares a metal floor in front of a wall that is red on the left and blue on the right with the path-traced reference. Linear light beside the place where the wall changes, red on its left and blue on its right:
+
+| Roughness | This pass | A ray per pixel | Reference |
+| --- | --- | --- | --- |
+| 0.1 | 0.787, 0.755 | 0.814, 0.785 | 0.789, 0.758 |
+| 0.2 | 0.724, 0.698 | 0.806, 0.771 | 0.737, 0.694 |
+| 0.3 | 0.693, 0.635 | 0.654, 0.590 | 0.710, 0.618 |
+
+GPU time of a whole frame on Windows with an RTX 4090 Laptop at 2560 × 1440, standard profile, software walk, without the pass and with it. "Metal" gives the main floor a roughness of 0.3 and makes it metal. Chromium 151 ran headless, two alternating runs of 300 frames each of a player built without the pass and one with it (`scene-speed.mjs`). The desktop renderer drew offscreen, medians of 6 alternating rounds of 64 frames.
+
+| Scene | Chromium, forward | Chromium, the pass | Chromium, frame | Desktop, frame |
+| --- | --- | --- | --- | --- |
+| Showcase | 6.5 → 5.9 ms | 0.3 ms | 12.8 → 12.6 ms | 14.3 → 13.6 ms |
+| Showcase, metal | 7.0 → 4.7 ms | 0.9 ms | 13.2 → 12.0 ms | 14.0 → 11.7 ms |
+| Courtyard | 5.4 → 3.6 ms | 0.9 ms | 8.9 → 8.2 ms | 8.4 → 7.0 ms |
+| Courtyard, metal | 5.3 → 3.6 ms | not measured | 8.8 → 8.0 ms | 8.3 → 6.9 ms |
+
+Of the 0.9 ms the rays take 0.5 to 0.6, the shared hits 0.2 and the rest 0.1. With skin in the picture the desktop frames became 0.8 to 2.1 ms shorter. With ray queries the frame time stayed the same (−0.1 to +0.1 ms), which is why such a card does without the pass. These times are from 23 December, before the third probe grid. The core clock was 1,665 to 1,875 MHz, 15 to 105 MHz lower with the pass. `shading.meshTracing.glossyPass.timing` in the renderer report has the time of the three compute steps.
 
 ## Lamp shadows
 
@@ -277,7 +313,7 @@ These times are from before the probes learned to [rest](bounce-light.md#rest-an
 - Scenery is traced only for entities whose every triangle is in a solid class, as one world-space model. Its row count is estimated before the build; if the estimate is short the scenery is not traced at all.
 - Replacing models at run time traces the new set only if it fits in the rows the level loaded with. Otherwise `scene.unavailable` says so and probes use the box proxies until the level loads again. Editing a controller-less entity at run time does not rebuild the trees.
 - Screen-space near-field SSGI only sees geometry present in the current depth buffer; off-screen emitters and occluded surfaces continue to come from the coarse DDGI probe field.
-- A traced reflection takes one ray. Rough reflections up to roughness 0.42 rely on temporal accumulation, and the traced hit is lit without its own specular response.
+- A traced reflection takes one ray, or one for four pixels in the pass for glossy surfaces, and the traced hit is lit without its own specular response.
 - Box hits and traced hits are separate walks on the software path, so a ray pays for both.
 - Hardware ray queries are native desktop only (`EXPERIMENTAL_RAY_QUERY`); browsers keep the portable compute/fragment software walk. Updated hardware timings for forward ray queries, TLAS refit, 3D froxel RIS, and SSGI have not yet been measured on desktop/browser GPUs.
 
@@ -286,6 +322,7 @@ These times are from before the probes learned to [rest](bounce-light.md#rest-an
 ```sh
 cargo test --locked -p art trace
 cargo test --locked -p render traced
+cargo test --locked -p render glossy
 cargo test --locked -p render quality
 cargo test --locked -p render covered_proxies
 cargo test --locked -p render shaders_share_the_probe_lanes

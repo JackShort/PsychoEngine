@@ -1906,6 +1906,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
    var reflection=0.;
    var scatter=vec4f(0.);
    var indirect_packed=vec4u(0u);
+   var glossy_note=0u;
    if s.unlit{
        // True unlit short-circuit: skip sun, local lamps, DDGI, IBL, traced
        // environment, clearcoat, sheen, and SSAO ambient share.
@@ -2096,6 +2097,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        let coat_nv=sat(dot(coat_n,V));
        let coat_mirror=reflect(-V,coat_n);
        let coat_f=coat_f0+(1.-coat_f0)*pow(1.-coat_nv,5.);
+       // glossy.wgsl finds this pixel's reflection instead of a ray here.
+       /*OE_GLOSSY_HELD*/
        // The coat reflects the room again, through the same lookup.
        var local_env=vec4f(0.);
        var coat_env=vec4f(0.);
@@ -2103,7 +2106,8 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            let top=slab==1u;
            let toward_env=select(reflected,coat_mirror,top);
            let share=select(max(split.x,max(split.y,split.z))*(1.-s.detail_iris),select(coat_f*coat_w,1.,s.coat_is_cornea),top);
-           let hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share);
+           var hit=vec4f(0.);
+           if glossy_note==0u{hit=traced_environment(p,gn,toward_env,select(trace_rough,coat_r,top),s.pos_xy,share);}
            let got=hit+local_environment(p,toward_env,select(spec_rough,coat_r,top))*(1.-hit.a);
            if top{coat_env=got;}else{local_env=got;}
        }
@@ -2285,7 +2289,9 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
        if model_slot{reflection=(1.-smoothstep(.065,.285,rough))*(.38+.59*metal);}
        if has_coat{reflection=max(reflection,.44*coat_w*(1.-smoothstep(.075,.29,coat_r_base)));}
        if flesh{reflection*=layer.rough;}
+       if glossy_note!=0u{reflection=0.;}
        let gi_ok=allow_light&&!s.lightmapped&&f.settings.w!=3u&&layer.family!=2u&&built!=15u;
+       /*OE_GLOSSY_DITHER*/
        indirect_packed=select(vec4u(0u),pack_indirect_gbuf(ambient_spec*through,gi*through,spec_weight*through,diffuse_tint*through,gi_ok),f.settings.z==0u&&!is_viewmodel);
    }
    var o:Pixel;
@@ -2293,6 +2299,7 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
    o.motion=vec4f(s.vel,s.reactive,reflection);
    /*OE_NORMAL_OUT*/
    /*OE_SCATTER_OUT*/
+   /*OE_GLOSSY_OUT*/
    /*OE_INDIRECT_OUT*/
    return o;
 }

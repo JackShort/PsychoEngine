@@ -18,6 +18,14 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Rendering
 
+### Glossy reflections
+
+*What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
+
+- **Two looks.** The pass runs only where rays walk in software. A card with ray queries keeps a ray per pixel, because a frame takes as long either way, so rough metal there still reflects sharply and with grain. In the showcase with a metal floor of roughness 0.2 the browser shows a soft reflection and such a card one like a mirror's. To give both the same look, let `glossy::pays` return true and trace with ray queries in `glossy_trace`, which reads a software walk now. *Medium, optional.*
+- **Glass.** Glass still traces a ray per pixel in the transparent pass, which takes 3.5 to 4 ms of the showcase at 1440p with the software walk. *Large.*
+- **Frame time after the third probe grid.** The times in the guide are older than it. Measure again with `scene-speed.mjs` once the graphics card runs at its full clock, `--off glossyPass` against the default. *Small.*
+
 ### Shadow specks and trails behind moving things
 
 *Medium. Remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`. Most of what is left needs a look in a game.*

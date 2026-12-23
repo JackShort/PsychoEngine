@@ -1007,6 +1007,8 @@ impl Renderer {
                     slot.particles = Some(layer);
                 }
                 r.world.rewind(&self.queue);
+                // Pictures on screens in the scene keep a ray per pixel.
+                f.occlusion_range.w = 0.;
                 self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
                 if let Some(l) = &mut r.world.land {
                     l.view(&self.queue, &f)
