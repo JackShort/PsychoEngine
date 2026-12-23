@@ -343,6 +343,19 @@ impl Feature {
     pub fn part(self) -> Option<u32> {
         (self.part != u32::MAX).then_some(self.part)
     }
+    /// Deterministically pack `(part, triangle, slot)` into a stable 64-bit
+    /// warm-start feature key:
+    /// - bits 40..64 (24 bits): compound part (`0` = none, `part + 1` = present)
+    /// - bits  8..40 (32 bits): mesh triangle (`0` = none, `triangle + 1` = present)
+    /// - bits  0..8  ( 8 bits): contact slot within the manifold (`0..=255`)
+    #[allow(dead_code)]
+    pub(super) fn key(self, slot: u8) -> u64 {
+        let part = self
+            .part()
+            .map_or(0u64, |p| (u64::from(p) + 1).min(0x00FF_FFFF));
+        let tri = self.triangle().map_or(0u64, |t| u64::from(t) + 1);
+        (part << 40) | (tri << 8) | u64::from(slot)
+    }
 }
 
 /// Keep non-redundant witnesses spanning the contact patch. In particular two

@@ -2133,3 +2133,5 @@ mod ragdoll_tests;
 mod hit_query_tests;
 #[path = "hit_region_tests.rs"]
 mod hit_region_tests;
+#[path = "box3d_tests.rs"]
+mod box3d_tests;

@@ -25,6 +25,7 @@ impl Physics {
         self.0.bodies.remove(id).ok_or_else(|| format!("unknown streamed body {id}"))?;
         self.0.cell_owners.remove(id);
         self.0.events.retain(|c| c.a != id && c.b != id);
+        self.0.contact_impulses.retain(|m| m.a != id && m.b != id);
         for entry in self.0.bodies.values_mut() {
             let pose = &mut entry.pose;
             if pose.support.as_deref() == Some(id) {
@@ -73,6 +74,9 @@ impl Physics {
         self.0
             .events
             .retain(|c| !ids.contains(&c.a) && !ids.contains(&c.b));
+        self.0
+            .contact_impulses
+            .retain(|m| !ids.contains(&m.a) && !ids.contains(&m.b));
         for entry in self.0.bodies.values_mut() {
             let pose = &mut entry.pose;
             if pose.support.as_ref().is_some_and(|s| ids.contains(s)) {
@@ -117,6 +121,13 @@ impl Physics {
         }
         for c in &mut self.0.events {
             add(&mut c.point, delta)
+        }
+        for m in &mut self.0.contact_impulses {
+            if m.b == GROUND_ID {
+                for p in &mut m.points {
+                    add(&mut p.local_b, delta);
+                }
+            }
         }
         Ok(())
     }
