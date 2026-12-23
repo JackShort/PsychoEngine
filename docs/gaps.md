@@ -115,8 +115,8 @@ What a solution needs, read from the code and not tried:
 ### Smaller streaming items
 
 - **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
-- **The distant ground goes missing for a high camera.** *Owner: Claude (Mac), in progress.* Both players and both preview workers ask for the cells around the height of the eye (`cell_wants_at` in `crates/render/src/far_field.rs`). In a world one layer high with 32 m cells, a camera at 20 m already asks for pages of a layer that doesn't exist. *Small.*
 - **Lamps and flashlights don't light streamed ground.** *Owner: Claude (Mac), in progress.* The sun and its shadows do. See `far_field.wgsl`. *Medium.*
+- **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
 - **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
@@ -129,8 +129,6 @@ What a solution needs, read from the code and not tried:
 ### Checks left from native captures
 
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
-- **Tension of ambient beds.** *Owner: Claude (Mac), in progress.* In the running game a bed swells over about a second when `ui.tension` changes. Films and clips jump to the new level within a tick. They should swell like the game, and start at the level of their first tick. *Small.*
-- **A clip depends on what its worker showed before.** *Owner: Claude (Mac), in progress.* Drawn again in the same native worker, a clip finds texture tiles still loaded, so the first frame after a cut is sharper, by up to 4.5 of 255 on average. *Small.*
 
 ### Smaller film items
 
@@ -168,7 +166,6 @@ What a solution needs, read from the code and not tried:
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 - **Frame shifts of a streamed world.** Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
-- **Occlusion after a load to a later tick.** *Owner: Claude (Mac), in progress.* The probe keeps following continuous sounds of the timeline the game has left, because `SoundProbe::measure` starts over only when the tick goes back. That costs rays, not correctness. Read in the code. *Small, low priority.*
 
 ## Startup and long frames
 
