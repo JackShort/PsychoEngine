@@ -5,9 +5,11 @@
 const FRAMES = 8u;
 struct Look {
     centre: vec4f, // of the model, and how far it reaches from there
-    // Half its width around the upright axis, half its height, and texels of
-    // a picture.
+    // Half its width around the upright axis, half its height, texels of a
+    // picture, and how fast the wind moves it.
     size: vec4f,
+    // Where its wind counts from, and how far that moves it in metres.
+    sway: vec4f,
 }
 fn frame_dir(at: vec2u) -> vec3f {
     let e = vec2f(at) * (2. / f32(FRAMES - 1u)) - 1.;

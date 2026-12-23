@@ -40,6 +40,8 @@ pub(crate) struct ViewPiece {
     pub cutoff: f32,
     pub roughness: f32,
     pub repeat: f32,
+    /// As the packed instance of a live model holds it.
+    pub wind: Option<art::visual::wind::Wind>,
 }
 #[derive(Default)]
 pub(super) struct Cells {
@@ -455,5 +457,6 @@ fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece>
         cutoff: m.cutoff,
         roughness: m.roughness.clamp(0., 1.),
         repeat,
+        wind: m.wind.and_then(|w| art::visual::wind::Wind::unpack(shading.packed() << 8 & 0x700 | w.pack())),
     })
 }

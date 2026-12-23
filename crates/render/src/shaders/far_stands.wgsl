@@ -25,6 +25,7 @@ struct Cell {
 @group(2) @binding(1) var view_colors: texture_2d<f32>;
 @group(2) @binding(2) var view_shapes: texture_2d<f32>;
 @group(2) @binding(3) var smooth_views: sampler;
+@group(2) @binding(4) var view_weights: texture_2d<f32>;
 
 struct S {
     @builtin(position) pos: vec4f,
@@ -35,7 +36,32 @@ struct S {
     @location(4) @interpolate(flat) frames: vec3u,
     @location(5) @interpolate(flat) turn: vec4f,
     @location(6) @interpolate(flat) scale: vec4f, // and how much to show
-    @location(7) @interpolate(flat) shelter: vec2f, // `crowd` and `top`
+    // `crowd` and `top`, and metres that the wind moves what bends most.
+    @location(7) @interpolate(flat) shelter: vec3f,
+    @location(8) @interpolate(flat) gust: vec4f, // now and in the last frame
+}
+// Match origin_phase in global.wgsl.
+fn far_phase(k: vec3f, turns: f32) -> f32 {
+    let phase = dot(u.gust.xyz, k);
+    let period = turns * 6.28318531;
+    return phase - period * round(phase / period);
+}
+// The wind on a live plant with the same root, as in model_wind in main.wgsl,
+// without the flutter of single leaves. How far it leans along the wind, and
+// the phase in which it swings across.
+fn stand_gust(root: vec3f, t: f32) -> vec2f {
+    let way = vec2f(.9325048, .3611576);
+    let phase = root.x * .27 + root.z * .19;
+    let front = dot(root.xz, way) * .09;
+    let lag = far_phase(vec3f(.27, 0., .19), 10.);
+    let front_lag = far_phase(vec3f(way.x, 0., way.y) * .09, 10.);
+    let a = t * look.size.w;
+    let primary = sin(a * 1.45 - front + phase - (lag - front_lag)) + .42 * sin(a * 2.73 - front * 1.6 + phase * 1.7 - (lag * 1.7 - front_lag * 1.6));
+    return vec2f(.35 + .65 * primary, a * 1.91 + phase * 2.3 - (lag * 2.3 + far_phase(vec3f(0., .25, 0.), 1.)));
+}
+fn stand_lean(gust: vec2f, height: f32, reach: f32) -> vec3f {
+    let xz = (vec2f(.9325048, .3611576) * gust.x + vec2f(-.3611576, .9325048) * (.35 * sin(gust.y + height * .25))) * reach;
+    return vec3f(xz.x, -.18 * length(xz), xz.y);
 }
 fn stand_card(s: Stand, corner: u32) -> S {
     let cell = cells[s.cell & 0x7fffffffu];
@@ -44,7 +70,6 @@ fn stand_card(s: Stand, corner: u32) -> S {
     var v: S;
     v.turn = q;
     v.root = root;
-    v.shelter = vec2f(cell.crowd, cell.top);
     v.eye = rotate(vec4f(-q.xyz, q.w), u.eye.xyz - root) / s.scale - look.centre.xyz;
     let away = length(v.eye);
     let d = v.eye / max(away, 1e-4);
@@ -59,7 +84,16 @@ fn stand_card(s: Stand, corner: u32) -> S {
     v.scale = vec4f(s.scale, fade);
     let reach = look.centre.w;
     let grow = away / sqrt(max(away * away - reach * reach, away * away * .4));
-    let half = frame_half(look.size, d) * grow;
+    // Sway that moves nothing by a pixel is left out.
+    let sway = look.sway.w * u.gust.w;
+    let most = 1.32 * abs(sway);
+    v.shelter = vec3f(cell.crowd, cell.top, sway * smoothstep(.5, 1., most * pixels / metres));
+    var half = frame_half(look.size, d) * grow;
+    if v.shelter.z != 0. {
+        let start = root + rotate(q, look.sway.xyz * s.scale);
+        v.gust = vec4f(stand_gust(start, u.clock.x), stand_gust(start, u.clock.y));
+        half += most / max(min(s.scale.x, min(s.scale.y, s.scale.z)), .001);
+    }
     let right = frame_right(d);
     let spot = vec2f(f32(corner & 1u) * 2. - 1., f32(corner >> 1u) * 2. - 1.);
     v.p = right * spot.x * half.x + cross(d, right) * spot.y * half.y;
@@ -143,6 +177,17 @@ fn seen(eye: vec3f, ray: vec3f, frame: u32, lod: f32) -> Seen {
     o.p = q * o.color.a;
     return o;
 }
+// How much of the sway reaches what shows in a picture.
+fn bends(eye: vec3f, ray: vec3f, frame: u32) -> f32 {
+    let at = vec2u(frame % FRAMES, frame / FRAMES);
+    let d = frame_dir(at);
+    let right = frame_right(d);
+    let q = eye - ray * (dot(eye, d) / min(dot(ray, d), -.2));
+    let inset = vec2f(.5 * f32(FRAMES) / f32(textureDimensions(view_weights).x));
+    let spot = clamp(vec2f(dot(q, right), dot(q, cross(d, right))) / frame_half(look.size, d) * vec2f(.5, -.5) + .5, inset, vec2f(1.) - inset);
+    let w = textureSampleLevel(view_weights, smooth_views, (vec2f(at) + spot) / f32(FRAMES), 0.);
+    return w.x / max(w.y, .004);
+}
 // The light that a live model gets in main.wgsl, without what cannot be seen
 // from afar. `leaf` is how much of the surface is foliage, and `roof` what the
 // models around it hold back from above.
@@ -178,6 +223,18 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
         discard;
     }
     let ray = normalize(v.p - v.eye);
+    var eye = v.eye;
+    var moved = vec3f(0.);
+    var before = vec3f(0.);
+    if v.shelter.z != 0. {
+        // What the wind has moved here, the pictures show where it rests.
+        let height = v.root.y + rotate(v.turn, (v.p + look.centre.xyz) * v.scale.xyz).y;
+        let main = select(select(v.frames.z, v.frames.y, v.weights.y >= v.weights.z), v.frames.x, v.weights.x >= max(v.weights.y, v.weights.z));
+        let reach = v.shelter.z * bends(v.eye, ray, main);
+        moved = stand_lean(v.gust.xy, height, reach);
+        before = stand_lean(v.gust.zw, height, reach);
+        eye -= rotate(vec4f(-v.turn.xyz, v.turn.w), moved) / v.scale.xyz;
+    }
     var color = vec4f(0.);
     var rough = 0.;
     var n = vec3f(0.);
@@ -187,7 +244,7 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
         if w < .02 {
             continue;
         }
-        let s = seen(v.eye, ray, v.frames[k], v.weights.w);
+        let s = seen(eye, ray, v.frames[k], v.weights.w);
         color += s.color * w;
         rough += s.shape.w * w;
         n += s.n * w;
@@ -199,9 +256,10 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     }
     var g: V;
     g.pos = v.pos;
-    g.p = v.root + rotate(v.turn, (p / color.a + look.centre.xyz) * v.scale.xyz);
+    let rest = v.root + rotate(v.turn, (p / color.a + look.centre.xyz) * v.scale.xyz);
+    g.p = rest + moved;
     g.n = normalize(rotate(v.turn, normalize(n / v.scale.xyz + vec3f(1e-9))));
-    g.old = u.previous * vec4f(g.p, 1.);
+    g.old = u.previous * vec4f(rest + before, 1.);
     let matter = rough / color.a;
     let leaf = clamp((matter - .45) / .55, 0., 1.);
     return light_stand(g, color.rgb / color.a, mix(clamp(matter / .45, .05, 1.), .62, leaf), leaf, v.shelter.x * max(0., v.shelter.y - g.p.y + v.root.y));

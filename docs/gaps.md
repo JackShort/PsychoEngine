@@ -120,10 +120,17 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **What distant models leave out.** *Owner: Claude (Mac), in progress.* They cast no shadow on the ground and don't sway in the wind. Models that move, have a skeleton or blend shapes, and `Prop` components still draw as boxes past the live cells. Split screen, headsets, a world with very many different looks and other graphics cards than Apple's weren't looked at. *Medium, low priority.*
+- **What distant models leave out.** Dreadnaught and Stillwater have no models in cells (all of theirs are in the shared scene), so this shows only in other streamed worlds. Past the live cells, models that can move show nothing, and models with a skeleton or blend shapes and `Prop` components draw as boxes. Split screen, headsets, a world with very many different looks and other graphics cards than Apple's weren't looked at. *Medium, low priority.*
+  - **Shadows on the ground** are missing. The way is to draw the cards of `far_stands.rs` into the two distant sun cascades (384 and 1,024 m), which far ground already reads. That needs:
+    1. a place at the end of the static draws in `Distant::record` that hands out the pass and the light view,
+    2. one card for each tree there, turned to the sun, with its picture as alpha test,
+    3. the version of the list, the fades of its cells and the origin in the static hash of both layers, or a held layer keeps old shadows,
+    4. cards that lie behind their own crown as seen from the sun, or trees shade themselves,
+    5. no card for a tree whose model already stands past the live cells, because that casts.
+    - Estimate for 24 trees in each 32 m cell: 3,500 and 24,500 cards, about 1 ms for each redraw of a layer, every second and fourth frame at most. Not measured.
 - **Distant lamps and the bounce light.** While the camera moves, the lamps that fade with distance change in steps of about 3 percent, and each step counts as a change of light for `Transport::update` in `crates/render/src/lighting.rs`: it wakes the probes in their reach and lets all reflection volumes trace again, also when no lamp reaches a volume. With the probes from before 23 December, a full list of 256 lamps cost 0.4 to 0.6 ms more processor time a frame in the browser. Nobody has measured it with the new ones. If it still costs, count a change only if the lamp reaches a grid or the box of a volume, before or after it. *Small, measure first.*
 - **A lamp inside a distant house lights the ground around it** until its cell goes live, because nothing blocks light in cells that aren't live (`sample` in `crates/render/src/lamps/cells.rs`). A game can give such a lamp a `Driver`, and then it waits for its cell. *Medium.*
-- **Lamps with `far.standins` at 0** still shine only while their cell is live. The far cells are read for the distant models, and that setting turns them off. *Small, low priority.*
+- **Lamps with `far.standins` at 0** still shine only while their cell is live. The far cells are read for the distant models, and that setting turns them off. What lamps past the live cells cost in the browser wasn't measured, because no game has lamps in cells. *Small, low priority.*
 - **More than 32 lamps in one light cluster** can't all shine. Distant villages make that likelier than before. Nobody has seen it in a game. *Check only.*
 - **A thin dashed line between live and far ground** shows in some pictures at night. *Small, low priority.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*

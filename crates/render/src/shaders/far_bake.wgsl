@@ -2,7 +2,8 @@
 // pieces, and makes their smaller levels.
 struct Piece {
     place: mat4x4f,
-    turn: mat4x4f, // for normals
+    // For normals. The last of the first column is its share of `look.sway.w`.
+    turn: mat4x4f,
     color: vec4f,  // and roughness
     // Layer, first loaded level, alpha test (0 for none), texture repeat.
     map: vec4f,
@@ -18,6 +19,7 @@ struct V {
     @location(1) n: vec3f,
     @location(2) color: vec4f,
     @location(3) near: f32,
+    @location(4) bend: f32,
 }
 struct Views {
     // The square root of colour times cover, and the cover.
@@ -25,6 +27,8 @@ struct Views {
     // Normal across and up the picture, nearness and matter, times cover.
     // Matter is 1 for a leaf, and .45 of the roughness for the rest.
     @location(1) shape: vec4f,
+    // How far wind moves it, times cover, and the cover.
+    @location(2) weight: vec2f,
 }
 @vertex fn model(
     @location(0) p: vec3f,
@@ -48,6 +52,7 @@ struct Views {
     v.uv = uv * piece.map.w;
     v.n = vec3f(dot(n, right), dot(n, up), dot(n, d));
     v.color = color;
+    v.bend = max(norm.w, 0.) * piece.turn[0].w;
     return v;
 }
 @fragment fn paint(v: V) -> Views {
@@ -72,6 +77,7 @@ struct Views {
     var o: Views;
     o.color = vec4f(sqrt(clamp(base, vec3f(0.), vec3f(1.))), 1.);
     o.shape = vec4f(n.xy * .5 + .5, v.near, select(piece.color.w * .45, 1., piece.map.z > 0.));
+    o.weight = vec2f(v.bend, 1.);
     return o;
 }
 
