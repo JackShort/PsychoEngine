@@ -249,9 +249,11 @@ pub(in crate::physics) fn cast(
 /// The shader intersects a level plane. Its ripples affect reflected light,
 /// never the volume of displaced water.
 pub(in crate::physics) fn immersion(c: Collider, t: &Terrain, level: f64) -> f64 {
+    // The ground above a room is no bank of the water in it.
+    let below = under(c, t);
     let wet = |center: V| {
         let (x, z) = (center.x as f32, center.z as f32);
-        t.water_at(x, z) && t.ground(x, z).is_none_or(|h| f64::from(h) < level)
+        t.water_at(x, z) && (below || t.ground(x, z).is_none_or(|h| f64::from(h) < level))
     };
     if let Some(group) = c.hull {
         // A split hull can straddle a bank with either its origin or
