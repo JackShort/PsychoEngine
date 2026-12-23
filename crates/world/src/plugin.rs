@@ -745,6 +745,13 @@ pub trait SimPlugin: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Make again what a snapshot leaves out and what is read before the next tick prepares it:
+    /// by the queries of a script, by the scene's own, or by the picture. Called after
+    /// a restore, and after a tick in which the cells of a streamed world gave it other ground.
+    fn refresh(&self, _state: &mut dyn PluginState, _stage: &crate::Stage, _physics: &crate::Physics) -> Result<()> {
+        Ok(())
+    }
+
     fn water_field<'a>(&self, _state: &'a dyn PluginState) -> Option<&'a dyn services::WaterField> {
         None
     }

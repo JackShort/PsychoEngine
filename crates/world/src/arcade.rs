@@ -1875,6 +1875,16 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     crate::network_view::parse_controls(input).map(|p|p.flat)
 }
 impl State{
+    /// See `SimPlugin::refresh`.
+    pub(crate) fn refresh_plugins(&mut self,nav:&Navigation)->Result<()>{
+        let (Some(game),Some(stage))=(&mut self.play,nav.stage.as_deref()) else{return Ok(())};
+        for plugin in stage.native_plugins.iter(){
+            if let Some(state)=game.native_states.get_raw_mut(plugin.id()){
+                plugin.refresh(state,stage,&game.physics).map_err(|e|format!("plugin {}.refresh: {e}",plugin.id()))?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn script_tick(&mut self,mut game:Arcade,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
         // A private write set contains all effects, including contacts. On any
         // script or validation error the publicly observable state stays put.

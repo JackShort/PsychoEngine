@@ -367,7 +367,7 @@ impl Run{
     self.rewind_rules(None)?;
     self.horizon=self.horizon.max(next.tick);self.state=next;
     self.loading=None;self.cache.clear();self.events.clear();self.receipts.clear();self.paused_error=None;
-    self.sync_level()?;
+    self.sync_level()?;self.state.refresh_plugins(&self.nav)?;
     // So going back to a tick soon after this one does not need the state again.
     self.cache.push_back(Snapshot{state:self.state.clone(),event_count:0,receipt_count:0});
     Ok(())

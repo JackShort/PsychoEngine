@@ -217,6 +217,7 @@ impl Run {
                 let mut staged = self.state.clone();
                 let step = staged.step_staged(commands, &self.nav, &mut self.rules, &mut self.temp)?;
                 if let Some(nav) = matching_navigation(&self.template, &staged, &self.nav)? {
+                    staged.refresh_plugins(&nav)?;
                     self.nav = nav;
                 }
                 self.state = staged;

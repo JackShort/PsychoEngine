@@ -391,6 +391,58 @@ fn multi_plugin_coexecution_and_snapshot_restore_are_deterministic() {
     );
 }
 
+/// A script asks for the water around a boat, on a coast whose ground differs from cell to cell.
+#[test]
+fn a_script_sees_the_same_sea_after_a_resume() {
+    register_all_group_a();
+    let source = r#"return { step(f) {
+        const o = f.level?.stream?.origin.map(c => c * 16) || [0, 0, 0], boat = f.actors.boat?.translation
+        const seen = !boat ? [] : [[0, 0], [3, 1], [-5, 0], [9, 6]].map(([x, z]) => f.plugin("ocean").surface({ point: [boat[0] + x, 0, boat[2] + z] }))
+        return { state: { seen, o } }
+    } }"#;
+    for streamed in [false, true] {
+        let mut p = engine::project::template("blank").unwrap();
+        p.game.plugin_configs.insert("ocean".into(), json!({"spectral": {"level": 0, "wind": [9, 3], "fetch": 80000, "seed": 7}}));
+        p.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry", "elevation": -3})).unwrap());
+        p.scene.entities.push(serde_json::from_value(json!({"id": "boat", "name": "Boat", "components": {
+            "Transform": {"translation": [0, -0.2, 0]}, "PluginData": {"ocean.Hull": {}},
+            "Body": {"kind": "dynamic", "mass": 30000, "canSleep": false, "buoyancy": 0, "velocity": [7, 0, 0],
+                "shape": {"type": "box", "halfExtents": [4, 1.5, 1.5]}}}})).unwrap());
+        let play = p.game.play.get_or_insert_default();
+        play.sdk = Some(serde_json::from_value(json!({"version": 1})).unwrap());
+        if streamed {
+            let shared: Vec<_> = p.scene.entities.iter().map(|e| e.id.clone()).collect();
+            play.levels = Some(serde_json::from_value(json!({"version": 1, "initial": "start", "shared": shared, "references": ["boat"],
+                "scenes": {"start": {}}, "cells": {"size": 16, "origins": {"start": [0, 0, 0]}, "focus": "boat",
+                "terrain": {"segments": 8, "relief": 4, "ridges": 0}, "stream": {"extent": {"min": [-8, 0, -8], "max": [23, 0, 7]}, "recenter": 1}}})).unwrap());
+        }
+        p.scripts.insert(p.game.rules.clone(), source.into());
+        engine::project::validate(&p).unwrap();
+        let module = engine::project::compile(&p).unwrap();
+        let open = || engine::project::run(&p, &module, 3, world::PLAYER_NONE).unwrap();
+        let (mut run, mut saved, mut digests, mut moves) = (open(), vec![], vec![], vec![]);
+        for tick in 0..600 {
+            let before = run.frame_shift();
+            run.step().unwrap();
+            if run.frame_shift() != before {
+                moves.push(tick);
+            }
+            saved.push(run.saved().unwrap());
+            digests.push(run.state.digest());
+        }
+        assert_eq!(!moves.is_empty(), streamed, "{moves:?}");
+        let last = moves.last().copied().unwrap_or(300);
+        for from in [119, last - 1, last, last + 1, 479] {
+            let mut resumed = open();
+            resumed.resume(&saved[from]).unwrap();
+            for tick in from + 1..(from + 5).min(600) {
+                resumed.step().unwrap();
+                assert_eq!(resumed.state.digest(), digests[tick], "streamed: {streamed}, tick {tick} after a resume at {from}");
+            }
+        }
+    }
+}
+
 // Each `plugins/<id>/tests/cases.json` holds small scenes with the answers that the plugin must give.
 // A game script makes the calls, so a case covers the whole way from a script to the plugin and back.
 // Commands go out at the tick of the call. Queries read the state that the tick before left.

@@ -365,6 +365,23 @@ impl OceanState {
         self.terrain_digest = format!("{:?}+{}", region.origin, region.span);
     }
 
+    /// Take the decks, the wakes and the hulls from the bodies as they are now. Answers with the
+    /// owners of the hulls, which `rebuild_sea_packet` puts into the packet.
+    fn read_bodies(&mut self, terrain: &Terrain, physics: &Physics, tick: u32) -> Vec<u64> {
+        let seconds = tick as f32 / world::HZ as f32;
+        self.compiled_hydrology.update_decks(|id| {
+            let pose = physics.pose(id)?;
+            pose.enabled.then_some((pose.translation, pose.rotation))
+        });
+        self.compiled_hydrology.update_wakes(terrain, Some(physics), seconds);
+        if !self.spectral_active {
+            return Vec::new();
+        }
+        let (keys, owners) = hydro::refresh(&mut self.hull_packet, physics, &self.hulls);
+        self.hull_owners = owners;
+        keys
+    }
+
     fn pack_impulses(&mut self) {
         self.rebuild_sea_packet();
     }
@@ -1377,28 +1394,10 @@ impl SimPlugin for OceanPlugin {
             .as_any_mut()
             .downcast_mut::<OceanState>()
             .ok_or("invalid OceanState")?;
-        let seconds = ctx.tick as f32 / world::HZ as f32;
-
-        // Refresh moving dry decks and wakes from newly committed poses.
-        {
-            let physics_ref = &*ctx.physics;
-            ocean.compiled_hydrology.update_decks(|id| {
-                let pose = physics_ref.pose(id)?;
-                pose.enabled.then_some((pose.translation, pose.rotation))
-            });
-            ocean
-                .compiled_hydrology
-                .update_wakes(&ctx.stage.terrain, Some(physics_ref), seconds);
-        }
-
+        let owner_keys = ocean.read_bodies(&ctx.stage.terrain, ctx.physics, ctx.tick);
         if !ocean.spectral_active {
             return Ok(());
         }
-
-        let mut hulls_packet = Vec::new();
-        let (owner_keys, owners) = hydro::refresh(&mut hulls_packet, ctx.physics, &ocean.hulls);
-        ocean.hull_packet = hulls_packet;
-        ocean.hull_owners = owners;
 
         for (id, rock) in ocean.rocks.iter_mut() {
             if let Some(pose) = ctx.physics.pose(id) {
@@ -1419,6 +1418,17 @@ impl SimPlugin for OceanPlugin {
             .downcast_mut::<OceanState>()
             .ok_or("invalid OceanState")?;
         ocean.shift(delta);
+        Ok(())
+    }
+
+    fn refresh(&self, state: &mut dyn PluginState, stage: &world::Stage, physics: &Physics) -> Result<()> {
+        let ocean = state
+            .as_any_mut()
+            .downcast_mut::<OceanState>()
+            .ok_or("invalid OceanState")?;
+        ocean.terrain_snapshot = stage.terrain.clone();
+        ocean.read_bodies(&stage.terrain, physics, ocean.tick);
+        ocean.rebuild_sea_packet();
         Ok(())
     }
 
