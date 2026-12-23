@@ -14,7 +14,7 @@ import native_notices as notices
 import native_player as player
 
 
-PINNED = "263e84d196cea9ef8b4b434b4929731f6149eb2bcf3e942743fc1172978175d6"
+PINNED = "d8ebb3530ecf3a8aeae00705e834a21d2dbdc4387876dd76c3ae88fb15d4fc7f"
 
 
 class NativePlayer(unittest.TestCase):
@@ -31,7 +31,8 @@ class NativePlayer(unittest.TestCase):
     def sources(self):
         for name, text in [("Cargo.lock", "lock\n"), ("crates/desktop/src/main.rs", "fn main() {}\n"),
                            ("crates/render/src/a.wgsl", "a"), ("crates/render/src-b/a", "b"),
-                           ("crates/render/tests/t.rs", "no"), ("crates/render/.hidden", "no")]:
+                           ("crates/render/tests/t.rs", "no"), ("crates/render/.hidden", "no"),
+                           ("plugins/cloth/src/lib.rs", "c"), ("plugins/cloth/tests/t.rs", "no")]:
             self.write(name, text)
 
     def test_source_digest_is_the_one_the_engine_computes(self):

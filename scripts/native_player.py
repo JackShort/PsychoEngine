@@ -27,7 +27,7 @@ RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
 # What the player is compiled from. The engine warns when these files have
 # changed since the player was built. Keep in step with crates/engine/src/desktop.rs.
-SOURCES = ("Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/render", "crates/world")
+SOURCES = ("Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/render", "crates/world", "plugins")
 # Players another machine can build, by host: target name to Rust triple.
 CROSS = {"macos": {"windows-x64": "x86_64-pc-windows-gnu"}}
 
