@@ -1834,6 +1834,24 @@ fn is_offline_requested(flag: bool) -> bool {
     })
 }
 
+/// Windows starts no program in a folder whose path is over 258 characters, and
+/// its linker opens no file whose path reaches 260. Neither says so itself.
+fn too_long_for_windows(output_dir: &Path, target_dir: &Path, stderr: &str) -> Option<String> {
+    let length = |path: &Path| path.to_string_lossy().encode_utf16().count();
+    let (output, target) = (length(output_dir), length(target_dir));
+    if output > 258 {
+        return Some(format!(
+            "the path of the output directory has {output} characters, and Windows can run cargo only where it has at most 258; choose a shorter --output"
+        ));
+    }
+    // Cargo's own folders and file names add about a hundred.
+    (target > 150 && stderr.contains("LNK1104")).then(|| {
+        format!(
+            "the path of the target directory has {target} characters, and the linker of Windows opens no file whose whole path reaches 260; pass a shorter --target-dir"
+        )
+    })
+}
+
 fn compile_custom_target(
     output_dir: &Path,
     target: BuildTarget,
@@ -1850,6 +1868,11 @@ fn compile_custom_target(
     } else {
         output_dir.join("target")
     };
+    if cfg!(windows)
+        && let Some(reason) = too_long_for_windows(output_dir, &target_dir, "")
+    {
+        bail!(reason);
+    }
 
     let mut cargo_args: Vec<String> = vec!["build".to_owned()];
     if offline {
@@ -1933,6 +1956,11 @@ fn compile_custom_target(
                 s.to_owned()
             }
         };
+        if cfg!(windows)
+            && let Some(reason) = too_long_for_windows(output_dir, &target_dir, &stderr)
+        {
+            bail!(reason);
+        }
         bail!(
             "cargo build failed (exit {:?}) in {}:\nstderr:\n{}\nstdout:\n{}",
             out.status.code(),
@@ -2501,6 +2529,18 @@ mod tests {
             (r"\\?\UNC\server\share", r#""\\\\?\\UNC\\server\\share""#),
         ] {
             assert_eq!(toml_path(Path::new(path)), text);
+        }
+    }
+
+    #[test]
+    fn paths_too_long_for_windows_are_named() {
+        let folder = |length: usize| PathBuf::from("x".repeat(length));
+        let why = |output, target, stderr| too_long_for_windows(&folder(output), &folder(target), stderr);
+        let failed = "LINK : fatal error LNK1104: cannot open file";
+        assert!(why(259, 20, "").unwrap().contains("--output"));
+        assert!(why(200, 207, failed).unwrap().contains("--target-dir"));
+        for (output, target, stderr) in [(258, 20, ""), (200, 207, "error[E0432]"), (60, 67, failed)] {
+            assert_eq!(why(output, target, stderr), None);
         }
     }
 
