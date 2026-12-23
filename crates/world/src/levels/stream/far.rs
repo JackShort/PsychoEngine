@@ -172,7 +172,8 @@ fn collect_visual_tree(
     out: &mut Vec<VisualRef>,
     assets: &mut Map<String, AssetRef>,
 ) {
-    if !v.visible {
+    // Far cells cast no shadows, so a piece that is only a caster has nothing to draw.
+    if !v.visible || v.shadow_only {
         return;
     }
     let v_rot = safe_quat(v.rotation);

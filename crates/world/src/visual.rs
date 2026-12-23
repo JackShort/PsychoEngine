@@ -33,6 +33,9 @@ pub struct Visual {
     pub opacity: f32,
     #[serde(skip_serializing_if = "yes")]
     pub casts_shadow: bool,
+    /// Cast shadows without appearing in any view or in bounce light. Inherited by nested `parts`.
+    #[serde(skip_serializing_if = "no")]
+    pub shadow_only: bool,
     #[serde(skip_serializing_if = "yes")]
     pub gi: bool,
     #[serde(skip_serializing_if = "yes")]
@@ -141,6 +144,7 @@ impl Default for Visual {
             emission: 0.,
             opacity: 1.,
             casts_shadow: true,
+            shadow_only: false,
             gi: true,
             visible: true,
             viewmodel: false,
@@ -223,6 +227,12 @@ impl Visual {
             return Err("A Visual may nest 16 levels and contain up to 2048 parts".into());
         }
         let in_viewmodel = in_viewmodel || self.viewmodel;
+        if self.shadow_only && (in_viewmodel || !self.casts_shadow) {
+            return Err(
+                "shadowOnly needs castsShadow and cannot be part of a viewmodel; use viewmodelShadow there"
+                    .into(),
+            );
+        }
         if self.viewmodel_shadow && !in_viewmodel {
             return Err(
                 "viewmodelShadow requires viewmodel: true on this Visual or an ancestor group"
@@ -514,6 +524,15 @@ mod tests {
         }));
         group.validate(&p).unwrap();
         assert_eq!(group, visual(serde_json::to_value(&group).unwrap()));
+
+        // A caster that is never seen needs its shadow, and a viewmodel has its own switch.
+        assert!(visual(json!({"kind":"box","shadowOnly":true})).validate(&p).is_ok());
+        for bad in [
+            json!({"kind":"box","shadowOnly":true,"castsShadow":false}),
+            json!({"kind":"box","shadowOnly":true,"viewmodel":true}),
+        ] {
+            assert!(visual(bad).validate(&p).is_err());
+        }
 
         // viewmodelShadow without viewmodel on self or ancestor is rejected.
         assert!(

@@ -553,6 +553,7 @@ struct Part {
     imported: bool,
     local: Mat4,
     casts: bool,
+    shadow_only: bool,
     gi: bool,
     viewmodel: bool,
     section_mask: u32,
@@ -648,6 +649,7 @@ impl Root {
         parent: Mat4,
         alpha: f32,
         casts: bool,
+        shadow_only: bool,
         gi: bool,
         viewmodel: bool,
         viewmodel_shadow: bool,
@@ -666,7 +668,8 @@ impl Root {
         let viewmodel = viewmodel || v.viewmodel;
         let viewmodel_shadow = viewmodel_shadow || v.viewmodel_shadow;
         let casts = casts && v.casts_shadow;
-        let gi = gi && v.gi;
+        let shadow_only = shadow_only || v.shadow_only;
+        let gi = gi && v.gi && !shadow_only;
         if v.kind != "group" {
             let slot = slots(v).ok_or("missing visual slot")? as usize;
             let model = manifest
@@ -751,6 +754,7 @@ impl Root {
                 imported: v.kind == "model",
                 local,
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
+                shadow_only,
                 gi: if viewmodel { false } else { gi },
                 viewmodel,
                 section_mask: v.section_mask,
@@ -787,7 +791,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1251,6 +1255,7 @@ impl Planner {
                     Mat4::IDENTITY,
                     1.,
                     true,
+                    false,
                     true,
                     false,
                     false,
@@ -2320,7 +2325,7 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
+                    let piece_visible = show && visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts

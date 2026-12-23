@@ -338,7 +338,7 @@ impl Planner {
         };
         let rtt: BTreeMap<&str, u32> = self.rtt_slots.iter().map(|(k, &v)| (k.as_str(), v)).collect();
         let mut slots = |v: &Visual| manifest.visuals.cells.get(&v.geometry_key()).map(|c| c.slot);
-        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, true, false, false, true, "Visual")?;
+        root.attach(visual, project, manifest, &rtt, &mut slots, Mat4::IDENTITY, 1., true, false, true, false, false, true, "Visual")?;
         Ok(root)
     }
 
