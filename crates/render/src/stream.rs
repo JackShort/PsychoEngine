@@ -272,7 +272,7 @@ impl Resources{
         v.set_shadow_attribution(enabled);
     }
  }
- pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:&[crate::shadows::Draw],wind:[bool;crate::cascades::CASCADES])->bool{
+ pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:[&[crate::shadows::Draw];2],wind:[bool;crate::cascades::CASCADES])->bool{
     self.instances.commit_shadows(q,actions,wind);
     self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions,lamps))
  }

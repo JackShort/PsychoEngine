@@ -1162,7 +1162,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
     assert_eq!((plan.sun_static_count[3], plan.sun_dynamic_count[3]), (5, 1));
     let h0_static = plan.sun_static_hash;
     let h0_dynamic = plan.sun_dynamic_hash;
-    plan.commit_shadow_batches([Action::Full; CASCADES], &[]);
+    plan.commit_shadow_batches([Action::Full; CASCADES], [&[]; 2]);
     assert_eq!(plan.sun_unique_drawn, 6);
 
     // Frame 1: actor animates (`seconds: 0.2`) while static scene & tree stay unchanged.
@@ -1185,7 +1185,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
         Action::ComposeOverStatic,
         Action::ComposeOverStatic,
         Action::Skip,
-    ], &[]);
+    ], [&[]; 2]);
     assert_eq!(plan.instances.len() - base_instances, 4, "only 4 dynamic actor instances should be committed");
     assert_eq!(plan.sun_unique_drawn, 1);
     assert_eq!(plan.sun_drawn_parts[DETAIL_CASCADE], 0);
@@ -1228,10 +1228,11 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 
 #[test]
 fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
-    let make = |start, x: f32| Pending {
+    let piece = |start, x: f32, radius| Pending {
         start, count: 3, distance: x, object: 0, program: Program::Plain, masked: false,
-        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., 0.5),
+        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., radius),
     };
+    let make = |start, x| piece(start, x, 0.5);
     let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
     // The face looks along +x and ends 6 m away. Two copies stand behind it or beyond it.
     batch.pending.extend([make(10, -3.), make(10, 2.), make(10, 4.), make(10, 9.), make(20, 5.), make(30, 40.)]);
@@ -1239,9 +1240,26 @@ fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
     batch.compile(&[Object::zeroed()], &mut instances, false);
     let clip = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1., 0.01, 6.) * Mat4::look_to_rh(Vec3::ZERO, Vec3::X, Vec3::Y);
     let volume = crate::shadows::Volume::new(&clip, Vec3::ZERO, 6., std::f32::consts::FRAC_PI_4);
-    let runs: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, batch.near(d, &volume).map(|r| r.len()).collect::<Vec<_>>())).collect();
+    let runs: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, batch.near(d, &volume, false).map(|r| r.len()).collect::<Vec<_>>())).collect();
     assert_eq!(runs, [(10, vec![2]), (20, vec![1]), (30, vec![])]);
-    assert_eq!(batch.near(&batch.draws[0], &volume).next(), Some(8..10));
+    assert_eq!(batch.near(&batch.draws[0], &volume, false).next(), Some(8..10));
+    assert_eq!(batch.near(&batch.draws[0], &volume, true).next(), None);
+    // The copy at 3 m moves, so it is drawn apart from the two around it.
+    batch.pending.extend([make(10, 2.), piece(10, 3., -0.5), make(10, 4.), piece(20, 9., -0.5)]);
+    instances.clear();
+    batch.compile(&[Object::zeroed()], &mut instances, false);
+    let runs = |moving| batch.draws.iter().flat_map(|d| batch.near(d, &volume, moving).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert_eq!((runs(false), runs(true)), (vec![0..1, 2..3], vec![1..2]));
+}
+
+#[test]
+fn a_piece_moves_once_it_has_changed_a_few_times_in_a_row() {
+    let mut stir = Stir::default();
+    // A jump, and later a change of detail.
+    assert!((0..60).all(|frame| !stir.moves(if frame < 5 { 1 } else if frame < 40 { 2 } else { 3 })));
+    assert_eq!((10..14).map(|stamp| stir.moves(stamp)).collect::<Vec<_>>(), [false, false, true, true]);
+    // It rests, and stays apart from what has never moved.
+    assert!((0..600).all(|_| stir.moves(13)));
 }
 
 #[test]
@@ -1464,12 +1482,22 @@ fn lamps_draw_every_caster_in_their_reach_however_far_from_the_camera() {
     let origin = vec3(400., 5., 0.);
     let face = |axis: Vec3| {
         let clip = Mat4::perspective_rh(1.571, 1., 0.05, 25.) * Mat4::look_to_rh(origin, axis, Vec3::X);
-        Draw { slot: 0, tile: Tile { level: 0, x: 0, y: 0, size: 64 }, clip, axis, actors: false, volume: Volume::new(&clip, origin, 25., 0.7854) }
+        Draw { slot: 0, tile: Tile { level: 0, x: 0, y: 0, size: 64 }, clip, axis, volume: Volume::new(&clip, origin, 25., 0.7854) }
     };
     for (faces, drawn) in [(vec![], 0), (vec![face(Vec3::Y)], 0), (vec![face(Vec3::Y), face(Vec3::NEG_Y)], 1)] {
-        plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
-        plan.commit_shadow_batches([Action::Skip; CASCADES], &faces);
-        assert_eq!(plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>(), drawn);
+        let mut rows = |lamps: [&[Draw]; 2]| {
+            plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
+            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps);
+            plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>()
+        };
+        assert_eq!([rows([&faces, &[]]), rows([&[], &faces])], [drawn, 0]);
+        // One that moves is drawn with the faces that are put together anew.
+        for (lamps, rows) in [([&faces[..], &[]], 0), ([&[], &faces[..]], drawn)] {
+            plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
+            plan.shadow.pending.iter_mut().for_each(|p| p.reach.w = -p.reach.w);
+            plan.commit_shadow_batches([Action::Skip; CASCADES], lamps);
+            assert_eq!(plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>(), rows);
+        }
     }
 }
 
@@ -1495,7 +1523,7 @@ fn clustered_casters_of_kept_shadow_maps_are_told_of_and_take_no_rows() {
     for (first, others, drawn) in [(Action::Full, Action::Full, 2), (Action::Full, Action::Skip, 1), (Action::Skip, Action::Skip, 0)] {
         plan.extract(&m.visuals, &camera(), 1.0, true, false, 16, None, |_| None);
         let rows = plan.instances.len();
-        plan.commit_shadow_batches(std::array::from_fn(|k| if k == 0 { first } else { others }), &[]);
+        plan.commit_shadow_batches(std::array::from_fn(|k| if k == 0 { first } else { others }), [&[]; 2]);
         assert_eq!((plan.casts.len(), plan.casts.iter().filter(|c| c.drawn).count()), (2, drawn));
         assert_eq!(plan.instances.len() - rows, drawn);
     }

@@ -1,9 +1,9 @@
 //! Paged local shadow views. Every mapped light face that the camera can see
 //! asks for a square tile of one depth atlas, sized by the light's projected
 //! size on screen. A tile keeps its depth while the face's projection and
-//! static casters stay the same. Rigged actors draw over a cached copy of
-//! the static depth each frame, so a walking figure does not redraw the room
-//! around it. A face without a tile, or with a stale one, falls back to proxy
+//! static casters stay the same. Casters that move draw over a cached copy
+//! of the static depth, so a walking figure does not redraw the room around
+//! it. A face without a tile, or with a stale one, falls back to proxy
 //! visibility: a stale image never leaves a dark patch behind a moved caster.
 //! Depth that only the wind has outdated is still used, for a few frames,
 //! while the faces it touches take turns to be drawn.
@@ -62,7 +62,8 @@ pub struct Budget {
     pub detail: f32,
     /// Faces whose static casters may be drawn in one frame.
     pub statics: usize,
-    /// Faces that may restore their static depth and draw actors in one frame.
+    /// Faces that may restore their static depth and draw moving casters over
+    /// it in one frame.
     pub composed: usize,
     /// Edge and layers of the copy that plugins read.
     pub legacy: (u32, usize),
@@ -195,13 +196,14 @@ pub struct Entry {
     pub age: u32,
     /// The shader reads this face's tile this frame.
     pub valid: bool,
-    /// Rigged actors overlap the face this frame.
-    pub actors: bool,
+    /// Stamp of the moving casters that overlap the face this frame, or zero.
+    pub actors: u64,
     /// Static depth held by the cache tile.
     drawn: Option<Key>,
-    /// Static depth under the atlas tile, and whether actors are drawn over it.
+    /// Static depth under the atlas tile, and the stamp of the moving casters
+    /// that are drawn over it.
     shown: Option<Key>,
-    shown_actors: bool,
+    shown_actors: u64,
     /// Generation in which the depth it shows last matched its casters' sway.
     exact: u64,
     seen: u64,
@@ -230,11 +232,11 @@ impl Entry {
         Key { group: self.key.group ^ ((tile.x as u64) << 32 | tile.y as u64), ..self.key }
     }
     /// The static depth this face can show without a new draw: under its
-    /// tile, or in the cache for one that actors are drawn over. With
+    /// tile, or in the cache for one that moving casters are drawn over. With
     /// `hold` it may be behind the wind.
     fn kept(&self, now: &Key, cache: bool, hold: bool) -> Option<Key> {
         let fits = |k: &Key| k == now || (hold && k.serves(now));
-        let bare = !cache || !(self.actors || self.shown_actors);
+        let bare = !cache || (self.actors, self.shown_actors) == (0, 0);
         self.shown.filter(|k| bare && fits(k)).or(self.drawn.filter(|k| cache && fits(k)))
     }
 }
@@ -245,8 +247,6 @@ pub struct Draw {
     pub tile: Tile,
     pub clip: Mat4,
     pub axis: Vec3,
-    #[allow(dead_code)]
-    pub actors: bool,
     pub volume: Volume,
 }
 /// The space one lamp face draws, to leave out the casters outside it.
@@ -536,7 +536,7 @@ struct Request {
     importance: f32,
     scale: f32,
     want: u8,
-    actors: bool,
+    actors: u64,
     cut: bool,
 }
 
@@ -922,9 +922,12 @@ impl Plan {
                     cut[face] |= c.cut;
                 }
             }
-            let mut moving = [false; 6];
+            let mut moving = [0u64; 6];
             for c in actors.iter().filter(|c| c.center.distance_squared(origin) <= (c.radius + 0.001 + range).powi(2)) {
-                faces(c).for_each(|face| moving[face] = true);
+                for face in faces(c) {
+                    moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
+                    cut[face] |= c.cut;
+                }
             }
             for face in 0..6 {
                 let Some((axis, half)) = seen[face as usize] else { continue };
@@ -961,10 +964,10 @@ impl Plan {
                 tile: None,
                 age: 0,
                 valid: false,
-                actors: false,
+                actors: 0,
                 drawn: None,
                 shown: None,
-                shown_actors: false,
+                shown_actors: 0,
                 exact: 0,
                 seen: 0,
                 cut: false,
@@ -1063,7 +1066,7 @@ impl Plan {
         }
         old.retain(|e| e.tile.is_some());
         for e in &mut old {
-            (e.valid, e.state, e.actors) = (false, State::Proxy, false);
+            (e.valid, e.state, e.actors) = (false, State::Proxy, 0);
         }
         next.extend(old);
         self.entries = next;
@@ -1131,7 +1134,7 @@ impl Plan {
     fn schedule(&mut self) {
         let requested = self.entries.iter().take_while(|e| e.seen == self.generation);
         let count = requested.count();
-        self.cache |= self.entries[..count].iter().any(|e| e.actors && e.tile.is_some());
+        self.cache |= self.entries[..count].iter().any(|e| e.actors != 0 && e.tile.is_some());
         let (turns, later) = self.turns(count);
         self.waiting = later;
         let mut slot = 0;
@@ -1152,12 +1155,12 @@ impl Plan {
             }
             let turn = turns.iter().find(|t| room && t.0 == i);
             let fresh = kept.is_none() || turn.is_some();
-            let compose = self.cache && (fresh || e.actors || e.shown_actors || e.shown != kept);
+            let compose = self.cache && (fresh || e.actors != e.shown_actors || e.shown != kept);
             if compose && self.compositions.len() >= self.budget.composed {
                 self.waiting += 1;
                 continue;
             }
-            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, actors: e.actors, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
+            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
             let depth = if fresh { Some(now) } else { kept };
             if turn.is_some_and(|t| t.1) {
                 self.refreshed += 1;
@@ -1267,7 +1270,7 @@ impl Plan {
             json!({"source":self.ids.get(e.key.lamp).map(|v|&v.0),"index":e.key.lamp,"face":e.key.face,
                 "tile":[t.x,t.y,t.size],"texels":t.size,"wantedTexels":self.budget.largest>>e.want,
                 "direction":e.axis.to_array(),"metresPerTexelAtOneMetre":2.*e.half.tan()/t.size as f32,
-                "range":e.range,"importance":e.importance,"ageFrames":e.age,"swayFrames":if e.valid{self.generation-e.exact}else{0},"actors":e.actors,
+                "range":e.range,"importance":e.importance,"ageFrames":e.age,"swayFrames":if e.valid{self.generation-e.exact}else{0},"actors":e.actors!=0,
                 "clusters":e.cut,"cutTurn":e.look.turn,
                 "state":match e.state{State::Proxy if e.seen!=self.generation=>"parked",State::Proxy=>"proxy",State::Cached=>"cached",State::Held=>"held",State::Updated=>"updated",State::Composed=>"composed"}})
         }).collect::<Vec<_>>();
@@ -1644,18 +1647,22 @@ mod tests {
         // the static layer again, once, into the new cache.
         run(&mut p, &lights, &walls, &actor);
         assert!(p.cache);
-        let touched = p.entries.iter().filter(|e| e.actors).count();
+        let touched = p.entries.iter().filter(|e| e.actors != 0).count();
         assert!((1..6).contains(&touched));
         assert_eq!(p.compositions.len(), touched);
         let statics = p.updates.len();
         assert!(statics <= touched);
-        for _ in 0..6 {
+        for step in 1..7 {
             actor[0].center.x += 0.01;
+            actor[0].stamp = step;
             run(&mut p, &lights, &walls, &actor);
         }
         // Moving actors now cost compositions alone.
         assert_eq!((p.updates.len(), p.compositions.len(), p.hits), (0, touched, 6 - touched));
-        assert!(p.entries.iter().filter(|e| e.actors).all(|e| e.state == State::Composed && e.valid));
+        assert!(p.entries.iter().filter(|e| e.actors != 0).all(|e| e.state == State::Composed && e.valid));
+        // One that rests costs nothing.
+        run(&mut p, &lights, &walls, &actor);
+        assert_eq!((p.updates.len(), p.compositions.len(), p.hits), (0, 0, 6));
         // When the actor leaves, one more composition erases it.
         run(&mut p, &lights, &walls, &[]);
         assert_eq!((p.updates.len(), p.compositions.len()), (0, touched));
@@ -1739,28 +1746,28 @@ mod tests {
     #[test]
     fn actors_compose_over_held_depth() {
         let (mut p, lights, mut plants) = bed();
-        let actor = [Caster { center: vec3(-2., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false }];
+        let mut actor = [Caster { center: vec3(-2., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false }];
         for frame in 1..20 {
-            plants[0].sway = frame;
+            (plants[0].sway, actor[0].stamp) = (frame, frame);
             run(&mut p, &lights, &plants, &actor);
         }
         let all = p.requested;
         let mut over = 0;
         for frame in 20..60 {
-            plants[0].sway = frame;
+            (plants[0].sway, actor[0].stamp) = (frame, frame);
             run(&mut p, &lights, &plants, &actor);
             assert_eq!((p.views, p.updates.len()), (all, 4));
             for e in &p.entries {
                 assert_eq!(e.shown.map(|k| k.sway), e.drawn.map(|k| k.sway));
                 assert_eq!(e.shown_actors, e.actors);
-                assert!(!e.actors || matches!(e.state, State::Updated | State::Composed));
+                assert!(e.actors == 0 || matches!(e.state, State::Updated | State::Composed));
                 over += (e.state == State::Composed && e.shown.unwrap().sway != e.key.sway) as usize;
             }
         }
         assert!(over > 0);
         // It leaves, and one composition over the same old depth erases it.
         run(&mut p, &lights, &plants, &[]);
-        assert!(p.entries.iter().all(|e| e.valid && !e.shown_actors));
+        assert!(p.entries.iter().all(|e| e.valid && e.shown_actors == 0));
     }
     #[test]
     fn films_hold_no_depth_and_a_moved_frame_or_atlas_keeps_it() {

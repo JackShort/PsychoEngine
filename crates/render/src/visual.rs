@@ -715,6 +715,8 @@ struct Part {
     form: Option<Form>,
     /// Since it is not shown, the value of `Planner::traced_sent` at the start.
     gone: Option<u64>,
+    /// Per piece, whether lamps keep it in their shadow depth.
+    stirs: Vec<Stir>,
 }
 impl Part {
     /// Whether it shows in this state of the model.
@@ -737,6 +739,28 @@ impl Part {
         {
             updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
         }
+    }
+}
+/// How often a piece has lately changed what a lamp sees of it.
+#[derive(Clone, Copy, Default)]
+struct Stir {
+    stamp: u64,
+    heat: u8,
+}
+impl Stir {
+    /// Three changes within a quarter of a second, which no change of detail
+    /// or single jump makes.
+    const MOVES: u8 = 32;
+    /// Whether the piece moves. From then on it does, also while it rests:
+    /// resting costs nothing, and taking it back into the kept depth would
+    /// outdate every face it reaches at once.
+    fn moves(&mut self, stamp: u64) -> bool {
+        let changed = self.stamp != 0 && self.stamp != stamp;
+        self.stamp = stamp;
+        if self.heat < Self::MOVES {
+            self.heat = if changed { self.heat + 15 } else { self.heat.saturating_sub(1) };
+        }
+        self.heat >= Self::MOVES
     }
 }
 /// Whether anything from an entity up to its root moves it. The way up has an
@@ -961,6 +985,7 @@ impl Root {
                 stamped: false,
                 rest: None,
                 told: None,
+                stirs: vec![Stir::default(); model.pieces.len()],
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -996,7 +1021,7 @@ pub(crate) struct CutDraw {
     pub masked: bool,
     job: usize,
     instance: u32,
-    /// Centre and radius.
+    /// Centre and radius, as in `Pending`.
     reach: Vec4,
 }
 /// Runs of draws that one pipeline takes.
@@ -1098,7 +1123,8 @@ struct Pending {
     deferred: bool,
     /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
     custom_master: u32,
-    /// Centre and radius of what it can cover.
+    /// Centre and radius of what it can cover. The radius is negative for a
+    /// piece that lamps draw over their kept depth because it moves.
     reach: Vec4,
 }
 #[derive(Default)]
@@ -1270,10 +1296,14 @@ impl Batch {
         self.custom_ranges.sort_by_key(|r| (!r.deferred, r.master, r.program, r.masked));
         self.custom_gbuf_end = self.custom_ranges.iter().take_while(|r| r.deferred).count();
     }
-    /// The runs of a draw's instances that touch the space of one lamp face.
-    fn near<'a>(&'a self, draw: &Draw, volume: &'a crate::shadows::Volume) -> impl Iterator<Item = Range<u32>> + 'a {
+    /// The runs of a draw's instances that touch the space of one lamp face,
+    /// either those that move or those that don't.
+    fn near<'a>(&'a self, draw: &Draw, volume: &'a crate::shadows::Volume, moving: bool) -> impl Iterator<Item = Range<u32>> + 'a {
         let reach = self.reach.as_deref().unwrap_or_default();
-        let touches = move |i: &u32| reach.get(*i as usize - self.reach_start).is_none_or(|r| volume.touches(r.truncate(), r.w + 0.01));
+        let touches = move |i: &u32| {
+            let Some(r) = reach.get(*i as usize - self.reach_start) else { return !moving };
+            r.w.is_sign_negative() == moving && volume.touches(r.truncate(), r.w.abs() + 0.01)
+        };
         let Range { start: mut at, end } = draw.instances;
         std::iter::from_fn(move || {
             let start = (at..end).find(&touches)?;
@@ -1434,6 +1464,8 @@ struct Planner {
     traced_sent: u64,
     planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
+    /// Those of them that move, which lamps draw apart.
+    shadow_movers: Vec<crate::shadows::Caster>,
     requests: BTreeSet<u32>,
     /// Whether hair that has strands may draw them.
     strands: bool,
@@ -1723,6 +1755,7 @@ impl Planner {
             traced_sent: 0,
             planes: planes::Rigid::default(),
             shadow_keys: has_local_shadow_maps(p).then(Vec::new),
+            shadow_movers: vec![],
             requests: BTreeSet::new(),
             demand: demand::Demand::default(),
             wind: 0.,
@@ -1810,6 +1843,7 @@ impl Planner {
         self.traced_updates.clear();
         self.planes.0.clear();
         if let Some(keys)=&mut self.shadow_keys{keys.clear()}
+        self.shadow_movers.clear();
         self.marks.clear();
         self.requests.clear();
         self.has_wind = false;
@@ -1834,6 +1868,8 @@ impl Planner {
         self.sun_piece_masks.clear();
         self.sun_unique_drawn = 0;
         self.sun_committed_attr.clear();
+        // Those of an image that was never finished name other objects.
+        self.shadow.pending.clear();
         for k in 0..crate::cascades::CASCADES {
             self.sun_static[k].clear();
             self.sun_dynamic[k].clear();
@@ -3118,6 +3154,7 @@ impl Planner {
                     // Shadow maps cut what the camera would cut.
                     let cut = part.cluster_jobs.get(i).copied().flatten().filter(|_| !has_wpo && !made.clear);
                     let lamp_cut = cut.is_some() && piece_shadow && self.shadow_keys.is_some() && sun_frustums.is_some();
+                    let mut radius = reach.radius();
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
                             // Lamps keep depth that only the wind has outdated.
@@ -3126,13 +3163,22 @@ impl Planner {
                                 piece_stamp = still_stamp;
                             }
                             let gust = u64::from(self.wind.to_bits()) << 32 | u64::from(self.wind_clock.to_bits());
-                            keys.push(crate::shadows::Caster {
+                            let caster = crate::shadows::Caster {
                                 center: reach.center(),
-                                radius: reach.radius(),
+                                radius,
                                 stamp: still_stamp,
                                 sway: if wind_moving { gust } else { 0 },
                                 cut: lamp_cut,
-                            });
+                            };
+                            // What sways has turns of its own. An exposure of a
+                            // film may not depend on earlier ones.
+                            let can = part_rigged || root.controller.is_some() || morph != 0 || has_pres_sim || has_wpo;
+                            if can && !wind_moving && !self.filming && part.stirs[i].moves(still_stamp) {
+                                radius = -radius;
+                                self.shadow_movers.push(caster);
+                            } else {
+                                keys.push(caster);
+                            }
                         }
                         if !lamp_cut {
                             self.shadow.pending.push(Pending {
@@ -3144,7 +3190,7 @@ impl Planner {
                                 masked: shadow_masked,
                                 deferred: false,
                                 custom_master: shadow_master,
-                                reach: reach.center().extend(reach.radius()),
+                                reach: reach.center().extend(radius),
                             });
                         }
                         if sun_frustums.is_none() {
@@ -3330,7 +3376,7 @@ impl Planner {
                             least: count,
                             masks: sun_masks,
                             lamps: lamp_cut,
-                            reach: reach.center().extend(reach.radius()),
+                            reach: reach.center().extend(radius),
                         });
                     }
                 }
@@ -3374,7 +3420,10 @@ impl Planner {
     }
     /// Compile only the per-cascade sun shadow batches that will actually draw
     /// this frame, leaving skipped or cached static batches out of `instances`.
-    fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: &[crate::shadows::Draw]) {
+    fn commit_shadow_batches(&mut self, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) {
+        // `lamps` are the faces that draw what holds still, and those that
+        // draw what moves over it.
+        let wanted = |reach: Vec4| lamps[usize::from(reach.w.is_sign_negative())].iter().any(|l| l.volume.touches(reach.truncate(), reach.w.abs() + 0.01));
         self.sun_actions = actions;
         self.sun_drawn_parts = [0; crate::cascades::CASCADES];
         self.sun_drawn_draws = [0; crate::cascades::CASCADES];
@@ -3425,7 +3474,7 @@ impl Planner {
             }
         }
         if self.sun_frustums.is_some() {
-            self.shadow.pending.retain(|p| lamps.iter().any(|l| l.volume.touches(p.reach.truncate(), p.reach.w + 0.01)));
+            self.shadow.pending.retain(|p| wanted(p.reach));
             self.shadow.compile(&self.objects, &mut self.instances, false);
         }
         // One row and one cut serve every shadow map that a caster is in.
@@ -3435,7 +3484,7 @@ impl Planner {
         self.cut_casters.sort_by_key(|c| (c.master, c.masked));
         for c in &self.cut_casters {
             let drawn = [c.masks[0] & static_drawn_mask, c.masks[1] & dynamic_drawn_mask];
-            let near = c.lamps && lamps.iter().any(|l| l.volume.touches(c.reach.truncate(), c.reach.w));
+            let near = c.lamps && wanted(c.reach);
             let due = near || drawn != [0; 2];
             self.casts.push(crate::refinement::Cast { job: c.job, drawn: due, matrix: c.matrix, wind: c.wind });
             if !due {
@@ -4169,7 +4218,7 @@ impl Visuals {
     /// Compile only active sun shadow batches and upload `instances` once.
     /// Returns true if the storage instance buffer was reallocated and steady
     /// bind groups must be refreshed.
-    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: &[crate::shadows::Draw]) -> bool {
+    pub fn commit_shadows(&mut self, q: &Queue, actions: [crate::cascades::Action; crate::cascades::CASCADES], lamps: [&[crate::shadows::Draw]; 2]) -> bool {
         self.planner.commit_shadow_batches(actions, lamps);
         if let Some(c) = &mut self.cuts {
             c.cast(&self.device, q, &self.planner.casts);
@@ -4228,12 +4277,12 @@ impl Visuals {
     pub(crate) fn lamp_cuts(&self) -> impl Iterator<Item = &[CutDraw]> {
         cut_runs(&self.planner.lamp_cuts)
     }
-    /// One such run, or what of it is in `volume`. The caller has set the
-    /// pipeline.
-    pub(crate) fn draw_shadow_cuts(&self, p: &mut wgpu::RenderPass<'_>, run: &[CutDraw], volume: Option<&crate::shadows::Volume>) {
+    /// One such run, or what of it is near one lamp face and moves or doesn't.
+    /// The caller has set the pipeline.
+    pub(crate) fn draw_shadow_cuts(&self, p: &mut wgpu::RenderPass<'_>, run: &[CutDraw], near: Option<(&crate::shadows::Volume, bool)>) {
         if let Some(c) = &self.cuts {
-            let near = |d: &&CutDraw| volume.is_none_or(|v| v.touches(d.reach.truncate(), d.reach.w));
-            c.draw_casters(p, &self.instance_ids, run.iter().filter(near).map(|d| (d.job, d.instance)));
+            let drawn = |d: &&CutDraw| near.is_none_or(|(v, moving)| d.reach.w.is_sign_negative() == moving && v.touches(d.reach.truncate(), d.reach.w.abs()));
+            c.draw_casters(p, &self.instance_ids, run.iter().filter(drawn).map(|d| (d.job, d.instance)));
         }
     }
     pub fn set_wind(&mut self, wind: f32, seconds: f32) {
@@ -4485,14 +4534,15 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone());
         }
     }
-    /// Draw the shadow casters that touch the space of one lamp face.
-    pub(crate) fn draw_near(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw], volume: &crate::shadows::Volume) {
+    /// Draw the shadow casters that touch the space of one lamp face, either
+    /// those that move or the others.
+    pub(crate) fn draw_near(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw], volume: &crate::shadows::Volume, moving: bool) {
         if draws.is_empty() {
             return;
         }
         self.bind_model_buffers(p, true);
         for item in draws {
-            for run in self.planner.shadow.near(item, volume) {
+            for run in self.planner.shadow.near(item, volume, moving) {
                 p.draw_indexed(item.indices.clone(), 0, run);
             }
         }
@@ -4577,6 +4627,7 @@ impl Visuals {
         self.fixed[1] as u32
     }
     pub fn shadow_keys(&self)->&[crate::shadows::Caster]{self.planner.shadow_keys.as_deref().unwrap_or_default()}
+    pub fn shadow_movers(&self)->&[crate::shadows::Caster]{&self.planner.shadow_movers}
     pub fn planes(&self) -> &[(usize,BoxProxy)] { &self.planner.planes.0 }
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies

@@ -2,7 +2,7 @@
 //! terrain use their normal shadow geometry. Every view is a tile of one
 //! depth atlas; shadows.rs decides which tiles to draw. Static casters can
 //! live in a second, cached atlas, from which a tile is restored before the
-//! rigged actors draw over it.
+//! casters that move draw over it.
 use super::*;
 use crate::shadows::{BOOK_BYTES, Camera, Caster, Draw, Move, Plan, TABLE_BYTES, Tables, VIEWS, book_bytes};
 use crate::lighting::clusters::MAX_LAMPS;
@@ -56,7 +56,7 @@ fn depth_texture(d: &Device, name: &'static str, side: u32, layers: u32, view: w
     let sampled = texture.create_view(&w::TextureViewDescriptor { dimension: Some(view), ..Default::default() });
     (texture, sampled)
 }
-/// Static casters of every tile, drawn apart from the actors.
+/// Static casters of every tile, drawn apart from those that move.
 struct Cache {
     _texture: w::Texture,
     target: w::TextureView,
@@ -189,7 +189,7 @@ impl Binding {
         p: &Programs,
         draws: &[crate::visual::Draw],
         ranges: &[crate::visual::CustomRange],
-        volume: Option<&crate::shadows::Volume>,
+        near: Option<(&crate::shadows::Volume, bool)>,
     ) {
         if ranges.is_empty() {
             return;
@@ -205,20 +205,20 @@ impl Binding {
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, bg, &[]);
             let draws = &draws[range.start..range.end];
-            match volume {
-                Some(volume) => v.draw_near(pass, draws, volume),
+            match near {
+                Some((volume, moving)) => v.draw_near(pass, draws, volume, moving),
                 None => v.draw_slice(pass, draws, true),
             }
         }
     }
-    /// Clustered casters, or those of them in `volume`.
+    /// Clustered casters, or those near one lamp face that move or don't.
     fn draw_cuts<'r>(
         &self,
         pass: &mut w::RenderPass<'_>,
         v: &crate::visual::Visuals,
         p: &Programs,
         runs: impl Iterator<Item = &'r [crate::visual::CutDraw]>,
-        volume: Option<&crate::shadows::Volume>,
+        near: Option<(&crate::shadows::Volume, bool)>,
     ) {
         for run in runs {
             let (master, masked) = (run[0].master, run[0].masked);
@@ -236,10 +236,10 @@ impl Binding {
             let Some((pipe, bg)) = pair else { continue };
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, bg, &[]);
-            v.draw_shadow_cuts(pass, run, volume);
+            v.draw_shadow_cuts(pass, run, near);
         }
     }
-    /// Terrain, instances and models for local light shadows.
+    /// Terrain, instances and the models that hold still, for one lamp face.
     pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, volume: &crate::shadows::Volume) {
         pass.set_pipeline(&p.fixed[0]);
         pass.set_bind_group(0, &self.fixed, &[]);
@@ -250,15 +250,19 @@ impl Binding {
             pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
         }
         geo.instances.draw(pass, &geo.source, true);
+        self.draw_models(pass, geo, p, volume, false);
+    }
+    /// The models near one lamp face, either those that move or the others.
+    fn draw_models(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, volume: &crate::shadows::Volume, moving: bool) {
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             let builtin = v.builtin_shadow_draws();
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_near(pass, builtin, volume);
+                v.draw_near(pass, builtin, volume, moving);
             }
-            self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges(), Some(volume));
-            self.draw_cuts(pass, v, p, v.lamp_cuts(), Some(volume));
+            self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges(), Some((volume, moving)));
+            self.draw_cuts(pass, v, p, v.lamp_cuts(), Some((volume, moving)));
         }
     }
     /// Static casters of one frustum-culled sun cascade (distant or detail).
@@ -455,7 +459,7 @@ impl Atlas {
         lights: &[Radiance],
         clusters: &crate::lighting::clusters::Clusters,
         cluster_words: &Buffer,
-        geometry: &[Caster],
+        [still, moving]: [&[Caster]; 2],
         wind: bool,
         overrides: bool,
         skip: bool,
@@ -470,7 +474,7 @@ impl Atlas {
         if offline && f.counts[3] == 0 {
             self.plan.clear();
         }
-        self.plan.plan(lights, &camera, geometry, &[], wind, !offline, overrides, skip, maps, plugins && self.legacy_group.is_some());
+        self.plan.plan(lights, &camera, still, moving, wind, !offline, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if !offline && f.shading[2] > 0 {
             clusters.budget_mesh_lamps(&mut self.plan.modes, lights, crate::lighting::clusters::MAX_MESH_LAMPS_PER_CELL);
         }
@@ -609,6 +613,7 @@ impl Atlas {
                 pass.set_pipeline(&self.blits.restore);
                 pass.set_bind_group(0, &cache.restore, &[]);
                 pass.draw(0..3, 0..1);
+                b[face.slot].draw_models(&mut pass, geo, p, &face.volume, true);
             }
         }
         if let Some(copy) = &self.legacy_group {
