@@ -616,21 +616,37 @@ pub fn color(v: &str) -> Result<Color> {
     }
     Ok(rgba)
 }
-fn parts(v: &str) -> Option<(Vec<&str>, Vec<f32>)> {
+/// A part of a value that a transition can blend.
+enum Part {
+    Number(f32),
+    Color(Color),
+}
+/// The parts of a value that can blend, and the text around them.
+fn parts(v: &str) -> Option<(Vec<&str>, Vec<Part>)> {
     let mut nums = vec![];
     let mut gaps = vec![];
     let mut start = 0;
     let mut i = 0;
     let bytes = v.as_bytes();
     while i < bytes.len() {
-        if bytes[i].is_ascii_digit() || b"-.".contains(&bytes[i]) {
+        if bytes[i] == b'#' {
+            // The digits of a color are not numbers of their own.
+            gaps.push(&v[start..i]);
+            start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1
+            }
+            nums.push(Part::Color(color(&v[start..i]).ok()?));
+            start = i;
+        } else if bytes[i].is_ascii_digit() || b"-.".contains(&bytes[i]) {
             gaps.push(&v[start..i]);
             start = i;
             i += 1;
             while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
                 i += 1
             }
-            nums.push(number(&v[start..i]).ok()?);
+            nums.push(Part::Number(number(&v[start..i]).ok()?));
             start = i;
         } else {
             i += 1
@@ -639,23 +655,31 @@ fn parts(v: &str) -> Option<(Vec<&str>, Vec<f32>)> {
     gaps.push(&v[start..]);
     Some((gaps, nums))
 }
+fn blend(a: Color, b: Color, t: f32) -> String {
+    let mut result = "#".to_string();
+    for (x, y) in a.into_iter().zip(b) {
+        result += &format!("{:02x}", ((x + (y - x) * t) * 255.).round() as u8);
+    }
+    result
+}
 fn mix(a: &str, b: &str, t: f32) -> String {
     if a == b || t >= 1. {
         return b.to_string();
     }
     if let (Ok(a), Ok(b)) = (color(a), color(b)) {
-        let mut result = "#".to_string();
-        for (x, y) in a.into_iter().zip(b) {
-            result += &format!("{:02x}", ((x + (y - x) * t) * 255.).round() as u8);
-        }
-        return result;
+        return blend(a, b, t);
     }
     if let (Some((strs, x)), Some((keys, y))) = (parts(a), parts(b))
         && strs == keys
+        && x.iter().zip(&y).all(|(x, y)| matches!(x, Part::Color(_)) == matches!(y, Part::Color(_)))
     {
         let mut result = strs[0].to_owned();
         for (i, (x, y)) in x.into_iter().zip(y).enumerate() {
-            result.push_str(&(x + (y - x) * t).to_string());
+            match (x, y) {
+                (Part::Number(x), Part::Number(y)) => result += &(x + (y - x) * t).to_string(),
+                (Part::Color(x), Part::Color(y)) => result += &blend(x, y, t),
+                _ => unreachable!("parts of one kind"),
+            }
             result += strs[i + 1];
         }
         return result;
@@ -804,6 +828,16 @@ fn cascade() {
             .unwrap_err()
             .contains("line 2")
     );
+}
+#[test]
+fn colors_inside_a_value_blend_as_colors() {
+    assert_eq!(mix("0 1px 2px #001122", "0 3px 8px #001122", 0.5), "0 2px 5px #001122ff");
+    assert_eq!(mix("1px solid #000", "3px solid #ff000080", 0.5), "2px solid #800000c0");
+    // Values of another shape change halfway.
+    assert_eq!(mix("0 1px #000", "0 1px 4px #000", 0.4), "0 1px #000");
+    let ends = ["linear-gradient(#000 0%,#0000 50%)", "linear-gradient(#000 40%,#fff 90%)"];
+    assert_eq!([0.4, 0.6].map(|t| mix(ends[0], ends[1], t)), ends);
+    assert_eq!(mix("1px #000", "1px 2", 0.6), "1px 2");
 }
 #[test]
 fn viewport_height() {

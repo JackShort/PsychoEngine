@@ -438,7 +438,7 @@ impl Tree {
             }
             if n.flag("block")
                 || n.paint.bg[3] > 0.01
-                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+                || n.paint.gradient.is_some_and(|g| g.end[3] > 0.01)
             {
                 return Some(n);
             }
@@ -464,7 +464,7 @@ impl Tree {
             }
             if n.flag("block")
                 || n.paint.bg[3] > 0.01
-                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+                || n.paint.gradient.is_some_and(|g| g.end[3] > 0.01)
             {
                 return Some(n);
             }
@@ -526,7 +526,7 @@ impl Tree {
             }
             if n.flag("block")
                 || n.paint.bg[3] > 0.01
-                || n.paint.gradient.is_some_and(|(_, end)| end[3] > 0.01)
+                || n.paint.gradient.is_some_and(|g| g.end[3] > 0.01)
             {
                 return Some(n);
             }

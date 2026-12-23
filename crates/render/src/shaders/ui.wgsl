@@ -46,23 +46,30 @@ fn screenFragment(p:Vary)->vec4f{
 }
 fn paintElement(p:Vary,d:Draw)->vec4f{
     var c=d.fill;
+    var kind=d.shape.z;
     if(d.shape.w>0.5){
+        // A gradient samples no image. That slot holds the positions of its
+        // two colors, twelve bits each.
+        kind=0.;
+        let start=floor(d.shape.z/4096.);
+        let stops=vec2f(start,d.shape.z-start*4096.)/4095.;
         let angle=radians(d.shape.w-1.);
         let v=vec2f(sin(angle),-cos(angle))*d.rect.zw;
-        let t=clamp(.5+dot(v,p.coord-.5)/max(.0001,abs(v.x)+abs(v.y)),0.,1.);
+        let along=.5+dot(v,p.coord-.5)/max(.0001,abs(v.x)+abs(v.y));
+        let t=clamp((along-stops.x)/max(.0001,stops.y-stops.x),0.,1.);
         let a=mix(c.a,d.sprite.a,t);
         c=vec4f(mix(c.rgb*c.a,d.sprite.rgb*d.sprite.a,t)/max(a,.0001),a);
     }
-    if(d.shape.z>1.5){
+    if(kind>1.5){
         // Clamp to the selected sprite, not the full texture. Frames can
         // touch on the source sheet without bleeding into each other.
         let edge=d.sprite.xy+d.sprite.zw;
         let texels=vec2f(textureDimensions(atlas));
         let halfTexel=.5/texels;
         let uv=clamp(d.sprite.xy+p.coord*d.sprite.zw,min(d.sprite.xy,edge)+halfTexel,max(d.sprite.xy,edge)-halfTexel);
-        if(d.shape.z>2.5){c*=textureLoad(atlas,vec2i(uv*texels),0);}
+        if(kind>2.5){c*=textureLoad(atlas,vec2i(uv*texels),0);}
         else{c*=textureSampleLevel(atlas,linearClamp,uv,0.);}
-    }else if(d.shape.z>0.5){c*=textureSampleLevel(atlas,linearClamp,d.sprite.xy+p.coord*d.sprite.zw,0.);}
+    }else if(kind>0.5){c*=textureSampleLevel(atlas,linearClamp,d.sprite.xy+p.coord*d.sprite.zw,0.);}
     let half=d.rect.zw*.5;
     let radius=min(d.shape.x,min(half.x,half.y));
     let q=abs((p.coord-.5)*d.rect.zw)-half+radius;
@@ -71,7 +78,7 @@ fn paintElement(p:Vary,d:Draw)->vec4f{
     if(d.shape.y>0.){
         c=mix(c,d.edge,smoothstep(-d.shape.y-aa*.5,-d.shape.y+aa*.5,signedDistance));
     }
-    let alpha=select(c.a*(1.-smoothstep(-aa*.5,aa*.5,signedDistance)),c.a,d.shape.z<0.||d.shape.z>1.5);
+    let alpha=select(c.a*(1.-smoothstep(-aa*.5,aa*.5,signedDistance)),c.a,kind<0.||kind>1.5);
     if(screen.srgb>0.){c=vec4f(select(c.rgb/12.92,pow((c.rgb+.055)/1.055,vec3f(2.4)),c.rgb>vec3f(.04045))*screen.srgb,c.a);}
     return vec4f(c.rgb,alpha);
 }

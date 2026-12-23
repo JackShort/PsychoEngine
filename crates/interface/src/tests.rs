@@ -4,6 +4,7 @@ mod dragging;
 mod example;
 mod groups;
 mod interaction;
+mod paint;
 mod panels;
 mod rich;
 mod select;
@@ -146,8 +147,8 @@ function view(v){return <><screen id="game"/><Hud note={v.game.note}/></>}
     s.update(&json!({"note":""}), s.view.clone(), 0., None)
         .unwrap();
     let paint = &s.tree.get("game").unwrap().paint;
-    assert_eq!(paint.gradient.unwrap().0, 90.);
-    assert_eq!(paint.gradient.unwrap().1[3], 0.);
+    assert_eq!(paint.gradient.unwrap().degrees, 90.);
+    assert_eq!(paint.gradient.unwrap().end[3], 0.);
     assert!(s.tree.get("back").unwrap().visible);
 }
 #[test]

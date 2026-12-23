@@ -5,7 +5,7 @@ use crate::{
     tree::{Box2, Node, ViewProjection},
     *,
 };
-use std::rc::Rc;
+use std::{f32::consts::TAU, rc::Rc};
 
 /// Ordinary interfaces keep their original 16 MiB texture. The 32 MiB
 /// package envelope allows less than 8M RGBA texels. Leave up to twice
@@ -35,6 +35,39 @@ pub struct Patch {
     pub origin: [u32; 2],
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
+}
+/// Blur shadows until they spread over this many texels, then make the glyph
+/// smaller instead. A wide blur has no detail left, so it needs no more room in
+/// the atlas than a narrow one.
+const SOFT: f32 = 2.5;
+/// Blur the coverage of a glyph. `sigma` is in texels. The result is larger by
+/// the returned margin on every side.
+fn soften(alpha: &[u8], [w, h]: [usize; 2], sigma: f32) -> (Vec<u8>, usize) {
+    let pad = (sigma * 3.).ceil() as usize;
+    let mut kernel = (0..=2 * pad)
+        .map(|i| (-0.5 * ((i as f32 - pad as f32) / sigma).powi(2)).exp())
+        .collect::<Vec<_>>();
+    let sum = kernel.iter().sum::<f32>();
+    kernel.iter_mut().for_each(|k| *k /= sum);
+    let (wide, tall) = (w + 2 * pad, h + 2 * pad);
+    let mut rows = vec![0.; wide * h];
+    for y in 0..h {
+        for x in 0..w {
+            let a = alpha[y * w + x] as f32;
+            for (k, out) in kernel.iter().zip(&mut rows[y * wide + x..]) {
+                *out += a * k;
+            }
+        }
+    }
+    let mut out = vec![0.; wide * tall];
+    for y in 0..h {
+        for (i, k) in kernel.iter().enumerate() {
+            for (out, a) in out[(y + i) * wide..].iter_mut().zip(&rows[y * wide..(y + 1) * wide]) {
+                *out += a * k;
+            }
+        }
+    }
+    (out.into_iter().map(|a| a.round().min(255.) as u8).collect(), pad)
 }
 #[derive(Clone, Copy, Default)]
 struct Tile {
@@ -168,7 +201,8 @@ pub struct Atlas {
     pub dropped: usize,
     /// The largest glyph that found no room, with its frame.
     refused: Option<[u32; 2]>,
-    glyphs: Map<(usize, u16, u16), Tile>,
+    /// By font, glyph, and quarter texels of height and blur.
+    glyphs: Map<(usize, u16, u16, u16), Tile>,
     images: Map<String, Tile>,
     source: String,
     cached_key: Option<AtlasCacheKey>,
@@ -234,8 +268,15 @@ impl Atlas {
             offset: [0.; 2],
         }
     }
-    fn glyph(&mut self, pkg: &Package, font: usize, glyph: u16, height_q: u16) -> Option<Tile> {
-        let key = (font, glyph, height_q);
+    fn glyph(
+        &mut self,
+        pkg: &Package,
+        font: usize,
+        glyph: u16,
+        height_q: u16,
+        blur_q: u16,
+    ) -> Option<Tile> {
+        let key = (font, glyph, height_q, blur_q);
         if let Some(tile) = self.glyphs.get(&key) {
             return Some(*tile);
         }
@@ -248,16 +289,23 @@ impl Atlas {
         if size.width > 1024 || size.height > 1024 {
             return None;
         }
-        if size.width == 0 || size.height == 0 {
+        let sigma = blur_q as f32 * 0.25;
+        // Spread this wide, even a solid glyph covers less than half a level.
+        let faint = (size.width * size.height) as f32 * 510. < TAU * sigma * sigma;
+        if size.width == 0 || size.height == 0 || faint {
             self.glyphs.insert(key, Tile::default());
             return Some(Tile::default());
         }
-        let (m, alpha) = face.rasterize_indexed(glyph, height);
+        let (m, mut alpha) = face.rasterize_indexed(glyph, height);
+        let mut pad = 0;
+        if blur_q > 0 {
+            (alpha, pad) = soften(&alpha, [m.width, m.height], sigma);
+        }
         let pixels = alpha
             .into_iter()
             .flat_map(|a| [255, 255, 255, a])
             .collect::<Vec<_>>();
-        let [w, h] = [m.width as u32, m.height as u32];
+        let [w, h] = [m.width, m.height].map(|n| (n + 2 * pad) as u32);
         let framed = [w + 2, h + 2];
         let Some(spot) = self.sky.place(framed[0], framed[1]) else {
             let area = |size: [u32; 2]| size[0] * size[1];
@@ -265,7 +313,8 @@ impl Atlas {
             return None;
         };
         let mut tile = self.write(spot, w, h, pixels);
-        tile.offset = [m.xmin as f32, -(m.height as f32 + m.ymin as f32)];
+        tile.offset =
+            [m.xmin as f32 - pad as f32, -(m.height as f32 + m.ymin as f32) - pad as f32];
         self.glyphs.insert(key, tile);
         Some(tile)
     }
@@ -599,12 +648,17 @@ impl Atlas {
                     p.border_width,
                 );
                 // A solid quad does not need an atlas region. Reuse that slot
-                // for the other color stop and keep the submission size fixed.
-                if let Some((degrees, mut end)) = p.gradient {
+                // for the other color and keep the submission size fixed. The
+                // positions share the sampling slot, twelve bits each, which a
+                // 32-bit float holds exactly.
+                if let Some(gradient) = p.gradient {
+                    let mut end = gradient.end;
                     end[3] *= n.alpha;
+                    let [from, to] = gradient.stops.map(|v| (v * 4095.).round());
                     for q in &mut self.quads[start..] {
                         q[4] = end;
-                        q[7][3] = degrees + 1.;
+                        q[7][2] = from * 4096. + to;
+                        q[7][3] = gradient.degrees + 1.;
                     }
                 }
             }
@@ -664,104 +718,143 @@ impl Atlas {
                     );
                 }
             }
-            let mut y = content.y;
+            let mut top = content.y;
             if n.tag == "button"
                 || n.tag == "input"
                 || n.style.get("align-items").is_some_and(|s| s == "center")
             {
-                y += ((content.height - para.size[1]) * 0.5).max(0.)
+                top += ((content.height - para.size[1]) * 0.5).max(0.)
             }
-            for (row, line) in para.lines.iter().enumerate() {
-                let mut x = content.x + (content.width - line.width) * text.alignment();
-                if let Some([left, top]) = n.field.as_ref().and_then(|f| f.origin(row)) {
-                    x = left;
-                    y = top;
-                }
-                for icon in &line.icons {
-                    let Some(style) = para.styles.get(icon.run as usize) else {
-                        continue;
-                    };
-                    let Some(tile) = style.icon.as_ref().and_then(|src| self.images.get(src))
-                    else {
-                        self.dropped += 1;
-                        continue;
-                    };
-                    let source = tile.region;
-                    let tint = if style.tint { style.color } else { [1.; 4] };
-                    let b = Box2 {
-                        x: x + icon.pos[0],
-                        y: y + icon.pos[1],
-                        width: icon.size[0],
-                        height: icon.size[1],
-                    };
-                    self.push(
-                        n,
-                        matrix,
-                        node_clip,
-                        node_depth,
-                        panels,
-                        diegetic_bands,
-                        b,
-                        Some(source),
-                        tint,
-                        [0.; 4],
-                        0.,
-                        0.,
-                    );
-                }
-                for g in &line.glyphs {
-                    if self.quads.len() >= MAX_QUADS {
-                        self.dropped += 1;
-                        continue;
+            // Every shadow lies under all the letters, or the soft edge of one
+            // would darken the letter before it.
+            let layers: &[bool] = if p.shadow.is_some() { &[true, false] } else { &[false] };
+            for &under in layers {
+                let mut y = top;
+                for (row, line) in para.lines.iter().enumerate() {
+                    let mut x = content.x + (content.width - line.width) * text.alignment();
+                    if let Some([left, upper]) = n.field.as_ref().and_then(|f| f.origin(row)) {
+                        x = left;
+                        y = upper;
                     }
-                    let (text, ink, (desired_px, key_q, exact, scale)) =
-                        match para.styles.get(g.run as usize) {
-                            Some(run) => (&run.text, run.color, gauge(run.text.size)),
-                            None => (text, p.color, whole),
+                    for icon in line.icons.iter().filter(|_| !under) {
+                        let Some(style) = para.styles.get(icon.run as usize) else {
+                            continue;
                         };
-                    let Some(tile) = self.glyph(&s.package, g.font, g.index, key_q) else {
-                        packed = false;
-                        self.dropped += 1;
-                        continue;
-                    };
-                    if tile.region.area() == 0. {
-                        continue;
-                    }
-                    let snap_x =
-                        |v: f32| ((v + tx) * self.pixel_ratio).round() / self.pixel_ratio - tx;
-                    let snap_y =
-                        |v: f32| ((v + ty) * self.pixel_ratio).round() / self.pixel_ratio - ty;
-                    let b = Box2 {
-                        x: snap_x(x + g.pos[0] + tile.offset[0] * scale),
-                        y: snap_y(y + g.pos[1] + tile.offset[1] * scale),
-                        width: tile.region.width * scale,
-                        height: tile.region.height * scale,
-                    };
-                    if let Some((offset, color)) = p.shadow {
-                        self.letter(
+                        let Some(tile) = style.icon.as_ref().and_then(|src| self.images.get(src))
+                        else {
+                            self.dropped += 1;
+                            continue;
+                        };
+                        let source = tile.region;
+                        let tint = if style.tint { style.color } else { [1.; 4] };
+                        let b = Box2 {
+                            x: x + icon.pos[0],
+                            y: y + icon.pos[1],
+                            width: icon.size[0],
+                            height: icon.size[1],
+                        };
+                        self.push(
                             n,
                             matrix,
                             node_clip,
                             node_depth,
                             panels,
                             diegetic_bands,
-                            Box2 {
-                                x: snap_x(b.x + offset[0]),
-                                y: snap_y(b.y + offset[1]),
-                                ..b
-                            },
-                            tile.region,
-                            color,
-                            exact,
-                        )
+                            b,
+                            Some(source),
+                            tint,
+                            [0.; 4],
+                            0.,
+                            0.,
+                        );
                     }
-                    if text.weight >= 600 {
-                        let shift = if desired_px >= 18. {
-                            (text.size * 0.027 * self.pixel_ratio).round().max(1.)
-                                / self.pixel_ratio
+                    for g in &line.glyphs {
+                        if self.quads.len() >= MAX_QUADS {
+                            self.dropped += 1;
+                            continue;
+                        }
+                        let (text, ink, (desired_px, key_q, exact, scale)) =
+                            match para.styles.get(g.run as usize) {
+                                Some(run) => (&run.text, run.color, gauge(run.text.size)),
+                                None => (text, p.color, whole),
+                            };
+                        // A shadow blurs its own copy of the glyph.
+                        let blur = match p.shadow {
+                            Some(shadow) if under => shadow.blur * 0.5 * ratio,
+                            _ => 0.,
+                        };
+                        let (height_q, scale) = if blur > SOFT {
+                            let height_q = (desired_px * SOFT / blur * 4.).round().clamp(4., 1280.);
+                            (height_q as u16, text.size / (height_q * 0.25))
                         } else {
-                            text.size * 0.027
+                            (key_q, scale)
                         };
+                        let blur_q = (blur / ratio / scale * 4.).round().min(65535.) as u16;
+                        let Some(tile) = self.glyph(&s.package, g.font, g.index, height_q, blur_q)
+                        else {
+                            packed = false;
+                            // A sharp shadow is missing along with its letter.
+                            self.dropped += usize::from(!under || blur_q > 0);
+                            continue;
+                        };
+                        if tile.region.area() == 0. {
+                            continue;
+                        }
+                        let snap_x =
+                            |v: f32| ((v + tx) * self.pixel_ratio).round() / self.pixel_ratio - tx;
+                        let snap_y =
+                            |v: f32| ((v + ty) * self.pixel_ratio).round() / self.pixel_ratio - ty;
+                        let mut b = Box2 {
+                            x: x + g.pos[0] + tile.offset[0] * scale,
+                            y: y + g.pos[1] + tile.offset[1] * scale,
+                            width: tile.region.width * scale,
+                            height: tile.region.height * scale,
+                        };
+                        if blur_q == 0 {
+                            (b.x, b.y) = (snap_x(b.x), snap_y(b.y));
+                        }
+                        if let Some(shadow) = p.shadow.filter(|_| under) {
+                            (b.x, b.y) = (b.x + shadow.offset[0], b.y + shadow.offset[1]);
+                            if blur_q == 0 {
+                                (b.x, b.y) = (snap_x(b.x), snap_y(b.y));
+                            }
+                            self.letter(
+                                n,
+                                matrix,
+                                node_clip,
+                                node_depth,
+                                panels,
+                                diegetic_bands,
+                                b,
+                                tile.region,
+                                shadow.color,
+                                exact && blur_q == 0,
+                            );
+                            continue;
+                        }
+                        if text.weight >= 600 {
+                            let shift = if desired_px >= 18. {
+                                (text.size * 0.027 * self.pixel_ratio).round().max(1.)
+                                    / self.pixel_ratio
+                            } else {
+                                text.size * 0.027
+                            };
+                            self.letter(
+                                n,
+                                matrix,
+                                node_clip,
+                                node_depth,
+                                panels,
+                                diegetic_bands,
+                                Box2 {
+                                    x: b.x + shift,
+                                    ..b
+                                },
+                                tile.region,
+                                ink,
+                                exact && desired_px >= 18.,
+                            )
+                        }
                         self.letter(
                             n,
                             matrix,
@@ -769,30 +862,15 @@ impl Atlas {
                             node_depth,
                             panels,
                             diegetic_bands,
-                            Box2 {
-                                x: b.x + shift,
-                                ..b
-                            },
+                            b,
                             tile.region,
                             ink,
-                            exact && desired_px >= 18.,
-                        )
+                            exact,
+                        );
+                        self.text += 1;
                     }
-                    self.letter(
-                        n,
-                        matrix,
-                        node_clip,
-                        node_depth,
-                        panels,
-                        diegetic_bands,
-                        b,
-                        tile.region,
-                        ink,
-                        exact,
-                    );
-                    self.text += 1;
+                    y += line.height;
                 }
-                y += line.height;
             }
             if let Some(caret) = n.field.as_ref().and_then(|f| f.caret) {
                 self.push(
