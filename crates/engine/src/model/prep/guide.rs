@@ -127,7 +127,7 @@ pub fn schema(name: &str, root: &mut Value) {
         "retarget":{"type":"object","required":["source"],"description":"Transfer clips from another model. Optionally specify clips, map, strict, root, translation, prefix, fps or scale."},
         "markers":{"type":"object","description":"Map each clip name to an array of {name,time} cues in seconds."},
         "rootMotion":{"description":"Name a node or pass {node,axes,fps,strip,clips}. Defaults to XZ displacement at 60 Hz."},
-        "locomotion":{"description":"Set true for anatomical discovery or provide fps, pelvis, feet, features and clips. Each clip accepts kind, velocity, yaw, path and contacts. Builds the shared fixed-tick motion index."},
+        "locomotion":{"description":"Set true for anatomical discovery or provide fps, pelvis, feet, features and clips. Each clip accepts kind, velocity, yaw, path, contacts and followJoint. Builds the shared fixed-tick motion index."},
         "topology":{"description":"repair, rebuild or {mode,weld,maxEdge,passes,flips,relax,normals} in metres."},
         "uv":{"description":"atlas, box or {mode,padding,maxAngle,bake,texelsPerMetre}. Omit to preserve author UVs."},
         "triangles":{"type":"integer","minimum":1,"maximum":500000,"default":32000},

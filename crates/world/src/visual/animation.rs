@@ -182,6 +182,21 @@ impl Inertialize {
             prior: trim(prior, MAX_INERTIALIZE_CHAIN),
         })
     }
+    /// A quantity that belongs to the clips, eased from the cut to `target`
+    /// while the pose offset decays. Unknown clips count as the target.
+    pub(crate) fn carry(&self, target: f32, sample: &impl Fn(&CutSample) -> Option<f32>) -> f32 {
+        let total = self.from.iter().map(|s| s.weight).sum::<f32>();
+        let mean = |target| {
+            let sum = self.from.iter().map(|s| s.weight * sample(s).unwrap_or(target)).sum::<f32>();
+            if total > 0. { sum / total } else { target }
+        };
+        let mut from = mean(target);
+        if let Some(prior) = &self.prior {
+            from = prior.carry(from, sample);
+        }
+        let t = (self.elapsed / self.duration.max(1e-8)).clamp(0., 1.);
+        from + (target - from) * t * t * (3. - 2. * t)
+    }
     pub(crate) fn subframe_from(current: Option<&Self>, old: Option<&Self>, t: f32) -> Option<Box<Self>> {
         if t >= 1. {
             return current.cloned().map(Box::new);

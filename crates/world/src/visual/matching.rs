@@ -53,6 +53,7 @@ pub(super) struct IndexedClip {
     pub(super) looping: bool,
     stride: Vec2,
     yaw: f32,
+    follow_joint: Vec<f32>,
     samples: Vec<Descriptor>,
     curved: Option<Box<[Vec3]>>,
 }
@@ -151,6 +152,7 @@ impl IndexedClip {
             looping: t.looping,
             stride: full.xy() / seconds,
             yaw: full.z,
+            follow_joint: t.follow_joint.clone(),
             samples,
             curved,
         }
@@ -193,6 +195,9 @@ impl IndexedClip {
     }
     fn time(&self, index: usize) -> f32 {
         (index as f32 / (self.samples.len() - 1) as f32) * self.seconds
+    }
+    pub(super) fn follow_joint(&self, foot: usize) -> f32 {
+        self.follow_joint.get(foot).copied().unwrap_or(0.)
     }
     pub(super) fn sole(&self, foot: usize, seconds: f32) -> (Vec3, bool) {
         let end = self.samples.len() - 1;

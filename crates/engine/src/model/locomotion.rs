@@ -15,6 +15,7 @@ struct ClipProfile {
     yaw: Option<f32>,
     path: Option<Vec<[f32; 4]>>,
     contacts: BTreeMap<String, Vec<[f32; 2]>>,
+    follow_joint: BTreeMap<String, f32>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -433,6 +434,21 @@ fn contacts(
     Ok(mask)
 }
 
+/// Shares in feet order, or nothing if every contact keeps its `forward`.
+fn follow_joint(config: &ClipProfile, rig: &GaitRig) -> Result<Vec<f32>> {
+    ensure!(
+        config.follow_joint.iter().all(|(name, v)| {
+            (0.0..=1.).contains(v) && rig.feet.iter().any(|f| &f.node == name)
+        }),
+        "followJoint maps declared ankle or wrist node names to 0..1"
+    );
+    if config.follow_joint.values().all(|&v| v == 0.) {
+        return Ok(vec![]);
+    }
+    let share = |f: &Foot| config.follow_joint.get(&f.node).copied().unwrap_or(0.);
+    Ok(rig.feet.iter().map(share).collect())
+}
+
 impl Source {
     pub(super) fn index_motion(
         &self,
@@ -544,6 +560,7 @@ impl Source {
                     kind,
                     looping,
                     rig: landmarks.rig.clone(),
+                    follow_joint: follow_joint(&spec, &landmarks.rig)?,
                     samples,
                 });
                 origins.insert(c.name.clone(), stride.source);
@@ -666,6 +683,10 @@ mod tests {
         );
         spec.contacts.insert("typo".into(), vec![]);
         assert!(contacts(&profile, &spec, &db, &still, &samples, 1.).is_err());
+        for (node, share, expected) in [("ankle", 0.5, Some(vec![0.5])), ("ankle", 0., Some(vec![])), ("ankle", 1.5, None), ("typo", 1., None)] {
+            spec.follow_joint = BTreeMap::from([(node.into(), share)]);
+            assert_eq!(follow_joint(&spec, &db).ok(), expected);
+        }
     }
 
     #[test]

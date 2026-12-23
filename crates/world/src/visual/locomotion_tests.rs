@@ -55,6 +55,7 @@ fn clip(kind: Gait, phase: f32, path: [f32; 2]) -> MotionClip {
             kind,
             looping: kind.loops(),
             rig,
+            follow_joint: vec![],
             samples,
         }),
         ..Default::default()
@@ -230,6 +231,12 @@ fn strict_track_validation_and_opt_out() {
     assert!(validate_motion(&db).is_err());
     let a = db.get_mut("a").unwrap().locomotion.as_mut().unwrap();
     a.samples[3].contacts = 3;
+    assert!(serde_json::to_value(&*a).unwrap().get("followJoint").is_none());
+    for (shares, fine) in [(vec![1., 0.], true), (vec![1.], false), (vec![1., 1.1], false), (vec![], true)] {
+        db.get_mut("a").unwrap().locomotion.as_mut().unwrap().follow_joint = shares;
+        assert_eq!(validate_motion(&db).is_ok(), fine);
+    }
+    let a = db.get_mut("a").unwrap().locomotion.as_mut().unwrap();
     a.rig.feet.reverse();
     assert!(validate_motion(&db).is_err());
     for req in [
@@ -460,6 +467,41 @@ fn motion_matching_inertialize_cut_replaces_double_blend_and_replays() {
     run.restore(&saved).unwrap();
     run.advance(25).unwrap();
     assert_eq!(run.state.digest(), digest);
+
+    // A contact that follows the clip's joint takes the share of each clip
+    // with the pose, through a fade, a cut and the frames between ticks.
+    let mut follower = p.clone();
+    follower.assets.get_mut("rig").unwrap().settings["motion"]["walk"]["locomotion"]["followJoint"] = json!([1., 0.5]);
+    for mode in ["blend", "inertialize"] {
+        let src = src.replace("inertialize", mode).replace("grounded:false", "grounded:true");
+        let trace = |p: &mut crate::Project| {
+            p.scripts.insert(p.game.rules.clone(), src.clone());
+            let mut run = crate::Run::new(p, &crate::cook_rules(&src).unwrap(), 119, 0).unwrap();
+            (0..40).map(|_| {
+                run.advance(1).unwrap();
+                run.state.play.as_ref().unwrap().poses["actor"].animation.as_ref().unwrap().locomotion.clone().unwrap()
+            }).collect::<Vec<_>>()
+        };
+        let (rigid, followed) = (trace(&mut p), trace(&mut follower));
+        assert!(!serde_json::to_string(&rigid).unwrap().contains("followJoint"));
+        for (foot, full) in [("left", 1.), ("right", 0.5)] {
+            let share = |g: &Locomotion| g.feet.iter().find(|p| p.foot.node == foot).map(|p| p.follow_joint);
+            let seen = followed.iter().map(|g| share(g)).collect::<Vec<_>>();
+            assert!(seen[..9].iter().flatten().all(|&v| v == 0.) && seen[30..].iter().flatten().all(|&v| v == full), "{seen:?}");
+            assert!(seen.iter().flatten().any(|&v| v == full), "{mode} {foot} {seen:?}");
+            for (i, w) in seen.windows(2).enumerate() {
+                if let [Some(a), Some(b)] = w {
+                    assert!((b - a).abs() < 0.13, "{mode} {foot} {i}: {seen:?}");
+                    let mut half = followed[i + 1].clone();
+                    half.interpolate(&followed[i], 0.5);
+                    let same = |g: &Locomotion| g.feet.iter().find(|p| p.foot.node == foot).map(|p| p.since);
+                    if same(&followed[i]) == same(&followed[i + 1]) {
+                        assert!((share(&half).unwrap() - (a + b) / 2.).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
 
     // A sole that rises off its anchor keeps it under maxSlide. One that slides does not.
     for (limits, held) in [("maxPin:.022", [false, false]), ("maxPin:.22", [true, true]), ("maxPin:.22,maxSlide:.022", [true, false]), ("maxPin:.05,maxSlide:.22", [true, false])] {

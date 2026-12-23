@@ -44,7 +44,7 @@ def robot():
     legs("stop", .31, .14, math.pi)
     legs("left", .52, .18, math.pi)
     legs("right", .52, .18)
-    indexed = {"walk": dict(velocity=[0, 1.18]), "run": dict(velocity=[0, 3.03]),
+    indexed = {"walk": dict(velocity=[0, 1.18]), "run": dict(velocity=[0, 3.03], followJoint={"ankle.L": 1, "ankle.R": .5}),
                "idle": {}, "wave": dict(kind="action")}
     for name in ["start", "stop"]:
         indexed[name] = dict(kind=name, velocity=[0, 1.18])

@@ -76,6 +76,10 @@ pub struct GaitTrack {
     pub kind: Gait,
     pub looping: bool,
     pub rig: GaitRig,
+    /// How far each contact's elbow or knee follows this clip instead of the
+    /// rig's fixed `forward`, 0 to 1 in feet order. Empty when none does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub follow_joint: Vec<f32>,
     pub samples: Vec<GaitSample>,
 }
 pub(super) fn validate_tracks(tracks: &Motion) -> Result<()> {
@@ -97,6 +101,8 @@ pub(super) fn validate_tracks(tracks: &Motion) -> Result<()> {
             || rig.is_some_and(|old| r != old)
             || !(1..=4).contains(&r.feet.len())
             || points > 16
+            || !matches!(track.follow_joint.len(), l if l == 0 || l == r.feet.len())
+            || track.follow_joint.iter().any(|&v| !unit(v))
             || !valid_name(&r.pelvis)
             || r.features
                 .iter()

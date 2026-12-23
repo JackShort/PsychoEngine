@@ -20,6 +20,10 @@ pub struct Plant {
     pub anchor: [f32; 3],
     pub target: [f32; 3],
     pub bend: [f32; 3],
+    /// Share of the animated elbow or knee direction that replaces `bend`,
+    /// already mixed over the clips that are blending.
+    #[serde(default, skip_serializing_if = "crate::visual::zero")]
+    pub follow_joint: f32,
     /// Tick of the first contact, if the pin was renewed after it. The weight
     /// keeps rising from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +148,7 @@ impl Locomotion {
             p.bend = Vec3::from_array(xyz(old.bend, p.bend))
                 .normalize_or(Vec3::Z)
                 .to_array();
+            p.follow_joint = old.follow_joint + (p.follow_joint - old.follow_joint) * t;
             let support = Quat::from_array(old.rotation)
                 .slerp(Quat::from_array(p.rotation), t)
                 .normalize();
@@ -367,6 +372,16 @@ impl MotionIndex {
                     contact = was
                 }
             }
+            // The same weights as the pose, so no joint jumps with the clip.
+            let share = |name: &Option<String>| Some(self.clips.get(name.as_ref()?)?.follow_joint(i));
+            let mut follow_joint = clip.follow_joint(i);
+            if let Some(cut) = anim.inertialize.as_deref() {
+                follow_joint = cut.carry(follow_joint, &|s| share(&s.clip));
+            } else if let Some(t) = anim.transition.as_ref() {
+                let from = anim.history.carry(share(&t.clip).unwrap_or(follow_joint), |s| share(&s.clip.clip),
+                    |a, b, w| a + (b - a) * w);
+                follow_joint = from + (follow_joint - from) * t.weight();
+            }
             let sole = world.transform_point3(point);
             let surface = if contact && q.grounded {
                 cast(sole, q)?
@@ -446,12 +461,14 @@ impl MotionIndex {
                         .transform_vector3(foot.forward.into())
                         .normalize_or(Vec3::Z)
                         .to_array(),
+                    follow_joint,
                     landed: (landed != since).then_some(landed),
                     settle,
                 })
             } else if let Some(p) = old.filter(|p| p.weight > 0.001 && q.grounded) {
                 let mut p = p.clone();
                 p.contact = false;
+                p.follow_joint = follow_joint;
                 p.weight = (p.weight - 1. / 4.).clamp(0., q.plant);
                 if let Some(physics) = physics.filter(|_| p.support != crate::physics::GROUND_ID) {
                     let Some(body) = physics.pose(&p.support).filter(|b| b.enabled) else {

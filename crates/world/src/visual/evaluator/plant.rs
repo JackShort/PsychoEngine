@@ -32,6 +32,12 @@ pub struct ToeContact {
     pub angle: f32,
 }
 
+/// Distance of an elbow or knee from the line between the limb's ends, per
+/// length of its shorter bone. Below the first the limb counts as straight,
+/// from the second on its bend is fully trusted.
+const STRAIGHT: f32 = 0.05;
+const BENT: f32 = 0.2;
+
 fn sole(m: Mat4, p: &Plant) -> Vec3 {
     m.transform_point3(p.foot.sole.into())
 }
@@ -39,6 +45,7 @@ fn sole(m: Mat4, p: &Plant) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
     #[test]
     fn one_editable_toe_can_hold_pitch_without_dropping_twist() {
         let mut rig = Rig::default();
@@ -86,6 +93,80 @@ mod tests {
             assert!((pitch - (0.35 * (1. - weight)).sin()).abs() < 1e-5);
             assert_eq!(pose.world[0], Mat4::IDENTITY)
         }
+    }
+
+    /// Hip at 1 m, knee and ankle posed by hand, with the rig's knee along +Z.
+    fn planted(knee: Vec3, ankle: Vec3, target: Vec3, follow_joint: f32) -> Vec3 {
+        let mut rig = Rig::default();
+        for (name, parent) in [("hips", None), ("thigh", Some(0)), ("knee", Some(1)), ("ankle", Some(2))] {
+            rig.nodes.push(Node { name: name.into(), parent, ..Default::default() });
+        }
+        let mut pose = Pose::default();
+        rig.sample(&[], None, 0., false, &mut pose);
+        pose.local[1].translation = [0., 1., 0.];
+        pose.local[2].translation = knee.to_array();
+        pose.local[3].translation = (ankle - knee).to_array();
+        rig.compose(&mut pose, 0);
+        let p: Plant = serde_json::from_value(serde_json::json!({
+            "foot":{"node":"ankle","root":"thigh","joint":"knee","height":0.,
+                "up":[0,1,0],"sole":[0,0,0],"forward":[0,0,1]},
+            "support":"plane","contact":true,"since":11,"weight":1.0,"origin":[0,0,0],
+            "rotation":[0,0,0,1],"normal":[0,1,0],"anchor":[0,0,0],
+            "target":(target + Vec3::Y).to_array(),
+            "raw":[0,0,0],"local":[0,0,0],"rawDrift":0,"bend":[0,0,1],"followJoint":follow_joint
+        }))
+        .unwrap();
+        let gait = Locomotion { pelvis: "hips".into(), scale: 1., feet: vec![p], ..Default::default() };
+        let mut stats = PoseStats::default();
+        rig.plant(&mut pose, &gait, Mat4::IDENTITY, &mut stats);
+        assert_eq!((stats.plants, stats.unresolved), (1, 0));
+        pose.world[2].w_axis.truncate() - Vec3::Y
+    }
+
+    #[test]
+    fn a_followed_joint_keeps_the_clip_bend_and_never_flips() {
+        // A knee swung by `turn` from +Z, `out` from the line to the ankle.
+        let limb = |turn: f32, out: f32| {
+            let down = (0.25 - out * out).sqrt();
+            let side = quat(turn) * Vec3::Z * out;
+            (side - Vec3::Y * down, Vec3::NEG_Y * 2. * down)
+        };
+        fn quat(turn: f32) -> Quat {
+            inertialize::quat_axis_angle(Vec3::Y, turn)
+        }
+        // Off, the knee goes to the rig's side. On, it stays with the clip,
+        // also when the contact moves the ankle a little.
+        let (knee, ankle) = limb(0.8, 0.2);
+        let rigid = planted(knee, ankle, ankle, 0.);
+        assert!(rigid.distance(Vec3::new(0., knee.y, 0.2)) < 1e-4, "{rigid}");
+        assert!(planted(knee, ankle, ankle, 1.).distance(knee) < 1e-4);
+        assert!(planted(knee, ankle, ankle + Vec3::X * 0.004, 1.).distance(knee) < 0.008);
+        let half = planted(knee, ankle, ankle, 0.5);
+        assert!(half.distance(quat(0.4) * Vec3::Z * 0.2 + Vec3::Y * knee.y) < 1e-4, "{half}");
+        // All the way round, through opposite, and through a straight limb
+        // into the other side: the knee moves in proportion to the clip's.
+        let mut worst = 0f32;
+        for shift in [Vec3::ZERO, Vec3::new(0.05, 0.03, -0.04)] {
+            for share in [0.3, 0.5, 1.] {
+                let mut walk = |at: &dyn Fn(f32) -> (Vec3, Vec3)| {
+                    let mut last = None;
+                    for i in 0..=800 {
+                        let (knee, ankle) = at(i as f32 / 800.);
+                        let next = planted(knee, ankle, ankle + shift, share);
+                        if let Some((k, n)) = last.replace((knee, next)) {
+                            worst = worst.max(next.distance(n) / knee.distance(k));
+                        }
+                    }
+                };
+                for out in [0.02, 0.05, 0.1, 0.25] {
+                    walk(&|t| limb(TAU * (t - 0.5), out));
+                }
+                for turn in [0., 0.7, 1.5, 1.6, 2.4, 3.1] {
+                    walk(&|t| limb(turn, 0.3 * (t - 0.5)));
+                }
+            }
+        }
+        assert!(worst < 6., "{worst}");
     }
 }
 
@@ -174,6 +255,32 @@ impl Rig {
         drop
     }
 
+    /// World point the elbow or knee of a contact aims at when it follows the
+    /// clip. The bend of the animated limb swings along with its end onto the
+    /// contact. It gives way to the rig's direction where it means nothing,
+    /// on a nearly straight limb, and where the way to it is ambiguous, on a
+    /// limb bent against that direction. Both fade out, so nothing flips.
+    fn follow(&self, out: &Pose, p: &Plant, model: Mat4, inverse: Mat4) -> Option<Vec3> {
+        let point = |key: &str| Some(out.world[self.node_index(key)?].w_axis.truncate());
+        let (a, b, c) = (point(&p.foot.root)?, point(&p.foot.joint)?, point(&p.foot.node)?);
+        let from = (c - a).try_normalize()?;
+        let to = (inverse.transform_point3(p.target.into()) - a).try_normalize()?;
+        let across = |v: Vec3, axis: Vec3| v - axis * v.dot(axis);
+        let rig = across(inverse.transform_vector3(p.bend.into()), to).try_normalize()?;
+        let bent = across(b - a, from);
+        let clip = Quat::from_rotation_arc(from, to) * bent;
+        let angle = glam::Vec2::new(clip.dot(rig), clip.dot(to.cross(rig))).to_angle();
+        let ramp = |low: f32, high: f32, v: f32| {
+            let t = ((v - low) / (high - low)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let upper = a.distance(b);
+        let clear = ramp(STRAIGHT, BENT, bent.length() / upper.min(b.distance(c)).max(1e-7));
+        let near = 1. - ramp(PI / 2., PI, angle.abs());
+        let side = inertialize::quat_axis_angle(to, angle * p.follow_joint * clear * near) * rig;
+        Some(model.transform_point3(a + side * upper))
+    }
+
     pub(super) fn plant(
         &self,
         out: &mut Pose,
@@ -245,7 +352,10 @@ impl Rig {
                 continue;
             };
             let hip = model.transform_point3(out.world[i].w_axis.truncate());
-            let pole = hip + Vec3::from_array(p.bend) * gait.scale;
+            let mut pole = hip + Vec3::from_array(p.bend) * gait.scale;
+            if p.follow_joint > 0. {
+                pole = self.follow(out, p, model, inverse).unwrap_or(pole);
+            }
             let chain = Ik {
                 root: p.foot.root.clone(),
                 joint: p.foot.joint.clone(),
