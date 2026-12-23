@@ -1107,6 +1107,8 @@ impl Renderer {
                     false,
                     false,
                     false,
+                    &[],
+                    false,
                 );
             }
             let saved_visual_hide = self

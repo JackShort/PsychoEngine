@@ -236,6 +236,9 @@ impl Renderer {
         }
         self.native_plugins = level.native_plugins;
         self.program.sims = self.sim_programs();
+        if let Some(film) = &mut self.film {
+            film.plugins().leave();
+        }
         self.steady = level.steady;
         if self.program.rtt {
             // The program can have learned to read them since.

@@ -14,7 +14,7 @@ use crate::schema::{
     MaterialProps, SOLVER_FLIP2D, SOLVER_SHALLOW, solver_channels,
 };
 use crate::sim::FluidsState;
-use crate::solve::{Boundary, Diagnostics, Domain, FluidRegion, Ledger, Sensor, Source};
+use crate::solve::{Boundary, Diagnostics, Domain, FluidRegion, Ledger};
 use serde_json::{Map, Value, json};
 
 #[derive(Copy, Clone, Default)]
@@ -133,6 +133,13 @@ fn head_map(a: &Domain, state_tick: u32) -> Map<String, Value> {
     m
 }
 
+/// Sizes of `FluidsState`, `GpuDisplaySlot`, `Source`, `Solid` and `Sensor`. A test compares them.
+pub(crate) const STATE_BYTES: usize = 320;
+pub(crate) const SLOT_BYTES: usize = 24;
+pub(crate) const SOURCE_BYTES: usize = 176;
+pub(crate) const SOLID_BYTES: usize = 104;
+pub(crate) const SENSOR_BYTES: usize = 136;
+
 impl FluidsState {
     pub fn coarse_flow_bytes(&self) -> u32 {
         (self.gpu_flow.len().max(GPU_SLOTS) * self.gpu_flow_stride() as usize * 16) as u32
@@ -153,15 +160,22 @@ impl FluidsState {
         self.coarse_flow_bytes() + GPU_LIGHT_BYTES + self.detail_channel_bytes()
     }
 
+    /// A script may keep this number, and a replay must find the same one in a browser, where
+    /// pointers are half as long. So types with pointers count as on a 64-bit machine.
     pub fn estimated_state_bytes(&self) -> u32 {
-        let mut total = std::mem::size_of::<Self>();
+        let mut total = STATE_BYTES;
+        total += self.gpu_flow.iter().map(|s| SLOT_BYTES + s.rows.len() * 16).sum::<usize>();
+        total += self.gpu_slot_region_ids.len() * 4;
+        if let Some(p) = &self.gpu_detail {
+            total += self.detail_channel_bytes() as usize + p.region_ids.len() * 4;
+        }
         for r in &self.regions {
             total += r.cells.len() * std::mem::size_of::<crate::solve::Cell>();
             total += r.parcels.len() * std::mem::size_of::<crate::solve::Parcel>();
-            total += r.sources.len() * std::mem::size_of::<Source>();
-            total += r.colliders.len() * std::mem::size_of::<crate::solve::Solid>();
+            total += r.sources.len() * SOURCE_BYTES;
+            total += r.colliders.len() * SOLID_BYTES;
             total += r.fields.len() * std::mem::size_of::<crate::solve::Field>();
-            total += r.sensors.len() * std::mem::size_of::<Sensor>();
+            total += r.sensors.len() * SENSOR_BYTES;
         }
         total as u32
     }

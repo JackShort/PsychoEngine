@@ -248,20 +248,29 @@ async function irradiance(){
 // that lead there. Every draw then goes on from the tick before its own, so a
 // picture never depends on the frame before it or on a resumed worker.
 let run
+// The same for plugins that simulate on the GPU, such as fire and rough seas.
+// They step by the same rows, but a draw goes on from the last one.
+let past
 const paths=new Map()
+const onTheWay=camera=>({...camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})
 async function simulate(group,message,report){
   await seek(group[0])
-  run=undefined
-  if(!r.filmSimulates?.())return true
+  run=past=undefined
+  const simulates=r.filmSimulates?.(),keeps=!message.debug&&r.filmHistory?.(g)
+  // The worker sends no tick twice, so keep those that only a later pass needs.
+  let whole=true
   for(const {run,first,rows} of message.leads??[]){
     const path=paths.get(run.join())??[]
-    if(path.length<first-run[1])return false
+    if(path.length<first-run[1]){whole=false;continue}
     if(rows.length)path.splice(first-run[1],Infinity,...rows)
     paths.set(run.join(),path)
   }
   const lead=message.leads?.find(row=>row.shot===group[0].shot)??message.leads?.[0]
   // The caller sends them and asks again.
-  if(!lead)return false
+  if(!simulates&&!keeps)return true
+  if(!lead||!whole)return false
+  if(keeps)past={run:lead.run,report}
+  if(!simulates)return true
   const started=performance.now()
   const [shot,from]=run=lead.run
   const path=paths.get(run.join())
@@ -276,13 +285,29 @@ async function simulate(group,message,report){
       // out wrong there, so were the ticks before. Go on from what it held until then.
       await seek(row,tick===goal||(tick-from)%64===0)
       if(known&&!states)return simulate(group,message,report)
-      r.filmSimulationStep(g,JSON.stringify({...row.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,
-        rays:settings.rays,debug:0,audit:false,filmRun:run}),tick===goal)
+      r.filmSimulationStep(g,JSON.stringify({...onTheWay(row.camera),filmRun:run}),tick===goal)
       // Bound the backlog.
       if((++report.ticks&15)===0){await r.filmPixels(0,1);finished()}
     }
   report.seconds+=(performance.now()-started)/1000
   return true
+}
+// Bring the plugins to the tick before a draw, which steps the last one itself.
+// The first draw of an exposure never goes on from another exposure.
+async function follow(tick,afresh){
+  if(!past)return
+  const started=performance.now(),{run,report}=past,known=states
+  const path=paths.get(run.join())
+  for(let at=r.filmHistoryOpen(...run,tick,afresh)+1;at<tick;at++){
+    const row=path[at-run[1]]
+    if(row?.tick!==at)throw Error('no way through tick '+at)
+    // As in `simulate`.
+    await seek(row,at===tick-1||(at-run[1])%64===0)
+    if(known&&!states)return follow(tick,true)
+    r.filmHistoryStep(g,JSON.stringify({...onTheWay(row.camera),filmHistory:run}),at===tick-1)
+    if((++report.ticks&15)===0){await r.filmPixels(0,1);finished()}
+  }
+  report.seconds+=(performance.now()-started)/1000
 }
 
 // Decoding a page takes far longer than finding or uploading its tiles, so it
@@ -362,12 +387,13 @@ export async function plane(message){
   const partial=new Map()
   const draw=async(sample,reset,audit=false)=>{
     const {tick,camera}=sample
+    await follow(tick,reset)
     const changed=await seek(sample)
     if(levels){
       if(changed&&!reset)throw Error('replay level crossed without a camera cut')
       if(visits.at(-1)?.levelSince!==active.levelSince)visits.push({...active,tick})
     }
-    const options={...camera,filmRun:run,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
+    const options={...camera,filmRun:run,filmHistory:past?.run,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
     if(!r.draw(g,JSON.stringify(options)))throw Error('GPU sample lost at tick '+tick)
     draws++
   }
@@ -423,7 +449,7 @@ export async function plane(message){
     await send(bytes)
   }
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
-    ...(run?{simulation}:{}),
+    ...(run||past?{simulation}:{}),
     ...(virtualTiles.length?{virtualTiles}:{}),
     lighting:report.lighting,irradiance:{initial:firstLight,resolved:lastLight},
     ...(samples.at(-1).camera.filmLights?.length?{lastSampleLights:{
@@ -443,13 +469,14 @@ export async function interface_(message){
   await host.advance(sample.tick,tick=>reach(tick,undefined,false),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}
   if(!await simulate([sample],message,simulation))return {lead:true}
+  await follow(sample.tick,true)
   await seek(sample)
-  if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
+  if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,filmHistory:past?.run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
     throw Error('GPU sample lost at tick '+sample.tick)
   const pixels=await host.pixels(sample.camera.alpha??1)
   for(let row=0;row<height;row+=tileSize)
     await send(pixels.subarray(row*width*4,Math.min(row+tileSize,height)*width*4))
-  return {tick:sample.tick,...(run?{simulation}:{})}
+  return {tick:sample.tick,...(run||past?{simulation}:{})}
 }
 export {interface_ as interface}
 export async function mix(input){
@@ -467,7 +494,8 @@ export async function masks(message){
   const {camera:sample,tags}=message
   const {camera}=sample
   const {width,height,rays,tileSize}=settings
-  if(!await simulate([sample],message,{ticks:0,seconds:0}))return {lead:true}
+  // Water and fire have no object, so their history does not matter here.
+  if(!await simulate([sample],{...message,debug:4},{ticks:0,seconds:0}))return {lead:true}
   await loadTiles([sample])
   await seek(sample)
   let draws=0

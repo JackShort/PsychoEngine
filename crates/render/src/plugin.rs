@@ -280,6 +280,217 @@ pub struct RenderPassCtx<'a> {
     pub extent: [u32; 2],
 }
 
+/// A resource that carries a plugin's simulation from one tick to the next. Needs the usages
+/// `COPY_SRC` and `COPY_DST`. A texture has one mip level.
+pub enum History<'a> {
+    Buffer(&'a wgpu::Buffer),
+    Texture(&'a wgpu::Texture),
+}
+
+impl<'a> History<'a> {
+    fn bytes(&self) -> u64 {
+        match self {
+            Self::Buffer(b) => b.size(),
+            Self::Texture(t) => u64::from(Self::pitch(t)) * u64::from(t.height() * t.depth_or_array_layers()),
+        }
+    }
+
+    /// Bytes from one row to the next in a copy.
+    fn pitch(t: &wgpu::Texture) -> u32 {
+        let texel = t.format().block_copy_size(None).expect("history of one plane");
+        (t.width() * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+    }
+
+    fn in_copy<'b>(t: &wgpu::Texture, buffer: &'b wgpu::Buffer) -> wgpu::TexelCopyBufferInfo<'b> {
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(Self::pitch(t)),
+            rows_per_image: Some(t.height()),
+        };
+        wgpu::TexelCopyBufferInfo { buffer, layout }
+    }
+}
+
+/// Where a plugin goes on from in [`RenderPluginInstance::resume`].
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    pub tick: u32,
+    /// The [`FrameView::origin`] that the history was made with.
+    pub origin: Vec3,
+    /// What [`RenderPluginInstance::history_size`] was then.
+    pub size: [u32; 3],
+}
+
+/// A copy of a plugin's [`RenderPluginInstance::history`], with a buffer for each part, as one
+/// for all of them could be larger than the device allows. Its memory is free as soon as it is
+/// dropped, so submit the commands that read or write it first.
+#[derive(Default)]
+pub struct HeldHistory {
+    parts: Vec<wgpu::Buffer>,
+    pub size: [u32; 3],
+}
+
+impl HeldHistory {
+    pub fn copy(device: &wgpu::Device, commands: &mut wgpu::CommandEncoder, plugin: &dyn RenderPluginInstance) -> Self {
+        let parts = plugin.history().into_iter().map(|part| {
+            let held = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("held plugin history"),
+                size: part.bytes(),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            match part {
+                History::Buffer(b) => commands.copy_buffer_to_buffer(b, 0, &held, 0, b.size()),
+                History::Texture(t) => {
+                    commands.copy_texture_to_buffer(t.as_image_copy(), History::in_copy(t, &held), t.size())
+                }
+            }
+            held
+        });
+        Self { parts: parts.collect(), size: plugin.history_size() }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.parts.iter().map(|b| b.size() as usize).sum()
+    }
+
+    /// Put `held` back into `parts`. They are as new for none, or if they did not exist then.
+    pub fn restore(held: Option<&Self>, device: &wgpu::Device, commands: &mut wgpu::CommandEncoder, parts: &[History<'_>]) {
+        let held = held.map(|h| &h.parts).filter(|p| !p.is_empty());
+        // Only a render target can be cleared by itself.
+        let blank = held.is_none().then(|| {
+            let textures = parts.iter().filter(|p| matches!(p, History::Texture(_)));
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("blank plugin history"),
+                size: textures.map(History::bytes).max().unwrap_or(4),
+                usage: wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        for (i, part) in parts.iter().enumerate() {
+            let held = held.map(|h| &h[i]);
+            match part {
+                History::Buffer(b) => match held {
+                    Some(held) => commands.copy_buffer_to_buffer(held, 0, b, 0, b.size()),
+                    None => commands.clear_buffer(b, 0, None),
+                },
+                History::Texture(t) => {
+                    if let Some(from) = held.or(blank.as_ref()) {
+                        commands.copy_buffer_to_texture(History::in_copy(t, from), t.as_image_copy(), t.size());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeldHistory {
+    fn drop(&mut self) {
+        // A browser would free them whenever it next collects garbage.
+        for buffer in &self.parts {
+            buffer.destroy();
+        }
+    }
+}
+
+/// For the tests of a plugin that keeps a history. Steps `instance` through `states`, one a tick
+/// from `first` on, and panics unless it ends the same after going on from a held moment and
+/// after starting again from rest, each out of the state that it had come to by then.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn check_history(
+    instance: &mut dyn RenderPluginInstance,
+    gpu: &GpuCtx<'_>,
+    project: &world::Project,
+    first: u32,
+    states: &[Box<dyn PluginState>],
+) {
+    use wgpu::{BufferUsages as B, TextureFormat as F, TextureUsages as T};
+    let d = gpu.device;
+    let submit = |commands: wgpu::CommandEncoder| gpu.queue.submit([commands.finish()]);
+    let image = |format, usage| {
+        let size = wgpu::Extent3d { width: gpu.extent[0], height: gpu.extent[1], depth_or_array_layers: 1 };
+        let texture = d.create_texture(&wgpu::TextureDescriptor {
+            label: None, size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format, usage, view_formats: &[], texture_binding_view_dimension: None,
+        });
+        (texture.create_view(&Default::default()), texture)
+    };
+    let (color, depth) = (image(F::Rgba16Float, T::TEXTURE_BINDING), image(F::Depth32Float, T::TEXTURE_BINDING));
+    let sampler = d.create_sampler(&Default::default());
+    let buffer = d.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: B::UNIFORM, mapped_at_creation: false });
+    let layout = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let group = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
+    let ctx = RenderPassCtx {
+        device: d, queue: gpu.queue, frame_uniform: &buffer, frame_bind_group: &group,
+        hdr_color_view: &color.0, hdr_color_texture: &color.1, depth_view: &depth.0, depth_texture: &depth.1,
+        motion_view: &color.0, sampler_repeat: &sampler, sampler_clamp: &sampler, shadow_near_view: None,
+        shadow_far_view: None, shadow_filter_sampler: None, lights_buffer: None, light_clusters_buffer: None,
+        box_bvh_buffer: None, vertex_delta_buffer: None, extent: gpu.extent,
+    };
+    let step = |instance: &mut dyn RenderPluginInstance, i: usize| {
+        let tick = first + i as u32;
+        assert!(instance.keeps_history(Some(&*states[i])), "no history at tick {tick}");
+        let frame = FrameView {
+            tick, time_seconds: tick as f32 / world::HZ as f32, dt: 1. / world::HZ as f32,
+            eye: Vec3::new(3., 2., 8.), offline: true, project: Some(project), ..Default::default()
+        };
+        instance.prepare(gpu, Some(&*states[i]), &frame);
+        let mut commands = d.create_command_encoder(&Default::default());
+        instance.encode(RenderStage::PreCompute, &mut commands, &ctx);
+        submit(commands);
+    };
+    let resume = |instance: &mut dyn RenderPluginInstance, held: Option<(u32, &HeldHistory)>| {
+        instance.resume(gpu, held.map(|h| Kept { tick: h.0, origin: Vec3::ZERO, size: h.1.size }));
+        let mut commands = d.create_command_encoder(&Default::default());
+        HeldHistory::restore(held.map(|h| h.1), d, &mut commands, &instance.history());
+        submit(commands);
+    };
+    let hold = |instance: &dyn RenderPluginInstance| {
+        let mut commands = d.create_command_encoder(&Default::default());
+        let held = HeldHistory::copy(d, &mut commands, instance);
+        submit(commands);
+        held
+    };
+    let read = |held: &HeldHistory| {
+        let size = held.bytes() as u64;
+        let out = d.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: B::COPY_DST | B::MAP_READ, mapped_at_creation: false });
+        let mut commands = d.create_command_encoder(&Default::default());
+        let mut at = 0;
+        for part in &held.parts {
+            commands.copy_buffer_to_buffer(part, 0, &out, at, part.size());
+            at += part.size();
+        }
+        submit(commands);
+        out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        d.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        out.slice(..).get_mapped_range().unwrap().to_vec()
+    };
+    let middle = states.len() / 2;
+    resume(instance, None);
+    let mut between = None;
+    for i in 0..states.len() {
+        step(instance, i);
+        if i == middle {
+            between = Some(hold(instance));
+        }
+    }
+    let (between, whole) = (between.unwrap(), read(&hold(instance)));
+    assert!(whole != read(&between) && whole.iter().any(|&b| b != 0), "nothing happened");
+    let differ = |got: Vec<u8>| got.iter().zip(&whole).filter(|(a, b)| a != b).count();
+    resume(instance, Some((first + middle as u32, &between)));
+    assert_eq!(read(&hold(instance)), read(&between), "a held moment came back changed");
+    for i in middle + 1..states.len() {
+        step(instance, i);
+    }
+    assert_eq!(differ(read(&hold(instance))), 0, "bytes that depend on more than the history");
+    resume(instance, None);
+    for i in 0..states.len() {
+        step(instance, i);
+    }
+    assert_eq!(differ(read(&hold(instance))), 0, "bytes that depend on what came before rest");
+}
+
 /// Live per-renderer GPU instance of an active compiled render plugin.
 ///
 /// Uses [`wgpu::WasmNotSendSync`] so instances are `Send + Sync` on all native targets
@@ -302,6 +513,30 @@ pub trait RenderPluginInstance: wgpu::WasmNotSendSync {
         encoder: &mut wgpu::CommandEncoder,
         ctx: &RenderPassCtx<'_>,
     );
+
+    /// Whether the picture at this moment depends on what [`Self::encode`] simulated on the GPU at
+    /// earlier ticks. A film then takes the plugin from rest through the ticks before a frame.
+    /// There it calls [`Self::prepare`] once a tick and encodes [`RenderStage::PreCompute`] alone,
+    /// which must not read the frame's bind group.
+    fn keeps_history(&self, _sim: Option<&dyn PluginState>) -> bool {
+        false
+    }
+
+    /// Go on from the end of a tick, whose [`Self::history`] the renderer is about to put back, or
+    /// from rest. Allocates whatever a later [`Self::history`] names, in the size it had then.
+    fn resume(&mut self, _gpu: &GpuCtx<'_>, _from: Option<Kept>) {}
+
+    /// What decides the sizes of the [`Self::history`], if they can change. Zeros say that nothing
+    /// is allocated.
+    fn history_size(&self) -> [u32; 3] {
+        [0; 3]
+    }
+
+    /// Everything on the GPU that a step reads from the one before it, always in the same order,
+    /// or nothing while it is not allocated.
+    fn history(&self) -> Vec<History<'_>> {
+        vec![]
+    }
 
     /// Called whenever the renderer's internal render targets are resized or recreated.
     fn resize(&mut self, _gpu: &GpuCtx<'_>, _extent: [u32; 2]) {}

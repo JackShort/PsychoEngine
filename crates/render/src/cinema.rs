@@ -3,6 +3,7 @@
 //! lens, lighting and screen-space effects are evaluated on the entire image.
 use super::*;
 use crate::{gpu_sim, particles};
+use super::film_history::PluginLead;
 use std::sync::Arc;
 use wgpu::BufferUsages as B;
 
@@ -12,12 +13,13 @@ pub(super) struct Film {
     resolve: ComputePipeline,
     channels: [BindGroup; 3],
     lead: Lead,
+    plugins: PluginLead,
 }
 
 /// Names a stretch of ticks that the simulation of cloth, hair and particles goes through in
 /// order: any number for the shot, and the tick at which it starts from rest.
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-pub(super) struct Run(u32, u32);
+pub(super) struct Run(pub(super) u32, pub(super) u32);
 
 /// The simulation on its way to the exposures of a film. Every draw takes it from the tick
 /// before, so a picture does not depend on what was drawn last.
@@ -62,7 +64,11 @@ impl Film {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.sum.size() as usize + 16 + self.lead.held.iter().map(Moment::bytes).sum::<usize>()
+        self.sum.size() as usize + 16 + self.lead.held.iter().map(Moment::bytes).sum::<usize>() + self.plugins.bytes()
+    }
+
+    pub(super) fn plugins(&mut self) -> &mut PluginLead {
+        &mut self.plugins
     }
 }
 
@@ -130,7 +136,7 @@ impl Renderer {
         });
         let resolve = cs(d, &shader, "accumulate");
         let channels = channels(d, &self.targets, &resolve, &sum, &params);
-        self.film = Some(Film{ sum, params, resolve, channels, lead: Lead::default() });
+        self.film = Some(Film{ sum, params, resolve, channels, lead: Lead::default(), plugins: PluginLead::default() });
         Ok(())
     }
 

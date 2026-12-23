@@ -17,7 +17,7 @@ use crate::sim::{OceanState, SHORES};
 use crate::waves;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
-    FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
+    FrameView, GpuCtx, History, Kept, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
 };
 use serde_json::{Value, json};
 use std::f32::consts::TAU;
@@ -519,7 +519,9 @@ impl SpectralGpu {
         let spray_drops = d.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-ocean.spray_drops"),
             size: (spray_capacity as u64) * 64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let spray_stats = d.create_buffer(&wgpu::BufferDescriptor {
@@ -1394,7 +1396,9 @@ impl SpectralGpu {
         self.spray_drops = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pe-ocean.spray_drops"),
             size: (target as u64) * 64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         self.spray_capacity = target;
@@ -1639,7 +1643,6 @@ pub struct OceanRenderInstance {
     needs_reset_history: bool,
     needs_spectral_step: bool,
     last_tick: Option<u32>,
-    last_gpu_frame: Option<u32>,
     passes_encoded: u64,
 }
 
@@ -1767,7 +1770,6 @@ impl OceanRenderInstance {
             needs_reset_history: initial_spectral,
             needs_spectral_step: initial_spectral,
             last_tick: None,
-            last_gpu_frame: None,
             passes_encoded: 0,
         })
     }
@@ -1856,6 +1858,10 @@ impl OceanRenderInstance {
     }
 }
 
+fn ocean(sim: Option<&dyn PluginState>) -> Option<&OceanState> {
+    sim.and_then(|s| s.as_any().downcast_ref())
+}
+
 impl RenderPluginInstance for OceanRenderInstance {
     fn id(&self) -> PluginId {
         "ocean"
@@ -1872,7 +1878,7 @@ impl RenderPluginInstance for OceanRenderInstance {
             self.legacy_water = proj.game.terrain().water != Water::Dry;
         }
 
-        let ocean = sim.and_then(|s| s.as_any().downcast_ref::<OceanState>());
+        let ocean = ocean(sim);
 
         // 1. Bounded hydrology record upload (dynamically sized storage buffer).
         if let Some(o) = ocean {
@@ -1920,6 +1926,12 @@ impl RenderPluginInstance for OceanRenderInstance {
             self.needs_froth = false;
             self.needs_reset_history = false;
             self.needs_spectral_step = false;
+            // A cut that comes before the sea does still separates it from what came earlier.
+            if frame.reset
+                && let Some(sp) = &mut self.spectral
+            {
+                sp.history_ready = false;
+            }
             return;
         }
         let o = ocean.unwrap();
@@ -1953,7 +1965,6 @@ impl RenderPluginInstance for OceanRenderInstance {
         );
 
         let tick = o.tick;
-        let same_gpu_frame = self.last_gpu_frame == Some(frame.gpu_frame);
         let rewind = self.last_tick.is_some_and(|prev| tick < prev);
         // The coast's grids lie the same in the world when the origin moves.
         let [x, _, z] = o.frame;
@@ -1976,10 +1987,7 @@ impl RenderPluginInstance for OceanRenderInstance {
             1
         };
 
-        if !same_gpu_frame || reset {
-            self.last_tick = Some(tick);
-            self.last_gpu_frame = Some(frame.gpu_frame);
-        }
+        self.last_tick = Some(tick);
 
         let holes = o.terrain_snapshot.has_holes();
         let moved = [0, 1, 2].map(|i| o.frame[i] - sp.stepped.1[i]);
@@ -2023,6 +2031,40 @@ impl RenderPluginInstance for OceanRenderInstance {
         self.needs_froth = !sp.froth_ready || reset;
         self.needs_reset_history = reset;
         self.needs_spectral_step = reset || delta_ticks > 0 || !sp.stepped_once;
+    }
+
+    fn keeps_history(&self, sim: Option<&dyn PluginState>) -> bool {
+        ocean(sim).is_some_and(|o| o.spectral_active)
+    }
+
+    fn resume(&mut self, gpu: &GpuCtx<'_>, from: Option<Kept>) {
+        let has = self.history_size()[0];
+        let spray = [from.map_or(0, |k| k.size[0]), has, DEFAULT_SPRAY_CAPACITY].into_iter().find(|&n| n > 0).unwrap();
+        let sp = self.spectral.get_or_insert_with(|| {
+            SpectralGpu::new(gpu, &self.repeat_sampler, &self.clamp_sampler, &self.scene_copy_view, spray)
+        });
+        sp.ensure_spray_capacity(gpu.device, spray, &self.repeat_sampler, &self.clamp_sampler);
+        sp.history_ready = from.is_some();
+        self.last_tick = from.map(|k| k.tick);
+    }
+
+    fn history_size(&self) -> [u32; 3] {
+        [self.spectral.as_ref().map_or(0, |sp| sp.spray_capacity), 0, 0]
+    }
+
+    fn history(&self) -> Vec<History<'_>> {
+        use History::{Buffer, Texture};
+        // Foam, wet sand, wakes, swash and spray. A step writes the rest before it reads it.
+        self.spectral.as_ref().map_or_else(Vec::new, |sp| {
+            vec![
+                Texture(&sp.coast),
+                Texture(&sp.wake),
+                Texture(&sp.coast_wave_b),
+                Texture(&sp.coast_surf_a),
+                Buffer(&sp.spray_drops),
+                Buffer(&sp.spray_stats),
+            ]
+        })
     }
 
     fn encode(

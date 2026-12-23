@@ -6,6 +6,8 @@ use wasm_bindgen::prelude::*;
 use serde::Deserialize;
 #[path="cinema.rs"]
 mod cinema;
+#[path="film_history.rs"]
+mod film_history;
 #[path="survey.rs"]mod survey;
 #[path="display_samples.rs"]mod display_samples;
 #[path="presentation.rs"]mod presentation;
@@ -77,6 +79,8 @@ struct Camera{
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
     /// Offline only: the run of `filmSimulationStep` calls whose cloth, hair and particles this shows.
     film_run:Option<cinema::Run>,
+    /// Offline only: the run of `filmHistoryStep` calls whose plugins this shows.
+    film_history:Option<cinema::Run>,
     #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
     views:Vec<Lens>,
@@ -91,7 +95,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,film_history:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -2139,6 +2143,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let view=View{eye,clip,px,compact:self.compact};
       let sights=self.sights(view,&lenses,&rtt_views);
       self.admit_needs()?;
+      if self.film.as_mut().is_some_and(|film|film.plugins().advancing()){return self.advance_history(game,&f,&camera,alpha).map(|_|true)}
       let run=camera.film_run.filter(|_|offline);
       let motion=match run{Some(run)=>Some(self.film_motion(game,run)?),None=>None};
       let advance=motion.as_ref().is_some_and(|m|m.advance);
@@ -2390,7 +2395,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
       *self.frame=f;
       self.bend_keys=bend_keys;
-      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,sim_reset,offline);
+      let kept=self.film_history_draw(game,camera.film_history)?;
+      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,sim_reset,offline,&kept);
       self.prepare_cells(game,alpha);
       self.admit_ground()?;
       self.grade=grade;self.optics=lens;self.quality=quality;
@@ -2430,7 +2436,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
          if !self.native_plugins.is_empty(){
-             self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,false,offline);
+             self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,false,offline,&kept);
          }
          commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame display")});
       }
@@ -3093,16 +3099,18 @@ impl Renderer{
         }
   }
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool){
+  pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool,kept:&[bool]){
         let extent=[self.targets.color.width,self.targets.color.height];
         let frame=*self.frame;
-        self.prepare_native_plugins_for_frame(game,&frame,extent,time_seconds,dt,tick,alpha,reset,camera_cut,restart,offline);
+        self.prepare_native_plugins_for_frame(game,&frame,extent,time_seconds,dt,tick,alpha,reset,camera_cut,restart,offline,kept,false);
   }
+  /// Plugins marked in `kept` go on from their history, which a film has put in place, even if the
+  /// draw starts afresh. With `alone`, no others are prepared.
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn prepare_native_plugins_for_frame(&mut self,game:&Game,frame:&Frame,extent:[u32;2],time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool){
+  pub(super) fn prepare_native_plugins_for_frame(&mut self,game:&Game,frame:&Frame,extent:[u32;2],time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool,kept:&[bool],alone:bool){
         if self.native_plugins.is_empty(){return}
         let gpu=crate::plugin::GpuCtx{device:&self.device,queue:&self.queue,hdr_format:HDR,depth_format:DEPTH,extent,frame_bind_group_layout:&self.program.plugin_frame_layout};
-        let frame_view=crate::plugin::FrameView{
+        let mut frame_view=crate::plugin::FrameView{
             clip:frame.clip,
             previous_clip:frame.previous,
             inverse_clip:frame.inv_clip,
@@ -3125,7 +3133,10 @@ impl Renderer{
             origin:frame.origin.truncate(),
             project:Some(&game.project),
         };
-        for plugin in &mut self.native_plugins{
+        for (i,plugin) in self.native_plugins.iter_mut().enumerate(){
+            let keeps=kept.get(i)==Some(&true);
+            if alone&&!keeps{continue}
+            (frame_view.reset,frame_view.restart)=(reset&&!keeps,restart&&!keeps);
             let sim=game.run.plugin_state(plugin.id());
             plugin.prepare(&gpu,sim,&frame_view);
         }
@@ -3787,7 +3798,26 @@ fn encode_native_plugins(
     motion:&Image,
     color:&Image,
     frame_bind_group:&BindGroup,
+    journal:Option<&mut Journal>,
+){
+    encode_kept_plugins(plugins,stage,e,device,queue,p,r,depth,motion,color,frame_bind_group,journal,None);
+}
+/// Encode the plugins marked in `kept`, or all of them.
+#[allow(clippy::too_many_arguments)]
+fn encode_kept_plugins(
+    plugins:&mut [Box<dyn crate::plugin::RenderPluginInstance>],
+    stage:crate::plugin::RenderStage,
+    e:&mut w::CommandEncoder,
+    device:&Device,
+    queue:&Queue,
+    p:&Programs,
+    r:&Persistent,
+    depth:&Image,
+    motion:&Image,
+    color:&Image,
+    frame_bind_group:&BindGroup,
     mut journal:Option<&mut Journal>,
+    kept:Option<&[bool]>,
 ){
     if plugins.is_empty(){return}
     let ctx=crate::plugin::RenderPassCtx{
@@ -3812,7 +3842,7 @@ fn encode_native_plugins(
         extent:[color.width,color.height],
     };
     for (idx,plugin) in plugins.iter_mut().enumerate(){
-        if plugin.stages().contains(&stage){
+        if plugin.stages().contains(&stage)&&kept.is_none_or(|k|k.get(idx)==Some(&true)){
             if let Some(j)=journal.as_deref_mut(){
                 j.add(Pass::NativePlugin(idx,stage));
             }

@@ -24,7 +24,7 @@ use crate::schema::{
 use crate::sim::FluidsState;
 use bytemuck::{Pod, Zeroable};
 use render::plugin::{
-    FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
+    FrameView, GpuCtx, History, Kept, RenderPassCtx, RenderPlugin, RenderPluginInstance, RenderStage,
 };
 use serde_json::{Value, json};
 use std::mem::size_of;
@@ -559,7 +559,10 @@ fn create_rw_tex(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
     });
@@ -1294,22 +1297,22 @@ struct DetailGpu {
     _cells: wgpu::Buffer,
     bodies: wgpu::Buffer,
     _fine: wgpu::Buffer,
-    _press: wgpu::Buffer,
+    press: wgpu::Buffer,
     _rhs: wgpu::Buffer,
     _mask: wgpu::Buffer,
     bricks_buf: wgpu::Buffer,
 
-    _va: wgpu::Texture,
+    va: wgpu::Texture,
     va_view: wgpu::TextureView,
     _vb: wgpu::Texture,
     vb_view: wgpu::TextureView,
     _vc: wgpu::Texture,
-    _sa: wgpu::Texture,
+    sa: wgpu::Texture,
     sa_view: wgpu::TextureView,
     _sb: wgpu::Texture,
     sb_view: wgpu::TextureView,
     _sc: wgpu::Texture,
-    _sheet: wgpu::Texture,
+    sheet: wgpu::Texture,
     sheet_view: wgpu::TextureView,
     _draft: wgpu::Texture,
     _glow: wgpu::Texture,
@@ -1404,17 +1407,18 @@ impl DetailGpu {
             u64::from(slots) * (detail::GRID * detail::GRID * 4) as u64,
             wgpu::BufferUsages::COPY_DST,
         );
+        let kept = wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let ctl = create_storage_buf(
             d,
             "pe-fluids.detail.ctl",
             u64::from(slots) * 96 * 16,
-            wgpu::BufferUsages::empty(),
+            kept,
         );
         let tally = create_storage_buf(
             d,
             "pe-fluids.detail.tally",
             u64::from(slots) * 32 * 4,
-            wgpu::BufferUsages::empty(),
+            kept,
         );
         let cells = create_storage_buf(
             d,
@@ -1426,7 +1430,7 @@ impl DetailGpu {
             d,
             "pe-fluids.detail.bodies",
             u64::from(particle_count) * 32,
-            wgpu::BufferUsages::empty(),
+            kept,
         );
         let fine = create_storage_buf(
             d,
@@ -1438,7 +1442,7 @@ impl DetailGpu {
             d,
             "pe-fluids.detail.press",
             pool_cells * 4,
-            wgpu::BufferUsages::empty(),
+            kept,
         );
         let rhs = create_storage_buf(
             d,
@@ -1456,7 +1460,7 @@ impl DetailGpu {
             d,
             "pe-fluids.detail.bricks",
             u64::from(brick_count) * 4 * 16,
-            wgpu::BufferUsages::empty(),
+            kept,
         );
 
         let (va, va_view) = create_rw_tex(d, "pe-fluids.detail.va", 512, atlas_h);
@@ -2153,21 +2157,21 @@ impl DetailGpu {
             _cells: cells,
             bodies,
             _fine: fine,
-            _press: press,
+            press,
             _rhs: rhs,
             _mask: mask,
             bricks_buf: bricks,
-            _va: va,
+            va,
             va_view,
             _vb: vb,
             vb_view,
             _vc: vc,
-            _sa: sa,
+            sa,
             sa_view,
             _sb: sb,
             sb_view,
             _sc: sc,
-            _sheet: sheet,
+            sheet,
             sheet_view,
             _draft: draft,
             _glow: glow,
@@ -2568,6 +2572,10 @@ impl FluidsRenderInstance {
     }
 }
 
+fn fluids(sim: Option<&dyn PluginState>) -> Option<&FluidsState> {
+    sim.and_then(|s| s.as_any().downcast_ref())
+}
+
 impl RenderPluginInstance for FluidsRenderInstance {
     fn id(&self) -> PluginId {
         "fluids"
@@ -2580,7 +2588,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
     fn prepare(&mut self, gpu: &GpuCtx<'_>, sim: Option<&dyn PluginState>, frame: &FrameView<'_>) {
         self.compact_profile = frame.compact_profile;
 
-        let Some(state) = sim.and_then(|s| s.as_any().downcast_ref::<FluidsState>()) else {
+        let Some(state) = fluids(sim) else {
             self.has_coarse_visible = false;
             self.has_detail_active = false;
             self.should_step_sim = false;
@@ -2727,6 +2735,10 @@ impl RenderPluginInstance for FluidsRenderInstance {
         // same tick keep the detailed field untouched, matching DETAIL.md).
         self.should_step_sim = self.last_tick.is_none() || gap > 0 || reset_flag;
         self.last_tick = Some(tick);
+        // A cut that comes before the detail does still separates it from what came earlier.
+        if frame.reset && !self.has_detail_active {
+            self.last_tick = None;
+        }
 
         let flags = u32::from(reset_flag) | if frame.compact_profile { 4u32 } else { 0u32 };
         let ids = [tick, gap.max(1), self.coarse.slots, flags];
@@ -2739,6 +2751,43 @@ impl RenderPluginInstance for FluidsRenderInstance {
             0,
         ];
         self.upload_uniforms(gpu.queue, ids, sun, extra);
+    }
+
+    fn keeps_history(&self, sim: Option<&dyn PluginState>) -> bool {
+        fluids(sim).is_some_and(|s| s.has_detail_active)
+    }
+
+    fn resume(&mut self, gpu: &GpuCtx<'_>, from: Option<Kept>) {
+        let has = self.history_size();
+        let size = from.map(|k| k.size).filter(|s| s[0] > 0).unwrap_or(has);
+        if self.detail.is_none() || size != has {
+            let rest = [GPU_SLOTS as u32, DEFAULT_DETAIL_BRICKS, DEFAULT_DETAIL_PARTICLES];
+            let [slots, bricks, particles] = if size[0] > 0 { size } else { rest };
+            self.detail = Some(DetailGpu::new(gpu, &self.coarse, &self.scene_copy_view, slots, bricks, particles));
+            self.last_ground_gen = 0;
+        }
+        self.last_tick = from.map(|k| k.tick);
+    }
+
+    fn history_size(&self) -> [u32; 3] {
+        self.detail.as_ref().map_or([0; 3], |d| [d.slots, d.bricks, d.particles])
+    }
+
+    fn history(&self) -> Vec<History<'_>> {
+        use History::{Buffer, Texture};
+        // The rest is written before it is read, or left at zero by the step itself.
+        self.detail.as_ref().map_or_else(Vec::new, |d| {
+            vec![
+                Buffer(&d.ctl),
+                Buffer(&d.tally),
+                Buffer(&d.bodies),
+                Buffer(&d.bricks_buf),
+                Buffer(&d.press),
+                Texture(&d.va),
+                Texture(&d.sa),
+                Texture(&d.sheet),
+            ]
+        })
     }
 
     fn encode(

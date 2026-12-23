@@ -1,7 +1,8 @@
-//! Cloth, hair, ribbons and droplets depend on where they have been, so a
-//! frame needs the ticks before it. This names those ticks from the shot and
-//! the frame alone. A frame rendered by itself, after a resume or within the
-//! whole film gets the same ones.
+//! Cloth, hair, ribbons and droplets depend on where they have been, and so do
+//! plugins that simulate on the GPU, such as fire and rough seas. A frame needs
+//! the ticks before it. This names those ticks from the shot and the frame
+//! alone. A frame rendered by itself, after a resume or within the whole film
+//! gets the same ones.
 use super::*;
 use clock::Director;
 use timeline::Shot;

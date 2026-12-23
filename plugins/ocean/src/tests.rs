@@ -1509,6 +1509,32 @@ fn wgpu_all_pipelines_and_bind_groups_validate_and_lazy_spectral_allocation_work
         err.is_none(),
         "pe-ocean wgpu pipeline/bind-group validation failed: {err:?}"
     );
+
+    // 3. A film can put foam, swash and spray back to where they were, or start them again.
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let cfg = OceanConfig {
+        spectral: Some(SpectralConfig { wind: [-22.0, 4.0], ..Default::default() }),
+        ..Default::default()
+    };
+    let shallows = Terrain { form: Landform::Flat, elevation: -1.2, ..void_terrain() };
+    let proj = make_project_with(shallows, Some(cfg.clone()), 0.0);
+    let mut state = OceanState::from_project(&proj, cfg, 7, None).unwrap();
+    let states: Vec<Box<dyn PluginState>> = (30..90)
+        .map(|tick| {
+            state.tick = tick;
+            state.rebuild_derived(None);
+            Box::new(state.clone()) as _
+        })
+        .collect();
+    let mut sea = OceanPlugin.create(&gpu, &proj).unwrap();
+    render::plugin::check_history(sea.as_mut(), &gpu, &proj, 30, &states);
+    // The moment may be from a time with fewer drops.
+    let few = render::plugin::Kept { tick: 29, origin: glam::Vec3::ZERO, size: [4_096, 0, 0] };
+    sea.resume(&gpu, Some(few));
+    assert_eq!(sea.history_size(), few.size);
+    render::plugin::check_history(sea.as_mut(), &gpu, &proj, 30, &states);
+    let err = wait(scope.pop());
+    assert!(err.is_none(), "history validation error: {err:?}");
 }
 
 /// Leaves a test out for want of a graphics card. The test runner hides what a passing test prints, so

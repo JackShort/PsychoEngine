@@ -569,6 +569,16 @@ fn all_nine_presets_parse_validate_and_step() {
 
 #[test]
 fn full_psychoscript_command_and_query_parity() {
+    // `profile` reports the same bytes in a browser, so these are numbers and not `size_of`.
+    #[cfg(target_pointer_width = "64")]
+    {
+        use crate::{observe::*, solve::*};
+        use std::mem::size_of;
+        assert_eq!(
+            [STATE_BYTES, SLOT_BYTES, SOURCE_BYTES, SOLID_BYTES, SENSOR_BYTES],
+            [size_of::<FluidsState>(), size_of::<GpuDisplaySlot>(), size_of::<Source>(), size_of::<Solid>(), size_of::<Sensor>()],
+        );
+    }
     let proj = empty_project();
     let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 7).unwrap();
 
@@ -1111,6 +1121,30 @@ mod render_tests {
 
         let err2 = wait(scope2.pop());
         assert!(err2.is_none(), "DetailGpu wgpu validation error: {err2:?}");
+
+        // 6. A film can put a fire or a burst of water back to where it was, or start it again.
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        for preset in [include_str!("data/presets/campfire.json"), include_str!("data/presets/burst.json")] {
+            let mut project = empty_project();
+            project.game.plugin_configs.insert("fluids".into(), serde_json::from_str(preset).unwrap());
+            let cfg = FluidsConfig::from_project(&project).unwrap().unwrap();
+            let mut state = FluidsState::from_project(&project, cfg, 41).unwrap();
+            step_state(&mut state, &project, 30);
+            let first = state.tick + 1;
+            let states: Vec<Box<dyn PluginState>> = (0..40)
+                .map(|_| {
+                    step_state(&mut state, &project, 1);
+                    Box::new(state.clone()) as _
+                })
+                .collect();
+            // The moment may be from a time with more detail.
+            let more = render::plugin::Kept { tick: first, origin: glam::Vec3::ZERO, size: [5, 1_024, 262_144] };
+            coarse_inst.resume(&gpu, Some(more));
+            assert_eq!(coarse_inst.history_size(), more.size);
+            render::plugin::check_history(&mut coarse_inst, &gpu, &project, first, &states);
+        }
+        let err = wait(scope.pop());
+        assert!(err.is_none(), "history validation error: {err:?}");
     }
 }
 
