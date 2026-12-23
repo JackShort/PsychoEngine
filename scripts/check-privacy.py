@@ -1,6 +1,5 @@
 """Reject private documents in a staged tree or in every ancestor of a tip."""
 import argparse
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -71,25 +70,6 @@ def check(items):
         raise ValueError("Git object reader failed")
     return len(refs)
 
-def plugin_sources(root):
-    # Include ignored and untracked allowlisted files without scanning
-    # build directories, editable source projects or the entire checkout.
-    root = root.absolute()
-    if root.is_symlink():
-        raise ValueError("invalid plugin root")
-    for package in sorted(root.iterdir()):
-        if package.is_symlink():
-            raise ValueError("linked plugin source folder")
-        manifest = package / "plugin.json"
-        if not package.is_dir() or not manifest.exists():
-            continue
-        doc = json.loads(privacy.payload("plugin.json",manifest))
-        for name in doc["files"]:
-            path = package / name
-            if Path(name).is_absolute() or ".." in Path(name).parts or path.resolve()!=path:
-                raise ValueError("invalid plugin source")
-            privacy.payload(name,path)
-
 def artifacts(root):
     if not root.is_dir() or root.is_symlink():
         raise ValueError("invalid artifact directory")
@@ -105,12 +85,9 @@ def main():
     exclusive.add_argument("--staged",action="store_true")
     exclusive.add_argument("--push",action="store_true",help="read Git pre-push rows on stdin")
     exclusive.add_argument("--all",action="store_true")
-    exclusive.add_argument("--plugins",action="store_true",help="check each plugin's declared package inputs")
     exclusive.add_argument("--artifacts",type=Path,help="check all files in a generated staging directory")
     cli.add_argument("tip",nargs="?")
     args=cli.parse_args()
-    if args.plugins:
-        return plugin_sources(ROOT/"plugins")
     if args.artifacts:
         return artifacts(args.artifacts)
     if args.push:

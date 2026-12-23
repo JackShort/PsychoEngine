@@ -128,6 +128,12 @@ impl Service{
                 let ctx=crate::plugin::AuthorCtx::new(self,Some((&db,&s)));
                 return (def.handler)(&ctx,&a)
             }
+            // These work alone, and read the project's own files when the caller names its session.
+            if let Some(sid)=a.opt("session").filter(|_|cmd.session_optional()){
+                let (db,s)=self.connect(sid)?;
+                s.require("read")?;
+                return (def.handler)(&crate::plugin::AuthorCtx::new(self,Some((&db,&s))),&a)
+            }
             let ctx=crate::plugin::AuthorCtx::new(self,None);
             return (def.handler)(&ctx,&a)
         }

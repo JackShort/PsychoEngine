@@ -50,15 +50,15 @@ Use `pe guide gameplay` to add mechanics, `pe guide materials` for custom progra
 
 | Goal | Existing operations / guides |
 | --- | --- |
-| Undo or roll back | `tx.stage`/`tx.commit`, `revision.revert`, `scene.undo()`, `models.swap`/`plugin.swap` rollback receipts, `run.snapshot`/`run.seek` |
-| Live edit / hot reload | `runtime.preflight`/`runtime.apply` (unified multi-resource swap with reverse rollback), `models.swap`, `plugin.swap`, `ui.reload`, `run.reload`, `run.intervene` (see `guide models`, `guide plugins`, `docs/live.md`) |
+| Undo or roll back | `tx.stage`/`tx.commit`, `revision.revert`, `scene.undo()`, `models.swap` rollback receipts, `run.snapshot`/`run.seek` |
+| Live edit / hot reload | `runtime.preflight`/`runtime.apply` (unified multi-resource swap with reverse rollback), `models.swap`, `ui.reload`, `run.reload`, `run.intervene` (see `guide models`, `docs/live.md`) |
 | Runtime controls & GPU data | `game.play` `params`/`controls`/`uiEvents`, GPU channels (`docs/extension-gpu.md`), `soundParameter` |
 | Sequences & offline film | `sequence.create`/`patch`/`sample`, `film.preview`/`plan`/`render`/`diff` (`guide cinema`, `guide directing`) |
 | Visual & look-dev diagnostics | `view.diagnose`, `view.buffer`, `view.compare` (incl. external `reference` PNG), `view.sheet`, `grade.inspect`, `sky.inspect`, `runtime.capture` `hdrPoints` (see `guide diagnostics` / [diagnostics](references/diagnostics.md)) |
 | Video & audio clip capture | `render.capture` (`frames` or `duration`, `fps`, `audio: true`, `format: "mp4" \| "webm"`, optional `pass`), `runtime.capture` / `render.capture({source:"live"})` live video+audio clips, `film.direct` (see [preview](references/preview.md)) |
 | Custom materials, WPO, instances & baking | `material.validate`, `material.set`, `material.instance`, `material.function`, `material.presets`, `material.bake`, `material.inspect`, `material.remove` (`pe guide materials`, `docs/custom-materials.md`) |
 | Blender / glTF / FBX models | `asset.import` (`lightmap: true` for UV2 lightmaps; optional `tools/blender/bake_lightmap_glb.py` helper), `models.prepare`, `models.replace`, `models.swap` (`guide models`, `docs/blender-lightmaps.md`) |
-| First-party packages & native tools | `pe registry add --official --online --key official-1`, `pe plugin search <term>`, `pe plugin inspect`, `guide packages`, `guide native` (operator-approved CPU extensions) |
+| First-party plugins | `<plugin>.describe` and `<plugin>.configure` for `atmosphere`, `audio`, `cloth`, `crowds`, `destruction`, `fluids`, `vegetation`, `vehicles` and `vfx`, `water.configure` for the ocean, `animation.configure` for characters. In the game script use `f.plugin("vfx").methods`. Each `plugins/*/README.md` has examples |
 | Source checkout freshness | Check `checkout.binaryStale` / `checkout.playerStale` in `./pe doctor`; rebuild with `./scripts/build.sh` if stale |
 
 ## Iterate visually
@@ -86,7 +86,7 @@ Use `const {film}=studio()` for offline stills, previews and verified movies. St
 
 - Use `await call("scene.query",{limit:8})` for reads. Stage uncertain changes with scene.plan. Each committed edit advances the revision. On a conflict reattach, inspect the head and reapply intentionally with a new key.
 - Read `guide gameplay` and `sdk.types`. Gameplay is a separate fixed-step module installed with script.set. Return a step function and use the simulation tick and seeded input. The authoring host is unavailable inside gameplay.
-- Use `guide geometry`, `guide water`, `guide lighting` and `guide models` when building a scene. For local models inspect asset.import. Cluster hierarchies are off unless a model's settings ask with `clustered:true`. Ask for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera, and leave small or distant props, light scenes and download-limited games conventional. `renderer.report().geometry.visuals.clusterAdvice` says per model whether clusters would likely pay; the numbers come from one Mac. Check provenance and permissions before acquiring assets. Use `guide fab` for Fab. Search and inspect plugin packages before installing.
+- Use `guide geometry`, `guide water`, `guide lighting` and `guide models` when building a scene. For local models inspect asset.import. Cluster hierarchies are off unless a model's settings ask with `clustered:true`. Ask for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera, and leave small or distant props, light scenes and download-limited games conventional. `renderer.report().geometry.visuals.clusterAdvice` says per model whether clusters would likely pay; the numbers come from one Mac. Check provenance and permissions before acquiring assets. Use `guide fab` for Fab..
 - Check a run with play.inspect, physics.query or view.diagnose. Use runtime.attach with read access to inspect an existing instance. Use a recording to reproduce time-dependent problems. Use `guide cinema` for timelines and final delivery.
 - Keep the chosen revision and evidence IDs. Review branch.merge and workspace.sync before updating shared files. workspace.compact shrinks the journal of a large project that an older engine saved, and older engines can't open it afterwards. Use render.close to release a warm preview. Close only your own session after jobs finish.
 

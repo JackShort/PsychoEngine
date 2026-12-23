@@ -6,13 +6,11 @@ type Quat = [number,number,number,number]
 type Data = Record<string,unknown>
 interface Handle { world:string, id:string, generation:number }
 type Target = string | Handle
-/** Available when play.sdk and simulation-v2 methods or components are installed.
- * plugin.inspect with sdk "typescript" supplies per-plugin overloads. */
-interface SimulationExtension {
-  read(target:Target, component:string):Data|null
-  write(target:Target, component:string, patch:Data):void
-  members(component:string):string[]
+/** A compiled plugin that the project enables. A query answers at once with the state of the tick before.
+ * A command answers in results[key] at the next tick. Each plugin has its own typed overload below. */
+interface NativePlugin {
   query(method:string, args?:Data):Data
+  command(key:string, method:string, args?:Data):void
   request(key:string, method:string, args?:Data):void
   methods:Record<string, { (args?:Data):Data, (key:string,args?:Data):void }>
 }
@@ -413,8 +411,7 @@ interface GameFrame extends GameContext {
   actors:Record<string,ActorSnapshot>, contacts:Contact[], hits:Data, uiEvents?:Data[],
   joints?:Record<string,JointReading>,
   params?:Data, triggers?:RuntimeTrigger[], xr?:XrFrame,
-  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>},
-  plugins?:Record<string,{plugin:string,value:number,output:number[]}>
+  noise:number, level?:Data, npc?:{agents:Record<string,NpcObservation>,sense:string[],decide:string[],spots?:Record<string,NpcResolvedSpot>}
 }
 interface DisplayGrade {
   curve?:"film"|"neutral"|"linear", stops?:number, whiteBalance?:Vec3,
@@ -518,7 +515,7 @@ interface GameChanges {
   sounds?:(string|SoundCue)[], weather?:Partial<Weather>&{durationTicks?:number,linear?:boolean,autoSurface?:boolean},
   events?:{kind:string,detail?:unknown}[], queries?:Data, finish?:{win:boolean,reason:string}|null,
   level?:LevelChange, distant?:Record<string,"pause"|"resume"|"restart">,
-  plugins?:Record<string,{plugin:string,args?:number[]}>, npc?:NpcChanges
+  npc?:NpcChanges
 }
 interface GameModule {
   step(f:GameFrame):GameChanges | void

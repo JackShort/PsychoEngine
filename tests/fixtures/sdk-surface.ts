@@ -71,7 +71,7 @@ function checkSurface(f:GameFrame, context:GameContext, batch:BatchFrame):GameCh
   return {
     actors:{beacon:{light:{spot:{direction:[0,0,-1],inner:5,outer:20}},emitter:{rate:20}}},
     level:{to:"garden",carry:{state:["counter"],worldTimers:true},leadTicks:10},
-    distant:{bridge:"pause"},plugins:{sample:{plugin:"probe",args:[3]}},
+    distant:{bridge:"pause"},
     npc:{forget:[{agent:"watcher",key:"target"}]},weather:{snowCover:0.7,linear:true,durationTicks:30}
   }
 }

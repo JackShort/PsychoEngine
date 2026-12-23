@@ -32,11 +32,12 @@ class Client:
         if self.session:
             arguments["session"] = self.session
         data = json.dumps(arguments, separators=(",", ":"))
-        # Windows limits a command line to 32,767 characters.
+        # Windows limits a command line to 32,767 characters. A bare "-" would name the source of
+        # script.run, so long arguments go through --args.
         long = len(data) > 16000
         proc = subprocess.run(
-            [self.binary, operation, "-" if long else data], text=True, cwd=root, env=self.env,
-            input=data if long else None, capture_output=True, timeout=300,
+            [self.binary, operation, *(["--args", "-"] if long else [data])], text=True, cwd=root,
+            env=self.env, input=data if long else None, capture_output=True, timeout=300,
         )
         if proc.returncode:
             try:

@@ -122,7 +122,7 @@ commands!{
  "kit.remove" "stage" "edit" "base id" => "revision" "Remove a kit after checking dependencies and instance references.";
  "asset.list" "read" "read" "revision? search? limit?:integer cursor?" => "rows:array total:integer" "Search local sources, usage rights, formats and content digests.";
  "asset.import" "stage" "edit" "base id path license author distribute:boolean settings?:object digest? rebind?:boolean" => "revision details:object" "Import bounded local content with a provenance record and stable asset ID. For a GLB surface use settings.kind=surface, settings.material (zero-based), and optional settings.file within a ZIP. For long audio use settings.stream=true with settings.codec ('adpcm' or lossless 'flac'); >2ch sources fold deterministically to stereo or mono. rebind=true pins the new rig of a model in the same revision, as plugin.animation.bind does, so an actor with hit regions can take a changed clip.";
- "asset.inspect" "read" "read" "revision? id verify?:boolean variants?:boolean" => "asset:object users:array sha256? variants?:array" "Inspect the packed asset and references. Set verify to validate the blob and obtain its exact SHA-256 for plugin.cook. Set variants to also reproduce eligible generated material fingerprints. Availability does not imply use in an export.";
+ "asset.inspect" "read" "read" "revision? id verify?:boolean variants?:boolean" => "asset:object users:array sha256? variants?:array" "Inspect the packed asset and references. Set verify to validate the blob and obtain its exact SHA-256. Set variants to also reproduce eligible generated material fingerprints. Availability does not imply use in an export.";
  "build.plan" "read" "read" "revision? target? usage?:boolean" => "revision inputs:object usage?:object" "Inspect build dependencies, delivery eligibility, content digests and package limits. Set usage to report the asset and texture budget: source bytes by asset, unique texture layers against the per-level limit, the models that contribute them and the layers they share.";
  "build.create" "execute" "job" "revision? target? requestKey" => "id revision state" "Queue an immutable local web build with an idempotent job ID.";
  "build.verify" "execute" "read" "build" => "build verified:integer" "Check all manifest digests, required chunks and compressed delivery copies.";
@@ -523,6 +523,7 @@ pub fn types()->String{
            sendDown(name: string, data?: unknown, options?: SceneGraphSendOptions): void\n\
          }\n"
     );
+    out.push_str(&world::plugin::typescript_declarations(&world::plugin::global_sim_registry()));
     out
 }
 pub fn selected_types(selected:impl Fn(&Command)->bool)->String{

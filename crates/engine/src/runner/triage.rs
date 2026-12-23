@@ -932,7 +932,7 @@ fn build_remediation(
                 "action": "profile_script_hot_loop",
                 "summary": "Split hot Psychoscript work with spans or coarser behavior interval",
                 "detail": format!(
-                    "'{id}' uses {:.2} ms/step exclusively. Wrap hot loops in telemetry spans, raise behavior.interval, or move heavy numeric loops into a simulation-v2 Wasm extension.",
+                    "'{id}' uses {:.2} ms/step exclusively. Wrap hot loops in telemetry spans, raise behavior.interval, or move heavy numeric loops into a plugin.",
                     self_ms
                 ),
             }));
@@ -940,10 +940,10 @@ fn build_remediation(
     } else if category == "extension" || category == "extension_phase" {
         savings_ratio = 0.32;
         advice.push(json!({
-            "action": "optimize_wasm_extension",
-            "summary": "Trim Wasm extension phase cost and component marshaling",
+            "action": "optimize_plugin",
+            "summary": "Trim the cost of a plugin phase",
             "detail": format!(
-                "Extension stage '{id}' uses {:.2} ms/step. Minimize per-tick component bindings, hoist allocations out of hooks, and cap fuel budgets via plugin.budget.",
+                "Plugin stage '{id}' uses {:.2} ms/step. Give the plugin fewer entities, or lower its rate or resolution in its config.",
                 self_ms
             ),
         }));
