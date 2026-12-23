@@ -33,7 +33,7 @@ pub(super) fn replay(
         .context("audio clock overflow")?;
     ensure!(
         request.samples > 0 && stop <= MAX_SAMPLES,
-        "use up to 30 seconds per render"
+        "render 1–{MAX_SAMPLES} sample frames including the optional offset"
     );
     request.loop_origin = u64::from(start) * u64::from(TICK);
     let mut outside = BTreeMap::<String, usize>::new();

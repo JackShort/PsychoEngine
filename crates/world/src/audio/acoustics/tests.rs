@@ -392,6 +392,43 @@ fn spatial_mix_is_reproducible_across_runs_crops_stems_and_blocks() {
 }
 
 #[test]
+fn a_long_battle_mixes_whole_and_an_endless_one_is_refused() {
+    let mut bank = Bank::compile(&json!({
+        "graphs":{"shot":{"duration":2.06,"gain":0.5,"nodes":[{"id":"n","type":"oscillator","hz":330}]}},
+        "graphMix":{"spatial":{}}
+    }))
+    .unwrap();
+    let battle = |first: u32, count: u32, samples: u32| {
+        let events = (0..count)
+            .map(|i| json!({"id":format!("s{}",first+i),"cue":"shot","sample":i*16000,"at":[2,1,-20],"pitch":1.01,"gain":0.075}))
+            .collect::<Vec<_>>();
+        request(json!({"samples":samples,"loops":false,"events":events}))
+    };
+    // 60 overlapping shots over 23 seconds, seven at once at most.
+    let whole = battle(0, 60, 1_104_000);
+    let mix = render(&mut bank, &whole).unwrap();
+    assert_eq!((mix.report.scheduled, mix.report.dropped, mix.report.max_active), (60, 0, 7));
+    assert_eq!(mix.report.digest, render(&mut bank, &whole).unwrap().report.digest);
+    // Its start equals a short take, and so does its end once the shots from
+    // before that take have ended.
+    let head = render(&mut bank, &battle(0, 10, 160_000)).unwrap().frames;
+    assert!(mix.frames[..160_000] == head[..]);
+    let from = 50 * 16_000;
+    let tail = render(&mut bank, &battle(50, 10, 1_104_000 - from)).unwrap().frames;
+    let ended = mix.report.voices[49].end as usize;
+    assert!(ended < from as usize + 100_000);
+    assert!(mix.frames[ended..] == tail[ended - from as usize..]);
+    // Nothing in the long mix steps further than the short takes do.
+    let step = |v: &[Vec2]| v.windows(2).map(|w| (w[1] - w[0]).abs().max_element()).fold(0., f32::max);
+    assert!(step(&mix.frames) <= step(&tail).max(step(&head)) * 1.001);
+    // A minute of a full voice pool is refused with what to change.
+    let events = (0..64 * 30)
+        .map(|i| json!({"cue":"shot","sample":i/64*96000,"at":[2,1,-20],"pitch":1.01}))
+        .collect::<Vec<_>>();
+    let error = render(&mut bank, &request(json!({"samples":2_880_000,"loops":false,"events":events}))).err().unwrap();
+    assert!(error.contains("million voice units") && error.contains("graphMix.voices"), "{error}");
+}
+#[test]
 fn panning_modes_place_a_source_and_the_legacy_mix_is_untouched() {
     let events = json!([{"id":"a","cue":"hiss","at":[6,0,-2]}]);
     let level = |panning: &str, right: bool| {
