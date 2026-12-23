@@ -101,6 +101,11 @@ async function playerLocation(url, signal) {
 
 // Mount synchronously so a host can cancel even while fetching the manifest.
 export function mount(container, options = {}) {
+  // Without a limit from the host, a start fails once the runtime has been
+  // silent for too long. It says that it is compiling after about 60 s, so the
+  // limit after a message is longer than that. While it says so, it is given
+  // as long as a first visit can take: every compiled shader is a new message.
+  const silent = 60000, waiting = 75000, compiling = 600000
   let quality = profile(options.quality ?? 'standard')
   let speed = playbackSpeed(options.speed ?? 1)
   const scale = options.scale ?? 1
@@ -116,7 +121,12 @@ export function mount(container, options = {}) {
   let size, manual, previous, raf, sequence = 0, nextRequest = 0, cut = true
   let resolveReady, rejectReady, closed
   const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject })
-  const timeout = setTimeout(() => fail('Timed out waiting for a rendered frame'), options.timeout ?? 60000)
+  let timeout
+  function allow(ms) {
+    clearTimeout(timeout)
+    timeout = setTimeout(() => fail('Timed out waiting for a rendered frame'), ms)
+  }
+  allow(options.timeout ?? silent)
 
   function destroy(error = new DOMException('Embedding destroyed', 'AbortError')) {
     if (closed) return
@@ -187,6 +197,8 @@ export function mount(container, options = {}) {
   }
   function receive({data}) {
     if (closed) return
+    if (resolveReady && options.timeout === undefined && (data.type === 'load' || data.type === 'ready'))
+      allow(data.slow ? compiling : waiting)
     switch (data.type) {
       case 'ready':
         if (waitDetail && data.embed !== 1) return fail('Runtime cannot report detail readiness')

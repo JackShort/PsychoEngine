@@ -301,6 +301,53 @@ test('cancellation while fetching, fatal worker error, and remounting', async t 
   next.destroy()
 })
 
+test('a long shader compile outlasts the startup limit, and a silent start does not', async t => {
+  t.mock.timers.enable({apis:['setTimeout']})
+  const b=browser(t)
+  const wait=seconds=>t.mock.timers.tick(seconds*1000)
+  const compiling=ready=>b.send('load',{amount:.66,slow:true,caption:`Still compiling shaders (${ready} of 9)`})
+  const connecting=async options=>{
+    const player=mount(b.host,{url:'/game',...options})
+    let failed
+    player.ready.catch(e=>{failed=e.message})
+    await settle()
+    b.send('load',{amount:.12})
+    wait(5)
+    b.send('load',{amount:.66})
+    return {player,failed:async()=>{await settle();return failed}}
+  }
+  // The runtime speaks up 60 to 61 s after it began to connect.
+  const slow=await connecting()
+  wait(61);compiling(3)
+  wait(300);compiling(4)
+  wait(300)
+  b.send('load',{amount:.66,slow:false})
+  b.send('ready',{embed:1,build,device:'gpu'})
+  b.draw()
+  b.send('frame',{frame:1,tick:0})
+  assert.equal((await slow.player.ready).frame,1)
+  wait(3600)
+  assert.equal(await slow.failed(),undefined,'no limit once a frame was drawn')
+  slow.player.destroy()
+  // Silence ends a start: before the runtime runs, while it connects, and
+  // after a driver has stopped compiling.
+  const mounted=mount(b.host,{url:'/game'})
+  const refused=assert.rejects(mounted.ready,/Timed out/)
+  wait(60)
+  await refused
+  const hung=await connecting()
+  wait(74);assert.equal(await hung.failed(),undefined)
+  wait(1);assert.match(await hung.failed(),/Timed out/)
+  const stopped=await connecting()
+  wait(61);compiling(3)
+  wait(600);assert.match(await stopped.failed(),/Timed out/)
+  // A limit from the host covers the whole start.
+  const limited=await connecting({timeout:70000})
+  wait(61);compiling(3)
+  assert.equal(await limited.failed(),undefined)
+  wait(4);assert.match(await limited.failed(),/Timed out/)
+})
+
 test('detail readiness reports failed pages, supports strict mode, and exposes retryDetail', async t => {
   const b=browser(t)
   const failed=[{kind:'mesh',id:2,name:'models-2.mesh',url:'scenery/models-2.mesh',reason:'404'}]
