@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {Resolution,ANTI_ALIASING_MODES,outputPreference,sceneSize} from '../../web/resolution.mjs'
+import {keyFlags,pointerFlags,systemKey} from '../../web/input.mjs'
 
 // Exercise the stock host's actual route → worker feedback → platform command
 // round trip, with stand-ins for DOM input, browser activation and the worker.
@@ -112,6 +113,7 @@ function player(){
   const ctx={ready:true,phase:'menu',startupGate:null,events:[],focused:true,document:doc,
     navigator:{userActivation:activation},surface:target,entry:target,addEventListener:bind,
     composing:false,axes:[],bindingState:{},cursor:{arm:noop},feedback:{},rules:null,
+    input:null,inGame:()=>false,keyFlags,pointerFlags,systemKey,
     sound:noop,cursorSync:noop,consumeXrGesture:noop,device:noop,accessibility:noop,
     resetPresentation:noop,size:()=>({}),watchViewport:noop,view:{},cut:false}
   const {read,feedback}=vm.runInNewContext([

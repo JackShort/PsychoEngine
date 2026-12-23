@@ -280,7 +280,10 @@ impl Router {
             .map(|p| p.target.clone())
             .unwrap_or_else(|| self.input.carry.clone());
     }
-    pub(crate) fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, detail: Value) {
+    pub(crate) fn send(&mut self, tree: &Tree, id: &str, kind: &str, original: &Value, mut detail: Value) {
+        if matches!(kind, "key" | "pointerDown" | "pointerUp" | "press" | "wheel" | "drag" | "dragstart" | "dragend" | "dragenter" | "dragleave" | "drop" | "hover") {
+            input_modifiers(&mut detail, original);
+        }
         let route = tree.ancestors(id);
         let handler = match kind {
             "press" => "onPress",
@@ -707,7 +710,9 @@ impl Router {
                     }
                     s if hot.contains_key(s) && (!editing || s == "Escape") => {
                         let name = hot.get(s).unwrap();
-                        self.events.push(json!({"kind":"key","id":focused,"action":name,"detail":{"key":s},"serial":self.serial,"source":e["source"]}));
+                        let mut detail = json!({"key":s});
+                        input_modifiers(&mut detail, e);
+                        self.events.push(json!({"kind":"key","id":focused,"action":name,"detail":detail,"serial":self.serial,"source":e["source"]}));
                         self.trace.push_back(json!({"kind":"key","target":focused,"action":name,"key":s,"serial":self.serial,"timeMs":t.time,"source":e["source"],"handled":true}));
                         if self.trace.len() > 128 {
                             self.trace.pop_front();
@@ -973,6 +978,16 @@ impl Router {
         for (id, c) in contacts {
             self.send(t, &c.target, "cancel", e, json!({"pointer":id}));
             self.drag_abandon(t, e, &c)
+        }
+    }
+}
+
+fn input_modifiers(detail: &mut Value, event: &Value) {
+    // Keep the platform's existing pointer "control" flag (Control or
+    // Command), and expose the physical Control and Meta independently.
+    for key in ["shift", "control", "ctrl", "alt", "meta"] {
+        if let Some(flag) = event[key].as_bool() {
+            detail[key] = json!(flag);
         }
     }
 }

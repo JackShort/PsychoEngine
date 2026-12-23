@@ -204,7 +204,7 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 
 | Device | Behaviour |
 | --- | --- |
-| Keyboard | Physical key positions use the browser's code names (`KeyW`, `Space`, `ArrowLeft`), so bindings and saved remaps mean the same thing in both players. Text fields take typed text and input-method composition. |
+| Keyboard | Physical key positions use the browser's code names (`KeyW`, `Space`, `ArrowLeft`), so bindings and saved remaps mean the same thing in both players. [Modifier keys and clicks](portable-ui.md#modifier-keys-and-clicks) include `AltLeft` (left Option on Mac), `Meta` (either Command key on Mac) and `Control+Shift+KeyK`. Text fields take typed text and input-method composition. |
 | Mouse | Clicks, drags and the wheel go to the interface first. Otherwise the buttons listed in the game's `controls` act. With `cursor: "captured"` the pointer is held and relative motion drives look. Add [`lookDelta:true`](presentation.md#input) alongside `look:true` to receive mouse distance separately from stick input. Escape releases it and pauses. |
 | Controller | Every connected controller is read in the browser's standard layout, so button and axis numbers in `controls` are unchanged. They behave as in the page's portable shell, described in [multi-view](multi-view.md): with one player they all drive the game, and a game that declares `players` gives each controller its own seat. A button already held when a controller appears is ignored until released. Unplugging a controller releases only what it held and cancels only that controller's active rumble. Pausing, opening a modal, losing focus or hiding the window stops active rumble and suppresses new cues. Rumble plays through the system's force feedback on Windows (`gilrs-xinput`) and Linux (`gilrs-evdev`), with per-pad replacement and tail-decay state tracking. On macOS `gilrs` does not expose `GameController`/`CoreHaptics` force feedback, so hardware cues count as unsupported and `inspect` reports the platform capability and framework diagnostics under `input.pads.rumble`. |
 | Clipboard | Copy, cut and paste in a text field use the system clipboard on all three desktop platforms: `NSPasteboard` on macOS (Command+C/X/V), Win32 `CF_UNICODETEXT` via `user32`/`kernel32` on Windows (Ctrl+C/X/V), and Wayland (`wl-copy`/`wl-paste`) with X11 fallback (`xclip`, then `xsel`) under bounded subprocess timeouts on Linux. Headless sessions or Linux machines without a clipboard helper fall back gracefully to a no-op / empty paste. |
@@ -291,7 +291,7 @@ The exit status is zero after a normal close and non-zero with a message on stan
 
 ### Moving the window and switching modes
 
-In **Windowed**, drag the title bar or resize an edge. If the game captures the mouse, press Escape to pause first. Alt-drag (Option-drag on Mac) with the left button anywhere in a menu, pause or result screen to move the window from its content area.
+In **Windowed**, drag the title bar or resize an edge. If the game captures the mouse, press Escape to pause first. Alt-drag (Option-drag on Mac) with the left button in a menu, pause or result screen to move the window from its content area. During gameplay or while assigning a binding, the player leaves that gesture available for input.
 
 Press **F11** or **Alt+Enter** to toggle between a window and fullscreen. The shell leaves bound keys, text editing and binding prompts alone. A game can also offer a [window mode control](portable-ui.md#window-modes).
 
@@ -372,7 +372,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | Step | Effect |
 | --- | --- |
 | `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change. |
-| `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers. |
+| `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers for one step. To hold a side across steps, press `AltRight`, for example, then release it with `{"key":"AltRight","down":false}`. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
 | `{"wheel": 120, "x": 10, "y": 20}`, `{"motion": [dx, dy]}` | Wheel and relative mouse motion. |

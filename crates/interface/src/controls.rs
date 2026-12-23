@@ -1,8 +1,10 @@
 //! Portable control bindings. Physical device names stop at this boundary.
 //! Authoring queries and the player compile the same map and remap proposal.
 use crate::{Map, Result, Value, json};
+mod chord;
+pub use chord::{Chord, Modifiers};
 
-fn codes(v: &Value) -> Result<Vec<String>> {
+fn codes(v: &Value) -> Result<Vec<Chord>> {
     let list = match v {
         Value::Null => return Ok(vec![]),
         Value::String(_) => std::slice::from_ref(v),
@@ -11,23 +13,9 @@ fn codes(v: &Value) -> Result<Vec<String>> {
     };
     let mut keys = Vec::new();
     for item in list {
-        let code = item.as_str().ok_or("expected a key code")?;
-        if !world::valid_id(code)
-            || matches!(
-                code,
-                "Escape" | "Tab" | "CapsLock" | "NumLock" | "ContextMenu" | "Unidentified"
-            )
-            || ["Control", "Alt", "Meta"]
-                .iter()
-                .any(|prefix| code.starts_with(prefix))
-            || code
-                .strip_prefix('F')
-                .is_some_and(|n| n.parse::<u8>().is_ok())
-        {
-            return Err(format!("unavailable binding {code}"));
-        }
-        if !keys.iter().any(|x| x == code) {
-            keys.push(code.to_owned());
+        let code = Chord::parse(item.as_str().ok_or("expected a key code")?)?;
+        if !keys.contains(&code) {
+            keys.push(code);
         }
     }
     Ok(keys)
@@ -126,7 +114,7 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
         } else if !remap.is_null() {
             return Err(format!("invalid remap for {name}"));
         }
-        let mut slots = keys.iter().map(|s| format!("key {s}")).collect::<Vec<_>>();
+        let mut slots = keys.iter().flat_map(Chord::slots).collect::<Vec<_>>();
         for (key, value, limit) in [("button", button, 31), ("mouse", mouse, 4)] {
             if value.is_null() {
                 continue;
@@ -137,11 +125,14 @@ pub fn resolve(source: &Value, overrides: &Value) -> Result<Value> {
                 .ok_or_else(|| format!("invalid {key} for {name}"))?;
             slots.push(format!("{key} {n}"));
         }
+        slots.sort();
+        slots.dedup();
         for slot in slots {
             if let Some(old) = claimed.insert(slot.clone(), label.to_owned()) {
                 return Err(format!("{slot} cannot be assigned to both {old} and {label}"));
             }
         }
+        let keys = keys.iter().map(Chord::name).collect::<Vec<_>>();
         let mut row =
             json!({"id":id,"sign":sign,"ref":name,"label":label,"keys":keys,"touch":touch});
         if action {
@@ -315,6 +306,48 @@ fn players(source: &Value, rows: &[Value]) -> Result<Option<Vec<String>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modifier_names_sides_and_chords_survive_rebinding() {
+        let src = json!({"move":false,
+            "axes":[{"id":"pitch","positive":"ShiftRight+KeyP","negative":"OptionLeft"}],
+            "actions":[{"id":"clear","key":["Alt+Mouse0","Option+Mouse0","Right"]},
+                       {"id":"copy","key":"Shift+Ctrl+KeyK"}]});
+        let map = resolve(&src, &Value::Null).unwrap();
+        let rows = &map["bindings"];
+        assert_eq!(rows[0]["keys"], json!(["AltLeft"]));
+        assert_eq!(rows[1]["keys"], json!(["ShiftRight+KeyP"]));
+        assert_eq!(rows[2]["keys"], json!(["Alt+Mouse0","Right"]));
+        assert_eq!(rows[3]["keys"], json!(["Control+Shift+KeyK"]));
+        let remap = json!({"clear+":"CommandRight","pitch-":{"keys":["CtrlLeft","CtrlRight"]},
+                           "copy+":{"keys":["Cmd+Mouse2","Option+Shift+KeyM"]}});
+        let remapped = resolve(&src, &remap).unwrap();
+        let rows = &remapped["bindings"];
+        assert_eq!(rows[0]["keys"], json!(["ControlLeft","ControlRight"]));
+        assert_eq!(rows[2]["keys"], json!(["MetaRight","Right"]));
+        assert_eq!(rows[3]["keys"], json!(["Meta+Mouse2","Shift+Alt+KeyM"]));
+        for family in ["Control","Shift","Alt","Meta"] {
+            for side in ["", "Left", "Right"] {
+                let key = format!("{family}{side}");
+                assert_eq!(codes(&json!(key)).unwrap()[0].name(), key);
+            }
+        }
+    }
+    #[test]
+    fn modifier_conflicts_include_aliases_both_sides_and_pointer_slots() {
+        let src = json!({"move":false,"actions":[
+            {"id":"click","key":"KeyK","mouse":0},
+            {"id":"other","key":["Ctrl+Shift+KeyK","Alt","Option+Mouse0","CmdRight"]}]});
+        assert!(resolve(&src, &Value::Null).is_ok());
+        for code in ["Shift+Control+KeyK","CtrlLeft+Shift+KeyK","AltLeft","OptionRight","AltRight+Mouse0","Meta"] {
+            let err = resolve(&src, &json!({"click+":code,"other+":null})).unwrap_err();
+            assert!(err.contains("both"), "{code} {err}");
+        }
+        assert!(resolve(&src, &json!({"other+":"Mouse0"})).unwrap_err().contains("both"));
+        for code in ["Shift+","Ctrl+Control+KeyC","ControlMiddle","AltGraph","Meta+F11","Alt+Tab",
+                     "Mouse5","Alt+Mouse01","KeyD+KeyK","Command+Escape","+KeyW","Shift+Ctrl","Alt++KeyD"] {
+            assert!(codes(&json!(code)).is_err(), "{code}");
+        }
+    }
     #[test]
     fn cursor_policy_survives_rebinding() {
         assert_eq!(resolve(&Value::Null, &Value::Null).unwrap()["cursor"], "visible");

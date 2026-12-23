@@ -98,6 +98,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn modifier_positions_match_the_browser() {
+        use winit::keyboard::KeyCode::*;
+        for (physical, expected) in [
+            (ShiftLeft, "ShiftLeft"), (ShiftRight, "ShiftRight"),
+            (ControlLeft, "ControlLeft"), (ControlRight, "ControlRight"),
+            (AltLeft, "AltLeft"), (AltRight, "AltRight"),
+            (SuperLeft, "MetaLeft"), (SuperRight, "MetaRight"),
+        ] {
+            assert_eq!(code(physical.into()).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn capability_reports_the_platform_and_backend() {
         let cap = RumbleCapability::detect();
         assert!(!cap.platform.is_empty());

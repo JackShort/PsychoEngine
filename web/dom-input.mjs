@@ -1,5 +1,5 @@
 // Compatibility adapter for older, DOM-based projects.
-import {clamp,bindable,pointerName,bindings,ActionQueue,radial,keyName,padName,Haptics,pulse,still} from './input.mjs'
+import {clamp,bindable,bindingSlots,pointerName,bindings,ActionQueue,radial,keyName,padName,Haptics,pulse,still,systemKey} from './input.mjs'
 export {keyName,padName}
 const $=id=>document.getElementById(id)
 const touchCapable=()=>matchMedia('(pointer:coarse)').matches||navigator.maxTouchPoints>0
@@ -17,7 +17,9 @@ export class PlayerInput {
     this.controls=controls
     this.prefs=prefs
     this.api=callbacks
-    this.queue=new ActionQueue()
+    this.queue=new ActionQueue((source,b,down,value)=>{
+      if(source.startsWith('key')||source.startsWith('mouse'))this.record(source,{...b,sign:value},down)
+    })
     this.points=new Map()
     this.device=touchCapable()?'touch':'keyboard'
     this.trace=[]
@@ -29,7 +31,7 @@ export class PlayerInput {
     this.deactivate()
     this.refresh()
     window.addEventListener('keydown',e=>this.key(e))
-    window.addEventListener('keyup',e=>this.release('key:'+e.code))
+    window.addEventListener('keyup',e=>this.queue.keyUp(e))
     window.addEventListener('gamepaddisconnected',e=>{
       if(e.gamepad.index===this.padId)this.disconnect()
     })
@@ -51,8 +53,12 @@ export class PlayerInput {
   }
   refresh(){
     this.bindings=bindings(this.controls,this.prefs.keys)
+    this.queue.rules.bind(JSON.stringify({bindings:this.bindings}))
     this.keyMap=new Map()
-    for(const b of this.bindings)for(const k of b.keys)if(!this.keyMap.has(k))this.keyMap.set(k,b)
+    for(const b of this.bindings){
+      for(const k of b.keys.flatMap(bindingSlots))if(!this.keyMap.has(k))this.keyMap.set(k,b)
+      if(b.mouse!=null)this.keyMap.set('mouse '+b.mouse,b)
+    }
     $('stick').hidden=this.controls.move===false
     $('touchActions').replaceChildren()
     for(const b of this.bindings.filter(b=>b.touch).sort((a,b)=>Number(!!b.action)-Number(!!a.action))){
@@ -86,15 +92,18 @@ export class PlayerInput {
     return keyName(b.keys[0])||pointerName(b.mouse)
   }
   remap(ref,code){
-    if(!bindable(code))return 'Choose a letter, number, arrow or space.'
-    const current=this.keyMap.get(code)
-    if(current&&current.ref!==ref)return keyName(code)+' is assigned to '+current.label+'.'
+    if(!bindable(code))return 'Choose a key, modifier or combination.'
+    for(const slot of bindingSlots(code)){
+      const current=this.keyMap.get(slot)
+      if(current&&current.ref!==ref)return keyName(code)+' is assigned to '+current.label+'.'
+    }
     this.prefs.keys[ref]=code
     this.refresh()
     return ''
   }
   deactivate(){
     this.active=false
+    this.buttons=0
     this.queue.clear()
     for(const [id,p] of this.points)if(p.el.hasPointerCapture(id))p.el.releasePointerCapture(id)
     this.points.clear()
@@ -144,13 +153,12 @@ export class PlayerInput {
     this.record(key,b,false)
   }
   key(e){
-    if(e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return
+    if(e.isComposing)return
     if(this.api.key(e))return
     if(!this.active||e.target.closest?.('button,input,select,textarea,dialog,[contenteditable]'))return
-    const b=this.keyMap.get(e.code)
-    if(!b)return
-    e.preventDefault()
-    if(!e.repeat)this.press('key:'+e.code,b,'keyboard')
+    if(!this.queue.keyDown(e))return
+    if(!systemKey(e))e.preventDefault()
+    if(!e.repeat)this.use('keyboard')
   }
   pointerDown(e,kind='look',binding){
     if(!this.active)return
@@ -169,12 +177,12 @@ export class PlayerInput {
     } else if(!touch)this.mouse(e)
   }
   mouse(e){
-    for(const b of this.bindings){
-      const mask=[1,4,2,8,16][b.mouse]
-      if(!mask)continue
-      const source='mouse:'+b.mouse
-      if(e.buttons&mask)this.press(source,b,'mouse')
-      else this.release(source)
+    // Only physical transitions can start an action. Releasing a modifier
+    // while dragging must not start a second action on the next move.
+    const changed=this.buttons^e.buttons
+    this.buttons=e.buttons
+    for(const [button,mask] of [1,4,2,8,16].entries()){
+      if(changed&mask)this.queue.button(button,undefined,!!(e.buttons&mask),this.queue.modifiers(e))
     }
   }
   pointerMove(e){

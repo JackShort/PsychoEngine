@@ -7,6 +7,7 @@
 //! actions and levels. Each frame a player polls its controllers, takes a
 //! `sample` for the next tick, and calls `commit` once a tick has used it.
 mod haptics;
+mod keys;
 mod look;
 mod menu;
 mod pads;
@@ -14,6 +15,7 @@ mod pads;
 mod page;
 mod queue;
 pub use haptics::{Cue, Haptics};
+pub use interface::controls::Modifiers;
 pub use look::Motion;
 pub use menu::MenuQueue;
 pub use pads::{LOCAL_SEATS, Pad, PadHub, Pulse, RumbleBatch, radial};
@@ -49,6 +51,7 @@ pub fn round3(v: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub struct Controls {
     pub bindings: Vec<Binding>,
+    keys: keys::KeyMap,
     pub movement: bool,
     pub look: bool,
     pub look_delta: bool,
@@ -66,8 +69,10 @@ impl Default for Controls {
 impl Controls {
     pub fn read(mapping: &Value) -> Self {
         let number = |name: &str, default: f64| mapping[name].as_f64().unwrap_or(default);
+        let bindings = Binding::list(mapping);
         Self {
-            bindings: Binding::list(mapping),
+            keys: keys::KeyMap::new(&bindings),
+            bindings,
             movement: mapping["move"] == true,
             look: mapping["look"] == true,
             look_delta: mapping["lookDelta"] == true,
@@ -110,6 +115,8 @@ pub struct PlayerInput {
     pub haptics: Haptics,
     pub menu: MenuQueue,
     pub fingers: Fingers,
+    modifiers: Modifiers,
+    capture: Modifiers,
     aim: Aim,
     look_delta: LookDelta,
     levels: Levels,
@@ -125,6 +132,8 @@ impl PlayerInput {
             haptics: Haptics::default(),
             menu: MenuQueue::default(),
             fingers: Fingers::default(),
+            modifiers: Modifiers::default(),
+            capture: Modifiers::default(),
             aim: Aim::default(),
             look_delta: LookDelta::default(),
             levels: Levels::default(),
@@ -140,7 +149,7 @@ impl PlayerInput {
     /// Drop device state and one-shot actions, but keep the interface's
     /// queued records. A run boundary clears `menu` first.
     pub fn reset(&mut self) {
-        self.queue.clear();
+        self.clear_queue();
         self.fingers = Fingers::default();
         self.aim = Aim::default();
         self.look_delta = LookDelta::default();
@@ -148,26 +157,6 @@ impl PlayerInput {
         self.hub.reset();
     }
 
-    /// Whether the game uses this key.
-    pub fn bound(&self, code: &str) -> bool {
-        self.keyed(code).is_some()
-    }
-    fn keyed(&self, code: &str) -> Option<&Binding> {
-        self.controls.bindings.iter().find(|b| b.keys.iter().any(|k| k == code))
-    }
-    pub fn key(&mut self, code: &str, down: bool) {
-        if let Some(binding) = self.keyed(code).cloned() {
-            self.queue.set(&format!("key{code}"), &binding, down);
-        }
-    }
-    /// A mouse button, or the same button of another pointer named by its id.
-    pub fn button(&mut self, button: i64, pointer: Option<&str>, down: bool) {
-        let bound = |b: &&Binding| b.mouse.is_some_and(|m| i64::from(m) == button);
-        if let Some(binding) = self.controls.bindings.iter().find(bound).cloned() {
-            let source = pointer.map_or_else(|| format!("mouse{button}"), |id| format!("point{id}-{button}"));
-            self.queue.set(&source, &binding, down);
-        }
-    }
     /// The interface holds an axis or action at a level until it changes it.
     pub fn axis(&mut self, name: &str, level: f64) {
         let source = format!("ui{name}");

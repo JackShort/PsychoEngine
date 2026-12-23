@@ -155,6 +155,7 @@ struct Script {
     since: Instant,
     frames: u64,
     release: Vec<String>,
+    modifiers: render::input::Modifiers,
     capture: Option<PathBuf>,
     deadline: Instant,
 }
@@ -166,7 +167,7 @@ impl Script {
             _ => return Err("A script is a JSON array of steps".into()),
         };
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(Self { steps, next: 0, base, since: Instant::now(), frames: 0, release: vec![], capture: None, deadline: Instant::now() + std::time::Duration::from_secs(180) })
+        Ok(Self { steps, next: 0, base, since: Instant::now(), frames: 0, release: vec![], modifiers: Default::default(), capture: None, deadline: Instant::now() + std::time::Duration::from_secs(180) })
     }
 }
 
@@ -389,6 +390,9 @@ impl Host {
             }
         }
         for code in std::mem::take(&mut script.release) {
+            if let Some(m) = render::input::Modifiers::code(&code) {
+                script.modifiers = script.modifiers.without(m);
+            }
             live.shell.key(&code, false, false, Mods::default(), None);
         }
         if script.capture.is_some() {
@@ -421,7 +425,18 @@ impl Host {
             script.deadline = script.since + std::time::Duration::from_secs(120);
             script.frames = 0;
             let file = |v: &Value| v.as_str().map(|name| script.base.join(name));
-            let mods = Mods { shift: step["shift"] == true, control: step["control"] == true, alt: step["alt"] == true, meta: step["meta"] == true };
+            // A held physical modifier affects later steps, just as it
+            // does in the window. Explicit flags still work for one step.
+            if let Some(m) = step["key"].as_str().or(step["tap"].as_str()).and_then(render::input::Modifiers::code) {
+                script.modifiers = if step["down"] == false { script.modifiers.without(m) } else { script.modifiers.union(m) };
+            }
+            let held = |code| render::input::Modifiers::code(code).is_some_and(|m| script.modifiers.contains(m));
+            let mods = Mods {
+                shift: step["shift"] == true || held("Shift"),
+                control: step["control"] == true || held("Control"),
+                alt: step["alt"] == true || held("Alt"),
+                meta: step["meta"] == true || held("Meta"),
+            };
             if let Some(code) = step["key"].as_str() {
                 live.shell.key(code, step["down"] != false, step["repeat"] == true, mods, step["typed"].as_str());
             }
@@ -445,7 +460,7 @@ impl Host {
                 }
             }
             if let Some(delta) = step["wheel"].as_f64() {
-                live.shell.wheel(step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.), delta);
+                live.shell.wheel(step["x"].as_f64().unwrap_or(0.), step["y"].as_f64().unwrap_or(0.), delta, mods);
             }
             if let Some(motion) = step["motion"].as_array() {
                 live.shell.motion(motion[0].as_f64().unwrap_or(0.), motion[1].as_f64().unwrap_or(0.));
@@ -473,9 +488,15 @@ impl Host {
                 live.shell.set_pads(list);
             }
             if let Some(focused) = step["focus"].as_bool() {
+                if !focused {
+                    script.modifiers = Default::default();
+                }
                 live.shell.focus(focused);
             }
             if let Some(visible) = step["visible"].as_bool() {
+                if !visible {
+                    script.modifiers = Default::default();
+                }
                 live.shell.runtime.times.restart();
                 live.shell.visible(visible);
             }
@@ -563,6 +584,7 @@ impl ApplicationHandler for Host {
         let scripted = self.script.is_some();
         match event {
             WindowEvent::KeyboardInput { .. }
+            | WindowEvent::ModifiersChanged(_)
             | WindowEvent::Ime(_)
             | WindowEvent::CursorMoved { .. }
             | WindowEvent::MouseInput { .. }
@@ -616,7 +638,7 @@ impl ApplicationHandler for Host {
                     return;
                 }
                 if down && b == 0 && mods.alt && !mods.control && !mods.meta
-                    && live.held.is_empty() && live.shell.display.can_drag()
+                    && live.held.is_empty() && live.shell.display.can_drag() && !live.shell.listening()
                     && matches!(live.shell.phase.as_str(), "menu" | "paused" | "result")
                     && live.window.drag_window().is_ok()
                 {
@@ -635,7 +657,7 @@ impl ApplicationHandler for Host {
                     MouseScrollDelta::LineDelta(_, y) => -y as f64 * 100.,
                     MouseScrollDelta::PixelDelta(p) => -p.y / scale,
                 };
-                live.shell.wheel(live.at[0], live.at[1], delta);
+                live.shell.wheel(live.at[0], live.at[1], delta, mods);
             }
             WindowEvent::Touch(touch) => {
                 let kind = match touch.phase {
@@ -648,6 +670,9 @@ impl ApplicationHandler for Host {
             }
             WindowEvent::DroppedFile(path) => live.shell.import(&path),
             WindowEvent::Focused(focused) => {
+                if !focused {
+                    live.mods = Mods::default();
+                }
                 live.held.clear();
                 live.dragging_window = false;
                 live.shell.focus(focused);

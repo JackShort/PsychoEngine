@@ -1,6 +1,6 @@
 // Browser adapters only. The portable engine tree owns focus, hit testing,
 // layout, typography, animation, semantic actions and all visible game UI.
-import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules} from './input.mjs'
+import {PadHub,Haptics,ActionQueue,PlayCursor,XrInput,afterRules,keyFlags,pointerFlags,systemKey} from './input.mjs'
 import {Mixer,audioConfig} from './audio.mjs'
 import {Saves} from './storage.mjs'
 import {Resolution,Cadence,shadowCacheBudget,sceneSize,outputPreference,ANTI_ALIASING_MODES} from './resolution.mjs'
@@ -495,7 +495,9 @@ function command(c,list){
     case 'importRecording':importRecording(d.replay===true);break
     case 'seek':send('seek',{tick:d.tick,id:'seek'});break
     case 'rebind':
+      rules.clearCapture()
       if(d.listen&&axes.some(b=>b.ref===d.ref)){
+         resetInput()
          bindingState={...bindingState,listening:d.ref,error:null};break
       }
       bindingState.listening=null
@@ -571,10 +573,22 @@ function pollDevices(xrMeta,time,diegeticOn){
    return {values,pulse}
 }
 function actions(){
+  const capture=(e,down,code=e.code)=>{
+     const key=input.capture(e,down,code)
+     if(key===undefined)return
+     const ref=bindingState.listening
+     bindingState.listening=null
+     if(key!=='Escape')send('rebind',{ref,key:key==='Backspace'?null:key})
+  }
   addEventListener('keydown',e=>{
      sound()
      if(e.isComposing||composing||!ready)return
-     if(feedback.editing&&lastEditor&&!bindingState.listening){
+     if(bindingState.listening){
+        if(!systemKey(e))e.preventDefault()
+        if(!e.repeat)capture(e,true)
+        return
+     }
+     if(feedback.editing&&lastEditor){
        const chord=e.metaKey||e.ctrlKey
        const select=chord&&!e.altKey&&e.code==='KeyA'
        const movement=['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','PageUp','PageDown','Backspace','Delete'].includes(e.code)
@@ -588,37 +602,31 @@ function actions(){
          let key=e.code,control=e.ctrlKey||e.altKey||e.metaKey
          const edge={ArrowLeft:['Home',false],ArrowRight:['End',false],ArrowUp:['Home',true],ArrowDown:['End',true]}[e.code]
          if(e.metaKey&&edge)[key,control]=edge
-         route({type:'key',key,node:lastEditor,shift:e.shiftKey,control})
+         route({type:'key',key,node:lastEditor,...keyFlags(e),control})
          return
        }
      }
-     // Alt with Up or Down opens and closes a focused select.
+     // Modified bindings can observe the press. Keep system shortcuts
+     // available and do not route unrelated ones into menus or gameplay.
+     const bound=inGame()&&input.keyDown(e)
      const popup=e.altKey&&!e.metaKey&&!e.ctrlKey&&!feedback.editing&&(e.code==='ArrowDown'||e.code==='ArrowUp')
-     if((e.metaKey||e.ctrlKey||e.altKey)&&!popup)return
+     if(systemKey(e)&&!popup&&!/^(Control|Alt|Meta|Shift)(Left|Right)$/.test(e.code))return
      if(e.code==='Escape'&&cursor.locked){
        e.preventDefault();events.length=0;change('paused');return
      }
      if(e.code==='Escape'&&now()-releasedAt<150)return
      if(!feedback.editing){cursor.arm(e);consumeXrGesture(e)}
-     if(bindingState.listening){
-        e.preventDefault()
-        if(e.repeat)return
-        const ref=bindingState.listening
-        bindingState.listening=null
-        if(e.code!=='Escape')send('rebind',{ref,key:e.code==='Backspace'?null:e.code})
-        return
-     }
      if(feedback.editing&&e.key.length===1)return
      if(e.code==='Tab'||e.code==='Space'||e.code.startsWith('Arrow')||e.code==='Enter'||e.code==='Backspace')e.preventDefault()
-     if(e.repeat)return
-     if(phase==='playing'&&!feedback.modal&&!feedback.editing&&rules.bound(e.code)){rules.key(e.code,true);input.report()}
+     if(e.repeat||bound)return
      // The typed character lets a select or list find an entry by name
      // on any keyboard layout.
-     else route({type:'key',key:e.code,shift:e.shiftKey,alt:e.altKey||undefined,
+     route({type:'key',key:e.code,...keyFlags(e),
        text:!feedback.editing&&e.key.length===1&&e.key!==' '?e.key:undefined},e.code==='Escape'?null:e)
   })
   addEventListener('keyup',e=>{
-     if(rules){rules.key(e.code,false);input.report()}
+     if(input)input.keyUp(e)
+     if(bindingState.listening)capture(e,false)
   })
   entry.addEventListener('input',e=>{
     if(e.isComposing||composing||!lastEditor)return
@@ -645,7 +653,7 @@ function actions(){
     setTimeout(()=>{justCommitted=null},0)
   })
   surface.addEventListener('contextmenu',e=>e.preventDefault())
-  surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})},{passive:false})
+  surface.addEventListener('wheel',e=>{e.preventDefault();route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY,...pointerFlags(e)})},{passive:false})
   const look=e=>rules.look(e.movementX,e.movementY,cursor.locked)
   // Pointer lock delivers mouse deltas even at a display boundary. Raw
   // mouse events also include every button in a chord. Never route the
@@ -656,8 +664,7 @@ function actions(){
   for(const name of ['mousedown','mouseup'])document.addEventListener(name,e=>{
     if(!cursor.locked||!inGame())return
     if(name==='mousedown')sound()
-    rules.button(e.button,undefined,name==='mousedown')
-    input.report()
+    input.button(e.button,undefined,name==='mousedown',input.modifiers(e))
   })
   let press={t:-1e9,x:0,y:0,button:-1,count:0}
   function point(e){
@@ -665,6 +672,11 @@ function actions(){
      if(device==='mouse'&&cursor.locked)return
      let clicks
      if(type==='pointerdown'){
+       if(bindingState.listening&&device==='mouse'&&(e.shiftKey||systemKey(e))){
+         e.preventDefault()
+         capture(e,true,'Mouse'+button)
+         return
+       }
        cursor.arm(e)
        try{surface.setPointerCapture(e.pointerId)}catch{}
        if(device==='touch')rules?.land(e.pointerId,x,y,onControl(x,y))
@@ -680,7 +692,8 @@ function actions(){
      }
      if(type==='pointercancel')resetInput()
      if(type==='pointerup'){rules?.lift(e.pointerId);consumeXrGesture(e)}
-     route({type,x,y,button,device,id:e.pointerId,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,clicks},
+     const modifiers=type==='pointerdown'?input?.modifiers(e):undefined
+     route({type,x,y,button,device,id:e.pointerId,...pointerFlags(e),modifiers,clicks},
        type==='pointerup'&&button===0?e:null)
   }
   for(const name of ['pointerdown','pointermove','pointerup','pointercancel'])surface.addEventListener(name,point)
@@ -700,7 +713,7 @@ function actions(){
   document.addEventListener('visibilitychange',()=>{
      previous=0
      loadUnseen()
-     if(document.hidden){cursor.release();haptics?.stop();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
+     if(document.hidden){cursor.release();haptics?.stop();bindingState.listening=null;resetInput();if(phase==='playing'||phase==='replay')change('paused');audio?.suspend()}
   })
 }
 // A hidden tab draws no loading screen, but goes on loading behind it.
@@ -724,9 +737,8 @@ function feedbackReceived(packet,list){
        if(event.type!=='pointerdown'&&event.type!=='pointerup')continue
        if(event.device?.startsWith('xr-'))continue
        const down=event.type==='pointerdown'
-       if(down&&packet.input?.[i])continue
-       rules.button(event.button,event.device==='mouse'?undefined:String(event.id),down)
-       input.report()
+       if(down&&(!inGame()||packet.input?.[i]))continue
+       input.button(event.button,event.device==='mouse'?undefined:String(event.id),down,event.modifiers??0)
      }
    }
    if(phase!=='loading')for(const c of packet.commands||[])command(c,list)

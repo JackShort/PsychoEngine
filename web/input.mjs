@@ -29,13 +29,20 @@ export function afterRules(receive,failed){
 }
 const clamp=(v,min=-1,max=1)=>Math.min(max,Math.max(min,Number(v)||0))
 const valid=id=>typeof id==='string' && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(id)
-const keysOf=v=>(Array.isArray(v)?v:[v]).filter(valid)
-const bindable=code=>valid(code)&&!/^(Escape|Tab|F[1-9][0-9]?|Meta.*|Control.*|Alt.*|CapsLock|NumLock|ContextMenu|Unidentified)$/.test(code)
+// Legacy DOM games retain their own defaults. Use the player's shared
+// validator once connected, including aliases, reserved keys and chords.
+const bindingCode=code=>typeof code!=='string'?undefined:player?.bindingCode?player.bindingCode(code):
+  code.split('+').every(valid)&&!/(^|\+)(Escape|Tab|F\d+|CapsLock|NumLock|ContextMenu|Unidentified)$/.test(code)?code:undefined
+const keysOf=v=>(Array.isArray(v)?v:[v]).map(bindingCode).filter(Boolean)
+const bindable=code=>!!bindingCode(code)
+export const bindingSlots=code=>player.bindingSlots(code)
 const unique=values=>[...new Set(values)]
-export const keyName=code=>({
+export const keyName=code=>String(code||'').split('+').map(part=>({
   ArrowUp:'↑',ArrowDown:'↓',ArrowLeft:'←',ArrowRight:'→',ShiftLeft:'Shift',ShiftRight:'R Shift',Space:'Space',
+  Control:'Ctrl',ControlLeft:'L Ctrl',ControlRight:'R Ctrl',AltLeft:'L Alt',AltRight:'R Alt',MetaLeft:'L Meta',MetaRight:'R Meta',
+  Mouse0:'Left click',Mouse1:'Middle click',Mouse2:'Right click',Mouse3:'Mouse 4',Mouse4:'Mouse 5',
   Equal:'+',Minus:'−',Period:'.',Comma:',',Slash:'/',Backslash:'\\',BracketLeft:'[',BracketRight:']'
-})[code]||String(code||'').replace(/^(Key|Digit)/,'')
+})[part]||part.replace(/^(Key|Digit)/,'')).join('+')
 export const padName=i=>['A','B','X','Y','LB','RB','LT','RT','Back','Start','LS','RS','D↑','D↓','D←','D→'][i]||''
 const pointerName=i=>['Left click','Middle click','Right click'][i]||''
 
@@ -44,8 +51,8 @@ export function bindings(controls={},remap={}){
   const add=(id,sign,label,keys,extra={})=>{
     if(!valid(id)||list.some(b=>b.id===id&&b.sign===sign))return
     const ref=id+(sign<0?'-':'+')
-    const base=keysOf(keys).filter(bindable)
-    const chosen=Object.hasOwn(remap,ref)&&bindable(remap[ref])?remap[ref]:base[0]
+    const base=keysOf(keys)
+    const chosen=Object.hasOwn(remap,ref)&&bindable(remap[ref])?bindingCode(remap[ref]):base[0]
     list.push({id,ref,sign,label:String(label||id),keys:unique([chosen,...base.slice(1)].filter(Boolean)),...extra})
   }
   const pair=(id,neg,pos,labels,axis)=>{
@@ -78,6 +85,11 @@ export function bindings(controls={},remap={}){
   return list
 }
 
+export const keyFlags=e=>({shift:e.shiftKey,ctrl:e.ctrlKey,alt:e.altKey,meta:e.metaKey,control:e.ctrlKey})
+// "control" on a pointer has always included Command.
+export const pointerFlags=e=>({...keyFlags(e),control:e.ctrlKey||e.metaKey})
+export const systemKey=e=>e.ctrlKey||e.metaKey||e.altKey
+
 // Keyboard, pointer and button transitions, and the rules they belong to. A
 // short tap and its release never cancel each other. An edge is retired when a
 // worker frame advances at least one tick.
@@ -95,6 +107,16 @@ export class ActionQueue {
     if(list&&this.onBinding)for(const [source,ref,id,down,value] of JSON.parse(list))this.onBinding(source,{ref:ref||undefined,id},down,value)
   }
   clear(){this.rules.clearQueue()}
+  modifiers(e){return this.rules.modifiers(e.shiftKey,e.ctrlKey,e.altKey,e.metaKey)}
+  keyDown(e){
+    const flags=this.modifiers(e)
+    if(!this.rules.boundWith(e.code,flags))return false
+    if(!e.repeat){this.rules.keyWith(e.code,true,flags);this.report()}
+    return true
+  }
+  keyUp(e){this.rules.key(e.code,false);this.report()}
+  button(button,pointer,down,flags){this.rules.buttonWith(button,pointer,down,flags);this.report()}
+  capture(e,down,code=e.code){return this.rules.captureKey(code,down,this.modifiers(e))}
   set(source,{id,ref='',sign,action},down){
     this.rules.set(source,id,ref,sign,!!action,down)
     this.report()

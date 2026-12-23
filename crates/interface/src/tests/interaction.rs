@@ -7,6 +7,26 @@ fn from(src: &Value) -> Surface {
 }
 
 #[test]
+fn modifier_detail_distinguishes_control_from_command_on_press_and_drag() {
+    let mut s = from(&json!({"jsx":r#"
+      function view(u){return <screen><button id="tile" onPointerDown="start" onPointerUp="end"
+        onDrag="move" onPress="press" onKey="key" onWheel="wheel">Tile</button></screen>}
+      function handle(e,s){if(e.action)s[e.action]=[e.detail.shift,e.detail.ctrl,e.detail.alt,e.detail.meta,e.detail.control]}
+    "#,"css":"button{width:300px;height:120px}"}));
+    for (i, kind) in ["pointerdown","pointermove","pointerup","wheel","key"].iter().enumerate() {
+        let event = json!({"type":kind,"key":"KeyL","x":20,"y":20,"delta":2,"button":0,
+            "shift":true,"ctrl":false,"alt":true,"meta":true,"control":true});
+        tick(&mut s, (i+1) as f32, event);
+    }
+    for name in ["start","move","end","press","wheel","key"] {
+        assert_eq!(s.state[name], json!([true,false,true,true,true]), "{name}");
+    }
+    tick(&mut s, 6., json!({"type":"pointerdown","x":20,"y":20,"button":0,
+        "shift":false,"ctrl":true,"alt":false,"meta":false,"control":true}));
+    assert_eq!(s.state["start"], json!([false,true,false,false,true]));
+}
+
+#[test]
 fn default_locale_and_explicit_platform_choice_survive_a_theme_change() {
     let mut src = source();
     src["locale"] = json!("es-MX");

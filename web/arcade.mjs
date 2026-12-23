@@ -410,8 +410,9 @@ function keys(){
     button.setAttribute('aria-label',b.label+' · '+name)
     button.onclick=()=>{
       if(capture)capture.dataset.capture='false'
+      input.queue.rules.clearCapture()
       button.dataset.capture='true';capture=button
-      announce('captureHint','Press a new key for '+b.label+'.')
+      announce('captureHint','Press a key, tap a modifier or hold it with a key or click for '+b.label+'.')
     }
     const other=document.createElement('small')
     const pad=b.axis==null?padName(b.button):b.axis<2?'Left stick':'Right stick'
@@ -451,11 +452,13 @@ function accept(){
 }
 function keyboard(e){
   if(capture){
-    e.preventDefault()
+    if(!(e.ctrlKey||e.metaKey||e.altKey))e.preventDefault()
     if(e.repeat)return true
-    if(e.code==='Escape'){back();return true}
+    const key=input.queue.capture(e,e.type!=='keyup',e.type==='pointerdown'?'Mouse'+e.button:e.code)
+    if(key===undefined)return true
+    if(key==='Escape'){back();return true}
     const ref=capture.dataset.ref
-    const error=input.remap(ref,e.code)
+    const error=input.remap(ref,key)
     if(error)announce('captureHint',error)
     else{
       settings();keys()
@@ -464,6 +467,7 @@ function keyboard(e){
     }
     return true
   }
+  if(e.ctrlKey||e.metaKey||e.altKey)return false
   if(e.code==='Escape'){
     e.preventDefault()
     if(!e.repeat)back()
@@ -478,6 +482,11 @@ function keyboard(e){
   return false
 }
 function bindPage(){
+  window.addEventListener('keyup',e=>{if(capture)keyboard(e)})
+  window.addEventListener('pointerdown',e=>{
+    if(capture&&e.pointerType==='mouse'&&(e.shiftKey||e.ctrlKey||e.altKey||e.metaKey))keyboard(e)
+  })
+  window.addEventListener('blur',()=>{if(capture)back()})
   for(const svg of document.querySelectorAll('button svg')){
     svg.setAttribute('viewBox','0 0 24 24')
     svg.setAttribute('aria-hidden','true')

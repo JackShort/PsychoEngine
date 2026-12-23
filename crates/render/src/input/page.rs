@@ -1,13 +1,23 @@
 //! The page's face of the input rules, used by `web/input.mjs`. The page has
 //! its own instance of the player module, so these calls never wait for the
 //! worker that runs the game. Structured values cross as JSON.
-use super::{ActionQueue, Binding, Controls, Levels, Moment, Motion, Order, Pad, PlayerInput, Pulse, queue::Change};
+use super::{ActionQueue, Binding, Controls, Levels, Modifiers, Moment, Motion, Order, Pad, PlayerInput, Pulse, queue::Change};
 use crate::{JsResult, err};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
 
 fn parse(text: &str) -> JsResult<Value> {
     serde_json::from_str(text).map_err(err)
+}
+/// The compatibility shell has its own legacy defaults. Check and name
+/// each key with the very same parser as a new game's binding plan.
+#[wasm_bindgen(js_name = bindingCode)]
+pub fn binding_code(code: &str) -> Option<String> {
+    interface::controls::Chord::parse(code).ok().map(|c| c.name())
+}
+#[wasm_bindgen(js_name = bindingSlots)]
+pub fn binding_slots(code: &str) -> Vec<String> {
+    interface::controls::Chord::parse(code).map(|c| c.slots()).unwrap_or_default()
 }
 fn read_levels(text: &str) -> JsResult<Levels> {
     let list: serde_json::Map<String, Value> = serde_json::from_str(text).map_err(err)?;
@@ -59,6 +69,31 @@ impl InputRules {
     pub fn bound(&self, code: &str) -> bool {
         self.input.bound(code)
     }
+    /// Take a snapshot before asynchronous UI routing, including which
+    /// side is held when a physical modifier press was seen.
+    pub fn modifiers(&self, shift: bool, control: bool, alt: bool, meta: bool) -> u16 {
+        self.input.modifiers(Modifiers::flags(shift, control, alt, meta)).bits()
+    }
+    #[wasm_bindgen(js_name = boundWith)]
+    pub fn bound_with(&self, code: &str, modifiers: u16) -> bool {
+        self.input.bound_with(code, Modifiers::from_bits(modifiers))
+    }
+    #[wasm_bindgen(js_name = keyWith)]
+    pub fn key_with(&mut self, code: &str, down: bool, modifiers: u16) {
+        self.input.key_with(code, down, Modifiers::from_bits(modifiers));
+    }
+    #[wasm_bindgen(js_name = buttonWith)]
+    pub fn button_with(&mut self, button: i32, pointer: Option<String>, down: bool, modifiers: u16) {
+        self.input.button_with(i64::from(button), pointer.as_deref(), down, Modifiers::from_bits(modifiers));
+    }
+    #[wasm_bindgen(js_name = captureKey)]
+    pub fn capture_key(&mut self, code: &str, down: bool, modifiers: u16) -> Option<String> {
+        self.input.capture_key(code, down, Modifiers::from_bits(modifiers))
+    }
+    #[wasm_bindgen(js_name = clearCapture)]
+    pub fn clear_capture(&mut self) {
+        self.input.clear_capture();
+    }
     pub fn key(&mut self, code: &str, down: bool) {
         self.input.key(code, down);
     }
@@ -102,7 +137,7 @@ impl InputRules {
     }
     #[wasm_bindgen(js_name = clearQueue)]
     pub fn clear_queue(&mut self) {
-        self.input.queue.clear();
+        self.input.clear_queue();
     }
     /// Add these analog levels, as JSON, to what the queue holds.
     #[wasm_bindgen(js_name = sampleQueue)]

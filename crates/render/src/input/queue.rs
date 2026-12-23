@@ -1,5 +1,5 @@
 //! Bindings and the queue of key, pointer and button transitions.
-use super::{Order, clamp, round3};
+use super::{Modifiers, Order, clamp, round3};
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
 
@@ -98,7 +98,7 @@ struct Edge {
 /// transition is retired when a tick has used it.
 #[derive(Default)]
 pub struct ActionQueue {
-    sources: Vec<(String, Binding)>,
+    sources: Vec<(String, Binding, Modifiers)>,
     edges: Vec<(String, Edge)>,
     sent: Vec<(String, f64)>,
     changes: Vec<Change>,
@@ -111,25 +111,43 @@ impl ActionQueue {
         self.sent.clear();
     }
     pub fn source(&self, source: &str) -> Option<&Binding> {
-        self.sources.iter().find(|(s, _)| s == source).map(|(_, b)| b)
+        self.sources.iter().find(|(s, ..)| s == source).map(|(_, b, _)| b)
     }
     pub fn sources(&self) -> impl Iterator<Item = &str> {
-        self.sources.iter().map(|(s, _)| s.as_str())
+        self.sources.iter().map(|(s, ..)| s.as_str())
     }
     pub fn take_changes(&mut self) -> Vec<Change> {
         std::mem::take(&mut self.changes)
     }
     pub fn set(&mut self, source: &str, binding: &Binding, down: bool) {
-        let at = self.sources.iter().position(|(s, _)| s == source);
+        self.set_with(source, binding, down, Modifiers::default());
+    }
+    /// Release exactly what this physical source pressed. The current
+    /// modifiers may resolve to a completely different binding by now.
+    pub(super) fn release(&mut self, source: &str) {
+        if let Some(binding) = self.source(source).cloned() {
+            self.set(source, &binding, false);
+        }
+    }
+    pub(super) fn release_modifier(&mut self, released: Modifiers, held: Modifiers) {
+        let end: Vec<_> = self.sources.iter()
+            .filter(|(_, _, required)| required.lost(released, held))
+            .map(|(source, ..)| source.clone()).collect();
+        for source in end {
+            self.release(&source);
+        }
+    }
+    pub(super) fn set_with(&mut self, source: &str, binding: &Binding, down: bool, required: Modifiers) {
+        let at = self.sources.iter().position(|(s, ..)| s == source);
         match (at, down) {
             (Some(i), false) => {
                 self.sources.remove(i);
             }
-            (None, true) => self.sources.push((source.into(), binding.clone())),
+            (None, true) => self.sources.push((source.into(), binding.clone(), required)),
             _ => return,
         }
-        let held = self.sources.iter().filter(|(_, b)| b.id == binding.id);
-        let value = clamp(held.map(|(_, b)| if b.sign.is_finite() { b.sign } else { 0. }).sum());
+        let held = self.sources.iter().filter(|(_, b, _)| b.id == binding.id);
+        let value = clamp(held.map(|(_, b, _)| if b.sign.is_finite() { b.sign } else { 0. }).sum());
         self.changes.push(Change { source: source.into(), binding: binding.reference.clone(), action: binding.id.clone(), down, value });
         let at = self.edges.iter().position(|(id, _)| *id == binding.id).unwrap_or_else(|| {
             self.edges.push((binding.id.clone(), Edge::default()));

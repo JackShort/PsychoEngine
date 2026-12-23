@@ -12,7 +12,7 @@ use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::storage::{Saves, Store};
 use crate::video::Video;
-use render::input::{Moment, Motion, Order, PlayerInput, Sample};
+use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
@@ -33,6 +33,19 @@ pub struct Mods {
     pub control: bool,
     pub alt: bool,
     pub meta: bool,
+}
+impl Mods {
+    fn flags(self) -> Modifiers {
+        Modifiers::flags(self.shift, self.control, self.alt, self.meta)
+    }
+    fn pointer(self, mut event: Value) -> Value {
+        event["shift"] = json!(self.shift);
+        event["control"] = json!(self.control || self.meta);
+        event["ctrl"] = json!(self.control);
+        event["alt"] = json!(self.alt);
+        event["meta"] = json!(self.meta);
+        event
+    }
 }
 
 /// What the page asks of pointer lock, on a window.
@@ -826,8 +839,10 @@ impl Platform {
                 }
             }
             "rebind" => {
+                self.input.clear_capture();
                 let reference = d["ref"].as_str().map(String::from);
                 if truthy(&d["listen"]) && reference.as_ref().is_some_and(|r| self.input.controls.bindings.iter().any(|b| &b.reference == r)) {
+                    self.reset_input();
                     self.binding_state.insert("listening".into(), d["ref"].clone());
                     self.binding_state.insert("error".into(), Value::Null);
                     return;
@@ -1008,27 +1023,47 @@ impl Platform {
 
     // Device entry points. The window and the test script both arrive here.
 
+    pub fn listening(&self) -> bool {
+        self.binding_state.get("listening").is_some_and(truthy)
+    }
+    fn capture_key(&mut self, code: &str, down: bool, mods: Mods) {
+        if let Some(code) = self.input.capture_key(code, down, mods.flags()) {
+            let reference = self.binding_state.remove("listening").and_then(|r| r.as_str().map(String::from));
+            if code != "Escape" {
+                let key = if code == "Backspace" { Value::Null } else { json!(code) };
+                self.ops.push(Op::Rebind { reset: false, remap: None, reference, key: Some(key), loading: false });
+            }
+        }
+    }
     pub fn key(&mut self, code: &str, down: bool, repeat: bool, mods: Mods, typed: Option<&str>) {
         if !down {
             self.input.key(code, false);
             self.trace();
+            if self.listening() {
+                self.capture_key(code, false, mods);
+            }
             return;
         }
         if self.composing || !self.ready {
             return;
         }
         let editing = truthy(&self.feedback["editing"]);
-        let listening = self.binding_state.get("listening").filter(|v| truthy(v)).cloned();
-        if !editing && listening.is_none() && display::shortcut(code, mods)
-            && !self.input.bound(code)
-        {
+        if self.listening() {
+            if !repeat {
+                self.capture_key(code, true, mods);
+            }
+            return;
+        }
+        let held = self.input.modifiers(mods.flags());
+        let bound = self.in_game() && self.input.bound_with(code, held);
+        if !editing && display::shortcut(code, mods) && !bound {
             if !repeat && self.phase != "loading" {
                 self.display.toggle();
                 self.cursor_sync();
             }
             return;
         }
-        if editing && !self.last_editor.is_empty() && listening.is_none() {
+        if editing && !self.last_editor.is_empty() {
             let chord = mods.meta || mods.control;
             let select = chord && !mods.alt && code == "KeyA";
             let movement = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown", "Backspace", "Delete"].contains(&code);
@@ -1038,7 +1073,8 @@ impl Platform {
             // A paste reads the system clipboard here, as the page's paste
             // event does.
             if chord && !mods.alt && matches!(code, "KeyC" | "KeyX") {
-                self.route(json!({"type":"key","key":code,"node":self.last_editor,"shift":mods.shift,"control":mods.control,"meta":mods.meta}));
+                self.route(json!({"type":"key","key":code,"node":self.last_editor,"shift":mods.shift,"control":mods.control,
+                    "ctrl":mods.control,"alt":mods.alt,"meta":mods.meta}));
                 return;
             }
             if chord && !mods.alt && code == "KeyV" {
@@ -1058,13 +1094,14 @@ impl Platform {
                     "ArrowDown" if mods.meta => ("End", true),
                     other => (other, mods.control || mods.alt || mods.meta),
                 };
-                self.route(json!({"type":"key","key":key,"node":self.last_editor,"shift":mods.shift,"control":control}));
+                self.route(json!({"type":"key","key":key,"node":self.last_editor,"shift":mods.shift,"control":control,
+                    "ctrl":mods.control,"alt":mods.alt,"meta":mods.meta}));
                 return;
             }
         }
         // Alt with Up or Down opens and closes a focused select.
         let popup = mods.alt && !mods.meta && !mods.control && !editing && matches!(code, "ArrowDown" | "ArrowUp");
-        if (mods.meta || mods.control || mods.alt) && !popup {
+        if (mods.meta || mods.control || mods.alt) && !popup && !bound && Modifiers::code(code).is_none() {
             return;
         }
         if code == "Escape" && self.cursor.locked {
@@ -1074,17 +1111,6 @@ impl Platform {
             return;
         }
         if code == "Escape" && self.now() - self.released_at < 150. {
-            return;
-        }
-        if let Some(reference) = listening {
-            if repeat {
-                return;
-            }
-            self.binding_state.remove("listening");
-            if code != "Escape" {
-                let key = if code == "Backspace" { Value::Null } else { json!(code) };
-                self.ops.push(Op::Rebind { reset: false, remap: None, reference: reference.as_str().map(String::from), key: Some(key), loading: false });
-            }
             return;
         }
         if editing {
@@ -1099,17 +1125,15 @@ impl Platform {
         if repeat {
             return;
         }
-        if self.input.bound(code) && self.phase == "playing" && !truthy(&self.feedback["modal"]) && !editing {
-            self.input.key(code, true);
+        if bound {
+            self.input.key_with(code, true, held);
             self.trace();
             return;
         }
         // The typed character lets a select or list find an entry by name on
         // any keyboard layout.
-        let mut key = json!({"type":"key","key":code,"shift":mods.shift});
-        if mods.alt {
-            key["alt"] = json!(true);
-        }
+        let mut key = json!({"type":"key","key":code,"shift":mods.shift,"control":mods.control,
+            "ctrl":mods.control,"alt":mods.alt,"meta":mods.meta});
         if let Some(text) = typed.filter(|t| !editing && t.chars().count() == 1 && *t != " " && !t.chars().any(char::is_control)) {
             key["text"] = json!(text);
         }
@@ -1149,10 +1173,15 @@ impl Platform {
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
+        let held = self.input.modifiers(mods.flags());
+        if self.listening() && kind == "pointerdown" && device == "mouse" && held.count() > 0 {
+            self.capture_key(&format!("Mouse{button}"), true, mods);
+            return;
+        }
         if device == "mouse" && self.cursor.locked {
             // Never route the frozen screen position into the UI under it.
             if matches!(kind, "pointerdown" | "pointerup") && self.in_game() {
-                self.input.button(button, None, kind == "pointerdown");
+                self.input.button_with(button, None, kind == "pointerdown", held);
                 self.trace();
             }
             return;
@@ -1180,8 +1209,9 @@ impl Platform {
         if kind == "pointercancel" {
             self.reset_input();
         }
-        let mut event = json!({"type":kind,"x":x,"y":y,"button":button,"device":device,"id":id,"shift":mods.shift,"control":mods.control||mods.meta});
+        let mut event = mods.pointer(json!({"type":kind,"x":x,"y":y,"button":button,"device":device,"id":id}));
         if kind == "pointerdown" {
+            event["modifiers"] = json!(held.bits());
             // Second and third presses in place select a word and a line.
             let (t, [px, py], last, count) = self.press;
             let now = self.now();
@@ -1191,8 +1221,8 @@ impl Platform {
         }
         self.route(event);
     }
-    pub fn wheel(&mut self, x: f64, y: f64, delta: f64) {
-        self.route(json!({"type":"wheel","x":x,"y":y,"delta":delta}));
+    pub fn wheel(&mut self, x: f64, y: f64, delta: f64, mods: Mods) {
+        self.route(mods.pointer(json!({"type":"wheel","x":x,"y":y,"delta":delta})));
     }
     pub fn focus(&mut self, focused: bool) {
         if focused {
@@ -1222,6 +1252,8 @@ impl Platform {
         } else {
             self.cursor.release();
             self.input.hub.stop();
+            self.binding_state.remove("listening");
+            self.reset_input();
             if self.phase == "playing" || self.phase == "replay" {
                 self.change("paused");
             }
@@ -1318,9 +1350,10 @@ impl Platform {
                     continue;
                 }
                 let Some(button) = event["button"].as_i64() else { continue };
-                if !down || !consumed(i) {
+                if !down || (self.in_game() && !truthy(&packet["editing"]) && !consumed(i)) {
                     let pointer = (event["device"] != "mouse").then(|| event["id"].to_string());
-                    self.input.button(button, pointer.as_deref(), down);
+                    let held = Modifiers::from_bits(event["modifiers"].as_u64().unwrap_or_default() as u16);
+                    self.input.button_with(button, pointer.as_deref(), down, held);
                     self.trace();
                 }
             }
@@ -1649,6 +1682,17 @@ fn text(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_modifiers_keep_command_and_control_distinct() {
+        let command = Mods { shift: true, control: false, alt: true, meta: true };
+        assert_eq!(command.pointer(json!({})),
+            json!({"shift":true,"control":true,"ctrl":false,"alt":true,"meta":true}));
+        let control = Mods { control: true, ..Mods::default() };
+        assert_eq!(control.pointer(json!({})),
+            json!({"shift":false,"control":true,"ctrl":true,"alt":false,"meta":false}));
+        assert_ne!(command.flags(), control.flags());
+    }
 
     #[test]
     fn quality_comes_from_the_flag_then_the_player_then_the_card() {

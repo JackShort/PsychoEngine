@@ -184,6 +184,30 @@ The official spatial players expose independent settings on `u.game.display`. Re
 
 Desktop remembers the choices per game. Browser storage is local to the origin. A browser that blocks storage still applies the change to the current session. To check the result in a stock player inspection, compare `display.outputSize` with `metrics.graphics.upscaling.resolve`, `internal` and `mode` after a fresh sample.
 
+### Modifier keys and clicks
+
+In `game.play.controls` or `presentation.controls`, use `Control`, `Shift`, `Alt` or `Meta` for either side. Append `Left` or `Right` for a particular key. The aliases `Ctrl`, `Option`, `Command` and `Cmd` work with the same suffixes. `ui.bindings` returns the canonical names.
+
+```js
+const controls = {actions:[
+  {id:"sprint", key:"Shift"},
+  {id:"inspect", key:"KeyI", mouse:0},
+  {id:"remove", key:["Option+Mouse0", "KeyB"]},
+  {id:"mark", key:"Control+Shift+KeyK"},
+  {id:"map", key:"MetaRight"}
+]}
+```
+
+Use `+` between modifiers and a trigger. A trigger can be a physical key or `Mouse0` through `Mouse4` (left, middle, right, back, forward). Use the same strings in axis directions and remaps. A key array offers alternatives. Numeric `mouse` and controller `button` assignments keep their existing meaning.
+
+Hold the modifiers first. The matching binding with the most modifiers wins for that trigger. In this example an ordinary left click inspects, and Option-click removes. Releasing the trigger or a required modifier ends that action. A separately bound modifier stays active while held. Shift still permits plain movement keys. Control, Alt and Meta require an explicit match on a keyboard trigger, so a plain `KeyQ` binding ignores Command+Q. System and browser shortcuts take precedence and may consume a combination.
+
+When `command("rebind", {ref:"mark+", listen:true})` is listening, tap and release a modifier to assign that side, or hold modifiers and press a key or click to assign an either-side combination. Escape cancels. Backspace restores the default. Use `ui.bindings` with a proposed `remap` to check for conflicts. For example, `Alt` and `AltLeft` cannot claim the same physical key for different actions.
+
+For a handled UI click, read `e.detail.alt` in `onPointerDown`, `onPointerUp` or `onPress`. Key, pointer, drag and wheel handlers receive the event's `shift`, `ctrl`, `alt` and `meta` flags. On pointer events `control` still means Control **or** Command. Use `ctrl` for Control alone and `meta` for Command alone. The interface gets the first chance to handle a free pointer. Only unclaimed clicks reach gameplay bindings.
+
+Run `scripts/with-env node tests/e2e/modifier-input.mjs` to check an exported game in Chromium. Set `DESKTOP_PLAYER` to the native player executable to run the same game in a desktop window too.
+
 ### Mouse cursor and relative look
 
 Set `controls.cursor` in the project’s gameplay controls or in `presentation.controls`. A supplied presentation map replaces the gameplay map. Inspect the compiled choice with `ui.bindings` and discover the contract with `ui.schema`.

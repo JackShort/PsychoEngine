@@ -30,6 +30,7 @@ export class SeatControls{
   #error
   #events=[]
   #keys=new ActionQueue()
+  #shared=!!this.#keys.rules?.boundWith
   #pad=new PadHub(this.#keys)
   #haptics=new Haptics(this.#pad)
   #aim=[0,0]
@@ -60,6 +61,7 @@ export class SeatControls{
     const map=JSON.parse(peer.game.bindings(JSON.stringify(layout??null),'{}'))
     map.bindings=map.bindings.filter(b=>this.#axes.has(b.id))
     this.#map=map
+    if(this.#shared)this.#keys.rules.controls(JSON.stringify(map))
     this.#cursor=new PlayCursor(surface,{
       signal:this.#listening.signal,
       lost:()=>{if(this.#active())this.#execute('pause',{})}
@@ -127,10 +129,12 @@ export class SeatControls{
     const on=(target,type,fn,options)=>target.addEventListener(type,fn,{...options,signal:this.#listening.signal})
     const binding=code=>this.#map.bindings.find(b=>b.keys.includes(code))
     on(window,'keydown',e=>{
-      if(!this.#active()||e.altKey||e.ctrlKey||e.metaKey||e.isComposing||e.defaultPrevented)return
+      if(!this.#active()||e.isComposing||e.defaultPrevented)return
       if(this.editing&&e.key.length===1)return
       if(e.target!==this.#entry&&e.target!==this.#surface&&e.target!==document.body)return
       this.#focused=true
+      const claimed=this.#shared&&this.#inGame()&&this.#keys.keyDown(e)
+      if(e.altKey||e.ctrlKey||e.metaKey)return
       this.#unlock()
       if(e.code==='Escape'&&this.#cursor.locked){
         e.preventDefault()
@@ -138,13 +142,14 @@ export class SeatControls{
         return
       }
       if(!this.editing)this.arm(e)
-      const action=binding(e.code)
+      const action=this.#shared?claimed:binding(e.code)
       if(action||e.code.startsWith('Arrow')||['Tab','Space','Enter','Backspace','Escape'].includes(e.code))e.preventDefault()
-      if(e.repeat)return
+      if(e.repeat||claimed)return
       if(!this.modal&&!this.editing&&action)this.#keys.set('key'+e.code,action,true)
-      else this.#route({type:'key',key:e.code,shift:e.shiftKey})
+      else this.#route({type:'key',key:e.code,shift:e.shiftKey,...devices.keyFlags?.(e)})
     })
     on(window,'keyup',e=>{
+      if(this.#shared){this.#keys.keyUp(e);return}
       const action=binding(e.code)
       if(action)this.#keys.set('key'+e.code,action,false)
     })
@@ -156,7 +161,7 @@ export class SeatControls{
     on(this.#surface,'contextmenu',e=>e.preventDefault())
     on(this.#surface,'wheel',e=>{
       e.preventDefault()
-      this.#route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY})
+      this.#route({type:'wheel',x:e.clientX,y:e.clientY,delta:e.deltaY,...devices.pointerFlags?.(e)})
     },{passive:false})
     on(document,'mousemove',e=>{
       if(!this.#cursor.locked||!this.#inGame()||!this.#map.look)return
@@ -166,6 +171,7 @@ export class SeatControls{
     })
     for(const event of ['mousedown','mouseup'])on(document,event,e=>{
       if(!this.#cursor.locked||!this.#inGame())return
+      if(this.#shared){this.#keys.button(e.button,undefined,event==='mousedown',this.#keys.modifiers(e));return}
       const b=this.#map.bindings.find(b=>b.mouse===e.button)
       if(b)this.#keys.set('mouse'+e.button,b,event==='mousedown')
     })
@@ -182,7 +188,8 @@ export class SeatControls{
           this.#surface.setPointerCapture(id)
         }
         if(type==='pointercancel')this.reset()
-        this.#route({type,x,y,device,id,button,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,
+        const modifiers=this.#shared&&type==='pointerdown'?this.#keys.modifiers(e):undefined
+        this.#route({type,x,y,device,id,button,shift:e.shiftKey,control:e.ctrlKey||e.metaKey,...devices.pointerFlags?.(e),modifiers,
           dx:e.movementX,dy:e.movementY})
       })
     }
@@ -276,6 +283,11 @@ export class SeatControls{
         this.#aim[1]=clamp(this.#aim[1]+e.dy*(this.#map.invertY?1:-1)*factor)
       }
       if(e.type!=='pointerdown'&&e.type!=='pointerup')continue
+      if(this.#shared){
+        if(e.type==='pointerup'||(this.#inGame()&&!packet.input?.[i]))
+          this.#keys.button(e.button,e.device==='mouse'?undefined:String(e.id),e.type==='pointerdown',e.modifiers??0)
+        continue
+      }
       const action=this.#map.bindings.find(b=>b.mouse===e.button)
       if(action&&(e.type==='pointerup'||!packet.input?.[i]))
         this.#keys.set('point'+e.id+'-'+e.button,action,e.type==='pointerdown')

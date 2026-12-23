@@ -77,6 +77,10 @@ interface InterfaceEvent {
   source: string
   value?: unknown
   detail: { point?: Point, key?: string, text?: string, from?: string, to?: string,
+    /** Physical Control, Shift, Alt/Option and Meta/Command at event time. */
+    ctrl?: boolean, shift?: boolean, alt?: boolean, meta?: boolean,
+    /** On a pointer, control includes both Control and Command. */
+    control?: boolean, button?: number,
     selection?: TextSelection, anchor?: number, caret?: number,
     checked?: boolean, value?: unknown, previous?: unknown,
     /** A slider's position, or [x, y] inside the element a drop landed on. */
