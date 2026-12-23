@@ -1205,6 +1205,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     var prev_lo=hist_y;var prev_hi=hist_y;
     var hold=0.;
     var replaced=false;
+    var shifted=false;
     if (parked&&(support||shared_edge))||pan>0.{
         let n=rgb_to_ycocg(taa_tonemap(north.rgb));
         let s=rgb_to_ycocg(taa_tonemap(south.rgb));
@@ -1217,6 +1218,11 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
         let spread=max(disjoint.x,max(disjoint.y,disjoint.z));
         let gap=spread/shown_scale(max(hi_y.x,prev_hi.x));
         replaced=gap>.04&&!lasting;
+        // Light that changes on textured ground stays within the clamp for long. The
+        // mean of the neighbourhood tells it, once it is off by more than the
+        // detail there explains. A slat that falls between samples shifts it too.
+        let usual=.2*(hist_y.x+n.x+s.x+e.x+w.x);
+        shifted=parked&&!solid&&abs(mean.x-usual)>.01+max(1.25*sigma.x,.625*(prev_hi.x-prev_lo.x));
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
         // On a still depth edge a bright slat can fall between samples. A
         // darker phase must not magnify that difference and lose the slat.
@@ -1236,7 +1242,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
                 +marks(textureGather(3,history,interpolate_color,old+o))
                 +marks(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
                 +marks(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y)));
-            if changed>=select(2u,3u,still_edge){hold=0.;}
+            if changed>=select(2u,3u,still_edge)||(state>=FRESH&&!solid){hold=0.;}
             else if !still_edge&&!lasting{
                 // A shadow with thin limbs never replaces a whole neighbourhood, so
                 // nothing marks its rim. But a missed detail falls back to what is
@@ -1304,6 +1310,10 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
     var next=select(0u,LEFT,moves||replaced);
+    // History that the clamp or the light has just changed is young again. It must not
+    // be held as a detail, which is how thin shadows left specks.
+    let cut=abs(clipped_y-hist_y)/shown_scale(max(hist_y.x,hi_y.x));
+    if parked&&!moves&&state<LEARNING&&(shifted||max(cut.x,max(cut.y,cut.z))>.06){next=FRESH+2u;}
     if young{
         // The third step stays for about 4 frames, and the last for about 8.
         let on=state<FRESH+2u||(f.counts.w&select(3u,7u,state==STATE))==0u;

@@ -287,15 +287,16 @@ fn a_walking_figure_leaves_no_specks_of_its_shadow() {
     let Some(bench) = Bench::new() else { return };
     let paint = vec3(0.62, 0.58, 0.5);
     // Only the light on a still floor changes. Before the resolve told the rim of
-    // a shadow from a missed detail, 85 to 160 pixels a frame kept old shade.
+    // a shadow from a missed detail, 85 to 160 pixels a frame kept old shade, and
+    // 12 to 54 before it remembered where a colour had just changed.
     for (scale, soft, exposure, limit) in [
-        (1., 3., 1., 3.), (1., 0.6, 1., 35.),
-        (0.66, 3., 1., 20.), (0.66, 0.6, 1., 75.),
-        (0.5, 3., 1., 40.), (0.5, 0.6, 1., 50.),
+        (1., 3., 1., 1.), (1., 0.6, 1., 12.),
+        (0.66, 3., 1., 1.), (0.66, 0.6, 1., 3.),
+        (0.5, 3., 1., 2.), (0.5, 0.6, 1., 7.),
         // Dark paint must not turn the edge of a departing shadow
         // into a stationary detail, even near the black point.
-        (1., 3., 0.35, 3.), (1., 0.6, 0.35, 35.),
-        (1., 3., 0.1, 3.), (1., 0.6, 0.1, 35.),
+        (1., 3., 0.35, 1.), (1., 0.6, 0.35, 3.),
+        (1., 3., 0.1, 1.), (1., 0.6, 0.1, 3.),
     ] {
         let floor = paint * exposure;
         let speed = 4.;
@@ -376,7 +377,7 @@ fn ground_behind_a_dark_bar_settles_soon() {
     let Some(bench) = Bench::new() else { return };
     // When the first sample of uncovered ground kept most of the weight, tiles were
     // off by 3.7, 4.7 and 6.3 of 255 after 2 frames and by 2.3, 3.4 and 4.3 after 9.
-    for (scale, limits) in [(1., [3.4, 2.1]), (0.66, [4., 3.]), (0.5, [5.6, 3.9])] {
+    for (scale, limits) in [(1., [2.6, 1.5]), (0.66, [3.3, 2.1]), (0.5, [3.7, 2.2])] {
         let (warm, end) = (24, 48);
         let at = |n: u32| 20. + 5. * n.saturating_sub(warm).min(end - warm) as f32;
         let view = |p: Vec2, n: u32, speed: f32| {
@@ -400,6 +401,28 @@ fn ground_behind_a_dark_bar_settles_soon() {
             let off = tiles.values().filter(|t| t.1 > 60.).fold(0f32, |most, t| most.max((t.0 / t.1).abs())) * 255.;
             eprintln!("scale {scale}: {after} frames after the bar has stopped a tile is off by {off:.2} of 255");
             assert!(off <= limit, "scale {scale}: {after} frames after the bar has stopped a tile is off by {off} of 255");
+        }
+    }
+}
+
+#[test]
+fn a_soft_shadow_that_comes_to_rest_does_not_trail() {
+    let Some(bench) = Bench::new() else { return };
+    // On textured ground the old shade stays within what the clamp allows, and 800
+    // to 1300 pixels still showed it after 2 frames, 260 to 430 after 9.
+    for (scale, limits) in [(1., [340, 40]), (0.66, [760, 150]), (0.5, [930, 160])] {
+        let (warm, end) = (20, 44);
+        let lit = |p: Vec2, n: u32| {
+            let t = n.saturating_sub(warm).min(end - warm) as f32 / (end - warm) as f32;
+            let out = ((p - vec2(60. + 110. * t, 30. + 34. * t * t)) / vec2(1.6, 0.8)).length();
+            wood(p) * (0.35 + 0.65 * ((out - 14.) / 9. + 0.5).clamp(0., 1.))
+        };
+        let frames = bench.film(scale, end + 10, |p, n| (lit(p, n), GROUND, Vec2::ZERO), |n| n == end + 2 || n == end + 9);
+        let settled = mean(&bench.film(scale, 112, |p, _| (lit(p, end), GROUND, Vec2::ZERO), |n| n >= 96));
+        for ((frame, after), limit) in frames.iter().zip([2, 9]).zip(limits) {
+            let old = frame.iter().zip(&settled).filter(|(a, b)| (*a - *b).abs() > 0.03).count();
+            eprintln!("scale {scale}: {after} frames after the shadow has stopped {old} pixels show where it was");
+            assert!(old <= limit, "scale {scale}: {after} frames after the shadow has stopped {old} pixels show where it was");
         }
     }
 }
