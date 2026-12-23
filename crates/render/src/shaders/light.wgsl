@@ -422,13 +422,38 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
    let inv=1./max(.0001,along_n.w);
    return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
 }
+// Light past the wide grid, about two directions: that of the probes at its
+// edge, which stand in the open or on the ground. They stand too far away to
+// test what they see from there.
+struct LightEdge{n:vec3f,r:vec3f}
+fn grid_edge(p:vec3f,n:vec3f,r:vec3f)->LightEdge{
+   let v=grid_view(2u);
+   if v.ready{
+      let half=(.5*(vec3f(v.dims.xyz)-1.)-vec3f(1.,.75,1.))*v.spacing;
+      let centre=f.grid_reach[2].xyz;
+      let c=grid_corners(clamp(p,centre-half,centre+half),v);
+      var along_n=vec4f(0.);
+      var along_r=vec3f(0.);
+      for(var j=0u;j<8u;j++){
+         let k=(vec3u(j)&vec3u(1u,2u,4u))!=vec3u(0u);
+         let t=select(1.-c.w,c.w,k);
+         let probe=field[grid_at(v,select(c.lo,c.hi,k))];
+         let w=t.x*t.y*t.z*probe_valid(probe);
+         along_n+=vec4f(grid_dir(probe,n)*w,w);
+         along_r+=grid_dir(probe,r)*w;
+      }
+      if along_n.w>.001{return LightEdge(along_n.xyz/along_n.w,along_r/along_n.w);}
+   }
+   return LightEdge(environment_diffuse(n),environment_diffuse(r));
+}
 // Fine, coarse and wide probes in turn, each as far as it reaches, then the
-// directional sky. Most points read one level. A point whose fine probes are
+// edge of the wide ones. Most points read one level. A point whose fine probes are
 // all buried or hidden takes the next level, which keeps its confidence. The
 // wide probes stand so far apart that a cellar can lie between them, all of
 // them outside. There the coarse probes that see the point answer, even at
 // the edge of their grid.
-fn wide_hidden(seen:f32,weight:f32)->f32{return sat(seen*10.)*(1.-sat(weight*1000.));}
+// Probes that a point cannot see still weigh .00032 together: see tap_weight.
+fn wide_hidden(seen:f32,weight:f32)->f32{return sat(seen*10.)*(1.-sat(weight*1000.-.33));}
 fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
     var sum=LightPair(vec3f(0.),vec3f(0.),0.);
     if f.settings.w==3u{return sum;}
@@ -449,7 +474,7 @@ fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
         sum.n+=g.n*t;sum.r+=g.r*t;sum.weight=max(sum.weight,g.weight);
         rest-=t;
     }
-    if rest>.001{sum.n+=environment_diffuse(n)*rest;sum.r+=environment_diffuse(r)*rest;}
+    if rest>.001{let far=grid_edge(p,n,r);sum.n+=far.n*rest;sum.r+=far.r*rest;}
     return sum;
 }
 fn indirect(p:vec3f,n:vec3f)->vec3f{
@@ -471,6 +496,6 @@ fn indirect(p:vec3f,n:vec3f)->vec3f{
         sum+=g.xyz*t;
         rest-=t;
     }
-    if rest>.001{sum+=environment_diffuse(n)*rest;}
+    if rest>.001{sum+=grid_edge(p,n,n).n*rest;}
     return sum;
 }

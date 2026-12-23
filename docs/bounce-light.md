@@ -16,7 +16,7 @@ Three grids share one buffer. All of them follow the focus, the point the camera
 
 A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. The fine one still reaches 3 m below it, into a room under a hole in the ground.
 
-A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid the sky lights the surface.
+A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid a point reads the grid's nearest edge, so far ground keeps the colour and brightness of the ground before it, and no edge crosses a meadow or a hill. Only where the edge has no usable probe does the sky's own estimate light the surface.
 
 A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m.
 
@@ -97,6 +97,9 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
+* On open ground the light lies 4 to 19 percent above the reference, more in red than in blue.
+* Within about a metre of a hole's rim the ground takes some light from probes over the lit room. In the test landscape it is up to 31 percent too bright in the sun and 62 percent in the rim's shade.
+* Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
 * Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
@@ -117,4 +120,4 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 cargo test --locked -p render lighting
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 12 percent of the old light remains half a second after a change, that a slow change never restarts the probes, and that only probes near a change wake. One runs the shaders' visibility test on the graphics card: a probe must light its room up to the corners and nothing past a wall.
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 12 percent of the old light remains half a second after a change, that a slow change never restarts the probes, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.

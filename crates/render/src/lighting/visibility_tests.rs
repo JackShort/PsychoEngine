@@ -1,6 +1,9 @@
 //! What a probe may light, tested on the GPU with the shaders' own functions:
 //! a probe in a closed room reaches every corner of it and nothing past a wall.
-use crate::gpu::{buf, empty, group};
+//! And what a point reads from the three grids together.
+use super::field::Field;
+use crate::gpu::{buf, empty, group, upload};
+use glam::{Vec3, Vec4, vec3};
 use std::task::{Context, Poll, Waker};
 use wgpu::{self as w, BufferUsages as B};
 
@@ -20,16 +23,149 @@ fn part<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
     &source[start..start + source[start..].find(to).unwrap()]
 }
 
-#[test]
-fn a_probe_lights_its_room_up_to_the_corners_and_nothing_past_the_walls() {
+fn device() -> Option<(w::Device, w::Queue)> {
     let instance = w::Instance::default();
-    let Ok(adapter) = block_on(instance.request_adapter(&w::RequestAdapterOptions {
+    let adapter = block_on(instance.request_adapter(&w::RequestAdapterOptions {
         power_preference: w::PowerPreference::HighPerformance,
         ..Default::default()
-    })) else {
-        return;
-    };
-    let Ok((d, q)) = block_on(adapter.request_device(&w::DeviceDescriptor::default())) else { return };
+    }))
+    .ok()?;
+    block_on(adapter.request_device(&w::DeviceDescriptor::default())).ok()
+}
+
+/// Run `main` once and read the first `count` numbers it wrote at binding 0.
+fn run(d: &w::Device, q: &w::Queue, source: String, inputs: &[w::BindGroupEntry], count: usize) -> Vec<f32> {
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("probe light test"),
+        source: w::ShaderSource::Wgsl(source.into()),
+    });
+    let pipe = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        label: None,
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let bytes = count * 4;
+    let (out, back) = (empty(d, "out", B::STORAGE | B::COPY_SRC, bytes), empty(d, "back", B::MAP_READ | B::COPY_DST, bytes));
+    let entries = [&[buf(0, &out)], inputs].concat();
+    let bind = group(d, &pipe, &entries);
+    let mut e = d.create_command_encoder(&Default::default());
+    {
+        let mut pass = e.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(1, 1, 1);
+    }
+    e.copy_buffer_to_buffer(&out, 0, &back, 0, bytes as u64);
+    q.submit([e.finish()]);
+    back.map_async(w::MapMode::Read, .., |r| r.unwrap());
+    d.poll(w::PollType::wait_indefinitely()).unwrap();
+    bytemuck::pod_collect_to_vec(&back.get_mapped_range(..).unwrap())
+}
+
+/// The light that points with an upward normal read around `focus`, where
+/// every probe of a level holds the same light and sees `reach` metres.
+/// The sky's own estimate is 9, so that any use of it shows.
+fn read(d: &w::Device, q: &w::Queue, focus: Vec3, levels: [(f32, f32); 3], points: &[Vec3]) -> Vec<f32> {
+    let mut field = Field::new(false);
+    field.follow(focus);
+    let half = |a: f32, b: f32| u32::from(half::f16::from_f32(a).to_bits()) | u32::from(half::f16::from_f32(b).to_bits()) << 16;
+    let mut probes: Vec<[u32; 16]> = vec![];
+    let mut frame: Vec<Vec4> = vec![];
+    let mut reach: Vec<Vec4> = vec![];
+    for (k, level) in field.levels.iter().enumerate() {
+        let (light, sees) = levels[k];
+        let size = glam::ivec3(level.dims[0] as i32, level.dims[1] as i32, level.dims[2] as i32);
+        for i in 0..level.dims[3] as i32 {
+            let slot = glam::ivec3(i % size.x, i / (size.x * size.z), i / size.x % size.z);
+            let p = level.place(field.first[k] + (slot - field.first[k]).rem_euclid(size));
+            let (mean, square) = (half(sees, sees), half(sees * sees, sees * sees));
+            let (l, none) = (half(light, light), 0);
+            probes.push([
+                p.x.to_bits(), p.y.to_bits(), p.z.to_bits(), 1,
+                l, half(light, 0.), none, none,
+                none, none, mean, mean,
+                mean, square, square, square,
+            ]);
+        }
+        frame.push(level.place(field.first[k]).extend(level.step.x));
+        reach.push(level.centre(focus).extend(level.fade));
+    }
+    frame.push(Vec4::new(field.levels[0].step.y, field.levels[1].step.y, field.levels[2].step.y, 0.));
+    frame.extend(reach);
+    let mut words: Vec<u32> = bytemuck::cast_slice(&frame).to_vec();
+    for level in &field.levels {
+        words.extend(level.dims);
+    }
+    for (k, level) in field.levels.iter().enumerate() {
+        let size = glam::ivec3(level.dims[0] as i32, level.dims[1] as i32, level.dims[2] as i32);
+        let s = field.first[k].rem_euclid(size);
+        words.extend([s.x as u32, s.y as u32, s.z as u32, 0]);
+    }
+    words.extend([0; 4]);
+    let global = include_str!("../shaders/global.wgsl");
+    let light = include_str!("../shaders/light.wgsl");
+    let lookup = &light[light.find("var<private> grid_before").unwrap()..];
+    let end = lookup.find("fn indirect(").unwrap();
+    let end = end + lookup[end..].find("\n}\n").unwrap() + 3;
+    let source = [
+        "struct Frame{grid0:vec4f,grid1:vec4f,grid2:vec4f,grid_params:vec4f,grid_reach:array<vec4f,3>,dims0:vec4u,dims1:vec4u,dims2:vec4u,grid_shift:array<vec4u,3>,settings:vec4u}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+@group(0) @binding(1) var<storage,read> f:Frame;
+@group(0) @binding(2) var<storage,read> field:array<Probe>;
+@group(0) @binding(3) var<storage,read> points:array<vec4f>;
+fn sq(x:f32)->f32{return x*x;}
+fn sat(x:f32)->f32{return clamp(x,0.,1.);}
+fn environment_diffuse(n:vec3f)->vec3f{return vec3f(9.);}
+",
+        part(light, "struct Probe {", "@group"),
+        part(light, "fn probe_pos(", "fn probe_pack_pos("),
+        part(global, "fn grid_dims(", "fn rgb("),
+        // The frame before is only for the update of the probes.
+        &lookup[..end].replace("f.grid_old[level]", "vec4f(0.)"),
+        "@compute @workgroup_size(1) fn main(){
+    for(var i=0u;i<arrayLength(&points);i++){out[i]=indirect(points[i].xyz,vec3f(0.,1.,0.)).x;}
+}",
+    ]
+    .concat();
+    let rows: Vec<Vec4> = points.iter().map(|p| p.extend(0.)).collect();
+    let (f, probes, rows) = (upload(d, "frame", B::STORAGE, &words), upload(d, "probes", B::STORAGE, &probes), upload(d, "points", B::STORAGE, &rows));
+    run(d, q, source, &[buf(1, &f), buf(2, &probes), buf(3, &rows)], points.len())
+}
+
+#[test]
+fn light_on_open_ground_has_no_edge_where_the_probes_end() {
+    let Some((d, q)) = device() else { return };
+    let focus = vec3(103., 7., -41.);
+    // Out to a kilometre, level, up a mountain and down into a valley.
+    let points: Vec<Vec3> = (0..300)
+        .map(|i| {
+            let far = i as f32 * 3.4;
+            focus + vec3(far * 0.8, [-1.5, far * 0.5, -far * 0.4][i % 3], far * 0.6)
+        })
+        .collect();
+    for (p, light) in points.iter().zip(read(&d, &q, focus, [(0.2, 20.); 3], &points)) {
+        assert!((light - 0.2).abs() < 0.004, "{light} at {:?} from the focus", *p - focus);
+    }
+}
+
+#[test]
+fn the_floor_of_a_room_in_a_hole_reads_the_probes_that_see_it() {
+    let Some((d, q)) = device() else { return };
+    // The camera looks at the air 8 m above the floor. The wide probes all
+    // stand outside in bright light and see none of the room.
+    let focus = vec3(24., -3., 14.5);
+    let points: Vec<Vec3> = (0..49).map(|i| vec3(21. + (i % 7) as f32, focus.y - 8., 12. + (i / 7) as f32)).collect();
+    for light in read(&d, &q, focus, [(0.2, 20.), (0.2, 20.), (5., 0.05)], &points) {
+        assert!((light - 0.2).abs() < 0.02, "{light}");
+    }
+}
+
+#[test]
+fn a_probe_lights_its_room_up_to_the_corners_and_nothing_past_the_walls() {
+    let Some((d, q)) = device() else { return };
     let light = include_str!("../shaders/light.wgsl");
     let trace = include_str!("../shaders/probes.wgsl");
     let source = [
@@ -73,32 +209,8 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
 }",
     ]
     .concat();
-    let module = d.create_shader_module(w::ShaderModuleDescriptor {
-        label: Some("probe visibility test"),
-        source: w::ShaderSource::Wgsl(source.into()),
-    });
-    let pipe = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-        label: None,
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let (out, back) = (empty(&d, "out", B::STORAGE | B::COPY_SRC, 8), empty(&d, "back", B::MAP_READ | B::COPY_DST, 8));
-    let bind = group(&d, &pipe, &[buf(0, &out)]);
-    let mut e = d.create_command_encoder(&Default::default());
-    {
-        let mut pass = e.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipe);
-        pass.set_bind_group(0, &bind, &[]);
-        pass.dispatch_workgroups(1, 1, 1);
-    }
-    e.copy_buffer_to_buffer(&out, 0, &back, 0, 8);
-    q.submit([e.finish()]);
-    back.map_async(w::MapMode::Read, .., |r| r.unwrap());
-    d.poll(w::PollType::wait_indefinitely()).unwrap();
-    let [least, past]: [f32; 2] = bytemuck::pod_read_unaligned(&back.get_mapped_range(..).unwrap());
+    let out = run(&d, &q, source, &[], 2);
+    let [least, past] = out[..] else { unreachable!() };
     assert!(least > 0.99, "a point in the room keeps {least} of the light");
     assert!(past < 0.01, "{past} of the light passes a wall");
 }
