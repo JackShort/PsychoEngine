@@ -162,19 +162,6 @@ What a solution needs, read from the code and not tried:
 - **Crowds on a large walk grid.** Above 10,000 free points the heights are dropped (`crates/world/src/navigation/walk/overlay.rs`, `plugins/navigation/src/sim.rs`), so walkers can't tell stacked floors apart. Read in the code.
 - **Plain water beside a hole in a landscape.** `immersion` in `crates/world/src/physics/surface.rs` asks for the ground at the point itself, so a floating body in a room beside the hole probably gets no lift. Read in the code.
 
-### Plugins and holes in a landscape
-
-*Owner: Claude (Mac), in progress.* *Small. Read in the code, not yet seen in a game.* These still take the height of the ground that is missing in a hole of [terrain.landscape](terrain.md). `Terrain::ground` gives no height there.
-
-- **Cloth.** `GroundSample::sample` in `plugins/cloth/src/contact.rs` holds a panel up over the hole.
-- **Particles.** `terrain` in `plugins/vfx/src/sim.rs` lets them land on it.
-- **Fluids.** `terrain_height` in `plugins/fluids/src/solve.rs`, and the bed in `sim.rs` and `detail.rs` there.
-- **Crowds.** `is_safe` in `plugins/crowds/src/steer.rs` asks for walkable ground at that height, which can stop a walker in a room below.
-- **The wave ocean.** `plugins/ocean/src/shelf.rs` and the bed in `render.rs` treat a hole as land. Drawing and simulation agree, so change both together. Lakes, rivers and the plain sea are right.
-- **Rooms wider than their hole.** Film cameras (`plugins/cinema/src/clearance.rs`) and boats (`crates/world/src/physics/fluid.rs`) ask only whether they are below the hole itself. Beside it, but still in the room, a camera is lifted out and a boat finds no water. Bodies handle this in `under` in `crates/world/src/physics/surface.rs`.
-- **Sound.** `crates/world/src/audio/acoustics/probe.rs` lifts a sound or listener just below the rim of a hole up to the missing ground.
-- **Scattered objects.** Scattering and generated content place things at the height of the missing ground.
-
 ## Sound
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
