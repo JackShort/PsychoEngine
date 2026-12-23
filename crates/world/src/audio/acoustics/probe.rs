@@ -220,10 +220,13 @@ impl<'a> Tracer<'a> {
             a = plane.project(a);
             b = plane.project(b);
         } else if self.terrain.form != Landform::Void {
-            // A source resting on the ground is not under it.
-            for p in [&mut a, &mut b] {
-                let h = f64::from(self.terrain.height(p.x as f32, p.z as f32));
-                if p.y - h < 0.05 && p.y - h > -0.5 {
+            // A source resting on the ground is not under it, unless it hangs
+            // below the ceiling of a room there.
+            for (p, own, other) in [(&mut a, from, to), (&mut b, to, from)] {
+                let Some(h) = self.terrain.ground(own.x, own.z).map(f64::from) else {
+                    continue;
+                };
+                if p.y - h < 0.05 && p.y - h > -0.5 && !self.terrain.under_facing(own, other) {
                     p.y = h + 0.05
                 }
             }

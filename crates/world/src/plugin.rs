@@ -269,7 +269,7 @@ pub mod services {
         validate_water_point(point)?;
         let seconds = tick.saturating_sub(1) as f32 / crate::HZ as f32;
         let p = Vec3::from_array(point);
-        let floor = stage.terrain.ground(p.x, p.z);
+        let floor = stage.terrain.ground_at(p, 0.);
         if floor.is_some_and(|h| p.y < h) {
             return Ok(serde_json::Value::Null);
         }

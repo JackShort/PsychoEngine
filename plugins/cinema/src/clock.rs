@@ -652,18 +652,24 @@ impl Director<'_> {
         let clearance = number("clearance", 0., 0., 20.)?;
         let mut correction = 0.;
         let ground = project.game.terrain();
-        if clearance > 0. && !ground.hole(eye.x as f32, eye.z as f32) {
+        let aim = shot.tracks.get("rotation").map(|curve| DQuat::from_array(curve.value(frame).to_array()).normalize());
+        let focus = || shot.number("focusMeters", frame, 10.);
+        let at = aim.map_or(target, |q| eye + q * DVec3::NEG_Z * focus());
+        // Not from a room below a landscape with holes, only out of its ground.
+        if clearance > 0.
+            && !ground.hole(eye.x as f32, eye.z as f32)
+            && !ground.under_facing(eye.as_vec3(), at.as_vec3())
+        {
             let floor = ground.height(eye.x as f32, eye.z as f32) as f64;
             correction = (floor + clearance - eye.y).max(0.);
             eye.y += correction;
         }
-        if let Some(curve) = shot.tracks.get("rotation") {
-            let q = DQuat::from_array(curve.value(frame).to_array()).normalize();
+        if let Some(q) = aim {
             let dir = q * DVec3::NEG_Z;
             let (side, up) = basis(dir, 0.);
             let axis = q * DVec3::X;
             roll = axis.dot(up).atan2(axis.dot(side));
-            target = eye + dir * shot.number("focusMeters", frame, 10.);
+            target = eye + dir * focus();
         }
         ensure!(
             eye.is_finite()

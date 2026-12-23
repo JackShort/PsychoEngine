@@ -274,8 +274,8 @@ impl Scene {
             }
         };
         if let Some(ground) = ground {
-            measure("@terrain", terrain(start.eye, c.eye, radius, ground));
-            if near.crosses(ground) {
+            measure("@terrain", terrain(start.eye, c.eye, radius, below(ground, start.eye, start.target), ground));
+            if near.crosses(below(ground, c.eye, c.target), ground) {
                 near_hits.insert("@terrain".to_owned());
             }
         }
@@ -333,7 +333,7 @@ impl Scene {
             let mut fraction = 1.;
             let mut blocker = None;
             if floor.form != world::Landform::Void {
-                let ground = terrain(start, at, 0., floor);
+                let ground = terrain(start, at, 0., below(floor, start, at), floor);
                 if ground.contact < 1. - 1e-6 {
                     fraction = ground.contact;
                     blocker = Some("@terrain");
@@ -465,20 +465,29 @@ fn sweep(start: DVec3, end: DVec3, a: Box3, b: Box3, radius: f64) -> Sweep {
     }
     result
 }
-fn terrain(a: DVec3, b: DVec3, radius: f64, terrain: &world::Terrain) -> Sweep {
-    let distance = |t: f64| {
+/// Whether a camera is in a room below a landscape with holes and has not just
+/// sunk into its ground.
+fn below(terrain: &world::Terrain, eye: DVec3, target: DVec3) -> bool {
+    terrain.under_facing(eye.as_vec3(), target.as_vec3())
+}
+/// Sweep along the ground from above it or from `below` it. In a hole a camera
+/// can change from one side to the other.
+fn terrain(a: DVec3, b: DVec3, radius: f64, below: bool, terrain: &world::Terrain) -> Sweep {
+    // None where the ground is missing.
+    let above = |t: f64| {
         let p = a.lerp(b, t);
-        // Nothing is near where the ground is missing.
-        if terrain.hole(p.x as f32, p.z as f32) {
-            return f64::INFINITY;
-        }
-        p.y - terrain.height(p.x as f32, p.z as f32) as f64 - radius
+        let (x, z) = (p.x as f32, p.z as f32);
+        (!terrain.hole(x, z)).then(|| p.y - terrain.height(x, z) as f64)
     };
     let steps = (a.distance(b) * 8.).ceil().clamp(1., 4096.) as u32;
     let mut result = Sweep::empty();
+    let mut side = Some(if below { -1. } else { 1. });
     for i in 0..=steps {
         let t = i as f64 / steps as f64;
-        let d = distance(t);
+        let gap = above(t);
+        side = gap.map(|y| side.unwrap_or(if y < 0. { -1. } else { 1. }));
+        let distance = |t: f64| above(t).map_or(f64::INFINITY, |y| y * side.unwrap_or(1.) - radius);
+        let d = gap.map_or(f64::INFINITY, |y| y * side.unwrap_or(1.) - radius);
         if d < 0. && result.contact > 1. && i > 0 {
             let mut left = (i - 1) as f64 / steps as f64;
             let mut right = t;
@@ -537,12 +546,13 @@ impl Plane {
         }
         true
     }
-    fn crosses(&self, terrain: &world::Terrain) -> bool {
+    fn crosses(&self, below: bool, terrain: &world::Terrain) -> bool {
         for x in [-1., 0., 1.] {
             for y in [-1., 0., 1.] {
                 let p = self.center + self.right * x + self.up * y;
                 let (u, v) = (p.x as f32, p.z as f32);
-                if p.y <= terrain.height(u, v) as f64 && !terrain.hole(u, v) {
+                let h = terrain.height(u, v) as f64;
+                if (if below { p.y >= h } else { p.y <= h }) && !terrain.hole(u, v) {
                     return true;
                 }
             }
@@ -562,16 +572,24 @@ mod tests {
     #[test]
     fn a_camera_below_a_hole_is_not_buried() {
         let ground = sunken();
-        // Inside the room, then up through the hole and out over the ground.
-        for (a, b) in [([-2., -1., 0.], [2., -1., 0.]), ([0., -1., 0.], [9., 14., 0.])] {
-            let s = terrain(a.into(), b.into(), 0.25, &ground);
+        let sweep = |a: [f64; 3], b: [f64; 3], radius, facing: [f64; 3]| {
+            terrain(a.into(), b.into(), radius, below(&ground, a.into(), facing.into()), &ground)
+        };
+        // Inside the room, then up through the hole and out over the ground,
+        // and to where the room reaches past the hole.
+        for (a, b) in [([-2., -1., 0.], [2., -1., 0.]), ([0., -1., 0.], [9., 14., 0.]), ([0., -1., 0.], [10., -1., 0.]), ([10., -1., 0.], [16., 2., 0.])] {
+            let s = sweep(a, b, 0.25, b);
             assert!(s.contact > 1. && s.clearance > 0., "{a:?} {b:?}: {} {}", s.contact, s.clearance);
         }
-        // Soil beside the room still stops a camera and a sight line.
-        let s = terrain([0., -1., 0.].into(), [10., -1., 0.].into(), 0., &ground);
-        assert!((s.contact - 0.4).abs() < 0.02, "{}", s.contact);
-        let near = |x: f64| Plane { center: DVec3::new(x, -1., 0.), right: DVec3::X * 0.1, up: DVec3::Y * 0.1 };
-        assert!(!near(0.).crosses(&ground) && near(6.).crosses(&ground));
+        // The ground stops a camera from both sides.
+        let up = sweep([10., -1., 0.], [10., 9., 0.], 0., [0., -1., 0.]);
+        let down = sweep([10., 9., 0.], [10., -1., 0.], 0., [10., -1., 0.]);
+        assert!((up.contact - 0.4).abs() < 0.02 && (down.contact - 0.6).abs() < 0.02, "{} {}", up.contact, down.contact);
+        // A camera that looks up through the soil has sunk into it.
+        assert!(sweep([10., 2.5, 0.], [11., 2.5, 0.], 0., [20., 6., 0.]).clearance < 0.);
+        let near = |x: f64, y: f64| Plane { center: DVec3::new(x, y, 0.), right: DVec3::X * 0.1, up: DVec3::Y * 0.1 };
+        assert!(!near(0., -1.).crosses(true, &ground) && !near(6., -1.).crosses(true, &ground));
+        assert!(near(6., -1.).crosses(false, &ground) && near(6., 2.95).crosses(true, &ground));
     }
     #[test]
     fn sweep_rounds_the_corners() {

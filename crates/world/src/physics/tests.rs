@@ -1236,6 +1236,14 @@ fn bodies_float_in_a_pool_below_a_hole() {
         let y = w.pose("float").unwrap().translation[1];
         assert!(y.abs() < 0.02, "native {}: {y}", native.is_some());
     }
+    // The room is wider than its hole. The ground above it is no bank.
+    let mut w = Physics::default();
+    put(&mut w, "float", Body { buoyancy: 2., ..body(cube(0.5, 0.25, 0.5)) }, [9., -2., 0.]);
+    for tick in 1..=600 {
+        w.step_at_with_water(&sea, 0., tick, Some(&field)).unwrap();
+    }
+    let y = w.pose("float").unwrap().translation[1];
+    assert!(y.abs() < 0.02, "beside the hole: {y}");
 }
 
 #[test]

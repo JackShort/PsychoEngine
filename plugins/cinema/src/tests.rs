@@ -269,11 +269,12 @@ fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
     );
     let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
     let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
-    for (x, height) in [(0., -1.), (10., 4.)] {
+    // Beside the hole the room goes on, unless the camera looks out of the soil.
+    for (x, look, height) in [(0., -1., -1.), (10., -1., -1.), (10., 6., 4.)] {
         let seq: timeline::Sequence = serde_json::from_value(json!({
             "version": 1, "title": "Sunken room", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
             "shots": [{"id": "hold", "range": [0, 24], "startTick": 0, "speed": 0, "muteEvents": true,
-                "tracks": {"eye": [x, -1, 0], "target": [x, -1, -3], "clearance": 1}}]
+                "tracks": {"eye": [x, -1, 0], "target": [x, look, -3], "clearance": 1}}]
         }))
         .unwrap();
         seq.validate(&p).unwrap();
@@ -281,6 +282,6 @@ fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
         let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
         let sample = director.describe(12).unwrap();
         let eye = sample["views"][0]["camera"]["eye"][1].as_f64().unwrap();
-        assert!((eye - height).abs() < 1e-3, "{x}: {eye}");
+        assert!((eye - height).abs() < 1e-3, "{x} {look}: {eye}");
     }
 }

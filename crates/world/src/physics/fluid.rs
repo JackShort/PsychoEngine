@@ -57,6 +57,8 @@ type DeckPose<'a> = &'a dyn Fn(&str) -> Option<(glam::Vec3, glam::Quat)>;
 struct Vessel<'a, 'b> {
     body: &'a Rigid<'b>,
     terrain: &'a Terrain,
+    /// The hull floats in a room below the ground, which does not cover it.
+    below: bool,
     water: &'a dyn WaterField,
     deck_pose: DeckPose<'a>,
     gravity: V,
@@ -81,7 +83,7 @@ impl<'a, 'b> Vessel<'a, 'b> {
         }
         let n = crate::plugin::services::validate_water_sample(&s)?;
         s.normal = n;
-        if self.terrain.ground(p.x, p.z).is_some_and(|h| h >= s.height) {
+        if !self.below && self.terrain.ground(p.x, p.z).is_some_and(|h| h >= s.height) {
             return Ok(None);
         }
         Ok(Some(s))
@@ -224,6 +226,7 @@ impl Rigid<'_> {
         let mut vessel = Vessel {
             body: self,
             terrain,
+            below: geometry::surface::under(self.collider(), terrain),
             water: field,
             deck_pose,
             gravity,

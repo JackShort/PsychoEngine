@@ -580,6 +580,19 @@ fn tracer_folds_materials_softens_edges_and_respects_filters() {
     let mut t = Tracer::new(&w, &ground, &config);
     assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., 0., -8.), 5).unwrap(), Obstruction::CLEAR);
     assert_eq!(t.path(vec3(50., 2., 0.), vec3(50., -3., -8.), 1).unwrap(), Obstruction { transmission: 0.03, lowpass: 500. });
+    // Beside a hole, a sound just below the ground hangs in the room there. The
+    // line to it is so flat that a lifted end would leave the ground in between.
+    let ground: Terrain = serde_json::from_value(json!({"form":"flat","elevation":0,
+        "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
+    .unwrap();
+    let mut t = Tracer::new(&w, &ground, &config);
+    let (ear, speaker) = (vec3(24., -0.8, 14.), vec3(14., -0.3, 14.));
+    assert_eq!(t.path(ear, speaker, 1).unwrap(), Obstruction::CLEAR);
+    assert_eq!(t.path(speaker, ear, 1).unwrap(), Obstruction::CLEAR);
+    // From above it has only sunk in, and the room itself is out of hearing.
+    let above = vec3(19., 2., 14.);
+    assert_eq!(t.path(above, speaker, 1).unwrap(), Obstruction::CLEAR);
+    assert_eq!(t.path(above, ear, 1).unwrap(), Obstruction { transmission: 0.03, lowpass: 500. });
 }
 
 /// The same file is mixed by the Wasm player in tests/e2e/spatial-audio-wasm.mjs.

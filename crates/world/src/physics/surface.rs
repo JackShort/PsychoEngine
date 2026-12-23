@@ -45,7 +45,7 @@ pub(in crate::physics) fn plane(t: &Terrain) -> bool {
 /// Ground with holes is a thin sheet with two sides. A body whose centre lies
 /// well under it belongs to the space below, where the sheet is a ceiling.
 /// Half a body may sink through from either side before it changes over.
-fn under(c: Collider, t: &Terrain) -> bool {
+pub(in crate::physics) fn under(c: Collider, t: &Terrain) -> bool {
     if !t.has_holes() {
         return false;
     }

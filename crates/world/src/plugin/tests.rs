@@ -1490,10 +1490,10 @@ fn water_queries_reach_a_pool_below_a_hole() {
     let script = r#"
         return {
             step(f) {
-                const at=(x)=>({ type: "water", point: [x, -1, 0] })
+                const at=(x,y)=>({ type: "water", point: [x, y, 0] })
                 return {
-                    state: f.hits.pool !== undefined ? { pool: f.hits.pool, soil: f.hits.soil === null } : {},
-                    queries: { pool: at(0), soil: at(20) }
+                    state: f.hits.pool !== undefined ? { pool: f.hits.pool, beside: f.hits.beside, bank: f.hits.bank === null } : {},
+                    queries: { pool: at(0,-1), beside: at(20,-1), bank: at(20,4) }
                 }
             }
         }
@@ -1511,10 +1511,13 @@ fn water_queries_reach_a_pool_below_a_hole() {
     let mut run = Run::new_with_plugins(&p, &code, 7, 0, Arc::new(PluginRegistry::new())).unwrap();
     run.advance(2).unwrap();
     let state = &run.state.play.as_ref().unwrap().state;
-    assert_eq!(state["soil"], json!(true), "{state:?}");
-    assert_eq!(state["pool"]["depth"].as_f64(), Some(1.), "{state:?}");
-    // The missing ground is not the pool's floor.
-    assert_eq!(state["pool"]["waterDepth"], json!(null));
+    assert_eq!(state["bank"], json!(true), "{state:?}");
+    // The room below may reach past the hole. In neither place is the ground
+    // above the pool its floor.
+    for at in ["pool", "beside"] {
+        assert_eq!(state[at]["depth"].as_f64(), Some(1.), "{at} {state:?}");
+        assert_eq!(state[at]["waterDepth"], json!(null));
+    }
 }
 
 #[test]
