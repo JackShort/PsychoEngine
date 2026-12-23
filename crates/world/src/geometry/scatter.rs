@@ -59,10 +59,16 @@ pub struct Placement {
     pub transform: Transform,
     pub variation: u32,
 }
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Rejections {
     pub region: u32,
+    /// Candidates over a hole of a landscape, where nothing can stand.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub hole: u32,
     pub spacing: u32,
     pub height: u32,
     pub slope: u32,
@@ -183,6 +189,10 @@ impl Scatter {
                 let point = DVec2::new(f64::from(x), f64::from(z));
                 if !masks.is_empty() && !masks.iter().any(|poly| poly.contains(point.to_array())) {
                     result.rejected.region += 1;
+                    continue;
+                }
+                if t.hole(x, z) {
+                    result.rejected.hole += 1;
                     continue;
                 }
                 let cell = if spacing > 0. {

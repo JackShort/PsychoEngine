@@ -366,7 +366,11 @@ impl VegetationState {
             }
             let curr = [pose.translation[0], pose.translation[2]];
             let ground_y = if ctx.stage.terrain.has_ground() {
-                ctx.stage.terrain.height(curr[0], curr[1])
+                // Nothing grows in a hole or in a room below the ground.
+                match ctx.stage.terrain.ground_at(pose.translation.into(), 0.25) {
+                    Some(y) => y,
+                    None => continue,
+                }
             } else {
                 0.0
             };

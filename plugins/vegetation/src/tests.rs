@@ -731,6 +731,23 @@ fn trampling_sweep_recovery_and_physics_body_bending() {
     let b = run_query(&state, 1, 1, "bend", json!({"point": [1.0, 0.0]}), &stage, &physics, &poses, &other, &reg);
     assert!(b["angle"].as_f64().unwrap() > 0.1);
 
+    // Nothing grows over a hole of a landscape, and nobody in the room below
+    // bends what grows on the ground above.
+    let mut proj = flat_project(Some(json!({"groundcover": {"enabled": true, "density": 2.0},
+        "stands": [{"bounds": [-6, -6, 6, 6], "density": 4.0}]})));
+    proj.game.terrain.as_mut().unwrap().landscape = Some(
+        serde_json::from_value(json!({"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]})).unwrap(),
+    );
+    let land = Stage::from_project(&proj);
+    let mut room = Physics::new(Default::default()).unwrap();
+    room.insert("runner", &runner, [9.0, -2.0, 0.0], Quat::IDENTITY.to_array()).unwrap();
+    let mut lawn = init_state(&proj, 1);
+    step_tick(&mut lawn, 1, 1, &land, &mut room, &mut poses, &other, &reg).unwrap();
+    let grown = &lawn.gpu_instances;
+    let over = grown.iter().filter(|p| land.terrain.hole(p.pos_height[0], p.pos_height[2])).count();
+    assert!(over == 0 && grown.len() > 100, "{over} of {} over the hole", grown.len());
+    assert!(lawn.contacts.is_empty(), "{:?}", lawn.contacts);
+
     // Explicit script trample command also bends foliage.
     let ack = run_cmd(
         &mut state,

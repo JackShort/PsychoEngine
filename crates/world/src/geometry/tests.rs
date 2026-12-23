@@ -578,6 +578,12 @@ fn scatter_honors_mask_spacing_surface_normals_and_independent_slots() {
             .chain(last.placements)
             .collect::<Vec<_>>()
     );
+    // Nothing stands over a hole of a landscape.
+    assert!(serde_json::to_value(&all.rejected).unwrap().get("hole").is_none());
+    t.landscape = Some(from(json!({"cells":64,"spacing":1.,"holes":[{"center":[3,3],"size":[2,2]}]})));
+    let around = spec.build(&t, 0., None).unwrap();
+    assert!(around.rejected.hole > 0);
+    assert!(around.placements.iter().all(|p| !t.hole(p.transform.translation[0], p.transform.translation[2])));
 }
 
 #[cfg(feature = "compiler")]

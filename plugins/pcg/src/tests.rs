@@ -922,6 +922,39 @@ fn landscape_operations_paint_cut_and_report_what_they_need() -> Result<()> {
     assert!(!p.game.terrain().hole(8., 0.));
     patch(&mut p, "terrain.hole", &hole)?;
     assert!(p.game.terrain().hole(8., 0.) && !p.game.terrain().hole(12., 0.));
+    // No way of placing points puts one over the hole.
+    let mut placed = p.clone();
+    patch(
+        &mut placed,
+        "scene.patch",
+        &json!({"ops":[{"op":"prefab.define","prefab":"post","tree":{"children":{
+            "pole":{"at":[0,0.5,0],"components":{
+                "Visual":{"kind":"box","size":[0.2,1,0.2],"color":"#444444"}}}}}}]}),
+    )?;
+    let area = json!([2.5, -5.5, 13.5, 5.5]);
+    let line = json!({"kind":"linear","points":[[2,0,0],[14,0,0]]});
+    for (id, sample, snap) in [
+        ("grid", json!({"mode":"grid","bounds":area,"spacing":1}), false),
+        ("random", json!({"mode":"random","bounds":area,"count":80}), false),
+        ("spline", json!({"mode":"spline","spline":line,"count":25}), false),
+        ("snapped", json!({"mode":"grid","bounds":area,"spacing":1,"conformTerrain":false}), true),
+    ] {
+        let mut sample = sample;
+        sample["type"] = json!("sample");
+        sample["id"] = json!("s");
+        let recipe = json!({"seed":7,"nodes":[sample,
+            {"type":"transform","id":"t","input":"s","snapTerrain":snap},
+            {"type":"spawnPrefab","id":"o","input":"t","prefab":"post"}]});
+        let out = patch(&mut placed, "geometry.pcg", &json!({"id":id,"recipe":recipe}))?;
+        let own = format!("{id}--");
+        let posts = placed.scene.entities.iter();
+        let posts: Vec<_> = posts.filter(|e| e.parent.is_none() && e.id.starts_with(&own)).collect();
+        assert!(posts.len() > 10, "{id} {out}");
+        for e in posts {
+            let [x, _, z] = e.components.transform.translation;
+            assert!(!p.game.terrain().hole(x, z), "{id} {x} {z}");
+        }
+    }
     patch(
         &mut p,
         "terrain.brush",

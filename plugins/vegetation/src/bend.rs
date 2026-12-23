@@ -332,6 +332,9 @@ fn scatter_canopy(
         let ang = rng.unit() * TAU;
         let x = canopy.center[0] + r * libm::cosf(ang);
         let z = canopy.center[2] + r * libm::sinf(ang);
+        if terrain.hole(x, z) {
+            continue;
+        }
         let surf = SurfaceSample::sample(terrain, water, water_y, x, z, 0.0);
         let y = if surf.ground { surf.height } else { canopy.center[1] };
         let n = if surf.ground { surf.normal } else { [0.0, 1.0, 0.0] };
@@ -380,6 +383,9 @@ fn scatter_stand(
         let z = rng.range(z0, z1);
         let surf = SurfaceSample::sample(terrain, water, water_y, x, z, 0.0);
         if !surf.ground || surf.normal[1] < max_cos || surf.bank < stand.shore_margin_m {
+            continue;
+        }
+        if terrain.hole(x, z) {
             continue;
         }
         if terrain.road(x, z) < config.groundcover.road_clearance_m {
@@ -434,6 +440,7 @@ fn scatter_groundcover(
             || surf.normal[1] < max_cos
             || surf.bank < gc.shore_clearance_m
             || terrain.road(x, z) < gc.road_clearance_m
+            || terrain.hole(x, z)
         {
             continue;
         }

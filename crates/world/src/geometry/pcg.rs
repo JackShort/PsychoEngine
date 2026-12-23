@@ -328,6 +328,9 @@ impl PcgGraph {
                             };
                             let sample = arc.at_distance(len * frac)?;
                             let mut pos = sample.position;
+                            if *conform_terrain && terrain.hole(pos[0], pos[2]) {
+                                continue;
+                            }
                             if *conform_terrain && terrain.form != Landform::Void {
                                 pos[1] = terrain.height(pos[0], pos[2]);
                             }
@@ -392,6 +395,11 @@ impl PcgGraph {
                                     if !masks.is_empty() && !masks.iter().any(|m| m.contains([f64::from(x), f64::from(z)])) {
                                         continue;
                                     }
+                                    if *conform_terrain && terrain.hole(x, z) {
+                                        // Keep the slots of the points behind the hole.
+                                        slot += 1;
+                                        continue;
+                                    }
                                     let y = if *conform_terrain && terrain.form != Landform::Void {
                                         terrain.height(x, z)
                                     } else {
@@ -432,6 +440,9 @@ impl PcgGraph {
                                     let z = (f64::from(z0) + f64::from(z1 - z0) * stream.unit()?) as f32;
                                     let pt2 = DVec2::new(f64::from(x), f64::from(z));
                                     if !masks.is_empty() && !masks.iter().any(|m| m.contains(pt2.to_array())) {
+                                        continue;
+                                    }
+                                    if *conform_terrain && terrain.hole(x, z) {
                                         continue;
                                     }
                                     if sp > 0. {
@@ -686,6 +697,9 @@ impl PcgGraph {
                         let jz = if jitter_translation[2] > 0. { (s.unit()? * 2. - 1.) * f64::from(jitter_translation[2]) } else { 0. };
                         let x = pt.transform.translation[0] + offset[0] + jx as f32;
                         let z = pt.transform.translation[2] + offset[2] + jz as f32;
+                        if *snap_terrain && terrain.hole(x, z) {
+                            continue;
+                        }
                         let y = if *snap_terrain && terrain.form != Landform::Void {
                             terrain.height(x, z) + offset[1] + jy as f32
                         } else {

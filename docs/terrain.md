@@ -50,6 +50,7 @@ Rooms may reach past their hole. On a landscape with holes everything that lies 
 - **Fluid regions** with `terrain:true` stand on their own floor over a hole and in a room.
 - **Crowds** look for walkable ground at the height of their feet there.
 - **Film cameras** may stand in a hole or in the room beside it, and a shot’s `clearance` does not lift them there. A camera has only sunk into a slope, and is lifted, when the straight line to its target comes up through the ground. A sound close below the ground is told apart in the same way.
+- **Scattered objects** leave a hole free: `geometry.scatter`, `geometry.pcg` points placed on the terrain, and plants.
 
 Without holes a thing under the ground has always just sunk into it.
 
