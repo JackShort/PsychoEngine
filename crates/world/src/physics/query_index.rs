@@ -86,16 +86,93 @@ impl Node {
     }
 }
 
+fn root<T: Named>(items: &mut [Item<T>]) -> Option<Node> {
+    (!items.is_empty()).then(|| Node::build(items, 0))
+}
+
+/// The enabled static bodies with a tree over their bounds. Most of a world is
+/// scenery that rests from one tick to the next, so its tree does too.
+struct Fixed {
+    plane: Option<Plane>,
+    rows: Vec<(String, SharedBody, [f32; 3], [f32; 4])>,
+    items: Vec<Item<String>>,
+    root: Option<Node>,
+}
+impl Fixed {
+    fn build(p: &Physics) -> Self {
+        let plane = p.config().plane;
+        let mut items = Self::bodies(p)
+            .map(|(id, e)| Item {
+                bounds: Collider::from_entry(e).bounds_in(plane),
+                data: id.clone(),
+            })
+            .collect::<Vec<_>>();
+        Self {
+            plane,
+            rows: Self::bodies(p)
+                .map(|(id, e)| (id.clone(), e.body.clone(), e.pose.translation, e.pose.rotation))
+                .collect(),
+            root: root(&mut items),
+            items,
+        }
+    }
+    fn bodies(p: &Physics) -> impl Iterator<Item = (&String, &Entry)> {
+        p.0.bodies.iter().filter(|(_, e)| e.body.kind == BodyKind::Static && e.pose.enabled)
+    }
+    fn holds(&self, p: &Physics) -> bool {
+        let mut rows = self.rows.iter();
+        self.plane == p.config().plane
+            && Self::bodies(p).all(|(id, e)| {
+                rows.next().is_some_and(|(key, body, at, turn)| {
+                    *at == e.pose.translation && *turn == e.pose.rotation && key == id && *body == e.body
+                })
+            })
+            && rows.next().is_none()
+    }
+}
+/// The last tree of what is fixed. It follows from the bodies alone, so it is
+/// neither saved nor compared, and copies of a world share it.
+#[derive(Default)]
+pub(in crate::physics) struct FixedCache(std::sync::Mutex<Option<std::sync::Arc<Fixed>>>);
+impl FixedCache {
+    fn get(&self, p: &Physics) -> std::sync::Arc<Fixed> {
+        let mut last = self.0.lock().unwrap();
+        match &*last {
+            Some(tree) if tree.holds(p) => tree.clone(),
+            _ => last.insert(std::sync::Arc::new(Fixed::build(p))).clone(),
+        }
+    }
+}
+impl Clone for FixedCache {
+    fn clone(&self) -> Self {
+        Self(std::sync::Mutex::new(self.0.lock().unwrap().clone()))
+    }
+}
+impl PartialEq for FixedCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for FixedCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FixedCache")
+    }
+}
+
 /// Construct once per immutable frame for batched perception, scattering or
 /// inspection. Results, filtering and stable ordering match Physics::query.
 pub struct QueryIndex<'a> {
     pub(in crate::physics) physics: &'a Physics,
+    fixed: Option<std::sync::Arc<Fixed>>,
     items: Vec<Item<(&'a str, &'a Entry)>>,
     root: Option<Node>,
 }
 impl Physics {
     pub fn query_index(&self) -> QueryIndex<'_> {
-        self.query_index_where(|_, _, _| true)
+        QueryIndex {
+            fixed: Some(self.0.fixed.get(self)),
+            ..self.query_index_where(|_, body, _| body.kind != BodyKind::Static)
+        }
     }
     /// Build a narrow immutable query set, e.g. just the mobile blockers
     /// overlaying a precomputed navigation mesh.
@@ -113,16 +190,21 @@ impl Physics {
                 bounds: Collider::from_entry(e).bounds_in(self.config().plane),
             })
             .collect::<Vec<_>>();
-        let root = (!items.is_empty()).then(|| Node::build(&mut items, 0));
         QueryIndex {
             physics: self,
+            fixed: None,
+            root: root(&mut items),
             items,
-            root,
         }
     }
 }
 impl QueryIndex<'_> {
     pub(super) fn visit(&self, region: Bounds, f: &mut impl FnMut(&str, &Entry)) {
+        if let Some(fixed) = &self.fixed
+            && let Some(root) = &fixed.root
+        {
+            root.visit(&fixed.items, region, &mut |id| f(id, &self.physics.0.bodies[id]));
+        }
         if let Some(root) = &self.root {
             root.visit(&self.items, region, &mut |&(id, body)| f(id, body));
         }
@@ -167,6 +249,7 @@ pub(crate) struct FrameQueries {
     stats: std::cell::Cell<ScanStats>,
 }
 pub(crate) struct FrameTree {
+    fixed: std::sync::Arc<Fixed>,
     items: Vec<Item<String>>,
     root: Option<Node>,
 }
@@ -185,7 +268,7 @@ impl FrameTree {
         let mut items =
             p.0.bodies
                 .iter()
-                .filter(|(_, e)| e.pose.enabled)
+                .filter(|(_, e)| e.pose.enabled && e.body.kind != BodyKind::Static)
                 .map(|(id, e)| {
                     let mut bounds = Collider::from_entry(e).bounds_in(plane);
                     if e.body.kind == BodyKind::Kinematic {
@@ -199,13 +282,18 @@ impl FrameTree {
                     }
                 })
                 .collect::<Vec<_>>();
-        let root = (!items.is_empty()).then(|| Node::build(&mut items, 0));
-        Self { items, root }
-    }
-    pub(super) fn visit(&self, p: &Physics, bounds: Bounds, f: &mut impl FnMut(&str, &Entry)) {
-        if let Some(root) = &self.root {
-            root.visit(&self.items, bounds, &mut |id| f(id, &p.0.bodies[id]));
+        Self {
+            fixed: p.0.fixed.get(p),
+            root: root(&mut items),
+            items,
         }
+    }
+    /// Return the number of bounds that were tested.
+    pub(super) fn visit(&self, p: &Physics, bounds: Bounds, f: &mut impl FnMut(&str, &Entry)) -> usize {
+        [(&self.fixed.items, &self.fixed.root), (&self.items, &self.root)]
+            .into_iter()
+            .filter_map(|(items, root)| Some(root.as_ref()?.visit(items, bounds, &mut |id| f(id, &p.0.bodies[id]))))
+            .sum()
     }
 }
 impl FrameQueries {
@@ -241,12 +329,10 @@ impl FrameQueries {
         {
             let tree = self.tree.get_or_init(|| FrameTree::build(p));
             stats.builds = 1;
-            if let Some(root) = &tree.root {
-                stats.bounds_tests += root.visit(&tree.items, bounds, &mut |id| {
-                    stats.candidates += 1;
-                    f(id, &p.0.bodies[id])
-                }) as u64;
-            }
+            stats.bounds_tests += tree.visit(p, bounds, &mut |id, e| {
+                stats.candidates += 1;
+                f(id, e)
+            }) as u64;
         } else {
             stats.candidates += p.len() as u64;
             for (id, e) in &p.0.bodies {

@@ -2071,6 +2071,27 @@ fn frame_query_bounds_scale_with_local_hits_in_a_sparse_scene() {
     assert_eq!(stats.full_scan, 65536);
     assert_eq!(stats.candidates, 64);
     assert!(stats.bounds_tests < 2048, "{stats:?}");
+
+    // The tree of what is fixed stays for the next frame, until some of it changes.
+    let down = |x: f32, z: f32| ray([x, 5., z], [0., -1., 0.]);
+    let check = |p: &Physics, x: f32, z: f32, hit: Option<&str>| {
+        let cache = FrameQueries::default();
+        cache.expect(64);
+        let hits = cache.cast(p, &t, &down(x, z)).unwrap();
+        assert_eq!(hits, p.query(&t, &down(x, z)).unwrap());
+        assert_eq!(hits, p.query_index().query(&t, &down(x, z)).unwrap());
+        assert_eq!(hits.first().map(|h| h.id.as_str()), hit);
+    };
+    let before = p.clone();
+    p.apply("item0", BodyAction::Enabled(false)).unwrap();
+    check(&p, 0., 0., None);
+    p.apply("item1", BodyAction::Teleport { translation: [-9., 0., 0.], rotation: IDENTITY }).unwrap();
+    check(&p, 3., 0., None);
+    check(&p, -9., 0., Some("item1"));
+    put(&mut p, "new", solid(cube(0.5, 0.5, 0.5)), [-20., 0., 0.]);
+    check(&p, -20., 0., Some("new"));
+    check(&before, 3., 0., Some("item1"));
+    check(&before, -20., 0., None);
 }
 
 #[test]

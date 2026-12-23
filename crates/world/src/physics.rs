@@ -865,6 +865,8 @@ struct Snapshot {
     /// Omitted when unconstrained (`UNLIMITED_COUNT`) to preserve v1 checkpoint byte parity.
     #[serde(default, rename = "bodyLimit", skip_serializing_if = "Option::is_none")]
     body_limit: Option<usize>,
+    #[serde(skip)]
+    fixed: query::FixedCache,
 }
 
 /// A complete, ordered checkpoint. All scalar fields are finite by construction,
