@@ -60,7 +60,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Smaller rendering items
 
-- **Live cloth is expensive on the graphics card.** *Owner: Claude (Mac), in progress.* Eight capes of 392 triangles take about 7 ms at 60 frames per second and 14 ms at 30 on an M2 Max, nearly all of it gaps between small dispatches: 80 of the 83 in a substep solve one small batch of constraints each (`cloth_passes` in `plugins/cloth/src/xpbd/mod.rs`). *Medium.*
+- **Flat cloth trembles in its bending.** *Owner: Claude (Mac), in progress.* Close to a flat rest shape the bend constraint turns the last bit of a number into 2 to 4 mm at once, and into up to 2.6 cm with one substep and one iteration. `acos` close to 1 and the clamp at 0.99999 cause it, in `solve_bend` (`plugins/cloth/shaders/sim_xpbd.wgsl`) and in `XpbdClothSim::step`. A flat sheet of 14×14 points in wind shows it: the two solvers drift apart. A fix changes films with cloth. *Medium.*
+- **The limit for cloths that share a step** (`SMALL_CLOTH_TRIANGLES`, 3,200) was measured on one Apple GPU. Measure it on a Windows PC, and check there that `xpbd_small_cloths` compiles on DirectX 12 and Vulkan. *Small.*
 - **Mirrors after everything stops** *Owner: Claude (Mac), in progress.* still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
