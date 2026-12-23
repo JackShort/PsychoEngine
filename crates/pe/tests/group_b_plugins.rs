@@ -53,6 +53,7 @@ fn register_all_18_plugins() {
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_terrain::register_all();
 }
 
 fn call(root: &Path, session: Option<&str>, op: &str, args: Option<Value>) -> Value {
@@ -177,6 +178,11 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         "models.character",
         "models.assemble",
         "models.cast",
+        // pe-terrain (4)
+        "terrain.plan",
+        "terrain.build",
+        "terrain.inspect",
+        "terrain.remove",
     ] {
         assert!(
             seen.contains(op),

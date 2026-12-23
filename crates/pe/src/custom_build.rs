@@ -332,6 +332,17 @@ pub const PLUGIN_CATALOG: &[PluginCatalogEntry] = &[
         required_deps: &[],
         optional_deps: &[],
     },
+    PluginCatalogEntry {
+        id: "terrain",
+        aliases: &["mesh-terrain"],
+        crate_name: "pe-terrain",
+        rust_ident: "pe_terrain",
+        rel_path: "plugins/terrain",
+        supports_render: false,
+        supports_author: true,
+        required_deps: &[],
+        optional_deps: &["pcg", "navigation", "ocean"],
+    },
 ];
 
 /// Look up a first-party plugin entry by canonical ID or alias.

@@ -217,6 +217,7 @@ fn register_all_plugins() {
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_terrain::register_all();
 }
 
 #[test]
