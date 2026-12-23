@@ -173,7 +173,6 @@ What a solution needs, read from the code and not tried:
 ## Custom builds
 
 - **Commands of a plugin that was left out.** *Owner: Claude (gaps-work), in progress.* In a `--target pe` build without `pe-pcg`, `geometry.convex` and the other `geometry` commands only answer `unknown_operation`, "Use search to find an available operation". `get` in `crates/engine/src/registry.rs` knows no command of a plugin that isn't linked. A game that needs `pe-navigation` or `pe-npc` does name the plugin. Check with `pe build --custom --target pe --plugins ocean --compile` and one `geometry` command. *Small.*
-- **The time limit of `engine fork compare` on a card that changes its clock.** On the Windows laptop, whose card was throttled, the same unedited revision took about 1.8 or about 8 ms in the median of a trial. Compared with itself it came out 289% slower, so `--max-regression` accepts or refuses at random there. The pictures and the replay are not affected. The four trials of `tools/forks/compare.mjs` are already in `trials.json`: `permitted` in `crates/pe/src/fork/qualify.rs` could decline to judge the time when the two trials of one revision lie further apart than the limit. Check by comparing a revision with itself. *Small.*
 
 ## Not checked yet
 

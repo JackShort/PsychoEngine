@@ -38,7 +38,7 @@ Use the returned `id` for `UPSTREAM`, then take `proof` from the comparison if `
 ./engine fork run "$FORK" --expect "$UPSTREAM" --route clock
 ```
 
-Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and assign `candidate` to `EDIT`. Compare to the active revision. The optional `--max-regression` puts a percentage ceiling on median GPU time, using frame interval when GPU timestamps are unavailable. The comparison reports the decision. Without a ceiling the operator reviews timings before pinning.
+Make source changes under `$FORK/edit`. Call `status` again. Read `patch` and assign `candidate` to `EDIT`. Compare to the active revision. The optional `--max-regression` puts a percentage ceiling on median GPU time, using frame interval when GPU timestamps are unavailable. The comparison reports the decision. Where the two trials of one revision lie further apart than the ceiling, as on a graphics card that changes its clock, `withinBudget` is `null`, `undecided` says why, and the comparison does not qualify the candidate. Without a ceiling the operator reviews timings before pinning.
 
 ```sh
 ./engine fork status "$FORK"

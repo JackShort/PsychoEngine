@@ -52,7 +52,7 @@ fn no_linked_sources_or_outputs() -> Result<()> {
 }
 #[test]
 fn explicit_regression_limit_fails_closed() -> Result<()> {
-    use qualify::{limit, permitted};
+    use qualify::limit;
     for v in [
         json!("NaN"),
         json!("inf"),
@@ -65,21 +65,49 @@ fn explicit_regression_limit_fails_closed() -> Result<()> {
     }
     let cap = limit(&json!({"maxRegression":"3.2"}))?;
     assert_eq!(cap, limit(&json!({"maxRegression":3.2}))?);
-    assert!(!permitted(&json!({}), cap));
-    assert!(permitted(&json!({}), limit(&json!({}))?));
-    assert!(!permitted(
-        &json!({"deltaPct":{"gpuMedian":3.21,"intervalMedian":-1}}),
-        cap
-    ));
-    assert!(permitted(
-        &json!({"deltaPct":{"gpuMedian":3.20,"intervalMedian":10}}),
-        cap
-    ));
-    assert!(permitted(
-        &json!({"deltaPct":{"gpuMedian":null,"intervalMedian":-3}}),
-        cap
-    ));
     Ok(())
+}
+/// A report and its trials, in the order they run, with one median each.
+fn timed(key: &str, a: [f64; 2], b: [f64; 2]) -> (Value, Value) {
+    let trials = [("a", a[0]), ("b", b[0]), ("b", b[1]), ("a", a[1])];
+    let trials = trials.map(|(source, ms)| json!({"source":source,"times":[16.6,16.6,16.6],"gpu":[],key:[ms*3.,ms,ms*0.9]}));
+    let change = ((b[0] + b[1]) / (a[0] + a[1]) - 1.) * 100.;
+    let gpu = if key == "gpu" { json!(change) } else { Value::Null };
+    (json!({"deltaPct":{"gpuMedian":gpu,"intervalMedian":if key == "gpu" { 0. } else { change }}}), json!(trials))
+}
+#[test]
+fn a_time_limit_judges_steady_trials_only() {
+    use qualify::{Time, judge};
+    let verdict = |(data, trials): &(Value, Value), limit| judge(data, trials, limit);
+    for key in ["gpu", "times"] {
+        assert_eq!(verdict(&timed(key, [4., 4.1], [3.6, 3.5]), Some(10.)), Time::Within, "faster");
+        assert_eq!(verdict(&timed(key, [4., 4.1], [4.2, 4.3]), Some(10.)), Time::Within, "a little slower");
+        assert_eq!(verdict(&timed(key, [4., 4.1], [6., 6.2]), Some(10.)), Time::Over, "slower");
+    }
+    // Measured on a graphics card that changed its clock. Either side can be the noisy one,
+    // and a change that looks faster is as little worth.
+    for (a, b) in [([1.88, 8.05], [1.97, 8.15]), ([4., 4.1], [1.97, 8.15]), ([1.88, 8.05], [1.8, 1.8])] {
+        let noisy = timed("gpu", a, b);
+        let Time::Undecided(reason) = verdict(&noisy, Some(50.)) else { panic!("{a:?} against {b:?} was judged") };
+        let side = if a == [4., 4.1] { ["candidate", "1.97", "8.15"] } else { ["reference", "1.88", "8.05"] };
+        assert!(side.iter().all(|word| reason.contains(word)) && reason.contains("limit of 50%"), "{reason}");
+        assert_eq!(verdict(&noisy, None), Time::Within, "nobody asked");
+    }
+}
+#[test]
+fn a_time_limit_is_undecided_without_two_trials_of_each_revision() {
+    use qualify::{Time, judge};
+    let undecided = |data: &Value, trials: &Value| match judge(data, trials, Some(10.)) {
+        Time::Undecided(reason) => reason,
+        judged => panic!("{judged:?} from {trials}"),
+    };
+    let (data, trials) = timed("gpu", [4., 4.], [4., 4.]);
+    assert!(undecided(&data, &json!(&trials.as_array().unwrap()[..3])).contains("reference needs two trials and has 1"));
+    assert!(undecided(&data, &json!(&trials.as_array().unwrap()[1..3])).contains("reference needs two trials and has 0"));
+    let mut empty = trials.clone();
+    empty[2]["gpu"] = json!([]);
+    assert!(undecided(&data, &empty).contains("candidate needs two trials and has 1"));
+    assert!(undecided(&json!({}), &trials).contains("no time was measured"));
 }
 #[test]
 fn evidence_bound_to_comparison() -> Result<()> {
