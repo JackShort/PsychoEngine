@@ -69,6 +69,8 @@ export function failureText(reason,fallback='Unable to continue',limit=500){
 // the GPU. Anything else returns null and keeps the page's own wording.
 export function explainFailure(reason){
   const text=String(reason??'')
+  // The player says so itself when the graphics had worked, whatever came next.
+  if(/^device_lost: /.test(text))return issue('lost')
   if(/no suitable graphics adapter|adapter (is )?(unavailable|not found)|no webgpu adapter|failed to find an? adapter/i.test(text))return issue('adapter')
   if(/device[ _]lost|device was lost/i.test(text))return issue('lost')
   if(/webgpu (is )?(not supported|unsupported|unavailable|not available)|navigator\.gpu is (undefined|null)/i.test(text))return issue('webgpu')

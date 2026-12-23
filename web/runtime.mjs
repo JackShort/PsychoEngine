@@ -365,6 +365,8 @@ async function navigate(mutate,beforeCommit){
 // The device of the newest connection: `lost` says why it stopped, and `since`
 // when. Null until there is a device.
 let graphics=null
+// Whether this page has been offered an adapter.
+let adapterSeen=false
 // How long a device's loss may take to be reported after a call that failed
 // because of it, and a connection may take to give up after that report.
 const lossDelay=1000,giveUp=5000
@@ -380,6 +382,7 @@ function watchDevices(adapter=self.GPUAdapter?.prototype,device=self.GPUDevice?.
   if(!adapter||!device)return
   const request=adapter.requestDevice,create=device.createBuffer
   adapter.requestDevice=async function(...args){
+    adapterSeen=true
     const made=await request.apply(this,args),state={device:made,lost:null,since:0,failed:false}
     made.lost.then(info=>{state.lost=`${info.reason} ${info.message}`;state.since=now()})
     return (graphics=state).device
@@ -1146,6 +1149,10 @@ async function handle(data) {
       return
   }
 }
+// A page whose graphics crashed twice is refused an adapter until it reloads,
+// which reads like a computer without a graphics processor. Only the latter is
+// told to look at its settings. `device_lost` leads to the advice to reload.
+const secondFailure=e=>(e?.unavailable&&adapterSeen?'device_lost: ':'')+message(e)
 async function recover(e,request){
    const reason = message(e)
    const lost = !e?.final && (reason.includes('device_lost') || reason.includes('Device was lost'))
@@ -1158,9 +1165,12 @@ async function recover(e,request){
        progress(.66,'Restarting the graphics')
        try{
            await pause(lossDelay)
+           // After one crash the browser offers an adapter again. Look now,
+           // because a second crash would hide it.
+           adapterSeen||=!!await self.navigator.gpu.requestAdapter().catch(()=>null)
            await connect()
            return true
-       }catch(second){return fatal((second?.unavailable?'device_lost: ':'')+message(second))}
+       }catch(second){return fatal(secondFailure(second))}
    }
    // Losses a minute apart, such as one for each sleep, never add up.
    if (opened && performance.now()-lastLoss>=60000) recoveryCount=0
@@ -1175,7 +1185,7 @@ async function recover(e,request){
            suspended=false
            send('recovered',{id:request.op==='quality'?request.id:undefined,quality,tick:g.tick()})
            return true
-       }catch(second){return fatal(message(second))}
+       }catch(second){return fatal(secondFailure(second))}
    }
    fatal(reason)
 }

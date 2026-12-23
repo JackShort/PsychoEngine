@@ -34,6 +34,7 @@ test('a missing WebGPU requirement names its cause', ()=>{
 test('adapter and device failures get advice; other errors keep their text', ()=>{
   assert.equal(explainFailure('No suitable graphics adapter found; Backend not available').code,'adapter')
   assert.equal(explainFailure('GPU device lost: destroyed').code,'lost')
+  assert.equal(explainFailure('device_lost: No suitable graphics adapter found; ').code,'lost')
   assert.equal(explainFailure('WebGPU is not supported').code,'webgpu')
   assert.equal(explainFailure('WebGPU validation error: bind group mismatch'),null)
   assert.equal(explainFailure('Runtime stopped'),null)

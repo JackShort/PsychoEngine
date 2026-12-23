@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import vm from 'node:vm'
 import {pipelineBatch} from '../../web/pipelines.mjs'
+import {explainFailure} from '../../web/support.mjs'
 
 // Exercise the worker's real queue in isolation without requiring a GPU.
 const runtime=readFileSync(new URL('../../web/runtime.mjs',import.meta.url),'utf8')
@@ -256,6 +257,33 @@ test('a renderer that loses its device ends its own attempt before another start
   finish({free(){}})
   await waiting
   assert.deepEqual(sent.map(m=>m.slow),[true,false])
+})
+test('two failed starts blame the graphics settings only where no adapter was offered',async()=>{
+  const none=()=>Object.assign(Error('No suitable graphics adapter found; '),{unavailable:true})
+  // What the player reports when it starts, or starts again, with `errors`.
+  // `seen` is an adapter from before, `offered` one after the first failure.
+  const report=async({errors,seen=false,offered,opened=false})=>{
+    let reason
+    const context={
+      self:{navigator:{gpu:{requestAdapter:async()=>{if(offered instanceof Error)throw offered;return offered??null}}}},
+      performance,g:{tick:()=>0},opened,adapterSeen:seen,recoveryCount:0,lastLoss:-Infinity,suspended:false,quality:'standard',lossDelay:0,pause:async()=>{},
+      message:e=>String(e?.message||e),console:{warn(){}},progress(){},checkpoint(){},
+      send:(type,data)=>{if(type==='error')reason=data.reason},connect:async()=>{throw errors[1]}
+    }
+    const begin=runtime.indexOf('const secondFailure=')
+    assert(begin>=0)
+    const recover=vm.runInNewContext(runtime.slice(begin,runtime.indexOf('let work=',begin))+';recover',context)
+    await recover(errors[0],{})
+    return explainFailure(reason).code
+  }
+  const lost=Error('device_lost: unknown GPU process gone')
+  assert.equal(await report({errors:[none(),none()]}),'adapter')
+  assert.equal(await report({errors:[none(),none()],offered:Error('gone')}),'adapter')
+  // The page is refused an adapter after its second crash, but had one between.
+  assert.equal(await report({errors:[none(),none()],offered:{}}),'lost')
+  assert.equal(await report({errors:[lost,none()],seen:true}),'lost')
+  assert.equal(await report({errors:[lost,none()],seen:true,opened:true}),'lost')
+  assert.equal(await report({errors:[none(),lost]}),'lost')
 })
 test('a texture pool with room for everything leaves the queue alone',()=>{
   const layers=[{slot:3,flags:32,detailEdge:2048},{slot:5,flags:32,detailEdge:1024}]
