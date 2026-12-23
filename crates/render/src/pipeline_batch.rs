@@ -31,11 +31,28 @@ pub struct DxilStats {
     pub read_ms: f64,
 }
 
+impl DxilStats {
+    pub fn add(&mut self, other: Self) {
+        self.hits = self.hits.saturating_add(other.hits);
+        self.misses = self.misses.saturating_add(other.misses);
+        self.unsigned_skipped = self.unsigned_skipped.saturating_add(other.unsigned_skipped);
+        self.compile_ms += other.compile_ms;
+        self.read_ms += other.read_ms;
+    }
+}
+
 /// Compile timing & DXIL attribution for a single pipeline or shader module.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CompileRecord {
     pub elapsed_ms: f64,
     pub dxil: DxilStats,
+}
+
+impl CompileRecord {
+    pub fn add(&mut self, other: Self) {
+        self.elapsed_ms += other.elapsed_ms;
+        self.dxil.add(other.dxil);
+    }
 }
 
 #[cfg(windows)]
@@ -690,5 +707,75 @@ mod tests {
         });
         assert!(r_rec.elapsed_ms >= 5.0, "expected render duration >= 5 ms, got {} ms", r_rec.elapsed_ms);
         assert_eq!(pipeline_timing(&m, "direct-render"), r_rec);
+    }
+
+    #[test]
+    fn dxil_stats_and_compile_record_accumulation_cross_platform() {
+        #[cfg(not(windows))]
+        assert_eq!(dxil_global_stats(), None);
+        #[cfg(windows)]
+        {
+            let global = dxil_global_stats().expect("Windows target must expose global DXIL stats");
+            assert!(global.compile_ms >= 0.0 && global.read_ms >= 0.0);
+        }
+
+        // Thread-local snapshot delta stays zero when no DXC compiles occur.
+        let before = dxil_thread_snapshot();
+        let after = dxil_thread_snapshot();
+        assert_eq!(dxil_delta(before, after), DxilStats::default());
+
+        // `measure` records wall time and clean DXIL delta without requiring a GPU device.
+        let (value, measured) = measure(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            1337u32
+        });
+        assert_eq!(value, 1337);
+        assert!(measured.elapsed_ms >= 1.0, "expected elapsed_ms >= 1.0, got {}", measured.elapsed_ms);
+        assert_eq!(measured.dxil, DxilStats::default());
+
+        // `DxilStats::add` and `CompileRecord::add` accumulate saturating counts and float ms.
+        let mut total = CompileRecord::default();
+        total.add(CompileRecord {
+            elapsed_ms: 14.5,
+            dxil: DxilStats {
+                hits: 2,
+                misses: 1,
+                unsigned_skipped: 0,
+                compile_ms: 11.25,
+                read_ms: 0.75,
+            },
+        });
+        total.add(CompileRecord {
+            elapsed_ms: 3.25,
+            dxil: DxilStats {
+                hits: 3,
+                misses: 2,
+                unsigned_skipped: 1,
+                compile_ms: 22.5,
+                read_ms: 1.25,
+            },
+        });
+        assert_eq!(total.elapsed_ms, 17.75);
+        assert_eq!(
+            total.dxil,
+            DxilStats {
+                hits: 5,
+                misses: 3,
+                unsigned_skipped: 1,
+                compile_ms: 33.75,
+                read_ms: 2.0,
+            }
+        );
+
+        let mut sat = DxilStats {
+            hits: u64::MAX - 1,
+            misses: u64::MAX,
+            unsigned_skipped: u64::MAX,
+            compile_ms: 1.0,
+            read_ms: 0.5,
+        };
+        sat.add(DxilStats { hits: 10, misses: 1, unsigned_skipped: 2, compile_ms: 2.0, read_ms: 0.25 });
+        assert_eq!((sat.hits, sat.misses, sat.unsigned_skipped), (u64::MAX, u64::MAX, u64::MAX));
+        assert_eq!((sat.compile_ms, sat.read_ms), (3.0, 0.75));
     }
 }

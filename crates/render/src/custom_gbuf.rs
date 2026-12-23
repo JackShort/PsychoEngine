@@ -27,6 +27,7 @@ pub struct CustomGbufTargets {
     pub gbuf1_view: w::TextureView,
     pub bytes: usize,
     pub resolve_groups: Vec<w::BindGroup>,
+    pub vm_resolve_groups: Vec<w::BindGroup>,
 }
 
 impl CustomGbufTargets {
@@ -61,10 +62,12 @@ impl CustomGbufTargets {
         width: u32,
         height: u32,
         make_resolve: impl FnOnce(&w::TextureView, &w::TextureView) -> Vec<w::BindGroup>,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView) -> Vec<w::BindGroup>,
     ) -> Self {
         let (gbuf0, gbuf0_view) = Self::create_layer(d, "custom material gbuf0", width, height);
         let (gbuf1, gbuf1_view) = Self::create_layer(d, "custom material gbuf1", width, height);
         let resolve_groups = make_resolve(&gbuf0_view, &gbuf1_view);
+        let vm_resolve_groups = make_vm_resolve(&gbuf0_view, &gbuf1_view);
         let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(32);
         Self {
             size: (width, height),
@@ -74,14 +77,24 @@ impl CustomGbufTargets {
             gbuf1_view,
             bytes,
             resolve_groups,
+            vm_resolve_groups,
         }
     }
 
     pub fn rebuild_resolve_groups(
         &mut self,
         make_resolve: impl FnOnce(&w::TextureView, &w::TextureView) -> Vec<w::BindGroup>,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView) -> Vec<w::BindGroup>,
     ) {
         self.resolve_groups = make_resolve(&self.gbuf0_view, &self.gbuf1_view);
+        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view);
+    }
+
+    pub fn rebuild_vm_resolve_groups(
+        &mut self,
+        make_vm_resolve: impl FnOnce(&w::TextureView, &w::TextureView) -> Vec<w::BindGroup>,
+    ) {
+        self.vm_resolve_groups = make_vm_resolve(&self.gbuf0_view, &self.gbuf1_view);
     }
 
     pub fn color_attachments(&self) -> [Option<w::RenderPassColorAttachment<'_>>; 2] {

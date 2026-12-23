@@ -276,7 +276,7 @@ impl Renderer {
                 self.targets.dust = level.dust;
                 self.targets.custom_gbuf = None;
             } else {
-                self.targets.rebind_steady(&self.device, &self.program, &self.steady);
+                self.targets.rebind_steady(&self.device, &self.program, &self.steady, self.bind.viewmodel_uniform());
             }
             if custom_changed {
                 self.rebind_subs();

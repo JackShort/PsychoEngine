@@ -80,7 +80,7 @@ impl Renderer {
             self.steady.shadow = crate::sun_pair::SunPair::new(d, shadows);
             self.steady.distant.invalidate();
             self.bind = SteadyBindings::new(d, &self.program, &self.steady, self.water_records_buffer());
-            self.targets.rebind_steady(d, &self.program, &self.steady);
+            self.targets.rebind_steady(d, &self.program, &self.steady, self.bind.viewmodel_uniform());
             // A film can choose a different atlas size from the new player's
             // default. Rebind any scene readers before the first shutter sample.
             self.extensions.lighting_changed();

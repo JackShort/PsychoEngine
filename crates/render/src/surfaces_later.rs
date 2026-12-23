@@ -82,7 +82,7 @@ impl Renderer{
     }
     fn rebind_kinds(&mut self){
         self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
-        self.targets.rebind_steady(&self.device,&self.program,&self.steady);
+        self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
         self.rebind_subs();
         self.invalidate_live_inspector();
     }

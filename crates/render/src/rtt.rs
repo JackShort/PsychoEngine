@@ -562,6 +562,7 @@ impl RttSlot {
             size.0,
             size.1,
             |g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1),
+            |_, _| vec![],
         ));
     }
 
@@ -607,7 +608,10 @@ impl RttSlot {
         self.refract = Targets::refract_groups(d, p, &self.scene, &self.depth).0;
         self.custom_refract = Targets::custom_refract_groups(d, p, &self.scene, &self.depth).0;
         if let Some(cg) = &mut self.custom_gbuf {
-            cg.rebuild_resolve_groups(|g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1));
+            cg.rebuild_resolve_groups(
+                |g0, g1| Targets::custom_resolve_groups(d, p, r, g0, g1),
+                |_, _| vec![],
+            );
         }
         self.custom_generation = p.custom.generation();
         self.select = p.select.bind(d, u, &r.world, &self.hiz.view);

@@ -206,8 +206,12 @@ impl Renderer {
                 );
             }
             if need_rebind || had_staged_bind || base.graph_shader_changed {
-                self.targets
-                    .rebind_steady(&self.device, &self.program, &self.steady);
+                self.targets.rebind_steady(
+                    &self.device,
+                    &self.program,
+                    &self.steady,
+                    self.bind.viewmodel_uniform(),
+                );
             }
         }
         if need_rebind || plan.targets_rebuilt || base.graph_shader_changed {

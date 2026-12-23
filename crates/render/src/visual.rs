@@ -2440,7 +2440,6 @@ impl Planner {
                             .and_then(|slot| self.second_layer.get(slot as usize).copied().flatten())
                             .is_some();
                         let deferred_eligible = custom_mat[0] != 0
-                            && !part.viewmodel
                             && program == Program::Plain
                             && !has_non_deferred_slab(shading)
                             && !has_lightmap
@@ -3763,6 +3762,15 @@ impl Visuals {
     }
     pub(crate) fn custom_viewmodel_opaque_ranges(&self) -> &[CustomRange] {
         &self.planner.viewmodel_opaque.custom_ranges
+    }
+    pub(crate) fn custom_viewmodel_gbuf_ranges(&self) -> &[CustomRange] {
+        &self.planner.viewmodel_opaque.custom_ranges[..self.planner.viewmodel_opaque.custom_gbuf_end]
+    }
+    pub(crate) fn custom_viewmodel_forward_opaque_ranges(&self) -> &[CustomRange] {
+        &self.planner.viewmodel_opaque.custom_ranges[self.planner.viewmodel_opaque.custom_gbuf_end..]
+    }
+    pub fn has_viewmodel_custom_gbuf_draws(&self) -> bool {
+        self.planner.viewmodel_opaque.custom_gbuf_end > 0
     }
     pub(crate) fn viewmodel_transparent_draws_slice(&self) -> &[Draw] {
         &self.planner.viewmodel_transparent.draws

@@ -30,11 +30,11 @@ impl Sub{
         self.targets.ensure_visbuffer(d,p,r);
     }
     #[cfg(not(target_arch="wasm32"))]
-    pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent){
-        self.targets.rebind_models(d,p,r);
+    pub(super) fn rebind_models(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
+        self.targets.rebind_models(d,p,r,vm_uniform);
     }
-    pub(super) fn ensure_custom_gbuf(&mut self,d:&Device,p:&Programs,r:&Persistent){
-        self.targets.ensure_custom_gbuf(d,p,r);
+    pub(super) fn ensure_custom_gbuf(&mut self,d:&Device,p:&Programs,r:&Persistent,vm_uniform:Option<&Buffer>){
+        self.targets.ensure_custom_gbuf(d,p,r,vm_uniform);
     }
     pub(super) fn ensure_viewmodel(&mut self,d:&Device){
         self.targets.ensure_viewmodel(d);
@@ -76,11 +76,12 @@ impl Renderer{
     pub(super) fn rebind_subs(&mut self){
         if self.subs.is_empty(){return}
         let mut subs=std::mem::take(&mut self.subs);
+        let vm_u=self.bind.viewmodel_uniform();
         for sub in &mut subs{
             std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
             std::mem::swap(&mut self.steady.medium,&mut sub.medium);
             let (d,p,r)=(&self.device,&self.program,&self.steady);
-            sub.targets.rebind_steady(d,p,r);
+            sub.targets.rebind_steady(d,p,r,vm_u);
             sub.inject=r.medium.bind_inject(d,&p.medium,&r.uniform,&r.transport,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile);
             sub.stamp=self.bind.gi[0].clone();
             std::mem::swap(&mut self.steady.exposure,&mut sub.exposure);
@@ -213,6 +214,9 @@ impl Renderer{
             let has_vm_draws=r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_draws());
             if vm_enabled && has_vm_draws && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
                 sub.ensure_viewmodel(&self.device);
+                if !matches!(f.settings[2],4|12)&&r.world.visuals.as_ref().is_some_and(|v|v.has_viewmodel_custom_gbuf_draws()){
+                    sub.ensure_custom_gbuf(&self.device,&self.program,r,Some(&vm_bind.uniform));
+                }
                 let (vm_proj,vm_px,vm_near,vm_far)=crate::lens::viewmodel_projection(lens.vertical(),lens.tangents,lens.viewmodel_fov,lens.viewmodel_near_meters,width,height);
                 let (vm_frame,vm_clip)=build_viewmodel_frame(&f,optic.view,vm_proj,vm_px,vm_near,vm_far,jitter,eye,reset,sub.viewmodel_clip);
                 self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));

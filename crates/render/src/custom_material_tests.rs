@@ -3364,3 +3364,165 @@ fn gpu_phase3_rtt_renders_deferred_custom_opaque_surface() {
         "monitor quad sampling RTT slot 0 must show bright red deferred custom quad, got {center:?}"
     );
 }
+
+/// Phase 3 Follow-up Track A: Custom opaque first-person viewmodel (`Program::Plain`)
+/// routes through `Targets.custom_gbuf` (reused after `Pass::Compose`, 0 extra VRAM)
+/// and `custom_resolve` (`vm_resolve_groups` with `SHADE_VIEWMODEL`), compiling ZERO
+/// forward `solid` `main.wgsl` pipelines while rendering cleanly over a closer world wall.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_phase3_deferred_custom_opaque_viewmodel_uses_thin_gbuf_without_forward_solid() {
+    let mut mats = BTreeMap::new();
+    mats.insert(
+        "vm_deferred_master".into(),
+        MaterialAsset {
+            blend: BlendMode::Opaque,
+            surface: Some(
+                r#"var o = oe_surface(p);
+let stripe = select(0.18, 1.0, fract(p.uv.x * 4.0) < 0.5);
+o.base = vec3f(0.95, 0.65 * stripe, 0.06);
+o.emission = vec3f(0.65, 0.45 * stripe, 0.03);
+o.roughness = 0.28;
+return o;"#
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
+
+    // World backdrop wall sits at z = 3.2 (0.8 m in front of camera at z = 4.0) covering the full viewport.
+    // Held custom opaque viewmodel quad sits at z = 2.6 (1.4 m from camera — behind the world wall in world Z!)
+    // covering the center of the viewport so anti-wall-clipping and world preservation are both proven.
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("world_wall", [-3.0, -3.0, 3.0, 3.0], 3.2, "vm_deferred_master"),
+            ("vm_weapon", [-0.36, -0.36, 0.36, 0.36], 2.6, "vm_deferred_master"),
+        ],
+    );
+
+    // Make world_wall a built-in bright blue backdrop (no custom material -> only viewmodel uses custom_gbuf!).
+    let wall = project
+        .scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "world_wall")
+        .unwrap();
+    let wall_vis = wall.components.visual.as_mut().unwrap();
+    wall_vis.material = None;
+    wall_vis.color = "#1035e8".into();
+    wall_vis.emission = 0.45;
+
+    // Mark vm_weapon as a first-person viewmodel keeping the custom deferred Master Material.
+    let vm = project
+        .scene
+        .entities
+        .iter_mut()
+        .find(|e| e.id == "vm_weapon")
+        .unwrap();
+    vm.components.visual.as_mut().unwrap().viewmodel = true;
+
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let w = 96u32;
+    let h = 96u32;
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &manifest_text,
+        false,
+        w,
+        h,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless phase3 deferred viewmodel");
+
+    let cam_opts = r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0.2,0.4,0.9],"viewmodel":true,"viewmodelFov":50,"viewmodelNearMeters":0.05}"#;
+    assert!(renderer.draw(&game, cam_opts).expect("phase3 deferred viewmodel draw"));
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+
+    // 1. Report must show deferred path with ZERO forward main.wgsl pipelines and active viewmodel.
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    assert_eq!(rep["viewmodel"]["active"], true, "viewmodel must be active: {rep}");
+    let cm = &rep["customMaterials"];
+    assert_eq!(cm["activeMasters"], 1, "expected 1 active custom master: {cm}");
+    assert_eq!(cm["deferredOpaqueMasters"], 1, "viewmodel master must be deferred: {cm}");
+    assert_eq!(cm["deferredResolveReady"], true, "custom_resolve must be ready: {cm}");
+    let m0 = &cm["masters"][0];
+    assert_eq!(m0["id"], "vm_deferred_master");
+    assert_eq!(m0["path"], "deferred", "custom opaque viewmodel must use deferred path: {m0}");
+    assert!(m0["gbufPipelines"].as_u64().unwrap() >= 1, "expected gbuf pipelines >= 1: {m0}");
+    assert_eq!(
+        m0["forwardPipelines"], 0,
+        "custom opaque viewmodel must compile ZERO forward main.wgsl pipelines: {m0}"
+    );
+    assert_eq!(m0["pipelineCount"], m0["gbufPipelines"]);
+
+    // Verify exact 32 B/sample thin G-buffer allocation with 0 extra VRAM.
+    let allocs = rep["allocations"].as_array().unwrap();
+    let cg_alloc = allocs
+        .iter()
+        .find(|a| a["id"] == "customGbuf")
+        .expect("customGbuf must be lazily allocated for deferred viewmodel");
+    assert_eq!(
+        cg_alloc["bytes"].as_u64().unwrap(),
+        u64::from(w) * u64::from(h) * 32,
+        "customGbuf must be exact 32 B/sample"
+    );
+
+    // 2. Read back post-Compose + post-viewmodel RGBA16F water target.
+    let rgba = renderer.test_read_water_rgba(0, 0, w, h);
+    let px_at = |x: u32, y: u32| rgba[(y * w + x) as usize];
+
+    // Center pixels on vm_weapon: vivid orange/amber custom material rendered IN FRONT of closer blue wall,
+    // with negative alpha encoding -dist (~ -1.4 m) from SHADE_VIEWMODEL in custom_resolve.
+    let center = px_at(w / 2, h / 2);
+    assert!(
+        center[0] > 0.50 && center[0] > center[2] * 3.0,
+        "deferred custom viewmodel center must render bright warm custom color over closer blue wall: {center:?}"
+    );
+    assert!(
+        center[3] < -1.0 && center[3] > -1.8,
+        "custom_resolve with vm_resolve_groups must write negative viewmodel distance (~ -1.4 m) to alpha, got {}",
+        center[3]
+    );
+
+    // Verify procedural stripe pattern across the center row of the viewmodel quad.
+    let vm_row: Vec<[f32; 4]> = (w / 2 - 14..=w / 2 + 14).map(|x| px_at(x, h / 2)).collect();
+    let g_min = vm_row.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let g_max = vm_row.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        g_max - g_min > 0.15,
+        "deferred custom viewmodel procedural stripe pattern must vary green channel across quad: g_min={g_min} g_max={g_max}"
+    );
+
+    // Corner pixels outside vm_weapon: blue world backdrop preserved completely intact with non-negative alpha!
+    for (cx, cy) in [(4, 4), (w - 5, 4), (4, h - 5), (w - 5, h - 5)] {
+        let bg = px_at(cx, cy);
+        assert!(
+            bg[2] > 0.20 && bg[2] > bg[0] * 2.5,
+            "background blue world wall at ({cx},{cy}) must remain intact outside viewmodel: {bg:?}"
+        );
+        assert!(
+            bg[3] >= 0.0,
+            "background world pixel at ({cx},{cy}) must keep non-negative alpha (custom_resolve must discard non-viewmodel pixels): {bg:?}"
+        );
+    }
+
+    // 3. Verify debug=5 (normals) and debug=4 (IDs) execute cleanly with zero validation errors.
+    assert!(
+        renderer
+            .draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"debug":5,"viewmodel":true}"#)
+            .expect("phase3 deferred viewmodel debug=5")
+    );
+    assert!(
+        renderer
+            .draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"debug":4,"viewmodel":true}"#)
+            .expect("phase3 deferred viewmodel debug=4")
+    );
+    let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+}

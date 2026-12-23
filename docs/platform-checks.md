@@ -161,6 +161,60 @@ Copy `tests/fixtures/bell-yard/dist/windows` to the PC, to a folder such as `C:\
 
 Record the result here with the Windows version and GPU.
 
+## Custom materials: WebGPU smoke check and Windows D3D12 DXIL benchmark
+
+Custom opaque and masked Masters (`Program::Plain`, including first-person viewmodels) render through the decoupled thin G-buffer (`custom_gbuf.wgsl`) + unified `custom_resolve` lighting pass ([Custom programmable materials](custom-materials.md#pipeline-architecture-thin-g-buffer--compile-telemetry)). First-person viewmodels reuse `Targets.custom_gbuf` after `Pass::Compose` (0 extra VRAM, `forwardPipelines == 0` for `Program::Plain` viewmodels), while `Translucent`, `Deep`/`Living`, and terrain ground custom masters stay on lazy forward pipelines.
+
+### Mac-side checks (Chromium WebGPU & `windows-x64` cross-check)
+
+- **Browser WebGPU E2E smoke test (`wasm32`):** `tests/fixtures/custom-materials.psy` + `tests/e2e/custom-materials.mjs` verify deferred opaque, masked cutout, animated WPO (`vertex`), true `unlit`, and translucent custom materials across both `standard` and `compact` profiles in Chromium WebGPU:
+
+  ```sh
+  python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+  node tests/e2e/custom-materials.mjs target/custom-materials
+  ```
+
+  On a Mac this exercises Chromium's WebGPU/Metal backend; run the same two commands on Windows to cover Chromium's WebGPU/D3D12 path.
+
+- **Windows compile verification of `dxil_cache.rs` from macOS:** Type-checks the `desktop` player and Windows-only `crates/render/src/dxil_cache.rs` against `x86_64-pc-windows-gnu` without linking or running on Windows:
+
+  ```sh
+  python3 -B scripts/cross_build.py --target windows-x64 --package desktop \
+    --output target/windows-x64/psychoengine-player.exe --check --bootstrap
+  ```
+
+  As above, a passing `--check` proves only that `dxil_cache.rs` compiles for Windows; it does **not** run DXC or Direct3D 12 on macOS.
+
+### Windows Direct3D 12 DXIL cold-vs-warm benchmark
+
+**Not yet run on Windows** after the decoupled thin G-buffer and DXIL cache telemetry landed. Run this procedure on a Windows 10 or 11 PC with the MSVC toolchain and `dxcompiler.dll` (version 1.6+, plus `dxil.dll` for versions before 1.8.2505) on `PATH` or beside the test executable. Do not set `WGPU_DX12_COMPILER`, which bypasses `dxil_cache.rs`.
+
+`crates/desktop/build.rs` exports `DxcCreateInstance` automatically for MSVC builds of the desktop player. When running the `render` library benchmark directly via `cargo test`, pass `/EXPORT:DxcCreateInstance` in `RUSTFLAGS` so `dxil_cache.rs` intercepts wgpu's DXC calls:
+
+1. **Cold compile (DXIL disk cache disabled):**
+
+   ```powershell
+   $env:WGPU_BACKEND = "dx12"
+   $env:RUSTFLAGS = "-C link-arg=/EXPORT:DxcCreateInstance"
+   $env:PSYCHOENGINE_SHADER_CACHE = "off"
+   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
+   ```
+
+2. **Cold-to-warm populate (default DXIL disk cache):** Clear `%LOCALAPPDATA%\PsychoEngine\shader-cache` (or point `PSYCHOENGINE_SHADER_CACHE` at an empty scratch folder for an isolated trial), unset `PSYCHOENGINE_SHADER_CACHE=off`, and run once to compile and store signed DXIL blobs on disk:
+
+   ```powershell
+   Remove-Item Env:PSYCHOENGINE_SHADER_CACHE -ErrorAction SilentlyContinue
+   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
+   ```
+
+3. **Warm replay (fresh process, DXIL disk cache hits):** Run the same command a second time in a new process with the populated cache intact:
+
+   ```powershell
+   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
+   ```
+
+Record the Windows version, GPU, DXC version, and the printed `Cold (1/5/10 masters)` `Wall (ms)`, `ms/Master`, and `ms/Pipe` figures for steps 1–3 alongside `renderer.report().customMaterials.dxilCache` (`hits`, `misses`, `unsignedSkipped`, `compileMs`, `readMs`) on an exported Direct3D 12 build (confirming `unsignedSkipped == 0` and warm cache hits across process restarts).
+
 ## Checks for a person with the machine
 
 Each check names what to look at. "Report" means `metrics.graphics` in a desktop `inspect`, or `renderer.report()`.

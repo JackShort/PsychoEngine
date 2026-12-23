@@ -592,7 +592,8 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 - **Unified lighting pass (`@fragment fn custom_resolve` in `main.wgsl`):** Compiled **once** per lighting environment and shared across every opaque/masked custom Master Material. Runs inside `Pass::Forward` immediately before `vis_resolve`, reusing `@binding(50)` / `@binding(51)` (`vis_gbuf0` / `vis_gbuf1`, 0 new binding slots, keeping `vis_resolve + rays` strictly at `<= 7/8` storage buffers) and calling the exact shared `shade_lit_surface(...)` PBR lighting math (sun and local shadows, DDGI, IBL, native ray-traced reflections, clearcoat, Charlie sheen, aerial fog, indirect G-buffer output for SSGI/SSR, and diagnostic debug views — **zero forward/deferred visual drift**).
   - Verified bindings: `custom_resolve` binds **4 storage buffers (5 with `+rays`)**, **9 sampled textures**, **3 samplers**, and **3 uniforms**; `custom_gbuf_model` binds **1 storage (2 with virtual tiles)**, **3 sampled (6 with detail+virtual)**, **1 sampler (2 with virtual)**, and **2–4 uniforms**. See [Binding budget](binding-budget.md).
 - **True `unlit: true` parity:** Both deferred (`CGBUF_UNLIT`) and forward (`custom_unlit`) paths short-circuit before snow accumulation, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen evaluation — eliminating dielectric Fresnel specular leak and outputting pure emission + aerial fog.
-- **Lazy forward fallback only when needed:** Forward `main.wgsl` pipelines are compiled lazily on demand only for custom surfaces that require forward evaluation: translucent Masters (`blend: "translucent"`), `Deep` / `Living` families (`skin`, `hair`, `eye`, relief POM), first-person viewmodels, terrain ground custom masters, and rare tinted-slab, UV2 lightmapped, or live RTT pieces.
+- **Deferred thin G-buffer for custom opaque first-person viewmodels (0 extra VRAM):** Opaque and masked `Program::Plain` custom first-person viewmodels also route through `custom_gbuf.wgsl` + unified `custom_resolve` rather than compiling forward `main.wgsl` pipelines (`forwardPipelines == 0`). After `Pass::Compose` finishes reading the world frame, the viewmodel pass reuses `Targets.custom_gbuf` (cleared and rasterized against the isolated `viewmodel_depth` buffer) and resolves directly into the viewmodel color target with **0 B extra VRAM**.
+- **Lazy forward fallback only when needed:** Forward `main.wgsl` pipelines are compiled lazily on demand only for custom surfaces that require forward evaluation: translucent Masters (`blend: "translucent"`, world and viewmodel), `Deep` / `Living` families (`skin`, `hair`, `eye`, relief POM — world and viewmodel), terrain ground custom masters, and rare tinted-slab, UV2 lightmapped, or live RTT pieces.
 
 ### Per-Master caching, hot-reload & compile telemetry
 
@@ -614,9 +615,9 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 | `deferredOpaqueMasters` | top-level | Number of active programmable Master Materials compiled onto the decoupled thin G-buffer path. |
 | `deferredResolveReady` | top-level | `true` when the shared unified `custom_resolve` lighting pipeline is compiled and ready for the active environment. |
 | `dxilCache` | top-level | Windows Direct3D 12 first-launch DXIL disk-cache telemetry (hits, misses, unsigned skipped blobs, compile/read timings; folder controlled by `PSYCHOENGINE_SHADER_CACHE`). |
-| `path` | per-master | Routing mode for this Master: `"deferred"` (thin G-buffer only), `"forward"` (forward `main.wgsl` only), or `"hybrid"` (both, e.g., an opaque Master also used on a viewmodel, lightmapped/RTT piece, or translucent instance). |
+| `path` | per-master | Routing mode for this Master: `"deferred"` (thin G-buffer only), `"forward"` (forward `main.wgsl` only), or `"hybrid"` (both, e.g., an opaque Master also used on a `Deep`/`Living` surface, terrain ground, lightmapped/RTT piece, or translucent instance). |
 | `gbufPipelines` | per-master | Number of lean `custom_gbuf.wgsl` thin G-buffer pipelines compiled for this Master. |
-| `forwardPipelines` | per-master | Number of forward `main.wgsl` pipelines compiled lazily for this Master (`0` for pure deferred opaque/masked Masters). |
+| `forwardPipelines` | per-master | Number of forward `main.wgsl` pipelines compiled lazily for this Master (`0` for pure deferred opaque/masked Masters, including `Program::Plain` first-person viewmodels). |
 
 ## Budgets and WebGPU portability
 
@@ -628,7 +629,28 @@ Programmable materials compile through a decoupled material/lighting pipeline an
 | Parameters per `Material` | **16** | Also applies per actor override slot (`actors.<id>.materials.<slot>.params`). |
 | `maxDisplacementMeters` | `0.0..=64.0` m | Optional on `Material` and `MaterialInstance`; clamps GPU WPO displacement length and inflates CPU frustum/shadow culling bounds. |
 | Uniform parameter table | **32 KiB** (`2,048` `vec4f` rows) | Bound as one uniform buffer at `@group(0) @binding(16)` (`OEMaterialParamTable`) shared across masters, instances, and 60 Hz updates. |
-| Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |
+| Thin G-buffer (opaque custom) | **32 B/sample** (`2 × Rgba32Uint`) | Lazy 0 B VRAM when unused; reused by `Program::Plain` opaque/masked first-person viewmodels after `Pass::Compose` (0 extra VRAM); fits core WebGPU `max_color_attachment_bytes_per_sample = 32`; `custom_resolve` reuses `@binding(50)` / `@binding(51)` with 0 new binding slots. |
 | Extra storage buffers | **0** | Keeps `vis_resolve+rays` at **7/8** storage buffers (`custom_resolve+rays` at **5/8**) and stays inside baseline WebGPU limits (16 sampled textures, 16 samplers, 8 storage buffers, 4 storage textures, 12 uniform buffers) with zero optional device features. See [Binding budget](binding-budget.md). |
 | Per-body WGSL source size | **16 KiB** (`16,384` bytes) | Expanded `// oe:repeat` limit: `256 KiB`. |
 | Baseline overhead when unused | **0** | Base `main.wgsl` is always unmodified with zero custom shader, binding, or digest overhead. |
+
+## Verification & compile benchmarks
+
+### Chromium WebGPU browser E2E (`wasm32`)
+
+The browser smoke test (`tests/fixtures/custom-materials.psy` + `tests/e2e/custom-materials.mjs`) authors a scene covering deferred opaque PBR, masked alpha cutouts (`blend: "masked"`), animated World Position Offset (`vertex` WPO), true `unlit: true` (zero dielectric Fresnel leak), and translucent (`blend: "translucent"`) custom materials, then verifies rendering, animation, zero WebGPU validation errors, and deferred/forward telemetry in Chromium's `wasm32` WebGPU runtime across both `standard` and `compact` profiles:
+
+```sh
+python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+node tests/e2e/custom-materials.mjs target/custom-materials
+```
+
+### Per-Master compile benchmark & Windows D3D12 DXIL cache
+
+`measure_per_master_pipeline_compile_time` (`crates/render/src/custom_material_tests.rs`) benchmarks cold vs warm compilation across 1, 5, and 10 distinct Masters (opaque, masked, translucent, and WPO), selective 1-of-10 hot-reload, and 0 ms in-memory LRU undo:
+
+```sh
+cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
+```
+
+To benchmark Windows Direct3D 12 cold-vs-warm DXIL disk caching (`PSYCHOENGINE_SHADER_CACHE=off` vs the default `%LOCALAPPDATA%\PsychoEngine\shader-cache`) on a Windows MSVC host, or to run the macOS `windows-x64` compile check for `crates/render/src/dxil_cache.rs`, follow the exact procedure in [Windows Direct3D 12 DXIL cold-vs-warm benchmark](platform-checks.md#windows-direct3d-12-dxil-cold-vs-warm-benchmark). Live Direct3D 12 numbers require a Windows host with `dxcompiler.dll` and are not produced by macOS cross-checks.

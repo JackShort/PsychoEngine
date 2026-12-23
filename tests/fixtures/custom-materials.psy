@@ -1,0 +1,159 @@
+// @use scene
+// Phase 1-3 Custom Material System browser WebGPU E2E fixture.
+// Places 6 clearly separated procedural panels (driven by 5 programmable Master
+// Materials and 2 zero-compile MaterialInstances) in front of a fixed camera
+// with zero external assets:
+//   1. browser_pbr          - deferred opaque PBR (oe_fbm3 + oe_bump_height + coat/sheen + tint)
+//   2. browser_mask         - deferred masked cutout (twoSided checkerboard mask over blue backdrop)
+//   3. browser_wpo          - deferred WPO animated vertex displacement (sin(v.seconds * pi) * 0.45)
+//   4. browser_unlit        - deferred true-unlit master with 2 zero-compile MaterialInstances:
+//      - browser_unlit_black (params.tint = [0, 0, 0]: zero specular leak under bright sun/sky)
+//      - browser_unlit_cyan  (params.tint = [0.1, 0.9, 1.0]: bright unshaded cyan)
+//   5. browser_glass        - forward translucent magenta glass (opacity 0.45) over green backdrop
+//
+// Author & run:
+//   python3 scripts/author.py tests/fixtures/custom-materials.psy --out target/custom-materials --browser
+//   node tests/e2e/custom-materials.mjs target/custom-materials
+begin("Custom materials","Verify deferred PBR, masked cutout, WPO animation, true-unlit parity and translucent custom materials in browser WebGPU.",
+ {sun:[.25,.55,.8],sunStrength:2.8,clouds:0,fog:0,vegetation:0,wind:0,exposure:1},
+ {state:{},controls:{move:false},sdk:{version:1},ui:{title:"Custom materials"}},
+ [0,1.2,7.6],[0,1.2,0],42,
+ {form:"flat",elevation:0,relief:0,water:"dry"})
+
+ops.push(
+  {op:"material.set",id:"browser_pbr",material:{
+    blend:"opaque",
+    roughness:0.35,
+    metallic:0.0,
+    params:{
+      tint:{kind:"color",default:"#d84828"},
+      scale:{kind:"scalar",default:3.5,min:0.1,max:32.0},
+      bump_strength:{kind:"scalar",default:0.35,min:0.0,max:2.0}
+    },
+    surface:`var o = oe_surface(p);
+let h = oe_fbm3(p.position * params.scale, 4u);
+o.base = clamp(params.tint * (0.78 + 0.38 * h), vec3f(0.0), vec3f(1.0));
+o.roughness = clamp(0.24 + 0.22 * (1.0 - h), 0.08, 0.92);
+o.metallic = 0.0;
+o.coat_weight = 0.85;
+o.coat_roughness = 0.10;
+o.sheen_weight = 0.40;
+o.sheen_roughness = 0.50;
+o.normal_tangent = oe_bump_height(h, p.uv, params.bump_strength);
+return o;`
+  }},
+  {op:"material.set",id:"browser_mask",material:{
+    blend:"masked",
+    cutoff:0.5,
+    twoSided:true,
+    roughness:0.42,
+    metallic:0.0,
+    params:{
+      cells:{kind:"scalar",default:2.0,min:1.0,max:16.0},
+      solid_color:{kind:"color",default:"#f2b824"}
+    },
+    mask:`return oe_checker(p.uv, params.cells);`,
+    surface:`var o = oe_surface(p);
+let alpha = oe_checker(p.uv, params.cells);
+o.base = params.solid_color;
+o.roughness = 0.42;
+o.metallic = 0.0;
+o.emission = params.solid_color * 0.35;
+o.opacity = alpha;
+return o;`
+  }},
+  {op:"material.set",id:"browser_wpo",material:{
+    blend:"opaque",
+    roughness:0.42,
+    metallic:0.0,
+    maxDisplacementMeters:0.6,
+    params:{
+      tint:{kind:"color",default:"#22e055"},
+      amplitude:{kind:"scalar",default:0.45,min:0.0,max:0.6}
+    },
+    vertex:`var o = oe_vertex(v);
+o.offset = vec3f(0.0, sin(v.seconds * 3.14159265) * params.amplitude, 0.0);
+return o;`,
+    surface:`var o = oe_surface(p);
+o.base = params.tint;
+o.roughness = 0.42;
+o.metallic = 0.0;
+o.emission = params.tint * 0.35;
+return o;`
+  }},
+  {op:"material.set",id:"browser_unlit",material:{
+    blend:"opaque",
+    unlit:true,
+    roughness:0.05,
+    metallic:0.0,
+    params:{
+      tint:{kind:"color",default:[0.1,0.9,1.0]}
+    },
+    surface:`var o = oe_surface(p);
+o.base = params.tint;
+o.roughness = 0.05;
+o.metallic = 0.0;
+return o;`
+  }},
+  {op:"material.set",id:"browser_glass",material:{
+    blend:"translucent",
+    twoSided:true,
+    roughness:0.14,
+    metallic:0.0,
+    opacity:0.45,
+    params:{
+      tint:{kind:"color",default:"#f018c8"},
+      alpha:{kind:"scalar",default:0.45,min:0.05,max:0.95}
+    },
+    surface:`var o = oe_surface(p);
+let shimmer = 0.92 + 0.08 * oe_fbm2(p.uv * 6.0, 3u);
+o.base = clamp(params.tint * shimmer, vec3f(0.0), vec3f(1.0));
+o.roughness = 0.14;
+o.metallic = 0.0;
+o.emission = params.tint * 0.65;
+o.opacity = params.alpha;
+return o;`
+  }},
+  {op:"material.instance",id:"browser_unlit_black",instance:{
+    parent:"browser_unlit",
+    params:{tint:[0.0,0.0,0.0]}
+  }},
+  {op:"material.instance",id:"browser_unlit_cyan",instance:{
+    parent:"browser_unlit",
+    params:{tint:[0.1,0.9,1.0]}
+  }}
+)
+
+function quad(w,h,material){
+  const hx=w*.5,hy=h*.5
+  return {
+    kind:"mesh",
+    positions:[[-hx,-hy,0],[hx,-hy,0],[hx,hy,0],[-hx,hy,0]],
+    normals:[[0,0,1],[0,0,1],[0,0,1],[0,0,1]],
+    uv:[[0,0],[1,0],[1,1],[0,1]],
+    indices:[0,1,2,0,2,3],
+    material
+  }
+}
+
+// 1. Deferred opaque PBR custom master (warm coral-red with FBM bump, clearcoat & sheen).
+shape("pbr_panel",[-3.6,1.2,0],{kind:"box",size:[1.0,1.1,0.16],material:"browser_pbr"})
+
+// 2. Deferred masked cutout quad over a contrasting bright-blue backdrop.
+shape("mask_backdrop",[-2.25,1.2,-0.4],{kind:"box",size:[1.3,1.35,0.1],color:"#1840d8",roughness:0.9,emission:1.2,castsShadow:false})
+shape("mask_panel",[-2.15,1.2,0],quad(1.0,1.1,"browser_mask"))
+
+// 3. Deferred animated WPO panel over a dark charcoal backdrop (shifts +0.45 m in +Y at t = 0.5 s).
+shape("wpo_backdrop",[-0.74,1.15,-0.45],{kind:"box",size:[1.25,1.9,0.1],color:"#141824",roughness:0.95,castsShadow:false})
+shape("wpo_panel",[-0.7,0.85,0],{kind:"box",size:[1.0,0.72,0.16],material:"browser_wpo"})
+
+// 4. Deferred true-unlit MaterialInstances (zero-specular black + bright unshaded cyan).
+shape("unlit_black_panel",[0.72,1.2,0],{kind:"box",size:[0.95,1.1,0.16],material:"browser_unlit_black"})
+shape("unlit_cyan_panel",[2.02,1.2,0],{kind:"box",size:[0.95,1.1,0.16],material:"browser_unlit_cyan"})
+
+// 5. Forward translucent magenta glass quad over a wider bright-green backdrop.
+shape("glass_backdrop",[3.75,1.2,-0.45],{kind:"box",size:[1.75,1.45,0.1],color:"#10e848",roughness:0.9,emission:0.9,castsShadow:false})
+shape("glass_panel",[3.4,1.2,0.1],quad(0.95,1.0,"browser_glass"))
+
+route("still",30,[],{"state/ticks":30})
+return await assemble()

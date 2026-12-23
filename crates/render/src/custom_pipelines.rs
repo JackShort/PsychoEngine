@@ -3,11 +3,12 @@
 //! parallel native compilation, async wasm32 `PipelineBatch` integration, and
 //! compile-time + DXIL disk-cache telemetry.
 //!
-//! Opaque and masked `Program::Plain` custom Masters compile ONLY the lean
-//! lighting-free `custom_gbuf.wgsl` module (`GbufMasterPrograms`) and NEVER
-//! touch `main.wgsl`. Forward-only Masters (translucent, viewmodel opaque,
-//! `Program::Deep`/`Living`, terrain, or non-deferred slab/lightmap/RTT
-//! fallback) compile `ForwardMasterPrograms` from `main.wgsl` only when needed.
+//! Opaque and masked `Program::Plain` custom Masters (including first-person
+//! viewmodels) compile ONLY the lean lighting-free `custom_gbuf.wgsl` module
+//! (`GbufMasterPrograms`) and NEVER touch `main.wgsl`. Forward-only Masters
+//! (translucent, `Program::Deep`/`Living`, terrain, or non-deferred
+//! slab/lightmap/RTT fallback) compile `ForwardMasterPrograms` from
+//! `main.wgsl` only when needed.
 
 use super::{graphics, opaque};
 use crate::custom_gbuf::CUSTOM_GBUF_FORMATS;
@@ -256,32 +257,30 @@ pub(super) struct CustomProjectPlan {
     pub masters: Vec<MasterSpec>,
 }
 
-fn collect_entity_materials(
+fn collect_entity_viewmodel_materials(
     v: &world::Visual,
     in_viewmodel: bool,
     project: &world::Project,
     vm_masters: &mut HashSet<String>,
-    world_masters: &mut HashSet<String>,
 ) {
     let vm = in_viewmodel || v.viewmodel;
-    {
-        let dst: &mut HashSet<String> = if vm { vm_masters } else { world_masters };
+    if vm {
         if let Some(id) = v.material.as_deref()
             && let Some(r) = resolve(project, id)
             && r.is_programmable()
         {
-            dst.insert(r.master_id.to_owned());
+            vm_masters.insert(r.master_id.to_owned());
         }
         for id in v.materials.values() {
             if let Some(r) = resolve(project, id)
                 && r.is_programmable()
             {
-                dst.insert(r.master_id.to_owned());
+                vm_masters.insert(r.master_id.to_owned());
             }
         }
     }
     for child in &v.parts {
-        collect_entity_materials(child, vm, project, vm_masters, world_masters);
+        collect_entity_viewmodel_materials(child, vm, project, vm_masters);
     }
 }
 
@@ -306,10 +305,9 @@ impl CustomProjectPlan {
             .map(|r| r.master_id.to_owned());
 
         let mut vm_masters: HashSet<String> = HashSet::new();
-        let mut world_masters: HashSet<String> = HashSet::new();
         for entity in &project.scene.entities {
             if let Some(v) = &entity.components.visual {
-                collect_entity_materials(v, false, project, &mut vm_masters, &mut world_masters);
+                collect_entity_viewmodel_materials(v, false, project, &mut vm_masters);
             }
         }
 
@@ -365,14 +363,13 @@ impl CustomProjectPlan {
 
             let any_terrain = terrain_master.as_deref() == Some(id.as_str());
             let in_vm = vm_masters.contains(&id);
-            let in_world = world_masters.contains(&id);
             let any_opaque_or_masked = any_opaque || any_masked;
             let has_vertex = compiled.has_vertex;
             let has_surface = compiled.has_surface;
 
             let need = MasterNeed {
                 gbuf: GbufNeed {
-                    gbuf_model: any_plain_deferred && (!in_vm || in_world),
+                    gbuf_model: any_plain_deferred,
                     solid_coverage: has_vertex && any_opaque,
                     coverage_0: any_masked,
                     coverage_1: any_masked || has_vertex,
@@ -380,7 +377,7 @@ impl CustomProjectPlan {
                     shadow_cutout: any_masked || (has_vertex && any_translucent),
                 },
                 forward: ForwardNeed {
-                    solid: any_plain_forward || (in_vm && any_plain_deferred),
+                    solid: any_plain_forward,
                     deep: any_deep && any_opaque_or_masked,
                     living: any_living && any_opaque_or_masked,
                     blend: any_translucent,
