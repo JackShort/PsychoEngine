@@ -44,7 +44,7 @@ Events: `level.cellLoaded` and `level.cellReleased` name each cell. `level.parke
 
 ## Floating frame
 
-The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject, `RenderTarget` camera and navigation follower moves by the same whole number of cells in one step. The camera cuts. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
+The simulation runs in metres relative to the frame origin cell. When the primary focus is more than `recenter` cells (Chebyshev, 1–8) from the origin, the origin moves to the focus cell. Every pose, previous pose, body, kinematic target, controller contact, wheel contact, contact event, camera, camera arm subject, `RenderTarget` camera and navigation follower moves by the same whole number of cells in one step. The state marks the camera as cut in that tick, but the picture goes on: particles, cloth, clouds, gusts, patterns and what the renderer keeps of the last frame move along. Only a camera that itself leaps more than 8 m or turns by more than 30 degrees in that tick is cut. The shift is an integer multiple of the cell size, so positions keep their sub-millimetre fraction. Addresses use `i32` cell coordinates and local metres, so the frame works anywhere in the cell range. A focus can drift at most `(recenter + 1.5) × size + release` metres from the origin, which must stay below 9,000 m.
 
 Places that a plugin keeps move too, such as a fluid region, the destination of a crowd, a weather region or a zone of the `audio` plugin. A plugin of your own has to [move its places itself](../PLUGINS.md#simulation-worldplugin). Places in `pluginConfigs` are in the frame the level opened in and stay there in the world.
 
@@ -147,7 +147,7 @@ These are not supported in a streamed world yet and are rejected by validation: 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
 - A lamp in a cell shines only while the cell is live. Beyond that, only the emission of a stand-in shows where it is. Raise `load` to see lamps from farther away, or put a landmark in the shared scene.
-- What a plugin keeps only on the graphics card from frame to frame doesn't hear of a moving frame yet. That includes the particles of an `Emitter` whose `simulation` has `space:"world"`, and the spray and foam of `ocean`. They can jump in the tick of a `level.rebased` event.
+- The sea of the `ocean` plugin is simulated, but not drawn.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 
 ## Measurements

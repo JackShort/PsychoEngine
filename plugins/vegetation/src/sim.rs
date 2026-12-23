@@ -87,6 +87,9 @@ pub struct VegetationState {
     /// How far the origin of a streamed world has moved since the level opened, for the
     /// places in `config` and of the tramplers, which stay as authored.
     pub frame: [f32; 3],
+    /// The phase of the gust front that `frame` stands for, in radians. It depends on where the
+    /// wind blew at each move.
+    pub front: f32,
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub stand_entities: Vec<(Vec3, StandComponent)>,
@@ -210,6 +213,7 @@ impl VegetationState {
             resolved_wetness: project.game.environment.rain * 0.65,
             resolved_snow: 0.0,
             frame: [0.0; 3],
+            front: 0.0,
             stand_entities,
             terrain_snapshot,
             gpu_instances: Vec::new(),
@@ -249,6 +253,11 @@ impl VegetationState {
             xz[1] += delta[2];
         };
         shift_place(&mut self.frame, delta);
+        let [x, _, z] = self.resolved_wind;
+        let speed = (x * x + z * z).sqrt();
+        // As in `veg_wind_offset`, whose waves repeat together every ten turns.
+        let dir = if speed > 1e-4 { [x / speed, z / speed] } else { [0.9325048, 0.3611576] };
+        self.front = (self.front + (delta[0] * dir[0] + delta[2] * dir[1]) * 0.09) % (10.0 * std::f32::consts::TAU);
         self.climate.water += delta[1];
         for plot in self.roster.values_mut() {
             shift_place(&mut plot.authored_pos, delta);
@@ -1617,6 +1626,7 @@ impl PluginState for VegetationState {
         // Only a world whose origin has moved has these.
         if self.frame != [0.0; 3] {
             w.f32s(&self.frame);
+            w.f32(self.front);
         }
 
         w.0
@@ -1803,6 +1813,7 @@ impl PluginState for VegetationState {
         let resolved_wetness = r.f32()?;
         let resolved_snow = r.f32()?;
         let frame: [f32; 3] = if r.pos < bytes.len() { r.f32_array()? } else { [0.0; 3] };
+        let front = if r.pos < bytes.len() { r.f32()? } else { 0.0 };
 
         if r.pos != bytes.len() {
             return Err("trailing bytes in vegetation snapshot".into());
@@ -1845,6 +1856,7 @@ impl PluginState for VegetationState {
             *at += Vec3::from_array(frame) - Vec3::from_array(self.frame);
         }
         self.frame = frame;
+        self.front = front;
         self.rebuild_derived(None);
         self.provisional = true;
         Ok(())

@@ -790,7 +790,7 @@ impl Renderer {
             st.validate()
                 .map_err(|e| format!("renderTargets.{id}: {e}"))?;
         }
-        let host_targets = game.run.state.play.as_ref().map(|g| g.render_targets(alpha));
+        let host_targets = game.monitors(alpha);
         let atlas_edge = self.steady.rtt.atlas_edge;
         let mut due = Vec::new();
         for spec in &self.steady.rtt.specs {
@@ -798,7 +798,7 @@ impl Renderer {
                 .render_targets
                 .get(&spec.id)
                 .cloned()
-                .or_else(|| host_targets.as_ref().and_then(|m| m.get(&spec.id).cloned()))
+                .or_else(|| host_targets.get(&spec.id).cloned())
                 .unwrap_or_else(|| spec.default_state());
             let slot = self.rtt_slots[spec.slot].as_ref();
             let populated = slot.is_some_and(|s| s.populated);
@@ -907,7 +907,7 @@ impl Renderer {
                 .expect("RTT slot must be prepared before rendering");
             let [w, h] = slot.dims;
             let (width, height) = (w as f32, h as f32);
-            let last = slot.frame;
+            let last = crate::lens::settle(&slot.frame, base_frame.origin);
             let eye = Vec3::from_array(plan.state.eye);
             let focus = Vec3::from_array(plan.state.target);
             let delta = last.eye.truncate().distance(eye);

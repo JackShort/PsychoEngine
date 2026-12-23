@@ -208,6 +208,12 @@ pub struct FrameView<'a> {
     pub camera_cut: bool,
     pub compact_profile: bool,
     pub offline: bool,
+    /// How far the origin of a streamed world has moved since the level opened, in metres. A place
+    /// that the plugin keeps from frame to frame, on the graphics card or beside it, moves by the
+    /// difference to the `origin` it was made with. Several moves, a seek or a rollback can lie
+    /// between two frames. A place in the opening frame, like one in the settings, is this far off.
+    /// Shaders read the same from `f.origin`.
+    pub origin: Vec3,
     /// Optional borrowed reference to the active project metadata (terrain, environment, configs).
     pub project: Option<&'a world::Project>,
 }
@@ -233,6 +239,7 @@ impl Default for FrameView<'_> {
             camera_cut: false,
             compact_profile: false,
             offline: false,
+            origin: Vec3::ZERO,
             project: None,
         }
     }

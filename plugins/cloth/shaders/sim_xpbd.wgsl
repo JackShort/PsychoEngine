@@ -499,6 +499,8 @@ struct PoseSyncParams {
     carry_x: vec4f,
     carry_y: vec4f,
     carry_z: vec4f,
+    // xyz = how far the origin of the world moved since the last frame
+    shift: vec4f,
     // x = node_count, y = flags (bit 0 = reset_to_rest), z = bitcast<u32>(carry), w = hair (0/1)
     cfg: vec4u,
 }
@@ -549,6 +551,8 @@ fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
         n.prev_pos_t = vec4f(rest_w, n.prev_pos_t.w);
         n.vel_contact = vec4f(0.0);
     } else {
+        n.pos_inv_mass += vec4f(pose_sync.shift.xyz, 0.0);
+        n.prev_pos_t += vec4f(pose_sync.shift.xyz, 0.0);
         if (pose_sync.cfg.w != 0u && n.pos_inv_mass.w <= 0.0) {
             n.vel_contact = vec4f(n.pos_inv_mass.xyz - rest_w, 0.0);
         }

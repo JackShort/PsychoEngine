@@ -414,15 +414,20 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
             Some("water")=>crate::plugin::services::query_water_request(self.stage,self.tick,query,self.game.native_water_field(self.stage))?,
             Some("terrain")=>{
                 let [x,z]=coord("point")?;let t=&self.stage.terrain;
+                // The authored height is in the frame that a streamed world opened in.
+                let moved=self.stage.level.as_ref().and_then(|c|c.stream.as_ref()).zip(self.game.level.as_ref()).and_then(|(r,level)|{
+                    Some(crate::levels::stream::offset(r.world.cell(&level.id)?,r.origin,r.world.size())[1] as f32)
+                });
+                let water_y=self.stage.water_y+moved.unwrap_or(0.);
                 let native=self.game.native_water_field(self.stage);
                 let height=if let Some(field)=native{
                     let seconds=self.tick.saturating_sub(1) as f32 / crate::HZ as f32;
-                    let p=glam::vec3(x,self.stage.water_y,z);
+                    let p=glam::vec3(x,water_y,z);
                     match field.sample(p,seconds){
                         Some(s)=>{crate::plugin::services::validate_water_sample(&s)?;Some(s.height)}
                         None=>None,
                     }
-                }else{Some(self.stage.water_y)};
+                }else{Some(water_y)};
                 let mut v=json!({"height":t.height(x,z),"normal":t.normal(x,z).to_array(),"road":t.road(x,z),"water":height});
                 t.describe(x,z,&mut v);
                 v

@@ -69,6 +69,8 @@ pub struct Frame {
     pub dims2:[u32;4],pub grid_shift:[[u32;4];3],pub grid_old:[Vec4;3],pub grid_reach:[Vec4;3],
     /// Origin x and z of the wide terrain samples and metres between them.
     pub terrain_wide:Vec4,
+    /// How far the origin of a streamed world has moved since the level opened, in metres. See `lens::settle`.
+    pub origin:Vec4,
 }
 impl Default for Frame{
     fn default()->Self{Self::zeroed()}

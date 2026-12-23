@@ -718,6 +718,11 @@ fn plants_keep_their_place_when_the_frame_origin_moves() {
         places.extend(state.body_prev_xz.values().copied().map(flat).chain(state.stand_entities.iter().map(|(at, _)| at.to_array())));
         places.extend(state.gpu_instances.iter().map(|i| [i.pos_height[0], i.pos_height[1], i.pos_height[2]]));
         places.extend(state.gpu_bend_sources.iter().flat_map(|b| [[b.segment[0], 0.0, b.segment[1]], [b.segment[2], 0.0, b.segment[3]]]));
+        // The gust front stands over the same plant, whatever the coordinates are.
+        let [x, _, z] = state.resolved_wind;
+        let at = &state.plants[0];
+        let front = (at.x * x + at.z * z) / x.hypot(z) * 0.09 - state.front;
+        places.push([state.frame[0] + front.cos(), state.frame[1] + front.sin(), state.frame[2]]);
         places
     });
 }

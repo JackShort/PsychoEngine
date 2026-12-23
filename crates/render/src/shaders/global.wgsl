@@ -111,6 +111,7 @@ struct Frame {
     grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
     grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
     terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
+    origin:vec4f,        // how far the origin of a streamed world has moved since the level opened, in metres
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -192,13 +193,31 @@ fn hash2(v:vec2f) -> f32 {
     return fract((a.x+a.y)*a.z);
 }
 fn hash1(x:f32) -> f32 {return hash2(vec2f(x,x*.9123));}
-fn noise(p:vec2f)->f32{
-   let cell=floor(p);
-   let t=fract(p);
+// The origin of a streamed world moves. A pattern made from a place stays where it was if it leaves
+// out what the origin adds, wrapped to the pattern's own period: far from the start the whole sum
+// would cost a place its fraction. For a wave along `k` that is a phase, and `turns` full turns
+// have to be a whole number of turns for every multiple of the phase that the wave uses.
+fn origin_phase(k:vec3f,turns:f32)->f32{
+    let phase=dot(f.origin.xyz,k);
+    let period=turns*6.28318531;
+    return phase-period*round(phase/period);
+}
+// A place for patterns without a known period, such as those of custom materials. It counts from where
+// the level opened, but starts over every 16 km: otherwise its steps would grow to millimetres and
+// more. The choice keeps every bit in a world that never moved, whatever a compiler does with the sum.
+fn opening_place(p:vec3f)->vec3f{
+    return select(p,p-(f.origin.xyz-16384.*round(f.origin.xyz/16384.)),any(f.origin.xyz!=vec3f(0.)));
+}
+// `o` is what the origin adds to `p`.
+fn anchored_noise(p:vec2f,o:vec2f)->f32{
+   let q=p-fract(o);
+   let cell=floor(q)-floor(o);
+   let t=fract(q);
    let u=t*t*(3.-2.*t);
    return mix(mix(hash2(cell),hash2(cell+vec2f(1.,0.)),u.x),
        mix(hash2(cell+vec2f(0.,1.)),hash2(cell+1.),u.x),u.y);
 }
+fn noise(p:vec2f)->f32{return anchored_noise(p,vec2f(0.));}
 fn fbm(p:vec2f)->f32 {
     let w=mat2x2f(1.6,1.2,-1.2,1.6);
     let b=w*p+3.11;

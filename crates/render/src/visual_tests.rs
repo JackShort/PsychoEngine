@@ -161,11 +161,12 @@ fn child_follows_driver_through_static_ancestors_and_resets_motion_after_hide() 
 fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell() {
     use art::visual::CellModel;
     use world::levels::stream::{Looks, region};
-    let source = "return {step(f){return {}}}";
+    let source = "return {step(f){const [x]=f.actors.hero.translation,view={eye:[x,6,9],target:[x,0,0],fov:55}
+        return {camera:view,views:[view],renderTargets:{cctv:view}}}}";
     let mut p = world::fixtures::example();
     p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
     p.game.play = Some(serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
-        "version":1,"initial":"start","shared":["camera","hero","sign"],"references":["hero"],"scenes":{"start":{}},
+        "version":1,"initial":"start","shared":["camera","hero","sign","cctv"],"references":["hero"],"scenes":{"start":{}},
         "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
             "terrain":{"segments":16,"seed":9,"relief":0.6,"ridges":6},
             "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,
@@ -182,7 +183,8 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,6,9]},"Camera":{"target":[0,0,0],"fov":55}}},
         {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
             "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}},
-        {"id":"sign","name":"Sign","components":{"Transform":{"translation":[6,2,-5]},"Visual":{"kind":"box"}}}
+        {"id":"sign","name":"Sign","components":{"Transform":{"translation":[6,2,-5]},"Visual":{"kind":"box"}}},
+        {"id":"cctv","name":"Monitor","components":{"Transform":{"translation":[2,5,3]},"RenderTarget":{"target":[8,2,-6]}}}
     ]))
     .unwrap();
     p.scripts = BTreeMap::from([(p.game.rules.clone(), source.to_string())]);
@@ -213,6 +215,7 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let shifted = live.rebases != rebases;
         rebases = live.rebases;
         planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        planner.set_origin(run.frame_shift().into());
         let ids = planner.roots.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         let unique = ids.iter().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(unique.len(), ids.len(), "an entity is placed twice at tick {tick}");
@@ -232,8 +235,8 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
         let wanted = Vec3::from_array(sign) + Vec3::from_array(run.frame_shift());
         let shared = |i: &&Object| vec3(i.current[0].w, i.current[1].w, i.current[2].w).abs_diff_eq(wanted, 1e-3);
         assert!(planner.instances.iter().any(|i| shared(&i)), "tick {tick}: {wanted}");
-        // A change of the frame origin is not motion. The camera cut that comes with it resets the shared scene.
-        for i in planner.instances.iter().filter(|i| !shared(i)) {
+        // A change of the frame origin is not motion.
+        for i in &planner.instances {
             for (a, b) in i.current.iter().zip(&i.previous) {
                 assert!(a.abs_diff_eq(*b, 0.01), "tick {tick} shifted {shifted}: {a} {b}");
             }
@@ -270,6 +273,33 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     assert!(!planner.cells.beyond(far, tree.0) && planner.roots.iter().all(|r| r.id != *id));
     let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
     assert_eq!(room(&planner) + parts - 1, whole);
+
+    // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
+    drop(region);
+    while run.active_level().unwrap().stream.as_ref().unwrap().rebases == rebases {
+        run.step().unwrap();
+    }
+    let game = crate::Game {
+        renderer_epoch: 1,
+        base_revision: String::new(),
+        shell_source: Default::default(),
+        project: p,
+        run,
+        metrics: vec![],
+        monitoring: false,
+        spans: vec![],
+        preview_params: Default::default(),
+        sequence: None,
+    };
+    let play = game.run.state.play.as_ref().unwrap();
+    assert!(play.camera.cut && play.views[0].cut && play.render_targets["cctv"].cut);
+    let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+    // Half a tick ago the cameras were between where the hero was one and two ticks ago.
+    let hero = play.poses["hero"].translation[0] - 1.5 * 40. / 60.;
+    for camera in [parse(game.game_camera(0.5)), parse(game.game_views(0.5, 640, 360))[0].take(), parse(game.game_render_targets(0.5))["cctv"].take()] {
+        assert_eq!(camera["cut"], false, "{camera}");
+        assert!((camera["eye"][0].as_f64().unwrap() as f32 - hero).abs() < 1e-3, "{camera} {hero}");
+    }
 }
 
 #[test]

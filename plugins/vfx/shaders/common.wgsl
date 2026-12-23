@@ -8,6 +8,7 @@ struct VfxUniform {
     eye: vec4f,     // (eye.xyz, 1.0)
     screen: vec4f,  // (width, height, 1.0 / width, 1.0 / height)
     clip: mat4x4f,  // camera view-projection matrix
+    origin: vec4f,  // xyz = how far the origin of the world has moved since the level opened
 }
 
 struct VfxParticle {

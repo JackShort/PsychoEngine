@@ -1819,11 +1819,13 @@ impl Arcade{
     }
     /// Interpolated render-to-texture cameras for a display frame `alpha` of the
     /// way from the previous tick.
-    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{
+    pub fn render_targets(&self,alpha:f32)->BTreeMap<String,RenderTargetState>{self.render_targets_across(alpha,false)}
+    /// With `moved` as in `seat_views_across`.
+    pub fn render_targets_across(&self,alpha:f32,moved:bool)->BTreeMap<String,RenderTargetState>{
         let alpha=alpha.clamp(0.,1.);
         self.render_targets.iter().map(|(id,cur)|{
             let state=match self.previous_render_targets.get(id){
-                Some(prev)=>cur.interpolated(prev,alpha),
+                Some(prev)=>RenderTargetState{cut:cur.cut&&(!moved||seats::leaped([prev.eye,prev.target],[cur.eye,cur.target])),..cur.clone()}.interpolated(prev,alpha),
                 None=>RenderTargetState{cut:true,..cur.clone()},
             };
             (id.clone(),state)

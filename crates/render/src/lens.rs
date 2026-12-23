@@ -1,5 +1,6 @@
 //! Camera and placement of one view in a multi-view frame. Pure math, so it
 //! is tested natively; the renderer side is in `views.rs`.
+use crate::lighting::Frame;
 use art::*;
 use serde::Deserialize;
 
@@ -19,6 +20,25 @@ pub(crate) fn viewmodel_enabled(index:usize,view_opt:Option<bool>,camera_opt:Opt
     }else{
         view_opt.unwrap_or(false)
     }
+}
+
+/// What a view drew last, as if the origin of the world had been `origin` metres from its first
+/// place then. In a streamed world it moves. Motion, history and the test for a jump compare
+/// places of two frames, so they need both in one.
+pub(crate) fn settle(last:&Frame,origin:Vec4)->Frame{
+    let by=origin-last.origin;
+    let mut f=*last;
+    if by==Vec4::ZERO{return f}
+    f.origin=origin;
+    f.eye+=by;f.view+=by;
+    f.weather.w+=by.y;f.aerial.z+=by.y;
+    f.clip=settle_clip(last.clip,by);
+    for row in &mut f.bends[..world::MAX_BENDS]{row.base+=by}
+    f
+}
+pub(crate) fn settle_clip(clip:Mat4,by:Vec4)->Mat4{
+    if by==Vec4::ZERO{return clip}
+    (clip.as_dmat4()*glam::DMat4::from_translation(-by.truncate().as_dvec3())).as_mat4()
 }
 
 /// Build the dedicated Reverse-Z viewmodel projection `(proj, px, near, far)`.
@@ -265,6 +285,27 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
                 assert!((eye + d * ray).distance(surface) < 0.02);
             }
         }
+    }
+    #[test]fn a_moved_origin_is_no_motion(){
+        let clip=Mat4::perspective_rh(1.,1.6,0.1,500.)*Mat4::look_at_rh(vec3(3.,2.,9.),vec3(1.,1.,0.),Vec3::Y);
+        let mut last=Frame{eye:vec4(3.,2.,9.,4.),view:vec4(1.,1.,0.,3.9),weather:vec4(1.,0.4,0.,-0.6),aerial:vec4(1.,2.,-0.6,3.),clip,..Default::default()};
+        last.bends[0].base=vec4(5.,0.,6.,2.);
+        // A world that stays where it is keeps every bit.
+        let bits=|f:&Frame|bytemuck::bytes_of(f).to_vec();
+        assert_eq!(bits(&settle(&last,Vec4::ZERO)),bits(&last));
+        let by=vec4(-256.,-64.,128.,0.);
+        let now=settle(&last,by);
+        assert_eq!((now.eye,now.view,now.origin),(last.eye+by,last.view+by,by));
+        assert_eq!((now.weather.w,now.aerial.z,now.bends[0].base),(-64.6,-64.6,last.bends[0].base+by));
+        assert_eq!(now.bends[1].base,last.bends[1].base+by);
+        for p in [vec3(0.,0.,0.),vec3(4.,1.,-7.),vec3(-30.,8.,-60.)]{
+            let old=last.clip.project_point3(p);
+            assert!(now.clip.project_point3(p+by.truncate()).abs_diff_eq(old,2e-5),"{p}");
+        }
+        // Several moves between two frames are one, and the way back leads to the start.
+        let back=settle(&settle(&now,vec4(640.,0.,0.,0.)),Vec4::ZERO);
+        assert_eq!((back.eye,back.view),(last.eye,last.view));
+        assert!(back.clip.abs_diff_eq(last.clip,1e-4));
     }
     #[test]fn players_split_the_display(){
         assert_eq!(split(1,[1280,720]),vec![[0.,0.,1.,1.]]);

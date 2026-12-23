@@ -39,7 +39,7 @@ pub struct VegetationUniform {
     pub tuning: [f32; 4],
     pub tip_albedo: [f32; 4],
     pub counts: [u32; 4],
-    pub prev_eye: [f32; 4],
+    pub lag: [f32; 4],
     pub flags: [u32; 4],
 }
 
@@ -190,7 +190,6 @@ pub struct VegetationRenderInstance {
     last_generation: u64,
     prev_wind: [f32; 3],
     prev_seconds: f32,
-    prev_eye: [f32; 3],
     passes_encoded: u64,
 
     // GPU buffers
@@ -466,7 +465,6 @@ impl VegetationRenderInstance {
             last_generation: 0,
             prev_wind: [0.0; 3],
             prev_seconds: 0.0,
-            prev_eye: [0.0; 3],
             passes_encoded: 0,
             uniform,
             sources,
@@ -537,10 +535,16 @@ impl RenderPluginInstance for VegetationRenderInstance {
 
         let curr_wind = state.resolved_wind;
         let curr_seconds = frame.time_seconds;
-        let (prev_wind, prev_seconds, prev_eye) = if frame.reset || frame.camera_cut {
-            (curr_wind, curr_seconds, frame.eye.to_array())
+        let (prev_wind, prev_seconds) = if frame.reset || frame.camera_cut {
+            (curr_wind, curr_seconds)
         } else {
-            (self.prev_wind, self.prev_seconds, self.prev_eye)
+            (self.prev_wind, self.prev_seconds)
+        };
+
+        // The phase of a place that is this far off, for waves that repeat every `turns` turns.
+        let lag = |x: f64, z: f64, turns: f64| {
+            let phase = f64::from(state.frame[0]) * x + f64::from(state.frame[2]) * z;
+            (phase % (turns * std::f64::consts::TAU)) as f32
         };
 
         let u = VegetationUniform {
@@ -565,7 +569,7 @@ impl RenderPluginInstance for VegetationRenderInstance {
                 state.config.groundcover.wind_bend,
             ],
             counts: [self.source_count, self.bend_count, self.capacity, BLADE_VERTICES],
-            prev_eye: [prev_eye[0], prev_eye[1], prev_eye[2], state.day as f32],
+            lag: [lag(0.27, 0.19, 10.0), state.front, lag(2.1, 1.7, 1.0), state.day as f32],
             flags: [1, frame.tick, frame.gpu_frame, u32::from(frame.reset)],
         };
         gpu.queue
@@ -573,7 +577,6 @@ impl RenderPluginInstance for VegetationRenderInstance {
 
         self.prev_wind = curr_wind;
         self.prev_seconds = curr_seconds;
-        self.prev_eye = frame.eye.to_array();
     }
 
     fn encode(

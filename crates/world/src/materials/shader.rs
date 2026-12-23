@@ -679,7 +679,7 @@ pub fn master_shader_fingerprint(project: &crate::Project, master_id: &str) -> O
 const VERTEX_VISUAL_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u) != 0u {
         let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
         let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
-        let _oe_wpo_in = VertexInput(o.p, shape.point, disp_n, o.uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        let _oe_wpo_in = VertexInput(opening_place(o.p), shape.point, disp_n, o.uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
         let _oe_wpo_out = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params);
         var _oe_wpo_off = _oe_wpo_out.offset;
         if _oe_wpo_max > 0.0 {
@@ -691,7 +691,7 @@ const VERTEX_VISUAL_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u
         if dot(_oe_wpo_out.normal_world, _oe_wpo_out.normal_world) > 1e-6 {
             o.n = normalize(_oe_wpo_out.normal_world);
         }
-        let _oe_wpo_old_in = VertexInput(old_p, shape.previous, old_disp_n, o.uv, v.color, old[3].xyz, f.view.w, f.weather.x, index);
+        let _oe_wpo_old_in = VertexInput(opening_place(old_p), shape.previous, old_disp_n, o.uv, v.color, opening_place(old[3].xyz), f.view.w, f.weather.x, index);
         let _oe_wpo_old_out = oe_custom_vertex(_oe_wpo_old_in, _oe_wpo_params);
         var _oe_wpo_old_off = _oe_wpo_old_out.offset;
         if _oe_wpo_max > 0.0 {
@@ -705,7 +705,7 @@ const VERTEX_DEPTH_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u)
         let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
         let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
         let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
-        let _oe_wpo_in = VertexInput(p, point, disp_n, _oe_wpo_uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        let _oe_wpo_in = VertexInput(opening_place(p), point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
         var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
         if _oe_wpo_max > 0.0 {
             let _oe_wpo_len = length(_oe_wpo_off);
@@ -718,7 +718,7 @@ const VERTEX_SHADOW_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u
         let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
         let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
         let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
-        let _oe_wpo_in = VertexInput(swayed, shape.point, disp_n, _oe_wpo_uv, v.color, m[3].xyz, f.eye.w, f.weather.x, index);
+        let _oe_wpo_in = VertexInput(opening_place(swayed), shape.point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
         var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
         if _oe_wpo_max > 0.0 {
             let _oe_wpo_len = length(_oe_wpo_off);
@@ -845,7 +845,7 @@ pub fn compile_master_shader(
             base,
             n,
             normalize(v.n + vec3f(1e-15)),
-            v.p,
+            opening_place(v.p),
             uv,
             V,
             rough,
@@ -926,7 +926,7 @@ pub fn compile_master_shader(
                v.albedo.rgb,
                oe_cm_gn,
                oe_cm_gn,
-               v.p,
+               opening_place(v.p),
                v.uv,
                oe_cm_v,
                1.0 - f32(v.props.x & 255u) / 255.0,
@@ -947,7 +947,7 @@ pub fn compile_master_shader(
             vec3f(1.0),
             vec3f(0.0, 1.0, 0.0),
             vec3f(0.0, 1.0, 0.0),
-            v.p,
+            opening_place(v.p),
             v.uv,
             normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
             0.5,
@@ -1144,7 +1144,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
             base,
             n,
             normalize(v.n + vec3f(1e-15)),
-            v.p,
+            opening_place(v.p),
             uv,
             V,
             rough,
@@ -1225,7 +1225,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
                v.albedo.rgb,
                oe_cm_gn,
                oe_cm_gn,
-               v.p,
+               opening_place(v.p),
                v.uv,
                oe_cm_v,
                1.0 - f32(v.props.x & 255u) / 255.0,
@@ -1251,7 +1251,7 @@ pub fn apply_custom_materials(project: &crate::Project, main_wgsl: &str) -> Stri
             vec3f(1.0),
             vec3f(0.0, 1.0, 0.0),
             vec3f(0.0, 1.0, 0.0),
-            v.p,
+            opening_place(v.p),
             v.uv,
             normalize(f.sun.xyz + vec3f(0.0, 1e-6, 0.0)),
             0.5,

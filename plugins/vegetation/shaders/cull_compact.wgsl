@@ -102,6 +102,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         veg.tuning.z,
         variation,
         veg.tip_albedo.w,
+        veg.lag.xy,
     );
     var bend_prev = veg_wind_offset(
         root,
@@ -112,6 +113,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         veg.tuning.z,
         variation,
         veg.tip_albedo.w,
+        veg.lag.xy,
     );
 
     // Swept-disk trampling contacts (real WGSL for-loop).

@@ -145,9 +145,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (((flags >> 12u) & 15u) == 5u && tiles[4u] == 0u) {
         payload.z = bitcast<f32>(flags | (1u << 29u));
     }
-    let p = VfxParticle(rows[base], rows[base + 1u], rows[base + 2u], payload);
+    var p = VfxParticle(rows[base], rows[base + 1u], rows[base + 2u], payload);
     dots[i] = p;
-    let last = prior[i];
+    var last = prior[i];
     previousDisplay[i] = last;
     let emitter = (flags >> 16u) & 255u;
     if (p.velocityLife.w <= 0.0 || emitter >= vfx.params.y) {
@@ -163,6 +163,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     if (quality.x != 0.0 || quality.y == 0.0) {
         return;
     }
+    // A program sees places as they were when the level opened, like the ones in its source.
+    let shown = p.positionAge.xyz;
+    let before = last.xyz;
+    p.positionAge -= vec4f(vfx.origin.xyz, 0.0);
+    last -= vec4f(vfx.origin.xyz, 0.0);
     let slot = code[header + 6u];
     var sampled = vec4f(0.0);
     if (slot != 0u) {
@@ -200,7 +205,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
         reg[j] = value;
     }
     var out = p;
-    var previous = last;
+    var previous = vec4f(before, last.w);
+    out.positionAge = vec4f(shown, p.positionAge.w);
     let pos = code[header + 1u];
     let speed = code[header + 2u];
     let size = code[header + 3u];
@@ -208,8 +214,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let tint = code[header + 5u];
     if (pos != 0u) {
         let xyz = clamp(reg[pos - 1u].xyz, vec3f(-1e7), vec3f(1e7));
-        out.positionAge = vec4f(xyz, p.positionAge.w);
-        previous = vec4f(last.xyz + (xyz - p.positionAge.xyz), last.w);
+        out.positionAge = vec4f(xyz + vfx.origin.xyz, p.positionAge.w);
+        previous = vec4f(before + (xyz - p.positionAge.xyz), last.w);
     }
     if (speed != 0u) {
         out.velocityLife = vec4f(clamp(reg[speed - 1u].xyz, vec3f(-1e6), vec3f(1e6)), p.velocityLife.w);

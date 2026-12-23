@@ -454,14 +454,18 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let cross_dir=vec2f(-.3611576,.9325048);
     let root_phase=root.x*.27+root.z*.19;
     let front=dot(root.xz,gust_dir)*.09;
+    // What the origin adds comes off last, which changes no bit in a world that never moved.
+    let root_lag=origin_phase(vec3f(.27,0.,.19),10.);
+    let front_lag=origin_phase(vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
     let tau_t=t*freq;
-    let primary=sin(tau_t*1.45-front+root_phase)+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7);
-    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25);
+    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
+    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase(vec3f(0.,.25,0.),1.)));
     let lean=.35+.65*primary;
     let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
     let droop=-.18*length(xz);
     let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
-    let flutter=vec3f(sin(tau_t*4.6+f_phase),.55*cos(tau_t*5.3+f_phase*1.3),cos(tau_t*4.1-f_phase*.8))*(flut*w*w_mag);
+    let f_lag=origin_phase(vec3f(2.31,1.77,-1.93),10.)+root_lag;
+    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
     return vec3f(xz.x,droop,xz.y)+flutter;
 }
 // Where wind and the bend volumes leave a vertex of an imported plant, now or
@@ -1270,8 +1274,9 @@ fn eval_blend_mask(slab_z:u32,mask_map:f32,h:f32,ny:f32,vertex_r:f32,world_p:vec
         return sat((raw-.5)/edge+.5);
     }
     let np=world_p*.75;
-    let n0=noise(np.xz+vec2f(np.y*.37,-np.y*.29));
-    let n1=noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63));
+    let no=f.origin.xyz*.75;
+    let n0=anchored_noise(np.xz+vec2f(np.y*.37,-np.y*.29),no.xz+vec2f(no.y*.37,-no.y*.29));
+    let n1=anchored_noise(np.xz*2.13+vec2f(17.3+np.y*.81,9.7-np.y*.63),no.xz*2.13+vec2f(no.y*.81,-no.y*.63));
     let mn=sat(n0*.65+n1*.35);
     let drive=select(sat(mn+ov_offset),sat(mn+(ov_weight-.5)*2.),has_ov&&blend_weight_mode);
     let raw=drive+height_bias*.5+(drive-h)*(.35*contrast);
@@ -1742,7 +1747,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
        base*=select(.65+.58*textile.base,clamp(1.+(textile.base-.708)*3.2,vec3f(.62),vec3f(1.3)),panel);
    }
    if organic{
-       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087,lod+.9);
+       let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
        base*=.72+.36*fleck.b+.22*fleck.a;
        if canopy&&!model_slot{
            let warmth=smoothstep(.35,.894,.61*fleck.r+.31*fleck.a+.291*v.albedo.r);
@@ -1768,7 +1773,7 @@ fn eval_surface_material(v:Varying,model_slot:bool,living:bool,deep:bool,dx:vec3
    // authored surface evaluation
    /*OE_CUSTOM_MATERIAL_SURFACE*/
    if !custom_unlit&&f.storm.w>.0001{
-       let grain=noise(v.p.xz*4.2+v.p.y*.92);
+       let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
        let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
        let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
        base=mix(base,vec3f(.66,.75,.81)*(.89+.19*grain),coverage);

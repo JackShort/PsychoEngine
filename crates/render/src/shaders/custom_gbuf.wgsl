@@ -286,14 +286,18 @@ fn model_wind(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,t:f32)->vec3f{
     let cross_dir=vec2f(-.3611576,.9325048);
     let root_phase=root.x*.27+root.z*.19;
     let front=dot(root.xz,gust_dir)*.09;
+    // What the origin adds comes off last, which changes no bit in a world that never moved.
+    let root_lag=origin_phase(vec3f(.27,0.,.19),10.);
+    let front_lag=origin_phase(vec3f(gust_dir.x,0.,gust_dir.y)*.09,10.);
     let tau_t=t*freq;
-    let primary=sin(tau_t*1.45-front+root_phase)+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7);
-    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25);
+    let primary=sin(tau_t*1.45-front+root_phase-(root_lag-front_lag))+.42*sin(tau_t*2.73-front*1.6+root_phase*1.7-(root_lag*1.7-front_lag*1.6));
+    let lateral=.35*sin(tau_t*1.91+root_phase*2.3+rest_p.y*.25-(root_lag*2.3+origin_phase(vec3f(0.,.25,0.),1.)));
     let lean=.35+.65*primary;
     let xz=(gust_dir*lean+cross_dir*lateral)*(amp*w*w_eff);
     let droop=-.18*length(xz);
     let f_phase=rest_p.x*2.31+rest_p.y*1.77-rest_p.z*1.93+root_phase;
-    let flutter=vec3f(sin(tau_t*4.6+f_phase),.55*cos(tau_t*5.3+f_phase*1.3),cos(tau_t*4.1-f_phase*.8))*(flut*w*w_mag);
+    let f_lag=origin_phase(vec3f(2.31,1.77,-1.93),10.)+root_lag;
+    let flutter=vec3f(sin(tau_t*4.6+f_phase-f_lag),.55*cos(tau_t*5.3+f_phase*1.3-f_lag*1.3),cos(tau_t*4.1-f_phase*.8+f_lag*.8))*(flut*w*w_mag);
     return vec3f(xz.x,droop,xz.y)+flutter;
 }
 fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
@@ -625,7 +629,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         }
     }
     if organic{
-        let fleck=detail_tex(v.p.xz*.32+v.p.y*.087,lod+.9);
+        let fleck=detail_tex(v.p.xz*.32+v.p.y*.087-fract(f.origin.xz*.32+f.origin.y*.087),lod+.9);
         base*=.72+.36*fleck.b+.22*fleck.a;
     }
     var custom_alpha=-1.;
@@ -636,7 +640,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
     // authored surface evaluation
     /*OE_CUSTOM_MATERIAL_SURFACE*/
     if !custom_unlit&&f.storm.w>.0001{
-        let grain=noise(v.p.xz*4.2+v.p.y*.92);
+        let grain=anchored_noise(v.p.xz*4.2+v.p.y*.92,f.origin.xz*4.2+f.origin.y*.92);
         let cling=smoothstep(.039,.78,n.y+(grain-.5)*.43);
         let coverage=smoothstep(.0,.73,cling*1.18+f.storm.w-1.03)*smoothstep(.0,.21,f.storm.w);
         base=mix(base,vec3f(.66,.75,.81)*(.89+.19*grain),coverage);

@@ -1155,6 +1155,25 @@ fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
     assert!(r.settled_pose_ops().iter().all(|op| !posts.contains(&op["entity"].as_str().unwrap())));
     r.seek(300).unwrap();
     assert_eq!((r.state.digest(), live(&r).origin), (digest, origin));
+    // Still water keeps its height too, as a hero climbs through the layers.
+    let gauge = "return {step(f){f.request('sea',{type:'terrain',point:[0,0]});return {state:{sea:f.results.sea?.water??null}}}}";
+    let mut p = world(gauge, [0; 3], 4, 32, [0., 30., 0.]);
+    p.game.environment.water_y = -1.5;
+    let play = p.game.play.as_mut().unwrap();
+    play.sdk = Some(serde_json::from_value(json!({"version":1})).unwrap());
+    let grid = play.levels.as_mut().unwrap().cells.as_mut().unwrap();
+    grid.stream.as_mut().unwrap().extent.as_mut().unwrap().max[1] = 6;
+    p.validate().unwrap();
+    let mut r = run(&p);
+    // A script reads its answer in the next tick, in the frame it asked in.
+    let mut asked = json!(null);
+    for tick in 1..=240 {
+        let up = r.frame_shift()[1];
+        r.step().unwrap();
+        assert_eq!(r.state.play.as_ref().unwrap().state["sea"], asked, "tick {tick}");
+        asked = json!(-1.5 + up);
+    }
+    assert!(r.frame_shift()[1] < -64., "{:?}", r.frame_shift());
 }
 
 /// Plugins that keep places of their own hear of a new origin, in every way of reaching a tick.

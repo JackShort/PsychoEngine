@@ -16,6 +16,7 @@ use ::render::{
     rig::View,
     timing::Timer,
 };
+use glam::Vec3;
 use serde_json::Value;
 use std::any::Any;
 use std::sync::OnceLock;
@@ -197,8 +198,8 @@ impl ParticleSystemHandle for VfxParticleSystem {
         self.effects.report(clock)
     }
 
-    fn enter(&mut self, world: u32, fresh: bool) -> bool {
-        self.effects.simulation.enter(world, fresh)
+    fn enter(&mut self, world: u32, fresh: bool, origin: Vec3) -> bool {
+        self.effects.simulation.enter(world, fresh, origin)
     }
 
     fn hold(&self, device: &Device, encoder: &mut CommandEncoder) -> ParticleHeld {

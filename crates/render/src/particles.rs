@@ -85,7 +85,9 @@ pub trait ParticleSystemHandle: w::WasmNotSendSync {
     fn has_stateful(&self) -> bool;
     fn bytes(&self) -> usize;
     fn report(&self, clock: Option<&Timer>) -> Value;
-    fn enter(&mut self, world: u32, fresh: bool) -> bool;
+    /// Before the first `prepare` of a draw. `origin` is how far the origin of the world has moved
+    /// since the level opened: particles that stand in the world move along with it.
+    fn enter(&mut self, world: u32, fresh: bool, origin: glam::Vec3) -> bool;
     fn hold(&self, device: &Device, encoder: &mut CommandEncoder) -> ParticleHeld;
     fn resume(&mut self, world: u32, held: &ParticleHeld, encoder: &mut CommandEncoder);
     #[allow(clippy::too_many_arguments)]
@@ -249,8 +251,8 @@ impl Effects {
             })
         }
     }
-    pub(crate) fn enter(&mut self, world: u32, fresh: bool) -> bool {
-        self.inner.as_mut().is_some_and(|s| s.enter(world, fresh))
+    pub(crate) fn enter(&mut self, world: u32, fresh: bool, origin: glam::Vec3) -> bool {
+        self.inner.as_mut().is_some_and(|s| s.enter(world, fresh, origin))
     }
     pub(crate) fn hold(&self, d: &Device, e: &mut CommandEncoder) -> Option<ParticleHeld> {
         self.inner.as_ref().map(|s| s.hold(d, e))

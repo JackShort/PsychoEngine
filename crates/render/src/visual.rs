@@ -1110,6 +1110,8 @@ struct Planner {
     cells: cells::Cells,
     /// Where the frame of a streamed world stands, in metres.
     frame: Option<[f64; 3]>,
+    /// How far the origin of a streamed world has moved since the level opened.
+    origin: Vec3,
     roots: Vec<Root>,
     models: Vec<SourceModel>,
     keys: Vec<Key>,
@@ -1185,6 +1187,23 @@ struct Planner {
     surface_slots: BTreeMap<String, u32>,
 }
 impl Planner {
+    fn set_origin(&mut self, origin: Vec3) {
+        self.pres_sim.set_origin(origin);
+        let by = origin - std::mem::replace(&mut self.origin, origin);
+        if by == Vec3::ZERO {
+            return;
+        }
+        let to = Mat4::from_translation(by);
+        for (i, root) in self.roots.iter_mut().enumerate() {
+            for part in &mut root.parts {
+                part.last_shadow_stamp = 0;
+                // `sync_cells` moves the ones in cells.
+                if i < self.cells.shared {
+                    part.previous.iter_mut().for_each(|m| *m = to * *m);
+                }
+            }
+        }
+    }
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
         let catalog = &manifest.visuals;
         catalog.validate_for(stream, p.budgets().is_native())?;
@@ -1368,6 +1387,7 @@ impl Planner {
             coverage,
             cells,
             frame: None,
+            origin: Vec3::ZERO,
             roots,
             models,
             keys: std::mem::take(&mut stream.keys),
@@ -3576,6 +3596,11 @@ impl Visuals {
     }
     pub(crate) fn sim_programs(&self) -> Option<std::sync::Arc<dyn crate::gpu_sim::SimPrograms>> {
         self.planner.pres_sim.programs()
+    }
+    /// Before the next `update`, how far the origin of a streamed world has moved since the level
+    /// opened. What the models keep of the last frame moves along: this is no motion.
+    pub fn set_origin(&mut self, origin: Vec3) {
+        self.planner.set_origin(origin);
     }
     pub fn hold_presentation_sim(&self) -> crate::gpu_sim::Held {
         self.planner.pres_sim.hold()

@@ -10,7 +10,7 @@
 //! `render` compiles zero cloth/groom simulation code or shaders and keeps
 //! `Visuals::deltas` untouched at zero overhead.
 
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -122,6 +122,9 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn piece_travel(&self, key: SimPieceKey) -> f32;
     fn begin_frame(&mut self);
     fn set_film(&mut self, film: Option<FilmMotion>);
+    /// Before the pieces of every draw: how far the origin of a streamed world has moved since the
+    /// level opened. What the pieces keep in the world moves along.
+    fn set_origin(&mut self, origin: Vec3);
     fn advancing(&self) -> bool;
     fn moves_root(&self, root_index: usize) -> bool;
     fn hold(&self) -> Held;
@@ -325,6 +328,12 @@ impl PresentationSim {
     pub fn set_film(&mut self, film: Option<FilmMotion>) {
         if let Some(s) = &mut self.inner {
             s.set_film(film);
+        }
+    }
+
+    pub fn set_origin(&mut self, origin: Vec3) {
+        if let Some(s) = &mut self.inner {
+            s.set_origin(origin);
         }
     }
 

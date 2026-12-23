@@ -47,7 +47,7 @@ struct SimEmitter {
     attr_weights: vec4f,  // x = radial, y = swirl, z = ribbon half-width (0 = radius), w = spark stretch
     sub_color: vec4f,     // rgb = sub linear color, a = sub lifetime
     sub_cfg: vec4f,       // x = burst count, y = spread, z = speed, w = sub radius
-    carry: vec4f,         // xyz = how far a local emitter moved since the last step
+    carry: vec4f,         // xyz = how far the frame of its particles moved since the last step: a local emitter, or the origin of the world
 }
 struct ParticleState {
     pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive)
@@ -60,6 +60,7 @@ struct SimStepParams {
     dt_time: vec4f, // x = clamped dt [0, MAX_STEP], y = wall seconds, z = depth_valid (0/1), w = ticks since the newest ribbon point (0, 1]
     counts: vec4u,  // x = primary_count, y = sub_offset, z = sub_capacity, w = reset (0/1)
     offsets: vec4u, // x = sub_sprite_base, y = emitter_count, z = frame_index, w = ribbon points that this step passes
+    shift: vec4f,   // xyz = how far the origin of the world moved since the last step
 }
 struct SceneNode {
     lo: vec4f,
@@ -222,7 +223,8 @@ fn curl_potential(p:vec3f)->vec3f{
     );
 }
 fn curl_noise_3d(world_p:vec3f,freq:f32,scroll:f32,time:f32)->vec3f{
-    let q=world_p*freq+vec3f(.37,.71,-.53)*(time*scroll);
+    // The eddies stay in place when the origin of the world moves.
+    let q=opening_place(world_p)*freq+vec3f(.37,.71,-.53)*(time*scroll);
     let e=.05;
     let inv2e=1./(2.*e);
     let px=curl_potential(q+vec3f(e,0.,0.))-curl_potential(q-vec3f(e,0.,0.));
@@ -567,7 +569,7 @@ fn simulate_sub_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
     let lit=f32(em.slot_info.w&SCENE_LIT);
-    let prev_p=st.pos_age.xyz;
+    let prev_p=st.pos_age.xyz+sim_params.shift.xyz;
     var vel=st.vel_life.xyz+em.accel_rain.xyz*dt;
     if em.air.x>0.{
         let damp=exp(-em.air.x*dt);
@@ -644,7 +646,8 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
         st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
-    // Local particles travel with their emitter. A newborn is already where the emitter is.
+    // Local particles travel with their emitter, and all of them with the origin of the world.
+    // A newborn is already in place.
     let carry=select(em.carry.xyz,vec3f(0.),just_spawned);
     st.pos_age=vec4f(st.pos_age.xyz+carry,st.pos_age.w);
     // One step, except for a particle born some time ago: after a loaded save or in a new

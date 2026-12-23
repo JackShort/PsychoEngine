@@ -336,7 +336,7 @@ struct MaterialInput {
     base: vec3f,         // linear base albedo (baseSurface * tint/color)
     normal: vec3f,       // world-space shading normal
     geo_normal: vec3f,   // world-space geometric normal
-    position: vec3f,     // world-space position in metres
+    position: vec3f,     // world-space position in metres, see below for streamed worlds
     uv: vec2f,           // scaled texture coordinates
     view_dir: vec3f,     // unit vector from surface toward camera
     roughness: f32,      // incoming roughness
@@ -372,13 +372,15 @@ struct OETexSample {
 }
 ```
 
+A [streamed world](streaming.md) moves its origin with the player. `position` and `object_origin` leave that out, so a pattern made from them stays on its wall: they count from where the level opened. To keep their millimetres they start over every 16,384 m, so choose a period that divides it if a pattern must continue there. Don't compare them with a place that a script passes in a parameter, which is in the frame of its tick.
+
 ### World Position Offset (`vertex` & `maxDisplacementMeters`)
 
 Set `vertex` on a Master `Material` to displace mesh vertices in world space across thin G-buffer and forward rendering, depth prepass, and shadow passes. Every `vertex` body runs inside `fn oe_custom_vertex(v: VertexInput, params: OEParams) -> VertexOutput`. Start every `vertex` body with `var o = oe_vertex(v);` (which initializes `offset = vec3f(0.0)` and `normal_world = vec3f(0.0)`). A Master Material can define `vertex` alone (keeping standard PBR fragment shading) or combine `vertex` with `surface` / `mask`.
 
 ```wgsl
 struct VertexInput {
-    position: vec3f,       // world-space position after skinning/morph/foliage sway (metres)
+    position: vec3f,       // world-space position after skinning/morph/foliage sway (metres, as in `MaterialInput`)
     local_position: vec3f, // model-space position after morph targets (metres)
     normal: vec3f,         // world-space vertex normal
     uv: vec2f,             // scaled/transformed texture coordinates

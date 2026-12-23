@@ -1935,7 +1935,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           None=>(view,proj,px),
       };
       let ticks=game.run.state.tick;
-      let last=*self.frame;
+      // A streamed world moves its origin. That is no jump: what the last frame left moves along.
+      let origin=Vec3::from_array(game.run.frame_shift()).extend(0.);
+      let moved=origin-self.frame.origin;
+      let last=crate::lens::settle(&self.frame,origin);
       let delta=last.eye.truncate().distance(eye);
       let env=&game.project.game.environment;
       let mut weather_state=game.run.state.play.as_ref().and_then(|g|g.weather.clone()).unwrap_or_else(||env.into());
@@ -1945,7 +1948,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=camera.clouds{weather_state.clouds=v}
       if let Some(v)=camera.rain{weather_state.rain=v}
       if let Some(v)=camera.wind{weather_state.wind=v}
-      let sky=self.steady.dome.illuminate(&self.queue,env,&mut weather_state,None,eye,camera.seconds,offline);
+      let sky=self.steady.dome.illuminate(&self.queue,env,&mut weather_state,None,eye-origin.truncate(),camera.seconds,offline);
       let exposure=if offline||camera.grade.is_some()||env.grade.is_some(){
           weather_state.exposure
       }else{weather_state.exposure*sky.exposure_gain};
@@ -1958,6 +1961,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // accumulation. Reset all display views without cutting authored RTTs.
       let display_cut=cut||(!offline&&self.anti_aliasing!=self.quality.anti_aliasing);
       let reset=display_cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
+      // A shadow map is drawn for places, so it can't be kept when the origin moves.
+      let stale=reset||moved!=Vec4::ZERO;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
       if reset{self.generation=0}
       let jitter_phases=quality::tsr_jitter_phases(camera.scale);
@@ -1971,7 +1976,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let (anchor,near_size)=crate::lens::anchor(focus,(eye.distance(focus)*0.895).clamp(18.,56.),&lenses);
       let shadows=self.steady.shadow[0].width;
       let center=vec3(anchor.x,if t.landscape.is_some(){anchor.y}else{anchor.y.clamp(-128.,256.)},anchor.z);
-      let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y);
+      let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y+origin.y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
       if !offline && let Some(output)=&self.output{self.output_mode.refresh(output);}
@@ -2004,11 +2009,14 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           // The previous depth pyramid cannot occlude after a clip change.
           aux:vec4(if offline{-1.}else{camera.focus},(offline||clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
           clip_planes:vec4(near,far,near.recip(),far.recip()),
-          camera_dir:camera_dir.extend(directed_clip as u32 as f32),
+          camera_dir:camera_dir.extend(directed_clip as u32 as f32),origin,
           ..Default::default()
       };
       sky.bind(&mut f);
+      f.aerial.z+=origin.y;
       f.atmosphere(env,&weather_state,None);
+      // The environment gives its places in the frame that the level opened in.
+      for cell in &mut f.air[..f.air_counts[0]as usize]{cell.center+=origin}
       let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size());
       let clouds_changed=if cloud_spec.active{
           #[cfg(not(target_arch="wasm32"))]
@@ -2070,14 +2078,14 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       let rest=motion.as_ref().map_or(camera.clear_gi&&!camera.live,|m|m.from.is_none());
-      let entered=r.fx.enter(game.renderer_epoch,rest);
+      let entered=r.fx.enter(game.renderer_epoch,rest,origin.truncate());
       // Cloth and hair follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       // The depth on screen is from the last draw, which can be of any other moment of a film.
       r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects,run.is_none());
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
-      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.collides(),self.film.is_some());}
+      if let Some(v)=&mut r.world.visuals{v.set_origin(origin.truncate());v.set_film_motion(motion,r.fx.collides(),self.film.is_some());}
       if advance{
           let state=layered.as_ref().unwrap_or(&game.run.state);
           return self.advance_film(game,state,f,&camera,sight,sim_dt,center,weather).map(|_|true);
@@ -2102,7 +2110,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
-      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,reset,offline,skip_maps);
+      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
@@ -2241,7 +2249,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
               self.compact.then(||(self.render_budgets.gpu_budget_mib,self.non_cache_bytes(None))),side),
       };
       let r=&mut self.steady;
-      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,reset,offline,skip_maps);
+      r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,stale,offline,skip_maps);
       let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
       if instances_reallocated||custom_upgraded{
@@ -2329,7 +2337,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Build the viewmodel uniform after RTT updates `self.frame.rtt` so
       // first-person weapon scopes read live RTT targets with zero-frame lag.
       if vm_active_0 && let Some(vm_bind)=self.bind.visuals.as_ref().and_then(|v|v.viewmodel.as_deref()){
-          let (vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip);
+          let (vm_frame,vm_clip)=build_viewmodel_frame(&self.frame,cam_view,vm_proj_0,vm_px_0,vm_near_0,vm_far_0,jitter,eye,reset,self.viewmodel_clip.map(|m|crate::lens::settle_clip(m,moved)));
           self.queue.write_buffer(&vm_bind.uniform,0,bytemuck::bytes_of(&vm_frame));
           self.viewmodel_clip=Some(vm_clip);
           self.viewmodel_active=true;
@@ -2979,6 +2987,7 @@ impl Renderer{
             camera_cut,
             compact_profile:self.compact,
             offline,
+            origin:frame.origin.truncate(),
             project:Some(&game.project),
         };
         for plugin in &mut self.native_plugins{

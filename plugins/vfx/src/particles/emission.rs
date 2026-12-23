@@ -122,6 +122,7 @@ struct SimStepParamsGpu {
     dt_time: [f32; 4],
     counts: [u32; 4],
     layout: [u32; 4],
+    shift: [f32; 4],
 }
 
 struct Site {
@@ -474,6 +475,10 @@ pub struct Simulation {
     /// Kernel time at `stepped_seconds`, and the step now prepared.
     clock: f64,
     step: f32,
+    /// How far the origin of a streamed world has moved since the level opened: now, in the
+    /// prepared step and in the last recorded one.
+    origin: Vec3,
+    origins: [Vec3; 2],
     reset_pending: AtomicBool,
     /// The prepared step was recorded, and whether it reset the state.
     recorded: AtomicU8,
@@ -493,6 +498,7 @@ pub struct Simulation {
 pub struct Held {
     /// Births, and where the emitter was in the last step.
     sites: Vec<(Births, Option<Vec3>, Vec3)>,
+    origins: [Vec3; 2],
     seconds: [f32; 2],
     tick: u32,
     clock: f64,
@@ -718,6 +724,8 @@ impl Simulation {
             stateful_count: 0,
             last_seconds: None,
             stepped_seconds: 0.,
+            origin: Vec3::ZERO,
+            origins: [Vec3::ZERO; 2],
             tick: 0,
             world: 0,
             clock: 0.,
@@ -740,12 +748,13 @@ impl Simulation {
     /// GPU state follows the game alone, so a camera cut or new render targets leave it as it is.
     /// `fresh` also starts over, for a film or a still that must not depend on earlier draws.
     /// Returns whether it did.
-    pub fn enter(&mut self, world: u32, fresh: bool) -> bool {
+    pub fn enter(&mut self, world: u32, fresh: bool, origin: Vec3) -> bool {
         let start = self.world != world || fresh;
         if start {
             self.world = world;
             self.last_seconds = None;
         }
+        self.origin = origin;
         start
     }
     /// Whether a picture shows more than the particles in flight, which can be flown to their age:
@@ -769,6 +778,7 @@ impl Simulation {
         };
         Held {
             sites: self.stateful_sites.iter().map(|s| (s.births.clone(), s.left, s.at)).collect(),
+            origins: self.origins,
             seconds: [self.last_seconds.unwrap_or_default(), self.stepped_seconds],
             tick: self.tick,
             clock: self.clock,
@@ -789,6 +799,7 @@ impl Simulation {
             site.left = *left;
             site.at = *at;
         }
+        self.origins = held.origins;
         self.last_seconds = Some(held.seconds[0]);
         self.stepped_seconds = held.seconds[1];
         self.tick = held.tick;
@@ -1006,7 +1017,7 @@ impl Simulation {
                 (w, [0, 0, 0, 0])
             };
             let kind = sprite_kind(&site.source, c);
-            let floor = c.collision.as_ref().and_then(|v| v.floor);
+            let floor = c.collision.as_ref().and_then(|v| v.floor).map(|y| y + self.origin.y);
             let water = c.collision.as_ref().is_some_and(|v| v.extinguish_in_water);
             let bounce = if floor.is_some() {
                 c.collision.as_ref().unwrap().restitution
@@ -1062,6 +1073,7 @@ impl Simulation {
                     s.births.consumed(reset);
                     s.left = Some(s.at);
                 }
+                self.origins[1] = self.origins[0];
             }
             let time_reset = self.last_seconds.is_none_or(|last| {
                 !(-PAUSE_SLIP..=1.0).contains(&(clamped_seconds - last))
@@ -1079,7 +1091,12 @@ impl Simulation {
                     s.births = Births::default();
                     s.left = None;
                 }
+                self.origins = [self.origin; 2];
             }
+            // The last call placed the births that wait for a step. The last step placed the rest.
+            let waited = self.origin - self.origins[0];
+            self.origins[0] = self.origin;
+            let shift = self.origin - self.origins[1];
             // Time only moves forward here, so the fraction given up by a pause is not spent twice.
             let last = self
                 .last_seconds
@@ -1131,8 +1148,11 @@ impl Simulation {
                 }
                 s.at = pos;
                 let local = c.space == world::particles::Space::Local;
-                let carry = pos - s.left.filter(|_| local).unwrap_or(pos);
+                let carry = if local { pos - s.left.unwrap_or(pos) } else { shift };
                 let births = &mut s.births;
+                for p in &mut births.pending {
+                    p.birth.position += waited;
+                }
                 let first = births.taken.is_none();
                 fresh.clear();
                 let host = state.play.as_ref();
@@ -1256,9 +1276,12 @@ impl Simulation {
                 }
                 let turb = c.turbulence.as_ref();
                 let sc = c.collide_scene.as_ref();
-                let floor_y = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0);
+                let floor_y = c.collision.as_ref().and_then(|v| v.floor).unwrap_or(0.0) + self.origin.y;
                 let floor_rest = c.collision.as_ref().map_or(0.0, |v| v.restitution);
                 let attr = c.attractor.as_ref();
+                let attr_at = attr.map_or(Vec3::ZERO, |a| {
+                    Vec3::from_array(a.center) + if a.local { Vec3::ZERO } else { self.origin }
+                });
                 let attr_axis = attr
                     .map(|a| Vec3::from_array(a.axis).normalize_or(Vec3::Y))
                     .unwrap_or(Vec3::Y);
@@ -1293,9 +1316,9 @@ impl Simulation {
                         floor_rest,
                     ],
                     attr_pos: [
-                        attr.map_or(0.0, |a| a.center[0]),
-                        attr.map_or(0.0, |a| a.center[1]),
-                        attr.map_or(0.0, |a| a.center[2]),
+                        attr_at.x,
+                        attr_at.y,
+                        attr_at.z,
                         attr.map_or(0.0, |a| a.strength),
                     ],
                     attr_axis: [
@@ -1348,6 +1371,7 @@ impl Simulation {
                     self.frame_seq,
                     (ribbon_points(kernel_now) - ribbon_points(self.clock)) as u32,
                 ],
+                shift: shift.extend(0.).to_array(),
             };
             q.write_buffer(
                 &self.sim_emitters_buf,
@@ -1885,7 +1909,7 @@ mod tests {
                 let mut loaded = world::Run::new(&project, &code, 7, 0).unwrap();
                 loaded.restore(&saved).unwrap();
                 let at = run.state.tick as f32 / 60.;
-                sim.enter(1, false);
+                sim.enter(1, false, Vec3::ZERO);
                 for (state, sim) in [(&run.state, &mut Simulation::new(&d, &project)), (&loaded.state, &mut sim)] {
                     sim.prepare(&q, state, at, 1., true, 0);
                     let (drawn, births) = (sim.analytic_count, &sim.stateful_sites[0].births);
@@ -2075,6 +2099,8 @@ mod tests {
         );
 
         let time = std::cell::Cell::new((|step| step / 60.) as fn(f32) -> f32);
+        // How far the origin of the world has moved, and the eye and the wall with it.
+        let origin = std::cell::Cell::new(Vec3::ZERO);
         let mut run_frames = |sim: &mut Simulation, state: &world::State, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
             let mut total_scene_hits = 0u32;
             let mut total_sub_spawned = 0u32;
@@ -2083,6 +2109,15 @@ mod tests {
                 let sec = time.get()(step as f32);
                 frame.eye.w = sec;
                 frame.settings[1] = u32::from(cut);
+                let by = origin.get();
+                frame.origin = by.extend(0.);
+                frame.eye = (eye + by).extend(sec);
+                frame.clip = proj * Mat4::look_at_rh(eye + by, target + by, Vec3::Y);
+                frame.inv_clip = frame.clip.inverse();
+                let beside = |v: [f32; 4]| (Vec4::from_array(v) + by.extend(0.)).to_array();
+                let wall = art::scene::BoxProxy { min: beside(wall.min), max: beside(wall.max), ..wall };
+                q.write_buffer(&acceleration, 0, bytemuck::bytes_of(&wall));
+                sim.enter(sim.world, false, by);
                 q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
                 let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                 sim.prepare_with_depth_flag(&q, state, sec, 1.0, true, 0, false);
@@ -2169,7 +2204,7 @@ mod tests {
         for before in [0..3, 0..20] {
             let mut film = Simulation::new(&d, &project);
             run_frames(&mut film, &run.state, before, false);
-            film.enter(0, true);
+            film.enter(0, true, Vec3::ZERO);
             let (_, _, within) = run_frames(&mut film, &run.state, 34..35, false);
             assert_eq!(alone, within);
         }
@@ -2258,12 +2293,60 @@ mod tests {
             time.set(|step| step / 60.);
         }
 
+        // The origin of a streamed world moves: particles, bursts and ribbons go on where they are,
+        // with the wall, the floor, the eddies and the pull that stand there. The frames before
+        // some moves are never drawn, and at the last move the next frame goes on from held
+        // particles, as a film does.
+        let mut wide = project.clone();
+        for e in &mut wide.scene.entities[1..] {
+            let c = e.components.emitter.as_mut().unwrap().simulation.as_mut().unwrap();
+            (c.space, c.acceleration[1]) = (world::particles::Space::World, -1.);
+            // Short enough that some are always being born.
+            c.lifetime = 0.5;
+            c.collision = Some(world::particles::Collision { floor: Some(0.4), restitution: 0.5, ..Default::default() });
+            if let Some(a) = &mut c.attractor {
+                (a.local, a.center) = (false, [-3., 2.5, 0.5]);
+            }
+        }
+        let again = wide.clone();
+        let sims = [0, 1].map(|_| Simulation::new(&d, &wide));
+        let all = std::cell::RefCell::new((run_frames, sims, 0, [0; 4]));
+        world::fixtures::streamed(wide, "return {step(){return {}}}", world::plugin::PluginRegistry::new(), 130, |run| {
+            let (run_frames, sims, calls, seen) = &mut *all.borrow_mut();
+            let sim = &mut sims[*calls % 2];
+            *calls += 1;
+            let tick = run.state.tick;
+            origin.set(Vec3::from_array(run.frame_shift()));
+            if tick % 16 >= 12 {
+                sim.enter(sim.world, false, origin.get());
+                sim.prepare_with_depth_flag(&q, &run.state, tick as f32 / 60., 1., true, 0, false);
+                return vec![];
+            }
+            if tick % 16 == 0 && tick > 100 {
+                let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
+                let held = sim.hold(&d, &mut enc);
+                *sim = Simulation::new(&d, &again);
+                sim.resume(3, &held, &mut enc);
+                q.submit([enc.finish()]);
+            }
+            let (stats, states, sprites) = run_frames(sim, &run.state, tick..tick + 1, false);
+            let live = states.iter().filter(|s| s.pos_age[3] >= 0.).map(|s| s.pos_age);
+            let shown = sprites.iter().filter(|s| s.pos[3] > 0.).map(|s| s.pos);
+            for (sum, n) in seen.iter_mut().zip([stats[4], stats[5], live.clone().count() as u32, shown.clone().count() as u32]) {
+                *sum += n;
+            }
+            live.chain(shown).map(|[x, y, z, _]| [x, y, z]).collect()
+        });
+        let (mut run_frames, _, _, seen) = all.into_inner();
+        assert!(seen[0] > 20 && seen[1] > 40 && seen[2] > 2000 && seen[3] > 4000, "{seen:?}");
+        origin.set(Vec3::ZERO);
+
         // Starting over and re-running the same sequence reproduces identical sprites. New render
         // targets or a camera cut reset the picture's history, here on every frame, and must not
         // touch the particles.
         let mut sim_a = Simulation::new(&d, &project);
         let (_, _, seq_a) = run_frames(&mut sim_a, &run.state, 0..16, false);
-        sim_a.enter(0, true);
+        sim_a.enter(0, true, Vec3::ZERO);
         let (_, _, seq_b) = run_frames(&mut sim_a, &run.state, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
     }

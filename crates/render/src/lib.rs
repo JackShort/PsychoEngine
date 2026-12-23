@@ -260,13 +260,19 @@ impl Game{
         if let Some(sample)=self.sequence.as_ref().and_then(|s|s.last_sample.as_ref()){
             return json!(sample.camera).to_string();
         }
-        self.run.state.play.as_ref().map(|g|json!(g.camera.interpolated(&g.previous_camera,alpha.clamp(0.,1.))).to_string()).unwrap_or("null".into())
+        self.run.state.play.as_ref().map(|g|json!(g.camera_across(alpha.clamp(0.,1.),self.origin_moved())).to_string()).unwrap_or("null".into())
+    }
+    /// A streamed world that moves its origin marks every camera as cut. The renderer moves what it
+    /// keeps of the last frame along instead, so there only a camera that leaped as well is.
+    fn origin_moved(&self)->bool{
+        let run=&self.run;
+        run.events.iter().rev().take_while(|e|e.tick==run.state.tick).any(|e|e.kind=="level.rebased")
     }
     /// The local players' cameras for a display of `width` by `height`, as
     /// renderer views with their screen areas. Empty when the game shows one camera.
     pub fn game_views(&self,alpha:f32,width:u32,height:u32)->String{
         let Some(g)=self.run.state.play.as_ref().filter(|_|self.sequence.is_none())else{return "[]".into()};
-        let views=g.seat_views(alpha.clamp(0.,1.));
+        let views=g.seat_views_across(alpha.clamp(0.,1.),self.origin_moved());
         let rects=crate::lens::split(views.len(),[width,height]);
         json!(views.iter().zip(rects).map(|(v,rect)|{
             let mut row=json!({"eye":v.eye,"target":v.target,"fov":v.fov,"roll":v.roll,"cut":v.cut,"rect":rect});
@@ -281,9 +287,10 @@ impl Game{
     /// Interpolated render-to-texture cameras for the current frame. Empty JSON
     /// object when the scene has no RenderTarget components.
     pub fn game_render_targets(&self,alpha:f32)->String{
-        let Some(g)=self.run.state.play.as_ref()else{return "{}".into()};
-        if g.render_targets.is_empty(){return "{}".into()}
-        json!(g.render_targets(alpha.clamp(0.,1.))).to_string()
+        json!(self.monitors(alpha)).to_string()
+    }
+    pub(crate) fn monitors(&self,alpha:f32)->std::collections::BTreeMap<String,world::RenderTargetState>{
+        self.run.state.play.as_ref().map(|g|g.render_targets_across(alpha,self.origin_moved())).unwrap_or_default()
     }
     /// Load a v1 film sequence for real-time playback, scrubbing, and parameter/camera evaluation.
     pub fn load_sequence(&mut self,text:&str)->JsResult<String>{

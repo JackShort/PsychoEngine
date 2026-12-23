@@ -15,7 +15,9 @@ fn writeSprite(slot: u32, p: vec3f, kind: u32, axis: vec3f, r: f32, h: f32, a: f
     stormSprites[b + 2u] = vec4f(h, clamp(a, 0.0, 1.0), u, j);
 }
 
-fn wrapToCamera(p: vec3f, span: vec3f) -> vec3f {
+// The lattice of drops stands in the world, whose origin can move.
+fn wrapToCamera(base: vec3f, span: vec3f) -> vec3f {
+    let p = base + (f.origin.xyz - span * round(f.origin.xyz / span));
     return f.eye.xyz + span * (fract((p - f.eye.xyz) / span + 0.5) - 0.5);
 }
 

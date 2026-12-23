@@ -84,9 +84,10 @@ struct VfxUniform {
     eye: [f32; 4],
     screen: [f32; 4],
     clip: [[f32; 4]; 4],
+    origin: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<VfxUniform>() == 144);
+const _: () = assert!(std::mem::size_of::<VfxUniform>() == 160);
 
 fn make_storage_buf(device: &wgpu::Device, label: &str, size: u64, copy_dst: bool) -> wgpu::Buffer {
     let mut usage = wgpu::BufferUsages::STORAGE;
@@ -1117,6 +1118,7 @@ impl RenderPluginInstance for VfxRenderInstance {
             eye: [frame.eye.x, frame.eye.y, frame.eye.z, 1.0],
             screen: [sw, sh, 1.0 / sw, 1.0 / sh],
             clip: frame.clip.to_cols_array_2d(),
+            origin: frame.origin.extend(0.0).to_array(),
         };
         let mut u_glow = u_alpha;
         u_glow.params[2] = 64;

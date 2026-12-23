@@ -127,6 +127,7 @@ struct PoseSyncParamsGpu {
     carry_x: [f32; 4],
     carry_y: [f32; 4],
     carry_z: [f32; 4],
+    shift: [f32; 4],
     cfg: [u32; 4],
 }
 
@@ -149,6 +150,13 @@ struct HairBindGpu {
 /// another way, and the bending of a flat cloth turns that into millimetres.
 fn cloth_wind(params: &ClothParams, time: f32) -> Vec3 {
     params.wind * (1.0 + 0.2 * (time * 4.3).sin())
+}
+
+/// The gusts in hair run over the ground. This is how much later they come, in seconds within one
+/// gust, because the origin of the world has moved: with it they go on where they were.
+fn gust_lag(origin: Vec3) -> f32 {
+    let phase = f64::from(origin.x) * 2.3 + f64::from(origin.z) * 1.9;
+    ((phase % std::f64::consts::TAU) / 4.7) as f32
 }
 
 /// Substeps for a frame of `dt` seconds. The setting counts them for 1/60 s, so that a
@@ -299,6 +307,17 @@ impl XpbdClothSim {
             colliders: self.colliders.clone(),
             time: self.time,
             torn,
+        }
+    }
+
+    /// Take all of it along with the origin of a streamed world.
+    fn shift(&mut self, by: Vec3) {
+        let to = Mat4::from_translation(by);
+        for p in self.positions.iter_mut().chain(&mut self.prev_positions).chain(&mut self.pin_targets) {
+            *p += by;
+        }
+        for c in self.colliders.iter_mut().chain(&mut self.colliders_before) {
+            *c = c.transform(to);
         }
     }
 
@@ -728,6 +747,8 @@ pub struct HairStrandGroomSim {
     prev_head_transform: Mat4,
     pub params: HairSimParams,
     pub time: f32,
+    /// What `gust_lag` gives for the origin of the world.
+    lag: f32,
 }
 
 impl HairStrandGroomSim {
@@ -789,6 +810,7 @@ impl HairStrandGroomSim {
             prev_head_transform: head_transform,
             params,
             time: 0.0,
+            lag: 0.0,
         }
     }
 
@@ -826,6 +848,16 @@ impl HairStrandGroomSim {
             head: self.prev_head_transform,
             time: self.time,
         }
+    }
+
+    /// Take all of it along with the origin of a streamed world.
+    fn shift(&mut self, by: Vec3) {
+        let to = Mat4::from_translation(by);
+        for p in self.positions.iter_mut().chain(&mut self.prev_positions) {
+            *p += by;
+        }
+        self.head_transform = to * self.head_transform;
+        self.prev_head_transform = to * self.prev_head_transform;
     }
 
     fn resume(&mut self, held: &HeldHair) {
@@ -901,7 +933,7 @@ impl HairStrandGroomSim {
                     let pos = self.positions[i];
                     let t = self.param_t[i];
                     let flutter = 1.0
-                        + 0.28 * (self.time * 4.7 + pos.x * 2.3 + pos.z * 1.9 + t * TAU).sin();
+                        + 0.28 * ((self.time - self.lag) * 4.7 + pos.x * 2.3 + pos.z * 1.9 + t * TAU).sin();
                     let wind_local = self.params.wind * flutter;
                     let v_rel = wind_local - self.velocities[i];
                     let wind_acc =
@@ -1901,6 +1933,7 @@ impl GpuXpbdRunner {
         att: &mut GpuLiveAttachment,
         root_world: Mat4,
         sim: &XpbdClothSim,
+        shift: Vec3,
         dt: f32,
         reset: bool,
     ) -> PreparedGpuDispatch {
@@ -1913,6 +1946,7 @@ impl GpuXpbdRunner {
             carry_x: cx,
             carry_y: cy,
             carry_z: cz,
+            shift: shift.extend(0.).to_array(),
             cfg: [att.bufs.node_count, u32::from(reset), 0.0f32.to_bits(), 0],
         };
         q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
@@ -2036,6 +2070,7 @@ impl GpuXpbdRunner {
         att: &mut GpuLiveAttachment,
         head_world: Mat4,
         prev_head_world: Mat4,
+        shift: Vec3,
         local_colliders: &[ClothCollider],
         params: &HairSimParams,
         dt: f32,
@@ -2067,6 +2102,7 @@ impl GpuXpbdRunner {
             carry_x: cx,
             carry_y: cy,
             carry_z: cz,
+            shift: shift.extend(0.).to_array(),
             cfg: [
                 att.bufs.node_count,
                 u32::from(reset),
@@ -3017,6 +3053,8 @@ struct HeldHair {
 /// Plugin-owned snapshot of all live cloth and hair of a scene at one tick of a film.
 #[derive(Default)]
 pub struct HeldData {
+    /// How far the origin of the world had moved.
+    origin: Vec3,
     cloth: Vec<Option<HeldCloth>>,
     hair: Vec<Option<HeldHair>>,
 }
@@ -3054,6 +3092,10 @@ pub struct PresentationSim {
     /// Fine cloth meshes without room, which stay at rest.
     stiff_fine: usize,
     fitting: Vec<FineFitting>,
+    /// How far the origin of a streamed world has moved since the level opened, and since the last
+    /// step on the graphics card. Cloth and hair hold places in the world.
+    origin: Vec3,
+    shift: Vec3,
     epoch: u32,
     active_draws: usize,
     delta_bank_bytes: usize,
@@ -3063,22 +3105,15 @@ pub struct PresentationSim {
     hair_world_scratch: Vec<Vec3>,
 }
 
-fn film_held_cloth(film: &FilmMotion, i: usize) -> Option<&HeldCloth> {
-    film.from
-        .as_ref()?
-        .downcast_ref::<HeldData>()?
-        .cloth
-        .get(i)?
-        .as_ref()
+/// What a film goes on from, and where the origin of the world was then.
+fn film_held_cloth(film: &FilmMotion, i: usize) -> Option<(&HeldCloth, Vec3)> {
+    let held = film.from.as_ref()?.downcast_ref::<HeldData>()?;
+    Some((held.cloth.get(i)?.as_ref()?, held.origin))
 }
 
-fn film_held_hair(film: &FilmMotion, i: usize) -> Option<&HeldHair> {
-    film.from
-        .as_ref()?
-        .downcast_ref::<HeldData>()?
-        .hair
-        .get(i)?
-        .as_ref()
+fn film_held_hair(film: &FilmMotion, i: usize) -> Option<(&HeldHair, Vec3)> {
+    let held = film.from.as_ref()?.downcast_ref::<HeldData>()?;
+    Some((held.hair.get(i)?.as_ref()?, held.origin))
 }
 
 impl PresentationSim {
@@ -3719,6 +3754,24 @@ impl PresentationSim {
         self.film = film;
     }
 
+    /// Before the pieces of a draw. See `FrameView::origin`.
+    pub fn set_origin(&mut self, origin: Vec3) {
+        let by = origin - std::mem::replace(&mut self.origin, origin);
+        if by == Vec3::ZERO {
+            return;
+        }
+        self.shift += by;
+        let to = Mat4::from_translation(by);
+        for e in &mut self.cloth {
+            e.pending_root = to * e.pending_root;
+            e.sim.shift(by);
+        }
+        for e in &mut self.grooms {
+            e.prev_head = to * e.prev_head;
+            e.sim.shift(by);
+        }
+    }
+
     /// Whether this draw only advances the pieces.
     pub fn advancing(&self) -> bool {
         self.film.as_ref().is_some_and(|f| f.advance)
@@ -3732,6 +3785,7 @@ impl PresentationSim {
     /// The pieces advanced by this draw.
     pub fn hold(&self) -> Held {
         Held::new(HeldData {
+            origin: self.origin,
             cloth: self.cloth.iter().map(|e| e.submitted.then(|| e.sim.hold())).collect(),
             hair: self.grooms.iter().map(|e| e.submitted.then(|| e.sim.hold())).collect(),
         })
@@ -3834,6 +3888,7 @@ impl PresentationSim {
         dt: f32,
         offline: bool,
     ) {
+        let shift = std::mem::take(&mut self.shift);
         if self.active_draws == 0 {
             return;
         }
@@ -3842,6 +3897,7 @@ impl PresentationSim {
         let runner = self.runner.as_deref();
         let film = self.film.as_ref();
         let shown = film.is_none_or(|f| !f.advance);
+        let origin = self.origin;
 
         for (i, entry) in self.cloth.iter_mut().enumerate() {
             if !entry.submitted {
@@ -3867,6 +3923,7 @@ impl PresentationSim {
                     att,
                     entry.pending_root,
                     &entry.sim,
+                    shift,
                     dt,
                     entry.pending_reset,
                 );
@@ -3884,8 +3941,9 @@ impl PresentationSim {
                     surface.write(q, deltas, When::Before, &entry.sim, entry.last_root, &mut self.cpu_scratch);
                 }
                 // What moves from here is the tick before, not the last picture.
-                if let Some(held) = film.and_then(|f| film_held_cloth(f, i)) {
+                if let Some((held, from)) = film.and_then(|f| film_held_cloth(f, i)) {
                     entry.sim.resume(held);
+                    entry.sim.shift(origin - from);
                 }
                 entry.sim.set_colliders(world_cols, entry.pending_reset);
                 if entry.pending_reset {
@@ -3920,6 +3978,7 @@ impl PresentationSim {
             }
             let eff_wind = entry.base_wind + scene_wind;
             entry.sim.params.wind = eff_wind;
+            entry.sim.lag = gust_lag(origin);
             let use_gpu = !offline && runner.is_some() && entry.gpu.is_some();
             if use_gpu {
                 let r = runner.unwrap();
@@ -3934,10 +3993,11 @@ impl PresentationSim {
                     att,
                     entry.pending_head,
                     prev_head,
+                    shift,
                     &entry.sim.local_colliders,
                     &entry.sim.params,
                     dt,
-                    entry.sim.time,
+                    entry.sim.time - entry.sim.lag,
                     entry.pending_reset,
                     entry.now_offset_bytes / 4,
                 );
@@ -3948,8 +4008,9 @@ impl PresentationSim {
                 }
                 entry.gpu_prepared = Some(prep);
             } else {
-                if let Some(held) = film.and_then(|f| film_held_hair(f, i)) {
+                if let Some((held, from)) = film.and_then(|f| film_held_hair(f, i)) {
                     entry.sim.resume(held);
+                    entry.sim.shift(origin - from);
                 }
                 if entry.pending_reset {
                     entry.sim.reset_to_pose(entry.pending_head);
@@ -4179,6 +4240,10 @@ impl PresentationSimHandle for PresentationSim {
 
     fn set_film(&mut self, film: Option<FilmMotion>) {
         PresentationSim::set_film(self, film);
+    }
+
+    fn set_origin(&mut self, origin: Vec3) {
+        PresentationSim::set_origin(self, origin);
     }
 
     fn advancing(&self) -> bool {
@@ -4797,7 +4862,7 @@ pub(crate) mod tests {
             let mut live = runner.attach_cloth(&d, &cpu, &deltas);
             for frame in 1..=(2. * fps) as usize {
                 let root = Mat4::from_translation(vec3(0., 0., frame as f32 / fps * 3.));
-                let prep = runner.prepare_live_cloth(&q, &mut live, root, &cpu, 1. / fps, false);
+                let prep = runner.prepare_live_cloth(&q, &mut live, root, &cpu, Vec3::ZERO, 1. / fps, false);
                 let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                 runner.encode_live(&mut simulation_pass(&mut enc), &live, prep);
                 q.submit([enc.finish()]);
@@ -4882,7 +4947,7 @@ pub(crate) mod tests {
             for frame in 1..=2 * fps {
                 if live {
                     let (now, before, time) = (head(frame), head(frame - 1), (frame - 1) as f32 * dt);
-                    let prep = runner.prepare_live_hair(&q, &mut att, now, before, &[], &params, dt, time, false, 0);
+                    let prep = runner.prepare_live_hair(&q, &mut att, now, before, Vec3::ZERO, &[], &params, dt, time, false, 0);
                     let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
                     runner.encode_live(&mut simulation_pass(&mut enc), &att, prep);
                     q.submit([enc.finish()]);
@@ -5025,9 +5090,9 @@ pub(crate) mod tests {
         )
     }
 
-    fn test_sight() -> ::render::rig::View {
-        let eye = vec3(0.0, -0.2, 1.8);
-        let view = Mat4::look_at_rh(eye, vec3(0.0, -0.2, 0.0), Vec3::Y);
+    fn test_sight(origin: Vec3) -> ::render::rig::View {
+        let eye = origin + vec3(0.0, -0.2, 1.8);
+        let view = Mat4::look_at_rh(eye, origin + vec3(0.0, -0.2, 0.0), Vec3::Y);
         let proj = perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.05, 50.0);
         ::render::rig::View {
             eye,
@@ -5326,7 +5391,7 @@ pub(crate) mod tests {
 
         // Drive live frames with wind + smooth actor translation.
         let state = &mut run.state;
-        let view = test_sight();
+        let view = test_sight(Vec3::ZERO);
         let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
 
         // Frame 0: reset = true -> snaps cleanly to rest pose; descriptor chains to Wave 3A SLAB_FLAG.
@@ -5575,6 +5640,44 @@ pub(crate) mod tests {
         film(&mut visuals, held.as_ref(), 31, 0.5, false);
         assert_eq!(alone, banks(&visuals), "a film draw must not depend on the draws before it");
         assert!(alone.iter().all(|b| b.chunks(8).any(|v| vec3(v[0], v[1], v[2]).length() > 0.005)));
+
+        // 7. The origin of a streamed world moves, and with it the actor and all that hangs on it.
+        // Cloth and hair go on, in the gusts of the same place: live, off line, and in a film that
+        // goes on from what it held before the move.
+        let mut across = |v: &mut ::render::visual::Visuals, mode: &str, by: Vec3| {
+            let film = mode == "film";
+            let mut held: Option<Arc<Held>> = None;
+            for tick in 0..=30 {
+                let origin = if tick < 13 { Vec3::ZERO } else { by };
+                let at = |tick: u32| (vec3(0.35 * (tick as f32 / 20.).sin(), 0., 0.) + origin).to_array();
+                state.tick = tick;
+                let play = state.play.as_mut().unwrap();
+                play.previous.get_mut("hero").unwrap().translation = at(tick.saturating_sub(1));
+                play.poses.get_mut("hero").unwrap().translation = at(tick);
+                v.set_origin(origin);
+                let motion = FilmMotion { from: held.take(), clock: tick as f32 / 60., advance: tick < 30 };
+                v.set_film_motion(film.then_some(motion), film, film);
+                v.set_wind(2.0, tick as f32 / 60.);
+                v.set_presentation_sim(1.0 / 60.0, mode != "live", tick == 0);
+                let view = test_sight(origin);
+                let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
+                v.update_scene(&q, &manifest.visuals, state, sight, 1.0, tick == 0, false, 64);
+                let mut enc = d.create_command_encoder(&Default::default());
+                v.encode_presentation_sim(&mut enc);
+                q.submit([enc.finish()]);
+                held = film.then(|| Arc::new(v.hold_presentation_sim()));
+            }
+            banks(v)
+        };
+        for mode in ["live", "off line", "film"] {
+            let still = across(&mut visuals, mode, Vec3::ZERO);
+            let moved = across(&mut visuals, mode, vec3(-128., -64., 64.));
+            for (still, moved) in still.iter().zip(&moved) {
+                let apart = still.iter().zip(moved).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                let most = still.chunks(8).map(|v| vec3(v[0], v[1], v[2]).length()).fold(0f32, f32::max);
+                assert!(most > 0.005 && apart < 0.002, "{mode}: {apart} of {most}");
+            }
+        }
     }
 
     /// The renderer has the pipelines made while the level before is played, and keeps them.
@@ -5690,7 +5793,7 @@ pub(crate) mod tests {
 
         let nav = world::Navigation::cook(&project);
         let state = world::State::start(&project, &nav, 1, 0).unwrap();
-        let view = test_sight();
+        let view = test_sight(Vec3::ZERO);
         let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
         visuals.set_wind(3.0, 0.5);
         visuals.set_presentation_sim(1.0 / 60.0, false, false);
@@ -5796,7 +5899,7 @@ pub(crate) mod tests {
 
         let nav = world::Navigation::cook(&project);
         let state = world::State::start(&project, &nav, 1, 0).unwrap();
-        let view = test_sight();
+        let view = test_sight(Vec3::ZERO);
         let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
         visuals.set_presentation_sim(0.0, false, true);
         visuals.update_scene(&q, &manifest.visuals, &state, sight, 1.0, true, false, 64);
