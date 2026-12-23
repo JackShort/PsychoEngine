@@ -859,7 +859,7 @@ function state(all=false,listener) {
   eventsIndex = all ? events.length : eventsIndex + events.length
   const receipts = hud.receipt?[hud.receipt]:[]
   // Occlusion for the sounds now playing, measured beside the simulation.
-  const acoustics = !all&&occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
+  const acoustics = occlusion?.measure(g,(listener||hud.play?.camera)?.eye,events)
   send('state',{hud,events,all,receipts:receipts.slice(-16),...(listener&&{listener}),...(acoustics&&{acoustics})})
 }
 async function stepLevels(data,steps){

@@ -79,13 +79,14 @@ try{
     m.graphs.play(null,{stop:'outside'},m.ctx.currentTime+.002)
     for(let i=0;i<12;i++)block()
     assert.deepEqual(state().active,[])
-    for(const [phase,tick,seek] of [['menu',0,false],['playing',0,false],['playing',8,true]]){
+    for(const [phase,tick,jump] of [['menu',0,false],['playing',0,false],['playing',8,true]]){
       m.scene('playing',0)
       m.play('wind',{instance:'outside'})
       block()
       assert.equal(state().active.length,1)
       m.scene('paused',8)
-      m.scene(phase,tick,seek)
+      if(jump)m.jump([],tick)
+      m.scene(phase,tick)
       assert(block().every(x=>x===0))
       assert.deepEqual(state().active,[])
     }
@@ -165,6 +166,35 @@ try{
     assert.deepEqual(voices(),[])
     assert.equal(Math.min(...heard.v0),1)
     for(const name of ['v1','v2'])assert(Math.max(...heard[name])<.1001,`${name} opened at ${Math.max(...heard[name])}`)
+    // The game goes from tick 200 back to 100. Its past makes no sound, the
+    // wind blows as it did then, and a hiss at 105 is new again. The hiss at
+    // 95 has another place in the whole list than when it came.
+    const event=(tick,detail)=>({kind:'audio',tick,detail:JSON.stringify(detail)})
+    const hiss={cue:'hiss',at},wind={cue:'hum',instance:'wind',at}
+    const past=[event(20,wind),event(50,{...wind,instance:'rain'}),event(60,{stop:'rain'}),event(95,hiss)]
+    const sum=n=>Array.from({length:n},block).reduce((a,b)=>a+b)
+    for(const phase of ['playing','paused','menu']){
+      m.scene('menu',0)
+      m.scene('playing',1)
+      m.events([past[3]],95)
+      m.events([event(105,hiss)],105)
+      m.events([event(150,{stop:'wind'}),event(150,{cue:'hum',instance:'snow'})],200)
+      sum(375)
+      m.scene(phase,phase==='menu'?0:200)
+      sum(375)
+      m.jump(past,100)
+      m.scene('playing',100)
+      sum(190)
+      assert.deepEqual(m.inspect().sustained,['wind'],phase)
+      assert.equal(voices().length,1,phase)
+      m.jump([past[3]],100)
+      sum(375)
+      assert.equal(sum(40),0,`a sound of the past came back from ${phase}`)
+      m.events([event(105,hiss)],105)
+      assert(sum(75)>0,`the hiss at 105 stayed silent from ${phase}`)
+      m.events([event(105,hiss)],105)
+      assert.equal(sum(75),0,`the hiss at 105 sounded twice from ${phase}`)
+    }
     processor.port.onmessage({data:{dispose:true}})
   }
   for(const rate of [48000,44100]){
@@ -172,7 +202,7 @@ try{
     for(const pause of ['plain','settings'])assert.deepEqual(await render(rate,pause),reference)
   }
   await muffled()
-  console.log('Audio graph pause, resume, stop, reset and first obstruction passed')
+  console.log('Audio graph pause, resume, stop, reset, jump and first obstruction passed')
 }finally{
   rmSync(root,{force:true,recursive:true})
 }

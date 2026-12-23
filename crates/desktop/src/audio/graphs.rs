@@ -300,8 +300,12 @@ impl Graphs {
         }
         self.anchor = None;
         self.batch_tick = None;
-        self.ids.clear();
+        self.forget();
         self.starts.clear();
+    }
+    /// The game may send an event it has sent before.
+    pub fn forget(&mut self) {
+        self.ids.clear();
     }
     /// Commands queued before the bank was ready keep their separation:
     /// move the whole group so its earliest lands just ahead of the device.

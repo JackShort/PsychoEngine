@@ -69,7 +69,7 @@ function phase(next){
   $('pause').hidden=next==='replay'
   if(next!=='playing'&&next!=='replay')display?.clearMessage()
   if(prev!==next)announce('status','')
-  audio?.scene(next,tick,prev==='starting')
+  audio?.scene(next,tick)
   stamp=deadline=0
 }
 function title(value){
@@ -342,7 +342,7 @@ function seeked({id}){
   tick=hud.tick
   run++;cut=true;stamp=deadline=0
   display.reset();display.update(hud.play)
-  audio.scene(replay.paused?'paused':'replay',tick,true)
+  audio.scene(replay.paused?'paused':'replay',tick)
   replayTime()
 }
 function toggleReplay(){
@@ -604,7 +604,7 @@ function recovered(){
 
 function changed(data){
   hud=data.hud
-  if(data.all)cameraArm=undefined
+  if(data.all){cameraArm=undefined;audio?.jump(data.events||[],hud.tick,data.acoustics)}
   if(operation||replay?.seek||!inWorld())return
   display.update(hud.play)
   if(!data.all&&playing()){

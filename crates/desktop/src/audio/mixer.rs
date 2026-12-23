@@ -633,12 +633,11 @@ impl Mixer {
         self.with(|m, e| {
             // Continuous sounds last through a pause, never into another run.
             let hold = phase == "paused" && (m.playing() || m.paused_from.is_some());
-            let resume = tick > 0 && m.paused_from.as_deref() == Some(phase);
             let from = m.paused_from.take().unwrap_or_else(|| m.phase.clone());
             m.paused_from = hold.then_some(from);
             m.phase = phase.into();
             m.tick = tick;
-            if !hold && !resume {
+            if !hold && (phase == "menu" || phase == "result" || tick == 0) {
                 m.sustained.clear();
                 m.parameters.clear();
                 m.lagging = false;
@@ -1142,24 +1141,50 @@ impl Mixer {
             "file":if clip.is_some(){def["file"].clone()}else{Value::Null}}));
     }
     /// Route one batch of simulation events to cues at their own ticks.
+    /// The game went to `tick` by a load, a seek or a new run, and `events`
+    /// is all that happened before. Nothing of it sounds again, and what the
+    /// game does from here is new, even where it has been before. Continuous
+    /// sounds join where the game now has them.
+    pub fn jump(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
+        self.with(|m, e| {
+            let tracked = !(m.sustained.is_empty() && m.parameters.is_empty());
+            m.tick = tick;
+            m.seen.clear();
+            m.last_cue.clear();
+            if let Some(g) = &mut m.graphs {
+                g.forget();
+            }
+            m.sustained.clear();
+            m.parameters.clear();
+            m.route(e, events, tick, acoustics, true);
+            m.acoustics(e, acoustics);
+            m.lagging = tracked || !(m.sustained.is_empty() && m.parameters.is_empty());
+            if m.running {
+                m.rejoin(e);
+            }
+        })
+    }
     /// `acoustics` is what a probe beside the game measured with these
     /// events. A sound that starts here takes its row along, so a wall
     /// muffles it from its first sample.
     pub fn events(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
         self.with(|m, e| {
-            m.route(e, events, tick, acoustics);
+            m.route(e, events, tick, acoustics, false);
             m.acoustics(e, acoustics);
         })
     }
-    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32, acoustics: &Value) {
+    /// Events that are `past` only set what goes on.
+    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32, acoustics: &Value, past: bool) {
         let now = e.now();
         let tick = tick as i64;
         if let Some(g) = &mut self.graphs {
-            g.batch(events, tick, now, self.live);
+            if !past {
+                g.batch(events, tick, now, self.live);
+            }
             if self.running && self.prefs.sound() {
                 g.place(e, acoustics, None);
             }
-        } else if !events.is_empty() {
+        } else if !past && !events.is_empty() {
             let mut first = tick;
             for ev in events {
                 if let Some(t) = ev["tick"].as_i64().filter(|t| *t >= tick - 12 && *t < first) {
@@ -1178,20 +1203,22 @@ impl Mixer {
             if kind != "audio" && mapping.is_none() {
                 continue;
             }
-            self.counters.events += 1;
             let event_tick = ev["tick"].as_i64().unwrap_or(tick);
-            let id = match ev["id"].as_str() {
-                Some(id) => id.to_string(),
-                None => format!("{event_tick}/{i}/{kind}/{}", match &ev["detail"] { Value::String(s) => s.clone(), other => other.to_string() }),
-            };
-            if self.seen.contains(&id) {
-                self.counters.duplicates += 1;
-                continue;
+            if !past {
+                self.counters.events += 1;
+                let id = match ev["id"].as_str() {
+                    Some(id) => id.to_string(),
+                    None => format!("{event_tick}/{i}/{kind}/{}", match &ev["detail"] { Value::String(s) => s.clone(), other => other.to_string() }),
+                };
+                if self.seen.contains(&id) {
+                    self.counters.duplicates += 1;
+                    continue;
+                }
+                if self.seen.len() >= 768 {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(id);
             }
-            if self.seen.len() >= 768 {
-                self.seen.pop_front();
-            }
-            self.seen.push_back(id);
             let data = match (&mapping, &ev["detail"]) {
                 (Some(mapping), _) if kind != "audio" => mapping.clone(),
                 (_, Value::String(text)) => match serde_json::from_str::<Value>(text) {
@@ -1219,7 +1246,7 @@ impl Mixer {
                 control["tick"] = json!(event_tick);
                 control["clockTick"] = json!(tick);
                 self.track(None, &control);
-                if !self.usable() {
+                if past || !self.usable() {
                     continue;
                 }
                 if self.graphs.is_some() {
@@ -1235,6 +1262,9 @@ impl Mixer {
                 self.counters.dropped += 1;
                 continue;
             };
+            if past && (truthy(&data["cursor"]) || !self.wants_graphs || !self.sustains(cue)) {
+                continue;
+            }
             if truthy(&data["cursor"]) {
                 let def = &self.config["cues"][cue];
                 if data["action"] == "play" {
@@ -1245,7 +1275,7 @@ impl Mixer {
                 continue;
             }
             let delta = (event_tick - tick) as f64 / 60.;
-            if delta < -0.2 && (self.usable() || !self.sustains(cue)) {
+            if !past && delta < -0.2 && (self.usable() || !self.sustains(cue)) {
                 self.counters.late += 1;
                 if let Some(mut g) = self.graphs.take() {
                     g.late(self, cue, event_tick.max(0) as u64);
@@ -1264,6 +1294,10 @@ impl Mixer {
                 }
             }
             let cue = cue.to_string();
+            if past {
+                self.track(Some(&cue), &event);
+                continue;
+            }
             let name = event["voice"].as_str().or(event["instance"].as_str()).unwrap_or(&cue);
             let measured = acoustics.as_array().into_iter().flatten().find(|row| row["voice"] == name);
             let obstruction = measured.map_or(Value::Null, |row| row["obstruction"].clone());
@@ -1978,7 +2012,7 @@ mod tests {
         play(&mut mixer, "near", hum, json!([0.1, 800, 0, 20000]));
         let heard = || {
             let state: Value = serde_json::from_str(&engine.lock().unwrap().stream.as_ref().unwrap().inspect()).unwrap();
-            let row = |v: &Value| (v["voice"].as_str().unwrap().to_string(), (v["obstruction"][0].as_f64().unwrap() * 1000.).round() as u32);
+            let row = |v: &Value| (v["voice"].as_str().unwrap_or_default().to_string(), (v["obstruction"][0].as_f64().unwrap() * 1000.).round() as u32);
             state["active"].as_array().unwrap().iter().map(row).collect::<Vec<_>>()
         };
         render(4800);
@@ -2000,6 +2034,39 @@ mod tests {
         assert_eq!(heard(), [("near".to_string(), 100), ("next".to_string(), 1000)]);
         render(48000);
         assert_eq!(heard(), [("next".to_string(), 1000)]);
+
+        // The game goes from tick 200 back to 100. Its past makes no sound,
+        // the wind blows as it did then, and a hiss at 105 is new again. The
+        // hiss at 95 has another place in the whole list than when it came.
+        let event = |tick: u32, detail: Value| json!({"kind":"audio","tick":tick,"detail":detail});
+        let past = [
+            event(20, json!({"cue":"hum","instance":"wind","at":[0,0,-3]})),
+            event(50, json!({"cue":"hum","instance":"rain","at":[0,0,-3]})),
+            event(60, json!({"stop":"rain"})),
+            event(95, hiss.clone()),
+        ];
+        for phase in ["playing", "paused", "menu"] {
+            mixer.scene("menu", 0);
+            mixer.scene("playing", 1);
+            mixer.events(&[past[3].clone()], 95, &Value::Null);
+            mixer.events(&[event(105, hiss.clone())], 105, &Value::Null);
+            mixer.events(&[event(150, json!({"stop":"wind"})), event(150, json!({"cue":"hum","instance":"snow"}))], 200, &Value::Null);
+            render(48000);
+            mixer.scene(phase, if phase == "menu" { 0 } else { 200 });
+            render(48000);
+            mixer.jump(&past, 100, &Value::Null);
+            mixer.scene("playing", 100);
+            render(24000);
+            assert_eq!(mixer.inspect("null")["sustained"], json!(["wind"]), "from {phase}");
+            assert_eq!(heard().len(), 1, "from {phase}");
+            mixer.jump(&past[3..], 100, &Value::Null);
+            render(48000);
+            assert_eq!(render(4800), 0., "a sound of the past came back from {phase}");
+            mixer.events(&[event(105, hiss.clone())], 105, &Value::Null);
+            assert!(render(9600) > 0., "the hiss at 105 stayed silent from {phase}");
+            mixer.events(&[event(105, hiss.clone())], 105, &Value::Null);
+            assert_eq!(render(9600), 0., "the hiss at 105 sounded twice from {phase}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

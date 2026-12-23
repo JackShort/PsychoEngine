@@ -2943,7 +2943,7 @@ impl Runtime {
         self.events_index = if all { events.len() } else { self.events_index + events.len() };
         // Occlusion for the sounds now playing, measured beside the simulation.
         let eye = crate::audio::mixer::vector(&listener.as_ref().unwrap_or(&hud["play"]["camera"])["eye"]);
-        let acoustics = self.occlusion.as_mut().filter(|_| !all).and_then(|o| o.measure(&self.game, eye, &mut events));
+        let acoustics = self.occlusion.as_mut().and_then(|o| o.measure(&self.game, eye, &mut events));
         self.events.push(Event::State {
             hud,
             events,

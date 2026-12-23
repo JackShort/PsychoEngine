@@ -1395,8 +1395,14 @@ impl Platform {
                     if let Some(listener) = listener {
                         state["camera"] = listener;
                     }
+                    let acoustics = acoustics.unwrap_or_default();
+                    if all {
+                        self.mixer.jump(&events, tick, &acoustics);
+                    }
                     self.mixer.update(tick, &state);
-                    self.mixer.events(&events, tick, &acoustics.unwrap_or_default());
+                    if !all {
+                        self.mixer.events(&events, tick, &acoustics);
+                    }
                     let live = self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]);
                     self.input.rumble(&events, tick, live, all);
                     // Sound plays without occlusion if the probe cannot start.

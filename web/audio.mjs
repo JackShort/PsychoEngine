@@ -633,15 +633,15 @@ export class Mixer {
     else if(this.playing&&!this.running&&this.ctx.state==='running')this.startLoops()
   }
   get playing(){return this.phase==='playing'||this.phase==='replay'}
-  scene(phase,tick=0,seek=false){
+  scene(phase,tick=0){
     // A simulation emits a continuous start only once. Hold the worklet for
-    // a normal pause, but never carry its voices across a seek or new game.
-    const hold=!seek&&phase==='paused'&&(this.playing||!!this.pausedFrom)
-    const resume=!seek&&tick>0&&phase===this.pausedFrom
+    // a normal pause, but never carry its voices into a new game.
+    const hold=phase==='paused'&&(this.playing||!!this.pausedFrom)
+    const resume=tick>0&&phase===this.pausedFrom
     const from=this.pausedFrom||this.phase
     this.phase=phase;this.tick=tick
-    if(seek||phase==='menu'||tick===0){this.seen.clear();this.lastCue.clear()}
-    if(!hold&&!resume){this.sustained.clear();this.parameters.clear();this.lagging=false}
+    if(phase==='menu'||tick===0){this.seen.clear();this.lastCue.clear()}
+    if(!hold&&(phase==='menu'||phase==='result'||tick===0)){this.sustained.clear();this.parameters.clear();this.lagging=false}
     this.stop(phase==='result',hold||resume)
     if(hold||resume){
       this.pausedFrom=hold?from:null
@@ -1035,15 +1035,29 @@ export class Mixer {
       offsetSamples:offset,clockSample:Math.round(t*48000),eventSample:(event.tick??this.tick)*800+offset,
       pan:spatial(v.at,this.camera,v.range).pan,file:(buffer||stream)?def.file:null})
   }
+  // The game went to `tick` by a load, a seek or a new run, and `events` is
+  // all that happened before. Nothing of it sounds again, and what the game
+  // does from here is new, even where it has been before. Continuous sounds
+  // join where the game now has them.
+  jump(events,tick,acoustics){
+    const tracked=this.sustained.size+this.parameters.size
+    this.tick=tick
+    this.seen.clear();this.lastCue.clear();this.graphs?.ids.clear()
+    this.sustained.clear();this.parameters.clear()
+    this.events(events,tick,acoustics,true)
+    // A held stream still has the sounds of before the pause.
+    this.lagging=!!this.pausedFrom||tracked+this.sustained.size+this.parameters.size>0
+    if(this.running)this.rejoin()
+  }
   // `acoustics` is what a SoundProbe beside the game measured with these
   // events. A sound that starts here takes its row along, so a wall muffles
-  // it from its first sample.
-  events(events,tick,acoustics){
+  // it from its first sample. Events that are `past` only set what goes on.
+  events(events,tick,acoustics,past=false){
     const now=this.ctx?.currentTime||0
     const measured=new Map(Array.isArray(acoustics)?acoustics.map(r=>[r.voice,r.obstruction]):[])
-    this.graphs?.batch(events,tick,now)
+    if(!past)this.graphs?.batch(events,tick,now)
     this.graphs?.place(acoustics)
-    if(!this.graphs&&events.length&&Number.isSafeInteger(tick)){
+    if(!past&&!this.graphs&&events.length&&Number.isSafeInteger(tick)){
       let first=tick
       for(const e of events)if(e.tick>=tick-12&&e.tick<first)first=e.tick
       const span=(tick-first)/60
@@ -1055,11 +1069,13 @@ export class Mixer {
     for(const [i,e]of events.entries()){
       const mapping=Object.hasOwn(this.config.events||{},e.kind)?this.config.events[e.kind]:null
       if(e.kind!=='audio'&&!mapping)continue
-      this.eventsSeen++
-      const id=e.id??e.tick+'/'+i+'/'+e.kind+'/'+e.detail
-      if(this.seen.has(id)){this.duplicates++;continue}
-      if(this.seen.size>=768)this.seen.delete(this.seen.values().next().value)
-      this.seen.add(id)
+      if(!past){
+        this.eventsSeen++
+        const id=e.id??e.tick+'/'+i+'/'+e.kind+'/'+e.detail
+        if(this.seen.has(id)){this.duplicates++;continue}
+        if(this.seen.size>=768)this.seen.delete(this.seen.values().next().value)
+        this.seen.add(id)
+      }
       let data
       try{data=e.kind!=='audio'?mapping:typeof e.detail==='string'?JSON.parse(e.detail):e.detail}catch{this.dropped++;continue}
       if(mapping&&Number.isFinite(mapping.minTicks)){
@@ -1071,13 +1087,17 @@ export class Mixer {
         if(!this.graphLoad)continue
         const control={...data,tick:e.tick,clockTick:tick}
         this.track(null,control)
-        if(this.silent)continue
+        if(past||this.silent)continue
         if(this.graphs)this.graphs.play(null,control,now)
         else if(this.graphFailure||this.waiting.length>=32)this.dropped++
         else this.waiting.push([null,control,now])
         continue
       }
       if(!sourceId(data?.cue)){this.dropped++;continue}
+      if(past){
+        if(this.graphLoad&&!data.cursor&&this.sustains(data.cue))this.track(data.cue,{...data,tick:e.tick,clockTick:tick,voice:e.voice})
+        continue
+      }
       if(data.cursor){
         const def=this.config.cues?.[data.cue]
         if(data.action==='play'&&def?.caption)this.caption?.(def.caption,def.captionMs)
