@@ -141,9 +141,20 @@ pub fn check_rights(p:&Project)->Result<()>{
     }
     Ok(())
 }
+/// Name every used asset whose source file is gone, before any work starts.
+pub fn check_sources(root:&Path,p:&Project)->Result<()>{
+    const NAMED:usize=5;
+    let mut gone=Vec::new();
+    for(k,asset)in &p.assets{
+        if !users(p,k).is_empty()&&!path(root,asset)?.is_file(){gone.push(format!("{k} ({})",asset.source))}
+    }
+    let more=gone.len().saturating_sub(NAMED);
+    ensure!(gone.is_empty(),"the source files of these assets are missing from the project folder: {}{}",gone[..gone.len()-more].join(", "),if more>0{format!(" and {more} more")}else{String::new()});
+    Ok(())
+}
 fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>>{
-    let meta=fs::symlink_metadata(path)?;
-    ensure!(meta.file_type().is_file()&&meta.len()<=limit,"source must be a regular file of at most {} MiB",limit/(1024*1024));Ok(fs::read(path)?)
+    let meta=project::inspect(path)?;
+    ensure!(meta.file_type().is_file()&&meta.len()<=limit,"source must be a regular file of at most {} MiB",limit/(1024*1024));project::load(path)
 }
 fn store(blob:&Path,data:&[u8])->Result<()>{
     if blob.exists(){ensure!(read_bounded(blob,(data.len() as u64).max(MAX_FILE))?==data,"immutable source differs on disk")}
@@ -159,6 +170,7 @@ pub fn persist(root:&Path,hash:&str,data:&[u8])->Result<()>{store(&blob(root,has
 pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     let private=blob(root,&asset.digest)?;
     let path=if private.is_file(){private}else{project::local(root,&asset.source)?};
+    ensure!(path.exists(),"source {} is missing from the project folder",asset.source);
     let b=read_bounded(&path,(asset.bytes as u64).max(MAX_FILE))?;
     ensure!(asset.bytes==b.len()&&asset.digest==digest(&b),"source digest mismatch for {}",asset.source);
     if asset.format=="wav"&&let Some(info)=asset.settings.get("pcm"){
@@ -171,12 +183,13 @@ pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
 }
 pub fn checkout(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for v in p.assets.values(){store(&project::local(root,&v.source)?,&bytes(root,v)?)?}Ok(())
+    for(k,v)in &p.assets{store(&project::local(root,&v.source)?,&named(root,k,v)?)?}Ok(())
 }
 pub fn archive(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for v in p.assets.values(){store(&blob(root,&v.digest)?,&bytes(root,v)?)?}Ok(())
+    for(k,v)in &p.assets{store(&blob(root,&v.digest)?,&named(root,k,v)?)?}Ok(())
 }
+fn named(root:&Path,key:&str,asset:&Asset)->Result<Vec<u8>>{bytes(root,asset).with_context(||format!("asset {key}"))}
 fn panel(bytes:&[u8])->Result<Mesh>{
     let img=Image::decode(bytes)?;
     let mut mesh=Mesh::default();
@@ -253,12 +266,12 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     }
     let ab=p.budgets().assets;
     let max_file=ab.max_file_bytes;
-    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||fs::symlink_metadata(&path)?.len()>max_file);
+    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||project::inspect(&path)?.len()>max_file);
     let raw=if convert||surface{
-        let meta=fs::symlink_metadata(&path)?;
+        let meta=project::inspect(&path)?;
         let raw_cap=max_file.max(384*1024*1024);
         ensure!(meta.is_file()&&meta.len()<=raw_cap,"local model or surface source must be a regular file up to {} MiB",raw_cap/(1024*1024));
-        fs::read(&path)?
+        project::load(&path)?
     }else{read_bounded(&path,max_file)?};
     // Compressed or quantized glTF geometry is only readable by the model pipeline.
     let convert=convert||!surface&&matches!(format.as_str(),"glb"|"gltf")&&model::pipeline::compressed_gltf(&raw);
@@ -389,6 +402,33 @@ mod profile_tests {
         assert!(users(&p, "beam").is_empty());
     }
 
+    #[test]
+    fn a_missing_source_is_named_with_its_asset() {
+        let root = std::env::temp_dir().join(format!("psychoengine-missing-source-{}", std::process::id()));
+        fs::create_dir_all(root.join("assets")).unwrap();
+        let mut p = world::fixtures::example();
+        let digest = "a".repeat(64);
+        p.assets.insert("hero".into(), world::Asset {
+            source: source_name(&digest, "png"),
+            digest,
+            format: "png".into(),
+            license: "CC0".into(),
+            author: "test".into(),
+            distribute: true,
+            bytes: 64,
+            settings: json!({}),
+        });
+        let said = format!("{:#}", archive(&root, &p).unwrap_err());
+        assert_eq!(said, format!("asset hero: source {} is missing from the project folder", p.assets["hero"].source));
+        // An export needs only the assets that are used.
+        assert!(check_sources(&root, &p).is_ok());
+        p.ui = json!({"images":{"face":"hero"}});
+        let said = check_sources(&root, &p).unwrap_err().to_string();
+        assert!(said.ends_with(&format!("project folder: hero ({})", p.assets["hero"].source)), "{said}");
+        let said = import(&root, &mut p, &json!({"id":"lamp","path":"assets/lamp.png"})).unwrap_err().to_string();
+        assert!(said.starts_with("read ") && said.contains("lamp.png: "), "{said}");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn asset_validation_honors_project_budget_overrides() {
         let mut p = world::fixtures::example();

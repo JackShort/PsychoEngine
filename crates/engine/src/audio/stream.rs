@@ -1064,7 +1064,7 @@ pub(crate) fn cook(path: &Path, extension: &str, settings: &Value) -> Result<(Ve
         matches!(extension, "wav" | "flac" | "ogg" | "mp3"),
         "settings.stream needs a WAV, FLAC, Ogg Vorbis or MP3 recording"
     );
-    let meta = std::fs::symlink_metadata(path)?;
+    let meta = crate::project::inspect(path)?;
     ensure!(
         meta.is_file() && meta.len() <= MAX_SOURCE,
         "a streamed source must be a regular file of at most 1 GiB"

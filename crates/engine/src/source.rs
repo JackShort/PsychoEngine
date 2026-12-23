@@ -54,8 +54,8 @@ pub fn ui(base:&Path)->Result<Value>{
     }
     let mut data:Value=crate::project::json_file(config)?;
     ensure!(data.is_object(),"UI config must be a record");
-    data["jsx"]=json!(fs::read_to_string(local(base,"ui/game.jsx")?)?);
-    data["css"]=json!(fs::read_to_string(local(base,"ui/game.css")?)?);
+    data["jsx"]=json!(crate::project::load_text(&local(base,"ui/game.jsx")?)?);
+    data["css"]=json!(crate::project::load_text(&local(base,"ui/game.css")?)?);
     Ok(data)
 }
 // An authored scene can contain many megabytes of formatted mesh and instance

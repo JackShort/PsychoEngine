@@ -4,9 +4,17 @@ use serde_json::{json,Value};
 use std::{fs,path::{Path,PathBuf},collections::BTreeMap};
 use world::{Project,Run,Recording,Command,PLAYER_NONE,valid_id};
 
+/// Read a file, or say which one could not be read. Windows and Unix both leave
+/// the name out of their own message.
+pub fn load(path:&Path)->Result<Vec<u8>>{fs::read(path).map_err(|e|unread(path,&e))}
+pub fn load_text(path:&Path)->Result<String>{fs::read_to_string(path).map_err(|e|unread(path,&e))}
+/// What a path names, without following a link.
+pub fn inspect(path:&Path)->Result<fs::Metadata>{fs::symlink_metadata(path).map_err(|e|unread(path,&e))}
+/// One message, because some callers keep only the outermost.
+fn unread(path:&Path,reason:&std::io::Error)->anyhow::Error{anyhow::anyhow!("read {}: {reason}",path.display())}
 pub fn json_file<T:DeserializeOwned>(path:impl AsRef<Path>)->Result<T>{
     let path=path.as_ref();
-    let bytes=fs::read(path).with_context(||format!("read {}",path.display()))?;
+    let bytes=load(path)?;
     ensure!(bytes.len()<32*1024*1024,"oversized input");
     serde_json::from_slice(&bytes).with_context(||format!("parse {}",path.display()))
 }
@@ -20,7 +28,7 @@ fn scene_data<T:DeserializeOwned>(path:&Path)->Result<T>{
 }
 pub fn cooked_world<T:DeserializeOwned>(root:&Path)->Result<T>{
     let path=local(root,"world.json")?;
-    ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid world file");
+    ensure!(inspect(&path)?.is_file(),"invalid world file");
     scene_data(&path)
 }
 pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
@@ -106,12 +114,12 @@ pub fn read(base:&Path)->Result<Project>{
     // Scene geometry has its own schema and budgets. Stream into the typed scene
     // so checkout can read back large worlds emitted by source::records.
     let path=local(base,&format!("scenes/{}.scene.json",game.scene))?;
-    ensure!(fs::symlink_metadata(&path)?.is_file(),"invalid scene file");
+    ensure!(inspect(&path)?.is_file(),"invalid scene file");
     let scene=scene_data(&path)?;
     let p=Project{game,scene,
         ui:crate::source::ui(base)?,
         kits:files(base,"kits",".json",|p|json_file(p))?,
-        scripts:files(base,"scripts",".psy",|p|Ok(fs::read_to_string(p)?))?,
+        scripts:files(base,"scripts",".psy",load_text)?,
         routes:files(base,"routes",".json",|p|json_file(p))?,
         documents:files(base,"documents",".json",|p|json_file(p))?,
         assets:files(base,"assets",".asset.json",|p|json_file(p))?,
@@ -236,6 +244,7 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
+    crate::assets::check_sources(root,p)?;
     crate::levels::cook(p,root,dir)?;
     let c=strip_world(p,root)?;
     atomic(dir.join("world.json"),serde_json::to_vec(&c)?)?;
