@@ -164,6 +164,8 @@ pub struct Manifest{
  #[serde(default,skip_serializing_if="crate::visual::Catalog::is_empty")]pub visuals:crate::visual::Catalog,
  #[serde(default)]pub prototypes:Vec<Prototype>,
  #[serde(default,skip_serializing_if="Vec::is_empty")]pub prototype_hierarchy:Vec<crate::refinement::Group>,
+ /// Prototypes that asked for clusters and did not get them, and why.
+ #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub unclustered:BTreeMap<String,String>,
  #[serde(default)]pub materials:Vec<crate::material::Layer>,
  pub proxies:Vec<BoxProxy>,pub lights:Vec<Radiance>,
  pub labels:BTreeMap<u32,String>,

@@ -433,7 +433,7 @@ mod cooker{
             &mut Budget::default(),
             crate::scene::MAX_VERTICES / 2,
             crate::scene::MAX_INDICES / 2,
-        ).unwrap()
+        ).unwrap().ok()
     };
     // No key keeps the conventional pair whatever the size, as does false.
     let big=sheet(256,160);

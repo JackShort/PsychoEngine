@@ -400,21 +400,21 @@ pub(crate) fn prototype(
     budget: &mut Budget,
     max_vertices: usize,
     max_indices: usize,
-) -> Result<Option<(Mesh, Mesh, Group)>, String> {
+) -> Result<Result<(Mesh, Mesh, Group), &'static str>, String> {
     // Like a model, a prototype is clustered only when its settings ask.
     if settings.get("clustered").is_none() {
-        return Ok(None);
+        return Ok(Err("not requested"));
     }
     let Some(options) = Settings::resolve(settings)? else {
-        return Ok(None);
+        return Ok(Err("disabled"));
     };
     if placements == 0 {
-        return Ok(None);
+        return Ok(Err("unplaced"));
     }
     if is_auto(settings) {
         let tris = high.indices.len() / 3;
         if tris < ADVICE_MODEL_TRIANGLES || tris.saturating_mul(placements) < ADVICE_SCENE_TRIANGLES {
-            return Ok(None);
+            return Ok(Err("below cluster threshold"));
         }
     }
     let Some(Draft { mut group, indices, apex }) = builder::build(
@@ -425,7 +425,7 @@ pub(crate) fn prototype(
         slot,
         0,
     ) else {
-        return Ok(None);
+        return Ok(Err("no reducible cluster"));
     };
     group.materials = high
         .verts
@@ -437,7 +437,7 @@ pub(crate) fn prototype(
     let mut next = *budget;
     next.support.start_asset(options.near_support_kib * 1024);
     if !next.reserve(&group, placements) {
-        return Ok(None);
+        return Ok(Err("placed buffer budget"));
     }
     let mut root = Packed::new();
     let mut rest = Packed::new();
@@ -457,8 +457,8 @@ pub(crate) fn prototype(
     next.vertices += root.vertices.len() + rest.vertices.len();
     next.indices += root.indices.len() + rest.indices.len();
     if next.vertices > max_vertices || next.indices > max_indices {
-        return Ok(None);
+        return Ok(Err("stream budget"));
     }
     *budget = next;
-    Ok(Some((root.mesh(), rest.mesh(), group)))
+    Ok(Ok((root.mesh(), rest.mesh(), group)))
 }

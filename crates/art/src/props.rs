@@ -68,8 +68,14 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
         project.scene.entities.iter().filter_map(|e|e.components.prop.as_ref())
             .filter(|p|p.asset.as_ref().map_or(p.kind==role,|id|id==key)).count()
     };
-    let clustered=crate::refinement::prototype(&asset.settings,high,low,index_id,page,count,base.mesh.indices.len()as u32,
-        details.get(&page).map_or(0,|g|g.mesh.indices.len()as u32),&mut spatial,proto_vertices,proto_indices)?;
+    let clustered=match crate::refinement::prototype(&asset.settings,high,low,index_id,page,count,base.mesh.indices.len()as u32,
+        details.get(&page).map_or(0,|g|g.mesh.indices.len()as u32),&mut spatial,proto_vertices,proto_indices)?{
+        Ok(made)=>Some(made),
+        Err(why)=>{
+            if crate::refinement::refused(&asset.settings,why){index.unclustered.insert(key.clone(),why.into());}
+            None
+        }
+    };
     let (low,refined)=if let Some((foundation,children,_))=&clustered{(foundation,children)}else{(low,high)};
     base.add(low,index_id,page,INSTANCE|PARENT,threshold);
     let masked=matches!(role,"tree"|"pine"|"shrub")||asset.settings["parts"].as_array().is_some_and(|parts|

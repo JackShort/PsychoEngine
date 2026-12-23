@@ -161,6 +161,17 @@ pub fn is_auto(settings: &serde_json::Value) -> bool {
     settings.get("clustered").and_then(serde_json::Value::as_str) == Some("auto")
 }
 
+/// Whether a model with these settings asked for clusters that the cooker could
+/// not give it, for this reason. `"auto"` leaves the choice to the cooker, so
+/// only a limit of the scene counts there.
+pub fn refused(settings: &serde_json::Value, why: &str) -> bool {
+    match why {
+        "page budget" | "stream budget" | "placed buffer budget" => is_auto(settings) || is_explicitly_requested(settings),
+        "clustered" | "not requested" | "disabled" | "unplaced" | "below cluster threshold" => false,
+        _ => is_explicitly_requested(settings),
+    }
+}
+
 /// True when `settings.clustered` explicitly forces clustering (`true` or an
 /// options object), as opposed to omitted, `false`, or `"auto"`.
 pub fn is_explicitly_requested(settings: &serde_json::Value) -> bool {

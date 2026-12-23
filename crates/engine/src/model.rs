@@ -145,4 +145,5 @@ pub fn parse(bytes:&[u8],settings:&Value)->Result<Mesh>{
     ensure!(!mesh.indices.is_empty()&&mesh.verts.iter().flat_map(|v|v.pos).all(|v|v.abs()<1000.),"empty or out of range mesh");
     Ok(mesh)
 }
+pub(crate) mod clusters;
 pub mod pipeline;

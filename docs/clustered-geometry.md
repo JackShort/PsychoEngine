@@ -96,7 +96,7 @@ The residency route holds detail, installs a partial set and then delivers the r
 4. One allocation pass shares the domain's output budget between placements, nearest first, and gives a placement that does not fit its floor. See [Shared output](#shared-output). A deterministic prefix pass then packs selected index spans in tree order. Indexed indirect commands use the placement's own instance-buffer offset and a zero first instance. Counts and decisions are written in the same submission. Diagnostic replay follows the actual destination order. The audit rejects missing or double-covered branches, selected nonresident pages, gaps, overlaps and discrepancies between commands and reductions.
 5. A ring of asynchronous GPU readbacks prioritizes missing pages by projected error, then conventional detail and prefetch. The worker limits concurrent fetches. The player verifies page bytes, ownership and ranges before upload. Vertex and index uploads precede publication of the address table. A failed page leaves its parent drawable. Independent static and animated geometry retains its usual residency logic.
 
-Hierarchy depth is bounded at 12. Each domain admits up to 1,048,576 placed nodes, 16,384 placed groups and an output of 16,777,216 indices. The output holds the profile's cut budget or every floor plus the largest placement, whichever is larger, and never more than the whole terminal cut. Model pages live in a pool bounded by the profile budget. Prototype pages reserve an upper bound. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
+Hierarchy depth is bounded at 12. Each domain admits up to 1,048,576 placed nodes, 16,384 placed groups and an output of 16,777,216 indices, and more in a [desktop-only build](graphics-memory.md#build-ceilings-desktop-only-vs-web). The output holds the profile's cut budget or every floor plus the largest placement, whichever is larger, and never more than the whole terminal cut. Model pages live in a pool bounded by the profile budget. Prototype pages reserve an upper bound. Compare `residentPageBytes`, `geometryBufferBytes`, `cutBufferBytes` and `residency` when budgeting. See [Bounded residency](#bounded-residency) and [Limits](#limits).
 
 ### Protecting opaque surfaces during a stall
 
@@ -243,6 +243,8 @@ Earlier builds tried a hierarchy unasked. They tried every placed model of at le
 * Any other reason: the model asked, but the cooker could not keep a hierarchy.
 
 Built-in shapes are not listed.
+
+The build says the same without a player. When a model or prototype asked for clusters and could not have them, in any level, the result of `build.create` and `export.native` has a warning `models_not_clustered`. Its `models` list every such asset with the `reason`, the `scenes` it happened in and a `hint`. `clustered:"auto"` leaves the choice to the cooker, so it only counts when the scene ran into a limit. The page limit is the usual one: a scene for the browser has 1,024 pages, and a game for the desktop alone gets 16,384 with `game.budgets.target` set to `"native"`.
 
 ### A triangle-limited scene
 
