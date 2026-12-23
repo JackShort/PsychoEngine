@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-107. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-108. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -21,6 +21,14 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
+
+### ER-107 · Web player stops at startup with bounded water
+
+*Owner: Codex (Meridian). Blocks the web export from starting.* PsychoEngine 0.2.2 at `2fb0f375` accepts and builds Meridian with a river in `game.pluginConfigs.ocean`. Both `water.sample` and live `water.query` return the pool. Chromium then rejects `pe-ocean.bounded_water` at tick zero with “missing return at end of function” before the menu appears.
+
+- **Reproduce.** Enable bounded water in a project, for instance the river in `invasion/rts/capital.mjs`. Export for web and open with Chromium WebGPU. In Meridian run `../engine/scripts/with-env node web-check.mjs <label> wide` from `invasion/rts/`. Confirmed on Apple M3 Max, build `85f1165dc668044470cf`.
+- **Where.** The last branch of `fs_main` in `plugins/ocean/shaders/bounded_water.wgsl` ends with `discard` without returning a color. The linked WebGPU shader fails at line 2322. The Naga-only test did not catch the Chromium failure.
+- **Fix to verify.** Give every discarded path a return value, preserve the previous image outside water, validate the linked shaders and load the actual web player through the menu into battle. Check the native renderer too. Keep the pool in the project.
 
 ### ER-106 · The grille on a stationary tank flickers in Meridian
 
