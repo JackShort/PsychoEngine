@@ -15,9 +15,10 @@ pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String
 
 pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
     let max_page_id=art::refinement::Limits::for_native(native).max_page_id;
-    let mut ids=BTreeSet::new();
+    // The players search the list by ID, so it is in order.
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>max_page_id as usize
-      ||manifest.pages.iter().any(|p|p.id>=max_page_id||!ids.insert(p.id)||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
+      ||manifest.pages.iter().any(|p|p.id>=max_page_id||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
+      ||!manifest.pages.is_sorted_by(|a,b|a.id<b.id)
       ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
@@ -124,7 +125,7 @@ impl Resources{
  }
  pub fn install(&mut self,q:&w::Queue,id:u32,blob:&[u8])->Result<(),String>{
     if self.resident.contains(&id){return Ok(())}
-    let page=self.manifest.pages.iter().find(|p|p.id==id).ok_or("unknown page")?;
+    let page=self.manifest.pages.binary_search_by_key(&id,|p|p.id).map(|i|&self.manifest.pages[i]).map_err(|_|"unknown page")?;
     let mut data=Geometry::decode_for(page,blob,self.native)?;
     if id>=32{
         let installed=self.visuals.as_mut().ok_or("no visual library")?.install(q,id,&self.manifest.visuals,data.visuals)?;

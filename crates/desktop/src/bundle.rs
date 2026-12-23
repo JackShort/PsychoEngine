@@ -12,6 +12,14 @@ use std::{
 
 pub type Res<T> = Result<T, String>;
 
+/// Where a build keeps a mesh page. The list is in ID order, which the renderer
+/// checks when it opens the scene, and it can hold thousands.
+pub fn page_file(scenery: &Value, prefix: &str, id: u32) -> Option<String> {
+    let pages = scenery["pages"].as_array()?;
+    let i = pages.binary_search_by_key(&u64::from(id), |p| p["id"].as_u64().unwrap_or(0)).ok()?;
+    Some(format!("{prefix}scenery/{}.mesh", pages[i]["name"].as_str()?))
+}
+
 #[derive(Clone)]
 struct Packed {
     bytes: u64,
@@ -246,5 +254,19 @@ fn shown(path: &Path) -> String {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if cfg!(windows) => rest.strip_prefix(r"UNC\").map_or_else(|| rest.to_string(), |share| format!(r"\\{share}")),
         _ => text,
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    #[test]
+    fn a_page_is_found_by_its_id() {
+        let scenery = serde_json::json!({"pages": [{"id": 0, "name": "foundation"}, {"id": 6, "name": "imports"},
+            {"id": 32, "name": "models-32"}, {"id": 16383, "name": "models-16383"}]});
+        let file = |id| super::page_file(&scenery, "cave/", id);
+        assert_eq!(file(16383).as_deref(), Some("cave/scenery/models-16383.mesh"));
+        assert_eq!(file(0).as_deref(), Some("cave/scenery/foundation.mesh"));
+        assert_eq!(file(33), None);
+        assert_eq!(super::page_file(&serde_json::Value::Null, "", 1), None);
     }
 }

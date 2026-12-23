@@ -2,7 +2,7 @@
 //! counterpart of the browser worker in `web/runtime.mjs` and keeps its
 //! order of operations: change-only controls, fixed 60 Hz steps from a carry
 //! accumulator, a draw, then at most a few stream jobs.
-use crate::bundle::{Bundle, Res};
+use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
 use render::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
@@ -2786,16 +2786,9 @@ impl Runtime {
             if self.held.contains(&id) || self.failed.contains(&(id as i64)) {
                 continue;
             }
-            let Some(name) = self.scenery["pages"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|p| p["id"].as_u64() == Some(id as u64))
-                .and_then(|p| p["name"].as_str())
-            else {
+            let Some(name) = page_file(&self.scenery, &self.level_prefix, id) else {
                 continue;
             };
-            let name = format!("{}scenery/{name}.mesh", self.level_prefix);
             self.held.insert(id);
             self.load(name, Loaded::Page(id));
         }
