@@ -300,6 +300,51 @@ fn a_follower_routes_to_a_cell_that_was_unloaded_when_asked() {
     assert_eq!(q.state.digest(), r.state.digest());
 }
 
+/// Cells leave with their distance to the focus in height too, whether or not
+/// the frame origin follows it.
+#[test]
+fn a_focus_that_flies_out_of_reach_of_every_cell_can_come_back() {
+    let source = r#"return {step(f){
+        const s=f.level.stream,t=f.tick,up=t<130?t-20:239-t,nav=f.actors.hero.navigation
+        // The first ticks settle the hero on the ground.
+        const base=t<20?f.actors.hero.translation[1]:f.state.base
+        const hero=t>=20&&t<240?{translation:[0,base+up-s.origin[1]*32,0]}:{navigate:{to:t<20?[0,0,0]:[3,0,-4],cell:t<20?[0,0,0]:[1,0,0],speed:12,acceptance:0.3}}
+        return {actors:{hero,guide:{navigate:{to:[3,0,-4],cell:[2,0,0],speed:6,acceptance:0.3}}},
+            state:{base,live:s.live.length,layer:s.origin[1],status:nav?nav.status:"none"}}
+    }}"#;
+    for recenter in [1, 8] {
+        let mut p = walker(source, 12);
+        let mut guide = p.scene.entities.iter().find(|e| e.id == "hero").unwrap().clone();
+        guide.id = "guide".into();
+        guide.components.transform.translation = [4., 0.9, 0.];
+        p.scene.entities.push(guide);
+        let levels = p.game.play.as_mut().unwrap().levels.as_mut().unwrap();
+        levels.shared.push("guide".into());
+        levels.cells.as_mut().unwrap().stream.as_mut().unwrap().recenter = Some(recenter);
+        let mut r = run(&p);
+        let (mut least, mut top) = (usize::MAX, 0);
+        for _ in 0..600 {
+            r.step().unwrap();
+            least = least.min(live(&r).cells.len());
+            top = top.max(live(&r).origin[1]);
+        }
+        assert_eq!((least, top > 0), (0, recenter == 1));
+        assert!(live(&r).cells.len() >= 6 && live(&r).origin[1] == 0);
+        let state = &r.state.play.as_ref().unwrap().state;
+        assert_eq!(state["status"], "arrived", "{state:?}");
+        // The mesh that grew back is the one a fresh start would build.
+        let (w, config) = (r.stream_world().unwrap(), p.game.play.as_ref().unwrap().navigation.clone().unwrap());
+        let empty = Live { cells: vec![], ..live(&r).clone() };
+        let none = assemble(&w, &empty, &config).unwrap();
+        assert!(none.layers.values().all(|l| l.spans.is_empty()));
+        assert_eq!(update(&none, &w, live(&r), &config).unwrap().revision, assemble(&w, live(&r), &config).unwrap().revision);
+        let recording = r.recording();
+        let mut again = run(&p);
+        again.restore(&recording).unwrap();
+        assert_eq!(again.recording(), recording);
+    }
+}
+
 #[test]
 fn to_level_names_a_streamed_cell_like_a_cell_goal() {
     crate::register_sim();

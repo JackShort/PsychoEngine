@@ -858,12 +858,12 @@ fn prepare_region_config(
     initial: [i32; 3],
     cells: &[[i32; 3]],
 ) -> Result<(Config, Grid, i32, i32)> {
-    let (Some(x0), Some(z0)) = (cells.iter().map(|c| c[0]).min(), cells.iter().map(|c| c[2]).min())
-    else {
-        return Err("streamed navigation needs at least one live cell".into());
+    // Far from every cell the region is one column of cells without ground.
+    let range = |i: usize| {
+        let along = || cells.iter().map(move |c| c[i]);
+        (along().min().unwrap_or(origin[i]), along().max().unwrap_or(origin[i]))
     };
-    let x1 = cells.iter().map(|c| c[0]).max().unwrap();
-    let z1 = cells.iter().map(|c| c[2]).max().unwrap();
+    let ((x0, x1), (z0, z1)) = (range(0), range(2));
     let s = size as f32;
     let corner = |c: i32, o: i32| (i64::from(c) - i64::from(o)) as f32 * s - s * 0.5;
     let mut region = config.clone();

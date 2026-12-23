@@ -32,7 +32,7 @@ A shared root belongs to no cell. It is always loaded and stands where it was au
 
 ## Live set
 
-At the end of every committed tick, the engine reads the focus positions: `cells.focus` (or the camera eye) first, then each `stream.focus` actor. A cell qualifies if its box lies within `load` metres of a focus. A live cell stays live until it is more than `release` metres from every focus. `load` defaults to one cell size and `release` to `load` plus a quarter cell. Distances run to the nearest point of the cell box in three dimensions.
+At the end of every committed tick, the engine reads the focus positions: `cells.focus` (or the camera eye) first, then each `stream.focus` actor. A cell qualifies if its box lies within `load` metres of a focus. A live cell stays live until it is more than `release` metres from every focus. `load` defaults to one cell size and `release` to `load` plus a quarter cell. Distances run to the nearest point of the cell box in three dimensions. So a focus high above the ground can have no live cell. The game then goes on with its shared scene, and the cells load again when the focus comes back down. To keep them live in flight, raise `load`, which may be up to four cell sizes.
 
 Qualifying cells are taken nearest first. A live cell keeps its place over a new one. A new cell must fit `maxLive` (1–121), the per-tick `loadsPerTick` (1–64) and the `maxEntities` budget counted over live cells. The rest wait as `pending` with the budget that held them back. The live set at a tick depends only on committed poses and the stream record. Network, disk and decode timing never enter it.
 
