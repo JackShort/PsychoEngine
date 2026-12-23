@@ -1,6 +1,8 @@
 declare const ctx: { session:string, revision:string, task:string, input:unknown, profile:"interactive"|"background" }
 declare function checkpoint(percent:number, data?:unknown):Promise<{percent:number}>
-type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number}
+type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number,
+  nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean,
+  grade?:object, optics?:object}
 interface PreviewOptions {
   camera?:PreviewCamera, views?:PreviewCamera[], resolution?:[number,number], warmup?:number,
   revision?:string, build?:string, backend?:"auto"|"native"|"browser", tick?:number, recording?:object,
@@ -19,7 +21,7 @@ interface PreviewResult {
   warm?:boolean, loaded?:boolean, reloaded?:boolean|string, backend?:"native"|"browser", backendFallback?:string
 }
 interface FilmShot {
-  camera?:string|(Exclude<PreviewCamera,string> & {nearMeters?:number, farMeters?:number}),
+  camera?:string|Pick<Exclude<PreviewCamera,string>,"eye"|"target"|"fov"|"roll"|"nearMeters"|"farMeters">,
   tick?:number, duration?:number, focus?:number|string, aperture?:number,
   stabilization?:{version:1, mode:"transport"|"worldUp", up?:[number,number,number]},
   nearMeters?:number, farMeters?:number

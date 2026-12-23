@@ -1890,6 +1890,10 @@ fn pose(
     Ok(game.digest())
 }
 
+/// What a camera may set beyond its pose, passed on as the player does.
+const LENS: [&str; 7] =
+    ["nearMeters", "farMeters", "viewmodelFov", "viewmodelNearMeters", "viewmodel", "grade", "optics"];
+
 fn resolve_lens(world: &Value, game: &Game, spec: &Value, spatial: bool) -> Res<Value> {
     let cameras: Vec<&Value> = world["scene"]["entities"]
         .as_array()
@@ -1973,12 +1977,18 @@ fn resolve_lens(world: &Value, game: &Game, spec: &Value, spatial: bool) -> Res<
                 .into(),
         );
     }
-    Ok(json!({
+    let mut lens = json!({
         "eye": eye.unwrap(),
         "target": target.unwrap(),
         "fov": fov,
         "roll": roll,
-    }))
+    });
+    for key in LENS {
+        if !cam[key].is_null() {
+            lens[key] = cam[key].clone();
+        }
+    }
+    Ok(lens)
 }
 
 fn virtual_status(renderer: &Renderer) -> Option<Value> {

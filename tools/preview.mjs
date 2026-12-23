@@ -205,6 +205,9 @@ async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measure
      Math.hypot(...eye.map((x,i)=>x-target[i]))<.001||!Number.isFinite(fov)||fov<1||fov>=179||!Number.isFinite(roll))
     throw Error('Use distinct eye and target vectors with three numbers and a field of view in degrees')
   const lens={eye,target,fov,roll}
+  // What a camera may set beyond its pose, passed on as the player does.
+  for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics'])
+    if(cam[key]!=null)lens[key]=cam[key]
   const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
     if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')

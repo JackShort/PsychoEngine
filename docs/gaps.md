@@ -148,14 +148,6 @@ What a solution needs, read from the code and not tried:
 
 ## Captures and films
 
-### ER-103 · Preserve camera clip distances in offline previews
-
-*Owner: Claude. Finished, being tested before the push.* *Optional. Reproduced in Meridian on `433d2efc`, code checked on `3739de85`.* The district overview shows sky in a native `render.sweep` while five closer views render. Set a named camera's eye to [503.4235, 536.9042, 410.451], target [154, 20, −79], vertical FOV 32°, `nearMeters: 0.07`, `farMeters: 1940`. Put a solid building at the target, 793 m away. Sweep the named view at tick 96, 1280 × 720, 10 warmup frames. Inspect the tile lens. Both clip distances are missing.
-
-- **Confirmed.** `resolve_lens` in `crates/desktop/src/preview_worker/session.rs` and `drawView` in `tools/preview.mjs` rebuild the lens with eye, target, field of view and roll. The renderer falls back to 490 m for the far plane (`crates/world/src/schema.rs`). `PreviewCamera` in `crates/engine/src/preview.d.ts` omits the pair too. Browser observation is by source inspection.
-- **Today.** Use the exported player to review the wide shot and closer cameras for the sweep. No engine change in this report.
-- **Check.** Compare live play, native and browser stills, clips and sweeps for named, inline and game cameras. Near and far test props should enter and leave the picture at the same settings. Omitted values should retain today's defaults. Epic's [editor camera preview](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/UCameraComponent/GetEditorPreviewInfo) uses [shared view data](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/Engine/FMinimalViewInfo) including the perspective near distance and orthographic near and far distances. The useful precedent is sharing the camera data across paths.
-
 ### Captures of streamed worlds miss parts of the ground
 
 *Small to medium.*
