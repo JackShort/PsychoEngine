@@ -106,7 +106,9 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-58 · Geometry of streamed cells still loads with the map
 
-*Large, optional.* Models that only cells place now draw with their own materials, and any number of placements share one copy. That copy is still in the first download and stays resident, so many different models on one map count in full. The game's 7.5 million vertices only drop with this step. Its trees haven't been moved into cells and measured yet, which is worth doing first.
+*Large, optional.* *Owner of the first step: Claude (Windows), in progress.* Models that only cells place now draw with their own materials, and any number of placements share one copy. That copy is still in the first download and stays resident, so many different models on one map count in full. The game's 7.5 million vertices only drop with this step. Its trees haven't been moved into cells and measured yet, which is worth doing first.
+
+**Measured on 23 December** with a generated world of 60 models of 40,000 triangles, 10 of them near the start: the largest cost isn't the geometry (6.5 MB of the download, 14.6 MiB on the card) but the cluster tables, computed at 110 MiB on Standard. They are reserved for every copy that could be live, of every model in the world, and split evenly, so some near models keep clusters for only 9 of 25 copies. The first step lets the tables follow the live cells, which existing exports get too. Loading the models of a cell on demand comes after that and waits for the item on distant models below, because both change `far_stands.rs` and `visual_cells.rs`.
 
 What a solution needs, read from the code and not tried:
 
