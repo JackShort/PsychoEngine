@@ -211,12 +211,14 @@ pub struct ConstraintBatch {
     pub count: usize,
 }
 
-/// Signed dihedral angle in `[0, PI]` between two triangles sharing `(p0, p1)`.
+/// Signed angle in `[-PI, PI]` between the normals of two triangles sharing
+/// `(p0, p1)`: 0 is flat, and the sign says to which side the pair is folded.
+/// The sine is linear near flat, where the arc cosine loses half its digits.
 pub fn dihedral_angle(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) -> f32 {
     let e = p1 - p0;
-    let n1 = e.cross(p2 - p0).normalize_or(Vec3::Y);
-    let n2 = (p3 - p0).cross(e).normalize_or(Vec3::Y);
-    n1.dot(n2).clamp(-1.0, 1.0).acos()
+    let n1 = e.cross(p2 - p0).normalize_or_zero();
+    let n2 = (p3 - p0).cross(e).normalize_or_zero();
+    e.normalize_or_zero().dot(n1.cross(n2)).atan2(n1.dot(n2))
 }
 
 /// Prebuilt cloth mesh topology with graph-colored XPBD stretch & dihedral bend batches.
@@ -420,6 +422,15 @@ impl ClothTopology {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bend_angles_are_signed_and_exact_near_flat() {
+        for angle in [0f32, 1e-5, -1e-5, 1e-3, 0.4, -0.4, 3.0, -3.0] {
+            let wing = Vec3::new(0.5, -angle.cos(), -angle.sin());
+            let got = dihedral_angle(Vec3::ZERO, Vec3::X, Vec3::new(0.5, 1.0, 0.0), wing);
+            assert!((got - angle).abs() <= angle.abs() * 1e-5, "{angle}: {got}");
+        }
+    }
 
     #[test]
     fn cloth_topology_batches_are_vertex_disjoint_and_colliders_push_out() {

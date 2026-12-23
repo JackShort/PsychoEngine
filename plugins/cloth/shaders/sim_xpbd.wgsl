@@ -341,26 +341,28 @@ fn solve_bend(idx: u32, fresh: bool) {
     }
     let u1 = m1 / l1;
     let u2 = m2 / l2;
-    let d = clamp(dot(u1, u2), -0.99999, 0.99999);
-    let sin_t = sqrt(max(0.0, 1.0 - d * d));
-    if (sin_t < 1e-4) {
-        return;
-    }
-    let q2 = cross(u2 - u1 * d, e) / l1;
-    let q3 = cross(e, u1 - u2 * d) / l2;
-    let q1 = cross(a, u2 - u1 * d) / l1 + cross(u1 - u2 * d, b) / l2;
+    let len = length(e);
+    let axis = e / len;
+    // Signed angle and its falling gradient. Both stay exact for a flat pair,
+    // where the sine of the angle is 0.
+    let angle = atan2(dot(axis, cross(u1, u2)), dot(u1, u2));
+    let g1 = u1 / l1;
+    let g2 = u2 / l2;
+    let q2 = g1 * len;
+    let q3 = g2 * len;
+    let q1 = -(g1 * dot(a, axis) + g2 * dot(b, axis));
     let q0 = -(q1 + q2 + q3);
     let denom_grad = w0 * dot(q0, q0) + w1 * dot(q1, q1) + w2 * dot(q2, q2) + w3 * dot(q3, q3);
     let dt = max(params.gravity_dt.w, 1e-5);
     let alpha = bc.compliance / (dt * dt);
-    let denom = denom_grad + alpha * sin_t * sin_t;
+    let denom = denom_grad + alpha;
     if (denom <= 1e-12) {
         return;
     }
-    let c_val = acos(d) - bc.rest_angle;
+    let c_val = angle - bc.rest_angle;
     let prev_lambda = select(bc.lambda, 0.0, fresh);
-    let factor = ((c_val + alpha * prev_lambda) * sin_t) / denom;
-    bc.lambda = prev_lambda - factor * sin_t;
+    let factor = (c_val + alpha * prev_lambda) / denom;
+    bc.lambda = prev_lambda - factor;
     n0.pos_inv_mass = vec4f(n0.pos_inv_mass.xyz + q0 * (w0 * factor), w0);
     n1.pos_inv_mass = vec4f(n1.pos_inv_mass.xyz + q1 * (w1 * factor), w1);
     n2.pos_inv_mass = vec4f(n2.pos_inv_mass.xyz + q2 * (w2 * factor), w2);

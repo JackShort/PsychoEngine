@@ -460,27 +460,29 @@ impl XpbdClothSim {
                     }
                     let u1 = m1 / l1;
                     let u2 = m2 / l2;
-                    let d = u1.dot(u2).clamp(-0.99999, 0.99999);
-                    let sin_t = (1.0 - d * d).max(0.0).sqrt();
-                    if sin_t < 1e-4 {
-                        continue;
-                    }
-                    let q2 = (u2 - u1 * d).cross(e) / l1;
-                    let q3 = e.cross(u1 - u2 * d) / l2;
-                    let q1 = a.cross(u2 - u1 * d) / l1 + (u1 - u2 * d).cross(b) / l2;
+                    let len = e.length();
+                    let axis = e / len;
+                    // Signed angle and its falling gradient. Both stay exact
+                    // for a flat pair, where the sine of the angle is 0.
+                    let angle = axis.dot(u1.cross(u2)).atan2(u1.dot(u2));
+                    let g1 = u1 / l1;
+                    let g2 = u2 / l2;
+                    let q2 = g1 * len;
+                    let q3 = g2 * len;
+                    let q1 = -(g1 * a.dot(axis) + g2 * b.dot(axis));
                     let q0 = -(q1 + q2 + q3);
                     let grad_sum = w0 * q0.length_squared()
                         + w1 * q1.length_squared()
                         + w2 * q2.length_squared()
                         + w3 * q3.length_squared();
                     let alpha = bc.compliance * inv_dt2;
-                    let denom = grad_sum + alpha * sin_t * sin_t;
+                    let denom = grad_sum + alpha;
                     if denom <= 1e-12 {
                         continue;
                     }
-                    let c_val = d.acos() - bc.rest_angle;
-                    let factor = ((c_val + alpha * bend_lambdas[bi]) * sin_t) / denom;
-                    bend_lambdas[bi] -= factor * sin_t;
+                    let c_val = angle - bc.rest_angle;
+                    let factor = (c_val + alpha * bend_lambdas[bi]) / denom;
+                    bend_lambdas[bi] -= factor;
                     if w0 > 0.0 {
                         self.positions[i0] += q0 * (w0 * factor);
                     }
@@ -4382,6 +4384,21 @@ mod tests {
             sim.max_edge_strain()
         );
 
+        // A flat sheet that hangs in still air stays flat and comes to rest, also with the
+        // coarsest steps.
+        for steps in [1, 4] {
+            let params = ClothParams { substeps: steps, iterations: steps, ..Default::default() };
+            let mut sheet = XpbdClothSim::new(flat_panel(8, 8, 0.5, 0.6, &params), params);
+            let mut before = sheet.positions.clone();
+            for _ in 0..180 {
+                before.clone_from(&sheet.positions);
+                sheet.step(1.0 / 60.0);
+            }
+            let depth = sheet.positions.iter().map(|p| p.z.abs()).fold(0.0, f32::max);
+            let moved = sheet.positions.iter().zip(&before).map(|(a, b)| a.distance(*b)).fold(0.0, f32::max);
+            assert!(depth < 1e-4 && moved < 1e-3, "{steps} steps: {depth} m out of plane, {moved} m in a frame");
+        }
+
         // 2. Capsule body-collider non-penetration with Coulomb friction.
         params.wind = Vec3::ZERO;
         let topo_col = flat_panel(8, 8, 0.8, 0.9, &params);
@@ -4602,7 +4619,7 @@ mod tests {
         // Both solvers follow the same path.
         for (n, p) in gpu_nodes.iter().zip(&cpu_cloth.positions) {
             let gap = Vec3::from_slice(&n.pos_inv_mass[..3]).distance(*p);
-            assert!(gap < 0.01, "CPU and GPU cloth are {gap} m apart");
+            assert!(gap < 1e-4, "CPU and GPU cloth are {gap} m apart");
         }
 
         // A sheet pulled along by a straight edge at 3 m/s trails at the angle where its weight
