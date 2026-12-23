@@ -550,7 +550,7 @@ fn legacy_water(p: vec3f, dir: vec3f, surface_p: vec3f, under: vec3f, uv: vec2f)
     let uv = v.uv;
     let ipx = vec2i(v.pos.xy);
     let raw = textureLoad(sceneColor, ipx, 0);
-    if (f.settings.z != 0u) { discard; }
+    if (f.settings.z != 0u) { discard; return raw; }
     let z = textureLoad(depth_map, ipx, 0);
     let direction = camera_ray(uv) * camera_axial(z);
     let p = f.eye.xyz + direction;
@@ -561,7 +561,7 @@ fn legacy_water(p: vec3f, dir: vec3f, surface_p: vec3f, under: vec3f, uv: vec2f)
     if (hydro_enabled()) {
         let hit = hydro_trace_window(f.eye.xyz, ray, d, 1.0 / max(1.0, f.lens.x), first);
         let immersed = hydro_underwater();
-        if (hit.kind == 0u && immersed <= 0.0) { discard; }
+        if (hit.kind == 0u && immersed <= 0.0) { discard; return raw; }
         var air_limit = d;
         if (hit.kind != 0u) {
             c = shade_water(hit, ray, d, c, uv, immersed);
@@ -582,5 +582,7 @@ fn legacy_water(p: vec3f, dir: vec3f, surface_p: vec3f, under: vec3f, uv: vec2f)
             return vec4f(max(vec3f(0.0), c), distance(f.eye.xyz, surface_p));
         }
     }
+    // WGSL discard suppresses writes but does not terminate the invocation.
     discard;
+    return raw;
 }

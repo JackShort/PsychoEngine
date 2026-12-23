@@ -1,6 +1,6 @@
 # Water surfaces
 
-A water body defines a moving height field or vertical sheet in world metres. Its low-frequency waves, current, slope and dry cutouts are shared by the renderer, physics and script queries. Use `water.configure` to replace `terrain.hydrology` in a project. `water.clear` removes it and restores the previous `water` setting, such as `dry` or `sea`. A terrain configuration can include `hydrology` directly.
+A water body defines a moving height field or vertical sheet in world metres. Its low-frequency waves, current, slope and dry cutouts are shared by the renderer, physics and script queries. Use `water.configure` to set `game.pluginConfigs.ocean`. When migrating an older project, move the contents of `terrain.hydrology` there and remove the old field. Keep the fallback `water` mode, such as `dry` or `sea`, on the terrain.
 
 ## A moving deck and a drifting buoy
 
@@ -55,14 +55,14 @@ Use the same command names through the CLI or Psychoscript `call`. The MCP surfa
 
 | Operation | Input | Result |
 | --- | --- | --- |
-| `water.configure` | `base`, `requestKey`, `value`, optional `level` | Replace the whole hydrology block without replacing the ground. Rebuild dependent scatter data on the base terrain. |
-| `water.clear` | `base`, `requestKey`, optional `level` | Remove the block and restore the fallback mode. |
+| `water.configure` | `base`, `requestKey`, `value`, optional `level` | Replace the project’s ocean plugin configuration. |
+| `water.clear` | `base`, `requestKey`, optional `level`, `keepSpectral` | Restore fallback water. With spectral water configured, use `keepSpectral: true` to clear only bounded bodies and dry cutouts. |
 | `water.inspect` | optional `revision`, `level` | Configuration, fallback, clock, shader storage and limits. |
 | `water.sample` | `points`, optional `revision`, `level`, `tick` | Authored poses and the wave phase at that tick, default zero. |
 | `water.query` | `run` and `points` | Committed poses, including attached decks and moving hulls, and the current wave phase. |
 | `terrain.sample` or `geometry.sample` | XZ points and optional `tick` | Terrain height, water level, water depth and walkability. Supply `tick` per item for geometry batches. |
 
-To change just one level, pass its ID. If it inherited the project's terrain, this first copies that entire terrain into the level. The edit result reports `copiedTerrain`. Later edits of the base terrain do not propagate into such a local override. A referenced deck owner must have a Body in every level where its water field is active.
+Passing a level ID to a water edit validates that the level exists. The plugin configuration is shared across the project. A referenced deck owner must have a Body in every level where its water field is active.
 
 Each water request accepts 1–256 `[x,y,z]` world points within ±10,000 m. Results preserve input order. Samples return `id`, `kind`, `height` (surface Y), `normal`, `velocity` (m/s), `edge` (distance inside a footprint), `depth` (distance below the surface), `waterDepth` (distance from the bed to the surface or `null` over a void), `submerged`, `foam` and `wake`. Points above water report zero depth. Below the terrain, within a dry box, outside all water, or over land covering the water surface, the result is `null`. A point within a waterfall reports its top, its horizontal normal and downward speed with zero standing depth. A pool receiving a fall takes over below its waterline. The terrain query instead returns the geometric water level even when the bed is higher.
 
@@ -95,4 +95,4 @@ An ocean wave observed along its crest can retain high contrast all the way to t
 
 ## Repeat the checks
 
-Run `cargo test -p world --features compiler --lib water` for shape validation, analytic derivatives, righting torque, drift, deck ownership, replay, script timing and navigation. After building the native engine, the `world` trace example and a web player, run `python3 tests/water.py --client target/client --browser`. The test authors this page's example through Psychoscript, tracks the buoy entering and leaving the moving skiff's wake, calls tools through the CLI and MCP, verifies a snapshot restore, checks every exported Wasm state against native and compares 3,176 CPU intersections with the actual WGSL in Chromium. The WebGPU check covers oblique and underwater rays, opaque occlusion, deck cutouts, waterfalls, wakes, directional wave filtering and the legacy fallback. The [atmosphere suite](atmosphere.md) measures temporal stability across an open sea on both profiles.
+Run `cargo test -p pe-ocean --locked --features render,author --lib` for water sampling, buoyancy, authoring and shader checks. After building the release CLI and web player, run `scripts/with-env node tests/e2e/bounded-water.mjs`. It creates a river, exports the project and checks that Chromium presents a frame using WebGPU. The [atmosphere suite](atmosphere.md) measures temporal stability across an open sea on both profiles.
