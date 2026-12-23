@@ -5,22 +5,29 @@ use super::path::{Aim, Path};
 use super::*;
 use std::sync::Arc;
 
-/// Immutable context shared by every voice of one mix or stream.
+/// Immutable context shared by every voice of one mix or stream. When a room
+/// moves, `with` makes the next one.
+#[derive(Clone)]
 pub struct Scene {
-    pub spatial: Spatial,
-    pub zones: Vec<Zone>,
+    pub spatial: Arc<Spatial>,
+    pub zones: Arc<[Zone]>,
     pub shadow: Shadow,
-    pub(super) links: Vec<[usize; 2]>,
+    pub(super) links: Arc<[[usize; 2]]>,
+    pub places: Places,
 }
 impl Scene {
     pub fn new(routing: &Routing) -> Option<Arc<Self>> {
         let spatial = routing.spatial.clone()?;
         Some(Arc::new(Self {
             shadow: Shadow::new(spatial.head_radius, spatial.speed_of_sound),
-            links: Self::link(&spatial, &routing.zones),
-            zones: routing.zones.clone(),
-            spatial,
+            links: Self::link(&spatial, &routing.zones).into(),
+            zones: routing.zones.clone().into(),
+            places: Places::new(&routing.zones),
+            spatial: spatial.into(),
         }))
+    }
+    pub fn with(&self, places: &Places) -> Arc<Self> {
+        Arc::new(Self { places: places.clone(), ..self.clone() })
     }
     /// Level, corner and direction of one path as the renderer's controls.
     pub(super) fn aim(&self, panning: Panning, head: &Head, dir: Vec3, gain: f32, hz: f32) -> Aim {
@@ -125,6 +132,10 @@ impl Renderer {
             fresh: true,
             placed: Placed { panning: resolved.panning, transmission: 1., rate: [1.; 2], ..Default::default() },
         }
+    }
+    /// The rooms stand elsewhere from the next `retarget` on.
+    pub fn enter(&mut self, scene: &Arc<Scene>) {
+        self.scene = scene.clone()
     }
     pub fn bounds(&self) -> [f32; 2] {
         self.bounds
@@ -300,7 +311,8 @@ impl Renderer {
         let ratio = doppler::ratio(s.speed_of_sound, self.source.doppler, -dir, velocity, head.velocity, self.bounds);
         self.rate.aim(ratio, frames);
         if !self.sends.is_empty() {
-            let (weights, _) = zone::zone_sends(&scene.zones, at.into());
+            let (mut weights, _) = zone::zone_sends(&scene.zones, at.into());
+            scene.places.add(&scene.zones, at, &mut weights);
             for (z, ramp) in self.sends.iter_mut().enumerate() {
                 ramp.aim(weights[z] * self.source.reverb, frames);
             }

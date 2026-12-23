@@ -115,13 +115,28 @@ impl Scene {
     pub fn zone_at(&self, p: Vec3) -> usize {
         self.zones
             .iter()
-            .position(|z| outside(z.center.into(), z.half_extents.into(), p) == 0.)
+            .enumerate()
+            .position(|(i, z)| {
+                self.places.level(i) > 0.
+                    && outside(z.center.into(), z.half_extents.into(), self.places.local(i, p)) == 0.
+            })
             .unwrap_or(self.zones.len())
+    }
+    /// The zone whose entity a portal moves with, its first tied one.
+    fn frame(&self, portal: usize) -> usize {
+        let link = self.links[portal];
+        link.into_iter().find(|z| self.places.tied(*z)).unwrap_or(self.zones.len())
+    }
+    /// A portal is as open as the rooms it joins are there.
+    fn gain(&self, portal: usize) -> f32 {
+        let [a, b] = self.links[portal].map(|z| self.places.level(z));
+        self.spatial.portals[portal].gain * a * b
     }
     fn opening(&self, zone: usize, p: Vec3) -> f32 {
         let mut open = 0f32;
-        for (portal, link) in self.spatial.portals.iter().zip(&self.links) {
+        for (j, (portal, link)) in self.spatial.portals.iter().zip(self.links.iter()).enumerate() {
             if link.contains(&zone) {
+                let p = self.places.local(self.frame(j), p);
                 let d = outside(portal.center.into(), portal.half_extents.into(), p);
                 open = open.max(portal.gain * (1. - d / SOFT).clamp(0., 1.));
             }
@@ -133,11 +148,17 @@ impl Scene {
     pub fn walls(&self, a: Vec3, b: Vec3) -> (f32, f32) {
         let (mut pass, mut hz) = (1., OPEN);
         for (i, z) in self.zones.iter().enumerate() {
-            let wall = z.wall.unwrap_or(1.);
-            if wall >= 1. {
+            let mut wall = z.wall.unwrap_or(1.);
+            let level = self.places.level(i);
+            if wall >= 1. || level == 0. {
                 continue;
             }
-            let Some((t0, t1)) = clip(z.center.into(), z.half_extents.into(), a, b) else {
+            // The wall of a room on its way in or out is partly there.
+            if level < 1. {
+                wall = 1. - level * (1. - wall)
+            }
+            let (from, to) = (self.places.local(i, a), self.places.local(i, b));
+            let Some((t0, t1)) = clip(z.center.into(), z.half_extents.into(), from, to) else {
                 continue;
             };
             for t in [t0, t1] {
@@ -145,7 +166,10 @@ impl Scene {
                     let open = self.opening(i, a + (b - a) * t);
                     pass *= wall + (1. - wall) * open;
                     if open < 1. {
-                        let corner = z.wall_lowpass.unwrap_or(zone::WALL_HZ);
+                        let mut corner = z.wall_lowpass.unwrap_or(zone::WALL_HZ);
+                        if level < 1. {
+                            corner = OPEN + (corner - OPEN) * level
+                        }
                         hz = air::series(hz, corner + (OPEN - corner) * open);
                     }
                 }
@@ -176,7 +200,7 @@ impl Scene {
                     [a, b] if *b == node => *a,
                     _ => continue,
                 };
-                if depth[next] == usize::MAX && self.spatial.portals[j].gain > 0. {
+                if depth[next] == usize::MAX && self.gain(j) > 0. {
                     depth[next] = depth[node] + 1;
                     via[next] = j;
                     queue.push(next);
@@ -204,26 +228,29 @@ impl Scene {
         points.extend(source);
         let mut previous = source.unwrap_or(listener);
         let (mut gain, mut radius) = (1., 0.1);
-        let probe = [chain[0], chain[chain.len() - 1]].map(|j| Vec3::from(self.spatial.portals[j].center));
+        let middle = |j: usize| self.places.world(self.frame(j), self.spatial.portals[j].center.into());
+        let probe = [chain[0], chain[chain.len() - 1]].map(middle);
         let mut legs = [Vec3::ZERO; MAX_HOPS];
         let hops = chain.len().min(MAX_HOPS);
         for (slot, &j) in legs.iter_mut().zip(chain.iter().take(hops)) {
-            *slot = Vec3::from(self.spatial.portals[j].center);
+            *slot = middle(j);
         }
         for &j in chain {
             let portal = &self.spatial.portals[j];
             let (center, half) = (Vec3::from(portal.center), Vec3::from(portal.half_extents));
+            let frame = self.frame(j);
             // The point of the opening nearest the straight line onward.
             let line = listener - previous;
             let t = if line.length_squared() > 1e-9 {
-                ((center - previous).dot(line) / line.length_squared()).clamp(0., 1.)
+                ((middle(j) - previous).dot(line) / line.length_squared()).clamp(0., 1.)
             } else {
                 0.
             };
-            let p = (previous + line * t).clamp(center - half, center + half);
+            let p = self.places.local(frame, previous + line * t).clamp(center - half, center + half);
+            let p = self.places.world(frame, p);
             points.push(p);
             previous = p;
-            gain *= portal.gain;
+            gain *= self.gain(j);
             radius = half.max_element();
         }
         points.push(listener);
@@ -323,6 +350,9 @@ impl Rooms {
         });
         lane.input += Vec2::splat(x);
     }
+    pub fn enter(&mut self, scene: &Arc<Scene>) {
+        self.scene = scene.clone()
+    }
     /// Aim every return at the listener `frames` samples ahead.
     pub fn retarget(&mut self, head: &Head, frames: u32) {
         let scene = self.scene.clone();
@@ -330,8 +360,18 @@ impl Rooms {
         self.fresh = false;
         self.left = frames;
         for (i, (z, entry)) in scene.zones.iter().zip(&mut self.zones).enumerate() {
+            // A room that left feeds its reverb no more. What still rings goes
+            // on from where the listener last heard it.
+            if scene.places.leaving(i) {
+                entry.inside[1] = 0.;
+                entry.inside[2] = entry.inside[0];
+                for lane in entry.lanes.iter_mut().flatten() {
+                    lane.path.aim(entry.aim, frames)
+                }
+                continue;
+            }
             let within = if z.send > 0. {
-                z.amount(head.eye.into()) / z.send
+                z.amount(scene.places.local(i, head.eye).into()) / z.send
             } else {
                 0.
             };

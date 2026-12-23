@@ -97,7 +97,7 @@ impl Binaural {
         }
     }
     fn tap(&self, back: usize) -> f32 {
-        self.line[(self.cursor + LINE - back) & (LINE - 1)]
+        self.line[(self.cursor + LINE).wrapping_sub(back) & (LINE - 1)]
     }
     pub fn process(&mut self, x: f32, e: &Ears, k: &Shadow) -> Vec2 {
         self.line[self.cursor] = x;
@@ -108,7 +108,9 @@ impl Binaural {
             let whole = d as usize;
             let f = d - whole as f32;
             let (a, b, c) = (f + 1., f - 1., f - 2.);
-            let mut sum = self.tap(whole - 1) * (-f * b * c * (1. / 6.))
+            // A source in line with the ears can round to just under one sample.
+            // The tap ahead of the line then has a weight of about nothing.
+            let mut sum = self.tap(whole.wrapping_sub(1)) * (-f * b * c * (1. / 6.))
                 + self.tap(whole) * (a * b * c * 0.5)
                 + self.tap(whole + 1) * (-a * f * c * 0.5)
                 + self.tap(whole + 2) * (a * f * b * (1. / 6.));

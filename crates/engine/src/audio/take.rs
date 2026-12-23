@@ -16,8 +16,9 @@ pub(super) fn replay(
         request.events.is_empty()
             && request.listeners.is_empty()
             && request.acoustics.is_empty()
+            && request.rooms.is_empty()
             && request.loop_origin == 0,
-        "run supplies events, listener keys, acoustics and loopOrigin"
+        "run supplies events, listener keys, acoustics, rooms and loopOrigin"
     );
     let start = a.int("fromTick", 0)?;
     let last = run.state.tick;
@@ -138,6 +139,8 @@ pub(super) fn replay(
     let first=request.stream_history.iter().filter(|cmd|cmd.at.is_some())
         .map(|cmd|(cmd.sample/u64::from(TICK)) as u32).min().unwrap_or(start);
     run.seek(first).map_err(anyhow::Error::msg)?;
+    let mut tracker = audio::RoomTracker::new(bank.zones());
+    let mut rooms: Option<Vec<audio::RoomPose>> = None;
     for tick in first..=until {
         if tick > first {
             run.step().map_err(anyhow::Error::msg)?
@@ -148,10 +151,26 @@ pub(super) fn replay(
             .as_ref()
             .context("audio run requires scripted play")?;
         let c = &game.camera;
+        let mut cut = c.cut;
+        if let Some(tracker) = &mut tracker {
+            let poses = tracker.tick(game, tick);
+            cut |= tracker.shifted;
+            let changed = rooms.as_ref() != Some(&poses);
+            if tick < start && changed {
+                let sample = u64::from(tick) * u64::from(TICK);
+                request.stream_history.push(audio::StreamEvent { sample, rooms: Some(poses.clone()), ..Default::default() });
+            } else if tick == start || tick > start && changed {
+                request.rooms.push(audio::RoomKey { tick: Some(tick - start), sample: None, rooms: poses.clone() });
+            }
+            if let Some(probe) = &mut probe {
+                probe.rooms(&poses)
+            }
+            rooms = Some(poses);
+        }
         if tick<start{
             request.stream_history.push(audio::StreamEvent{
                 sample:u64::from(tick)*u64::from(TICK),
-                listener:Some(Listener{eye:c.eye,target:c.target,roll:c.roll,cut:c.cut,..Default::default()}),
+                listener:Some(Listener{eye:c.eye,target:c.target,roll:c.roll,cut,..Default::default()}),
                 ..Default::default()
             });
             continue
@@ -167,7 +186,7 @@ pub(super) fn replay(
             eye: c.eye,
             target: c.target,
             roll: c.roll,
-            cut: c.cut,
+            cut,
             tension: game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.) as f32,
             ..Default::default()
         })
@@ -175,6 +194,9 @@ pub(super) fn replay(
     let mut source = json!({"run":a["run"],"fromTick":start,"throughTick":until,"cursor":last,"digest":digest,
         "listeners":request.listeners.len(),"events":request.events.len(),
         "streamPreroll":request.stream_history.len(),"nonGraphCues":outside});
+    if tracker.is_some() {
+        source["rooms"] = json!(request.rooms.len());
+    }
     if let Some(probe) = probe {
         source["acoustics"] = probe.finish(request);
     }

@@ -95,6 +95,11 @@ pub(super) struct Take {
     lenses: Vec<world::Lens>,
     events: Vec<Event>,
     tension: Vec<f64>,
+    /// Zones tied to an entity, and where they stand at each tick.
+    zones: Vec<world::audio::Zone>,
+    rooms: Vec<Vec<world::audio::RoomPose>>,
+    /// How often their frame had shifted by each tick.
+    shifts: Vec<u32>,
     weather: Vec<Option<world::climate::Weather>>,
 }
 impl Take {
@@ -220,6 +225,9 @@ impl Take {
         let mut events = Vec::new();
         let mut tension = Vec::new();
         let mut weather = Vec::new();
+        let mut tracker = occlusion::rooms(p, &seq.audio)?;
+        let mut rooms = Vec::new();
+        let mut shifts: Vec<u32> = Vec::new();
         for tick in 0..=ticks {
             let previous = run.events.len();
             if tick != 0 {
@@ -234,6 +242,10 @@ impl Take {
             if let Some(game) = &s.play {
                 lenses.push(game.camera.clone());
                 weather.push(game.weather.clone());
+                if let Some(tracker) = &mut tracker {
+                    rooms.push(tracker.tick(game, tick));
+                    shifts.push(shifts.last().map_or(0, |n| n + u32::from(tracker.shifted)));
+                }
                 tension.push(game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.));
             } else {
                 tension.push(0.);
@@ -273,6 +285,9 @@ impl Take {
             lenses,
             events,
             tension,
+            zones: tracker.map(|t| t.zones).unwrap_or_default(),
+            rooms,
+            shifts,
             weather,
             poses,
         })
@@ -923,6 +938,7 @@ impl Director<'_> {
         } else {
             stop
         };
+        let (mut shifts, mut ticks) = (Vec::new(), Vec::new());
         for frame in 0..context_end {
             let views = self.seq.views(frame);
             let &(s, _) = views
@@ -948,6 +964,19 @@ impl Director<'_> {
                 // the image does. Do not apply the roll a second time.
                 listener["up"] = json!(axes.up.to_array());
                 listener["roll"] = json!(0.);
+            }
+            // The rooms jump to another frame with a listener key, which cuts.
+            if let Some(&now) = self.take.shifts.get(c.tick as usize) {
+                if shifts.last().is_some_and(|last| *last != now) {
+                    listener["cut"] = json!(true);
+                }
+                shifts.push(now);
+                ticks.push(c.tick);
+            }
+            if let Some(poses) = self.take.rooms.get(c.tick as usize)
+                && let Some((zone, send)) = world::audio::room_send(&self.take.zones, poses, c.eye.as_vec3().to_array())
+            {
+                listener["room"] = json!({"zone":zone,"send":send});
             }
             listeners.push(listener);
         }
@@ -1021,6 +1050,9 @@ impl Director<'_> {
         if let Some((rows, report)) = acoustics {
             mix["acoustics"] = json!(rows);
             mix["occlusion"] = report;
+        }
+        if !self.take.rooms.is_empty() {
+            mix["rooms"] = json!(occlusion::room_rows(self, &windows, &ticks));
         }
         Ok(mix)
     }

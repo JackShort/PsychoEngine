@@ -112,6 +112,10 @@ pub struct Request {
     /// Measured obstruction per voice, from `Probe` or written by hand.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub acoustics: Vec<Acoustic>,
+    /// Where the zones tied to an entity stand, from `RoomTracker` or written
+    /// by hand. Each report holds until the next.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<RoomKey>,
 }
 impl Default for Request {
     fn default() -> Self {
@@ -125,6 +129,7 @@ impl Default for Request {
             stream_history: Vec::new(),
             stem: None,
             acoustics: vec![],
+            rooms: vec![],
         }
     }
 }
@@ -277,6 +282,8 @@ impl Trigger {
             diffraction: None,
             elapsed: None,
             voice: None,
+            rooms: None,
+            cut: false,
         }))
     }
 }
@@ -358,7 +365,8 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     bank.require_zone_irs()?;
     let keys = Key::keys(&request.listeners, &bank.routing.zones)?;
     let mut room = (!bank.routing.zones.is_empty()).then(|| zone::Return::new(&bank.routing.zones));
-    let scene = Scene::new(&bank.routing);
+    let mut scene = Scene::new(&bank.routing);
+    let mut track = follow::Track::new(&bank.routing.zones, &request.rooms)?;
     let mut rooms = scene.as_ref().and_then(Rooms::new);
     if scene.is_none() && !request.acoustics.is_empty() {
         return Err("mix.acoustics requires graphMix.spatial".into());
@@ -431,7 +439,10 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
         active.retain(|&j| jobs[j].voice.end > now);
         while next < jobs.len() && jobs[next].voice.start <= now {
             if jobs[next].voice.end > now {
-                active.push(next)
+                active.push(next);
+                if let (Some(_), Some(scene), Some(r)) = (&track, &scene, &mut jobs[next].spatial) {
+                    r.enter(scene)
+                }
             }
             next += 1;
         }
@@ -467,11 +478,29 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             // Voices of the 3D renderer bring their own room. They join the
             // buses after the listener's send so they are not sent twice.
             let mut placed = [Vec2::ZERO; 5];
+            if let Some(track) = &mut track
+                && track.advance(&bank.routing.zones, now, |at| Key::ahead(&keys, now, at).eye)
+                && let Some(scene) = &mut scene
+            {
+                *scene = scene.with(&track.places);
+                if let Some(rooms) = &mut rooms {
+                    rooms.enter(scene)
+                }
+                if let Some(stream) = &mut dsp {
+                    stream.enter(scene)
+                }
+                for &j in &active {
+                    if let Some(r) = &mut jobs[j].spatial {
+                        r.enter(scene)
+                    }
+                }
+            }
             if let Some(rooms) = &mut rooms
                 && (i == 0 || i % BLOCK == 0)
             {
                 let next = u64::from((i / BLOCK + 1) * BLOCK);
-                rooms.retarget(&Key::at(&keys, next), (next - now) as u32);
+                let head = if track.is_some() { Key::ahead(&keys, now, next) } else { Key::at(&keys, next) };
+                rooms.retarget(&head, (next - now) as u32);
             }
             let mut buses = if let Some(stream) = &mut dsp {
                 if now == left.sample {
@@ -503,11 +532,15 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
                     for z in 0..bank.routing.zones.len() {
                         zone_sends[z] = lerp(left.zone_sends[z], right.zone_sends[z], a);
                     }
+                    let mut send = lerp(left.send, right.send, a);
+                    if let Some(track) = &track {
+                        track.join(&bank.routing.zones, &mut zone_sends, &mut send)
+                    }
                     room.process(
                         i,
                         request.offset,
                         &mut buses,
-                        lerp(left.send, right.send, a),
+                        send,
                         &zone_sends[..bank.routing.zones.len()],
                     );
                 }

@@ -128,6 +128,13 @@ impl Key {
         let t = (sample - left.sample) as f32 / (right.sample - left.sample) as f32;
         left.head(drift).lerp(&right.head(drift), t)
     }
+    /// The listener at `sample` as rooms that stand still from `now` meet it: a
+    /// cut on the way there may lead to another frame, so it waits just before.
+    pub fn ahead(keys: &[Self], now: u64, sample: u64) -> Head {
+        let next = keys.partition_point(|k| k.sample <= now);
+        let cut = keys[next..].iter().take_while(|k| k.sample <= sample).find(|k| k.cut);
+        Self::at(keys, cut.map_or(sample, |k| k.sample - 1))
+    }
     /// The greatest listener speed anywhere on the path.
     pub fn speed(keys: &[Self]) -> f32 {
         let moving = keys.windows(2).map(|w| w[0].drift(&w[1]).length());

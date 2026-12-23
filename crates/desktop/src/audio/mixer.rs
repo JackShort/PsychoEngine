@@ -1156,6 +1156,9 @@ impl Mixer {
         let tick = tick as i64;
         if let Some(g) = &mut self.graphs {
             g.batch(events, tick, now, self.live);
+            if self.running && self.prefs.sound() {
+                g.place(e, acoustics, None);
+            }
         } else if !events.is_empty() {
             let mut first = tick;
             for ev in events {
@@ -1559,6 +1562,7 @@ impl Mixer {
             self.tension = tension;
         }
         if let Some(g) = &mut self.graphs {
+            g.place(&mut e, acoustics, Some(sample));
             g.listener_offline(&mut e, self.camera.as_ref(), sample);
         }
         let placed: Vec<u64> = self

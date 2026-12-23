@@ -28,6 +28,9 @@ mod transport;
 pub use transport::{Cursor, FRACTIONS, SoundSpan, Sources, Status, Transport, sound_spans};
 mod zone;
 pub use zone::{Reverb, Zone, zone_impulse};
+mod follow;
+pub use follow::{RoomKey, RoomPose, RoomTracker, room_send};
+use follow::Places;
 mod acoustics;
 pub use acoustics::{
     Acoustic, Diffraction, DiffractionPath, Distance, Emitter, Material, Model, Obstruction,
@@ -85,6 +88,26 @@ pub fn runtime_config(play: &crate::Play) -> Result<Value> {
 
 pub fn validate_play(play: &crate::Play) -> Result<()> {
     validate(&runtime_config(play)?)
+}
+
+/// Only an actor has a pose to follow. An entity that isn't in the scene may
+/// still arrive with a cell, a level or a script.
+pub(crate) fn validate_rooms(p: &crate::Project) -> Result<()> {
+    let zones = p.game.play.as_ref().and_then(|play| play.audio["graphMix"]["zones"].as_array());
+    let tied = zones.into_iter().flatten().filter(|z| z["entity"].is_string()).collect::<Vec<_>>();
+    if tied.is_empty() {
+        return Ok(());
+    }
+    let actors = crate::arcade::scene_graph_actor_ids(p);
+    for z in tied {
+        if let Some(id) = z["entity"].as_str()
+            && p.scene.entities.iter().any(|e| e.id == id)
+            && !actors.contains(id)
+        {
+            return Err(format!("audio zone {} follows {id}, which has no Driver, Body or behavior and so no pose in the game. Give it an empty Driver", z["id"]));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

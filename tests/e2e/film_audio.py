@@ -1,4 +1,5 @@
-"""Move a continuous emitter across the listener in both preview workers' sound mixes."""
+"""Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
+away from it."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -61,6 +62,48 @@ def check(client, folder):
         print(backend, "source crossed the listener and stopped", before, after, stopped)
 
 
+ROOM = """
+return {step(f){
+  // The room stands around the listener, then 90 m away.
+  const out={actors:{hut:{translation:[f.tick<50?0:90,0,0]}},camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
+  if(f.tick===20||f.tick===62)out.sounds=[{cue:'clap'}]
+  return out
+}}
+"""
+
+
+def room(client, folder):
+    client.session = None
+    client("project.create", path=str(folder / "room"), template="blank", requestKey="create-room")
+    opened = client("session.open", project=str(folder / "room"), requestKey="open-room")
+    client.session = opened["session"]
+    clap = dict(duration=.05, gain=.9, nodes=[dict(id="n", type="noise", seed=8)])
+    zone = dict(id="hut", entity="hut", center=[0, 1, 0], halfExtents=[3, 2, 3], send=1, room=.8)
+    play = dict(state={}, controls=dict(move=False, look=False),
+                audio=dict(reverb=0, graphs=dict(clap=clap), graphMix=dict(zones=[zone])))
+    ops = [dict(op="create", id="hut", components=dict(Transform=dict(translation=[0, 0, 0]), Driver={})),
+           dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=ROOM)]
+    revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey="room")["revision"]
+    job = await_build(client, client("build.create", revision=revision, requestKey="build-room"))
+    assert job["state"] == "succeeded", job
+    run = client("run.start", revision=revision, requestKey="start-room")["run"]
+    client("run.step", run=run, expectedTick=0, ticks=110, requestKey="step-room")
+    recording = client("run.recording", run=run)["recording"]
+    tails = {}
+    for backend in "native", "browser":
+        capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
+                         profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=50,
+                         fps=30, audio=True, backend=backend, requestKey="room-"+backend)
+        with wave.open(capture["audioPath"]) as track:
+            def energy(tick):
+                track.setpos(tick * 800)
+                return sum(x[0]**2 for x in struct.iter_unpack("<h", track.readframes(12 * 800)))
+            tails[backend] = inside, away = energy(28), energy(70)
+        assert inside > 1e6 and away * 1000 < inside, (backend, inside, away)
+        print(backend, "tail inside the room and after it moved", inside, away)
+    assert abs(tails["native"][0] / tails["browser"][0] - 1) < .05, tails
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
@@ -69,7 +112,11 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            check(client, folder)
+            for test in check, room:
+                try:
+                    test(client, folder)
+                finally:
+                    if client.session:
+                        client("session.close", requestKey="close-"+test.__name__)
         finally:
-            if client.session:
-                client("session.close", requestKey="close")
+            client.session = None

@@ -22,6 +22,10 @@ pub(super) const WALL_HZ: f32 = 700.;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Zone {
     pub id: String,
+    /// Tie the zone to an actor. `center` and the box are then in the actor's
+    /// own space, and the zone is there only while the actor is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
     pub center: [f32; 3],
     pub half_extents: [f32; 3],
     #[serde(default = "fade")]
@@ -50,12 +54,13 @@ pub struct Zone {
 impl Zone {
     pub(super) fn validate(zones: &[Self]) -> Result<()> {
         if zones.len() > MAX_ZONES {
-            return Err("at most 16 audio zones".into());
+            return Err(format!("at most {MAX_ZONES} audio zones, counting those tied to an entity that is away"));
         }
         let mut ids = BTreeSet::new();
         for z in zones {
             if !valid_id(&z.id)
                 || !ids.insert(&z.id)
+                || z.entity.as_ref().is_some_and(|id| !valid_id(id))
                 || !z.center.iter().all(|x| x.abs() <= 100_000.)
                 || !z.half_extents.iter().all(|x| (0.1..=10000.).contains(x))
                 || !(0.0..=1000.).contains(&z.fade)
@@ -66,7 +71,7 @@ impl Zone {
                 || z.wall_lowpass.is_some_and(|v| !(20.0..=20000.).contains(&v))
             {
                 return Err(format!(
-                    "invalid audio zone {} (unique id, center, positive halfExtents, fade 0–1000 metres, send, room, damping and wall 0–1, wallLowpass 20–20000 Hz)",
+                    "invalid audio zone {} (unique id, entity id, center, positive halfExtents, fade 0–1000 metres, send, room, damping and wall 0–1, wallLowpass 20–20000 Hz)",
                     z.id
                 ));
             }
@@ -97,12 +102,13 @@ impl Zone {
 
 /// Compute equal-power L2-normalized per-zone wet sends for a point, plus the
 /// strongest raw send (for legacy reports and single-room compatibility).
+/// Zones tied to an entity stay 0 here. `follow::join` adds them.
 pub(super) fn zone_sends(zones: &[Zone], at: [f32; 3]) -> ([f32; MAX_ZONES], f32) {
     let mut out = [0.0f32; MAX_ZONES];
     let mut norm_sq = 0.0f32;
     let mut max_raw = 0.0f32;
     for (i, z) in zones.iter().enumerate() {
-        if z.send > 0.0 {
+        if z.send > 0.0 && z.entity.is_none() {
             let raw = z.amount(at);
             max_raw = max_raw.max(raw);
             let u = raw / z.send;

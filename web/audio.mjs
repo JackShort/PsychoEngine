@@ -1042,6 +1042,7 @@ export class Mixer {
     const now=this.ctx?.currentTime||0
     const measured=new Map(Array.isArray(acoustics)?acoustics.map(r=>[r.voice,r.obstruction]):[])
     this.graphs?.batch(events,tick,now)
+    this.graphs?.place(acoustics)
     if(!this.graphs&&events.length&&Number.isSafeInteger(tick)){
       let first=tick
       for(const e of events)if(e.tick>=tick-12&&e.tick<first)first=e.tick
@@ -1090,8 +1091,11 @@ export class Mixer {
     this.acoustics(acoustics)
   }
   // The linked sound config for a SoundProbe beside the game, once the
-  // graphs are ready, when the bank places sounds in 3D.
-  get occlusion(){return this.graphs?.stream?.wide?this.graphs.stream.config:null}
+  // graphs are ready, when the bank places sounds in 3D or ties a zone to an entity.
+  get occlusion(){
+    const g=this.graphs
+    return g&&(g.stream?.wide||g.policy.zones?.some(z=>z.entity))?g.linked:null
+  }
   // What that probe measured since the last update.
   acoustics(rows){
     if(Array.isArray(rows)&&rows.length){

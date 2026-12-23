@@ -253,7 +253,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   const targetEndTick=tick+Math.ceil(samples/800)
   const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
   await replayTo(recording,baseTick)
-  const [{soundtrack},{audioConfig}]=await Promise.all([
+  const [{soundtrack},{audioConfig,Mixer}]=await Promise.all([
     import('./'+app+'/mix.mjs'),
     import('./'+app+'/audio.mjs')
   ])
@@ -270,6 +270,15 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     }
     return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0}
   }
+  // Zones tied to an entity stand where the game has it, tick by tick.
+  let tracker
+  if(baseAudio.graphMix?.zones?.some(z=>z.entity)){
+    const m=new Mixer(baseAudio,{sound:true,volume:1},build,undefined,undefined,world.game.play?.plugins)
+    await m.graphLoad
+    if(m.errors.length)throw Error('Tied zones: '+m.errors.join(', '))
+    tracker=(await import('./'+app+'/player.js')).SoundProbe.open(m.occlusion)
+  }
+  const rooms=[]
   const listeners=[]
   const events=[]
   const seenCooldown=new Map()
@@ -327,10 +336,13 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       const hud=JSON.parse(g.hud())
       if(typeof hud?.tension==='number')tension=Math.max(0,Math.min(1,hud.tension))
     }catch{}
+    const sample=(t-baseTick)*800
+    const place=tracker&&JSON.parse(tracker.measure(g,...lens.eye,'[]',t)).find(r=>r.rooms)
+    if(place)rooms.push({sample,rooms:place.rooms})
     listeners.push({
-      sample:(t-baseTick)*800,
+      sample,
       eye:lens.eye,target:lens.target,roll:lens.roll,
-      cut:t===baseTick,tension
+      cut:t===baseTick||!!place?.cut,tension,...(place?.room&&{room:place.room})
     })
     const batch=JSON.parse(g.events(eventCursor))
     eventCursor+=batch.length
@@ -371,6 +383,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       events.push(clean)
     }
   }
+  tracker?.free()
   for(const inst of cursors.keys())flushCursor(inst,totalSamples)
   events.sort((a,b)=>a.sample-b.sample)
   const send=async interleaved=>{
@@ -383,7 +396,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     if(!res.ok)throw Error('Failed to write preview audio chunk')
   }
   const report=await soundtrack(
-    {samples,offset,events,listeners,audio:{}},
+    {samples,offset,events,listeners,audio:{},rooms},
     baseAudio,build,send,world.game.play?.plugins,
     (done,total)=>previewStep('audio',done,total)
   )

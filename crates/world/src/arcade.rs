@@ -1095,6 +1095,12 @@ impl Arcade{
         }
         Ok(())
     }
+    /// Where an actor is while it is resident, shown and its body enabled.
+    pub(crate) fn standing(&self,id:&str)->Option<([f32;3],[f32;4])>{
+        let pose=self.poses.get(id).filter(|p|p.visible)?;
+        let here=self.physics.pose(id).is_none_or(|b|b.enabled)&&self.sdk.as_ref().is_none_or(|s|s.members.contains_key(id));
+        here.then_some((pose.translation,pose.rotation))
+    }
     /// Bend volumes follow their actors' final poses and ease one tick.
     pub(crate) fn advance_bends(&mut self){
         let (poses,physics)=(&self.poses,&self.physics);

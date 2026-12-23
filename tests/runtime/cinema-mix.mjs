@@ -19,7 +19,7 @@ function find(keys,sample){
 }
 
 // `progress(done,total)` hears how far the render has got, twice a second.
-export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics},base,build,send,plugins,progress){
+export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics,rooms},base,build,send,plugins,progress){
   if(!Number.isSafeInteger(samples)||!Number.isSafeInteger(offset)||offset<0||samples<1||
      offset+samples>rate*600||!listeners?.length)throw Error('invalid PCM range or listener')
   const options={...base,...audio,cues:{...base?.cues,...audio?.cues}}
@@ -54,6 +54,12 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
       set(m.placed[name],gain)
     }
     for(const bed of m.beds)set(bed.v.out,bed.level*(1+bed.rise*(key.tension||0)))
+  }
+  // Where the zones tied to an entity stand. The listener's own send into
+  // them came with its keys.
+  if(m.graphs?.stream?.wide)for(const row of rooms||[]){
+    if(!Number.isSafeInteger(row.sample)||row.sample<0)throw Error('invalid rooms row')
+    if(row.sample<offset+samples)m.graphs.stream.queue({sample:row.sample+guard,rooms:row.rooms})
   }
   let beats=0
   if(m.score){

@@ -255,6 +255,9 @@ impl Bank {
             .and_then(|b| self.plans.get(&b.graph))
             .is_some_and(|p| p.spec.continuous)
     }
+    pub fn zones(&self) -> &[Zone] {
+        &self.routing.zones
+    }
     pub fn has_streams(&self) -> bool {
         self.plans.values().any(|p| p.spec.continuous)
     }

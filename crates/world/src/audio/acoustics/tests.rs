@@ -1174,3 +1174,165 @@ fn live_probe_operates_past_u32_sample_clock_boundary() {
     let _ = probe.drain(after_release);
     assert_eq!(probe.following(), 0);
 }
+
+/// A clinic whose zone and door are given in the space of its entity, and a
+/// fixed station 200 m away.
+fn clinic(tied: bool, spatial: bool) -> Value {
+    let mut zone = json!({"id":"clinic","entity":"clinic-7","center":[0,1.5,0],"halfExtents":[4,1.5,3],"fade":1,"send":0.4,"room":0.7,"damping":0.3,"wall":0.2});
+    if !tied {
+        zone.as_object_mut().unwrap().remove("entity");
+    }
+    let mut mix = json!({"zones":[zone,
+        {"id":"station","center":[-200,1.5,0],"halfExtents":[4,1.5,3],"fade":1,"send":0.4}]});
+    if spatial {
+        mix["spatial"] = json!({"distance":{"model":"inverse","min":1,"max":300,"rolloff":1},"occlusion":{"enabled":false},
+            "portals":[{"id":"door","zones":["clinic"],"center":[4,1.5,0],"halfExtents":[0.3,1.5,0.6]}]});
+    }
+    json!({"graphs":{"clap":{"duration":0.05,"gain":0.9,"nodes":[{"id":"n","type":"noise","seed":8}]}},"graphMix":mix})
+}
+/// Root mean square of both channels over a range of ticks.
+fn heard(mix: &Mix, from: usize, to: usize) -> f32 {
+    let part = &mix.frames[from * TICK as usize..to * TICK as usize];
+    (part.iter().map(|v| v.length_squared()).sum::<f32>() / part.len() as f32).sqrt()
+}
+fn play(audio: &Value, request: Value) -> Mix {
+    render(&mut Bank::compile(audio).unwrap(), &serde_json::from_value(request).unwrap()).unwrap()
+}
+const TURN: [f32; 4] = [0., 0.38268343, 0., 0.9238795];
+/// A point of the clinic's own space, in a world where it stands turned.
+fn site(p: [f32; 3], at: [f32; 3]) -> [f32; 3] {
+    (Vec3::from(at) + glam::Quat::from_array(TURN).normalize() * Vec3::from(p)).to_array()
+}
+
+#[test]
+fn a_tied_zone_is_the_fixed_zone_wherever_its_entity_stands() {
+    let (inside, door, outside) = ([1., 1.6, 1.], [4.3, 1.6, 0.], [9., 1.6, 0.]);
+    for spatial in [false, true] {
+        for (source, ear) in [(inside, inside), (inside, door), (inside, outside), (outside, inside), (outside, outside), (door, door)] {
+            let source = [source[0] - 0.5, source[1], source[2] - 1.];
+            let take = |tied: bool, at: Option<[f32; 3]>| {
+                let put = |p| at.map_or(p, |at| site(p, at));
+                let mut request = json!({"samples":48000,"loops":false,"events":[{"cue":"clap","tick":3}],
+                    "listeners":[{"eye":put(ear),"target":put([ear[0], ear[1], ear[2] - 5.])}]});
+                if spatial {
+                    request["events"][0]["at"] = json!(put(source));
+                }
+                if tied {
+                    let pose = at.map_or(json!({"zone":"clinic","at":[0,0,0]}), |at| json!({"zone":"clinic","at":at,"rotation":TURN}));
+                    request["rooms"] = json!([{"tick":0,"rooms":[pose]}]);
+                }
+                play(&clinic(tied, spatial), request)
+            };
+            let fixed = take(false, None);
+            for at in [None, Some([731., 12., -903.])] {
+                let moved = take(true, at);
+                let apart = fixed.frames.iter().zip(&moved.frames).map(|(a, b)| (*a - *b).length()).fold(0., f32::max);
+                // Coordinates near 1000 m hold a tenth of a millimetre.
+                assert!(apart < 2e-3, "{spatial} {source:?} {ear:?} {at:?}: {apart}");
+                let (a, b) = (heard(&fixed, 12, 40), heard(&moved, 12, 40));
+                assert!((a - b).abs() <= 1e-3 * a.max(1e-6), "{spatial} {source:?} {ear:?} {at:?}: tail {a} {b}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_room_that_is_away_leaves_the_fixed_zones_and_every_dry_sound_alone() {
+    for spatial in [false, true] {
+        for eye in [[-200., 1.6, 0.], [1., 1.6, 1.]] {
+            let request = json!({"samples":48000,"loops":false,"listeners":[{"eye":eye,"target":[eye[0],1.6,-9]},
+                {"tick":40,"eye":[eye[0]+6.,1.6,0],"target":[eye[0],1.6,-9]}],
+                "events":[{"cue":"clap","tick":2,"at":[eye[0]+1.,1.6,-2]},{"cue":"clap","tick":20}]});
+            let with = play(&clinic(true, spatial), request.clone());
+            let mut alone = clinic(true, spatial);
+            alone["graphMix"]["zones"].as_array_mut().unwrap().remove(0);
+            if spatial {
+                alone["graphMix"]["spatial"].as_object_mut().unwrap().remove("portals");
+            }
+            assert_eq!(with.report.digest, play(&alone, request).report.digest, "{spatial} {eye:?}");
+        }
+    }
+}
+
+#[test]
+fn a_tail_outlives_its_room_and_a_frame_shift() {
+    let inside = [1., 1.6, 1.];
+    for (spatial, ear) in [(false, inside), (true, inside), (true, [7., 1.6, 0.])] {
+        // `gone` is the tick the room starts to leave in, over the 15 ticks a tracker takes.
+        let take = |gone: Option<u32>, shift: bool, claps: Value| {
+            let mut rooms = vec![json!({"tick":0,"rooms":[{"zone":"clinic","at":[0,0,0]}]})];
+            let mut listeners = vec![json!({"eye":ear,"target":[ear[0],1.6,-9]})];
+            for n in 0..if gone.is_some() { 15 } else { 0 } {
+                let level = 1. - (n + 1) as f32 / 15.;
+                let left = if level > 1e-4 { json!([{"zone":"clinic","at":[0,0,0],"level":level}]) } else { json!([]) };
+                rooms.push(json!({"tick":gone.unwrap() + n,"rooms":left}));
+            }
+            if shift {
+                rooms.push(json!({"tick":8,"rooms":[{"zone":"clinic","at":[-512,0,512]}]}));
+                listeners.push(json!({"tick":8,"cut":true,"eye":[ear[0]-512.,1.6,ear[2]+512.],"target":[ear[0]-512.,1.6,503]}));
+            }
+            play(&clinic(true, spatial), json!({"samples":96000,"loops":false,"events":claps,"rooms":rooms,"listeners":listeners}))
+        };
+        let clap = |tick: u32| if spatial { json!({"cue":"clap","tick":tick,"at":[0.5,1.6,0]}) } else { json!({"cue":"clap","tick":tick}) };
+        let stays = take(None, false, json!([clap(1)]));
+        let tail = heard(&stays, 24, 60);
+        assert!(tail > 1e-4 && heard(&stays, 24, 30) > heard(&stays, 60, 66), "{spatial} {ear:?}: {tail}");
+        // Unloaded, or moved to another frame, while only the tail sounds.
+        let leaves = take(Some(8), false, json!([clap(1)]));
+        assert!((heard(&leaves, 24, 60) / tail - 1.).abs() < 0.01, "{spatial} {ear:?}: {} {tail}", heard(&leaves, 24, 60));
+        let shifted = take(None, true, json!([clap(1)]));
+        assert!((heard(&shifted, 24, 60) / tail - 1.).abs() < 0.01, "{spatial} {ear:?}: {} {tail}", heard(&shifted, 24, 60));
+        // Tick 8 lies within a control block. The mix doesn't notice it.
+        let apart = stays.frames.iter().zip(&shifted.frames).map(|(a, b)| (*a - *b).length()).fold(0., f32::max);
+        assert!(apart < tail * 0.02, "{spatial} {ear:?}: {apart} {tail}");
+        // No step at the moment of either.
+        let step = |m: &Mix| m.frames[7 * 800..].windows(2).map(|w| (w[1] - w[0]).length()).fold(0., f32::max);
+        assert!(step(&leaves) <= step(&stays) * 1.05 && step(&shifted) <= step(&stays) * 1.05, "{} {} {}", step(&leaves), step(&shifted), step(&stays));
+        // A clap after the room has gone has no tail. One on the way out has part of it.
+        let late = take(Some(8), false, json!([clap(40)]));
+        assert!(heard(&late, 63, 99) < tail * 1e-3, "{spatial} {ear:?}: {}", heard(&late, 63, 99));
+        let half = take(Some(8), false, json!([clap(15)]));
+        let whole = take(None, false, json!([clap(15)]));
+        let part = heard(&half, 38, 74) / heard(&whole, 38, 74);
+        assert!((0.2..0.8).contains(&part), "{spatial} {ear:?}: {part}");
+    }
+}
+
+#[test]
+fn a_live_listener_jumps_with_the_rooms_when_the_frame_shifts() {
+    let mut bank = Bank::compile(&clinic(true, true)).unwrap();
+    bank.clip("clap").unwrap();
+    // `rooms` comes before or after the listener of its sample.
+    let play = |shift: Option<usize>, cut: bool, first: bool| {
+        let mut live = Stream::new(&bank);
+        let mut out = vec![];
+        for tick in 0..60usize {
+            let sample = tick * TICK as usize;
+            let by = if shift.is_some_and(|t| tick >= t) { [-512., 0., 256.] } else { [0.; 3] };
+            let put = |p: [f32; 3]| (Vec3::from(p) + Vec3::from(by)).to_array();
+            let mut rows = vec![json!({"sample":sample,"listener":{"eye":put([1.,1.6,1.]),"target":put([1.,1.6,-9.])}})];
+            if tick == 0 || shift == Some(tick) {
+                let row = json!({"sample":sample,"cut":cut && tick > 0,"rooms":[{"zone":"clinic","at":by}]});
+                rows.insert(usize::from(!first), row)
+            }
+            if tick == 1 {
+                rows.push(json!({"sample":sample,"cue":"clap","at":[0.5,1.6,0]}))
+            }
+            live.schedule(&serde_json::from_value::<Vec<StreamEvent>>(json!(rows)).unwrap()).unwrap();
+            out.extend(live.render(TICK as usize, false).unwrap())
+        }
+        out
+    };
+    let level = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
+    let still = play(None, false, true);
+    let part = 2 * TICK as usize * 12..2 * TICK as usize * 14;
+    assert!(level(&still[part.clone()]) > 1e-4);
+    let apart = |other: Vec<f32>| {
+        let d: Vec<f32> = still.iter().zip(&other).map(|(a, b)| a - b).collect();
+        level(&d[part.clone()]) / level(&still[part.clone()])
+    };
+    for first in [true, false] {
+        let (jumps, glides) = (apart(play(Some(12), true, first)), apart(play(Some(12), false, first)));
+        assert!(jumps < 0.1 && glides > 0.3, "{first}: {jumps} {glides}");
+    }
+}

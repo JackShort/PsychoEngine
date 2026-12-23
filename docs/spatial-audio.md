@@ -156,7 +156,7 @@ A zone can describe its own room and its walls.
 | `wall` | 1 | Transmission of the zone's boundary where no portal opens, 0–1. Use it for a room with no colliders. Leave it at 1 when physics occlusion already measures the walls. |
 | `wallLowpass` | 700 | Corner the boundary leaves, in Hz. |
 
-A portal is an axis-aligned opening: `{id, zones, center, halfExtents, gain}`. `zones` names the two zones it joins, or one zone that it opens to the outside. `gain` (0–1, default 1) is how open it is.
+A portal is an axis-aligned opening: `{id, zones, center, halfExtents, gain}`. `zones` names the two zones it joins, or one zone that it opens to the outside. `gain` (0–1, default 1) is how open it is. When one of its zones is [tied to an entity](audio.md#rooms-that-follow-an-entity), the opening is given in that entity's space too, and moves, comes and goes with the room. With two tied zones it follows the first.
 
 With `spatial`, a positional source excites every zone whose box or `fade` region contains it, using equal-power L2-normalized weights times each zone's `send` times the source's `reverb`. Crossing between zones smoothly crossfades wet sends across the boundary without resetting or cutting off the outgoing zone's reverb tail. Each zone has its own algorithmic or partitioned convolution reverb. The listener hears it in two ways:
 

@@ -565,6 +565,12 @@ impl Probe {
             peak: 0,
         }))
     }
+    /// Where the zones tied to an entity stand from the next `tick` on.
+    pub fn rooms(&mut self, rooms: &[RoomPose]) {
+        let mut places = self.scene.places.clone();
+        places.set(&self.scene.zones, rooms, 0);
+        self.scene = self.scene.with(&places)
+    }
     /// Measure the voices sounding during the tick that starts at `sample`.
     /// New voices go first, then the ones measured longest ago.
     pub fn tick(&mut self, sample: u64, eye: [f32; 3], physics: &Physics, terrain: &Terrain) -> Result<()> {

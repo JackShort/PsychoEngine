@@ -123,6 +123,7 @@ function load(config,module,libraries,build,samples,budgets){
 // simulation worker: `SoundProbe` is the player export and `config` the
 // linked sound config of the mixer (`Mixer.occlusion`). It reads the game's
 // colliders and never changes the game, so replays and digests are unaffected.
+// It also reports where the zones tied to an entity stand.
 // A network peer runs it on the page against its predicted game.
 export class Occlusion{
   constructor(SoundProbe,config){
@@ -288,7 +289,8 @@ class Continuous{
     const at=this.offline?0:Math.round(this.m.ctx.currentTime*RATE)+this.listenerLead
     const listener={eye:camera.eye,target:camera.target,roll:camera.roll??0,cut:!!camera.cut}
     if(camera.up)listener.up=camera.up
-    this.queue({sample:Math.max(at,Math.round(time*RATE)),listener})
+    this.heard=Math.max(at,Math.round(time*RATE))
+    this.queue({sample:this.heard,listener})
   }
   submit(cue,e,time,elapsed){
     const {gain,pitch,priority,bus,at,range,instance,parameter,value,stop,velocity,spatial,move,voice}=e
@@ -356,6 +358,7 @@ class Sources{
     this.clips=new Map(bank.sources.map(v=>[v.id,v]))
     this.milliseconds=milliseconds
     this.impulse=bank.impulse
+    this.linked=bank.linked
     this.scheduled=0
     this.dropped=0
     this.rebases=0
@@ -392,9 +395,12 @@ class Sources{
   listener(camera,time){
     this.stream?.listener(camera,time)
     if(!this.roomSend)return
-    let send=0,id=null
+    // Zones tied to an entity are measured beside the game, or by the film clock.
+    const room=this.offline?camera?.room:this.room
+    let send=room?.send??0,id=room?.zone??null
     if(camera?.eye?.length===3){
       for(const z of this.policy.zones){
+        if(z.entity)continue
         const d=Math.hypot(...z.center.map((x,i)=>Math.max(0,Math.abs(x-camera.eye[i])-z.halfExtents[i])))
         const level=d===0?z.send:d>=z.fade?0:z.send*(1-d/z.fade)
         if(level>send){id=z.id;send=level}
@@ -556,6 +562,16 @@ class Sources{
     if(this.recent.length>=32)this.recent.shift()
     this.recent.push(row)
   }
+  // Where a SoundProbe found the zones tied to an entity, `{rooms, room}`.
+  // The stream hears it with the listener of the same tick, so a frame shift
+  // moves both at once. The page's own send follows with the next listener.
+  place(rows){
+    const row=Array.isArray(rows)?rows.find(r=>r.rooms):null
+    if(!row||this.offline)return
+    this.room=row.room
+    this.rooms=row.rooms
+    if(this.m.ctx&&this.m.running&&this.stream?.wide)this.stream.queue({sample:this.stream.heard??0,rooms:row.rooms,cut:row.cut})
+  }
   // Rows a SoundProbe measured beside the game: {voice, obstruction}. A
   // voice that has not started yet takes them as it starts. The first row
   // comes with the start itself, as `event.obstruction` in `play`, so a
@@ -578,6 +594,7 @@ class Sources{
     const since=(from,offset=0)=>Math.max(0,(tick-from)*perTick-offset)
     this.stream.reset()
     this.starts.clear()
+    if(this.stream.wide&&this.rooms)this.stream.queue({sample:Math.round(now*RATE)+this.stream.listenerLead,rooms:this.rooms})
     for(const [parameter,p] of parameters)if(p.tick<=tick)this.play(null,{parameter,value:p.value,...clock},now,since(p.tick))
     for(const [instance,s] of sounds){
       if(s.tick>tick)continue

@@ -57,6 +57,12 @@ pub struct StreamEvent {
     /// a host that joins late. A start still fades in from `sample`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed: Option<u64>,
+    /// Where the zones tied to an entity stand from `sample` on, all of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<Vec<RoomPose>>,
+    /// With `rooms`: they and the listener are in another frame from here on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +126,7 @@ enum Command {
     Listener(Key),
     Move(String, Option<Vec3>, Vec3),
     Obstruct(Target, [f32; 4], Option<DiffractionPath>),
+    Rooms(Vec<RoomPose>, bool),
 }
 /// The listener of the 3D renderer, gliding from one report to the next.
 #[derive(Clone, Copy)]
@@ -186,6 +193,8 @@ pub struct Stream {
     rooms: Option<Rooms>,
     head: Glide,
     heard: Option<u64>,
+    /// When the frame last shifted.
+    shifted: Option<u64>,
     starts: u64,
     stops: u64,
     edits: u64,
@@ -236,6 +245,7 @@ impl Stream {
             scene,
             head: Glide { from: listener.still(), to: listener.still(), turn: 0, span: 0 },
             heard: None,
+            shifted: None,
             starts: 0,
             stops: 0,
             edits: 0,
@@ -275,6 +285,18 @@ impl Stream {
         let other = e.cue.is_some() || e.stop.is_some() || e.parameter.is_some() || e.value.is_some();
         if e.elapsed.is_some() && e.cue.is_none() && e.parameter.is_none() {
             return Err("elapsed takes a continuous cue or a parameter".into());
+        }
+        if let Some(rooms) = &e.rooms {
+            if attrs || other || e.moved.is_some() || e.voice.is_some() || e.obstruction.is_some() || e.listener.is_some() {
+                return Err("rooms come in a command of their own".into());
+            }
+            if let Some(scene) = &self.scene {
+                Places::check(&scene.zones, rooms)?
+            }
+            return Ok(Command::Rooms(rooms.clone(), e.cut));
+        }
+        if e.cut {
+            return Err("cut comes with rooms".into());
         }
         if let Some(id) = &e.moved {
             let plain = e.gain.is_none() && e.pitch.is_none() && e.bus.is_none() && e.priority.is_none();
@@ -586,7 +608,8 @@ impl Stream {
     }
     /// `next` is the following key when the whole path is known, as in an
     /// offline mix. A live listener glides to each report as it arrives.
-    pub(super) fn listener(&mut self, key: Key, next: Option<&Key>) {
+    pub(super) fn listener(&mut self, mut key: Key, next: Option<&Key>) {
+        key.cut |= self.shifted == Some(self.cursor);
         if self.scene.is_some() {
             let now = self.cursor;
             self.head = match next {
@@ -625,11 +648,33 @@ impl Stream {
         }
         self.listener = key;
     }
+    /// The rooms stand elsewhere from now on. The caller tells its `Rooms`.
+    pub(super) fn enter(&mut self, scene: &Arc<Scene>) {
+        for r in self.voices.iter_mut().filter_map(|v| v.spatial.as_mut()) {
+            r.enter(scene)
+        }
+        self.scene = Some(scene.clone());
+    }
     fn apply(&mut self) {
         while self.pending.front().is_some_and(|(s, _)| *s == self.cursor) {
             let (_, op) = self.pending.pop_front().unwrap();
             match op {
                 Command::Listener(key) => self.listener(key, None),
+                Command::Rooms(rooms, cut) => {
+                    // The listener of this sample came just before or comes next.
+                    if cut {
+                        let mut to = self.head.to;
+                        to.velocity = Vec3::ZERO;
+                        self.head = Glide { from: to, to, turn: self.cursor, span: 0 };
+                        self.shifted = Some(self.cursor)
+                    }
+                    if let Some(scene) = &self.scene {
+                        let mut places = scene.places.clone();
+                        places.set(&scene.zones, &rooms, self.cursor);
+                        let scene = scene.with(&places);
+                        self.enter(&scene)
+                    }
+                }
                 Command::Move(instance, at, velocity) => {
                     let now = self.cursor;
                     for v in &mut self.voices {
@@ -703,6 +748,13 @@ impl Stream {
         if let Some(rooms) = &mut rooms
             && self.cursor % u64::from(BLOCK) == 0
         {
+            if let Some(scene) = self.scene.clone().filter(|s| s.places.any()) {
+                let mut places = scene.places.clone();
+                if places.settle(self.cursor + u64::from(BLOCK)) {
+                    self.enter(&scene.with(&places))
+                }
+                rooms.enter(self.scene.as_ref().unwrap_or(&scene));
+            }
             rooms.retarget(&self.head.at(self.cursor + u64::from(BLOCK)), BLOCK)
         }
         let result = self.frame_into(rooms.as_mut(), &mut placed);

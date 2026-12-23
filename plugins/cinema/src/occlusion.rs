@@ -2,7 +2,7 @@
 //! and each cut is measured against its own source ticks, from the listener's
 //! eye, with the same probe as audio.render. The mixer only receives rows.
 use super::*;
-use world::audio::{Acoustic, Bank, Probe, Request, TICK, Trigger};
+use world::audio::{Acoustic, Bank, Probe, Request, RoomPose, RoomTracker, TICK, Trigger, Zone};
 
 // Fields a mix event shares with a game sound packet.
 const PACKET: [&str; 14] = ["cue", "instance", "stop", "parameter", "value", "gain", "pitch",
@@ -11,6 +11,15 @@ const PACKET: [&str; 14] = ["cue", "instance", "stop", "parameter", "value", "ga
 /// The bank of the browser's film mixer: the game's play.audio under the
 /// sequence's audio, with cues and graphs merged by name as soundtrack() does.
 pub(super) fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
+    let config = config(p, film);
+    if !config["graphMix"]["spatial"].is_object() && !config["graphs"].as_object()
+        .is_some_and(|graphs| graphs.values().any(|g| g["continuous"] == true)) {
+        return Ok(None);
+    }
+    let linked = engine::audio::linked(p, &config)?;
+    Ok(Some(Bank::compile(&linked).map_err(anyhow::Error::msg).context("film sound bank")?))
+}
+fn config(p: &Project, film: &Value) -> Value {
     let base = p.game.play.as_ref().map_or(&Value::Null, |v| &v.audio);
     let mut config = base.as_object().cloned().unwrap_or_default();
     config.extend(film.as_object().cloned().unwrap_or_default());
@@ -21,13 +30,13 @@ pub(super) fn bank(p: &Project, film: &Value) -> Result<Option<Bank>> {
             config.insert(key.into(), Value::Object(merged));
         }
     }
-    let config = Value::Object(config);
-    if !config["graphMix"]["spatial"].is_object() && !config["graphs"].as_object()
-        .is_some_and(|graphs| graphs.values().any(|g| g["continuous"] == true)) {
-        return Ok(None);
-    }
-    let linked = engine::audio::linked(p, &config)?;
-    Ok(Some(Bank::compile(&linked).map_err(anyhow::Error::msg).context("film sound bank")?))
+    Value::Object(config)
+}
+/// Follows the zones the film's mixer ties to an entity, if there are any.
+pub(super) fn rooms(p: &Project, film: &Value) -> Result<Option<RoomTracker>> {
+    let zones = config(p, film)["graphMix"]["zones"].take();
+    if zones.is_null() { return Ok(None) }
+    Ok(RoomTracker::new(&serde_json::from_value::<Vec<Zone>>(zones).context("graphMix.zones")?))
 }
 
 /// Measurements of one listener window: a run of frames heard from one shot.
@@ -40,7 +49,7 @@ struct Lane {
     end: u64,
 }
 impl Lane {
-    fn step(&mut self, bank: &Bank, voices: &[(u64, Option<String>, Trigger)], (s, eye): (u64, [f32; 3]),
+    fn step(&mut self, bank: &Bank, voices: &[(u64, Option<String>, Trigger)], (s, eye): (u64, [f32; 3]), rooms: Option<&Vec<RoomPose>>,
         scene: Option<(&world::Arcade, &world::Stage)>, rows: &mut Vec<Acoustic>) -> Result<()> {
         rows.extend(self.probe.drain(s));
         // Voices still sounding from earlier windows are followed again here,
@@ -52,11 +61,58 @@ impl Lane {
             self.probe.observe(bank, voice.as_deref(), e, *at);
             self.fed += 1;
         }
+        if let Some(rooms) = rooms {
+            self.probe.rooms(rooms)
+        }
         if let Some((play, stage)) = scene {
             self.probe.tick(s, eye, &play.physics, &stage.terrain).map_err(anyhow::Error::msg)?;
         }
         Ok(())
     }
+}
+
+/// Source tick heard at a film sample of `shot`.
+fn heard(d: &Director, shot: &Shot, s: u64) -> u32 {
+    let frame = s as f64 / (48000. * f64::from(d.seq.fps[1]) / f64::from(d.seq.fps[0]));
+    let last = d.take.hashes.len().saturating_sub(1);
+    (shot.time(d.seq, frame) + 1e-6).floor().clamp(0., last as f64) as u32
+}
+/// Reports `{sample, rooms}` of the zones tied to an entity, each time they
+/// change on the film's clock. The take holds every tick, so a shot may run at
+/// any speed or backwards. `ticks` holds the source tick of each listener key.
+/// Until the next key the rooms stay in the frame of the last.
+pub(super) fn room_rows(d: &Director, windows: &[(&Shot, u32, u32)], ticks: &[u32]) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut last: Option<Vec<RoomPose>> = None;
+    for &(shot, first, end) in windows {
+        let [mut s, b] = [first, end].map(|f| d.seq.sample(f));
+        let mut frame = first;
+        while s < b {
+            while frame + 1 < end && d.seq.sample(frame + 1) <= s {
+                frame += 1
+            }
+            let shifts = |tick: u32| d.take.shifts.get(tick as usize);
+            let mut tick = heard(d, shot, s);
+            let mut next = s + u64::from(TICK);
+            if let Some(&key) = ticks.get(frame as usize)
+                && shifts(tick) != shifts(key)
+            {
+                tick = key;
+                next = next.min(d.seq.sample(frame + 1))
+            }
+            let pace = heard(d, shot, s + u64::from(TICK)) as f32 - tick as f32;
+            let mut rooms = d.take.rooms.get(tick as usize).cloned().unwrap_or_default();
+            for r in &mut rooms {
+                r.velocity = r.velocity.map(|v| (v * pace).clamp(-1000., 1000.))
+            }
+            if last.as_ref() != Some(&rooms) {
+                out.push(json!({"sample":s,"rooms":rooms}));
+                last = Some(rooms);
+            }
+            s = next;
+        }
+    }
+    out
 }
 
 /// Name each positional sound that soundtrack() starts in the stream (its
@@ -89,7 +145,6 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
         voices.push((sample, voice, trigger));
     }
     let seq = d.seq;
-    let limit = u32::try_from(d.take.hashes.len().saturating_sub(1))?;
     let per_frame = 48000. * f64::from(seq.fps[1]) / f64::from(seq.fps[0]);
     let mut lanes = Vec::new();
     let mut skipped = BTreeSet::new();
@@ -99,7 +154,7 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
         let mut s = a;
         while s < b {
             let frame = s as f64 / per_frame;
-            let tick = (shot.time(seq, frame) + 1e-6).floor().clamp(0., f64::from(limit)) as u32;
+            let tick = heard(d, shot, s);
             // A single forward replay serves a window whose source time never
             // runs backwards. During a reverse shot a voice keeps its last row.
             if steps.last().is_some_and(|&(t, _, _)| tick < t) {
@@ -131,7 +186,7 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
                     && t == tick
                 {
                     lane.next += 1;
-                    lane.step(bank, &voices, (s, eye), scene, &mut rows)?;
+                    lane.step(bank, &voices, (s, eye), d.take.rooms.get(t as usize), scene, &mut rows)?;
                 }
             }
         }

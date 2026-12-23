@@ -169,10 +169,17 @@ pub struct Graphs {
     ids: VecDeque<String>,
     last_send: Option<f64>,
     zone: Option<String>,
+    /// The last report on the zones tied to an entity: the strongest at the
+    /// listener, and all of them for the stream.
+    tied: Value,
+    rooms: Value,
+    /// The sample of the stream's last listener.
+    heard: u64,
     /// When each stream voice starts, to time the obstruction measured for
     /// it, and whether it has a name of its own or goes by its instance.
     starts: VecDeque<(String, f64, bool)>,
-    /// The linked config when the stream places sounds in 3D.
+    /// The linked config when the stream places sounds in 3D or a zone is
+    /// tied to an entity.
     pub occlusion: Option<String>,
 }
 impl Graphs {
@@ -191,6 +198,7 @@ impl Graphs {
             stream
         });
         let room = impulse.is_some();
+        let tied = plan["graphMix"]["zones"].as_array().is_some_and(|zones| zones.iter().any(|z| !z["entity"].is_null()));
         if let Some(impulse) = impulse {
             e.set_zone(&impulse);
         }
@@ -213,8 +221,11 @@ impl Graphs {
             ids: VecDeque::new(),
             last_send: None,
             zone: None,
+            tied: Value::Null,
+            rooms: Value::Null,
+            heard: 0,
             starts: VecDeque::new(),
-            occlusion: e.stream.as_ref().filter(|s| s.wide()).map(|_| linked),
+            occlusion: (e.stream.as_ref().is_some_and(|s| s.wide()) || tied).then_some(linked),
         }
     }
     /// Switch to deterministic offline sample-accurate timing (zero real-time lead).
@@ -245,30 +256,7 @@ impl Graphs {
         if !self.room {
             return;
         }
-        let (mut send, mut id) = (0f64, None);
-        if let Some(eye) = eye {
-            for z in self.policy()["zones"].as_array().into_iter().flatten() {
-                let (Some(center), Some(half)) = (vector(&z["center"]), vector(&z["halfExtents"])) else {
-                    continue;
-                };
-                let d = (0..3)
-                    .map(|i| ((center[i] - eye[i]).abs() - half[i]).max(0.).powi(2))
-                    .sum::<f64>()
-                    .sqrt();
-                let (level, fade) = (z["send"].as_f64().unwrap_or(0.), z["fade"].as_f64().unwrap_or(0.));
-                let level = if d == 0. {
-                    level
-                } else if d >= fade {
-                    0.
-                } else {
-                    level * (1. - d / fade)
-                };
-                if level > send {
-                    send = level;
-                    id = z["id"].as_str().map(String::from);
-                }
-            }
-        }
+        let (send, id) = self.zone_send(eye);
         let frame = e.at(time);
         if cut {
             e.zone_send.set(send as f32, frame);
@@ -441,6 +429,9 @@ impl Graphs {
         };
         let wide = stream.wide();
         stream.reset(e.frame);
+        if wide && !self.rooms.is_null() {
+            stream.queue(json!({"sample":(now * SOURCE_RATE).round() as u64 + self.lead,"rooms":self.rooms}));
+        }
         self.starts.clear();
         let since = |from: i64, offset: i64| ((tick - from) * PER_TICK as i64 - offset).max(0) as u64;
         for (name, (value, set)) in parameters.iter().filter(|(_, (_, set))| *set <= tick) {
@@ -642,29 +633,13 @@ impl Graphs {
             m.add_bed(id, level, bed["rise"].as_f64().unwrap_or(0.));
         }
     }
-    /// Move the stream's listener and the send into the zone room.
-    pub fn listener(&mut self, e: &mut Engine, camera: Option<&Value>, time: f64) {
-        let eye = camera.and_then(|c| vector(&c["eye"]));
-        let cut = camera.is_some_and(|c| c["cut"] == true);
-        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some()) {
-            if !camera["target"].is_null() {
-                let at = (e.now() * SOURCE_RATE).round() as u64 + self.lead;
-                let mut listener = json!({"eye":camera["eye"],"target":camera["target"],"roll":camera["roll"].as_f64().unwrap_or(0.),"cut":cut});
-                if !camera["up"].is_null() {
-                    listener["up"] = camera["up"].clone();
-                }
-                let sample = at.max((time * SOURCE_RATE).round() as u64);
-                if let Some(stream) = &mut e.stream {
-                    stream.queue(json!({"sample":sample,"listener":listener}));
-                }
-            }
-        }
-        if !self.room {
-            return;
-        }
-        let (mut send, mut id) = (0f64, None);
+    /// The strongest zone at the listener and its send. Zones tied to an
+    /// entity were measured beside the game.
+    fn zone_send(&self, eye: Option<[f64; 3]>) -> (f64, Option<String>) {
+        let mut send = self.tied["send"].as_f64().unwrap_or(0.);
+        let mut id = self.tied["zone"].as_str().map(String::from);
         if let Some(eye) = eye {
-            for z in self.policy()["zones"].as_array().into_iter().flatten() {
+            for z in self.policy()["zones"].as_array().into_iter().flatten().filter(|z| z["entity"].is_null()) {
                 let (Some(center), Some(half)) = (vector(&z["center"]), vector(&z["halfExtents"])) else {
                     continue;
                 };
@@ -677,6 +652,43 @@ impl Graphs {
                 }
             }
         }
+        (send, id)
+    }
+    /// Where a SoundProbe found the zones tied to an entity, `{rooms, room}`.
+    /// The stream hears it with the listener of the same tick, so a frame
+    /// shift moves both at once.
+    pub fn place(&mut self, e: &mut Engine, rows: &Value, sample: Option<u64>) {
+        let Some(row) = rows.as_array().into_iter().flatten().find(|r| r["rooms"].is_array()) else {
+            return;
+        };
+        self.tied = row["room"].clone();
+        self.rooms = row["rooms"].clone();
+        if let Some(stream) = e.stream.as_mut().filter(|s| s.wide()) {
+            stream.queue(json!({"sample":sample.unwrap_or(self.heard),"rooms":row["rooms"],"cut":row["cut"] == true}));
+        }
+    }
+    /// Move the stream's listener and the send into the zone room.
+    pub fn listener(&mut self, e: &mut Engine, camera: Option<&Value>, time: f64) {
+        let eye = camera.and_then(|c| vector(&c["eye"]));
+        let cut = camera.is_some_and(|c| c["cut"] == true);
+        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some()) {
+            if !camera["target"].is_null() {
+                let at = (e.now() * SOURCE_RATE).round() as u64 + self.lead;
+                let mut listener = json!({"eye":camera["eye"],"target":camera["target"],"roll":camera["roll"].as_f64().unwrap_or(0.),"cut":cut});
+                if !camera["up"].is_null() {
+                    listener["up"] = camera["up"].clone();
+                }
+                let sample = at.max((time * SOURCE_RATE).round() as u64);
+                self.heard = sample;
+                if let Some(stream) = &mut e.stream {
+                    stream.queue(json!({"sample":sample,"listener":listener}));
+                }
+            }
+        }
+        if !self.room {
+            return;
+        }
+        let (send, id) = self.zone_send(eye);
         let frame = e.at(time);
         if cut {
             e.zone_send.set(send as f32, frame);

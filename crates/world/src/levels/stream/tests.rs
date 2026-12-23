@@ -1536,3 +1536,57 @@ fn a_stream_change_restarts_a_pending_walk_even_when_the_origin_cell_stays() {
     }
     panic!("did not resume the walk: {:?}", nav.report("hero"));
 }
+
+#[test]
+fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
+    // Out past the post, on until its cell is gone, and back again.
+    let go = r#"return {step(f){return {actors:{hero:{velocity:[f.tick<300?40:-40,0,0]}}}}}"#;
+    let mut p = world(go, [0, 0, 0], 64, 32, [40., 0., 0.]);
+    let zones = json!([{"id":"clinic","entity":"post","center":[0,1,0],"halfExtents":[4,2,3]}]);
+    p.game.play.as_mut().unwrap().audio =
+        json!({"graphs":{"clap":{"duration":0.05,"nodes":[{"id":"n","type":"noise"}]}},"graphMix":{"zones":zones}});
+    p.validate().unwrap();
+    let bank = crate::audio::Bank::compile(&p.game.play.as_ref().unwrap().audio).unwrap();
+    let mut tracker = crate::audio::RoomTracker::new(bank.zones()).unwrap();
+    let mut r = run(&p);
+    let (mut last, mut origin, mut away, mut shifts) = (1f32, live(&r).origin, 0, 0);
+    let mut entered = vec![];
+    for tick in 0..=560 {
+        if tick > 0 {
+            r.step().unwrap()
+        }
+        let game = r.state.play.as_ref().unwrap();
+        let rooms = tracker.tick(game, tick);
+        let now = live(&r).origin;
+        let shifted = now != origin;
+        origin = now;
+        let level = rooms.first().map_or(0., |v| v.level);
+        match game.poses.get("post") {
+            Some(post) => {
+                let room = &rooms[0];
+                // In this tick's frame, with no speed made of a frame shift.
+                assert_eq!((room.at, room.velocity), (post.translation, [0.; 3]), "{tick}");
+                let home = Address::new(now, room.at, 32).unwrap();
+                assert_eq!((home.cell, home.local[0], home.local[2]), ([1, 0, 0], 8., 8.), "{tick}");
+                assert!(level == 1. || (level - last - 1. / 15.).abs() < 1e-5, "{tick}: {last} {level}");
+                shifts += usize::from(shifted);
+                if last == 0. {
+                    entered.push(tick)
+                }
+            }
+            None => {
+                assert!(level == 0. || (last - level - 1. / 15.).abs() < 1e-5, "{tick}: {last} {level}");
+                away += 1
+            }
+        }
+        last = level;
+    }
+    assert!(away > 60 && shifts >= 2 && entered.len() == 1 && last == 1., "{away} {shifts} {entered:?} {last}");
+    // A seek back lands in the room as it is there, with no fade.
+    r.seek(20).unwrap();
+    assert_eq!(tracker.tick(r.state.play.as_ref().unwrap(), 20)[0].level, 1.);
+    // Scenery has no pose to follow, and the project says so.
+    p.scene.entities.iter_mut().find(|e| e.id == "post").unwrap().components.body = None;
+    let said = p.validate().unwrap_err();
+    assert!(format!("{said:?}").contains("empty Driver"), "{said:?}");
+}
