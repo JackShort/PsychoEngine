@@ -424,17 +424,28 @@ fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
 }
 // Fine, coarse and wide probes in turn, each as far as it reaches, then the
 // directional sky. Most points read one level. A point whose fine probes are
-// all buried or hidden takes the next level, which keeps its confidence.
+// all buried or hidden takes the next level, which keeps its confidence. The
+// wide probes stand so far apart that a cellar can lie between them, all of
+// them outside. There the coarse probes that see the point answer, even at
+// the edge of their grid.
+fn wide_hidden(seen:f32,weight:f32)->f32{return sat(seen*10.)*(1.-sat(weight*1000.));}
 fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
     var sum=LightPair(vec3f(0.),vec3f(0.),0.);
     if f.settings.w==3u{return sum;}
     var rest=1.;
+    var seen=0.;
     for(var i=0u;i<3u&&rest>.001;i++){
         let level=select(1u-i,2u,i==2u);
         let share=grid_weight(p,level);
         if share<=.001{continue;}
         let g=grid_gather_pair(p,n,r,level);
+        if i==2u{
+            let keep=wide_hidden(seen,g.weight);
+            let more=1.+rest*keep/max(.001,1.-rest);
+            sum.n*=more;sum.r*=more;rest*=1.-keep;
+        }
         let t=rest*share*select(1.,sat(g.weight*1000.),level==1u);
+        seen+=t*sat(g.weight*1000.);
         sum.n+=g.n*t;sum.r+=g.r*t;sum.weight=max(sum.weight,g.weight);
         rest-=t;
     }
@@ -445,12 +456,18 @@ fn indirect(p:vec3f,n:vec3f)->vec3f{
     if f.settings.w==3u{return vec3f(0.);}
     var sum=vec3f(0.);
     var rest=1.;
+    var seen=0.;
     for(var i=0u;i<3u&&rest>.001;i++){
         let level=select(1u-i,2u,i==2u);
         let share=grid_weight(p,level);
         if share<=.001{continue;}
         let g=grid_gather(p,n,level);
+        if i==2u{
+            let keep=wide_hidden(seen,g.w);
+            sum*=1.+rest*keep/max(.001,1.-rest);rest*=1.-keep;
+        }
         let t=rest*share*select(1.,sat(g.w*1000.),level==1u);
+        seen+=t*sat(g.w*1000.);
         sum+=g.xyz*t;
         rest-=t;
     }

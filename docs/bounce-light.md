@@ -14,7 +14,7 @@ Three grids share one buffer. All of them follow the focus, the point the camera
 | Compact: probes | 16 × 8 × 16 | 18 × 10 × 18 | 18 × 8 × 18 |
 | Compact: spacing across, up | 1.65 m, 1.36 m | 6.6 m, 2.63 m | 27 m, 11 m |
 
-A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. Each grid stands a little higher than the focus, since probes under the ground are wasted. The fine one still reaches 3 m below it, into a room under a hole in the ground.
+A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. The fine and the wide grid stand a little higher than the focus, since probes under the ground are wasted. The coarse one is centred on it, so that it reaches the floor of a room 8 m below. Where the wide probes are all hidden from a point, as above a cellar, the coarse ones that see it answer instead. The fine one still reaches 3 m below it, into a room under a hole in the ground.
 
 A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid the sky lights the surface.
 

@@ -133,13 +133,13 @@ impl Field {
         // Coarse, fine and wide, in the order of their records.
         let levels = if compact {
             [
-                Level::new([18, 10], [6.6, 2.63], [-0.23, 2., 2.], [8, 600, 16]),
+                Level::new([18, 10], [6.6, 2.63], [-0.23, 0., 2.], [8, 600, 16]),
                 Level::new([16, 8], [1.65, 1.36], [-0.42, 0.8, 2.], [5, 700, 32]),
                 Level::new([18, 8], [27., 11.], [-0.23, 4., 2.], [16, 600, 0]),
             ]
         } else {
             [
-                Level::new([24, 12], [4.91, 2.16], [-0.23, 2., 3.], [8, 1400, 16]),
+                Level::new([24, 12], [4.91, 2.16], [-0.23, 0., 3.], [8, 1400, 16]),
                 Level::new([24, 12], [1.22, 1.04], [-0.42, 0.8, 2.5], [5, 2304, 32]),
                 Level::new([24, 12], [20.2, 8.], [-0.23, 4., 2.], [16, 1400, 0]),
             ]
@@ -538,6 +538,10 @@ mod tests {
                 let high = low + level.size() - 1;
                 assert!(level.place(low).y < y - 3. && level.place(high).y > y + 2., "{compact} {y}");
             }
+            // The coarse grid still counts on that room's floor when the
+            // focus is in the air, eight metres above it.
+            let coarse = &f.levels[0];
+            assert!(((coarse.size().y - 1) as f32 * 0.5 - GUARD.y) * coarse.step.y - coarse.lift > 9., "{compact}");
         }
     }
     #[test]
