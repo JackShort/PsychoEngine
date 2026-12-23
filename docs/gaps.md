@@ -52,7 +52,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-88 · Simplified trees lose their crown
 
-*Medium, optional.* Conventional imports (`clustered: false`, `mergeStatic: true`) reduce all materials by one ratio. The top of a distant conifer then disappears and needles hang apart from their twigs.
+*Owner: Claude (Mac), in progress.* *Medium, optional.* Conventional imports (`clustered: false`, `mergeStatic: true`) reduce all materials by one ratio. The top of a distant conifer then disappears and needles hang apart from their twigs.
 
 - **See it.** Import a spruce of 11,846 triangles with coarse targets of 5,400 and 2,220 and `threshold: 8192`, and look at it from three sides against a clear sky. The game's `tree-spruce.glb` shows it well.
 - **Options.** A mode that keeps the covered area when leaf cards are removed, a separate authored coarse mesh, or a budget per material. For masked needles, covered alpha matters more than triangle area.
@@ -190,14 +190,14 @@ What a solution needs, read from the code and not tried:
 
 ### Sending film pixels is slow
 
-*Small to medium. Worth doing before other film work.* A 24-frame preview film at 960×540 takes 32 to 39 s, or 44 to 112 s with the interface. Over 90% of the time in the page goes into sending pixels to the film worker: 8.3 MB a frame and pass, 0.7 to 1.4 s each. Replaying the game and drawing the interface take about 0.02 s.
+*Owner: Claude (Mac), in progress.* *Small to medium. Worth doing before other film work.* A 24-frame preview film at 960×540 takes 32 to 39 s, or 44 to 112 s with the interface. Over 90% of the time in the page goes into sending pixels to the film worker: 8.3 MB a frame and pass, 0.7 to 1.4 s each. Replaying the game and drawing the interface take about 0.02 s.
 
 - **Request filter.** `page.route('**/*')` in `tests/runtime/cinema-worker.mjs` sends every request through the browser automation. Without it, as a test only, sending took 0.4 to 0.5 s and the film 23 to 28 s. The filter keeps the page off the network, so a replacement must be shown to stop outside requests just as well.
 - **Size.** The interface has 8 bits per channel but is sent as 32-bit floats, four times what it needs.
 
 ### Films start cloth, hair and ribbons from rest
 
-*Medium.* Each film exposure starts the presentation simulation afresh. Cloth and hair hang stiff, and ribbons and `subEmitter` droplets show only what happens within the exposure. Ordinary particles are right, because each one is flown to its age.
+*Owner: Claude (Mac), in progress.* *Medium.* Each film exposure starts the presentation simulation afresh. Cloth and hair hang stiff, and ribbons and `subEmitter` droplets show only what happens within the exposure. Ordinary particles are right, because each one is flown to its age.
 
 - Run the presentation simulation up to the exposure first, as plugin history already does. Ribbons could be filled in the particles' catch-up, which is a small shader change.
 - **Where.** `tests/runtime/cinema-runtime.mjs` and `crates/render/src/gpu_sim.rs`.
@@ -225,7 +225,7 @@ What a solution needs, read from the code and not tried:
 
 ### ER-94 · Contacts that follow the animated elbow or knee
 
-*Small, optional. Not started, plan read from the code.* A planted hand or foot aims its middle joint along the rig's fixed `forward`. In a narrow gallop this pushed a creature's elbow 305 mm outward, through a doorpost, while the wrist moved 2 mm.
+*Owner: Claude (Mac), in progress.* *Small, optional.* A planted hand or foot aims its middle joint along the rig's fixed `forward`. In a narrow gallop this pushed a creature's elbow 305 mm outward, through a doorpost, while the wrist moved 2 mm.
 
 - **Cause.** `plant.rs` in `crates/world/src/visual/evaluator/` always passes the rig's direction to `solve()` in `motion.rs`. Without one, `solve()` already uses the animated joint.
 - **Plan.** An optional setting per contact and clip, off by default, that mixes the two directions. Fall back smoothly to the rig's direction when the limb is nearly straight, or the joint flips.
@@ -233,7 +233,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- **ER-81, step up under a low ceiling.** The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
+- **ER-81, step up under a low ceiling.** *Owner: Claude (Mac), in progress.* The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
 - **Trapped followers wake each other.** *Owner: Claude, in progress.* In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
