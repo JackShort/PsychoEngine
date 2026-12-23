@@ -913,6 +913,49 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
     }
 }
 
+/// A broken panel, its debris and what is known of its events stay where they are when the
+/// origin of a streamed world moves.
+#[test]
+fn fractures_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("destruction"), target = "panel", revision = 4097, o = f.level.stream.origin.map(c => c * 64), at = (x, y, z) => [x - o[0], y, z - o[2]]
+        const actors = {}, plan = v.handoff({ target })
+        if (plan.effective === f.tick) {
+            for (const old of plan.now) if (!plan.next.includes(old)) actors[old] = { enabled: false }
+            plan.next.forEach((id, i) => {
+                if (id === plan.now[i]) return
+                const { translation, rotation } = f.actors[plan.now[i]]
+                actors[id] = { enabled: true, translation, rotation }
+            })
+            v.commit("commit" + f.tick, { target, revision, effective: f.tick })
+        }
+        if (f.tick === 40) v.apply("blow", { target, revision, request: 1, amount: 4, point: [0, 0, 0] })
+        if (f.tick > 44 && f.tick < 54) v.impulse("kick" + f.tick, { target, revision, request: f.tick, group: 2, point: at(0.5, 1.3, 0), vector: [6, 0, 2] })
+        if (f.tick === 100) v.cue("chips", { target, revision, request: 1, material: 106271751, point: at(3, 2, 1) })
+        if (f.tick === 130) v.retire("sweep", { target, revision, request: 2, shape: 1, point: at(3, 1, 1), extent: [2, 2, 2] })
+        const events = v.events({ target, after: 0 }), landings = v.landings({ target, sequence: 1, wind: 2 })
+        const chips = landings.points.slice(0, landings.count).map(([x, y, z]) => [x + o[0], y, z + o[2]])
+        return { actors, state: { kinds: events.kind.slice(0, events.count), bursts: v.bursts({ target }), chips, turned: f.actors["panel.piece2"].rotation } }
+    }
+    return { step }"#;
+    let (mut proj, physics) = build_panel_fixture();
+    for entity in &mut proj.scene.entities {
+        if let Some(pose) = physics.pose(&entity.id) {
+            entity.components.transform.translation = pose.translation;
+        }
+    }
+    let mut registry = PluginRegistry::new();
+    registry.register(DestructionPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("destruction").unwrap().as_any().downcast_ref::<DestructionState>().unwrap();
+        let panel = &state.collections["panel"];
+        let seen = panel.history.kind.iter().zip(&panel.history.point).filter(|(kind, _)| **kind != 0);
+        let mut places: Vec<_> = seen.map(|(_, point)| *point).chain([panel.collection.rest]).collect();
+        places.extend(state.debris_packets.iter().map(|p| [p[0][0], p[0][1], p[0][2]]));
+        places
+    });
+}
+
 // ============================================================================
 // 4. Deterministic `b"PEDE"` Binary Snapshot / Restore & Level Carry
 // ============================================================================

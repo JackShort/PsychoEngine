@@ -12,7 +12,7 @@ struct Coefficients {
     slope: f32,
     end: f32,
 }
-fn coefficients(p: &Plan, e: &Emitter) -> Option<Coefficients> {
+fn coefficients(p: &Plan, e: &Emitter, frame: Vec3) -> Option<Coefficients> {
     if e.flags & LOCAL != 0 || e.width_param != 0 || e.tint_param != 0 {
         return None;
     }
@@ -35,7 +35,7 @@ fn coefficients(p: &Plan, e: &Emitter) -> Option<Coefficients> {
                 k.dv = scale(xyz(m.a), DT)
             }
             op::COLLIDE if m.mode & (WATER | TERRAIN | plan::SCENE | plan::SDF) == 0 => {
-                k.plane = k.plane.max(m.a[0] + m.a[1].max(0.))
+                k.plane = k.plane.max(m.a[0] + frame[1] + m.a[1].max(0.))
             }
             op::OPACITY if !opacity => {
                 opacity = true;
@@ -95,7 +95,7 @@ impl State {
         stages: update::Stages,
         env: &mut impl Environment,
     ) -> bool {
-        let Some(k) = coefficients(p, e) else {
+        let Some(k) = coefficients(p, e, self.frame) else {
             return false;
         };
         let live = self.emitters[ei].live;

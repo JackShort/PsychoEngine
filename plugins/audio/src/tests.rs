@@ -920,6 +920,53 @@ fn zones_and_atmosphere_water_service_coupling() {
     }
 }
 
+/// Zones, rooms, portals and emitters stay where they are when the origin of a streamed world
+/// moves, and are heard as before.
+#[test]
+fn sounds_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("audio"), o = f.level.stream.origin, at = (x, y, z) => [x - o[0] * 64, y, z - o[2] * 64]
+        if (f.tick === 2) {
+            v.setListener("ear", { at: at(-2, 1, 0), room: "street" })
+            v.setPortal("gate", { id: "gate", open: true })
+        }
+        if (f.tick % 4 === 0) v.trigger("bell" + f.tick, { id: "bell", cue: "bell", at: at(3, 1, 1) })
+        if (f.tick === 48) v.setEmitter("organ", { id: "organ", at: at(5, 1, 0) })
+        const { controls, facts } = v.emitter({ id: "organ" })
+        return { state: { controls, facts, zone: v.zone({ point: at(1, 0, 0) }) } }
+    }
+    return { step }"#;
+    let mut hall = make_hall_config();
+    hall["zones"] = json!([
+        {"id": "porch", "center": [0, 0, 0], "halfExtents": [4, 4, 4], "fade": 2, "send": 0.8, "room": 0.5},
+        {"id": "aisle", "center": [2, 0, 0], "halfExtents": [4, 4, 4], "fade": 2, "send": 0.8, "room": 0.9}
+    ]);
+    hall["acoustics"]["emitters"]["organ"]["doppler"] = json!({});
+    hall["acoustics"]["rooms"]["nave"]["center"] = json!([4, 1, 0]);
+    hall["acoustics"]["rooms"]["nave"]["halfExtents"] = json!([3, 3, 3]);
+    let mut proj = blank_project();
+    proj.game.terrain.as_mut().unwrap().form = Landform::Flat;
+    proj.game.plugin_configs.insert("audio".into(), hall);
+    let mut wall = make_entity("partition");
+    wall.components.transform.translation = [0.0, 1.0, 0.0];
+    wall.components.body = Some(Rigid { kind: BodyKind::Static, shape: Collider::Box { half_extents: [0.2, 3.0, 2.0] }, layer: 1, mask: u32::MAX, ..Rigid::default() });
+    proj.scene.entities.push(wall);
+    let mut registry = PluginRegistry::new();
+    registry.register(AudioPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("audio").unwrap().as_any().downcast_ref::<AudioState>().unwrap();
+        let mut places: Vec<_> = state.zones.iter().map(|z| z.center).chain(state.portals.values().map(|p| p.at)).collect();
+        places.extend(state.rooms.values().filter_map(|r| r.center).chain(state.active_cues.values().filter_map(|c| c.at)));
+        for emitter in state.emitters.values() {
+            places.push(emitter.at);
+            places.extend(emitter.doppler.iter().flat_map(|d| [d.at, d.ear]));
+        }
+        // It is nowhere until the script places it.
+        places.extend((run.state.tick > 2).then_some(state.listener.at));
+        places
+    });
+}
+
 // ============================================================================
 // 6. Canonical `PEAU` Binary Snapshot / Restore Bit-Exact Replay & Carry
 // ============================================================================

@@ -24,6 +24,7 @@ use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
     ScriptMethodDesc, SimPlugin, TickCtx,
     services::{WaterField, WaterSurfaceSample},
+    shift_place,
 };
 use world::{Issue, Physics, Project, Result, Terrain, Water};
 
@@ -121,6 +122,13 @@ pub struct OceanState {
     pub pieces: BTreeMap<String, PieceEntry>,
     pub piece_parts: BTreeMap<String, PiecePartsComponent>,
     pub rocks: BTreeMap<String, RockEntry>,
+    /// How far the origin of a streamed world has moved since the level opened. The waves
+    /// of the open sea are functions of the place where it opened, as are `config.ripples`.
+    pub frame: [f32; 3],
+    /// The same since `config.bodies` were given, by the project or by a script.
+    pub bodies_frame: [f32; 3],
+    /// The same since `config.dry` was given.
+    pub dry_frame: [f32; 3],
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub basis: Modes,
@@ -222,6 +230,9 @@ impl OceanState {
             pieces,
             piece_parts,
             rocks,
+            frame: [0.0; 3],
+            bodies_frame: [0.0; 3],
+            dry_frame: [0.0; 3],
             basis: Modes::EMPTY,
             sea_packet: [[0.0; 4]; 46],
             modes_packet: [[0.0; 4]; 823],
@@ -234,23 +245,71 @@ impl OceanState {
         Ok(state)
     }
 
-    pub fn rebuild_derived(&mut self, physics: Option<&Physics>) {
+    fn compile_hydrology(&mut self, physics: Option<&Physics>) {
         self.compiled_hydrology = CompiledHydrology::from_physics(
             &self.config.bodies,
             &self.config.dry,
             self.water_y,
             physics,
-        );
+        )
+        .moved(self.bodies_frame.into(), self.dry_frame.into());
+    }
+
+    pub fn rebuild_derived(&mut self, physics: Option<&Physics>) {
+        self.compile_hydrology(physics);
         if self.spectral_active {
             self.spectral.pack_header(self.tick, &mut self.sea_packet);
             self.pack_impulses();
             self.pack_rocks();
-            self.basis = waves::prepare(&self.sea_packet);
+            self.basis = waves::prepare(&self.sea_packet, self.frame_xz());
             self.modes_packet = waves::pack_modes(&self.basis);
         } else {
             self.basis = Modes::EMPTY;
             self.sea_packet = [[0.0; 4]; 46];
             self.modes_packet = [[0.0; 4]; 823];
+        }
+    }
+
+    fn frame_xz(&self) -> [f32; 2] {
+        [self.frame[0], self.frame[2]]
+    }
+
+    /// Move every place in the world, in the state and in the packets made from it.
+    fn shift(&mut self, delta: [f32; 3]) {
+        let add = Vec3::from(delta);
+        for frame in [&mut self.frame, &mut self.bodies_frame, &mut self.dry_frame] {
+            shift_place(frame, delta);
+        }
+        self.spectral.level += add.y;
+        if let Some(authored) = &mut self.config.spectral {
+            authored.level += add.y;
+        }
+        for impulse in &mut self.impulses {
+            impulse.point = (Vec2::from(impulse.point) + add.xz()).to_array();
+        }
+        for wake in self.trail.packets.iter_mut().filter(|p| p.impulse != 0.0) {
+            wake.x += add.x;
+            wake.z += add.z;
+        }
+        for rock in self.rocks.values_mut() {
+            shift_place(&mut rock.position, delta);
+        }
+        let hulls = self.hulls.values_mut().map(|h| &mut h.diag.center);
+        for center in hulls.chain(self.pieces.values_mut().map(|p| &mut p.diag.center)) {
+            // Zero until the first step.
+            if *center != [0.0; 3] {
+                shift_place(center, delta);
+            }
+        }
+        let mut dry = std::mem::take(&mut self.compiled_hydrology.dry);
+        let mut wakes = std::mem::take(&mut self.compiled_hydrology.wakes);
+        dry.iter_mut().for_each(|deck| deck.center += add);
+        wakes.iter_mut().for_each(|wake| wake.center += add.xz());
+        self.rebuild_derived(None);
+        self.compiled_hydrology.dry = dry;
+        self.compiled_hydrology.wakes = wakes;
+        for i in 0..self.sea_packet[5][0] as usize {
+            shift_place(&mut self.sea_packet[6 + 4 * i], delta);
         }
     }
 
@@ -836,6 +895,12 @@ impl PluginState for OceanState {
             w.f32s(&rock.position);
         }
 
+        // Only a world whose origin has moved has these.
+        let frames = [self.frame, self.bodies_frame, self.dry_frame];
+        if frames != [[0.0; 3]; 3] {
+            frames.iter().for_each(|frame| w.f32s(frame));
+        }
+
         w.0
     }
 
@@ -1046,6 +1111,12 @@ impl PluginState for OceanState {
             );
         }
 
+        let mut frames = [[0.0; 3]; 3];
+        if r.pos < r.data.len() {
+            for frame in &mut frames {
+                *frame = r.f32_array()?;
+            }
+        }
         if r.pos != r.data.len() {
             return Err("trailing bytes in pe-ocean snapshot".into());
         }
@@ -1063,6 +1134,7 @@ impl PluginState for OceanState {
         self.pieces = pieces;
         self.piece_parts = piece_parts;
         self.rocks = rocks;
+        [self.frame, self.bodies_frame, self.dry_frame] = frames;
         self.rebuild_derived(None);
         Ok(())
     }
@@ -1176,8 +1248,9 @@ impl SimPlugin for OceanPlugin {
             .collect();
         for r in scheduled {
             if ocean.impulses.len() < MAX_IMPULSES {
+                let [dx, dz] = ocean.frame_xz();
                 ocean.impulses.push(RippleImpulse {
-                    point: r.point,
+                    point: [r.point[0] + dx, r.point[1] + dz],
                     amplitude: r.amplitude,
                     radius: r.radius,
                     born_tick: ctx.tick,
@@ -1194,7 +1267,7 @@ impl SimPlugin for OceanPlugin {
         ocean.spectral.rain = ocean.sea_packet[5][3];
 
         // Prepare spectral basis and GPU modes packet.
-        ocean.basis = waves::prepare(&ocean.sea_packet);
+        ocean.basis = waves::prepare(&ocean.sea_packet, ocean.frame_xz());
         ocean.modes_packet = waves::pack_modes(&ocean.basis);
 
         // Prepare previous-tick pressure dipole factors.
@@ -1281,6 +1354,15 @@ impl SimPlugin for OceanPlugin {
         ocean.pack_rocks();
 
         ocean.trail.step(&ocean.sea_packet, ocean.tick, &owner_keys);
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let ocean = state
+            .as_any_mut()
+            .downcast_mut::<OceanState>()
+            .ok_or("invalid OceanState")?;
+        ocean.shift(delta);
         Ok(())
     }
 
@@ -1741,6 +1823,7 @@ impl SimPlugin for OceanPlugin {
                     let bodies = world::parse_json_value(bodies_val)
                         .map_err(|e| format!("ocean.configure.bodies: {e}"))?;
                     ocean.config.bodies = bodies;
+                    ocean.bodies_frame = [0.0; 3];
                 }
                 if let Some(dry_val) = args.get("dry") {
                     let dry: Vec<crate::schema::DryDeck> = world::parse_json_value(dry_val)
@@ -1749,6 +1832,7 @@ impl SimPlugin for OceanPlugin {
                         return Err(format!("ocean.configure.dry supports at most {MAX_DRY} decks"));
                     }
                     ocean.config.dry = dry;
+                    ocean.dry_frame = [0.0; 3];
                 }
                 ocean.config.spectral = Some(spec);
                 ocean.config.validate()?;
@@ -1756,14 +1840,9 @@ impl SimPlugin for OceanPlugin {
                 ocean.spectral = SpectralRuntime::from_config(&spec, ocean.world_seed);
                 ocean.resolve_weather(ctx);
                 ocean.air.update(&mut ocean.sea_packet);
-                ocean.basis = waves::prepare(&ocean.sea_packet);
+                ocean.basis = waves::prepare(&ocean.sea_packet, ocean.frame_xz());
                 ocean.modes_packet = waves::pack_modes(&ocean.basis);
-                ocean.compiled_hydrology = CompiledHydrology::from_physics(
-                    &ocean.config.bodies,
-                    &ocean.config.dry,
-                    ocean.water_y,
-                    Some(ctx.physics),
-                );
+                ocean.compile_hydrology(Some(ctx.physics));
                 Ok(json!({"accepted": true}))
             }
             "sources" => {

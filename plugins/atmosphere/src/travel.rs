@@ -4,7 +4,7 @@
 //! then 3 x (rain/snow/hail displacement, origin, planar flow). Stable IDs survive
 //! priority edits, insertions, and deletion of other rows.
 
-use crate::field::{Row, add, at, blend, dot, gust, length, local, row, scale, smooth, xyz};
+use crate::field::{Row, add, at, blend, dot, gust, length, local, row, scale, smooth, sub, xyz};
 use crate::schema::{REGION, TRAVEL_LIFE, TRAVEL_ROWS, TRAVEL_STRIDE, U24};
 use crate::sim::AtmosphereState;
 use std::f32::consts::TAU;
@@ -73,7 +73,7 @@ impl AtmosphereState {
                     p[chosen(1024) + 5][3],
                     p[chosen(2048) + 6][0],
                     p[chosen(4096) + 4][3],
-                    center,
+                    sub(center, self.frame),
                     p[3][2],
                     seed,
                 ),

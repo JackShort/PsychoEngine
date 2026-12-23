@@ -183,6 +183,7 @@ pub struct Modes {
     forcing: [f32; 4],
     time: f32,
     seed: u32,
+    frame: [f32; 2],
 }
 
 impl Default for Modes {
@@ -207,6 +208,7 @@ impl Modes {
         forcing: [0.0; 4],
         time: 0.0,
         seed: 0,
+        frame: [0.0; 2],
     };
 
     pub fn count(&self) -> u32 {
@@ -224,7 +226,10 @@ impl Modes {
         let omega = sqrt_f32(G * spacing(mid) * len);
         let period = if mid { 48.0 } else { 192.0 };
         let [x, z] = bin.map(|i| i as f32);
-        let elapsed = self.time as f64 * omega as f64 / std::f64::consts::TAU;
+        // The waves stay where they are when the origin of a streamed world moves.
+        let moved = f64::from(x) * f64::from(self.frame[0]) + f64::from(z) * f64::from(self.frame[1]);
+        let elapsed = self.time as f64 * omega as f64 / std::f64::consts::TAU
+            + moved / f64::from(period);
         let turns = phase(self.seed, stream) - (elapsed - elapsed as i64 as f64) as f32;
         let orbital = omega / len;
         let cs = Vec2::from_angle(turns * TAU);
@@ -256,7 +261,8 @@ impl Modes {
 }
 
 /// Prepare 62 directional JONSWAP wind modes + 2 independent swells from the `sea` header.
-pub fn prepare(header: &Sea) -> Modes {
+/// `frame` is how far the origin has moved in XZ since the level opened.
+pub fn prepare(header: &Sea, frame: [f32; 2]) -> Modes {
     let [level, time, speed, fetch] = header[0];
     let [wx, wz, cx, cz] = header[1];
     let mut m = Modes {
@@ -267,6 +273,7 @@ pub fn prepare(header: &Sea) -> Modes {
         forcing: [0.0, 0.0, wx, wz],
         time,
         seed: header[4][0] as u32,
+        frame,
     };
     if speed > 0.05 && fetch > 0.0 {
         let u = speed.min(100.0);

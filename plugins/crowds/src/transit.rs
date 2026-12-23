@@ -11,6 +11,7 @@ use crate::schema::{
 };
 use crate::sim::Ack;
 use serde_json::{Value, json};
+use world::plugin::shift_place;
 
 pub const GPU_STREAMS: usize = 8;
 pub const DISTRICT_HEAD: usize = 8 + 5 * GPU_STREAMS; // 48 vec4f header rows
@@ -112,6 +113,22 @@ impl District {
             zones: vec![Zone::default(); max_zones],
             integrated: 0,
             had_gpu_data: false,
+        }
+    }
+
+    /// Move the seats, the lanes and the crossings, and the rows made from them.
+    pub fn shift(&mut self, delta: V) {
+        if self.ambient != 0 {
+            shift_place(&mut self.records[1], delta);
+        }
+        for (index, lane) in self.lanes.iter_mut().enumerate().filter(|(_, l)| l.n != 0) {
+            shift_place(&mut lane.origin, delta);
+            if index < GPU_STREAMS {
+                shift_place(&mut self.records[8 + index * 5], delta);
+            }
+        }
+        for zone in self.zones.iter_mut().filter(|z| z.pair != [0; 2]) {
+            shift_place(&mut zone.center, delta);
         }
     }
 

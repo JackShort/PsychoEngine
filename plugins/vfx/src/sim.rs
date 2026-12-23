@@ -133,6 +133,16 @@ impl VfxState {
         self.packed_sight = sight_buf[..sight_count].to_vec();
     }
 
+    /// Move every place in the world, in the state and in what is made from it.
+    fn shift(&mut self, delta: [f32; 3]) {
+        self.runtime.shift(delta);
+        let mut previous = [(0, 0.0); LAMP_CAPACITY];
+        for (lamp, light) in previous.iter_mut().zip(&self.active_lights) {
+            *lamp = (light.id, light.previous_lumens);
+        }
+        self.rebuild_derived_outputs(&previous);
+    }
+
     fn refresh_entity_keys(
         &mut self,
         stage: &Stage,
@@ -780,6 +790,15 @@ impl SimPlugin for VfxPlugin {
         Ok(())
     }
 
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let s = state
+            .as_any_mut()
+            .downcast_mut::<VfxState>()
+            .ok_or("pe-vfx state type mismatch")?;
+        s.shift(delta);
+        Ok(())
+    }
+
     fn light_feed<'a>(&self, state: &'a dyn PluginState) -> Option<&'a dyn LightFeed> {
         state
             .as_any()
@@ -805,7 +824,9 @@ impl SimPlugin for VfxPlugin {
             .downcast_mut::<VfxState>()
             .ok_or("pe-vfx carry destination mismatch")?;
         if src.config_hash == dst.config_hash {
+            let frame = dst.runtime.frame;
             dst.restore(&src.snapshot())?;
+            dst.runtime.frame = frame;
         }
         Ok(())
     }

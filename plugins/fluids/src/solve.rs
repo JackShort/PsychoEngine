@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use world::arcade::Presentation;
 use world::physics::Shape;
 use world::plugin::services::{AtmosphereField, WaterField};
+use world::plugin::shift_place;
 use world::{Physics, Stage};
 
 /// Per-cell coarse simulation state.
@@ -42,6 +43,16 @@ pub struct Parcel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuDisplaySlot {
     pub rows: [Row; GPU_FLOW_ROWS_PER_SLOT],
+}
+
+impl GpuDisplaySlot {
+    /// Move the domain and, if there is one, the field. The rest is relative to the domain.
+    pub fn shift(&mut self, delta: V) {
+        shift_place(&mut self.rows[1], delta);
+        if self.rows[12][3] != 0.0 {
+            shift_place(&mut self.rows[10], delta);
+        }
+    }
 }
 
 impl Default for GpuDisplaySlot {

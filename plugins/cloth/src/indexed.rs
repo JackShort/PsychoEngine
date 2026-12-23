@@ -497,6 +497,7 @@ pub fn step_all(
     seconds: f32,
     gravity: Vec3,
     config: &ClothConfig,
+    frame: Vec3,
     stage: &Stage,
     atmo: Option<&dyn AtmosphereField>,
     pose_provider: Option<&dyn PoseProvider>,
@@ -524,6 +525,7 @@ pub fn step_all(
             .get_mut(id)
             .ok_or_else(|| format!("cloth indexed sheet {id} missing records"))?;
         let mut d = rec.load_data(true)?;
+        d.enter(frame);
         let prev = if p.tick == 0 { 0 } else { p.topology };
         let saved = p.init(&d, rec.quality_range.as_ref())?;
         out.quality_trace

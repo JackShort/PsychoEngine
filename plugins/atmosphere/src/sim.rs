@@ -9,11 +9,11 @@
 use crate::AtmospherePlugin;
 use crate::attach::Link;
 use crate::edit::Tween;
-use crate::field::{Packet, Row, Vec3, hash, id};
+use crate::field::{Packet, Row, Vec3, at, hash, id};
 use crate::schema::{
-    AtmosphereConfig, BEGIN, CAP, CLIMATE_GRID_WORDS, CloudVolumeComponent,
-    LightningAnchorComponent, REGION, STORM_ROWS, SurfaceReceiverComponent, TRAVEL_ROWS, U24,
-    WeatherRegionComponent,
+    AtmosphereConfig, BEGIN, CAP, CLIMATE_GRID_WORDS, CLOUD, CloudVolumeComponent, EVENT,
+    LightningAnchorComponent, REGION, STORM_ROWS, SURFACE, SurfaceReceiverComponent, TRAVEL_ROWS,
+    TRAVEL_STRIDE, U24, WeatherRegionComponent,
 };
 use glam::Vec3 as GVec3;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
     ScriptMethodDesc, SimPlugin, TickCtx,
     services::{AtmosphereField, AtmosphereSample, LightFeed, PluginLight},
+    shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -59,6 +60,9 @@ pub struct AtmosphereState {
     pub baseline_weather: Weather,
     pub optics: Option<world::climate::light::Optics>,
     pub sky_clouds: Option<world::climate::Clouds>,
+    /// How far the origin of a streamed world has moved since the level opened. Gusts are
+    /// functions of the place where the level opened, so they don't jump with it.
+    pub frame: Vec3,
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub grid: [u32; CLIMATE_GRID_WORDS],
@@ -95,6 +99,7 @@ impl Default for AtmosphereState {
             baseline_weather: Weather::from(&world::Environment::default()),
             optics: None,
             sky_clouds: None,
+            frame: [0.0; 3],
             grid: [0; CLIMATE_GRID_WORDS],
             grid_len: 0,
             lights: Vec::new(),
@@ -221,6 +226,42 @@ impl AtmosphereState {
             self.calls = self.calls.saturating_add(1);
         }
         self.calls = self.calls.saturating_add(1);
+    }
+
+    /// Move every place in the world, in the state and in what is made from it.
+    fn shift(&mut self, delta: Vec3) {
+        shift_place(&mut self.frame, delta);
+        shift_place(&mut self.p[0], delta);
+        for (g, center) in [(REGION, 1), (CLOUD, 1), (SURFACE, 0), (EVENT, 0)] {
+            for j in 0..self.n[g] as usize {
+                shift_place(&mut self.p[at(g, j) + center], delta);
+            }
+        }
+        for tween in self.transitions.iter_mut().filter(|t| t.id != 0) {
+            if tween.field == if tween.g as usize == REGION { 8192 } else { 1 } {
+                shift_place(&mut tween.from, delta);
+                shift_place(&mut tween.to, delta);
+            }
+        }
+        for region in self.travel[..self.travel_len as usize].chunks_mut(TRAVEL_STRIDE) {
+            for cohort in region[1..].chunks_mut(5) {
+                shift_place(&mut cohort[3], delta);
+            }
+        }
+        for light in &mut self.lights {
+            light.position += GVec3::from_array(delta);
+            light.previous_position += GVec3::from_array(delta);
+        }
+        self.rebuild_grid();
+    }
+
+    /// Build the projected grid again without counting it as an update.
+    fn rebuild_grid(&mut self) {
+        let clipped = self.clipped;
+        if self.active && self.initialized {
+            self.build_grid_words();
+            self.clipped = clipped;
+        }
     }
 
     /// Slice of active projected climate field v1 `u32` words (empty when inactive).
@@ -487,6 +528,10 @@ impl PluginState for AtmosphereState {
             .and_then(|c| serde_json::to_string(c).ok());
         push_opt_str(&mut out, sky_clouds_json.as_deref());
 
+        // Only a world whose origin has moved has these.
+        if self.frame != [0.0; 3] {
+            push_vec3(&mut out, self.frame);
+        }
         out
     }
 
@@ -592,12 +637,12 @@ impl PluginState for AtmosphereState {
             );
         }
 
-        // Rebuild derived deterministic caches (projected grid & active lights).
-        let saved_clipped = next.clipped;
-        if next.active && next.initialized {
-            next.build_grid_words();
-            next.clipped = saved_clipped;
+        if r.pos != bytes.len() {
+            next.frame = r.vec3()?;
         }
+
+        // Rebuild derived deterministic caches (projected grid & active lights).
+        next.rebuild_grid();
         next.rebuild_lights_readonly();
 
         *self = next;
@@ -660,6 +705,15 @@ impl SimPlugin for AtmospherePlugin {
             .downcast_mut::<AtmosphereState>()
             .ok_or_else(|| "invalid atmosphere state".to_string())?;
         s.step_tick(ctx.tick, &ctx.stage.weather, ctx.physics, ctx.poses);
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let s = state
+            .as_any_mut()
+            .downcast_mut::<AtmosphereState>()
+            .ok_or_else(|| "invalid atmosphere state".to_string())?;
+        s.shift(delta);
         Ok(())
     }
 

@@ -204,7 +204,7 @@ pub(crate) fn foci(game: &Arcade, region: &Region) -> Result<Vec<Address>> {
 }
 
 impl Arcade {
-    fn shift_frame(&mut self, delta: [f32; 3]) -> Result<()> {
+    fn shift_frame(&mut self, stage: &Stage, tick: u32, delta: [f32; 3]) -> Result<()> {
         let add = |p: &mut [f32; 3]| {
             for i in 0..3 {
                 p[i] += delta[i]
@@ -245,6 +245,16 @@ impl Arcade {
         }
         self.decals.shift(delta);
         self.bends.shift(delta);
+        if let Some(npc) = &mut self.npc {
+            npc.shift(delta)
+        }
+        for plugin in stage.native_plugins.iter() {
+            let id = plugin.id();
+            if let Some(state) = self.native_states.get_raw_mut(id) {
+                let moved = plugin.shift_frame(state, delta);
+                moved.map_err(|e| format!("plugin {id}.shift_frame at tick {tick}: {e}"))?;
+            }
+        }
         self.camera.validate()
     }
     fn release_actors_batch(&mut self, ids: &[String]) -> Result<()> {
@@ -568,7 +578,7 @@ impl Arcade {
         if cells::distance(target, live.origin) > w.stream.recenter() {
             let from = live.origin;
             let delta = std::array::from_fn(|i| ((i64::from(from[i]) - i64::from(target[i])) * i64::from(size)) as f32);
-            self.shift_frame(delta)?;
+            self.shift_frame(stage, tick, delta)?;
             live.origin = target;
             live.rebases += 1;
             if let Some(storage) = self.level.as_mut().and_then(|l| l.cells.as_mut()) {

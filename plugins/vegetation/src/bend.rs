@@ -13,7 +13,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Vec2, Vec3};
 use std::f32::consts::TAU;
 use world::Terrain;
-use world::plugin::services::WaterField;
+use world::plugin::{services::WaterField, shift_place};
 
 /// A single active swept-disk trampling contact (character foot, wheel, or physics body).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -219,9 +219,10 @@ fn mix_u32(mut x: u32) -> u32 {
 
 /// Deterministically scatter procedural GPU foliage instances across configured groundcover,
 /// stands, canopies, and live plots, respecting terrain slope, road clearance, and `WaterField`
-/// shoreline bank clearance.
+/// shoreline bank clearance. `frame` is added to the places in the config.
 pub fn build_gpu_instances(
     config: &VegetationConfig,
+    frame: [f32; 3],
     world_seed: u32,
     terrain: &Terrain,
     water: Option<&dyn WaterField>,
@@ -276,12 +277,18 @@ pub fn build_gpu_instances(
 
     // 2. Authored canopies.
     for (ci, canopy) in config.canopies.iter().enumerate() {
-        scatter_canopy(&mut out, cap, canopy, master_seed ^ mix_u32(ci as u32 + 31), terrain, water, water_y, config);
+        let mut canopy = canopy.clone();
+        shift_place(&mut canopy.center, frame);
+        scatter_canopy(&mut out, cap, &canopy, master_seed ^ mix_u32(ci as u32 + 31), terrain, water, water_y, config);
     }
 
     // 3. Authored stands (config stands + entity Stand components).
     for (si, stand) in config.stands.iter().enumerate() {
-        scatter_stand(&mut out, cap, stand, master_seed ^ mix_u32(si as u32 + 101), terrain, water, water_y, config);
+        let mut stand = stand.clone();
+        for (edge, by) in stand.bounds.iter_mut().zip([frame[0], frame[2]].into_iter().cycle()) {
+            *edge += by;
+        }
+        scatter_stand(&mut out, cap, &stand, master_seed ^ mix_u32(si as u32 + 101), terrain, water, water_y, config);
     }
     for (ei, (origin, comp)) in stand_entities.iter().enumerate() {
         let stand = StandConfig {
@@ -303,9 +310,9 @@ pub fn build_gpu_instances(
         scatter_stand(&mut out, cap, &stand, master_seed ^ mix_u32(ei as u32 + 503), terrain, water, water_y, config);
     }
 
-    // 4. Default groundcover field around origin when enabled and budget remains.
+    // 4. Default groundcover field around the authored origin when enabled and budget remains.
     if config.groundcover.enabled && config.groundcover.density > 0.0 && terrain.has_ground() {
-        scatter_groundcover(&mut out, cap, &config.groundcover, config.wind.stiffness, master_seed, terrain, water, water_y);
+        scatter_groundcover(&mut out, cap, &config.groundcover, frame, config.wind.stiffness, master_seed, terrain, water, water_y);
     }
 
     out
@@ -415,6 +422,7 @@ fn scatter_groundcover(
     out: &mut Vec<GpuFoliageInstance>,
     cap: usize,
     gc: &GroundcoverConfig,
+    frame: [f32; 3],
     stiffness: f32,
     seed: u32,
     terrain: &Terrain,
@@ -433,8 +441,8 @@ fn scatter_groundcover(
     let max_cos = libm::cosf(gc.max_slope_deg.to_radians());
 
     for _ in 0..target {
-        let x = rng.range(-span, span);
-        let z = rng.range(-span, span);
+        let x = frame[0] + rng.range(-span, span);
+        let z = frame[2] + rng.range(-span, span);
         let surf = SurfaceSample::sample(terrain, water, water_y, x, z, 0.0);
         if !surf.ground
             || surf.normal[1] < max_cos

@@ -598,7 +598,7 @@ fn spectral_jonswap_waves_and_periodic_evaluation() {
     let mut sea = [[0.0f32; 4]; 46];
     let spec = crate::sim::SpectralRuntime::from_config(&SpectralConfig::default(), 7);
     spec.pack_header(120, &mut sea);
-    let basis = waves::prepare(&sea);
+    let basis = waves::prepare(&sea, [0.0; 2]);
     assert!(basis.count() > 0);
     let packed = waves::pack_modes(&basis);
     assert!(packed[0][0] >= 0.0);
@@ -1026,6 +1026,60 @@ fn hull_piece_and_compound_buoyancy_and_psychoscript_api() {
         .unwrap();
     assert_eq!(samp["wet"], true);
     assert!(samp["depth"].as_f64().unwrap() > 0.0);
+}
+
+/// The sea, lakes, rivers, falls and decks stay where they are when the origin of a streamed world
+/// moves, and so do the wakes and ripples on them.
+#[test]
+fn water_keeps_its_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("ocean"), o = f.level.stream.origin.map(c => c * 64), at = (x, y, z) => [x - o[0], y, z - o[2]]
+        if (f.tick === 60) v.ripple("stone", { point: [60 - o[0], -45 - o[2]], amplitude: 0.6, radius: 3 })
+        if (f.tick === 100) v.configure("more", { dry: [{ center: at(6, 1, -20), size: [3, 4, 3] }] })
+        const seen = [at(-33, 2, 2), at(-60, 3, 0), f.tick > 100 ? at(6, 0, -20) : at(4, 0, -20)].map(point => v.surface({ point }))
+        return { state: { seen } }
+    }
+    return { step }"#;
+    let cfg = parse_ocean_config(json!({
+        "spectral": {"level": 0, "wind": [9, 3], "fetch": 80000, "seed": 7},
+        "bodies": [
+            {"id": "tarn", "kind": "lake", "center": [-34, 2], "radius": [6, 4], "height": 2,
+                "waves": [{"amplitude": 0.1, "direction": [1, 0], "wavelength": 5, "speed": 1}]},
+            {"id": "beck", "kind": "river", "points": [[-70, 4, 0], [-50, 3, 0]], "width": 5, "speed": 1.5},
+            {"id": "spill", "kind": "waterfall", "edge": [[-49, -2], [-49, 2]], "top": 3, "bottom": 0.5, "speed": 4}
+        ],
+        "dry": [{"center": [4, 0, -20], "size": [2, 6, 2]}],
+        "ripples": [{"tick": 130, "point": [70, 30], "amplitude": 0.4, "radius": 4}]
+    }));
+    let bed = Terrain { form: Landform::Flat, water: Water::Dry, elevation: -12.0, ..Default::default() };
+    let mut proj = make_project_with(bed, Some(cfg), 0.0);
+    let body = |mass: f32, half: [f32; 3], velocity: [f32; 3]| {
+        json!({"kind": "dynamic", "mass": mass, "canSleep": false, "buoyancy": 0, "velocity": velocity, "shape": {"type": "box", "halfExtents": half}})
+    };
+    let more = [
+        json!({"id": "packet", "name": "Packet", "components": {"Transform": {"translation": [0, -1, 0]},
+            "Body": body(50000.0, [8.0, 3.0, 2.5], [5.0, 0.0, 0.0]), "PluginData": {"ocean.Hull": {}}}}),
+        json!({"id": "crate", "name": "Crate", "components": {"Transform": {"translation": [15, -0.8, 14]},
+            "Body": body(200.0, [0.6, 0.6, 0.6], [0.0; 3]),
+            "PluginData": {"ocean.Piece": {"model": 1, "column": [0, 0, 0, 1.728], "halfExtents": [0.6, 0.6, 0.6]}}}}),
+        json!({"id": "skerry", "name": "Skerry", "components": {"Transform": {"translation": [26, 0, 8]}, "PluginData": {"ocean.Rock": {"radius": 2, "top": 1.5}}}}),
+    ];
+    proj.scene.entities.extend(more.map(|e| serde_json::from_value(e).unwrap()));
+    let mut registry = PluginRegistry::new();
+    registry.register(OceanPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("ocean").unwrap().as_any().downcast_ref::<OceanState>().unwrap();
+        let [dx, _, dz] = run.frame_shift();
+        // Waves are interpolated between points 1.5 m apart, so they differ by a centimetre.
+        let sea = [[60.0, -45.0], [70.0, 30.0], [130.5, -70.0], [-90.0, 50.0]].map(|[x, z]| {
+            let at = vec3(x + dx, 0.0, z + dz);
+            [at.x, state.sample(at, run.state.tick as f32 / 60.0).unwrap().height, at.z]
+        });
+        let mut places: Vec<_> = sea.into_iter().chain(state.rocks.values().map(|rock| rock.position)).collect();
+        places.extend(state.hulls.values().map(|h| h.diag.center).chain(state.pieces.values().map(|p| p.diag.center)));
+        places.extend(state.impulses.iter().map(|i| [i.point[0], 0.0, i.point[1]]));
+        places
+    });
 }
 
 // ============================================================================

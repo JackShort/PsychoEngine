@@ -423,8 +423,10 @@ pub(super) fn compile_spots(p: &Project, config: &Config) -> Map<String, Compile
 }
 
 impl CompiledSpot {
+    /// `moved` is how far the origin has moved since the level opened.
     pub(super) fn resolve(
         &self,
+        moved: [f32; 3],
         poses: &Map<String, Presentation>,
         live_actor: impl Fn(&str) -> bool,
         terrain: &Terrain,
@@ -434,7 +436,7 @@ impl CompiledSpot {
         let mut active = self.enabled;
         let (mut world_pos, world_facing) = if self.chain.is_empty() {
             (
-                vector(self.offset),
+                vector(self.offset) + vector(moved),
                 vector(self.facing).try_normalize().unwrap_or(DVec3::NEG_Z),
             )
         } else {
@@ -531,7 +533,7 @@ impl NpcStorage {
             let holders = self.claims.get(id).map_or(&[][..], Vec::as_slice);
             out.insert(
                 id.clone(),
-                spot.resolve(poses, &live_actor, terrain, mesh, holders),
+                spot.resolve(self.moved, poses, &live_actor, terrain, mesh, holders),
             );
         }
         out

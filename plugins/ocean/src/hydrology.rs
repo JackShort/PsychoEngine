@@ -302,6 +302,29 @@ impl CompiledHydrology {
         })
     }
 
+    /// The same water after the origin has moved since the bodies and since the dry decks
+    /// were given. Decks that follow a body are relative to it.
+    pub fn moved(mut self, bodies: Vec3, dry: Vec3) -> Self {
+        if bodies != Vec3::ZERO {
+            for patch in &mut self.patches {
+                patch.a += bodies.xz();
+                patch.lo += bodies.xz();
+                patch.hi += bodies.xz();
+                patch.h += bodies.y;
+            }
+            for wave in &mut self.waves {
+                wave.phase = (wave.phase - wave.k.dot(bodies.xz())) % TAU;
+            }
+        }
+        for deck in self.dry_defs.iter_mut().filter(|d| d.follow.is_none()) {
+            deck.center = (Vec3::from(deck.center) + dry).to_array();
+        }
+        for deck in self.dry.iter_mut().filter(|d| d.owner.is_none()) {
+            deck.center += dry;
+        }
+        self
+    }
+
     pub fn update_decks(&mut self, pose: impl Fn(&str) -> Option<([f32; 3], [f32; 4])>) {
         self.dry.clear();
         for deck in &self.dry_defs {

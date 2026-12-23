@@ -24,7 +24,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{BodyAction, BodyKind, Issue, Project, Result};
 
@@ -1416,6 +1416,37 @@ impl SimPlugin for VehiclesPlugin {
             }
             if let Some(entry) = vs.vehicles.get_mut(&id) {
                 signals::post(entry, &body, &frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let vehicles = state
+            .as_any_mut()
+            .downcast_mut::<VehiclesState>()
+            .ok_or("invalid VehiclesState")?;
+        for entry in vehicles.vehicles.values_mut() {
+            let wheels = &mut entry.runtime;
+            for (point, normal) in wheels.points.iter_mut().zip(&wheels.normals) {
+                // A wheel in the air has neither.
+                if *normal != [0.0; 3] {
+                    shift_place(point, delta);
+                }
+            }
+            let Some(parts) = &mut entry.parts else {
+                continue;
+            };
+            let count = (parts.config.count as usize).min(parts.runtime.point.len());
+            if parts.runtime.tick != 0 {
+                for point in &mut parts.runtime.point[..count] {
+                    shift_place(point, delta);
+                }
+            }
+            for (height, provider) in parts.runtime.height.iter_mut().zip(parts.runtime.provider) {
+                if provider != 0 {
+                    *height += delta[1];
+                }
             }
         }
         Ok(())

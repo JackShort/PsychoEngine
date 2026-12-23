@@ -1928,3 +1928,47 @@ fn npc_parallel_perception_digests_match_across_thread_counts() {
         );
     }
 }
+
+/// What a character sees, hears, remembers and claims stays where it is when the origin of a
+/// streamed world moves, and so does the ground it can walk on.
+#[test]
+fn knowledge_keeps_its_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const a = f.npc.agents.watcher, o = f.level.stream.origin.map(c => c * 64), fixed = p => [p[0] + o[0], p[1], p[2] + o[2]]
+        const npc = {}
+        if (f.tick === 1) npc.claims = [{ agent: "watcher", spot: "rally" }]
+        if (f.tick % 2) npc.sounds = [{ source: "player", category: "step", intensity: 0.8 }]
+        if ([2, 48].includes(f.tick)) npc.write = [{ agent: "watcher", key: "post", value: a.visible[0].position }]
+        return { npc, state: {
+            seen: a.visible.map(v => [v.id, fixed(v.position), v.distance]), heard: a.heard.map(h => [h.category, h.tick, h.intensity, fixed(h.origin)]),
+            claims: a.claims.map(c => [c.spot, fixed(c.position)]), post: a.facts.post ? fixed(a.facts.post.value) : [],
+        } }
+    }
+    return { step }"#;
+    init_hosts();
+    let mut rules = base();
+    rules["facts"]["post"] = json!({"type": "position"});
+    rules["spots"] = json!({"rally": {"position": [2, 0, 2], "facing": [0, 0, 1], "tags": ["rally"]}});
+    let mut p = project(source, rules);
+    p.game.terrain.as_mut().unwrap().form = world::Landform::Flat;
+    p.game.plugin_configs.insert("navigation".into(), json!({"bounds": [-6, -6, 6, 6]}));
+    p.game.plugin_configs.insert("npc".into(), json!({}));
+    let mut registry = world::plugin::PluginRegistry::new();
+    registry.register(crate::NpcPlugin).unwrap();
+    registry.register(pe_navigation::NavigationPlugin).unwrap();
+    fixtures::streamed(p, source, registry, 180, |run| {
+        let watcher = &state(run).agents["watcher"];
+        let native = |id: &str| run.plugin_state(id).unwrap();
+        let hint = native("npc").as_any().downcast_ref::<crate::sim::NpcPluginState>().unwrap().hint("watcher").unwrap();
+        let mut places = vec![hint.probe_position];
+        places.extend(watcher.pending.iter().map(|sound| sound.origin).chain(watcher.view.visible.iter().map(|v| v.sample)));
+        // The height tells whether one can walk there.
+        let shift = run.frame_shift();
+        let ground = world::plugin::SimPlugin::nav_provider(&pe_navigation::NavigationPlugin, native("navigation")).unwrap();
+        for [x, z] in [[0., 0.], [2., -2.], [5., 5.], [7., 0.]] {
+            let at = glam::Vec3::new(x + shift[0], 0., z + shift[2]);
+            places.push([at.x, f32::from(u8::from(ground.is_walkable(at))), at.z]);
+        }
+        places
+    });
+}

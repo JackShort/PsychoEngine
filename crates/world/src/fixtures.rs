@@ -62,6 +62,77 @@ pub fn example()->Project{
         material_instances:Default::default(),
     }
 }
+/// Run `p` in cells of 64 m while a courier flies east and a little south, once with an origin
+/// that follows it and once with one that stays. Every root is shared, so it keeps its place in
+/// the world. After each tick both runs must have the same `state` of the script, and the same
+/// `places` but for how far the first has shifted. Seeks and restored states of the plugins
+/// around a shift must go on as the first run did.
+pub fn streamed(mut p:Project,source:&str,plugins:plugin::PluginRegistry,ticks:u32,places:impl Fn(&Run)->Vec<[f32;3]>){
+    let body=serde_json::from_value(serde_json::json!({"sensor":true,"terrain":false,"gravityScale":0,"linearDamping":0,
+        "canSleep":false,"velocity":[120,0,45],"shape":{"type":"sphere","radius":0.4}})).expect("a valid body");
+    p.scene.entities.push(Entity{id:"courier".into(),name:"Courier".into(),parent:None,tags:vec![],
+        components:Components{transform:Transform::at(0.,30.,0.),body:Some(body),driver:Some(Default::default()),..Default::default()}});
+    if p.scene.entities.iter().all(|e|e.components.camera.is_none()){p.scene.entities.append(&mut example().scene.entities);}
+    let shared:Vec<_>=p.scene.entities.iter().filter(|e|e.parent.is_none()).map(|e|&e.id).collect();
+    let levels=serde_json::json!({"version":1,"initial":"start","shared":shared,"references":["courier"],"scenes":{"start":{}},
+        "cells":{"size":64,"origins":{"start":[0,0,0]},"focus":"courier","terrain":{"segments":8,"relief":0,"ridges":0},
+            "stream":{"extent":{"min":[-8,0,-8],"max":[23,0,7]}}}});
+    let play=p.game.play.get_or_insert_default();
+    if play.sdk.is_none(){play.sdk=Some(serde_json::from_value(serde_json::json!({"version":1})).expect("a valid SDK"));}
+    play.levels=Some(serde_json::from_value(levels).expect("a valid catalog"));
+    p.scripts.insert(p.game.rules.clone(),source.into());
+    let code=cook_rules(&sdk::link(&p,source).expect("a linked script")).expect("a valid script");
+    let plugins=std::sync::Arc::new(plugins);
+    let mut open=|recenter:u32|{
+        p.game.play.as_mut().unwrap().levels.as_mut().unwrap().cells.as_mut().unwrap().stream.as_mut().unwrap().recenter=Some(recenter);
+        Run::new_with_plugins(&p,&code,17,0,plugins.clone()).expect("a valid project")
+    };
+    let (mut moving,mut still)=(open(1),open(8));
+    let opened=moving.state.play.as_ref().unwrap().native_states.clone();
+    let (mut digests,mut shifts,mut last)=(vec![moving.state.digest()],vec![],[0.;3]);
+    for tick in 1..=ticks{
+        moving.step().unwrap_or_else(|e|panic!("tick {tick}: {e}"));
+        still.step().unwrap_or_else(|e|panic!("tick {tick} without shifts: {e}"));
+        digests.push(moving.state.digest());
+        let shift=moving.frame_shift();
+        assert_eq!(still.frame_shift(),[0.;3]);
+        if shift!=last{shifts.push(tick);last=shift;}
+        let (a,b)=(&moving.state.play.as_ref().unwrap().state,&still.state.play.as_ref().unwrap().state);
+        assert!(alike(a,b),"tick {tick}, moved by {shift:?}: {a} {b}");
+        let (a,b)=(places(&moving),places(&still));
+        assert_eq!(a.len(),b.len(),"tick {tick}");
+        for (i,(a,b)) in a.iter().zip(&b).enumerate(){
+            let near=(0..3).all(|k|(a[k]-shift[k]-b[k]).abs()<=0.05);
+            assert!(near,"tick {tick}, moved by {shift:?}: place {i} is at {a:?} and not at {b:?}");
+        }
+    }
+    assert!(shifts.len()>1&&last[0]!=0.&&last[2]!=0.,"the origin has moved at {shifts:?} by {last:?}");
+    assert!(!places(&still).is_empty());
+    let shift=shifts[shifts.len()-2];
+    for tick in [shift-1,shift]{
+        moving.seek(tick).unwrap();
+        assert_eq!(moving.state.digest(),digests[tick as usize],"after a seek to tick {tick}");
+        let states=&mut moving.state.play.as_mut().unwrap().native_states;
+        let saved=states.snapshot_map();
+        states.clone_from(&opened);
+        states.restore_from_snapshots(&saved).unwrap();
+        assert_eq!(states.snapshot_map(),saved,"a restored state at tick {tick}");
+        for t in tick+1..=ticks{
+            moving.step().unwrap();
+            assert_eq!(moving.state.digest(),digests[t as usize],"tick {t}, on from a state restored at tick {tick}");
+        }
+    }
+}
+/// The same but for what rounding makes of other coordinates: a hundredth, or a hundredth part.
+fn alike(a:&serde_json::Value,b:&serde_json::Value)->bool{
+    use serde_json::Value::{Array,Number,Object};
+    match (a,b){
+        (Number(a),Number(b))=>a.as_f64().zip(b.as_f64()).is_some_and(|(a,b)|(a-b).abs()<=0.01*b.abs().max(1.)),
+        (Array(a),Array(b))=>a.len()==b.len()&&a.iter().zip(b).all(|(a,b)|alike(a,b)),
+        (Object(a),Object(b))=>a.len()==b.len()&&a.iter().all(|(k,v)|b.get(k).is_some_and(|b|alike(v,b))),
+        _=>a==b,
+    }
+}
 #[cfg(test)]
 mod tests {
  use super::*;

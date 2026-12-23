@@ -7,7 +7,9 @@ use crate::schema::{
     RenderComponent, ScatterComponent, StitchesComponent, SupportStartComponent, SurfaceComponent,
     TextileComponent, WardrobeComponent, read_entity_component_raw,
 };
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
+use world::plugin::shift_place;
 use world::{Entity, Result};
 
 pub const VERTS: usize = 96;
@@ -493,6 +495,8 @@ pub struct ClipMotionData {
 /// Complete resolved indexed-surface input bundle for one tick.
 #[derive(Clone, Debug, Default)]
 pub struct Data {
+    /// How far the origin of a streamed world has moved since the level opened.
+    pub frame: Vec3,
     pub small: bool,
     pub level: u32,
     pub display: u32,
@@ -507,6 +511,17 @@ pub struct Data {
     pub render: Box<Render>,
     pub edge_curves: Option<EdgeCurvesData>,
     pub emblem: Option<[u32; 32]>,
+}
+
+impl Data {
+    /// Move the authored places along with the origin of a streamed world.
+    pub fn enter(&mut self, frame: Vec3) {
+        self.frame = frame;
+        let by = frame.to_array();
+        shift_place(&mut self.surface.rebase, by.map(|v| -v));
+        shift_place(&mut self.playback.origin, by);
+        shift_place(&mut self.playback.previous_origin, by);
+    }
 }
 
 /// All authored cloth components belonging to one scene entity (loaded once on `init`

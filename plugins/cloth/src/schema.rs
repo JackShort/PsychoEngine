@@ -8,7 +8,9 @@ use glam::Vec3;
 use pe_macros::PluginComponent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use world::plugin::shift_place;
 use world::{Entity, Issue, Project, Result, valid_id};
 
 /// Default budgets (generously lifting legacy Wasm `MAX = 2`, `LIVE = 4`, `CAPACITY = 240`).
@@ -415,6 +417,35 @@ impl Default for GarmentPresetConfig {
             rotation: default_identity_quat(),
             garment: GarmentComponent::default(),
         }
+    }
+}
+
+impl ClothConfig {
+    /// The configuration with its places moved along with the origin of a streamed world. The
+    /// authored one stays as it is, so its limits don't depend on where the origin is.
+    pub fn placed(&self, frame: Vec3) -> Cow<'_, Self> {
+        if frame == Vec3::ZERO {
+            return Cow::Borrowed(self);
+        }
+        let by = frame.to_array();
+        let mut out = self.clone();
+        for panel in &mut out.panels {
+            shift_place(&mut panel.position, by);
+        }
+        for garment in &mut out.garments {
+            shift_place(&mut garment.position, by);
+        }
+        for collider in &mut out.colliders {
+            match collider {
+                ClothColliderConfig::Sphere { follow: None, center, .. } => shift_place(center, by),
+                ClothColliderConfig::Capsule { follow: None, a, b, .. } => {
+                    shift_place(a, by);
+                    shift_place(b, by);
+                }
+                _ => {}
+            }
+        }
+        Cow::Owned(out)
     }
 }
 

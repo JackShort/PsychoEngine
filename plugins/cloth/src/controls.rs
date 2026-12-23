@@ -697,6 +697,10 @@ fn handle_sheet_command(
                                 a.mode = arg_u32(args, "mode");
                                 a.space = space;
                                 a.point = arg_vec3(args, "point");
+                                if space == 1 {
+                                    // As authored: `sheet.rebase` holds the moves of the origin.
+                                    a.point -= state.frame;
+                                }
                                 a.body = body;
                                 changed = 1;
                             }

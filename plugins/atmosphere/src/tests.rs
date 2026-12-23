@@ -283,6 +283,46 @@ fn weather_field_evaluates_regions_priority_flow_clouds_and_shelter() {
     assert!((sheltered.wetness - 0.25).abs() < 1e-4);
 }
 
+/// Weather stays where it is when the origin of a streamed world moves, gusts and all.
+#[test]
+fn weather_keeps_its_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("atmosphere"), o = f.level.stream.origin.map(c => c * 64), at = (x, y, z) => v.sample({ point: [x - o[0], y, z - o[2]] })
+        if (f.tick === 1) {
+            v.transition("drift", { id: 1, field: 8192, value: [12, 10, 0], duration: 300 })
+            v.strike("bolt", { id: 4, startTick: 100, point: [14, 0, -8], height: 80, intensity: 1, decay: 60, lightLumens: 90000, lightRadius: 60 })
+        }
+        if (f.tick === 150) v.setSurface("pond", { id: 2, mask: 11, center: [-30 - o[0], 0, 5 - o[2]], radii: [4, 2, 4], wetness: 0.8 })
+        const seen = [at(20, 10, 0), at(0, 55, 0), at(25, 2, 0), at(200, 10, 40), at(-30, 1, 5), at(61, 4, 12)]
+        return { state: { seen, errors: Object.entries(f.results).filter(r => r[1] && r[1].accepted === false) } }
+    }
+    return { step }"#;
+    let shed = json!({"id": "shed", "name": "Shed", "components": {"Transform": {"translation": [60, 2, 12]},
+        "PluginData": {"atmosphere.SurfaceReceiver": {"id": 3, "radii": [5, 3, 5], "wetness": 0.65, "shelter": true}}}});
+    let mut proj = base_project(Some(json!({
+        "global": {"wind": [2, 0, 0], "gust": [3, 0, 1], "rain": 0.1},
+        "regions": [{"id": 1, "center": [0, 10, 0], "radii": [50, 50, 50], "shape": 1, "priority": 1, "fade": 10, "wind": [10, 0, 4],
+            "gust": [4, 1, 2], "rain": 0.85, "extinction": 0.05, "flow": {"axis": [0, 1, 0], "radius": 40, "swirl": 15, "falloff": 1}, "precip": {}}],
+        "clouds": [{"id": 1, "center": [0, 40, 0], "extent": [80, 30, 80], "shape": 2, "coverage": 0.95, "density": 0.5, "shadow": 0.8}],
+        "surfaces": [{"id": 1, "center": [25, 2, 0], "radii": [4, 4, 4], "wetness": 0.25, "shelter": true}],
+    })));
+    proj.scene.entities.push(serde_json::from_value(shed).unwrap());
+    let mut registry = PluginRegistry::new();
+    registry.register(AtmospherePlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("atmosphere").unwrap().as_any().downcast_ref::<AtmosphereState>().unwrap();
+        let mut places: Vec<_> = state.lights.iter().flat_map(|l| [l.position.to_array(), l.previous_position.to_array()]).collect();
+        use crate::schema::{CLOUD, EVENT, REGION, SURFACE};
+        for (group, center) in [(REGION, 1), (CLOUD, 1), (SURFACE, 0), (EVENT, 0)] {
+            for j in 0..state.n[group] as usize {
+                let row = state.p[crate::field::at(group, j) + center];
+                places.push([row[0], row[1], row[2]]);
+            }
+        }
+        places
+    });
+}
+
 // ============================================================================
 // 3. Dynamic Lightning `LightFeed` & Flash Envelope
 // ============================================================================

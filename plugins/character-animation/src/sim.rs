@@ -14,7 +14,7 @@ use crate::codec::{BinDecode, BinEncode, BinReader, BinWriter, normalize_json_fl
 use crate::dialogue;
 use crate::ensemble;
 use crate::matcher;
-use crate::math::{ActorPose, IDENTITY, V2, V4, xyz};
+use crate::math::{ActorPose, IDENTITY, V2, V3, V4, xyz};
 use crate::motion::{self, PerformerTrack};
 use crate::physical;
 use crate::schedule::HeadingHistory;
@@ -28,14 +28,14 @@ use crate::schema::{
     UtteranceComponent, WarpComponent, read_entity_component_raw,
 };
 use crate::speech;
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::BTreeMap;
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx, services::PoseProvider,
+    ScriptMethodDesc, SimPlugin, TickCtx, services::PoseProvider, shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -355,6 +355,79 @@ impl AnimationState {
             "Attachments" => apply_patch(&mut self.attachments, entity, patch_obj, AttachmentsComponent::validate),
             "Adaptation" => apply_patch(&mut self.adaptations, entity, patch_obj, AdaptationComponent::validate),
             _ => Err(format!("unknown character-animation component {component}")),
+        }
+    }
+}
+
+impl AnimationState {
+    /// Move every place in the world. Rigs, motion and grips are relative to an actor.
+    fn shift(&mut self, delta: [f32; 3]) {
+        let shift_all = |places: &mut [&mut V3]| {
+            for place in places {
+                shift_place(&mut place[..], delta);
+            }
+        };
+        let world = |target: &Option<String>| target.as_deref().is_none_or(str::is_empty);
+        for warp in self.warps.values_mut() {
+            shift_all(&mut [&mut warp.origin]);
+            if world(&warp.target) {
+                shift_all(&mut [&mut warp.point]);
+            }
+        }
+        for plan in self.attention_plans.values_mut() {
+            shift_all(&mut [&mut plan.focus]);
+            if world(&plan.anchor) {
+                shift_all(&mut [&mut plan.point]);
+            }
+        }
+        for gaze in self.attentions.values_mut() {
+            shift_all(&mut [&mut gaze.incoming, &mut gaze.prior, &mut gaze.solved]);
+            if world(&gaze.target) {
+                shift_all(&mut [&mut gaze.point]);
+            }
+        }
+        for style in self.attention_styles.values_mut().filter(|s| world(&s.target)) {
+            shift_all(&mut [&mut style.point]);
+        }
+        for gaze in self.attention_roster.rows.values_mut() {
+            shift_all(&mut [&mut gaze.incoming, &mut gaze.prior, &mut gaze.solved]);
+        }
+        for record in &mut self.attention_history.records {
+            for root in record.roots.values_mut() {
+                shift_all(&mut [&mut root.position]);
+            }
+        }
+        for role in self.roles.values_mut() {
+            shift_all(&mut [&mut role.goal]);
+            for contact in role.reached.iter_mut().filter(|c| c[3] > 0.0) {
+                shift_place(contact, delta);
+            }
+        }
+        for puppet in self.puppets.values_mut() {
+            shift_all(&mut [&mut puppet.align]);
+        }
+        for drive in self.drives.values_mut() {
+            shift_all(&mut [&mut drive.animated, &mut drive.solved, &mut drive.frozen]);
+        }
+        for body in self.body_room.actors.values_mut() {
+            shift_all(&mut [&mut body.root]);
+            shift_all(&mut body.prev.each_mut());
+            for goal in body.goals.iter_mut().filter(|g| g.id != 0) {
+                shift_all(&mut [&mut goal.endpoint, &mut goal.achieved]);
+                if goal.space == 0 {
+                    shift_all(&mut [&mut goal.point]);
+                }
+            }
+        }
+        for input in self.pose_inputs.values_mut() {
+            for joint in input.current.iter_mut().chain(&mut input.prior) {
+                shift_place(joint, delta);
+            }
+        }
+        for joints in self.pose_cache.values_mut() {
+            for joint in joints.current.iter_mut().chain(&mut joints.previous) {
+                joint.w_axis += Vec3::from_array(delta).extend(0.0);
+            }
         }
     }
 }
@@ -740,6 +813,15 @@ impl SimPlugin for AnimationPlugin {
             ctx.poses,
         )?;
         matcher::warp(ctx.tick, &mut anim.warps, &anim.movers, ctx.physics, ctx.poses)?;
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let anim = state
+            .as_any_mut()
+            .downcast_mut::<AnimationState>()
+            .ok_or("invalid AnimationState")?;
+        anim.shift(delta);
         Ok(())
     }
 

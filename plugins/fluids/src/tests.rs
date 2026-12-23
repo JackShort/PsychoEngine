@@ -220,6 +220,58 @@ fn native_large_grid_removes_wasm_caps_and_packs_gpu_cleanly() {
     assert!(header_shape[3] <= 96.0);
 }
 
+/// Water, smoke, and all that belongs to them stay where they are when the origin of a streamed
+/// world moves.
+#[test]
+fn regions_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"
+        const region = (id, more) => ({ region: id, size: [4, 4, 4], ...more })
+        function step(f) {
+            const v = f.plugin("fluids")
+            if (f.tick === 1) {
+                v.create("gas", region(1, { solver: 2, resolution: [6, 6, 6], center: [40, 3, -8], initialHeat: 0.8, initialConcentration: 0.5 }))
+                v.create("pool", region(2, { solver: 3, mode: 3, resolution: [8, 1, 8], center: [-6, 2, 5], initialVolume: 8 }))
+                v.create("drops", region(3, { solver: 5, resolution: [6, 6, 6], center: [12, 2, 30], particles: 96 }))
+                v.create("lake", region(4, { solver: 3, mode: 3, resolution: [8, 1, 8], center: [-2, 2, 5], initialVolume: 1 }))
+            }
+            if (f.tick === 2) {
+                v.radiator("glow", { region: 1, enabled: true, ambientK: 290, fullHeatK: 1800, emissivity: 0.9 })
+                v.detail("flames", { region: 1, enabled: true })
+                v.emitter("fire", { region: 1, id: 1, center: [40, 2, -8], half: [0.5, 0.5, 0.5], flowM3s: 0.4, heat: 1, concentration: 0.6, velocity: [0, 1, 0] })
+                v.nozzle("mouth", { region: 1, source: 1, center: [40, 2, -8], half: [0.4, 0.2, 0.4], velocity: [0, 1, 0] })
+                v.field("push", { region: 1, id: 1, kind: 1, center: [40.5, 3, -8], half: [1, 1, 1], vector: [1, 0, 0], strength: 2 })
+                v.emitter("tap", { region: 2, id: 1, center: [-7, 2, 5], half: [0.5, 1, 0.5], flowM3s: 0.3 })
+                v.drain("sink", { region: 2, id: 2, center: [-5, 2, 5], half: [0.5, 1, 0.5], flowM3s: 0.2 })
+                v.collider("post", { region: 2, id: 1, center: [-6, 2, 6], half: [0.4, 2, 0.4] })
+                v.emitter("rain", { region: 3, id: 1, center: [12, 3, 30], half: [0.5, 0.5, 0.5], flowM3s: 0.2, velocity: [0.5, -1, 0] })
+                v.watch("float", { region: 3, id: 1, center: [12, 0.5, 30], half: [0.4, 0.4, 0.4] })
+            }
+            return { state: { errors: Object.values(f.results).filter(r => r && r.accepted === false) } }
+        }
+        return { step }
+    "#;
+    let mut p = empty_project();
+    p.game.plugin_configs.insert("fluids".into(), json!({}));
+    let mut registry = PluginRegistry::new();
+    registry.register(FluidsPlugin).unwrap();
+    world::fixtures::streamed(p, source, registry, 240, |run| {
+        let state = run.plugin_state("fluids").unwrap().as_any().downcast_ref::<FluidsState>().unwrap();
+        let mut places = Vec::new();
+        for r in &state.regions {
+            places.push(r.domain.center);
+            places.extend(r.sources.iter().map(|x| x.geo.center).chain(r.colliders.iter().map(|x| x.geo.center)));
+            places.extend(r.sensors.iter().map(|x| x.geo.center).chain(r.detail.nozzles.iter().map(|x| x.geo.center)));
+            places.extend(r.fields.iter().map(|x| x.center));
+            places.extend(r.emission.light.iter().flat_map(|x| [x.position.to_array(), x.previous_position.to_array()]));
+        }
+        for (slot, _) in state.gpu_slot_region_ids.iter().enumerate().filter(|(_, id)| **id != 0) {
+            let row = state.gpu_flow[slot].rows[1];
+            places.push([row[0], row[1], row[2]]);
+        }
+        places
+    });
+}
+
 #[test]
 fn all_five_solvers_run_and_satisfy_queries() {
     let proj = empty_project();

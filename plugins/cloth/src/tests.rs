@@ -639,6 +639,70 @@ fn multi_garment_and_multi_panel_lift_legacy_caps() {
     assert_eq!(cloth.garment_packets.len(), 10);
 }
 
+/// Cloth, its colliders and what it hangs on stay where they are when the origin of a streamed
+/// world moves.
+#[test]
+fn cloth_keeps_its_place_when_the_frame_origin_moves() {
+    let mut proj = blank_project();
+    let mut cfg = ClothConfig { wind: [1.5, 0.0, 0.5], ..Default::default() };
+    cfg.panels.push(PanelConfig {
+        id: "curtain".into(),
+        position: [4.0, 2.5, -7.0],
+        ..Default::default()
+    });
+    cfg.colliders.push(ClothColliderConfig::Sphere {
+        id: "ball".into(),
+        follow: None,
+        center: [4.0, 2.0, -6.8],
+        radius: 0.45,
+    });
+    cfg.colliders.push(ClothColliderConfig::Capsule {
+        id: "rail".into(),
+        follow: None,
+        a: [-8.0, 1.6, 3.2],
+        b: [-7.0, 1.6, 3.2],
+        radius: 0.2,
+    });
+    cfg.garments.push(GarmentPresetConfig {
+        id: "coat".into(),
+        actor: None,
+        position: [11.0, 1.8, -6.0],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        garment: GarmentComponent::default(),
+    });
+    let mut banner = make_entity("banner", [20.0, 3.0, 2.0], None);
+    attach_plugin_data(&mut banner, "Fabric", json!({}));
+    let mut hero = make_entity("hero", [-15.0, 1.8, 9.0], None);
+    attach_plugin_data(&mut hero, "Garment", serde_json::to_value(GarmentComponent::default()).unwrap());
+    proj.scene.entities.extend([banner, hero]);
+    for (id, at) in [("sheet", [-7.5, 2.5, 3.0]), ("seen", [30.0, 2.5, 3.0])] {
+        let mut e = make_entity(id, at, None);
+        for (k, v) in minimal_indexed_components().as_object().unwrap() {
+            attach_plugin_data(&mut e, k, v.clone());
+        }
+        if id == "seen" {
+            e.components.visual = Some(serde_json::from_value(json!({"kind": "box"})).unwrap());
+        }
+        proj.scene.entities.push(e);
+    }
+    proj.game.plugin_configs.insert("cloth".into(), serde_json::to_value(&cfg).unwrap());
+    let mut registry = PluginRegistry::new();
+    registry.register(ClothPlugin).unwrap();
+    world::fixtures::streamed(proj, "return { step() { return {} } }", registry, 180, |run| {
+        let state = run.plugin_state("cloth").unwrap().as_any().downcast_ref::<ClothState>().unwrap();
+        let mut places = Vec::new();
+        for panel in state.panels.values() {
+            places.extend(panel.x.iter().chain([&panel.origin, &panel.m.center]).map(|x| x.to_array()));
+        }
+        places.extend(state.sheets.values().flat_map(|sheet| [sheet.origin.to_array(), sheet.m.center.to_array()]));
+        places.extend(state.garment_history.values().map(|garment| garment.center.to_array()));
+        for row in state.panel_packets.iter().flat_map(|p| &p[4..]).chain(state.garment_packets.iter().map(|p| &p[0])) {
+            places.push([row[0], row[1], row[2]]);
+        }
+        places
+    });
+}
+
 // ============================================================================
 // 4. AtmosphereField Wind Coupling & Analytical Colliders
 // ============================================================================

@@ -23,7 +23,7 @@ use std::any::Any;
 use world::plugin::services::{LightFeed, PluginLight};
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -839,6 +839,42 @@ impl FluidsState {
         }
 
         self.gpu_detail = packets;
+    }
+
+    /// Move every place in the world, in the regions and in the packets made from them.
+    fn shift(&mut self, delta: [f32; 3]) {
+        for r in &mut self.regions {
+            shift_place(&mut r.domain.center, delta);
+            let geos = (r.sources.iter_mut().map(|x| &mut x.geo))
+                .chain(r.colliders.iter_mut().map(|x| &mut x.geo))
+                .chain(r.sensors.iter_mut().map(|x| &mut x.geo))
+                .chain(r.detail.nozzles.iter_mut().map(|x| &mut x.geo));
+            for geo in geos {
+                shift_place(&mut geo.center, delta);
+            }
+            for field in &mut r.fields {
+                shift_place(&mut field.center, delta);
+            }
+            r.boundary.height += delta[1];
+            if let Some(light) = &mut r.emission.light {
+                light.position += Vec3::from_array(delta);
+                light.previous_position += Vec3::from_array(delta);
+            }
+            if let Some(display) = &mut r.cached_display {
+                display.shift(delta);
+            }
+        }
+        for (slot, id) in self.gpu_slot_region_ids.iter().enumerate() {
+            let Some(region) = self.regions.iter().find(|r| *id != 0 && r.domain.id == *id) else {
+                continue;
+            };
+            self.gpu_flow[slot].shift(delta);
+            if region.detail.on()
+                && let Some(packets) = &mut self.gpu_detail
+            {
+                detail::shift_region(&mut packets.spec[slot], region.fields.len(), delta);
+            }
+        }
     }
 }
 
@@ -1807,6 +1843,15 @@ impl SimPlugin for FluidsPlugin {
     fn light_feed<'a>(&self, state: &'a dyn PluginState) -> Option<&'a dyn LightFeed> {
         let fluids = state.as_any().downcast_ref::<FluidsState>()?;
         Some(fluids)
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let fluids = state
+            .as_any_mut()
+            .downcast_mut::<FluidsState>()
+            .ok_or("invalid FluidsState")?;
+        fluids.shift(delta);
+        Ok(())
     }
 
     fn carry(

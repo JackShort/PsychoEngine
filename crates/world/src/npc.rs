@@ -293,6 +293,8 @@ pub trait NpcStorageHandle: Send + Sync + std::fmt::Debug {
         changes: Changes,
     ) -> Result<()>;
     fn carry_from(&mut self, old: Option<&Storage>, carried: &Set<String>, tick: u32);
+    /// The origin of a streamed world has moved: add `delta` to every place in the world.
+    fn shift(&mut self, delta: [f32; 3]);
 }
 
 pub trait NpcHost: Send + Sync {
@@ -442,6 +444,9 @@ impl Storage {
     }
     pub fn carry_from(&mut self, old: Option<&Storage>, carried: &Set<String>, tick: u32) {
         self.0.carry_from(old, carried, tick)
+    }
+    pub fn shift(&mut self, delta: [f32; 3]) {
+        self.0.shift(delta)
     }
 }
 

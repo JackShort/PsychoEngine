@@ -21,7 +21,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -95,6 +95,30 @@ pub struct DestructionState {
 }
 
 impl DestructionState {
+    /// Move every place in the world, in the state and in the packets made from it.
+    fn shift(&mut self, delta: [f32; 3]) {
+        for rt in self.collections.values_mut() {
+            if rt.collection.support.is_none() {
+                shift_place(&mut rt.collection.rest, delta);
+            }
+            let seen = rt.history.kind.iter().zip(&mut rt.history.point);
+            for (_, point) in seen.filter(|(kind, _)| **kind != 0) {
+                shift_place(point, delta);
+            }
+            let tail = &mut rt.contact_tail;
+            for (axis, by) in [&mut tail.x, &mut tail.y, &mut tail.z].into_iter().zip(delta) {
+                axis.iter_mut().for_each(|v| *v += by);
+            }
+            if let Some(debris) = &mut rt.debris {
+                debris.floor += delta[1];
+            }
+        }
+        for packet in &mut self.debris_packets {
+            shift_place(&mut packet[0], delta);
+            packet[5][0] += delta[1];
+        }
+    }
+
     pub fn from_project(project: &Project, config: DestructionConfig) -> Result<Self> {
         config.validate()?;
         let mut collections: BTreeMap<String, CollectionRuntime> = BTreeMap::new();
@@ -1257,6 +1281,15 @@ impl SimPlugin for DestructionPlugin {
         )
         .map_err(|code| format!("destruction.debris.publish failed (code {code})"))?;
 
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let destruction = state
+            .as_any_mut()
+            .downcast_mut::<DestructionState>()
+            .ok_or("invalid DestructionState")?;
+        destruction.shift(delta);
         Ok(())
     }
 

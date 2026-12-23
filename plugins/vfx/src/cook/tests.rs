@@ -106,7 +106,8 @@ fn independent_effects_share_resources() -> Check<()> {
             // repr(C), initialized arrays of four-byte words only.
             let bytes=unsafe{std::slice::from_raw_parts((&*state as *const sim::State).cast::<u8>(),sim::STATE_BYTES)};
             let (legacy,casts)=bytes.split_at(403624);
-            assert_eq!(casts,&[0u8;128]);
+            // The scene casts, and how far the origin of a streamed world has moved.
+            assert_eq!(casts,&[0u8;128+12]);
             let mut old=legacy.to_vec();
             for i in sim::pre_library_offsets().into_iter().rev(){
                 assert_eq!(&old[i..i+4],&[0;4]);

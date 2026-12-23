@@ -535,6 +535,10 @@ impl State {
                 push_particle(out, &self.particles[s]);
             }
         }
+        // Only a world whose origin has moved has these.
+        if self.frame != [0.; 3] {
+            push_f32s(out, &self.frame);
+        }
     }
 
     pub fn decode_canonical(plan: &Plan, bytes: &[u8], off: &mut usize) -> Result<Box<Self>, String> {
@@ -606,6 +610,9 @@ impl State {
                 let idx = slot(e, s.heads[ei], j);
                 s.particles[idx] = read_particle(bytes, off)?;
             }
+        }
+        if *off < bytes.len() {
+            s.frame = read_f32s(bytes, off)?;
         }
 
         Ok(s)

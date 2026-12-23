@@ -111,7 +111,7 @@ fn bounded_event_plan_and_compatible_lamps() {
     assert!(p.has_lights());
     assert_eq!((p.version(), p.encoded_len()), (4, 76320));
     assert_eq!(p.signals[0][0].copy, [0, 0, 1, 0]);
-    assert_eq!(sim::STATE_BYTES, 403752);
+    assert_eq!(sim::STATE_BYTES, 403764);
     let mut state = Box::new(sim::State::EMPTY);
     state.play(p, 1, 3, [0.; 3], 0);
     for tick in 1..=17 {

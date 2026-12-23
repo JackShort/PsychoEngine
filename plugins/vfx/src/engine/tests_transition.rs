@@ -185,12 +185,12 @@ fn default_compatibility_invalid_retry_and_reconfigure(){
     assert!(s.inspect(h).unwrap().quality.reduced());
     assert_eq!(s.reconfigure(&fixed,&p).status,ACCEPTED);
     assert_eq!(s.inspect(h).unwrap().quality.priority(),245);
-    assert_eq!(STATE_BYTES,403752);
+    assert_eq!(STATE_BYTES,403764);
 }
 
 #[test]
 fn topology_restarts_with_same_instance_controls_and_attachment() {
-    assert_eq!(STATE_BYTES, 403752);
+    assert_eq!(STATE_BYTES, 403764);
     let old = original();
     let next = replacement(&old);
     let mut s = Box::new(State::EMPTY);

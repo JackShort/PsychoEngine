@@ -25,7 +25,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{Issue, Project, Result, valid_id};
 
@@ -387,6 +387,35 @@ impl AudioState {
 
     pub fn effective_acoustics(&self) -> AcousticsConfig {
         self.config.acoustics.clone().unwrap_or_default()
+    }
+
+    /// Move every place in the world. An attached one is read again in the next tick.
+    fn shift(&mut self, delta: [f32; 3]) {
+        shift_place(&mut self.listener.at, delta);
+        for center in self.rooms.values_mut().filter_map(|r| r.center.as_mut()) {
+            shift_place(center, delta);
+        }
+        for portal in self.portals.values_mut() {
+            shift_place(&mut portal.at, delta);
+        }
+        for zone in &mut self.zones {
+            shift_place(&mut zone.center, delta);
+        }
+        for emitter in self.emitters.values_mut() {
+            shift_place(&mut emitter.at, delta);
+            if let Some(doppler) = &mut emitter.doppler {
+                shift_place(&mut doppler.at, delta);
+                shift_place(&mut doppler.ear, delta);
+            }
+        }
+        for at in self.active_cues.values_mut().filter_map(|c| c.at.as_mut()) {
+            shift_place(at, delta);
+        }
+        for command in &mut self.last_commands {
+            if let AudioCommand::Sound { at: Some(at), .. } = command {
+                shift_place(at, delta);
+            }
+        }
     }
 
     fn refresh_entity_poses(&mut self, ctx: &TickCtx<'_>) {
@@ -1485,6 +1514,15 @@ impl SimPlugin for AudioPlugin {
 
         audio.commit_bus(bus);
         audio.listener.cut = false;
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let audio = state
+            .as_any_mut()
+            .downcast_mut::<AudioState>()
+            .ok_or("invalid AudioState")?;
+        audio.shift(delta);
         Ok(())
     }
 

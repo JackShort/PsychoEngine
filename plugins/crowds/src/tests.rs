@@ -617,6 +617,55 @@ fn flow_field_reroutes_on_link_closure() {
     assert!((cell1_after["distance"].as_f64().unwrap() - 7.0).abs() < 1e-4);
 }
 
+/// Goals, gates, seats, corridors and streets stay where they are when the origin of a streamed
+/// world moves, and everyone goes on as if nothing had happened.
+#[test]
+fn places_stay_put_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const k = f.plugin("crowds")
+        if (f.tick === 1) {
+            k.configure("fast", { group: 1, limits: [1.6, 8, 6, 0.08] })
+            k.move("walk", { group: 1, destination: [9, 0.9, 12] })
+            k.gate("door", { group: 1, id: 3, center: [0, 0.9, 12], width: 2 })
+            k.configure("calm", { group: 2, limits: [1.4, 8, 6, 0.08] })
+            k.steering("shy", { group: 2, interest: [-4, 0.9, -6], influences: [1, 0, 0, 0.2] })
+            k.nodes("n", { first: 1, count: 3, points: [[-10, 0, -20], [-2, 0, -20], [6, 0, -16]] })
+            k.links("l", { first: 1, count: 2, rows: [[1, 2, 8, 2], [2, 3, 9, 2]] })
+            k.flowField("ff", { field: 1, goal: 3 })
+            k.move("flow", { group: 3, destination: [6, 0.9, -16], field: 1 })
+            k.interactionPoint("bench", { point: 1, capacity: 2, origin: [14, 0.9, 2], offsets: [[0, 0, 0], [1, 0, 0]] })
+            k.reserve("sit", { id: 4, point: 1 })
+            k.goal("alone", { id: 5, destination: [-12, 0.9, 6] })
+            k.stream("a", { stream: 1, count: 12, columns: 3, origin: [24, 0, 30], direction: [1, 0, 0], distance: 18 })
+            k.stream("b", { stream: 2, count: 12, columns: 3, origin: [30, 0, 24], direction: [0, 0, 1], distance: 18 })
+            k.junction("j", { stream: 1, other: 2, quantum: 120, clearance: 0.12 })
+            k.audience("crowd", { count: 40, columns: 10, origin: [10, 0, 40], step: [1, 0.1, 1] })
+        }
+        return { state: { errors: Object.entries(f.results).filter(r => r[1] && r[1].accepted === false) } }
+    }
+    return { step }"#;
+    let mut p = flat_project(Some(json!({})));
+    p.game.play.get_or_insert_default().physics.gravity = [0.0, 0.0, 0.0];
+    let walkers = [([-9.0, 12.0], 1), ([-9.5, 13.0], 1), ([-5.0, -6.0], 2), ([12.0, 0.0], 0), ([-8.0, 4.0], 0), ([-10.0, -20.0], 3)];
+    for (i, ([x, z], group)) in walkers.into_iter().enumerate() {
+        add_walker(&mut p, &format!("w{i}"), [x, 0.91, z], json!({"id": i + 1, "group": group}), true, false);
+    }
+    add_obstacle(&mut p, "post", [3.0, 1.0, 12.2], [0.4, 1.0, 0.4], 0.3);
+    let mut registry = PluginRegistry::new();
+    registry.register(CrowdsPlugin).unwrap();
+    world::fixtures::streamed(p, source, registry, 240, |run| {
+        let state = run.plugin_state("crowds").unwrap().as_any().downcast_ref::<CrowdsState>().unwrap();
+        let mut places = Vec::new();
+        places.extend(state.members.iter().filter(|m| m.actor_key != 0).flat_map(|m| [m.pos, m.old, m.target, m.goal]));
+        places.extend(state.groups[1..4].iter().flat_map(|g| [g.goal, g.interest, g.gate.center]));
+        places.extend(state.points.iter().filter(|p| p.capacity != 0).flat_map(|p| [p.pos, p.origin]));
+        places.extend(state.planner.nodes.iter().filter(|n| n.valid != 0).map(|n| n.pos));
+        places.extend(state.district.lanes.iter().filter(|l| l.n != 0).map(|l| l.origin));
+        places.extend(state.gpu_figures.iter().skip(1).step_by(4).map(|row| [row[0], row[1], row[2]]));
+        places
+    });
+}
+
 #[test]
 fn surface_imports_engine_walk_mesh_and_refuses_manual_link_edit() {
     pe_navigation::register_sim();

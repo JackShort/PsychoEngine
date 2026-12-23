@@ -358,6 +358,9 @@ pub struct State {
     pending: [[Pending; EVENT_GROUPS]; 2],
     particles: [Particle; SLOTS],
     pub scene_casts: [[u32; 2]; EMITTERS],
+    /// How far the origin of a streamed world has moved since the level opened.
+    /// Places written in the plan are those of the opening level, so add it to them.
+    pub(crate) frame: Vec3,
 }
 pub const STATE_BYTES: usize = core::mem::size_of::<State>();
 const _: () = assert!(STATE_BYTES <= 512 * 1024);
@@ -405,6 +408,57 @@ impl State {
     }
     pub fn queued(&self) -> u32 {
         self.count
+    }
+
+    /// Move every place in the world. Attached instances keep their offset.
+    pub fn shift(&mut self, delta: Vec3) {
+        let shift = |place: &mut Vec3| *place = add(*place, delta);
+        shift(&mut self.frame);
+        for v in &mut self.instances {
+            shift(&mut v.previous.position);
+            shift(&mut v.current.position);
+            if v.owner == 0 {
+                shift(&mut v.offset)
+            }
+            if v.has_surface != 0 {
+                shift(&mut v.surface.point)
+            }
+        }
+        for s in &mut self.emitters {
+            if s.max_life != 0. {
+                shift(&mut s.bounds_min);
+                shift(&mut s.bounds_max)
+            }
+            if s.last_contact_tick != 0 {
+                shift(&mut s.last_contact)
+            }
+            if s.last_child_tick != 0 {
+                shift(&mut s.last_child)
+            }
+        }
+        for event in self.pending.as_flattened_mut() {
+            shift(&mut event.point)
+        }
+        for a in &mut self.particles {
+            shift(&mut a.body.position);
+            shift(&mut a.body.previous);
+            shift(&mut a.origin)
+        }
+    }
+
+    /// Programs read and write the places of the opening level, as the plan does.
+    fn at_opening(frame: Vec3, b: &mut ir::Particle, run: impl FnOnce(&mut ir::Particle) -> bool) -> bool {
+        if frame == [0.; 3] {
+            return run(b);
+        }
+        let (position, previous) = (b.position, b.previous);
+        b.position = sub(position, frame);
+        b.previous = sub(previous, frame);
+        let given = b.position;
+        let done = run(b);
+        b.position = if b.position == given { position } else { add(b.position, frame) };
+        b.previous = previous;
+        done
     }
 
     // Each physical cell initially owns one unique low eleven-bit token.

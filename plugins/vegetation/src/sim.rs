@@ -26,7 +26,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{Issue, Project, Result, Terrain};
 
@@ -84,6 +84,9 @@ pub struct VegetationState {
     pub resolved_wind: [f32; 3],
     pub resolved_wetness: f32,
     pub resolved_snow: f32,
+    /// How far the origin of a streamed world has moved since the level opened, for the
+    /// places in `config` and of the tramplers, which stay as authored.
+    pub frame: [f32; 3],
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub stand_entities: Vec<(Vec3, StandComponent)>,
@@ -91,6 +94,8 @@ pub struct VegetationState {
     pub gpu_instances: Vec<GpuFoliageInstance>,
     pub gpu_instances_generation: u64,
     pub gpu_bend_sources: Vec<GpuBendSource>,
+    /// The instances were made without the live ground and water, and wait for the next tick.
+    provisional: bool,
 }
 
 impl VegetationState {
@@ -204,11 +209,13 @@ impl VegetationState {
             resolved_wind,
             resolved_wetness: project.game.environment.rain * 0.65,
             resolved_snow: 0.0,
+            frame: [0.0; 3],
             stand_entities,
             terrain_snapshot,
             gpu_instances: Vec::new(),
             gpu_instances_generation: 0,
             gpu_bend_sources: Vec::new(),
+            provisional: false,
             config,
             climate,
         };
@@ -220,6 +227,7 @@ impl VegetationState {
     pub fn rebuild_derived(&mut self, water: Option<&dyn world::plugin::services::WaterField>) {
         self.gpu_instances = build_gpu_instances(
             &self.config,
+            self.frame,
             self.world_seed,
             &self.terrain_snapshot,
             water,
@@ -231,6 +239,45 @@ impl VegetationState {
         );
         self.gpu_instances_generation = self.gpu_instances_generation.wrapping_add(1);
         self.rebuild_gpu_bend_sources();
+        self.provisional = false;
+    }
+
+    /// Move every place in the world, in the state and in what was made from it for drawing.
+    fn shift(&mut self, delta: [f32; 3]) {
+        let shift_xz = |xz: &mut [f32]| {
+            xz[0] += delta[0];
+            xz[1] += delta[2];
+        };
+        shift_place(&mut self.frame, delta);
+        self.climate.water += delta[1];
+        for plot in self.roster.values_mut() {
+            shift_place(&mut plot.authored_pos, delta);
+        }
+        for plant in self.plants.iter_mut().chain(&mut self.dormant) {
+            plant.x += delta[0];
+            plant.z += delta[2];
+        }
+        let steps = self.tramplers.values_mut().filter_map(|t| t.prev_xz.as_mut());
+        steps.chain(self.body_prev_xz.values_mut()).for_each(|xz| shift_xz(xz));
+        for contact in &mut self.contacts {
+            shift_xz(&mut contact.from);
+            shift_xz(&mut contact.to);
+        }
+        for (at, _) in &mut self.stand_entities {
+            *at += Vec3::from_array(delta);
+        }
+        for instance in &mut self.gpu_instances {
+            shift_place(&mut instance.pos_height, delta);
+        }
+        self.gpu_instances_generation = self.gpu_instances_generation.wrapping_add(1);
+        for source in &mut self.gpu_bend_sources {
+            source.segment.chunks_mut(2).for_each(shift_xz);
+        }
+    }
+
+    /// Where a trampler without a body stands.
+    fn trampler_place(&self, authored: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|i| authored[i] + self.frame[i])
     }
 
     pub fn rebuild_gpu_bend_sources(&mut self) {
@@ -290,7 +337,7 @@ impl VegetationState {
         let ids: Vec<(String, [f32; 3])> = self
             .tramplers
             .iter()
-            .map(|(id, t)| (id.clone(), t.authored_pos))
+            .map(|(id, t)| (id.clone(), self.trampler_place(t.authored_pos)))
             .collect();
         for (id, authored) in ids {
             let pos = self.resolve_entity_pos(&id, authored, ctx);
@@ -329,7 +376,7 @@ impl VegetationState {
         let trampler_list: Vec<(String, TramplerComponent, [f32; 3], Option<[f32; 2]>)> = self
             .tramplers
             .iter()
-            .map(|(id, t)| (id.clone(), t.config, t.authored_pos, t.prev_xz))
+            .map(|(id, t)| (id.clone(), t.config, self.trampler_place(t.authored_pos), t.prev_xz))
             .collect();
         for (id, cfg, authored, prev_xz) in trampler_list {
             if self.contacts.len() >= max_contacts {
@@ -449,6 +496,9 @@ impl VegetationState {
                 .all(|(r, p)| r.entity_id == p.entity_id && r.input.stable == p.stable);
 
         if self.dirty == 0 && !due && same_roster {
+            if self.provisional {
+                self.rebuild_derived(ctx.water());
+            }
             return Ok(());
         }
 
@@ -1564,6 +1614,11 @@ impl PluginState for VegetationState {
         w.f32(self.resolved_wetness);
         w.f32(self.resolved_snow);
 
+        // Only a world whose origin has moved has these.
+        if self.frame != [0.0; 3] {
+            w.f32s(&self.frame);
+        }
+
         w.0
     }
 
@@ -1747,6 +1802,7 @@ impl PluginState for VegetationState {
         let resolved_wind = r.f32_array()?;
         let resolved_wetness = r.f32()?;
         let resolved_snow = r.f32()?;
+        let frame: [f32; 3] = if r.pos < bytes.len() { r.f32_array()? } else { [0.0; 3] };
 
         if r.pos != bytes.len() {
             return Err("trailing bytes in vegetation snapshot".into());
@@ -1785,7 +1841,12 @@ impl PluginState for VegetationState {
         self.resolved_wind = resolved_wind;
         self.resolved_wetness = resolved_wetness;
         self.resolved_snow = resolved_snow;
+        for (at, _) in &mut self.stand_entities {
+            *at += Vec3::from_array(frame) - Vec3::from_array(self.frame);
+        }
+        self.frame = frame;
         self.rebuild_derived(None);
+        self.provisional = true;
         Ok(())
     }
 }
@@ -1839,6 +1900,15 @@ impl SimPlugin for VegetationPlugin {
         s.update_environment_coupling(ctx);
         s.update_trampling_contacts(ctx);
         s.pulse(ctx)
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let s = state
+            .as_any_mut()
+            .downcast_mut::<VegetationState>()
+            .ok_or_else(|| "invalid vegetation state".to_string())?;
+        s.shift(delta);
+        Ok(())
     }
 
     fn carry(

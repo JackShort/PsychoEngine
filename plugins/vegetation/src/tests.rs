@@ -677,6 +677,51 @@ fn atmosphere_and_water_field_coupling_and_optional_dependency_ordering() {
     );
 }
 
+/// Plants, trodden grass and the climate of a place stay where they are when the origin of a
+/// streamed world moves.
+#[test]
+fn plants_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("vegetation"), o = f.level.stream.origin, at = (x, z) => [x - o[0] * 64, z - o[2] * 64]
+        if (f.tick === 1) {
+            v.calendar("fast", { day: 100, interval: 20, days: 2 })
+            v.trample("path", { from: at(-3, 1), to: at(3, 1), radius: 1.2, strength: 1 })
+        }
+        if (f.tick === 90) v.sow("seeds", { center: at(8, 2), radius: 6, amount: 0.8, guild: 2 })
+        if (f.tick === 100) v.disturb("fire", { center: at(-9, -4), radius: 4, amount: 0.7 })
+        if (f.tick === 120) v.trample("trail", { from: at(5, -2), to: at(9, -2), radius: 1, strength: 0.8 })
+        return { state: { sites: [at(8, 2), at(-9, -4), at(20, 0)].map(point => v.site({ point })), total: v.page({}).total } }
+    }
+    return { step }"#;
+    let mut proj = flat_project(Some(json!({
+        "canopies": [{"id": "wood", "center": [30, 0, 10], "radiusM": 8, "heightM": 6, "guild": 3}],
+        "stands": [{"id": "grove", "biome": "woodland", "bounds": [-22, -12, -8, 12]}]
+    })));
+    for (i, [x, z]) in [[8.0, 2.0], [-9.0, -4.0], [9.5, 3.0]].into_iter().enumerate() {
+        add_plot_entity(&mut proj, &format!("plot{i}"), [x, 0.0, z], json!({}), false);
+    }
+    let more = [
+        json!({"id": "cart", "name": "Cart", "components": {"Transform": {"translation": [2, 0.5, 6]},
+            "Body": {"kind": "dynamic", "gravityScale": 0, "terrain": false, "linearDamping": 0, "velocity": [1.5, 0, 0], "shape": {"type": "sphere", "radius": 0.4}},
+            "PluginData": {"vegetation.Trampler": {"radius": 0.9}}}}),
+        json!({"id": "stone", "name": "Stone", "components": {"Transform": {"translation": [4, 0, -6]}, "PluginData": {"vegetation.Trampler": {"radius": 1.1}}}}),
+        json!({"id": "copse", "name": "Copse", "components": {"Transform": {"translation": [-30, 0, 20]}, "PluginData": {"vegetation.Stand": {"radiusM": 6}}}}),
+    ];
+    proj.scene.entities.extend(more.map(|e| serde_json::from_value(e).unwrap()));
+    let mut registry = PluginRegistry::new();
+    registry.register(VegetationPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("vegetation").unwrap().as_any().downcast_ref::<VegetationState>().unwrap();
+        let flat = |xz: [f32; 2]| [xz[0], 0.0, xz[1]];
+        let mut places: Vec<_> = state.roster.values().map(|plot| plot.authored_pos).chain(state.plants.iter().map(|p| [p.x, 0.0, p.z])).collect();
+        places.extend(state.contacts.iter().flat_map(|c| [flat(c.from), flat(c.to)]));
+        places.extend(state.body_prev_xz.values().copied().map(flat).chain(state.stand_entities.iter().map(|(at, _)| at.to_array())));
+        places.extend(state.gpu_instances.iter().map(|i| [i.pos_height[0], i.pos_height[1], i.pos_height[2]]));
+        places.extend(state.gpu_bend_sources.iter().flat_map(|b| [[b.segment[0], 0.0, b.segment[1]], [b.segment[2], 0.0, b.segment[3]]]));
+        places
+    });
+}
+
 // ============================================================================
 // 4. Swept-Disk Trampling, Bend Recovery & Coating
 // ============================================================================

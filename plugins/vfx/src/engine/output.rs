@@ -316,7 +316,7 @@ impl State {
                                 .max(s.point[1] + s.velocity[1] * (self.tick - s.tick) as f32 * DT)
                         }
                     } else if m.mode & (TERRAIN | plan::SCENE | plan::SDF) == 0 {
-                        ground = ground.max(m.a[0])
+                        ground = ground.max(m.a[0] + self.frame[1])
                     }
                 }
             }

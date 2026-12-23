@@ -63,7 +63,7 @@ fn before(p: &Sheet, d: &Data, c: &PanelFabric, tick: u32, gravity: Vec3) -> u32
     ] {
         h = mix(h, v);
     }
-    for x in [gravity, p.origin, p.rebase, c.wind] {
+    for x in [gravity, p.origin - d.frame, p.rebase + d.frame, c.wind] {
         h = mix_xyz(h, x);
     }
     for i in 0..p.n as usize {
@@ -119,6 +119,7 @@ fn unpack(
     if !clip.enabled {
         return Ok(None);
     }
+    let frame = d.frame;
     let b = &mut d.playback;
     if b.enabled || clip.words.len() < 896 {
         return Err(13);
@@ -147,8 +148,8 @@ fn unpack(
     b.topology = w[2];
     b.binding = w[3];
     b.sample_tick = w[4];
-    b.origin = vec(8)?;
-    b.previous_origin = vec(11)?;
+    b.origin = (Vec3::from_array(vec(8)?) + frame).to_array();
+    b.previous_origin = (Vec3::from_array(vec(11)?) + frame).to_array();
     b.wind = vec(14)?;
     b.pressure = scalar(17)?;
     b.events = w[18];
@@ -214,7 +215,7 @@ fn compatible(
         || p.origin != Vec3::from_array(b.origin)
         || p.origin != Vec3::from_array(b.previous_origin)
         || p.rebase != Vec3::from_array(d.surface.rebase)
-        || p.rebase != Vec3::ZERO
+        || p.rebase != -d.frame
         || c.rotation != [0.0, 0.0, 0.0, 1.0]
     {
         return Err(6);

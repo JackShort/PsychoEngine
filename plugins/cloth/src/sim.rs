@@ -26,6 +26,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use world::plugin::{
     InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx, SimPlugin, TickCtx,
+    shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -45,6 +46,9 @@ pub struct ClothState {
     pub bone_history: BoneHistory,
     pub entity_poses: BTreeMap<String, EntityPose>,
     pub entity_records: BTreeMap<String, EntityClothRecords>,
+    /// How far the origin of a streamed world has moved since the level opened. The
+    /// configuration, the records and `entity_poses` keep their authored places.
+    pub frame: Vec3,
 
     // --- Derived deterministic GPU/render caches (rebuilt on init/tick/restore) ---
     pub panel_packets: Vec<PanelPacket>,
@@ -122,6 +126,7 @@ impl ClothState {
             bone_history: BoneHistory::default(),
             entity_poses,
             entity_records,
+            frame: Vec3::ZERO,
             panel_packets: Vec::new(),
             indexed: IndexedFrameOutputs::default(),
             garment_packets: Vec::new(),
@@ -247,7 +252,50 @@ impl ClothState {
                 rotation: pres.rotation,
             });
         }
-        self.entity_poses.get(id).copied()
+        self.entity_poses.get(id).map(|pose| EntityPose {
+            translation: pose.translation + self.frame,
+            ..*pose
+        })
+    }
+
+    /// Move every place in the world, in the state and in the packets made from it.
+    fn shift(&mut self, delta: Vec3) {
+        self.frame += delta;
+        let by = delta.to_array();
+        for panel in self.panels.values_mut().filter(|p| p.tick != 0) {
+            panel.origin += delta;
+            panel.m.center += delta;
+            panel.x.iter_mut().for_each(|x| *x += delta);
+        }
+        for (id, sheet) in self.sheets.iter_mut().filter(|(_, s)| s.tick != 0) {
+            sheet.origin += delta;
+            sheet.m.center += delta;
+            let authored = self.entity_records.get(id).and_then(|r| r.surface.as_ref());
+            sheet.rebase = authored.map_or(Vec3::ZERO, |s| Vec3::from_array(s.rebase)) - self.frame;
+            for mount in sheet.bind.iter_mut().filter(|b| b.count != 0) {
+                mount.application += delta;
+            }
+        }
+        for garment in self.garment_history.values_mut() {
+            garment.center += delta;
+        }
+        for (_, bone) in self.bone_history.entries.values_mut() {
+            shift_place(&mut bone[12..], by);
+        }
+        for packet in &mut self.panel_packets {
+            packet[4..].iter_mut().for_each(|x| shift_place(x, by));
+        }
+        for packet in &mut self.indexed.packets {
+            for row in &mut packet[6..8] {
+                let mut place = row.map(f32::from_bits);
+                shift_place(&mut place, by);
+                *row = place.map(f32::to_bits);
+            }
+        }
+        for packet in self.garment_packets.iter_mut().filter(|p| p[0][3] != 0.0) {
+            shift_place(&mut packet[0], by);
+            shift_place(&mut packet[2], by);
+        }
     }
 }
 
@@ -651,6 +699,10 @@ impl PluginState for ClothState {
             }
         }
 
+        // Only a world whose origin has moved has these.
+        if self.frame != Vec3::ZERO {
+            w.vec3(self.frame);
+        }
         w.0
     }
 
@@ -860,6 +912,7 @@ impl PluginState for ClothState {
             entity_flags.push((id, active, qr_state));
         }
 
+        let frame = if r.pos == bytes.len() { Vec3::ZERO } else { r.vec3()? };
         if r.pos != bytes.len() {
             return Err("trailing bytes in cloth snapshot".into());
         }
@@ -871,6 +924,7 @@ impl PluginState for ClothState {
         self.sheets = sheets;
         self.garment_history = garment_history;
         self.bone_history = bone_history;
+        self.frame = frame;
         for (id, active, qr_state) in entity_flags {
             if let Some(rec) = self.entity_records.get_mut(&id) {
                 if let Some(surf) = rec.surface.as_mut() {
@@ -987,6 +1041,9 @@ impl SimPlugin for ClothPlugin {
 
         // Snapshot latest poses into a map for uniform closure lookup without borrow conflicts.
         let mut live_poses = cloth.entity_poses.clone();
+        for pose in live_poses.values_mut() {
+            pose.translation += cloth.frame;
+        }
         for (id, pres) in ctx.poses.iter() {
             live_poses.insert(
                 id.clone(),
@@ -1008,8 +1065,8 @@ impl SimPlugin for ClothPlugin {
         let pose_of = |id: &str| -> Option<EntityPose> { live_poses.get(id).copied() };
 
         // Resolve analytical config colliders.
-        let extra_colliders: Vec<Obstacle> = cloth
-            .config
+        let config = cloth.config.placed(cloth.frame);
+        let extra_colliders: Vec<Obstacle> = config
             .colliders
             .iter()
             .map(|c| Obstacle::from_config(c, &pose_of))
@@ -1019,7 +1076,7 @@ impl SimPlugin for ClothPlugin {
         cloth.garment_packets = wardrobe::update(
             &mut cloth.garment_history,
             &cloth.entity_records,
-            &cloth.config,
+            &config,
             tick,
             seconds,
             ctx.stage,
@@ -1048,7 +1105,8 @@ impl SimPlugin for ClothPlugin {
             dt,
             seconds,
             gravity,
-            &cloth.config,
+            &config,
+            cloth.frame,
             ctx.stage,
             atmo,
             pose_provider,
@@ -1080,7 +1138,7 @@ impl SimPlugin for ClothPlugin {
                     .ok_or_else(|| format!("cloth panel entity {id:?} has no pose"))?;
                 let fab = rec.fabric.clone().unwrap_or_default();
                 (pose, fab)
-            } else if let Some(pcfg) = cloth.config.panels.iter().find(|p| p.id == *id) {
+            } else if let Some(pcfg) = config.panels.iter().find(|p| p.id == *id) {
                 let pose = pcfg
                     .follow
                     .as_deref()
@@ -1120,6 +1178,15 @@ impl SimPlugin for ClothPlugin {
         Ok(())
     }
 
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let cloth = state
+            .as_any_mut()
+            .downcast_mut::<ClothState>()
+            .ok_or("invalid ClothState")?;
+        cloth.shift(Vec3::from_array(delta));
+        Ok(())
+    }
+
     fn carry(
         &self,
         prev: &dyn PluginState,
@@ -1143,7 +1210,9 @@ impl SimPlugin for ClothPlugin {
         for (id, sheet) in &old.sheets {
             if carry_all || carry.entities.contains(id) {
                 if new.sheets.len() < new.config.max_sheets || new.sheets.contains_key(id) {
-                    new.sheets.insert(id.clone(), sheet.clone());
+                    let mut sheet = sheet.clone();
+                    sheet.rebase += old.frame - new.frame;
+                    new.sheets.insert(id.clone(), sheet);
                 }
             }
         }

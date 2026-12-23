@@ -12,6 +12,7 @@ use world::npc::{
     Changes as RawChanges, NpcHost, NpcPlanHandle, NpcStorageHandle, Plan as WorldPlan,
     SpotsContext as WorldSpotsContext, Storage as WorldStorage,
 };
+use world::plugin::shift_place;
 use world::typed_json::TypedJson;
 use world::{
     Arcade, MAX_PLAY_TICKS, MAX_TICKS, Presentation, Project, Result, Stage, Terrain, sdk::Handle,
@@ -167,6 +168,14 @@ pub struct NpcStorage {
     pub stats: Stats,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub claims: Map<String, Vec<Claim>>,
+    /// How far the origin of a streamed world has moved since the level opened, for the
+    /// spots of `play.npc.spots` that have a place in the world.
+    #[serde(default, skip_serializing_if = "still")]
+    moved: [f32; 3],
+}
+
+fn still(moved: &[f32; 3]) -> bool {
+    *moved == [0.; 3]
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -224,6 +233,32 @@ impl Scope<'_> {
 }
 
 impl NpcStorage {
+    /// Move what the characters know and remember. Traces stay as they were recorded.
+    fn shift(&mut self, delta: [f32; 3]) {
+        shift_place(&mut self.moved, delta);
+        for agent in self.agents.values_mut() {
+            let view = &mut agent.view;
+            for seen in &mut view.visible {
+                shift_place(&mut seen.position, delta);
+                shift_place(&mut seen.sample, delta);
+            }
+            for near in &mut view.proximity {
+                shift_place(&mut near.position, delta);
+            }
+            for sound in view.heard.iter_mut().chain(&mut agent.pending) {
+                shift_place(&mut sound.origin, delta);
+            }
+            for claim in &mut view.claims {
+                shift_place(&mut claim.position, delta);
+            }
+            for fact in view.facts.values_mut().filter(|f| f.kind == FactKind::Position) {
+                if let Ok(mut place) = serde_json::from_value::<[f32; 3]>(fact.value.clone()) {
+                    shift_place(&mut place, delta);
+                    fact.value = json!(place.map(zero));
+                }
+            }
+        }
+    }
     pub fn start(plan: &NpcPlan, game: &Arcade, terrain: &Terrain) -> Result<Self> {
         plan.check_actors(game)?;
         let mut storage = Self::default();
@@ -442,6 +477,9 @@ impl NpcStorageHandle for NpcStorage {
         let parsed: NpcChanges =
             world::parse_json_value(&changes.0).map_err(|e| format!("step result: {e}"))?;
         NpcStorage::commit(self, plan, game, terrain, mesh, parsed)
+    }
+    fn shift(&mut self, delta: [f32; 3]) {
+        NpcStorage::shift(self, delta)
     }
     fn carry_from(&mut self, old: Option<&WorldStorage>, carried: &Set<String>, tick: u32) {
         self.tick = tick.saturating_sub(1);

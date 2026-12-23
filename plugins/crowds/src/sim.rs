@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use world::physics::{BodyKind, Shape};
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
-    ScriptMethodDesc, SimPlugin, TickCtx,
+    ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
 };
 use world::{Issue, Project, Result};
 
@@ -660,6 +660,36 @@ impl CrowdsState {
     pub fn rebuild_gpu_district(&mut self) {
         self.district
             .build_gpu_packets(&mut self.gpu_district, &mut self.gpu_draw_rows);
+    }
+
+    /// Move every place in the world, in the state and in the packets made from it.
+    fn shift(&mut self, delta: V) {
+        for m in self.members.iter_mut().filter(|m| m.actor_key != 0) {
+            for place in [&mut m.pos, &mut m.old, &mut m.target, &mut m.goal] {
+                shift_place(place, delta);
+            }
+        }
+        for g in self.groups.iter_mut().skip(1) {
+            for place in [&mut g.goal, &mut g.interest, &mut g.gate.center] {
+                shift_place(place, delta);
+            }
+            g.bounds = g.bounds.map(|y| y + delta[1]);
+        }
+        for p in self.points.iter_mut().filter(|p| p.capacity != 0) {
+            shift_place(&mut p.pos, delta);
+            if p.owner_entity.is_none() {
+                shift_place(&mut p.origin, delta);
+            }
+        }
+        for node in self.planner.nodes.iter_mut().filter(|n| n.valid != 0) {
+            shift_place(&mut node.pos, delta);
+        }
+        self.district.shift(delta);
+        for figure in self.gpu_figures.iter_mut().skip(1).step_by(4) {
+            shift_place(figure, delta);
+        }
+        self.rebuild_gpu_district();
+        self.gpu_generation = self.gpu_generation.wrapping_add(1);
     }
 
     /// Number of visible active procedural figures packed in `gpu_figures`.
@@ -2531,6 +2561,15 @@ impl SimPlugin for CrowdsPlugin {
             return Ok(());
         }
         steer::commit(s, ctx)
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let crowds = state
+            .as_any_mut()
+            .downcast_mut::<CrowdsState>()
+            .ok_or("invalid CrowdsState")?;
+        crowds.shift(delta);
+        Ok(())
     }
 
     fn carry(

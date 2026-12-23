@@ -730,6 +730,47 @@ fn thruster_and_hover_parts_apply_forces_and_dynamic_reactions() {
     );
 }
 
+/// The contacts of wheels and cushions stay where they are when the origin of a streamed world
+/// moves, and driving goes on as before.
+#[test]
+fn contacts_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("vehicles")
+        if (f.tick % 4 === 1) v.drive("go" + f.tick, { target: "rover", throttle: 0.6, steer: 0.2, brake: 0, park: 0 })
+        const { speed, contacts, motorRPM } = v.telemetry({ target: "rover" }), { thrust } = v.part({ target: "skimmer", id: 1 })
+        return { state: { drive: [speed, contacts, motorRPM], hover: thrust, places: ["rover", "skimmer"].map(id => f.actors[id].rotation) } }
+    }
+    return { step }"#;
+    let corners = [[-0.8, 0.0, -1.2], [0.8, 0.0, -1.2], [-0.8, 0.0, 1.2], [0.8, 0.0, 1.2]];
+    let rows = |v: Value, rest: Value| Value::from((0..12).map(|i| if i < 4 { v.clone() } else { rest.clone() }).collect::<Vec<_>>());
+    let parts = json!({
+        "count": 4, "kind": rows(json!(6), json!(0)),
+        "mounts": (0..12).map(|i| corners.get(i).copied().unwrap_or_default()).collect::<Vec<_>>(),
+        "axes": rows(json!([0, 1, 0]), json!([0, 1, 0])), "tuning": rows(json!([1.2, 15000, 3800, 8500]), json!([0, 0, 0, 0])),
+        "extra": rows(json!([3, 0.1, 0, 0]), json!([0, 0, 0, 0])), "controls": rows(json!([1, 0]), json!([0, 0])),
+    });
+    let proj = make_project(
+        flat_terrain(),
+        vec![
+            make_entity("rover", [0.0, 0.63, 0.0], car_body(1450.0), BTreeMap::from([("vehicles.Vehicle".into(), json!({})), ("vehicles.Ground".into(), json!({}))])),
+            make_entity("skimmer", [9.0, 1.1, 0.0], car_body(1000.0), BTreeMap::from([("vehicles.Vehicle".into(), json!({"count": 0})), ("vehicles.Parts".into(), parts)])),
+        ],
+        Some(VehiclesConfig::default()),
+    );
+    let mut registry = PluginRegistry::new();
+    registry.register(VehiclesPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("vehicles").unwrap().as_any().downcast_ref::<VehiclesState>().unwrap();
+        let mut places = Vec::new();
+        for entry in state.vehicles.values() {
+            let wheels = entry.runtime.points.iter().zip(&entry.runtime.normals);
+            places.extend(wheels.filter(|(_, normal)| **normal != [0.0; 3]).map(|(point, _)| *point));
+            places.extend(entry.parts.iter().flat_map(|parts| parts.runtime.point[..4].to_vec()));
+        }
+        places
+    });
+}
+
 // ============================================================================
 // 5. Native `WaterField` & `AtmosphereField` Coupling
 // ============================================================================

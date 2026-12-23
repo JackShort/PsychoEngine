@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use world::plugin::{InitCtx, PluginId, PluginState, QueryCtx, SimPlugin, TickCtx};
+use world::plugin::{InitCtx, PluginId, PluginState, QueryCtx, SimPlugin, TickCtx, shift_place};
 use world::{Issue, Project, Result};
 
 /// Stable plugin identifier used in `game.pluginConfigs["npc"]`.
@@ -578,6 +578,20 @@ impl SimPlugin for NpcPlugin {
 
         s.last_walkable_count = tick_walkable;
         s.last_blocked_count = tick_blocked;
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let s = state
+            .as_any_mut()
+            .downcast_mut::<NpcPluginState>()
+            .ok_or_else(|| "invalid npc plugin state".to_string())?;
+        for hint in s.agent_hints.values_mut() {
+            shift_place(&mut hint.probe_position, delta);
+            if let Some(place) = &mut hint.last_walkable_position {
+                shift_place(place, delta);
+            }
+        }
         Ok(())
     }
 

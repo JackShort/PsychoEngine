@@ -679,6 +679,13 @@ impl ServiceLookup for TickCtx<'_> {
     }
 }
 
+/// Add `delta` to the point that `row` starts with, for [`SimPlugin::shift_frame`].
+pub fn shift_place(row: &mut [f32], delta: [f32; 3]) {
+    for (value, by) in row.iter_mut().zip(delta) {
+        *value += by;
+    }
+}
+
 /// Trait implemented by every Tier 1 compiled simulation plugin crate (`plugins/*`).
 pub trait SimPlugin: Send + Sync + 'static {
     fn id(&self) -> PluginId;
@@ -721,6 +728,15 @@ pub trait SimPlugin: Send + Sync + 'static {
         Ok(())
     }
     fn post_physics(&self, _state: &mut dyn PluginState, _ctx: &mut TickCtx<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Move every place that `state` keeps in world coordinates by `delta` metres, because the
+    /// origin of a streamed world has moved. This is the last call of a tick that emits
+    /// `level.rebased`. Poses, bodies and cameras have moved by then, and no other hook runs
+    /// before the frame is drawn, so also move what this tick prepared for drawing. Leave out
+    /// directions, and points relative to an entity. [`shift_place`] moves one point.
+    fn shift_frame(&self, _state: &mut dyn PluginState, _delta: [f32; 3]) -> Result<()> {
         Ok(())
     }
 

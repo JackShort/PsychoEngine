@@ -368,7 +368,8 @@ impl crate::sim::AtmosphereState {
             }
         }
         if vectors {
-            a.gust = gust(amplitude, turb, scale_m, period, x, time, feature);
+            let authored = sub(x, self.frame);
+            a.gust = gust(amplitude, turb, scale_m, period, authored, time, feature);
             a.wind = add(add(a.mean, a.gust), a.flow);
         }
         for j in 0..self.n[CLOUD] as usize {

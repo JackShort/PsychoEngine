@@ -325,6 +325,72 @@ fn dormancy_component_lookup_and_legacy_extensions_fallback() {
 // 4. SimPlugin Lifecycle, Snapshot/Restore, LightFeed, & Psychoscript API
 // ============================================================================
 
+/// Particles, forces, contacts, programs and lights stay where they are when the origin of a
+/// streamed world moves, also those of an effect that starts in that tick.
+#[test]
+fn particles_keep_their_place_when_the_frame_origin_moves() {
+    let source = r#"function step(f) {
+        const v = f.plugin("vfx"), o = f.level.stream.origin, position = [5 - o[0] * 64, 1, 4 - o[2] * 64]
+        if (f.tick === 3) v.play("cart", { request: 7, seed: 5, owner: CART })
+        for (const tick of [2, 48, 90]) if (f.tick === tick) v.play("p" + tick, { request: tick, seed: tick, position })
+        return {}
+    }
+    return { step }"#;
+    let key = b"cart".iter().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193));
+    let source = &source.replace("CART", &key.to_string());
+    let emitter = |(i, update): (usize, Value)| {
+        json!({"id": format!("e{i}"), "capacity": 48, "spawn": {"rate": 12}, "shape": {"type": "sphere", "radius": 0.6},
+            "init": {"life": 1.6, "width": 0.1, "velocity": [0.4, 1.0, 0.2]}, "update": update,
+            "render": [{"type": "light", "transport": "native", "lumens": 900.0, "radius": 4.0}]})
+    };
+    let values: Vec<_> = (0..8).map(|i| [i % 2 * 2 - 1, 1, i / 4 * 2 - 1]).collect();
+    let gravity = json!({"id": "fall", "type": "gravity", "value": [0, -9, 0]});
+    let updates = [
+        json!([{"id": "pull", "type": "attract", "origin": [2, 2, -3], "strength": 6}, {"id": "slow", "type": "drag", "value": 1}]),
+        json!([{"id": "turn", "type": "vortex", "origin": [2, 0, -3], "strength": 5}, {"id": "ring", "type": "orbit", "origin": [5, 0, 4], "strength": 1}]),
+        json!([{"id": "curl", "type": "curlNoise", "strength": 3, "frequency": 0.7, "speed": 0.5}]),
+        json!([{"id": "grid", "type": "vectorField", "origin": [1, 0, -4], "spacing": 2, "dimensions": [2, 2, 2], "values": values}]),
+        json!([gravity, {"id": "hit", "type": "collide", "surface": "terrain", "response": "bounce", "radius": 0.05}]),
+        json!([{"id": "own", "type": "custom", "module": "home"}]),
+        json!([gravity, {"id": "slab", "type": "collide", "surface": "sdf", "asset": "slab", "response": "bounce", "radius": 0.05}]),
+        json!([gravity, {"id": "floor", "type": "collide", "surface": "plane", "planeY": 0.4, "response": "bounce", "radius": 0.05}]),
+    ];
+    let mut emitters: Vec<_> = updates.into_iter().enumerate().map(emitter).collect();
+    emitters[4]["events"] = json!([{"on": "firstContact", "emit": "e5", "count": 2}]);
+    emitters[5]["spawn"] = json!({"eventOnly": true, "modules": [{"id": "lift", "module": "lift"}, {"id": "splash", "module": "splash"}]});
+    let mut proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(json!({
+            "schema": 1, "id": "many", "seed": 4, "emitters": emitters,
+            "resources": {"slab": {"type": "distanceField", "data": {"origin": [-2, 0, -6], "spacing": 12, "dimensions": [2, 2, 2], "values": [-1.3, 1.6, 10.3, 13.2, -1.3, 1.6, 10.3, 13.2]}}},
+            "modules": [{"version": 1, "id": "home", "stage": "particleUpdate", "writes": ["position", "velocity"],
+                "source": "function home(p, inputs, dt) { return { velocity: p.velocity + (vec3(2, 1, -3) - p.position) * dt, position: p.position + vec3(0, dt * 0.1, 0) } }"},
+            {"version": 1, "id": "lift", "stage": "particleSpawn", "writes": ["position", "velocity"],
+                "source": "function lift(p, inputs, dt) { return { position: p.position + vec3(0, 0.5, 0), velocity: p.position * 0.1 } }"},
+            {"version": 1, "id": "splash", "stage": "particleEvent", "writes": ["position"],
+                "source": "function splash(p, inputs, dt) { return { position: p.eventPosition + vec3(0, 0.2, 0) } }"}]
+        })),
+        instances: vec![VfxInstanceSpec { position: [2.0, 1.0, -3.0], seed: 99, ..Default::default() }],
+        ..Default::default()
+    });
+    proj.game.terrain.as_mut().unwrap().form = Landform::Flat;
+    let cart = json!({"id": "cart", "name": "Cart", "components": {"Transform": {"translation": [-6, 2, 0]},
+        "Body": {"kind": "dynamic", "gravityScale": 0, "terrain": false, "linearDamping": 0, "velocity": [1, 0, 0], "shape": {"type": "sphere", "radius": 0.3}}}});
+    proj.scene.entities.push(serde_json::from_value(cart).unwrap());
+    let mut registry = PluginRegistry::new();
+    registry.register(VfxPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 180, |run| {
+        let state = run.plugin_state("vfx").unwrap().as_any().downcast_ref::<VfxState>().unwrap();
+        let mut places: Vec<_> = state.active_lights.iter().flat_map(|l| [l.position.to_array(), l.previous_position.to_array()]).collect();
+        for emitter in 0..state.plan.emitter_count as usize {
+            let live = (0..).map_while(|i| state.runtime.particle(&state.plan, emitter, i));
+            places.extend(live.flat_map(|p| [p.body.position, p.body.previous, p.origin]));
+        }
+        places.extend(state.packed_rows.iter().map(|row| [row[0], row[1], row[2]].map(f32::from_bits)));
+        places
+    });
+}
+
 #[test]
 fn sim_plugin_snapshot_restore_light_feed_and_psychoscript_parity() {
     let cfg = VfxConfig {

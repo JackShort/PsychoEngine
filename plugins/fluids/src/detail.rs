@@ -9,6 +9,7 @@ use crate::schema::{
     GPU_SLOTS, SOLVER_SHALLOW,
 };
 use crate::solve::{Domain, FluidRegion, Geom, WorldAccess};
+use world::plugin::shift_place;
 
 pub const ROWS: usize = GPU_DETAIL_ROWS_PER_SLOT;
 pub const GRID: usize = GPU_GROUND_GRID;
@@ -282,6 +283,14 @@ pub fn describe_region(
         b[1] = pack(s.half, s.k);
         b[2] = pack(s.axis, s.fall);
         b[3] = pack(s.vector, s.oper as f32);
+    }
+}
+
+/// Move the places in the rows of [`describe_region`].
+pub fn shift_region(rows: &mut [Row; ROWS], fields: usize, delta: V) {
+    shift_place(&mut rows[1], delta);
+    for i in 0..fields.min(4) {
+        shift_place(&mut rows[57 + 4 * i], delta);
     }
 }
 

@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use world::navigation::walk::{Kind, Mark, Mesh, Preview};
 use world::physics::{BodyKind, Shape};
 use world::plugin::services::{NavProvider, static_water_field};
-use world::plugin::{InitCtx, PluginId, PluginState, SimPlugin, TickCtx};
+use world::plugin::{InitCtx, PluginId, PluginState, SimPlugin, TickCtx, shift_place};
 use world::{Issue, Landform, Physics, Project, Result, Terrain};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PENV";
@@ -575,6 +575,9 @@ pub struct NavPluginState {
     pub blocker_ids: Vec<String>,
     pub live_blockers: Vec<NavSolid>,
     pub terrain: Terrain,
+    /// How far the origin of a streamed world has moved since the level opened. Everything
+    /// but `live_blockers` stays where it was made, and queries go there.
+    pub frame: [f32; 3],
 }
 
 /// Alias matching the cross-domain navigation service role (`NavProvider`).
@@ -599,6 +602,7 @@ impl Default for NavPluginState {
             blocker_ids: Vec::new(),
             live_blockers: Vec::new(),
             terrain: Terrain::default(),
+            frame: [0.0; 3],
         }
     }
 }
@@ -762,6 +766,7 @@ impl NavPluginState {
             blocker_ids,
             live_blockers,
             terrain,
+            frame: [0.0; 3],
         })
     }
 
@@ -790,15 +795,16 @@ impl NavProvider for NavPluginState {
         if !self.config.enabled || !point.is_finite() {
             return false;
         }
-        let [min_x, min_z, max_x, max_z] = self.bounds;
-        if point.x < min_x || point.x > max_x || point.z < min_z || point.z > max_z {
-            return false;
-        }
         if self
             .live_blockers
             .iter()
             .any(|b| b.contains_foot(point, self.agent_radius, self.agent_height))
         {
+            return false;
+        }
+        let point = point - Vec3::from_array(self.frame);
+        let [min_x, min_z, max_x, max_z] = self.bounds;
+        if point.x < min_x || point.x > max_x || point.z < min_z || point.z > max_z {
             return false;
         }
         if let Some(grid) = &self.grid {
@@ -833,10 +839,12 @@ impl NavProvider for NavPluginState {
     }
 
     fn floor(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let frame = Vec3::from_array(self.frame);
         let y = self
             .grid
             .as_ref()
-            .and_then(|grid| grid.follow(from, to, self.height_tolerance))
+            .and_then(|grid| grid.follow(from - frame, to - frame, self.height_tolerance))
+            .map(|y| y + frame.y)
             // The caller's own height is exact, a sample of the same floor is not.
             .filter(|y| (y - to.y).abs() > self.height_tolerance)
             .unwrap_or(to.y);
@@ -1089,6 +1097,10 @@ impl PluginState for NavPluginState {
         let terrain_bytes =
             serde_json::to_vec(&self.terrain).expect("world::Terrain serialization is infallible");
         w.bytes(&terrain_bytes);
+        // Only a world whose origin has moved has these.
+        if self.frame != [0.0; 3] {
+            w.f32s(self.frame);
+        }
 
         w.buf
     }
@@ -1199,6 +1211,7 @@ impl PluginState for NavPluginState {
         let terrain_bytes = r.bytes()?;
         let terrain: Terrain = world::parse_json_slice(terrain_bytes)
             .map_err(|e| format!("invalid terrain in PENV snapshot: {e}"))?;
+        let frame = if r.pos < bytes.len() { r.f32s()? } else { [0.0; 3] };
         r.finish()?;
 
         *self = Self {
@@ -1218,6 +1231,7 @@ impl PluginState for NavPluginState {
             blocker_ids,
             live_blockers,
             terrain,
+            frame,
         };
         Ok(())
     }
@@ -1276,6 +1290,18 @@ impl SimPlugin for NavigationPlugin {
             .ok_or_else(|| "invalid navigation plugin state".to_string())?;
         nav.tick = ctx.tick;
         nav.sync_live_blockers(ctx.physics);
+        Ok(())
+    }
+
+    fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+        let nav = state
+            .as_any_mut()
+            .downcast_mut::<NavPluginState>()
+            .ok_or_else(|| "invalid navigation plugin state".to_string())?;
+        shift_place(&mut nav.frame, delta);
+        for blocker in &mut nav.live_blockers {
+            shift_place(&mut blocker.center, delta);
+        }
         Ok(())
     }
 

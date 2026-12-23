@@ -117,6 +117,8 @@ Pass `effect` with the full document, `preset` with a built-in name, or `[{id:"s
 
 Use metres, seconds, radians and +Y up. Supply linear RGBA or sRGB hexadecimal tints. Inspect `report.parameters` for numeric keys, types, ranges, binding and which changes apply to existing particles. Put reusable logic in checked `particleUpdate` modules. The compiler verifies reads, attributes, writes and instruction limits before producing the plan. Programs cannot issue engine commands. See [campfire](presets/campfire.json) for a cooling program and [field](examples/field.psy) for explicit fallback data.
 
+In a [streamed world](../../docs/streaming.md#floating-frame), forces, collision planes and programs keep working in the frame the level opened in. A program reads and returns positions in that frame. A place in the plan therefore stays where it is in the world after the origin moves. If a script sets such a place as a parameter later, convert it into the opening frame first.
+
 ## Move a force with its source
 
 A portal carried by an actor can orbit the center of that actor and still fall under world gravity. In 0.12.0, each `orbit`, `vortex`, `attract`, `repel` or `gravity` update takes its own `frame`. Omission means `"world"`, preserving the original motion. This example uses metres and radians per second.

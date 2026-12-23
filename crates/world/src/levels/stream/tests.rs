@@ -1014,3 +1014,102 @@ fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
     r.seek(300).unwrap();
     assert_eq!((r.state.digest(), live(&r).origin), (digest, origin));
 }
+
+/// Plugins that keep places of their own hear of a new origin, in every way of reaching a tick.
+#[test]
+fn plugins_move_their_places_with_the_frame_origin() {
+    use crate::plugin::{InitCtx, PluginRegistry, PluginState, SimPlugin, shift_place};
+    #[derive(Clone)]
+    struct Buoy {
+        at: [f32; 3],
+        shifts: u32,
+        sink: bool,
+    }
+    impl PluginState for Buoy {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn clone_box(&self) -> Box<dyn PluginState> {
+            Box::new(self.clone())
+        }
+        fn snapshot(&self) -> Vec<u8> {
+            serde_json::to_vec(&json!([self.at, self.shifts, self.sink])).unwrap()
+        }
+        fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+            let (at, shifts, sink) = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+            *self = Self { at, shifts, sink };
+            Ok(())
+        }
+    }
+    struct Harbour;
+    impl SimPlugin for Harbour {
+        fn id(&self) -> crate::plugin::PluginId {
+            "test.harbour"
+        }
+        fn init(&self, ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>> {
+            Ok(Box::new(Buoy { at: [8., 2., -6.], shifts: 0, sink: ctx.config["sink"] == true }))
+        }
+        fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
+            let buoy = state.as_any_mut().downcast_mut::<Buoy>().unwrap();
+            shift_place(&mut buoy.at, delta);
+            buoy.shifts += 1;
+            if buoy.sink { Err("the buoy sank".into()) } else { Ok(()) }
+        }
+    }
+    let mut registry = PluginRegistry::new();
+    registry.register(Harbour).unwrap();
+    let registry = Arc::new(registry);
+    let open = |velocity: f32, sink: bool| {
+        let mut p = world(IDLE, [0, 0, 0], 64, 32, [velocity, 0., 7.]);
+        p.game.plugin_configs.insert("test.harbour".into(), json!({"sink": sink}));
+        let code = cook_rules(&sdk::link(&p, IDLE).unwrap()).unwrap();
+        Run::new_with_plugins(&p, &code, 17, 0, registry.clone()).unwrap()
+    };
+    let buoy = |r: &Run| r.plugin_state("test.harbour").unwrap().as_any().downcast_ref::<Buoy>().unwrap().clone();
+    let mut r = open(40., false);
+    let opened = r.state.play.as_ref().unwrap().native_states.clone();
+    let mut digests = vec![r.state.digest()];
+    let mut moved = vec![];
+    for tick in 1..=600 {
+        r.step().unwrap();
+        let now = buoy(&r);
+        let shift = r.frame_shift();
+        assert_eq!(now.at, [8. + shift[0], 2. + shift[1], -6. + shift[2]], "tick {tick}");
+        if now.shifts as usize > moved.len() {
+            moved.push(tick)
+        }
+        digests.push(r.state.digest());
+    }
+    assert!(moved.len() >= 5 && moved.len() as u32 == live(&r).rebases as u32, "{moved:?}");
+    // A saved state continues as if it had never been put away, just before and after a shift.
+    let end = digests[600].clone();
+    let shift = moved[3];
+    let recording = r.recording();
+    for tick in [shift - 1, shift, shift + 1] {
+        r.seek(tick).unwrap();
+        assert_eq!(r.state.digest(), digests[tick as usize], "seek to {tick}");
+        let states = &mut r.state.play.as_mut().unwrap().native_states;
+        let saved = states.snapshot_map();
+        states.clone_from(&opened);
+        states.restore_from_snapshots(&saved).unwrap();
+        r.advance(600 - tick).unwrap();
+        assert_eq!(r.state.digest(), end, "on from {tick}");
+    }
+    let mut again = open(40., false);
+    again.restore(&recording).unwrap();
+    assert_eq!((again.state.digest(), buoy(&again).at), (end, buoy(&r).at));
+    // Nothing is called in a world that stays where it is.
+    let mut still = open(0., false);
+    still.advance(120).unwrap();
+    assert_eq!((live(&still).rebases, buoy(&still).shifts), (0, 0));
+    // An error leaves the tick uncommitted.
+    let mut sinking = open(40., true);
+    sinking.advance(moved[0] - 1).unwrap();
+    let before = sinking.state.digest();
+    let said = sinking.step().unwrap_err();
+    assert!(said.contains("test.harbour.shift_frame") && said.contains("the buoy sank"), "{said}");
+    assert_eq!((sinking.state.digest(), buoy(&sinking).at, live(&sinking).rebases), (before, [8., 2., -6.], 0));
+}

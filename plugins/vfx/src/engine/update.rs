@@ -81,9 +81,9 @@ fn rotate_particle(b: &mut ir::Particle, center: Vec3, axis: Vec3, angle: f32) {
 // Keep the original world orbit boundary. Passing two temporary vectors
 // across the Wasm call would also charge users of earlier unframed effects.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
-fn orbit(m: &plan::Module, b: &mut ir::Particle, dt: f32) {
+fn orbit(m: &plan::Module, b: &mut ir::Particle, dt: f32, frame: Vec3) {
     let axis = unit(xyz(m.b));
-    let center = xyz(m.a);
+    let center = add(xyz(m.a), frame);
     rotate_particle(b, center, axis, dt * m.a[3]);
 }
 
@@ -158,6 +158,7 @@ impl State {
         if a.flags & FOLLOWING != 0 {
             self.follow_parent(plan, a)
         }
+        let frame = self.frame;
         let v = &self.instances[index(a.handle)];
         let b = &mut a.body;
         if e.flags & LOCAL != 0 {
@@ -192,16 +193,16 @@ impl State {
                     }
                 }
                 op::ATTRACT => {
-                    let direction = unit(sub(xyz(m.a), b.position));
+                    let direction = unit(sub(xyz(m.a), sub(b.position, frame)));
                     b.velocity = add(b.velocity, scale(direction, dt * m.a[3]))
                 }
 
                 op::VORTEX => {
-                    let direction = unit(cross(xyz(m.b), sub(b.position, xyz(m.a))));
+                    let direction = unit(cross(xyz(m.b), sub(sub(b.position, frame), xyz(m.a))));
                     b.velocity = add(b.velocity, scale(direction, dt * m.a[3]))
                 }
                 op::NOISE => {
-                    let f = curl(b.position, b.age * m.a[2], m.a[1]);
+                    let f = curl(sub(b.position, frame), b.age * m.a[2], m.a[1]);
                     b.velocity = add(b.velocity, scale(f, dt * m.a[0]))
                 }
                 op::WIND => {
@@ -211,7 +212,7 @@ impl State {
                     });
                     b.velocity = mix(b.velocity, wind, (dt * m.a[3]).clamp(0., 1.))
                 }
-                op::ORBIT => orbit(m, b, dt),
+                op::ORBIT => orbit(m, b, dt, frame),
                 op::INSTANCE_GRAVITY..=op::INSTANCE_ORBIT => instance_force(v, m, b, dt),
                 op::FOLLOW => {
                     let pts = v.shape_points(plan,ei,e);
@@ -227,19 +228,16 @@ impl State {
                     if plan.magic==plan::CHOICE_MAGIC{
                         start+=v.selected(plan,plan.choices.fields[ei][start])*(m.b[0]*m.b[1]*m.b[2]) as usize;
                     }
-                    let f = field(b.position, &plan.points[ei][start..], m);
+                    let f = field(sub(b.position, frame), &plan.points[ei][start..], m);
                     b.velocity = add(b.velocity, scale(f, dt))
                 }
                 op::CUSTOM => {
                     let before = b.attrs;
                     let program = &plan.programs[m.mode as usize];
-                    if !ir::evaluate_bound(
-                        program,
-                        b,
-                        DT,
-                        a.ordinal,
-                        &v.params[..plan.param_count as usize],
-                    ) {
+                    let params = &v.params[..plan.param_count as usize];
+                    if !Self::at_opening(frame, b, |b| {
+                        ir::evaluate_bound(program, b, DT, a.ordinal, params)
+                    }) {
                         inc(&mut self.emitters[ei].custom_errors, 1);
                         return false;
                     }
@@ -277,7 +275,7 @@ impl State {
             let maximum=m.mode>>plan::LIMIT_SHIFT;
             if maximum!=0 && a.flags>>16>=maximum {continue}
             let plane = Surface {
-                tick: self.tick, wet: 1, point: [0., m.a[0], 0.],
+                tick: self.tick, wet: 1, point: [0., m.a[0] + self.frame[1], 0.],
                 normal: [0., 1., 0.], velocity: [0.; 3],
             };
             let sample = if m.mode & WATER != 0 {
@@ -308,7 +306,8 @@ impl State {
                     let choice=v.selected(plan,plan.choices.fields[ei][head]);
                     selected.mode+=((stride*choice) as u32)<<plan::GRID_SHIFT;
                 }
-                collision::sample(&plan.points[ei],&selected,a.body.position,self.tick)
+                collision::sample(&plan.points[ei],&selected,sub(a.body.position,self.frame),self.tick)
+                    .map(|hit|Surface{point:add(hit.point,self.frame),..hit})
             } else {Some(plane)};
             let surface = if let Some(hit) = sample {
                 if hit.wet==0 {continue}

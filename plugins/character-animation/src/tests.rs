@@ -1125,6 +1125,156 @@ fn ensemble_choreography_and_dialogue_voice_and_bindings() {
     assert_eq!(h.anim().attachments["bob"].status, 1);
 }
 
+/// Planted feet, reaches, gazes, warps, groups and ragdolls stay where they are when the origin of
+/// a streamed world moves.
+#[test]
+fn poses_keep_their_place_when_the_frame_origin_moves() {
+    poses_in_a_moving_frame(true);
+    poses_in_a_moving_frame(false);
+}
+
+/// Gazes are planned for a group or set for each actor; a world has one kind of them.
+fn poses_in_a_moving_frame(planned: bool) {
+    let source = r#"function step(f) {
+        const v = f.plugin("character-animation"), o = f.level.stream.origin.map(c => c * 64)
+        const fixed = p => [p[0] + o[0], p[1], p[2] + o[2]]
+        if (f.tick === 5) {
+            v.reach("hold", { actor: "hero", id: 7, slot: 1, space: 0, point: [2.38 - o[0], 1.15, 3.25 - o[2]], orientation: [0, 0, 0, 1],
+                weight: 1, tolerance: 0.03, fadeTicks: 2, releaseTicks: 3 })
+            v.intent("walk", { actor: "leader", input: [[0, 1.4, 0, 1], [0, 0.28, 0, 0.56], [0, 0.98, 1, 0], [1, 2, 0, 0], [2, 4, 0.18, 0], [0, 0, 0, 0]] })
+        }
+        if (f.tick === 40) v.enter("dance", { group: "duet", occurrence: 1 })
+        if (f.tick === 44) v.physical("fall", { actor: "ragdoll", mask: 3, strength: 1, ticks: 2, linear: [1.5, 0, 0], angular: [0, 0.2, 0] })
+        if (f.tick === 110) v.recover("rise", { actor: "ragdoll", ticks: 6 })
+        const held = v.constraint({ actor: "hero", slot: 1 }), foot = v.constraint({ actor: "hero", slot: 0 })
+        const { mode, blocked, clip } = v.physicalState({ actor: "ragdoll" })
+        return { state: {
+            held: f.tick > 8 ? [fixed(held.achieved), held.error, held.converged] : [], foot: f.tick > 8 ? [fixed(foot.achieved), foot.error] : [],
+            fall: [mode, blocked, clip], gaze: (f.actors.solo ? ["solo"] : ["a0", "a1"]).map(actor => v.gazeState({ actor }).motion), phase: v.phase({ group: "duet" }), match: v.match({ actor: "leader" }).state,
+        } }
+    }
+    return { step }"#;
+    let mut proj = base_project(true);
+    proj.game.plugin_configs.insert(
+        PLUGIN_ID.into(),
+        json!({"enabled": true, "publishPoses": true, "writePresentation": true}),
+    );
+    let mut add = |id: &str, pos: [f32; 3], parts: Vec<(&str, Value)>| proj.scene.entities.push(entity_with_plugin_data(id, pos, parts));
+    let posture = |plant_mask: u32| {
+        json!(PostureComponent { rig: Some("rig".into()), plant_mask, ..PostureComponent::default() })
+    };
+    add("rig", [0.0; 3], vec![("Rig", json!(test_rig_component()))]);
+    add("hero", [2.0, 0.0, 3.0], vec![("Posture", posture(1))]);
+
+    let (lib, contacts, pages) = test_paged_library();
+    add("locoLib", [0.0; 3], vec![("Library", json!(lib)), ("ContactIndex", json!(contacts))]);
+    for (id, page) in pages {
+        add(&id, [0.0; 3], vec![("MotionPage", json!(page))]);
+    }
+    let mover = MoverComponent {
+        library: Some("locoLib".into()),
+        input: [[0.0, 0.0, 0.0, 1.0], [0.0; 4], [0.0; 4], [1.0, 1.0, 0.0, 0.0], [2.0, 4.0, 0.18, 0.0], [0.0; 4]],
+        ..MoverComponent::default()
+    };
+    let warp = WarpComponent {
+        point: [-4.0, 0.0, 2.0],
+        heading: [0.0, 1.0],
+        window: [1.0, 170.0, 1.4, 1.0],
+        bounds: [4.0, 4.0, 1.5, 0.05],
+        ..WarpComponent::default()
+    };
+    add("leader", [-4.0, 0.0, 0.0], vec![("Mover", json!(mover)), ("MotionDetails", json!(MotionDetailsComponent::default())), ("Warp", json!(warp))]);
+
+    if planned {
+    let style = AttentionStyleComponent {
+        placement: [1, 0, 1, 2],
+        point: [3.0, 1.4, 2.0],
+        limits: [0.8, 0.4],
+        response: [12.0, 3.0],
+        weight: 1.0,
+        ..AttentionStyleComponent::default()
+    };
+    add("style", [0.0; 3], vec![("AttentionStyle", json!(style))]);
+    let plan = AttentionPlanComponent {
+        point: [0.0, 1.4, 0.0],
+        slots: 2,
+        changes: 2,
+        interval: 6,
+        fade: 4,
+        margin: 0.5,
+        radius: 10.0,
+        heading_history: true,
+        ..AttentionPlanComponent::default()
+    };
+    let member = json!(AttentionMemberComponent { style: Some("style".into()), cadence: 1, capture: true });
+    add("a0", [0.5, 0.0, -3.0], vec![("Posture", posture(0)), ("AttentionMember", member.clone()), ("AttentionPlan", json!(plan))]);
+    add("a1", [6.0, 0.0, -3.0], vec![("Posture", posture(0)), ("AttentionMember", member)]);
+    } else {
+    let gaze = AttentionComponent { placement: [1, 0, 0, 1], point: [2.0, 1.0, 2.0], cadence: 1, capture: true, weight: 1.0, ..AttentionComponent::default() };
+    add("solo", [0.0, 0.0, 6.0], vec![("Attention", json!(gaze))]);
+    }
+
+    let duet = EnsembleComponent {
+        count: 2,
+        duration: 120,
+        speed: 1.0,
+        people: [Some("alice".into()), Some("bob".into()), None, None],
+        anchors: [Some("alice".into()), Some("alice".into()), None, None],
+        offsets: [[0.0; 4], [0.0, 0.0, 1.0, 0.0], [0.0; 4], [0.0; 4]],
+        clips: [101, 102, 0, 0],
+        seconds: [1.0, 1.0, 0.0, 0.0],
+        windows: [[0.0, 120.0, 2.0, 2.0], [0.0, 120.0, 2.0, 2.0], [0.0; 4], [0.0; 4]],
+        limits: [5.0, 3.14, 0.0, 0.0],
+        ..EnsembleComponent::default()
+    };
+    add("duet", [0.0; 3], vec![("Ensemble", json!(duet))]);
+    let role = json!(RoleComponent { group: Some("duet".into()), ..RoleComponent::default() });
+    let input = PoseInputComponent {
+        source: Some("alice".into()),
+        nodes: (0..10).collect(),
+        feed: true,
+        stage: 1,
+        weights: vec![1.0; 10],
+        capture: true,
+        ..PoseInputComponent::default()
+    };
+    add("alice", [8.0, 0.0, 0.0], vec![("Role", role.clone()), ("Posture", posture(0)), ("PoseInput", json!(input))]);
+    let attached = AttachmentsComponent { source: Some("alice".into()), role: true, mask: 1, nodes: [7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], ..AttachmentsComponent::default() };
+    add("bob", [8.0, 0.0, 1.0], vec![("Role", role), ("Attachments", json!(attached))]);
+
+    let mut bodies: [Option<String>; 16] = std::array::from_fn(|_| None);
+    bodies[0] = Some("pelvis".into());
+    bodies[1] = Some("chest".into());
+    let puppet = PuppetComponent { count: 2, bodies, clearance: [0.25, 0.4, 0.9], recovery_clips: [11, 12], ..PuppetComponent::default() };
+    add("ragdoll", [12.0, 0.0, 0.0], vec![("Posture", posture(0)), ("Puppet", json!(puppet))]);
+    let drive = |joint: u32, relative_to: Option<String>| json!(DriveComponent { puppet: Some("ragdoll".into()), relative_to, joint, ..DriveComponent::default() });
+    add("pelvis", [12.0, 0.9, 0.0], vec![("Drive", drive(0, None))]);
+    add("chest", [12.0, 1.1, 0.0], vec![("Drive", drive(1, Some("pelvis".into())))]);
+    for entity in proj.scene.entities.iter_mut().filter(|e| ["pelvis", "chest"].contains(&e.id.as_str())) {
+        entity.components.body = Some(Rigid { kind: BodyKind::Dynamic, shape: Collider::Sphere { radius: 0.2 }, mass: 10.0, layer: 2, ..Rigid::default() });
+    }
+    let mut registry = PluginRegistry::new();
+    registry.register(AnimationPlugin).unwrap();
+    world::fixtures::streamed(proj, source, registry, 130, |run| {
+        let state = run.plugin_state("character-animation").unwrap().as_any().downcast_ref::<AnimationState>().unwrap();
+        let row = |r: &[f32; 4]| [r[0], r[1], r[2]];
+        let mut places: Vec<_> = state.warps.values().flat_map(|w| [w.origin, w.point]).collect();
+        places.extend(state.attention_plans.values().flat_map(|p| [p.focus, p.point]));
+        places.extend(state.attention_styles.values().map(|s| s.point));
+        places.extend(state.attentions.values().flat_map(|g| [g.incoming, g.solved, g.point]));
+        places.extend(state.attention_roster.rows.values().flat_map(|g| [g.incoming, g.solved]));
+        places.extend(state.drives.values().flat_map(|d| [d.animated, d.solved]));
+        places.extend(state.roles.values().map(|r| r.goal));
+        for body in state.body_room.actors.values() {
+            places.push(body.root);
+            places.extend(body.goals.iter().filter(|g| g.id != 0).flat_map(|g| [g.endpoint, g.achieved, g.point]));
+        }
+        places.extend(state.pose_inputs.values().flat_map(|i| i.current.iter().chain(&i.prior)).map(row));
+        places.extend(state.pose_cache.values().flat_map(|c| &c.current).map(|joint| joint.w_axis.truncate().to_array()));
+        places
+    });
+}
+
 // ============================================================================
 // 8. Canonical Binary `PEAN` v1 Snapshot / Restore, Bit-Exact Replay & `carry()`
 // ============================================================================

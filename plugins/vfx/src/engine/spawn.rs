@@ -399,7 +399,7 @@ impl State {
                 continue;
             }
             if stages.birth!=0 {
-                if !initialize(plan, e, v, &mut particle, stages, seed, event.map(|p|(p,k)), |_,_,_,_| {}) {
+                if !initialize(plan, e, v, &mut particle, stages, seed, event.map(|p|(p,k)), self.frame, |_,_,_,_| {}) {
                     inc(&mut self.emitters[ei].custom_errors, 1);
                     self.instances[ix].schedule[ei].trail_break = 1;
                     continue;
@@ -523,6 +523,7 @@ fn initialize(
     stages: update::Stages,
     seed: u32,
     delivery: Option<(&Pending,u32)>,
+    frame: Vec3,
     mut record: impl FnMut(u32, Vec4, &ir::Particle, &ir::Particle),
 ) -> bool {
     let body = &mut particle.body;
@@ -531,13 +532,13 @@ fn initialize(
         let prior = *body;
         let inputs=if step.op==plan::op::RESPONSE {
             let Some((parent,index))=delivery else{return false};
-            Some(parent.inputs(index))
+            Some(Pending{point:sub(parent.point,frame),..*parent}.inputs(index))
         } else {None};
-        if !ir::evaluate_input(
+        if !State::at_opening(frame, body, |body| ir::evaluate_input(
             &plan.programs[step.mode as usize],
             body, DT, particle.ordinal, &v.params[..plan.param_count as usize], values,
             inputs.as_ref(),
-        ) {
+        )) {
             return false;
         }
         record(step.param, values, &prior, body);
@@ -582,7 +583,7 @@ pub fn preview_birth(
         ordinal, origin: position, ..Particle::default()
     };
     let stages = update::Stages::new(e);
-    if !initialize(plan,e,&instance,&mut row,stages,seed,delivery.map(|d|(&d.parent,d.index)),record)
+    if !initialize(plan,e,&instance,&mut row,stages,seed,delivery.map(|d|(&d.parent,d.index)),[0.;3],record)
         || !output::appearance(plan,e,&instance,&mut row,stages) {
         return None;
     }

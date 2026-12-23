@@ -868,7 +868,7 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
                 for (id, spot) in &plan.spots {
                     out.insert(
                         id.clone(),
-                        spot.resolve(ctx.poses, &live, ctx.terrain, ctx.mesh, &[]),
+                        spot.resolve([0.; 3], ctx.poses, &live, ctx.terrain, ctx.mesh, &[]),
                     );
                 }
                 out
