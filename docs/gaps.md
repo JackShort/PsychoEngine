@@ -16,7 +16,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 2. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
 3. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
 4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
-5. [Films start cloth, hair and ribbons from rest](#films-start-cloth-hair-and-ribbons-from-rest).
+5. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
 6. Characters: ER-92, then the smaller ones.
 7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
@@ -79,6 +79,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Smaller rendering items
 
+- **Trails look like separate darts.** *Owner: Claude (Mac), in progress.* Every second segment of a ribbon probably has no length, live as well. Read in `emission.wgsl`, not confirmed. *Small.*
 - **Ribbon and spark length** differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
 - **Mirrors after everything stops** still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
@@ -199,27 +200,21 @@ What a solution needs, read from the code and not tried:
 - The first native capture of a streamed view can miss distant ground, because the worker stops waiting after 16 frames (`preview_worker/session.rs`). The second one is complete.
 - **Check.** The same view from both workers, cold and warm, against the desktop player.
 
-### Sending film pixels is slow
+### Cloth differs between live play and films
 
-*Owner: Claude (Mac), in progress.* *Small to medium. Worth doing before other film work.* A 24-frame preview film at 960×540 takes 32 to 39 s, or 44 to 112 s with the interface. Over 90% of the time in the page goes into sending pixels to the film worker: 8.3 MB a frame and pass, 0.7 to 1.4 s each. Replaying the game and drawing the interface take about 0.02 s.
+*Owner: Claude (Mac), in progress.* *Medium.* Live play moves cloth with the solver on the graphics card, films with the one on the processor, and the two disagree on a cape that swings fast. While its wearer runs and turns, the live cape hangs almost straight down where the film's still swings out by about 45°.
 
-- **Request filter.** `page.route('**/*')` in `tests/runtime/cinema-worker.mjs` sends every request through the browser automation. Without it, as a test only, sending took 0.4 to 0.5 s and the film 23 to 28 s. The filter keeps the page off the network, so a replacement must be shown to stop outside requests just as well.
-- **Size.** The interface has 8 bits per channel but is sent as 32-bit floats, four times what it needs.
-
-### Films start cloth, hair and ribbons from rest
-
-*Owner: Claude (Mac), in progress.* *Medium.* Each film exposure starts the presentation simulation afresh. Cloth and hair hang stiff, and ribbons and `subEmitter` droplets show only what happens within the exposure. Ordinary particles are right, because each one is flown to its age.
-
-- Run the presentation simulation up to the exposure first, as plugin history already does. Ribbons could be filled in the particles' catch-up, which is a small shader change.
-- **Where.** `tests/runtime/cinema-runtime.mjs` and `crates/render/src/gpu_sim.rs`.
-- **Check.** A frame rendered alone, after a resume and in the whole film must stay identical.
+- **See it.** Compare a moving `liveCloth` cape with the same one given `maxStretchRatio: 9.9`, which moves it to the solver on the processor.
+- **Where.** `crates/render/src/gpu_sim.rs` and `crates/render/src/shaders/sim_xpbd.wgsl`.
+- **Check.** Find out which one is right first, against a pendulum and a hanging sheet with a known answer. Then a still cape, a turn, a run and a stop, live and in a film at the same ticks.
 
 ### Smaller film items
 
-- **Noise between runs.** The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. Start with the lighting probes. *Small.*
+- **Noise between runs.** The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. In a small scene, raw frames (EXR) differ now and then in 1 to 10 color values by the smallest steps, near edges against the horizon, also when nothing in it is simulated. Start with the lighting probes. *Small.*
 - **Plugin history together with virtual textures** in one film hasn't been tested. *Small.*
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
-- **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine, after the item above on sending pixels. *Small.*
+- **Detail level across a cut.** *Owner: Claude (Mac), in progress.* `part.high` in `crates/render/src/visual.rs` keeps a margin from the last picture, so a frame rendered by itself near the threshold could differ from the same frame in the whole film. Read in the code; four camera distances didn't show it. *Small.*
+- **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine. *Small.*
 - **Level change into an unnamed streamed cell.** *Owner: Claude (Mac), in progress.* A film across `to: "c20_0_0"` stops with "native / WebAssembly level mismatch". The check is in `tests/runtime/cinema-runtime.mjs`, and `named(level)` is the likely cause. *Small.*
 - **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
 
@@ -281,6 +276,10 @@ What a solution needs, read from the code and not tried:
 - **Embedded games may give up during a long shader compile.** *Owner: Claude. Finished, being tested before the push.* `web/embed.mjs` ends a start after 60 s by default, the same moment as the "still compiling" message in `web/runtime.mjs` (`slowConnect`). Found by reading, not reproduced. See it by embedding a game whose third `createRenderPipelineAsync` never resolves, with `timeout` unset. A compile of 70 s should still reach `player.ready`, and a start that hangs without a message should still fail. *Small, worth doing.*
 - *Owner: Claude. Finished, being tested before the push.* **Two graphics crashes while the adapter is requested** can show "Graphics unavailable" where "Graphics stopped" is right (2 of 4 such runs). Only the advice in the text is wrong. See `recover()` in `web/runtime.mjs`. *Small, low priority.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
+
+## Tests
+
+- **Scripts for the old plugin runtime.** 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.*
 
 ## Not checked yet
 
