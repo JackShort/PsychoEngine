@@ -1,74 +1,29 @@
-# Vehicles 0.5.1
+# Vehicles
 
-This packaging update adds the MIT license and third-party notices. The executable modules are unchanged from 0.5.0.
+Cars, boats, aircraft, hovercraft and tugs built from wheels, engines, propellers, wings and thrusters. The engine moves the bodies. This plugin computes their forces at 60 Hz and keeps controls, gears and damage.
 
-Compose ground, air, water, hover and space vehicles from editable project data. One portable simulation-v2 guest runs in headless games and WebGPU exports. OuterEngine owns the bodies and the one 60 Hz integration. Controller histories, actuator states, ownership and event cursors live in typed components.
+## Use it
 
-## Optional wheel presentation
+- `vehicles.configure` turns the plugin on for a project and `vehicles.clear` removes it. `vehicles.create` starts a recipe from a preset such as `sports-car`, `vehicles.edit` changes its parts and `vehicles.plan` returns its components and cost. Put them on an entity under `PluginData`, such as `"vehicles.Vehicle"`.
+- Every command is listed by `engine api`. `sdk.types` lists the methods of the game script with their arguments.
+- In the game script, `f.plugin("vehicles").methods` has the queries and commands. A query answers at once with the state of the tick before. A command takes a unique key first and answers in `f.results[key]` on the next tick.
 
-[Fit the lower body and wheel rig](examples/lib/vehicle-support.md) for a close camera. Pass `wheelPresentation:true` to the driving author or `--wheel-presentation` to the showcase test. The default project keeps its original controls, box and solver-based wheel positions. Import the public Psychoscript helpers independently in other projects.
+## Examples
 
-This release adds project tools and examples. The simulation and authoring Wasm, granted operations, schema-1 recipe format and 0.4.0 recipe catalogue are unchanged. The release itself has a distinct lock. Enable the optional hull before starting a new run. Changing physical geometry can change the route and contact history.
+- [use.psy](examples/use.psy) drives a car across flat ground.
+- [drive.psy](examples/drive.psy) is a road course with a car.
+- [boat.psy](examples/boat.psy) has a motor boat on the water of the Ocean plugin.
+- [flight.psy](examples/flight.psy) flies an aircraft from takeoff to parking.
 
-## Installed authoring tools
-
-After installation, use `plugin.tools` to discover the package's authoring methods. [Preview a recipe](cook/propose.psy) through `script.run` and follow [the document workflow](cook/README.md) to review, edit and validate it. The tools produce editable project data. Psychoscript composes the scene.
-
-Version 0.4 requires the simulation ABI 2 mass frame operations. Verify support for `host.simulation.massFrame` through `plugin.inspect`. Re-resolve each recipe, recreate its actors and start a new run. The release changes the Mass component layout and the inertia of asymmetric assemblies. Earlier project and replay locks remain tied to their previous release.
-
-## Try it
-
-Use the reviewed public SDK with mass frames with `ENGINE_HOME` pointing to its root and `ENGINE` to its launcher. The scripts use the plugin repository's `tools/guestbuild.py` and isolated project sessions. Games run independently of Python, a registry or a connected agent.
+Run `use.psy` with `script.run` in a blank project. The others are whole scenes. This builds one, plays its routes and opens a preview.
 
 ```sh
-out="$(mktemp -d)"
-python3 -B tests/showcase.py "$out/loop" --browser
-python3 -B flight/verify.py "$out/air" --preset aircraft --browser
-python3 -B flight/verify.py "$out/dock" --preset spacecraft --browser
-python3 -B flight/verify.py "$out/hover" --preset hovercraft --browser
-python3 -B marine/verify.py "$out/sea" --browser both
+./scripts/with-env python3 scripts/author.py plugins/vehicles/examples/drive.psy --out target/scene --preview
 ```
-
-Serve an exported web directory on localhost. In **Ochre Loop**, use W to drive, S to brake, A and D to steer, X to reverse, Space for the parking brake, C for different views and R to reset. The four corner loads follow the same suspension poses as the rendered wheels. The road and collision triangles share one path. See [flight and hover](flight/README.md) and [the slipway](marine/README.md) for the other control schemes and optional Ocean and Cloth integration.
-
-For an existing project, inspect `plugin.json`, preview `plugin.package.install` with `dryRun:true`, review the exact grants and apply against the current base. CLI, Psychoscript host calls and MCP expose the same operations. Run `plugin.package.test` with `id:"vehicles", examples:true` or submit [examples/use.psy](examples/use.psy) to `script.run`. The installed guest supplies [vehicles.d.ts](vehicles.d.ts) through `plugin.inspect` with `sdk:"typescript"`. Load the file alongside `sdk.types`.
-
-## Prepare an assembly
-
-[recipes/schema.json](recipes/schema.json) lists units, defaults, mutable fields, features and limits. Recipes include `sports-car`, `coupe`, `electric-rover`, `wagon`, `aircraft`, `motorboat`, `amphibious`, `hovercraft` and `spacecraft`. Concatenate [author.psy](recipes/author.psy) with an authoring program. The [resolve entry point](recipes/resolve.psy) and [test driver](tests/assembly.py) show the host calls.
-
-```js
-const vehicles=vehicleTools(ctx.input.schema,ctx.input.presets)
-const car=vehicles.resolve({preset:"sports-car",parts:{gearbox:{finalDrive:3.73}}})
-if(!car.ok)return car.errors
-const tug=vehicles.resolve({body:"tug",mass:1000,gravityScale:0,aero:[0,0],parts:{
-  port:{type:"thruster",at:[-1,0,2],maxForceN:500,input:"left"},
-  starboard:{type:"thruster",at:[1,0,2],maxForceN:500,input:"right"}
-}})
-if(!tug.ok)return tug.errors
-const costs=vehicles.plan([car.components,tug.components])
-if(!costs.ok)return costs.errors
-return await vehicles.bind(car.recipe,[0,.63,0],car.revision)
-```
-
-The result includes ordinary `recipe`, `body`, `components`, local `mounts`, stable numeric IDs, controller `actor`, channel contracts, provenance and resource preview. The revision is an FNV-1a edit tag over canonical JSON. The package lock supplies integrity separately. Overrides replace arrays as a whole. Set a part to null to remove it before binding. The mount tree and power connections are independent. One common shaft can feed weighted differentials. Use a common mode and bias across axle groups. A wheel's `powerScale` independently scales received torque.
-
-Attach custom actors with `Extensions:{vehicles:assembly.components}` and create any `freeBodies` disabled as in [the release fixture](tests/separation.psy). Bind visuals by transform, entity ID or entries in the named socket map. The compiler checks names and axes. The project loads the models. Changes to geometry, mounts, mass or power graph require a revision. Use `plan` for custom multi-actor scenes. `bind` checks committed vehicles and dry-runs a single atomic patch.
 
 ## Step and inspect
 
-Local +X is right, +Y up and −Z forward. Positive steering turns right. Distances are metres, times seconds, forces newtons, moments N·m, power kW, angles radians, angular speed rad/s except explicitly named RPM. Include [controller.psy](recipes/controller.psy) in the game. `vehicleInput(f,actor,controls)` maps named channels into drive and batched actuator updates. `vehicleEvents(f,target,cursor)` reads the bounded log. Or use the direct API.
-
-```js
-return {step(f){
-  const v=f.extension("vehicles").methods
-  const m=v.telemetry({target:"chassis"})
-  const e=12-m.signedSpeed
-  v.drive("cruise",{target:"chassis",owner:1,steer:0,park:0,
-     throttle:Math.max(0,Math.min(1,e*.25)),brake:Math.max(0,Math.min(1,-e*.15))})
-  return {}
-}}
-```
+Local +X is right, +Y up and −Z forward. Positive steering turns right. Distances are metres, times seconds, forces newtons, moments N·m, power kW, angles radians, angular speed rad/s except explicitly named RPM.
 
 Queries observe the last committed tick. Commands execute in order before physics. `Vehicle.tick` labels measured loads and input speeds. `resultTick` labels integrated motion. Signed speed, magnitude, radius, local acceleration and angular rates are post-integration. `properG` subtracts effective gravity and divides by 9.81. Radius is unavailable when `turning` is false. Landing impulse covers the first grounded step.
 
@@ -94,33 +49,16 @@ Command codes are 0 success, 1 missing binding or duplicate fleet target, 2 owne
 
 ### Physical separation
 
-Assign a leaf module or wheel a positive mass, `solid` box half-extents, a `release` body ID and a separate `visual.id` for its attached mesh. `vehicleAttachments` supplies poses while connected. Merge the `actors` of `vehicleRelease` into gameplay changes at release. The prepared independent body receives the mount velocity and prior spin. The guest verifies the handoff, disconnects the actuator and submits one mass replacement. A bare detach of a massive part without enabling its independent body rolls back the tick. Zero-mass logical parts need no independent body. Reconnection policy and collision layers belong to the project.
+A part that breaks off needs its own body, prepared and disabled. Enable it in the tick of `detach`, with the pose and velocity of its mount.
 
 For a chassis with explicit principal moments in kg·m², supply `inertia:[200,300,440]` and an optional unit XYZW quaternion `inertiaOrientation`. The quaternion maps those principal axes into the chassis frame. All centers and attachment positions stay in chassis coordinates. Without explicit moments the recipe uses the box implied by `halfExtents` and `mass`.
 
-Both the Psychoscript resolver and the installed planner rotate each module’s inertia into the body frame, account for its offset from the assembled center and include the cross terms. `preview.inertia` returns the diagonal in body axes. `preview.offDiagonal` contains the YZ, ZX and XY entries. `preview.principal` and `preview.inertiaOrientation` describe the same tensor in principal axes. The corresponding body properties are `inertia` and `inertiaOrientation`. The identity quaternion can be omitted on the body.
+`preview.inertia` returns the diagonal in body axes. `preview.offDiagonal` contains the YZ, ZX and XY entries. `preview.principal` and `preview.inertiaOrientation` describe the same tensor in principal axes. The corresponding body properties are `inertia` and `inertiaOrientation`. The identity quaternion can be omitted on the body.
 
-On a passive release the guest rebuilds the retained tensor once from the remaining parts. A new frame preserves the instantaneous rigid velocity field. Each detached body inherits the angular velocity and its own mount velocity. The solver applies no separation impulse. Multiple parts can depart in one tick. The caller needs the `body.mass` grant and owns the release bodies. The simulation rejects a mismatched tensor or child center with status 46, a combined attach and release with 47, and an invalid principal frame with 48. A failed transaction leaves the preceding committed tick intact.
+A new frame preserves the instantaneous rigid velocity field. Each detached body inherits the angular velocity and its own mount velocity. The solver applies no separation impulse. Multiple parts can depart in one tick. A failed transaction leaves the preceding committed tick intact.
 
-A passive release is checked in the incoming mass center’s rest frame. The guest compares rotational energy before release to the sum of component spin and relative drift energy after release, before contact integration. An absolute change above 0.1% of the incoming spin energy plus 0.0001 J aborts the tick with status 49. Inspect `Mass.handoffTick` and `Mass.handoffEnergy` for the last accepted release. The four entries give before, after, signed change and the allowed absolute change, all in joules.
+Inspect `Mass.currentPrincipal`, `Mass.currentOrientation`, `Mass.currentInertia` and `Mass.mask` on the root. In `play.actors`, request `inertiaOrientation` alongside `inertia`, `rotation`, `worldCenterOfMass`, `velocity`, `angularVelocity` and `mass`. Compare the sum of every enabled body’s spin and orbital angular momentum. A torque-free body can change angular velocity as its axes turn. Powered changes and collisions can do work.
 
-Inspect `Mass.currentPrincipal`, `Mass.currentOrientation`, `Mass.currentInertia` and `Mass.mask` on the root. In `play.actors`, request `inertiaOrientation` alongside `inertia`, `rotation`, `worldCenterOfMass`, `velocity`, `angularVelocity` and `mass`. Compare the sum of every enabled body’s spin and orbital angular momentum. A torque-free body can change angular velocity as its axes turn. The force-free fixture checks the whole step around a release, including numerical integration. It allows 0.01 kg·m/s linear drift, 0.03 kg·m²/s angular drift and a kinetic-energy difference up to 0.001 times the original rotational energy plus 0.01 J. These tolerances apply to the fixture. Powered changes and collisions can do work.
+## Capacity
 
-## Capacity and verification
-
-Up to 16 active roots, 12 wheels, 12 additional modules and 12 prepared release bodies per root. A stage admits 128 wheel or hover probes. Estimate 22,500 fuel per root plus 12,500 per configured wheel and 4,200 per configured module. The pre-physics ceiling is 2.5 million, post-physics 100,000, 4,096 imports and 3,000 outputs per hook. These are rejection limits. Actual work varies with contacts. The schema gives typed byte costs. The manifest declares method limits. The engine allows 64 calls shared across a tick.
-
-```sh
-python3 -B tests/assembly.py
-node tests/orientation.mjs
-python3 -B tests/offaxis.py "$out/offsets.json" --count 64
-python3 -B tests/dynamics.py
-python3 -B tests/modules.py
-python3 -B tests/removal.py
-python3 -B tests/separation.py "$out/pod" --browser
-python3 -B tests/fleet.py "$out/lanes" --network --browser
-```
-
-The fleet test writes native checkpoints, compressed contacts per tick, a bare-body comparison and browser timings. Set `PROFILE=standard` for 1920 × 1080 or use compact 1280 × 720. This short diagnostic does not establish a supported performance profile. The separation test checks the rendered part before and after release, including pixel samples. Test assertions specify initial conditions and tolerances. Use fresh output directories.
-
-To remove the guest, unbind project components and scripts, then call `plugin.package.remove` against the new revision. Running sessions remain pinned. Core rigid bodies, joints and buoyancy remain available. To rebuild from reviewed sources use `python3 -B build.py` with the SDK and repository tools.
+A level admits 128 wheel or hover probes. More are refused. The cost of a vehicle varies with its contacts. `vehicles.plan` estimates it.

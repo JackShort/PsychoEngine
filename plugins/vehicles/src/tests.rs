@@ -1037,7 +1037,7 @@ fn ownership_handover_timeout_detach_tune_and_lifted_20_car_fleet() {
 // ============================================================================
 
 #[test]
-fn composite_mass_separation_conserves_rotational_energy() {
+fn composite_mass_separation_conserves_energy_and_momentum() {
     // Base body (mass 100 kg, box 1x1x1 => inertia 66.6667) + detachable thruster pod
     // (mass 20 kg at [2, 0, 0], solid half-extents [0.2, 0.2, 0.2] => local box inertia 0.533333).
     let base_mass = 100.0f32;
@@ -1168,6 +1168,12 @@ fn composite_mass_separation_conserves_rotational_energy() {
         delta_j <= limit_j && delta_j < 1e-3,
         "expected energy conservation within {limit_j} J, got {delta_j} J"
     );
+
+    // The ship turned around the common centre of mass, so the two parts now move apart and their momentum stays zero.
+    let speeds = ["ship", "pod_free"].map(|id| Vec3::from_array(h.physics.pose(id).unwrap().velocity));
+    assert!(speeds[1].length() > 2.0, "pod speed {}", speeds[1]);
+    let momentum = speeds[0] * base_mass + speeds[1] * pod_mass;
+    assert!(momentum.length() < 0.05, "momentum {momentum} after the separation");
 }
 
 // ============================================================================
