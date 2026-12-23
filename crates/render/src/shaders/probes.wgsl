@@ -53,9 +53,17 @@ fn ground_reflectance(xz:vec2f)->vec3f{
     c=mix(c,tiles[3].rgb,w.z*tiles[3].a);
     return c*(1.-.27*f.storm.z);
 }
+// The box around a part of a rigged model has a negative red. Its whole number
+// stands for the model (BoxProxy::envelope).
+fn box_model(node:OESceneNode)->f32{return max(0.,floor(-node.reflectance.x));}
+fn box_albedo(node:OESceneNode)->vec3f{
+    let c=node.reflectance.xyz;
+    return select(c,vec3f(fract(-c.x),c.yz),c.x<0.);
+}
 // Objects count within `range`. The ground counts within `ground`, so a ray
 // from a high floor meets the street rather than the sky below the horizon.
-fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32)->Hit{
+// `model` is the rigged model whose box holds the origin, or zero.
+fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
     var h=Hit(range,vec3f(0.,1.,0.),vec3f(0.),0.,false,false);
     // Traced models replace the boxes that stand for them, which keep
     // a negative emission.
@@ -88,6 +96,9 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32)->Hit{
            // A fixed direction and proxy select the same cutout sample
            // across frames. The usual probe history integrates other rays.
            if node.hi.w<1.&&hash2(d.xy*145.1+d.z*631.7+node.lo.xz*41.3+node.hi.y)>=node.hi.w{i++;continue;}
+           // From within, the box around a rigged surface is not in the way,
+           // and its own plates hide the lights that the model carries.
+           if node.reflectance.x<0.&&(entry<=0.||(node.reflectance.w>.02&&box_model(node)==model)){i++;continue;}
            var axis=vec3f(0.,0.,1.);
            if c.x>=max(c.y,c.z){axis=vec3f(1.,0.,0.);}
            else if c.y>=c.z{axis=vec3f(0.,1.,0.);}
@@ -100,7 +111,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32)->Hit{
                h.n=-sign(d)*axis;
                h.d=max(.001,entry);
            }
-           h.albedo=node.reflectance.xyz;
+           h.albedo=box_albedo(node);
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
            far=h.d;
         }
@@ -114,6 +125,8 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32)->Hit{
     h.d=max(h.d,far);
     return h;
 }
+// Where the rays of a probe start, and in w zero for a probe that is no use,
+// else one more than the rigged model whose box holds it.
 fn relocate(p:vec3f,step_size:f32)->vec4f{
     var q=p;
     if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
@@ -124,6 +137,9 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
        let a=nodes[i];
        let d0=q-a.lo.xyz;let d1=a.hi.xyz-q;
        if any(min(d0,d1)<vec3f(0.)){i=u32(a.lo.w);continue;}
+       // The box of a bone reaches past the surface that moves with it. The
+       // probes in a large one light that surface, so they stay.
+       if a.hi.w>0.&&a.reflectance.x<0.{valid=1.+box_model(a);i++;continue;}
        // A covered box stands for a traced mesh, which may be hollow. Leave
        // the probe unless a ray from it leaves the mesh through a back face.
        if traced&&a.reflectance.w<0.&&a.hi.w>=.999{
@@ -211,7 +227,7 @@ fn trace_local_radiance(id:u32){
     let d=normalize(dir);
     let origin=b.capture.xyz;
     let reach=reflection_exit(b,origin,d)+.02;
-    let h=cast_ray(origin,d,reach,reach);
+    let h=cast_ray(origin,d,reach,reach,0.);
     var value=vec4f(0.);
     if h.d<reach&&h.d>.004{
         value=vec4f(ray_color(origin,d,h,reach),1.);
@@ -291,11 +307,11 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     }
     workgroupBarrier();
     let total=probe_rays[group];
-    let pos=probe_starts[group].xyz;
+    let pos=probe_starts[group].xyz;let model=max(0.,probe_starts[group].w-1.);
     var sum:ProbeSum;
     for(var j=lane;j<total;j+=PROBE_LANES){
        let ray=probe_ray(j,total,vertical,azimuth);
-       let hit=cast_ray(pos,ray,OBJECT_REACH,GROUND_REACH);
+       let hit=cast_ray(pos,ray,OBJECT_REACH,GROUND_REACH,model);
        let c=ray_color(pos,ray,hit,GROUND_REACH);
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
@@ -335,7 +351,7 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     var probe:Probe;
     // A probe whose rays mostly start inside a closed surface is buried.
     let buried=f32(all.enclosed)>.25*f32(total);
-    probe.pos=probe_pack_pos(start.xyz,select(start.w,0.,buried),total,f.counts.w&0xffffu);
+    probe.pos=probe_pack_pos(start.xyz,select(min(start.w,1.),0.,buried),total,f.counts.w&0xffffu);
     probe.sh0=vec4u(
         ramp2(prev.sh0.x,rad_n.xy,blend),ramp2(prev.sh0.y,rad_n.zw,blend),
         ramp2(prev.sh0.z,x_n.xy,blend),ramp2(prev.sh0.w,x_n.zw,blend),

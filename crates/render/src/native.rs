@@ -907,6 +907,87 @@ mod headless_tests {
         assert_eq!(after_commit.rgba.len(), 192 * 128 * 4);
     }
 
+    /// The mean light from the probes on the side of a closed hull.
+    /// The hull is turned, so the box of its only bone reaches metres past it,
+    /// and no probe near its middle can move out of that box. `lamp` puts a bright panel
+    /// into the hull, where nobody sees it.
+    fn light_on_a_rigged_hull(gi: bool, lamp: bool) -> Vec3 {
+        let (game, manifest, _) = test_scene();
+        let mut stream = art::visual::Stream::default();
+        // Two smaller shells stand for the parts in it, which make its box count as solid.
+        let middle = vec3(0., 5., 0.);
+        for size in [1., 0.9, 0.8] {
+            let tips = [Vec3::X * 8., Vec3::Z * 12., Vec3::X * -8., Vec3::Z * -12.].map(|v| middle + v * size);
+            for k in 0..4 {
+                for tip in [middle + Vec3::Y * 5. * size, middle - Vec3::Y * 4.8 * size] {
+                    let (mut a, mut b) = (tips[k], tips[(k + 1) % 4]);
+                    let mut n = (b - a).cross(tip - a).normalize();
+                    if n.dot(a - middle) < 0. {
+                        std::mem::swap(&mut a, &mut b);
+                        n = -n;
+                    }
+                    for p in [a, b, tip] {
+                        stream.indices.push(stream.vertices.len() as u32);
+                        stream.vertices.push(art::visual::ModelVertex::new(p, n, Vec2::ZERO));
+                    }
+                }
+            }
+        }
+        let mut piece = art::visual::Piece::measure(&stream, 0).unwrap();
+        piece.skin = Some(0);
+        piece.material.color = [0.5, 0.5, 0.5, 1.];
+        let mut pieces = vec![piece];
+        if lamp {
+            let first = stream.indices.len();
+            for p in [vec3(0., 4., -2.), vec3(0., 4., 2.), vec3(0., 6., 0.)] {
+                stream.indices.push(stream.vertices.len() as u32);
+                stream.vertices.push(art::visual::ModelVertex::new(p, Vec3::X, Vec2::ZERO));
+            }
+            let mut panel = art::visual::Piece::measure(&stream, first).unwrap();
+            panel.skin = Some(0);
+            panel.material.glow = [0., 60., 0.];
+            pieces.push(panel);
+        }
+        let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
+        let model = &mut manifest.visuals.models[0];
+        model.pieces = pieces;
+        model.rig.nodes = vec![art::visual::Node::default()];
+        model.rig.skins = vec![art::visual::Skin { joints: vec![0], inverse: vec![Mat4::IDENTITY.to_cols_array()] }];
+        let (page, base) = art::scene::Geometry { visuals: stream, ..Default::default() }.encode(0, "base.bin", 0);
+        manifest.pages = vec![page];
+        let mut project = game.project.clone();
+        let hull = project.scene.entities.iter_mut().find(|e| e.id == "pillar").unwrap();
+        hull.components.transform.rotation = Quat::from_rotation_y(0.6).to_array();
+        hull.components.visual = Some(serde_json::from_value(json!({"kind": "model", "asset": "pillar", "gi": gi})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let manifest = serde_json::to_string(&manifest).unwrap();
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        for _ in 0..24 {
+            assert!(renderer.draw(&game, r#"{"eye":[30,7,0],"target":[0,5.4,0],"fov":20}"#).expect("draw"));
+        }
+        let frame = renderer.diagnostic_frame_now(&game, r#"{"passes":["indirect"]}"#).expect("diagnostic_frame_now");
+        let light: &[u8] = &frame.buffers["indirect"];
+        // Sixteen pixels in the middle of the picture, all on the hull.
+        let pixel = |x: usize, y: usize| {
+            let at = (y * 64 + x) * 8;
+            let part = |k: usize| half::f16::from_le_bytes([light[at + 2 * k], light[at + 2 * k + 1]]).to_f32();
+            vec3(part(0), part(1), part(2))
+        };
+        (0..16).map(|i| pixel(30 + i % 4, 22 + i / 4)).sum::<Vec3>() / 16.
+    }
+
+    #[test]
+    fn a_large_rigged_model_keeps_the_light_around_it() {
+        let open = light_on_a_rigged_hull(false, false);
+        assert!(open.min_element() > 0.01, "nothing to compare with: {open}");
+        let hull = light_on_a_rigged_hull(true, false);
+        assert!(hull.cmpgt(0.8 * open).all() && hull.cmplt(1.25 * open).all(), "{hull} beside {open} without the hull's own box");
+        let lamp = light_on_a_rigged_hull(true, true);
+        assert!((lamp - hull).abs().cmplt(0.05 * hull).all(), "{lamp} with a lamp inside the hull, {hull} without");
+    }
+
     #[test]
     fn a_world_with_its_first_tiles_draws_on_while_their_pipelines_compile() {
         let (game, manifest, base) = test_scene();

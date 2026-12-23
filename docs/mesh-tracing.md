@@ -73,6 +73,8 @@ The trees hold the resident coarse geometry of the level, gathered when it loads
 
 The box proxies of a traced piece stay in the box hierarchy, marked by a flag in the sign of their emission whenever the part's traced instance is active. Probe rays and lamp shadows skip covered proxies; if a moving rigid prop fades semi-transparent, hides, or masks out a traced section via `sectionMask`, its TLAS instance deactivates and its box proxies automatically unmask so proxy lighting takes over without stale occlusion. The compact profile still reads box proxies, and probe relocation reads them with the check described under indirect light.
 
+A skinned piece has one box for each of its main bones, around the triangles that move with that bone, or one box around it all when the boxes run short. Such a box reaches well past the surface in it, and the hull of a large machine can fill one 8 m high and 16 m long. A probe in it therefore stays where it is, and its rays start on the outside of the box: they meet other boxes, the ground and the sky, as the [path-traced reference](#path-traced-reference) does. Rays from elsewhere still stop at the box, so the model shades and tints what is around it. A light that the model carries is left out for the probes in its own boxes, because its plates usually hide it from them. A negative red in the box's colour marks these boxes and says which belong together (`BoxProxy::envelope`).
+
 | | Compact | Standard | Film |
 | --- | --- | --- | --- |
 | Traced rows | none | up to 196,608 for model parts and 65,536 for scenery | as standard |

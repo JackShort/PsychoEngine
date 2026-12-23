@@ -2246,6 +2246,9 @@ impl Planner {
                             if covered {
                                 proxy.max[3] = -1. - proxy.max[3];
                             }
+                            if piece.skin.is_some() {
+                                proxy = proxy.envelope(root.tag);
+                            }
                             if rigid && coverage>=1. && let Some(local)=local {
                                 self.planes.consider(self.proxies.len(),local,matrix,&mut proxy);
                             }

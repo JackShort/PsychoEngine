@@ -560,7 +560,12 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
     assert_eq!(plan.proxies[1].min[1], 4.);
     assert_eq!(plan.proxies[1].max[3], 2.);
     // The triangle covers half the envelope. Its emitted power is independent.
-    assert_eq!(plan.proxies[1].albedo, [0.2, 1., 0.3, -0.5]);
+    // A negative red marks the box of a bone, which probes can see out of. Its
+    // whole number is the same in every box of the model.
+    let [red, green, blue, cover] = plan.proxies[1].albedo;
+    assert!(red < -1. && red.trunc() == plan.proxies[0].albedo[0].trunc());
+    assert!((red.fract() + 0.2).abs() < 1e-3);
+    assert_eq!([green, blue, cover], [1., 0.3, -0.5]);
     assert_eq!(plan.instances[0].glow.truncate(), vec3(8., 4., 2.));
     let bright = plan.proxies[1].albedo;
     plan.extract(&manifest.visuals, &camera(), 0., false, false, 10, None, |_| {
@@ -578,6 +583,7 @@ fn skin_occluders_follow_joints_and_mapped_emission_does_not_flood_probes() {
     assert_eq!(plan.proxies.len(), 1);
     assert_eq!(plan.proxies[0].min[1], 0.);
     assert_eq!(plan.proxies[0].max[1], 5.);
+    assert!(plan.proxies[0].albedo[0] < 0.);
     assert!((plan.proxies[0].albedo[3] + 1. / 3.).abs() < 1e-6);
 }
 

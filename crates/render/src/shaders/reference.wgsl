@@ -93,7 +93,7 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
            }
            if near<=0.{i++;continue;}
            h.t=max(.001,near);h.n=normal;
-           h.albedo=node.reflectance.xyz;
+           h.albedo=box_albedo(node);
            h.emission=max(node.reflectance.w,-1.-node.reflectance.w);
         }
         i++;
