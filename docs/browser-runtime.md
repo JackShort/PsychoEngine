@@ -1,6 +1,6 @@
 # Browser automation in PsychoEngine
 
-The CLI provisions browser tools when authoring needs them. Creating a project, building a game and exporting a static site work without these downloads. The first preview, live development session, browser measurement, browser film worker or WebM delivery can install missing components. An exported game uses the player's own browser.
+The CLI provisions browser tools only when browser-specific authoring checks need them. Project creation, headless simulation, native GPU captures (`render.capture`, `render.sweep`, `view.diagnose` under default `backend: "auto"`), `pe-terrain` GPU erosion, builds, and static exports all work with zero browser downloads. The first explicit browser parity check (`backend: "browser"`), live browser development session, browser measurement, or browser film worker installs missing components on demand. An exported game uses the player's own browser.
 
 ```sh
 pe browser status

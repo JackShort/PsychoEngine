@@ -14,7 +14,7 @@ Everything else is counted and not limited. That covers the frame's own buffers,
 
 [Live cloth and hair](cloth.md#live-renderer-wiring-presentationsim) count under `other`, also the buffers with which a fine cloth mesh follows its simulation. Most of it is one store of at most 32 MiB for a scene, made at load. `geometry.presentationSim.bytes` in the report gives their share. None of it comes from the detailed geometry pool.
 
-A [landscape](terrain.md) counts under `other` too: its heights, layer maps, patches and plants. `geometry.landscape.bytes` gives their share. The size follows the level's cell count, not the view, so there is nothing to evict.
+[Partitioned 3D Mesh Terrain](terrain.md) chunks cook into ordinary `VMD1` models and deduplicated triplanar `MaterialInstance`s, so their vertices and textures share the standard geometry and texture residency pools without a separate terrain GPU pool.
 
 ## When textures do not fit
 

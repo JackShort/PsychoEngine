@@ -39,7 +39,7 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 | Layer | Crate / Module | Key Traits & Types |
 | --- | --- | --- |
 | Simulation | `world::plugin` | `SimPlugin`, `PluginState`, `ServiceLookup`, `InitCtx`, `TickCtx`, `QueryCtx`, `PluginScriptSchema` |
-| Cross-domain services | `world::plugin::services` | `WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`, `NavProvider` |
+| Cross-domain services | `world::plugin::services`, `world::terrain_surface` | `WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`, `NavProvider`, `TerrainSurfaceHost` |
 | Derive macros | `pe_macros` (`pe-macros`) | `#[derive(PluginComponent)]` (generates component metadata and JSON Schema from struct fields, doc comments, and `#[pe(...)]` bounds); `#[derive(PluginState)]` (generates deterministic `PluginState` snapshot/restore) |
 | Rendering (`render` feature) | `render::plugin` | `RenderPlugin`, `RenderPluginInstance`, `RenderStage`, `RenderPassCtx`, `GpuCtx`, `FrameView` |
 | Authoring (`author` feature) | `engine::plugin` | `AuthorPlugin`, `CommandDef` (author commands registered in `CommandRegistry`), `AuthorCtx`, `SchemaDef`, `SchemaRegistry` |
@@ -74,17 +74,19 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 
 ### Players with only the plugins a game uses
 
-`pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, a DSP node of the plugin in `play.audio` (`audio`), and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg` and `importers` serve only the authoring tool. No player needs them, and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
+`pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, a DSP node of the plugin in `play.audio` (`audio`), and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg`, `importers`, and `terrain` serve only the authoring tool. No player needs them (0 bytes in shipped web/desktop players), and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
 
 ### Static registration in engine targets
 
 Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register_render()`, `#[cfg(feature = "author")] register_author()`, and a convenience `register_all()` helper. Engine binaries register all compiled workspace plugins once at startup via their `register_plugins()` entry point:
 
-- **`crates/pe`** (`crates/pe/src/main.rs`): Enables `render` + `author` features (full CLI, daemon, MCP, cooking, and headless/preview rendering).
-- **`crates/desktop`** (`crates/desktop/src/main.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player).
+- **`crates/pe`** (`crates/pe/src/main.rs`): Enables `author` features (100% `wgpu`-free CLI, daemon, MCP, simulation, and offline cooking; headless GPU previews and `pe-terrain` WGSL compute erosion run on the warm `psychoengine-player --preview-worker` binary).
+- **`crates/desktop`** (`crates/desktop/src/main.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player and warm headless preview/compute worker).
 - **`crates/player`** (`crates/player/src/lib.rs`): Enables `render` feature (exported `wasm32-unknown-unknown` WebGPU browser player).
 
-### Shipped Group A plugin crates
+### Shipped compiled plugin crates
+
+#### Group A — Simulation, rendering & authoring plugins
 
 | Crate | Path | Plugin ID | Domain |
 | --- | --- | --- | --- |
@@ -99,6 +101,19 @@ Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register
 | `pe-vehicles` | `plugins/vehicles` | `vehicles` | Modular powertrains, suspension, tires, propulsion, aerofoils, hover, and detachable modules |
 | `pe-destruction` | `plugins/destruction` | `destruction` | Structural fracture graphs, support paths, rigid-body handoff, and cosmetic debris |
 | `pe-crowds` | `plugins/crowds` | `crowds` | Crowd steering, formations, flow fields, queues, pedestrian districts, and GPU crowd rendering |
+
+#### Group B — Core runtime & authoring-only plugins
+
+| Crate | Path | Plugin ID | Shipped in players? | Domain |
+| --- | --- | --- | --- | --- |
+| `pe-navigation` | `plugins/navigation` | `navigation` | Optional (`is_used`) | 3D walk-mesh baking, dynamic blocker rebaking, traversal links, and crowd avoidance |
+| `pe-npc` | `plugins/npc` | `npc` | Optional (`is_used`) | Vision/hearing perception, fact memory, declarative policies, and scored claimable spots |
+| `pe-ui` | `plugins/ui` | `ui` | Optional (`is_used`) | Portable Psychoscript JSX/CSS layout, typography, world billboards, and 3D diegetic panels |
+| `pe-terrain` | `plugins/terrain` | `terrain` | Author-only (0 B) | UE6-aligned Partitioned 3D Mesh Terrain: landforms, GPU erosion, 3D SDF caves/arches/overhangs, pads/roads/rivers/lakes, triplanar PBR, and topographic inspection |
+| `pe-pcg` | `plugins/pcg` | `pcg` | Author-only (0 B) | Curves, sweeps, polygons, 3D terrain-aware scatter/PCG graphs, 2D→3D walkable interiors, and collision fitting |
+| `pe-importers` | `plugins/importers` | `importers` | Author-only (0 B) | Interchange model/texture/FBX/glTF/USD/KTX2/Draco importers, character assembly, and Fab provenance |
+| `pe-cinema` | `plugins/cinema` | `cinema` | Author-only (0 B) | Offline multi-shot timelines, focus solving, actor direction, and OpenEXR/MP4/WebM/WAV film delivery |
+| `pe-network` | `plugins/network` | `network` | Author-only (0 B) | Lockstep & server-projected multiplayer rooms, spatial sharding, relays, and dedicated `pe host` servers |
 
 ---
 
