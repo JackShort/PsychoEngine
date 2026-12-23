@@ -114,12 +114,12 @@ struct Node {
     first: u32,
     count: u32,
 }
-struct Tree {
+pub(super) struct Tree {
     nodes: Vec<Node>,
     triangles: Vec<[Vec3; 3]>,
 }
 impl Tree {
-    fn new(mut triangles: Vec<[Vec3; 3]>) -> Self {
+    pub(super) fn new(mut triangles: Vec<[Vec3; 3]>) -> Self {
         let mut nodes = Vec::with_capacity(triangles.len() / 2 + 1);
         if !triangles.is_empty() {
             let n = triangles.len();
@@ -151,7 +151,7 @@ impl Tree {
         nodes[at].count = 0;
     }
     /// Distance along the ray to the nearest triangle between `near` and `far`.
-    fn nearest(&self, origin: Vec3, direction: Vec3, near: f32, mut far: f32) -> f32 {
+    pub(super) fn nearest(&self, origin: Vec3, direction: Vec3, near: f32, mut far: f32) -> f32 {
         if self.nodes.is_empty() {
             return far;
         }

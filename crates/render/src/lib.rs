@@ -113,6 +113,8 @@ mod quality;mod cascades;mod decals;
 #[doc(hidden)]
 pub mod bends;
 mod skin;
+#[cfg(test)]
+mod glass_tests;
 mod glossy;
 mod shadows;
 #[doc(hidden)]

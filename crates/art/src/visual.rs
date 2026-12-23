@@ -14,6 +14,7 @@ mod identity;
 mod morph;
 pub use morph::*;
 pub mod flow;
+pub mod glass;
 pub mod groom;
 pub mod skin;
 pub mod tangent;

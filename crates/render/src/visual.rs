@@ -261,6 +261,9 @@ struct Volume {
     /// True if any vertex in this piece (coarse or detail) has alpha < 2/255,
     /// which could discard in `coverage_test` (`v.albedo.a < 0.005`).
     has_low_alpha: bool,
+    /// How deep a piece made of glass is. One that a scene turns into glass
+    /// has none and goes by its bounds.
+    glass: Option<art::visual::glass::Depth>,
 }
 impl Volume {
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
@@ -275,7 +278,12 @@ impl Volume {
             occluders: vec![],
             coverage: 1.,
             has_low_alpha: false,
+            glass: None,
         };
+        if p.material.shading.is_some_and(|s| s.transmission() > 0.) {
+            let indices = &stream.indices[p.first as usize..][..p.count as usize];
+            volume.glass = art::visual::glass::Depth::measure(&stream.vertices, indices);
+        }
         volume.include_skin(p, stream, m, [p.first, p.count]);
         volume.include_alpha(stream, [p.first, p.count]);
         volume
@@ -2424,8 +2432,9 @@ impl Planner {
                     }
                     let thickness = if transmission > 0. {
                         let size = gpu.volume[i].rest.hi - gpu.volume[i].rest.lo;
-                        let world = size * vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
-                        0.25 * world.min_element().clamp(0., 1.)
+                        let scale = vec3(matrix.x_axis.length(), matrix.y_axis.length(), matrix.z_axis.length());
+                        let bounds = (size * scale).min_element();
+                        0.25 * gpu.volume[i].glass.map_or(bounds, |g| g.at(scale)).clamp(0., 1.)
                     } else {
                         0.
                     };
@@ -2470,7 +2479,7 @@ impl Planner {
                             response.roughness,
                             response.metallic + if live && glow.max_element() > 0. { LIVE_GLOW } else { 0. },
                             repeat,
-                            // Glass adds its thinnest extent in metres, for
+                            // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
                             // blend flag readable on either side of one half.
                             if response.blend { 1. } else { 0. } + thickness,

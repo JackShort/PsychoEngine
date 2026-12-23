@@ -2590,15 +2590,21 @@ fn bent_uv(v:Varying,inside:vec3f,eye:vec3f,thickness:f32,here:vec2f)->vec2f{
    let border=min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y));
    return mix(here,uv,smoothstep(0.,.03,border));
 }
-// What refraction adds to a glass pixel beyond straight alpha blending:
-// the opaque scene along the bent ray, less what the glass absorbs on the
-// way, minus the same scene straight behind. As a difference it leaves
-// blended surfaces farther back in place.
-// `extent` is the thinnest size of the piece in metres. Behind a flat
-// face it is a sheet that deep, which shifts the image sideways. Behind a
-// curved face it is the width of a solid, crossed fully at its middle and
-// not at all at its rim.
-fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
+// What a glass pixel lets through of the light behind it.
+struct Through{
+   // The opaque scene along the bent ray, less what the glass absorbs on the
+   // way, minus the share of the same scene that the blend keeps.
+   light:vec3f,
+   // That share: the least of what the three channels keep. The blend scales
+   // all channels alike, so blended surfaces farther back stay in place and
+   // panes behind each other darken without a channel falling below zero.
+   share:f32,
+}
+// `extent` is how deep the glass is in metres. Behind a flat face it is a
+// sheet that deep, which shifts the image sideways. Behind a curved face it
+// is the width of a solid, crossed fully at its middle and not at all at its
+// rim.
+fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->Through{
    let size=vec2f(textureDimensions(scene_color));
    let at=vec2i(v.pos.xy);
    let straight=textureLoad(scene_color,at,0).rgb;
@@ -2617,6 +2623,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
    // and absorbs more; the rim of a curved piece is thinner and absorbs less.
    let path=select(1.,crossing/max(extent,.0001),extent>.0001);
    let kept=pow(clamp(tint,vec3f(.05),vec3f(.995)),vec3f(mix(.18,.43,layer.weight)*min(path,3.)));
+   let share=min(kept.r,min(kept.g,kept.b));
    // Rough glass spreads the ray, and the spread covers more of the frame
    // the farther the scene lies behind the surface.
    let behind=point(here,textureLoad(scene_depth,at,0));
@@ -2638,7 +2645,7 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        let found=vec3f(textureSampleLevel(scene_color,scene_filter,red,level).r,
            textureSampleLevel(scene_color,scene_filter,uv,level).g,
            textureSampleLevel(scene_color,scene_filter,blue,level).b);
-       return select(found,straight,near)*kept-straight;
+       return Through(select(found,straight,near)*kept-straight*share,share);
    }
    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
    let spin=TAU*fract(52.9829189*fract(dot(v.pos.xy,vec2f(.06711056,.00583715)))+phase);
@@ -2652,33 +2659,36 @@ fn refraction(v:Varying,layer:Coating,extent:f32,curved:f32,tint:vec3f)->vec3f{
        let found=textureSampleLevel(scene_color,scene_filter,tap,level).rgb;
        sum+=select(found,straight,scene_z(tap)>v.pos.z);
    }
-   return sum/f32(taps)*kept-straight;
+   return Through(sum/f32(taps)*kept-straight*share,share);
 }
 // The opaque scene reflected in smooth glass: a march along the
 // reflected ray through the scene depth, refined by bisection at the
-// first crossing. Alpha is the confidence of the hit.
-fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
+// first crossing. Alpha is the confidence of the hit. `scale` shortens the
+// steps and the depth given to what they meet, so that a lantern close by is
+// searched as finely as a window across the room.
+fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f,scale:f32)->vec4f{
     let film=f.aux.x<0.;
     let steps=select(select(12,6,f.settings.x!=0u),24,film);
-    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))),any(f.lens.yz!=vec2f(0.)));
+    let phase=dot(f.lens.yz*f.screen.xy,vec2f(2.83,4.57));
+    let jitter=select(.5,fract(52.9829189*fract(dot(px_pos,vec2f(.06711056,.00583715)))+phase),any(f.lens.yz!=vec2f(0.)));
     var prev_off=0.;
     var offset=select(.10,.05,film)*(.45+.55*jitter);
     let near_z=camera_near();let far_z=camera_far();
     for(var i=0;i<steps;i++){
-        let pos=origin+dir*offset;
+        let pos=origin+dir*offset*scale;
         let u=f.clip*vec4f(pos,1.);
         let v=uv_for(u);
         if u.w<=max(.12,near_z)||u.w>far_z||any(abs(v-.5)>vec2f(.498)){break;}
         let z=scene_z(v);
         if z>0.{
             let gap=u.w-camera_axial(z);
-            let thick=.14+offset*.22;
+            let thick=(.14+offset*.22)*scale;
             if gap>=.0&&gap<thick{
                 // 3-step binary search refines the exact screen-space hit.
                 var lo=prev_off;var hi=offset;var hit_uv=v;var best_gap=gap;
                 for(var b=0;b<3;b++){
                     let mid=.5*(lo+hi);
-                    let mu=f.clip*vec4f(origin+dir*mid,1.);
+                    let mu=f.clip*vec4f(origin+dir*mid*scale,1.);
                     if mu.w<=max(.12,near_z){lo=mid;continue;}
                     let mv=uv_for(mu);
                     let mz=scene_z(mv);
@@ -2723,6 +2733,17 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
    // would add the same difference a second time. Debug views show the
    // surface alone.
    let toward=f.eye.xyz-v.p;
+   var blend=alpha;
+   // How deep the glass is in metres.
+   let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
+   if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)<=0.{
+       // The near side of a solid takes the scene straight behind it away in
+       // full. What the far side has hidden of it by then would be missing, a
+       // dark ghost of anything bright. So the far side adds its light and
+       // hides next to nothing.
+       blend=alpha*mix(1.,.01,smoothstep(.01,.05,extent));
+       out.color=vec4f(out.color.rgb*(alpha/blend),out.color.a);
+   }
    if layer.family==2u&&f.refraction.x>0.&&f.settings.z==0u&&dot(facing,toward)>0.{
        // Smooth glass reflects the opaque scene where a march along the
        // reflected ray finds it, in place of part of its lit surface.
@@ -2735,7 +2756,8 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
            let mirrored=reflect(-V,facing);
            let ahead=smoothstep(-.15,.35,dot(mirrored,-V));
            if ahead>.01{
-               let hit=glass_ssr(v.p+facing*.035,mirrored,v.pos.xy);
+               let scale=clamp(dist*.25,.04,1.);
+               let hit=glass_ssr(v.p+facing*.035*scale,mirrored,v.pos.xy,scale);
                if hit.a>0.{
                    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-nv,5.);
                    let share=hit.a*ahead*(1.-smoothstep(.08,.35,layer.rough))*(1.-smoothstep(44.,64.,dist))*.85;
@@ -2743,15 +2765,16 @@ fn glass_ssr(origin:vec3f,dir:vec3f,px_pos:vec2f)->vec4f{
                }
            }
        }
-       // The blend multiplies by alpha and adds the destination's share,
-       // so divide the transmitted difference by alpha first.
        var tint=v.albedo.rgb;
        if v.props.z>=64u&&v.props.z<MODEL_LAYER_END&&loaded(v.props.z-64u){tint*=baked(v.props.z-64u,v.uv,span).base;}
-       let extent=4.*(v.data.y-select(0.,1.,v.data.y>.5));
-       let bent=refraction(v,layer,extent,curved,tint)*(1.-alpha)/max(alpha,.02);
-       out.color=vec4f(clamp(out.color.rgb+bent,vec3f(-65504.),vec3f(65504.)),out.color.a);
+       let through=refraction(v,layer,extent,curved,tint);
+       // The blend multiplies by its alpha and adds the rest of what is
+       // behind, so divide by it first.
+       blend=1.-(1.-alpha)*through.share;
+       let light=(out.color.rgb*alpha+through.light*(1.-alpha))/max(blend,.02);
+       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
    }
-   out.color.a=alpha;
+   out.color.a=blend;
    out.motion=vec4f(out.motion.xy,.93,alpha);
    return out;
 }
