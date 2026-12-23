@@ -238,7 +238,6 @@ What a solution needs, read from the code and not tried:
 - **Sound after hangs that keep coming back.** The sounds of a tick wait only as long as late frames need. With a hang of 50 ms in every second at 144 frames, that wait stays at 71 ms, because it remembers the last 2 s (`crates/desktop/src/audio/ticks.rs`). Forgetting faster would move the sounds after every hang by up to 40 ms against those before it. *Leave it, unless the hangs can't be removed.*
 - **The sound's thread on Linux has no raised priority.** `raise_mixing` in `crates/desktop/src/audio/desk.rs` asks Windows and macOS for one. On an M3 Max with 20 busy processes beside the game no callback ran dry. On Linux, look at `gaps` under sound in `inspect` with as many busy processes as the computer has threads. *Small.*
 - **Calls between the engine and scripts.** *Owner: Claude (Windows), in progress.* Each call of a script module builds its rows as JSON, the script engine turns them into its own values, and the answer comes back the same way (`crates/world/src/sdk/dispatch.rs`). With 1,000 active behaviours that should cost a third of what it does now, with the same digests, saves and error texts. *Large, measured first.*
-- **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
 ## Shipping a desktop game
 

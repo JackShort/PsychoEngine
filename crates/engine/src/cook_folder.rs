@@ -17,6 +17,9 @@ const LOCK: &str = "cook.lock";
 /// the process ID has to do, and it says nothing about a process in another
 /// container that shares the folder. No cook takes this long.
 const UNLOCKED_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// By now the process with this ID is another program that was given the same
+/// number.
+const REUSED_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub(super) struct CookFolder {
     path: PathBuf,
@@ -62,8 +65,9 @@ fn sweep(root: &Path, now: Duration) {
         let Some((process, stamp)) = name.to_str().and_then(owner) else { continue };
         // `file_type` does not follow a link.
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            let old = now.as_nanos().saturating_sub(stamp) > UNLOCKED_AGE.as_nanos();
-            remove_abandoned(&entry.path(), old && !running(process));
+            let age = now.as_nanos().saturating_sub(stamp);
+            let ended = age > UNLOCKED_AGE.as_nanos() && !running(process);
+            remove_abandoned(&entry.path(), ended || age > REUSED_AGE.as_nanos());
         }
     }
 }
@@ -155,6 +159,8 @@ mod tests {
         // The process ID is in use, and it does not matter: nobody has the lock.
         let reused = make(format!("cook-{us}-{now}"), true)?;
         let ended = make(format!("cook-{dead}-{old}"), false)?;
+        // Another program has the number of an engine that ended long ago.
+        let passed = make(format!("cook-{us}-{}", now - 8 * day), false)?;
         let kept = [
             make(format!("cook-{us}-{old}"), false)?,
             make(format!("cook-{dead}-{now}"), false)?,
@@ -169,7 +175,7 @@ mod tests {
         fs::write(&file, "")?;
 
         let next = CookFolder::new(&root)?;
-        assert!(!reused.exists() && !ended.exists());
+        assert!(!reused.exists() && !ended.exists() && !passed.exists());
         assert!(held.path().join(LOCK).is_file() && next.path().join(LOCK).is_file());
         assert!(kept.iter().all(|path| path.join("levels/a").is_file()) && file.is_file());
         let path = held.path().to_path_buf();
