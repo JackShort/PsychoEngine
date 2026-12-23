@@ -1420,7 +1420,7 @@ impl Platform {
                         "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
                         "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":frame,"tick":tick,
                         "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-                        "meshTracing":report["shading"]["meshTracing"],"gpu":gpu,"output":report["output"]});
+                        "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"gpu":gpu,"output":report["output"]});
                 }
             }
         }
