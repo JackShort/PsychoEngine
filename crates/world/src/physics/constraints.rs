@@ -1027,8 +1027,19 @@ fn islands(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) {
         }
     }
     // Count first, then give every island its ranges and fill them in order.
-    let island = |(i, j): Pair| slot[if bodies[i].dynamic() { i } else { j }] as usize;
     let links = || (0u32..).zip(&scene.links).filter(|(_, l)| enabled(l.pair));
+    // A locked actor cannot move for the tick, so a joint may have no end that
+    // can. Its rows change no body, but they carry its remembered load through
+    // the solve. All such joints share one last island without bodies.
+    let still = islands.len();
+    let moves = |(i, j): Pair| bodies[i].dynamic() || bodies[j].dynamic();
+    if links().any(|(_, l)| !moves(l.pair)) {
+        islands.push(Island::default());
+    }
+    let island = |(i, j): Pair| match [i, j].into_iter().find(|&k| bodies[k].dynamic()) {
+        Some(k) => slot[k] as usize,
+        None => still,
+    };
     let mut active = 0;
     for &k in slot.iter().filter(|&&k| k != NONE) {
         islands[k as usize].bodies.end += 1;
