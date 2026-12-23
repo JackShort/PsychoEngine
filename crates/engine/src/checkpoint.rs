@@ -5,7 +5,7 @@
 //! digest of its name and contents. One that is damaged, cut off or copied over another
 //! counts as missing.
 use crate::store;
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -23,7 +23,7 @@ pub struct Mark<L> {
     pub ledger: L,
     pub state: State,
 }
-/// What `Run::resume` takes, compressed as zlib.
+/// What `Run::resume` takes, compressed as zlib. Empty if only the ledger was kept.
 pub struct State(Vec<u8>);
 impl State {
     pub fn of(run: &Run) -> Result<Self> {
@@ -34,6 +34,12 @@ impl State {
     }
     pub fn bytes(&self) -> &[u8] {
         &self.0
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.0 = Vec::new();
     }
 }
 fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -52,6 +58,25 @@ fn seal(path: &Path, body: &[u8]) -> blake3::Hash {
     hash.update(path.file_name().unwrap_or_default().as_encoded_bytes());
     hash.update(body).finalize()
 }
+/// Other processes read here, so a file appears complete or not at all. It is not
+/// flushed: one that a power failure cuts off fails its digest.
+fn put(path: &Path, body: &[u8]) -> Result<()> {
+    let part = path.with_extension(format!("{}.part", std::process::id()));
+    let done = fs::write(&part, [seal(path, body).as_bytes(), body].concat())
+        .and_then(|()| fs::rename(&part, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    Ok(done?)
+}
+/// Take the state out of a file and leave the ledger.
+pub fn strip(path: &Path) -> Result<()> {
+    let data = fs::read(path)?;
+    let (digest, body) = data.split_at_checked(DIGEST).context("short file")?;
+    ensure!(seal(path, body).as_bytes() == digest, "damaged file");
+    let (size, _) = body.split_first_chunk::<4>().context("short file")?;
+    put(path, body.get(..4 + u32::from_le_bytes(*size) as usize).context("short file")?)
+}
 impl<L: DeserializeOwned> Mark<L> {
     pub fn read(path: &Path) -> Option<Self> {
         let data = fs::read(path).ok()?;
@@ -65,21 +90,12 @@ impl<L: DeserializeOwned> Mark<L> {
     }
 }
 impl<L: Serialize> Mark<L> {
-    /// Other processes read here, so a file appears complete or not at all. It is not
-    /// flushed: one that a power failure cuts off fails its digest.
     pub fn write(&self, path: &Path) -> Result<()> {
         if let Some(folder) = path.parent() {
             store::private_dir(folder)?;
         }
         let ledger = pack(&serde_json::to_vec(&self.ledger)?)?;
-        let body = [&u32::try_from(ledger.len())?.to_le_bytes(), &ledger[..], &self.state.0].concat();
-        let part = path.with_extension(format!("{}.part", std::process::id()));
-        let done = fs::write(&part, [seal(path, &body).as_bytes(), &body[..]].concat())
-            .and_then(|()| fs::rename(&part, path));
-        if done.is_err() {
-            let _ = fs::remove_file(&part);
-        }
-        Ok(done?)
+        put(path, &[&u32::try_from(ledger.len())?.to_le_bytes(), &ledger[..], &self.state.0].concat())
     }
 }
 /// Count `names` as used now, then remove the files unused for longest until `limit` bytes

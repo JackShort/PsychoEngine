@@ -51,7 +51,7 @@ pub(super) fn attest(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let request=json!({"op":"start","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
         "rays":s.rays,"tileSize":s.tile_size,"recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes(),
-        "states":{"every":checkpoint::STEP,"count":worker.lay_out(take)?}});
+        "states":worker.lay_out(take)?});
     let device=worker.request(&request,check)?;
     ensure!(
         device["finalState"] == take.recording.digest,

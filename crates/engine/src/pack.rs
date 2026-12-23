@@ -486,7 +486,12 @@ pub fn copy_export_with_options(src:&Path,dest:&Path,options:ExportOptions)->Res
    Ok((verify(dest)?,compressed_only_files))
 }
 pub fn verify(dest:&Path)->Result<Value>{
-    verify_layout(dest,None)
+    verify_layout(dest,None,true)
+}
+/// The same without the gzip and Brotli copies, for a reader of the originals alone. Unpacking
+/// the copies again takes most of the time of `verify`.
+pub fn verify_originals(dest:&Path)->Result<Value>{
+    verify_layout(dest,None,false)
 }
 /// The explicit export opt-in for the presentation-only debug draw pass.
 pub fn debug_draw_requested(args:&Value)->Result<bool>{
@@ -513,7 +518,7 @@ pub fn mark_debug_draw(dest:&Path,max_file_bytes:Option<u64>)->Result<Value>{
 /// and Brotli file remains mandatory. Never use this for sealing or serving.
 pub fn verify_hosted(dest: &Path, options: ExportOptions) -> Result<Value> {
     options.validate()?;
-    verify_layout(dest, Some(options))
+    verify_layout(dest, Some(options), true)
 }
 
 #[derive(Default)]
@@ -550,7 +555,7 @@ impl Distribution {
         Ok(Some(size))
     }
 }
-fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
+fn verify_layout(dest:&Path, hosted:Option<ExportOptions>, copies:bool)->Result<Value>{
    let mut layout=Distribution{limit:hosted.and_then(|o|o.max_file_bytes),..Default::default()};
    let manifest:Value=super::project::json_file(local(dest,"manifest.json")?)?;
    ensure!(manifest["kind"]=="local-webgpu","unrecognized export");
@@ -563,7 +568,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
    ensure!(fs::read(local(dest,&format!("{folder}/manifest.json"))?)?==bytes,"inconsistent manifests");
    for name in ["manifest.json".into(),format!("{folder}/manifest.json")]{
        layout.record(&name,bytes.len())?;
-       layout.gzip(dest,&name,&bytes,None,hosted.is_some())?;
+       if copies{layout.gzip(dest,&name,&bytes,None,hosted.is_some())?;}
    }
    for (name,item) in entries{
        ensure!(item["path"]==format!("{folder}/{name}")&&item["type"]==mime(name),"unexpected manifest path or type");
@@ -611,6 +616,7 @@ fn verify_layout(dest:&Path, hosted:Option<ExportOptions>)->Result<Value>{
        }else if name=="index.html"{
            check_notice_link(std::str::from_utf8(&original)?,&folder,entries.contains_key(NOTICES))?;
        }
+       if !copies{return Ok(layout);}
        let gzip=item["gzipSha256"].as_str();
        ensure!(!wire::needs_gzip_digest(&manifest["wire"])||gzip.is_some(),"missing gzip digest: {name}");
        let transfer=item["transfer"].as_u64().filter(|&n|n>0)
@@ -1220,6 +1226,7 @@ mod tests {
             }
         }
         assert!(verify(&all_compressed).is_err());
+        assert_eq!(verify_originals(&all_compressed)?["manifestSha256"], sha(&fs::read(all_compressed.join("manifest.json"))?));
         let report = hosted()?;
         assert_eq!(report["hosted"]["omittedGzip"], omitted);
         assert_eq!(report["hosted"]["compressedOnlyFiles"], 3);
@@ -1236,6 +1243,7 @@ mod tests {
             assert!(format!("{:#}",hosted().unwrap_err()).contains(file));
             fs::write(&path,b"corrupt")?;
             assert!(hosted().is_err());
+            assert!(verify_originals(&all_compressed).is_err());
             fs::write(&path,bytes)?;
         }
         hosted()?;

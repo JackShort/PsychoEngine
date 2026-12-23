@@ -14,6 +14,8 @@ use world::{Run, audio::{RoomPose, RoomTracker}};
 pub(super) const STEP: u32 = 120;
 /// Bytes a project keeps for all its takes.
 const LIMIT: u64 = 256 << 20;
+/// Bytes of states that one take keeps, in its files and in memory.
+pub(super) const SHARE: u64 = 192 << 20;
 
 /// What a take knows of every tick, in order.
 #[derive(Default, Serialize, Deserialize)]
@@ -54,6 +56,15 @@ impl Ledger {
         self.shifts.append(&mut next.shifts);
         self.events.append(&mut next.events);
     }
+}
+
+/// The stretches from one state to the next. All multiples of it have one.
+pub(super) fn every(states: &[State]) -> usize {
+    let mut every = 1;
+    while states.iter().skip(every - 1).step_by(every).any(State::is_empty) {
+        every *= 2;
+    }
+    every
 }
 
 pub(super) type Mark = engine::checkpoint::Mark<Ledger>;
@@ -108,6 +119,23 @@ impl Shelf {
             self.used = self.used.max(index + 1);
         } else {
             self.folder = None;
+        }
+    }
+    /// Keep only every second state of a take, or every fourth and so on, until they fit into
+    /// `share`. The ledgers stay. Without them, every later plan would replay the end of a long
+    /// take, and without a state it only replays the way from the one before.
+    pub fn thin(&self, states: &mut [State], share: u64) {
+        let mut bytes = states.iter().map(|s| s.bytes().len() as u64).sum::<u64>();
+        let mut every = every(states);
+        while bytes > share && every <= 2 * states.len() {
+            for (index, state) in states.iter_mut().enumerate().filter(|(i, s)| (i + 1) % every != 0 && !s.is_empty()) {
+                bytes -= state.bytes().len() as u64;
+                state.clear();
+                if let Some(folder) = &self.folder {
+                    let _ = checkpoint::strip(&folder.join(&self.names[index]));
+                }
+            }
+            every *= 2;
         }
     }
     /// Remove the files unused for longest. All of this take count as used at

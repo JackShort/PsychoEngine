@@ -608,6 +608,35 @@ fn a_damaged_checkpoint_counts_as_missing() {
     assert!(filmed(&p, &code, &seq, &a, Some(&folder)).0 == plain);
     fs::remove_file(folder).unwrap();
 }
+/// A long take keeps some of its states, and what it knows of every tick.
+#[test]
+fn a_take_too_large_for_the_folder_keeps_every_second_state() {
+    let [_, p] = histories();
+    let folder = takes_folder();
+    let seq = late_shot(&p, json!({"camera":"camera"}));
+    let (code, a) = played(&p, 7, &RIDE, 500);
+    let (plain, _) = filmed(&p, &code, &seq, &a, Some(&folder));
+    let mut run = world::Run::new(&p, &code, 7, 0).unwrap();
+    for input in a["recording"]["inputs"].as_array().unwrap() {
+        run.enqueue(serde_json::from_value(input.clone()).unwrap()).unwrap();
+    }
+    let mut shelf = checkpoint::Shelf::open(Some(&folder), &p, &run, None, 500).unwrap();
+    let mut states = shelf.load().into_iter().map(|m| m.state).collect::<Vec<_>>();
+    assert_eq!((states.len(), checkpoint::every(&states)), (4, 1));
+    let bytes = |s: &[checkpoint::State]| s.iter().map(|s| s.bytes().len() as u64).collect::<Vec<_>>();
+    let whole = bytes(&states);
+    for (share, left, every) in [(whole.iter().sum(), [1, 1, 1, 1], 1), (whole[1] + whole[3], [0, 1, 0, 1], 2), (whole[3], [0, 0, 0, 1], 4), (0, [0; 4], 8)] {
+        shelf.thin(&mut states, share);
+        let kept = whole.iter().zip(left).map(|(n, k)| n * k).collect::<Vec<_>>();
+        assert_eq!((bytes(&states), checkpoint::every(&states)), (kept.clone(), every));
+        assert_eq!(bytes(&shelf.load().into_iter().map(|m| m.state).collect::<Vec<_>>()), kept);
+        // The end and the shot are replayed from the state before, and nothing else is.
+        let (film, seen) = filmed(&p, &code, &seq, &a, Some(&folder));
+        assert_eq!(seen, [vec![4], vec![2, 4]]);
+        assert!(film == plain, "{every}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
 /// A named take has no digest at its end, so its last stretch is played again to compare.
 #[test]
 fn a_named_take_proves_its_last_checkpoint() {

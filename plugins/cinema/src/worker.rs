@@ -129,15 +129,16 @@ impl Worker {
         Ok((process, results))
     }
     /// Lay out the states of `take` for the browser, which goes on from them instead of
-    /// replaying the ticks before. Returns how many there are.
-    pub fn lay_out(&self, take: &clock::Take) -> Result<usize> {
+    /// replaying the ticks before. Returns how many there are, and the ticks between them.
+    pub fn lay_out(&self, take: &clock::Take) -> Result<Value> {
         let folder = self.work.join("states");
         store::private_dir(&folder)?;
         let states = take.states();
-        for (index, state) in states.iter().enumerate() {
+        let every = checkpoint::every(states);
+        for (index, state) in states.iter().skip(every - 1).step_by(every).enumerate() {
             fs::write(folder.join((index + 1).to_string()), state.bytes())?;
         }
-        Ok(states.len())
+        Ok(json!({"every": every as u32 * checkpoint::STEP, "count": states.len() / every}))
     }
     /// Draw `frame`. A worker that has to simulate its way there says so, and
     /// gets the ticks to go through.

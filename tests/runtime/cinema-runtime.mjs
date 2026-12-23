@@ -69,12 +69,14 @@ async function finish(graph,prefix,sky){
 }
 // Bring the game to `tick`, from the native state before it if that is much closer than
 // what the game has. After one that does not lead to the take, none is used again. `seen`
-// hears of the ticks on the way when the whole take has to be replayed.
+// hears of the ticks on the way when the whole take has to be replayed. The digest of a
+// large game takes several times as long as its tick, so what only passes through a tick
+// does not `compare` it.
 let states
-async function reach(tick,seen){
+async function reach(tick,seen,compare=true){
   const arrive=()=>{
     if(g.tick()!==tick&&g.seek(tick)!==tick)throw Error('take unavailable at tick '+tick)
-    if(settings.tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
+    if(compare&&settings.tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
   }
   if(!states)return arrive()
   const {every,count}=states
@@ -110,9 +112,9 @@ async function replay(seen){
       await (seen?seen(tick,digest):(finished(),new Promise(resolve=>setTimeout(resolve))))
   }
 }
-async function seek(sample){
+async function seek(sample,compare){
   const {tick,level,levelSince}=sample
-  await reach(tick)
+  await reach(tick,undefined,compare)
   if(!levels)return false
   const status=JSON.parse(g.levelStatus())
   if(!named(level)||!Number.isInteger(levelSince)||levelSince>tick||
@@ -226,13 +228,17 @@ async function simulate(group,message,report){
   const started=performance.now()
   const [shot,from]=run=lead.run
   const path=paths.get(run.join())
+  const known=states
   const goals=[...new Set(group.map(sample=>sample.tick-1))].filter(tick=>tick>=from).sort((a,b)=>a-b)
   const starts=r.filmSimulationOpen(shot,from,Uint32Array.from(goals))
   for(const [i,goal] of goals.entries())
     for(let tick=starts[i]+1;tick<=goal;tick++){
       const row=path[tick-from]
       if(row?.tick!==tick)throw Error('no way through tick '+tick)
-      await seek(row)
+      // The renderer holds the simulation at a goal and every 64 ticks. If a state turns
+      // out wrong there, so were the ticks before. Go on from what it held until then.
+      await seek(row,tick===goal||(tick-from)%64===0)
+      if(known&&!states)return simulate(group,message,report)
       r.filmSimulationStep(g,JSON.stringify({...row.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,
         rays:settings.rays,debug:0,audit:false,filmRun:run}),tick===goal)
       // Bound the backlog.
@@ -395,7 +401,7 @@ export async function interface_(message){
   const {width,height,rays,tileSize}=settings
   host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
     presentation:JSON.parse(await read('manifest.json',true)).presentation})
-  await host.advance(sample.tick,tick=>reach(tick),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
+  await host.advance(sample.tick,tick=>reach(tick,undefined,false),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}
   if(!await simulate([sample],message,simulation))return {lead:true}
   await seek(sample)
