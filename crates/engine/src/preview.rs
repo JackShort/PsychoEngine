@@ -160,7 +160,8 @@ pub(crate) fn prepare_native_diagnose(
         }
         Some(explicit) => {
             let dir = jobs::locate(db, explicit)?;
-            let seal_doc = pack::verify(&dir)?;
+            // The native player reads the originals alone, and checks each one itself.
+            let seal_doc = pack::verify_originals(&dir)?;
             let seal = seal_doc["manifestSha256"]
                 .as_str()
                 .context("missing manifestSha256")?

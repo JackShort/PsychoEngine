@@ -471,7 +471,7 @@ pub fn validate_workload(a:&Value)->Result<()>{
 /// Play a route in the desktop player's own process, on the sealed build.
 fn desktop(db:&Db,build:&str,route:&Value)->Result<Value>{
     let dir=jobs::locate(db,build)?;
-    let seal=pack::verify(&dir)?;
+    let seal=pack::verify_originals(&dir)?;
     let path=project::local(&db.root,&format!(".engine/work/{}",store::token(&db.sql,"probe")?))?;
     fs::create_dir_all(&path)?;
     let outcome=(||->Result<Value>{
