@@ -1,5 +1,5 @@
 """Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
-away from it."""
+away from it, then put a wall in between."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -66,7 +66,7 @@ ROOM = """
 return {step(f){
   // The room stands around the listener, then 90 m away.
   const out={actors:{hut:{translation:[f.tick<50?0:90,0,0]}},camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
-  if(f.tick===20||f.tick===62)out.sounds=[{cue:'clap'}]
+  if([2,20,62].includes(f.tick))out.sounds=[{cue:'clap'}]
   return out
 }}
 """
@@ -98,10 +98,57 @@ def room(client, folder):
             def energy(tick):
                 track.setpos(tick * 800)
                 return sum(x[0]**2 for x in struct.iter_unpack("<h", track.readframes(12 * 800)))
-            tails[backend] = inside, away = energy(28), energy(70)
+            tails[backend] = first, inside, away = energy(6), energy(28), energy(70)
         assert inside > 1e6 and away * 1000 < inside, (backend, inside, away)
-        print(backend, "tail inside the room and after it moved", inside, away)
-    assert abs(tails["native"][0] / tails["browser"][0] - 1) < .05, tails
+        print(backend, "tail of the first clap, inside the room and after it moved", first, inside, away)
+    # The game's camera takes over from the scene's at tick 1, and the room is heard from there on.
+    assert all(abs(n / b - 1) < .01 for n, b in list(zip(*tails.values()))[:2]), tails
+
+
+WALL = """
+return {step(f){
+  // The wall stands at z=-2. The first sound of each pair is behind it, the second as far away in the open.
+  const t=f.tick,far=[0,1,-4],open=[0,1,6]
+  const sounds=t===10?[{cue:'clap',at:far}]:t===20?[{cue:'clap',at:open}]:
+    t===30?[{cue:'hum',instance:'h',at:far}]:t===42?[{move:'h',at:open}]:t===54?[{stop:'h'}]:[]
+  return {sounds,camera:{eye:[0,1,1],target:[0,1,0],fov:50}}
+}}
+"""
+
+
+def wall(client, folder):
+    client.session = None
+    client("project.create", path=str(folder / "wall"), template="blank", requestKey="create-wall")
+    opened = client("session.open", project=str(folder / "wall"), requestKey="open-wall")
+    client.session = opened["session"]
+    noise = [dict(id="n", type="noise", seed=8)]
+    spatial = dict(distance=dict(model="linear", min=20, max=100, rolloff=1),
+                   occlusion=dict(default=dict(transmission=.1, lowpass=800)))
+    play = dict(state={}, controls=dict(move=False, look=False), physics=dict(gravity=[0, 0, 0]),
+                audio=dict(reverb=0, graphMix=dict(spatial=spatial), graphs=dict(
+                    clap=dict(duration=.05, gain=.5, nodes=noise), hum=dict(continuous=True, gain=.3, fade=.01, nodes=noise))))
+    body = dict(kind="static", shape=dict(type="box", halfExtents=[4, 4, .1]))
+    ops = [dict(op="create", id="wall", components=dict(Transform=dict(translation=[0, 1, -2]), Body=body)),
+           dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=WALL)]
+    revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey="wall")["revision"]
+    job = await_build(client, client("build.create", revision=revision, requestKey="build-wall"))
+    assert job["state"] == "succeeded", job
+    run = client("run.start", revision=revision, requestKey="start-wall")["run"]
+    client("run.step", run=run, expectedTick=0, ticks=60, requestKey="step-wall")
+    recording = client("run.recording", run=run)["recording"]
+    heard = {}
+    for backend in "native", "browser":
+        capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
+                         profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=28,
+                         fps=30, audio=True, backend=backend, requestKey="wall-"+backend)
+        with wave.open(capture["audioPath"]) as track:
+            def energy(tick, ticks):
+                track.setpos(tick * 800)
+                return sum(l*l + r*r for l, r in struct.iter_unpack("<hh", track.readframes(ticks * 800)))
+            heard[backend] = clap, clear, hum, moved = energy(10, 5), energy(20, 5), energy(33, 8), energy(45, 8)
+        print(backend, "claps and hum behind the wall and in the open", heard[backend])
+        assert clear > 10 * clap > 0 and moved > 10 * hum > 0, (backend, heard[backend])
+    assert all(abs(n / b - 1) < .01 for n, b in zip(*heard.values())), heard
 
 
 if __name__ == "__main__":
@@ -112,7 +159,7 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, room:
+            for test in check, room, wall:
                 try:
                     test(client, folder)
                 finally:

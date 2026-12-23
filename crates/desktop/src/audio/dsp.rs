@@ -10,6 +10,8 @@ pub struct Param {
     target: f32,
     /// Per-frame approach factor toward `target`. Zero holds the value.
     step: f32,
+    /// A straight line to `target`: its last frame and its slope.
+    line: Option<(u64, f32)>,
     events: Vec<(u64, Change)>,
 }
 #[derive(Clone, Copy)]
@@ -17,6 +19,8 @@ enum Change {
     Set(f32),
     /// Approach a level exponentially with a time constant in seconds.
     Target(f32, f32),
+    /// Reach a level in a straight line at a frame.
+    Line(f32, u64),
 }
 impl Param {
     pub fn new(value: f32) -> Self {
@@ -24,6 +28,7 @@ impl Param {
             value,
             target: value,
             step: 0.,
+            line: None,
             events: vec![],
         }
     }
@@ -37,6 +42,9 @@ impl Param {
     pub fn approach(&mut self, target: f32, at: u64, seconds: f32) {
         self.push(at, Change::Target(target, seconds));
     }
+    pub fn line(&mut self, target: f32, at: u64, end: u64) {
+        self.push(at, Change::Line(target, end));
+    }
     pub fn cancel(&mut self, at: u64) {
         self.events.retain(|e| e.0 < at);
     }
@@ -44,8 +52,8 @@ impl Param {
     #[cfg(test)]
     pub fn goal(&self) -> f32 {
         match self.events.last() {
-            Some((_, Change::Set(v) | Change::Target(v, _))) => *v,
-            None if self.step > 0. => self.target,
+            Some((_, Change::Set(v) | Change::Target(v, _) | Change::Line(v, _))) => *v,
+            None if self.step > 0. || self.line.is_some() => self.target,
             None => self.value,
         }
     }
@@ -56,6 +64,7 @@ impl Param {
                 break;
             }
             self.events.remove(0);
+            self.line = None;
             match change {
                 Change::Set(v) => {
                     self.value = v;
@@ -66,9 +75,21 @@ impl Param {
                     self.target = v;
                     self.step = 1. - (-1. / (seconds.max(1e-5) * rate)).exp();
                 }
+                Change::Line(v, end) => {
+                    self.target = v;
+                    self.step = 0.;
+                    self.line = Some((end, (v - self.value) / end.saturating_sub(at).max(1) as f32));
+                }
             }
         }
-        if self.step > 0. {
+        if let Some((end, slope)) = self.line {
+            if frame < end {
+                self.value += slope;
+            } else {
+                self.value = self.target;
+                self.line = None;
+            }
+        } else if self.step > 0. {
             self.value += (self.target - self.value) * self.step;
         }
         self.value
@@ -492,5 +513,13 @@ mod tests {
         p.approach(0.5, 3000, 1.);
         p.cancel(2500);
         assert_eq!(p.goal(), 0.);
+        p.line(0.5, 4000, 4100);
+        for f in 2000..4100 {
+            p.tick(f, 48000.);
+            let expected = f.saturating_sub(3999) as f32 / 200.;
+            assert!((p.value - expected).abs() < 1e-4, "{} at {f}", p.value);
+        }
+        assert_eq!(p.tick(4100, 48000.), 0.5);
+        assert_eq!(p.tick(5000, 48000.), 0.5);
     }
 }

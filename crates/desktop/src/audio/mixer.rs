@@ -1157,7 +1157,8 @@ impl Mixer {
             m.sustained.clear();
             m.parameters.clear();
             m.route(e, events, tick, acoustics, true);
-            m.acoustics(e, acoustics);
+            let at = e.now() + 0.012;
+            m.acoustics(e, acoustics, at);
             m.lagging = tracked || !(m.sustained.is_empty() && m.parameters.is_empty());
             if m.running {
                 m.rejoin(e);
@@ -1170,7 +1171,8 @@ impl Mixer {
     pub fn events(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
         self.with(|m, e| {
             m.route(e, events, tick, acoustics, false);
-            m.acoustics(e, acoustics);
+            let at = e.now() + 0.012;
+            m.acoustics(e, acoustics, at);
         })
     }
     /// Events that are `past` only set what goes on.
@@ -1417,15 +1419,15 @@ impl Mixer {
     pub fn take_occlusion(&mut self) -> Option<String> {
         self.occlusion.take()
     }
-    /// What that probe measured since the last update.
-    fn acoustics(&mut self, e: &mut Engine, rows: &Value) {
+    /// What that probe measured since the last update, heard from `at` on.
+    fn acoustics(&mut self, e: &mut Engine, rows: &Value, at: f64) {
         for row in rows.as_array().into_iter().flatten() {
             if let Some(s) = self.sustained.iter_mut().find(|s| row["voice"] == s.event["voice"].as_str().unwrap_or(&s.instance)) {
                 s.obstruction = Some(row["obstruction"].clone());
             }
         }
         if let (true, Some(g)) = (self.running && self.prefs.sound(), &self.graphs) {
-            g.obstruct(e, rows);
+            g.obstruct(e, rows, at);
         }
     }
     pub fn counters(&mut self) -> &mut Counters {
@@ -1741,7 +1743,7 @@ impl Mixer {
             event["obstruction"] = measured.map_or(Value::Null, |row| row["obstruction"].clone());
             self.play_at(&mut e, &cue, &event, t);
         }
-        self.acoustics(&mut e, acoustics);
+        self.acoustics(&mut e, acoustics, t);
     }
     /// What an offline mix did with its events. The timing is null when no
     /// sound started, and `continuous` when the game has no sound stream.

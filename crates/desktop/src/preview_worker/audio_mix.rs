@@ -227,6 +227,9 @@ pub fn render_clip_audio(
             .as_mut()
             .and_then(|o| o.measure(game, vector(&lens["eye"]), &mut batch))
             .unwrap_or(Value::Null);
+        if let Some(error) = occlusion.as_ref().and_then(|o| o.error.as_ref()) {
+            return Err(format!("Occlusion: {error}"));
+        }
 
         let tick_sample = u64::from(t - base_tick) * SAMPLES_PER_TICK;
         let event_frame = GUARD_SAMPLES + tick_sample;

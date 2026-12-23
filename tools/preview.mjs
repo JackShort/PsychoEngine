@@ -274,15 +274,18 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     }
     return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0}
   }
-  // Zones tied to an entity stand where the game has it, tick by tick.
-  let tracker
-  if(baseAudio.graphMix?.zones?.some(z=>z.entity)){
+  // What a player's probe measures beside the game, tick by tick: the walls
+  // before each 3D sound, and where the zones tied to an entity stand.
+  let probe
+  if(baseAudio.graphMix?.spatial||baseAudio.graphMix?.zones?.some(z=>z.entity)){
     const m=new Mixer(baseAudio,{sound:true,volume:1},build,undefined,undefined,world.game.play?.plugins)
     await m.graphLoad
-    if(m.errors.length)throw Error('Tied zones: '+m.errors.join(', '))
-    tracker=(await import('./'+app+'/player.js')).SoundProbe.open(m.occlusion)
+    if(m.errors.length)throw Error('Occlusion: '+m.errors.join(', '))
+    const [{Occlusion},{SoundProbe}]=await Promise.all([import('./'+app+'/audio-graphs.mjs'),import('./'+app+'/player.js')])
+    if(m.occlusion)probe=new Occlusion(SoundProbe,m.occlusion)
   }
   const rooms=[]
+  const acoustics=[]
   const listeners=[]
   const events=[]
   const seenCooldown=new Map()
@@ -341,15 +344,18 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       if(typeof hud?.tension==='number')tension=Math.max(0,Math.min(1,hud.tension))
     }catch{}
     const sample=(t-baseTick)*800
-    const place=tracker&&JSON.parse(tracker.measure(g,...lens.eye,'[]',t)).find(r=>r.rooms)
+    const batch=JSON.parse(g.events(eventCursor))
+    eventCursor+=batch.length
+    const measured=probe?.measure(g,lens.eye,batch)||[]
+    if(probe?.error)throw Error('Occlusion: '+probe.error)
+    for(const {voice,obstruction} of measured)if(voice!=null&&sample<totalSamples)acoustics.push({voice,sample,obstruction})
+    const place=measured.find(r=>r.rooms)
     if(place)rooms.push({sample,rooms:place.rooms})
     listeners.push({
       sample,
       eye:lens.eye,target:lens.target,roll:lens.roll,
       cut:t===baseTick||!!place?.cut,tension,...(place?.room&&{room:place.room})
     })
-    const batch=JSON.parse(g.events(eventCursor))
-    eventCursor+=batch.length
     for(let idx=0;idx<batch.length;idx++){
       const e=batch[idx]
       const mapped=baseAudio.events&&Object.hasOwn(baseAudio.events,e.kind)?baseAudio.events[e.kind]:null
@@ -384,10 +390,14 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       clean.id='ev-'+e.tick+'-'+(eventCursor-batch.length+idx)
       clean.tick=e.tick
       clean.sample=sample
+      if(e.voice!=null){
+        clean.voice=e.voice
+        clean.obstruction=measured.find(r=>r.voice===e.voice)?.obstruction
+      }
       events.push(clean)
     }
   }
-  tracker?.free()
+  probe?.free()
   for(const inst of cursors.keys())flushCursor(inst,totalSamples)
   events.sort((a,b)=>a.sample-b.sample)
   const send=async interleaved=>{
@@ -400,7 +410,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     if(!res.ok)throw Error('Failed to write preview audio chunk')
   }
   const report=await soundtrack(
-    {samples,offset,events,listeners,audio:{},rooms},
+    {samples,offset,events,listeners,audio:{},rooms,acoustics},
     baseAudio,build,send,world.game.play?.plugins,
     (done,total)=>previewStep('audio',done,total)
   )

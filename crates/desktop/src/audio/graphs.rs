@@ -261,7 +261,8 @@ impl Graphs {
         if cut {
             e.zone_send.set(send as f32, frame);
         } else if self.last_send != Some(send) {
-            e.zone_send.approach(send as f32, frame, 0.035);
+            // As in a film, the send is there by the tick that needs it.
+            e.zone_send.line(send as f32, e.frame, frame);
         }
         self.last_send = Some(send);
         self.zone = id;
@@ -596,11 +597,10 @@ impl Graphs {
     /// Rows a SoundProbe measured beside the game: {voice, obstruction}. A
     /// voice that has not started yet takes its first row as it starts, so
     /// it never opens clear and then closes.
-    pub fn obstruct(&self, e: &mut Engine, rows: &Value) {
+    pub fn obstruct(&self, e: &mut Engine, rows: &Value, at: f64) {
         let (Some(rows), true) = (rows.as_array(), e.stream.is_some()) else {
             return;
         };
-        let now = e.now() + 0.012;
         for row in rows {
             let (Some(voice), Some(obstruction)) = (row["voice"].as_str(), Some(&row["obstruction"]).filter(|o| measured(o))) else {
                 continue;
@@ -608,7 +608,7 @@ impl Graphs {
             let (start, named) = self.starts.iter().find(|(k, ..)| k == voice).map_or((0., true), |s| (s.1, s.2));
             let target = if named { "voice" } else { "instance" };
             if let Some(stream) = &mut e.stream {
-                stream.queue(json!({"sample":(now.max(start)*SOURCE_RATE).round() as u64,target:voice,"obstruction":obstruction}));
+                stream.queue(json!({"sample":(at.max(start)*SOURCE_RATE).round() as u64,target:voice,"obstruction":obstruction}));
             }
         }
     }
