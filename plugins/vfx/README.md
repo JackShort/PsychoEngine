@@ -25,7 +25,7 @@ Drops reach the plane on step 42, and their spray starts one step later. Add `ch
 | Explore | `list` shows the presets. `read` returns the source and its keys. |
 | Author | `create` and `validate` check an effect. `resource` builds a shape, a field, a gradient or a curve. |
 | Reuse | `patch` and `diff` address emitters and modules by id. `derive` keeps a link to a parent, `rebase` moves it to a newer parent and `flatten` removes it. `compose` joins several effects. |
-| Diagnose | `report` and `explain` run the simulation. `baseline` and `check` compare a change with earlier numbers. |
+| Diagnose | `report` runs the simulation and names likely causes. `baseline` and `check` compare a change with earlier numbers. |
 | Look | `sheet` plans a grid of shots for `render.sweep`. `clip` plans a timeline. |
 | Bake | `bake` makes cache pages or plans a flipbook. `publish` makes a library file. |
 

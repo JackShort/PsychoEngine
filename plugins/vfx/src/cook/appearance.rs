@@ -79,11 +79,6 @@ mod tests {
         let cause = report["causes"].as_array().unwrap().iter().find(|r|r["rule"]=="opacity.zero").unwrap();
         assert_eq!(cause["path"], "emitters.spray.init.tint");
         assert_eq!(&cause["evidence"]["inputs"], alpha);
-        let input = json!({"observed":{"emitters":{"spray":{"status":sim::ACCEPTED,"live":4,"opacity":0}}}});
-        let r = explain::observed(&sys, &json!({}), &input)?;
-        let f = r["findings"].as_array().unwrap().iter().find(|f| f["rule"]=="opacity.zero").unwrap();
-        assert_eq!(f["path"], "emitters/spray/init/tint");
-        assert_eq!(&f["evidence"]["inputs"], alpha);
         Ok(())
     }
 

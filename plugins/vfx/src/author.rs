@@ -1,8 +1,8 @@
 //! Native Tier-1 VFX authoring, cooker, and flipbook PNG baker (`VfxPlugin: AuthorPlugin`).
 //!
 //! Replaces the legacy 1.33 MiB `cook.wasm` subprocess with zero-IPC compiled
-//! Rust commands (`vfx.configure`, `vfx.clear`, and all 26 `vfx.*` authoring,
-//! profiling, visibility, sheet, and flipbook baking commands), `scene.patch`
+//! Rust commands (`vfx.configure`, `vfx.clear`, and all 22 `vfx.*` authoring,
+//! sheet and flipbook baking commands), `scene.patch`
 //! transactional operations, and `PluginComponent` JSON schemas.
 
 use crate::VfxPlugin;
@@ -205,7 +205,7 @@ impl AuthorPlugin for VfxPlugin {
     }
 }
 
-/// Register `vfx.configure`, `vfx.clear`, and all 26 native VFX cooker & flipbook baker commands.
+/// Register `vfx.configure`, `vfx.clear`, and all 22 native VFX cooker & flipbook baker commands.
 pub fn register_vfx_commands(reg: &mut CommandRegistry) -> Result<()> {
     reg.register(CommandDef {
         name: "vfx.configure",
@@ -236,7 +236,7 @@ pub fn register_vfx_commands(reg: &mut CommandRegistry) -> Result<()> {
         }),
     })?;
 
-    const COOK_METHODS: [(&str, &str, &str, &str); 26] = [
+    const COOK_METHODS: [(&str, &str, &str, &str); 22] = [
         ("vfx.describe", "describe", "topic?", "Topic documentation, schema units, module rules, and tested Psychoscript examples for VFX authoring."),
         ("vfx.list", "list", "", "List all stock VFX presets, shapes, built-in modules, resource kinds, and runtime budget limits."),
         ("vfx.create", "create", "preset? effect?:object files?:object expected? changes?:array", "Create and compile a VFX effect from a preset or JSON document into a binary Plan and GPU tables."),
@@ -251,16 +251,12 @@ pub fn register_vfx_commands(reg: &mut CommandRegistry) -> Result<()> {
         ("vfx.sample", "sample", "preset? effect?:object files?:object emitter member? seed?:integer ordinal?:integer position?:array ages:array", "Evaluate closed-form analytic particle motion samples at given tick ages without stepping."),
         ("vfx.previewBirth", "previewBirth", "preset? effect?:object files?:object expected? emitter ordinal?:integer seed?:integer position?:array params?:object event?:object eventIndex?:integer", "Trace particleSpawn and particleEvent custom module execution on a single deterministic birth."),
         ("vfx.previewDisplay", "previewDisplay", "preset? effect?:object files?:object emitter particle:object params?:object instanceTick?:integer", "Evaluate a GPU presentation program on CPU reference particle inputs."),
-        ("vfx.inspect", "inspect", "preset? effect?:object files?:object handle?:integer parameters?:array emitters?:array particles?:integer start?:integer events?:integer grid? surfaces?:boolean", "Build GPU readback and runtime inspection requests for a compiled VFX effect."),
-        ("vfx.profile", "profile", "preset? effect?:object files?:object observation:object requestedTick?:integer", "Validate and analyze GPU counter, grid tile, surface filter, and guest query observations."),
         ("vfx.report", "report", "preset? effect?:object files?:object member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", "Run deterministic headless 60 Hz reference simulation and emit per-emitter coverage/event metrics."),
-        ("vfx.explain", "explain", "preset? effect?:object files?:object observation?:object requestedTick?:integer expectedInputDigest? member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", "Diagnose VFX behavior or pixel/budget discrepancies from observed or reference runs."),
         ("vfx.baseline", "baseline", "preset? effect?:object files?:object member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", "Record a canonical deterministic baseline report artifact for regression checking."),
         ("vfx.check", "check", "preset? effect?:object files:object thresholds:array member? seed?:integer position?:array seconds?:number params?:object distancesM?:array every?:integer imageHeight?:integer vfov?:number", "Compare a current VFX simulation measurement against a recorded baseline artifact."),
         ("vfx.diff", "diff", "preset? effect?:object files:object", "Compute structural diffs between two versions of a VFX effect document."),
         ("vfx.publish", "publish", "preset? effect?:object files?:object", "Package a verified vfx.asset/1 bundle with canonical SHA-256 lineage digests."),
         ("vfx.sheet", "sheet", "preset? effect?:object files?:object member? seed?:integer position?:array params?:object seconds?:array distancesM?:array sweep?:object target?:array direction?:array vfov?:number resolution?:array profile? exposure?:number warmup?:integer", "Compute deterministic multi-frame preview contact-sheet schedules for visual inspection."),
-        ("vfx.visibility", "visibility", "preset? effect?:object files?:object probe:object member? seed?:integer position?:array params?:object seconds?:array distancesM?:array sweep?:object target?:array direction?:array vfov?:number resolution?:array profile? exposure?:number warmup?:integer", "Compile a visibility-meter plan isolating a target emitter or particle row for GPU pixel probes."),
         ("vfx.bake", "bake", "preset? effect?:object files?:object atlas?:object cache?:object member? seed?:integer position?:array params?:object seconds?:number dependencies?:object expectedBake?", "Bake deterministic extruded 8-bit sRGB PNG flipbook atlases and timed particle caches."),
         ("vfx.clip", "clip", "preset? effect?:object files?:object clip?:object member? seed?:integer position?:array params?:object seconds?:number dependencies?:object expectedBake?", "Generate deterministic camera-authored film clip plans and loop timing metadata for VFX takes."),
     ];

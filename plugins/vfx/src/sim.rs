@@ -56,7 +56,6 @@ pub struct VfxState {
     pub packed_extras: Vec<[u32; 4]>,
     pub packed_veils: Vec<[f32; 24]>,
     pub packed_display: Vec<[[f32; 4]; 17]>,
-    pub packed_sight: Vec<u32>,
 }
 
 impl VfxState {
@@ -74,13 +73,6 @@ impl VfxState {
         let mut display = [[[0.0f32; 4]; 17]; engine::INSTANCES];
         let display_count = if self.plan.flags & plan::PRESENTATION != 0 {
             self.runtime.display(&self.plan, &mut display)
-        } else {
-            0
-        };
-
-        let mut sight_buf = [0u32; SLOTS];
-        let sight_count = if (self.plan.flags >> plan::METER_EMITTER) & 31 != 0 {
-            engine::output::sight(&self.plan, &rows, &mut sight_buf)
         } else {
             0
         };
@@ -132,7 +124,6 @@ impl VfxState {
         self.packed_extras = extras;
         self.packed_veils = veils;
         self.packed_display = display[..display_count].to_vec();
-        self.packed_sight = sight_buf[..sight_count].to_vec();
     }
 
     /// Move every place in the world, in the state and in what is made from it.
@@ -717,7 +708,6 @@ impl SimPlugin for VfxPlugin {
             packed_extras: Vec::new(),
             packed_veils: Vec::new(),
             packed_display: Vec::new(),
-            packed_sight: Vec::new(),
         };
         let zero_lamps = [(0, 0.0); LAMP_CAPACITY];
         state.rebuild_derived_outputs(&zero_lamps);

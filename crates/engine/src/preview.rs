@@ -925,7 +925,7 @@ fn produce_with(
         &resolved,
         json!({"build":build,"seal":seal,"dir":dir,"work":scratch.0,"width":w,"height":h,
        "fingerprints":fingerprints,
-       "series":a["series"],"columns":a["columns"],"ranges":a["gpuRanges"],"measureDraw":a["measureDraw"],"extensionQueries":a["extensionQueries"],"candidate":candidate,"compact":profile=="compact",
+       "series":a["series"],"columns":a["columns"],"candidate":candidate,"compact":profile=="compact",
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
        "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
        "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
@@ -978,21 +978,6 @@ fn produce_with(
                 pack::sha(&data) == row["sha256"],
                 "sample checksum mismatch"
             );
-            if let Some(selection) = a.get("measureDraw") {
-                let sample = &row["coverage"];
-                ensure!(sample["plugin"] == selection["plugin"]
-                    && sample["pass"] == selection["pass"]
-                    && sample["frame"] == row["frame"]
-                    && sample["tick"] == row["tick"]
-                    && sample["size"] == json!([row["internal"][0],row["internal"][1]]), "mismatched coverage sample");
-                let mask = fs::read(scratch.0.join(format!("coverage-{i}.png")))?;
-                ensure!(pack::sha(&mask)==sample["sha256"], "coverage image checksum mismatch");
-                let saved=evidence::retain(db,&rev,"image/png",&mask,json!({
-                    "operation":"render.sweep.coverage","build":build,"candidate":candidate["id"],
-                    "index":i,"capture":conditions,"sample":sample,"color":row["sha256"]
-                }))?;
-                row["coverage"]["image"]=saved["id"].clone();
-            }
             let retained = evidence::retain(
                 db,
                 &rev,

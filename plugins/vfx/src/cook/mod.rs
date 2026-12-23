@@ -2,8 +2,8 @@
 //!
 //! Core compilation (`compile_doc`, `preset_doc`, `preset_names`) has zero
 //! authoring or GPU crate dependencies so `pe-vfx` can validate and compile
-//! authored effects headlessly under default features. The full 26-method
-//! authoring/profiling/baking pipeline is gated behind `#[cfg(feature = "author")]`.
+//! authored effects headlessly under default features. The full 22-method
+//! authoring and baking pipeline is gated behind `#[cfg(feature = "author")]`.
 #![allow(dead_code)]
 
 use crate::engine as sim;
@@ -29,17 +29,11 @@ mod signals;
 mod surfaces;
 
 #[cfg(feature = "author")]
-mod explain;
-#[cfg(feature = "author")]
 mod guide;
 #[cfg(feature = "author")]
 mod observe;
 #[cfg(feature = "author")]
-mod profile;
-#[cfg(feature = "author")]
 mod sheet;
-#[cfg(feature = "author")]
-mod visibility;
 
 #[cfg(feature = "author")]
 #[path = "../bake/tool.rs"]
@@ -392,11 +386,8 @@ pub fn execute(method: &str, args: &Value, files: &Files) -> Reply {
     }
     resolve::include(&mut doc, files)?;
     graphics::include(&mut doc, files)?;
-    let mut system = lower::compile(&doc).map_err(|e| format!("effect {}: {e}", doc["id"]))?;
+    let system = lower::compile(&doc).map_err(|e| format!("effect {}: {e}", doc["id"]))?;
     let mut report = system.report(&doc);
-    if method == "visibility" {
-        visibility::select(&mut system, args, &mut report)?;
-    }
     let mut products = vec![
         json_file("source", &doc),
         Product::new("config", RAW, system.data()),
@@ -410,15 +401,8 @@ pub fn execute(method: &str, args: &Value, files: &Files) -> Reply {
         "sample" => report["samples"] = observe::sample(&system, args)?,
         "previewDisplay" => report["displaySample"] = presentation::sample(&system, args)?,
         "previewBirth" => report["birthSample"] = birth::sample(&system, args)?,
-        "inspect" => report["query"] = profile::request(&system, args)?,
-        "profile" => report["diagnostics"] = profile::read(&system, args)?,
-        "explain" if args.get("observation").is_some() => {
-            let d = profile::read(&system, args)?;
-            report["explanation"] = explain::observed(&system, args, &d)?;
-            report["diagnostics"] = d;
-        }
         "rebase" => report["merge"] = revision.unwrap(),
-        "report" | "explain" | "baseline" | "check" => {
+        "report" | "baseline" | "check" => {
             report["measurement"] = observe::measure(&system, args)?;
             if method == "baseline" {
                 products.push(json_file("baseline", &report))
@@ -430,7 +414,7 @@ pub fn execute(method: &str, args: &Value, files: &Files) -> Reply {
         "bake" | "clip" => {
             bake::execute(method, args, files, &doc, &system, &mut report, &mut products)?
         }
-        "sheet" | "visibility" => report["preview"] = sheet::schedule(&system, args)?,
+        "sheet" => report["preview"] = sheet::schedule(&system, args)?,
         "diff" => report["changes"] = assets::diff(&doc, files)?,
         "publish" => products.push(json_file("asset", &assets::package(&doc, &report))),
         _ => return Err(format!("unknown authoring method {method}")),
@@ -456,5 +440,3 @@ mod response_tests;
 mod signal_tests;
 #[cfg(all(test, feature = "author"))]
 mod surface_tests;
-#[cfg(all(test, feature = "author"))]
-mod visibility_tests;

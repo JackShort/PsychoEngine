@@ -64,29 +64,25 @@ fn variant_eligibility_follows_cooked_products_even_before_birth() -> Check<()> 
     plain["emitters"][0]["render"][0]
         .as_object_mut().unwrap().remove("materialFilter");
     for (doc, bound) in [(&plain,false), (&effect,true)] {
-        let args = json!({"effect":doc,"surfaces":true});
-        let (report,files) = execute("inspect",&args,&Files::new())?;
+        let args = json!({"effect":doc});
+        let (report,files) = execute("validate",&args,&Files::new())?;
         let graph = &report["budget"]["graph"];
         assert_eq!(graph["selection"]["product"],"surfaces");
         assert_eq!(graph["selection"]["bound"],bound);
         assert_eq!(graph["selection"]["materialIdBytesPerPixelIfSpecialized"],if bound {4} else {0});
         assert_eq!(graph["resources"]["surfaces"]["bytes"],surfaces::BYTES);
-        assert_eq!(graph["reservations"]["bytes"],1_692_736);
+        assert_eq!(graph["reservations"]["bytes"],1_684_544);
         assert_eq!(graph["productVariant"]["version"],1);
         assert_eq!(graph["productVariant"]["product"],"surfaces");
-        for pass in ["sprite","spriteHits","spriteRaw"] {
-            assert_eq!(graph["productVariant"]["absent"][pass]["shader"],"sheets");
-        }
+        assert_eq!(graph["productVariant"]["absent"]["sprite"]["shader"],"sheets");
         assert_eq!(report["graphics"].get("surfaces").is_some(),bound);
         assert_eq!(files.iter().any(|f| f.id=="surfaces"),bound);
-        // Requesting a readback never creates an immutable product.
-        assert_eq!(report["query"]["gpuRanges"][1]["width"],surfaces::BYTES);
     }
     let mut other = plain.clone();
     other["emitters"][0]["presentation"] = json!({"version":1,"stage":"presentation",
         "id":"unchanged","inputs":{},"writes":["size"],
         "source":"function unchanged(p, inputs, dt) { return {size:p.size} }"});
-    let (edited,products) = execute("inspect",&json!({"effect":other}),&Files::new())?;
+    let (edited,products) = execute("validate",&json!({"effect":other}),&Files::new())?;
     assert_eq!(edited["budget"]["graph"]["selection"]["bound"],false);
     assert!(edited["graphics"].get("looks").is_some());
     assert!(!products.iter().any(|p| p.id=="surfaces"));
@@ -94,41 +90,14 @@ fn variant_eligibility_follows_cooked_products_even_before_birth() -> Check<()> 
     let (report,products) = execute("compose",&args,&Files::new())?;
     assert_eq!(report["graphics"]["surfaces"]["emitters"],json!(["later.mark"]));
     let doc: Value = serde_json::from_slice(&products[0].data).unwrap();
-    let (preview,_) = execute("visibility",&json!({"effect":doc,"member":"now",
-        "probe":{"version":1,"emitter":"now.mark","draw":"sprite"}}),&Files::new())?;
+    let (preview,_) = execute("sheet",&json!({"effect":doc,"member":"now"}),&Files::new())?;
     assert_eq!(preview["budget"]["graph"]["selection"]["bound"],true);
     assert_eq!(preview["graphics"],report["graphics"]);
     Ok(())
 }
 
 #[test]
-fn observed_shader_selection_is_distinct_from_the_cook() -> Check<()> {
-    let mut policy = chalk("deny", json!([2]));
-    let with = lower::compile(&policy)?;
-    policy["emitters"][0]["render"][0].as_object_mut().unwrap().remove("materialFilter");
-    let without = lower::compile(&policy)?;
-    for (bound,system) in [(false,&without),(true,&with)] {
-        for mode in ["absent","bound","conservative","unknown"] {
-            let branch = json!({"version":1,"product":"surfaces","resource":"surfaces","mode":mode});
-            let package = json!({"id":"vfx","passes":[],"productVariant":branch});
-            for frame in [json!({"tick":8,"frame":7,"passes":[package]}),
-                json!({"stamp":{"tick":8,"gpuFrame":7},"renderer":{"extensions":{"packages":[package]}}})] {
-                let result=profile::read(system,&json!({"observation":frame}));
-                if mode=="conservative" || (mode=="bound" && bound) || (mode=="absent" && !bound) {
-                    assert_eq!(result?["graph"]["productVariant"],branch);
-                } else {
-                    assert!(result.unwrap_err().contains("productVariant"));
-                }
-            }
-        }
-    }
-    let historical = json!({"observation":{"tick":8,"frame":7,"passes":[{"id":"vfx","passes":[]}]}});
-    assert!(profile::read(&without,&historical)?["graph"].get("productVariant").is_none());
-    Ok(())
-}
-
-#[test]
-fn projection_is_not_a_guest_mutation() -> Check<()> {
+fn projection_leaves_the_simulation_alone() -> Check<()> {
     let mut effect = chalk("deny", json!([2]));
     let base = effect["emitters"][0].clone();
     let mut emitters = Vec::new();
@@ -141,13 +110,12 @@ fn projection_is_not_a_guest_mutation() -> Check<()> {
         emitters.push(row)
     }
     effect["emitters"] = json!(emitters);
-    let (report, files) = execute("inspect", &json!({"effect":effect}), &Files::new())?;
+    let (report, files) = execute("validate", &json!({"effect":effect}), &Files::new())?;
     assert_eq!(report["slots"], SLOTS);
     assert_eq!(
         report["budget"]["graph"]["sharedScene"]["materialIds"]["bytesPerInternalPixel"],
         4
     );
-    assert_eq!(report["query"]["gpuRanges"][1]["width"], 576);
     assert_eq!(report["emitters"][15]["materialFilter"]["idsOffset"], 544);
     let bytes = &files.iter().find(|p| p.id == "surfaces").unwrap().data;
     assert_eq!(bytes.len(), 576);
@@ -167,7 +135,7 @@ fn projection_is_not_a_guest_mutation() -> Check<()> {
     effect["emitters"] = json!(emitters);
     let plain = lower::compile(&effect)?;
     assert_eq!(enabled.data(), plain.data());
-    let (report, files) = execute("inspect", &json!({"effect":effect}), &Files::new())?;
+    let (report, files) = execute("validate", &json!({"effect":effect}), &Files::new())?;
     assert!(files.iter().all(|p| p.id != "surfaces"));
     assert!(report["graphics"].as_object().unwrap().is_empty());
     let rows = |p: &Plan| {
@@ -184,26 +152,16 @@ fn projection_is_not_a_guest_mutation() -> Check<()> {
     Ok(())
 }
 #[test]
-fn linked_and_private_passes_keep_per_emitter_ownership() -> Check<()> {
+fn linked_effects_keep_the_filter_of_each_emitter() -> Check<()> {
     let args = json!({"id":"pack","members":[{"id":"wet","effect":chalk("allow",json!([25,7,2]))},
         {"id":"dry","effect":chalk("deny",json!([2]))}]});
-    let (report, products) = execute("compose", &args, &Files::new())?;
+    let (report, _) = execute("compose", &args, &Files::new())?;
     assert_eq!(
         report["graphics"]["surfaces"]["emitters"],
         json!(["wet.mark", "dry.mark"])
     );
-    let doc: Value = serde_json::from_slice(&products[0].data).unwrap();
-    let (view, _) = execute(
-        "visibility",
-        &json!({"effect":doc,"member":"dry",
-        "probe":{"version":1,"emitter":"dry.mark","draw":"sprite"}}),
-        &Files::new(),
-    )?;
-    assert_eq!(view["probe"]["materialFilter"]["mode"], "deny");
-    assert_eq!(view["probe"]["materialFilter"]["markerOffset"], 4);
-    assert_eq!(view["preview"]["gpuRanges"][1]["resource"], "surfaces");
-    assert_eq!(view["preview"]["gpuRanges"][1]["bytes"], surfaces::BYTES);
-    assert_eq!(report["graphics"], view["graphics"]);
+    assert_eq!(report["emitters"][1]["materialFilter"]["mode"], "deny");
+    assert_eq!(report["emitters"][1]["materialFilter"]["markerOffset"], 4);
     assert_eq!(
         report["emitters"][0]["materialFilter"]["ids"],
         json!([2, 7, 25])
@@ -212,58 +170,11 @@ fn linked_and_private_passes_keep_per_emitter_ownership() -> Check<()> {
 }
 
 #[test]
-fn validate_observations_and_dormant_markers() -> Check<()> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let doc = chalk("allow", json!([42, 7]));
-    let s = lower::compile(&doc)?;
-    let (receipt, files) = execute("inspect", &json!({"effect":doc}), &Files::new())?;
-    let bytes = &files.iter().find(|p| p.id == "surfaces").unwrap().data;
-    let mut range = receipt["query"]["gpuRanges"][1].clone();
-    for (k, v) in
-        json!({"tick":24,"gpuFrame":58,"byteOrder":"little","encoding":"base64","bytes":576,
-        "data":STANDARD.encode(bytes)})
-        .as_object()
-        .unwrap()
-    {
-        range[k] = v.clone()
-    }
-    let view = surfaces::observe(&s, &range, 24, 58, true)?;
-    assert_eq!(view["markers"][0], 1);
-    assert!(surfaces::observe(&s, &range, 25, 58, true).is_err());
-    assert!(surfaces::observe(&s, &range, 24, 57, true).is_err());
-    let mut values: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|s| u32::from_le_bytes(s.try_into().unwrap()))
-        .collect();
-    let sample = |words: &[u32]| json!({"tick":24,"frame":58,"offset":0,"words":words});
-    assert_eq!(
-        surfaces::observe(&s, &sample(&values), 24, 58, false)?,
-        view
-    );
-    for i in [0, 15, 16, 17, 143] {
-        values[i] ^= 2;
-        assert!(surfaces::observe(&s, &sample(&values), 24, 58, false).is_err());
-        values[i] ^= 2;
-    }
-    assert!(surfaces::observe(&s, &sample(&values[..143]), 24, 58, false).is_err());
-    let bare = lower::compile(&assets::preset("waterfall")?)?;
-    assert!(surfaces::observe(&bare, &sample(&values), 24, 58, false).is_err());
-    let empty = surfaces::observe(&bare, &sample(&[0; 144]), 24, 58, false)?;
-    assert!(empty["filters"].as_object().unwrap().is_empty());
-    Ok(())
-}
-
-#[test]
-fn mixed_layers_and_legacy_unfiltered_inspection() -> Check<()> {
+fn mixed_layers_and_unfiltered_decals() -> Check<()> {
     let mut effect = chalk("allow", json!([2]));
     let decal = effect["emitters"][0]["render"][0].clone();
     effect["emitters"][0]["render"] = json!([{"type":"sprite","blend":"add"}, decal]);
-    let (report, _) = execute(
-        "visibility",
-        &json!({"effect":effect,"probe":{"version":1,"emitter":"mark","draw":"glow"}}),
-        &Files::new(),
-    )?;
-    assert!(report["probe"].get("materialFilter").is_none());
+    let (report, _) = execute("validate", &json!({"effect":effect}), &Files::new())?;
     assert_eq!(report["emitters"][0]["materialFilter"]["ids"], json!([2]));
     effect["emitters"][0]["fallback"] = json!({"through":1,"render":[decal]});
     assert!(lower::compile(&effect).is_err());
@@ -274,16 +185,6 @@ fn mixed_layers_and_legacy_unfiltered_inspection() -> Check<()> {
     effect["emitters"][0]["render"] = json!([decal, decal]);
     assert!(lower::compile(&effect).is_err());
     effect["emitters"][0]["render"] = json!([{"type":"decal"}]);
-    let unfiltered = lower::compile(&effect)?;
-    let normal = profile::request(&unfiltered, &json!({}))?;
-    assert_eq!(normal["gpuRanges"].as_array().unwrap().len(), 1);
-    let forced = profile::request(&unfiltered, &json!({"surfaces":true}))?;
-    assert_eq!(forced["gpuRanges"][1], surfaces::request());
-    let filtered = lower::compile(&chalk("deny", json!([5, 7])))?;
-    let missing = profile::read(
-        &filtered,
-        &json!({"observation":{"tick":8,"frame":15,"checks":[]}}),
-    )?;
-    assert!(missing["surfaces"]["unavailable"].is_string());
+    assert!(lower::compile(&effect)?.surfaces.is_empty());
     Ok(())
 }

@@ -441,10 +441,6 @@ fn make_thumbnail(db: &Db, rev: &str, png: &[u8], preview_of: &str) -> Result<Va
 }
 
 fn capture_clip(db: &Db, h: &Host, a: &Value, clip: &ClipArgs) -> Result<Value> {
-    ensure!(
-        a.get("measureDraw").is_none(),
-        "measureDraw requires a single-frame capture"
-    );
     let scratch = Scratch(project::local(
         &db.root,
         &format!(".engine/work/{}", store::token(&db.sql, "liveclip")?),
@@ -613,31 +609,6 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             "limit must be 1..128"
         )
     }
-    if a.get("measureDraw").is_some(){
-        ensure!(matches!(op,"query"|"capture"),"measureDraw requires runtime.query or runtime.capture");
-        anyhow::bail!("measureDraw requires legacy plugin GPU graphs, which have been removed");
-    }
-    if let Some(rows)=a.get("extensionQueries"){
-        ensure!(rows.as_array().is_some_and(|r|(1..=32).contains(&r.len()))&&serde_json::to_vec(rows)?.len()<=65536,
-            "extensionQueries expects a bounded array of {{plugin,method,args}}");
-    }
-    if let Some(ranges)=a.get("gpuRanges"){
-        let list=ranges.as_array().context("gpuRanges must be an array")?;
-        ensure!((1..=8).contains(&list.len()),"supply 1–8 GPU ranges");
-        let mut cells=0;
-        for row in list{
-            for key in ["plugin","resource"]{
-                let name=row.text(key)?;
-                ensure!(!name.is_empty()&&name.len()<=96&&name.bytes().all(|c|c.is_ascii_alphanumeric()||b"_-.".contains(&c)),"invalid GPU range identifier");
-            }
-            let n=|k:&str|row[k].as_u64().filter(|v|*v<=u32::MAX as u64).context("gpuRanges needs unsigned x, y, width and height");
-            let _=(n("x")?,n("y")?);
-            let (w,h)=(n("width")?,n("height")?);
-            ensure!((1..=8192).contains(&w)&&(1..=4096).contains(&h),"invalid GPU range dimensions");
-            cells+=w*h;
-        }
-        ensure!(cells<=8192,"gpuRanges exceeds 8192 texels or buffer bytes combined");
-    }
     if let Some(points) = a.get("hdrPoints") {
         let values=points.as_array().context("hdrPoints must contain [u,v] pairs")?;
         ensure!((1..=128).contains(&values.len()) && values.iter().all(|v|
@@ -696,17 +667,6 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
         return capture_clip(db, h, a, &clip);
     }
     let mut result = h.request(op, a)?;
-    if let Some(selection)=a.get("measureDraw"){
-        let stamp=&result["stamp"];
-        let coverage=&result["coverage"];
-        if coverage.is_null(){
-            result["coverage"]=json!({"unavailable":"This development host does not support draw measurements"});
-        }else{
-            ensure!(coverage["plugin"]==selection["plugin"]&&coverage["pass"]==selection["pass"]
-                &&coverage["frame"]==stamp["gpuFrame"]&&coverage["tick"]==stamp["tick"],
-                "measurement does not match the presented draw");
-        }
-    }
     if op == "trace" {
         let bytes=STANDARD.decode(result.text("gzip")?)?;
         ensure!(bytes.starts_with(&[0x1f,0x8b]),"missing trace header");
@@ -735,21 +695,7 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             "inputBuild":input_build,"inputRevision":input_revision,
             "tick":stamp["tick"],"frame":stamp["frame"],"width":result["width"],"height":result["height"],
             "alpha":stamp["alpha"],"gpuFrame":stamp["gpuFrame"]});
-        let artifact=evidence::retain(db,&h.revision,"image/png",&bytes,meta.clone())?;
-        if let Some(c)=result.get_mut("coverage").and_then(Value::as_object_mut)
-            && let Some(raw)=c.remove("png"){
-            ensure!(a.get("measureDraw").is_some(),"unexpected measurement capture");
-            let mask=STANDARD.decode(raw.as_str().context("invalid coverage bytes")?)?;
-            ensure!(mask.starts_with(b"\x89PNG\r\n\x1a\n")&&mask.len()>=24&&mask.len()<=2*1024*1024,
-                "invalid coverage mask");
-            let dim=|i:usize|u32::from_be_bytes(mask[i..i+4].try_into().unwrap());
-            ensure!(c["size"]==json!([dim(16),dim(20)]),"coverage mask has incorrect dimensions");
-            c.insert("sha256".into(),json!(pack::sha(&mask)));
-            let saved=evidence::retain(db,&h.revision,"image/png",&mask,json!({
-                "operation":"runtime.capture.coverage","presentation":meta,"sample":c,
-                "color":pack::sha(&bytes),"output":artifact["id"]}))?;
-            c.insert("image".into(),saved["id"].clone());
-        }
+        let artifact=evidence::retain(db,&h.revision,"image/png",&bytes,meta)?;
         result["artifact"]=artifact;
     }
     Ok(result)

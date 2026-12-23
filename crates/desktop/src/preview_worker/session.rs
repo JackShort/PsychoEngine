@@ -2355,34 +2355,16 @@ fn draw_view(
 fn inspect_tile(
     view: &HeadlessView,
     game: &Game,
-    ranges: &[Value],
 ) -> Res<Value> {
     let report = view.report();
     let frame = view.frame_number();
     let tick = game.tick();
-
-    let mut checks = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let mut row = range.as_object().cloned().unwrap_or_default();
-        row.insert(
-            "unavailable".into(),
-            json!("Legacy GPU extension readback has been removed"),
-        );
-        checks.push(Value::Object(row));
-    }
-
-    if game.tick() != tick || view.frame_number() != frame {
-        return Err("Counter readback crossed a presentation".into());
-    }
 
     Ok(json!({
         "frame": frame,
         "tick": tick,
         "digest": game.digest(),
         "internal": report["internal"],
-        "checks": checks,
-        "passes": [],
-        "timing": "unavailable",
     }))
 }
 
@@ -2410,7 +2392,6 @@ fn run_sweep(
     }
     progress.step_phase("frames", Some(0), Some(total));
 
-    let ranges = req["ranges"].as_array().cloned().unwrap_or_default();
     let default_seed = active.world["game"]["seed"].as_u64().unwrap_or(1) as u32;
     let mut interface = active.interface(None)?;
 
@@ -2504,7 +2485,7 @@ fn run_sweep(
                 progress,
             )?;
 
-            let stamp = inspect_tile(&active.view, game, &ranges)?;
+            let stamp = inspect_tile(&active.view, game)?;
             let tile_idx = tiles.len();
             if stamp["tick"].as_u64() != Some(u64::from(tick)) {
                 return Err("Sampled a different tick".into());

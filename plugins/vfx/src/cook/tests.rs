@@ -312,7 +312,7 @@ fn contact_capacity_and_unavailable_are_separate(){
     for cap in [128,129]{
         let mut e=collision_case("scene");
         e["emitters"][0]["capacity"]=json!(cap);
-        let r=run("explain",json!({"effect":e,"seconds":0.25})).unwrap();
+        let r=run("report",json!({"effect":e,"seconds":0.25})).unwrap();
         let w=r["warnings"].as_array().unwrap();
         assert_eq!(r["budget"]["sceneCasts"]["upperBound"],cap);
         assert_eq!(w.iter().any(|m|m["rule"]=="scene.castLimit"),cap>128);

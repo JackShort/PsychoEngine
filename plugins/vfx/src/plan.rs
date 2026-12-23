@@ -23,9 +23,6 @@ pub const LAMP_CAPACITY: usize = 16;
 pub const PRESENTATION: u32 = 1 << 1;
 // Extend the existing optional display channel with instance age and ownership.
 pub const VISUAL_GRID: u32 = 1 << 19;
-// Plan.flags, private observation inputs. Zero means no selection.
-pub const METER_EMITTER: u32 = 2; // 5 bits, one-based emitter
-pub const METER_ROW: u32 = 7; // 12 bits, one-based dense local row or zero for all
 // Emitter flags shared by every row of a member.
 pub const FIXED_SEED: u32 = 1 << 3;
 pub const FIXED_QUALITY: u32 = 1 << 4;

@@ -226,24 +226,6 @@ import * as observedPlayerTypes from './player.js'
     const group=ledger.groups?.find(v=>v.id===id)
     return group||null
   }
-  async function sampleExtensions(q,entry,report){
-    if(!q.gpuRanges)return {}
-    const data=await Promise.all(q.gpuRanges.map(async({plugin,resource,x,y,width,height})=>{
-      const meta={plugin,resource,x,y,width,height,gpuFrame:entry.gpuFrame,tick:entry.tick}
-      try{
-        if(typeof renderer?.extensionData!=='function')throw Error('This renderer has no GPU plugin inspection')
-        const item=report.extensions?.packages.find(p=>p.id===plugin)
-        const desc=item?.resources.find(r=>r.id===resource)
-        if(!desc)throw Error('Unknown plugin resource')
-        if(report.extensions.frame!==entry.gpuFrame||report.extensions.tick!==entry.tick)throw Error('No extension pass on this frame')
-        const bytes=await renderer.extensionData(plugin,resource,x,y,width,height)
-        let raw=''
-        for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192))
-        return {...meta,digest:item.digest,description:desc.description,encoding:'base64',byteOrder:'little',bytes:bytes.length,data:btoa(raw)}
-      }catch(e){return {...meta,unavailable:String(e)}}
-    }))
-    return {gpuRanges:data}
-  }
   async function sampleHDR(q,entry){
     if(!q.hdrPoints)return {}
     try{
@@ -268,12 +250,6 @@ import * as observedPlayerTypes from './player.js'
   function inspectNow(q,entry,ledger,report){
     const want=new Set(q.parts||['gameplay','renderer','camera','input','ui','audio','physics','entities','lights','memory','passes'])
     const result={stamp:entry}
-    if(q.extensionQueries){
-      if(typeof g.extension_queries==='function'){
-        result.extensionQueries=JSON.parse(g.extension_queries(JSON.stringify(q.extensionQueries)))
-        if(result.extensionQueries.tick!==entry.tick)throw Error('Committed tick changed during query')
-      }else result.extensionQueries={unavailable:'Player predates committed extension queries'}
-    }
     if(want.has('ui')&&nativeUI())result.ui=globalThis.__interfaceTree({limit:q.limit||64})
     if(want.has('camera'))result.camera={...entry.camera,viewProjection:report.matrix,eye:report.eye,target:report.target}
     if(want.has('input'))result.input={held:entry.input,pulse:entry.pulse,latched:ledger.play?.controls,orders:ledger.orders}
@@ -311,9 +287,6 @@ import * as observedPlayerTypes from './player.js'
       if(report.atmosphere?.lighting?.active)timing('volumeLighting',report.atmosphere.lighting.timing)
       if(report.effects?.simulation?.enabled)timing('particles',report.effects.simulation.timing)
       for(const stage of report.graphics?.stages||[])if(stage.stage!=='material')timing('custom.'+stage.id,stage.timing)
-      const scheduled=(report.extensions?.packages||[]).flatMap(plugin=>plugin.passes)
-      scheduled.sort((a,b)=>(a.order??0)-(b.order??0))
-      for(const pass of scheduled)if(pass.executed)timing(pass.name,pass.timing)
       let sample=newestTiming
       if(planar&&extra[0]?.frame&&(!sample||extra[0].frame>sample.frame)){
         const {frame,gpuMs}=extra[0]
@@ -453,31 +426,10 @@ render=async function(data){
     return task
   }
   let viewCompiling=false,lastDraw=0
-  const waitsForView=job=>viewCompiling&&job.args.capture&&!job.args.measureDraw
+  const waitsForView=job=>viewCompiling&&job.args.capture
   for(const type of renderTypes){
   const original=type.prototype.draw
   type.prototype.draw=function(game,text){
-    // Select one observation before the ordinary draw. Other measuring
-    // requests stay pending for later submissions, including a second
-    // attachment's simultaneous request for a different pass.
-    let measured,declined
-    if(request&&pending.size)for(const job of pending){
-      const choice=job.args.measureDraw
-      if(!choice)continue
-      measured=job
-      try{
-        const camera=JSON.parse(text)
-        const {extensions:ext,internal}=JSON.parse(this.report())
-        if(camera.debug||typeof this.extensionData!=='function'||!ext||!Object.hasOwn(ext,'coverage'))
-          throw Error('No diagnostic render attachment for this view')
-        if(!internal||internal[0]*internal[1]>8388608)throw Error('Frame exceeds measurement limit')
-        const name='plugin.'+choice.plugin+'.'+choice.pass
-        if(!ext.packages?.some(p=>p.id===choice.plugin&&p.passes.some(d=>d.name===name&&d.stage==='draw')))
-          throw Error('No matching draw in this player')
-        text=JSON.stringify({...camera,measureDraw:choice})
-      }catch(e){declined=String(e)}
-      break
-    }
     const wantShadowQuery=request&&pending.size&&[...pending].some(job=>Array.isArray(job.args?.parts)&&job.args.parts.includes('shadows'))
     const wantShadowAttr=Boolean(wantShadowQuery||request?.liveEdit?.shadowAttribution)
     const wantLiveView=Boolean(request?.liveEdit?.liveView?.active)
@@ -541,20 +493,15 @@ render=async function(data){
       entry.viewCompiling=viewCompiling
       meta=entry
       for(const job of due){
-        if(job.args.measureDraw&&job!==measured)continue
         pending.delete(job)
         job.taken=Date.now()
         try{
           const value=inspectNow(job.args,entry,ledger,report)
-          if(job.args.capture||job.args.hdrPoints||job.args.gpuRanges||job.args.measureDraw){
+          if(job.args.capture||job.args.hdrPoints){
             // Submit all copies before yielding. Readback cannot borrow the
             // renderer across frames or require a second camera pass.
-            const unavailable=reason=>({...job.args.measureDraw,frame:entry.gpuFrame,tick:entry.tick,unavailable:String(reason)})
-            const coverage=!job.args.measureDraw?undefined:declined?unavailable(declined):
-              globalThis.__drawCoverage(this,report,entry.gpuFrame,entry.tick,job.args.measureDraw,job.args.capture?2*1024*1024:0)
-                .catch(unavailable)
-            Promise.all([job.args.capture?capture():{},sampleHDR(job.args,entry),sampleExtensions(job.args,entry,report),coverage])
-              .then(([img,hdr,ext,coverage])=>job.ok({...value,...img,...hdr,...ext,coverage}),e=>job.fail(String(e)))
+            Promise.all([job.args.capture?capture():{},sampleHDR(job.args,entry)])
+              .then(([img,hdr])=>job.ok({...value,...img,...hdr}),e=>job.fail(String(e)))
           }else job.ok(value)
         }catch(e){job.fail(String(e))}
       }

@@ -1,6 +1,5 @@
 // Private WebGPU player for one authoring session. Only sealed files can be
 // served to the page. The worker never accepts a JavaScript program.
-import {installCoverageProbe} from './live/coverage.mjs'
 import net from 'node:net'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -118,7 +117,6 @@ async function loadScene(q){
       }catch{await route.abort().catch(()=>{})}
     })
     await page.goto(origin)
-    await page.evaluate(installCoverageProbe)
     await page.evaluate(installReplay)
     await page.evaluate(installLevels,!!q.compact)
     const app='app-'+build
@@ -215,7 +213,7 @@ async function pose({tick,recording}){
   if(g.tick()!==tick)throw Error('Run ended at '+g.tick()+', requested '+tick)
   return g.digest()
 }
-async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=true,measureDraw,debug=0}){
+async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=true,debug=0}){
   await (interfaceMode?interfaceTo(tick):advanceTo(tick))
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
   await showLevel()
@@ -257,7 +255,7 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
     })
     cells={missing,settled:!missing}
   }
-  const observed={measureDraw:measureDraw??undefined,...(debug?{debug}:{})}
+  const observed=debug?{debug}:{}
   // A held view loads all its tiles before the warmup, which starts afresh.
   // These draws are always beauty, since only that pass asks for tiles.
   // This renderer stays warm between requests, so its frame count already
@@ -480,42 +478,9 @@ async function resetSeries({seed,seat=0,commands=[],state,code}){
   }
   return {seed:seed??world.game.seed,seat}
 }
-async function inspectTile({ranges,queries,measureDraw}){
-  const report=JSON.parse(r.report()),frame=r.frame_number(),tick=g.tick()
-  const extensions=report.extensions
-  const checks=[]
-  for(const range of ranges){
-    try{
-      const {plugin,resource,offset,bytes}=range
-      const data=await r.extensionData(plugin,resource,offset,0,bytes,1)
-      if(data.length!==bytes)throw Error('Unexpected readback length')
-      const view=new DataView(data.buffer,data.byteOffset,data.byteLength)
-      checks.push({...range,frame,tick,words:Array.from({length:bytes/4},(_,i)=>view.getUint32(i*4,true))})
-    }catch(error){checks.push({...range,unavailable:String(error).slice(0,140)})}
-  }
-  const coverage=measureDraw?await globalThis.__drawCoverage(r,report,frame,tick,measureDraw,40*1024*1024):undefined
-  if(g.tick()!==tick||r.frame_number()!==frame)throw Error('Counter readback crossed a presentation')
-  const selected=new Set(ranges.map(r=>r.plugin))
-  // Keep the measured pass even beyond the summary limit. Preserve
-  // original execution order and the existing four by sixteen bound.
-  function retain(rows,max,wanted){
-    if(rows.length<=max)return rows
-    const requested=rows.findIndex(wanted)
-    return requested<max?rows.slice(0,max):[...rows.slice(0,max-1),rows[requested]]
-  }
-  const owners=(extensions?.packages??[]).filter(p=>!selected.size||selected.has(p.id)||p.id===coverage?.plugin)
-  const passes=retain(owners,4,p=>p.id===coverage?.plugin).map(p=>({
-    id:p.id,bytes:p.bytes,truncated:p.passes.length>16,passes:retain(p.passes,16,x=>p.id===coverage?.plugin&&x.order===coverage?.order).map(x=>({
-      name:x.name,executed:x.executed,gpuMs:x.timing?.gpu??null,sampleFrame:x.timing?.frame??null,
-      ...(x.stage==="draw"?{vertices:x.vertices,instances:x.instances,instanceRows:x.instanceRows,
-        vertexRows:x.vertexRows,verticesPerInstance:x.verticesPerInstance,submittedVertices:x.submittedVertices,submittedInstances:x.submittedInstances,ignoredTailBytes:x.ignoredTailBytes}:{})
-    }))
-  }))
-  const extensionQueries=queries?(typeof g.extension_queries==='function'
-    ?JSON.parse(g.extension_queries(JSON.stringify(queries)))
-    :{unavailable:'Player predates committed extension queries'}):undefined
-  return {frame,tick,digest:g.digest(),internal:report.internal,checks,passes,extensionQueries,coverage,
-    timing:extensions?.timers?'delayed timestamps, ms':'unavailable'}
+async function inspectTile(){
+  const report=JSON.parse(r.report())
+  return {frame:r.frame_number(),tick:g.tick(),digest:g.digest(),internal:report.internal}
 }
 async function sweep(q,status,page){
   const {width,height,warmup,work,series,jitter}=q, tiles=[], images=[]
@@ -527,14 +492,8 @@ async function sweep(q,status,page){
     const commandDigest=hash(JSON.stringify([row.state,row.commands??[]]))
     for(const sample of row.samples){
       const {camera:spec,tick,label}=sample
-      const {lens,tiles:virtualTiles,cells:streamedCells}=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter,measureDraw:q.measureDraw})
-      const stamp=await page.evaluate(inspectTile,{ranges:q.ranges??[],queries:q.extensionQueries,measureDraw:q.measureDraw})
-      if(q.measureDraw){
-        const mask=Buffer.from(stamp.coverage.png,'base64')
-        delete stamp.coverage.png
-        stamp.coverage.sha256=hash(mask)
-        fs.writeFileSync(path.join(work,'coverage-'+tiles.length+'.png'),mask)
-      }
+      const {lens,tiles:virtualTiles,cells:streamedCells}=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter})
+      const stamp=await page.evaluate(inspectTile)
       if(stamp.tick!==tick)throw Error('Sampled a different tick')
       const png=await page.screenshot({type:'png',timeout:15000})
       fs.writeFileSync(path.join(work,'tile-'+tiles.length+'.png'),png)

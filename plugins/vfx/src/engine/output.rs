@@ -1,28 +1,5 @@
 use super::*;
-use plan::{op,METER_EMITTER,METER_ROW};
-
-/// Reuse the GPU display indices before camera clipping. The hardware and
-/// original fragment shader still decide which of these rows contribute.
-pub fn sight(p: &Plan, rows: &[[u32;16]], indices: &mut [u32;SLOTS]) -> usize {
-    let emitter = (p.flags >> METER_EMITTER) & 31;
-    if emitter == 0 { return 0; }
-    let row = (p.flags >> METER_ROW) & 4095;
-    let mut n = 0;
-    let mut local = 0;
-    for (i,record) in rows.iter().enumerate() {
-        if 1 + ((record[14] >> 16) & 255) != emitter { continue; }
-        local += 1;
-        if row == 0 || local == row {
-            // Zero denotes an unbound or cleared channel to a camera probe.
-            indices[n] = i as u32 + 1;
-            n += 1;
-        }
-    }
-    // An enabled but empty measurement needs a clipped instance for the
-    // host to distinguish a measured zero from an unsubmitted draw.
-    if n == 0 { indices[0] = u32::MAX; return 1; }
-    n
-}
+use plan::op;
 
 /// Curves multiply the authored or custom-written baseline once. They never
 /// multiply the previous frame's displayed alpha or size.

@@ -88,11 +88,7 @@ pub(super) fn schedule(s:&System,a:&Value)->Check<Value>{
     let profile=text(a,"profile","standard")?;
     if !matches!(profile,"standard"|"compact"){return Err("expected standard or compact".into())}
     let resolution=a.get("resolution").cloned().unwrap_or(json!([512,288]));
-    let mut ranges=vec![json!({"plugin":"vfx","resource":"counters","offset":0,"bytes":384})];
-    if !s.surfaces.is_empty(){
-        ranges.push(json!({"plugin":"vfx","resource":"surfaces","offset":0,"bytes":surfaces::BYTES}));
-    }
     Ok(json!({"series":series,"columns":distances.len(),"profile":profile,"warmup":uint(a,"warmup",1,0,96)?,
-        "resolution":resolution,"jitter":false,"gpuRanges":ranges,
+        "resolution":resolution,"jitter":false,
         "candidate":{"exposure":num(a,"exposure",1.,0.1,4.)?}}))
 }

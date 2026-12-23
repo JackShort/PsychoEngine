@@ -1,58 +1,5 @@
 use super::*;
 
-#[test]
-fn observed_tiles_require_consistent_frame_instance_and_clock() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
-    let doc = wave();
-    let sys = lower::compile(&doc).unwrap();
-    let mut range = grid::request(&sys, &json!({"grid":"line","handle":258})).unwrap();
-    assert_eq!(range["x"], 1056);
-    assert!(grid::request(&sys, &json!({"grid":"line"})).is_err());
-    let report = evaluate(&doc, [0.; 3]).unwrap();
-    let cost = report["emitters"][0]["presentation"]["grid"]["perInstance"]["programInstructions"]
-        .as_u64()
-        .unwrap();
-    let mut data = vec![0_f32; 264];
-    data[..8].copy_from_slice(&[1., 3., -2., 1., 7., 14., 0.5, cost as f32]);
-    let encoded = |cells: &[f32]| {
-        json!(
-            STANDARD.encode(
-                cells
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<_>>()
-            )
-        )
-    };
-    range["data"] = encoded(&data);
-    range["encoding"] = json!("base64");
-    range["byteOrder"] = json!("little");
-    range["bytes"] = json!(1056);
-    range["tick"] = json!(32);
-    range["gpuFrame"] = json!(12);
-    let mut rows =
-        json!([{"handle":258,"value":{"status":1,"ageTicks":30,"effect":0,"reducedFlash":false}}]);
-    let result = grid::observe(&sys, &range, 32, 12, &rows).unwrap();
-    assert_eq!(result["cells"].as_array().unwrap().len(), 64);
-    assert_eq!(result["instanceTick"], 30);
-    assert!(grid::observe(&sys, &range, 31, 12, &rows).is_err());
-    assert!(grid::observe(&sys, &range, 32, 13, &rows).is_err());
-    assert!(grid::observe(&sys, &range, 32, 12, &json!([])).is_err());
-    rows[0]["value"]["ageTicks"] = json!(31);
-    assert!(grid::observe(&sys, &range, 32, 12, &rows).is_err());
-    rows[0]["value"]["status"] = json!(3);
-    let stale = grid::observe(&sys, &range, 32, 12, &rows).unwrap();
-    assert!(stale["unavailable"].is_string() && stale.get("cells").is_none());
-    rows[0]["value"]["status"] = json!(1);
-    rows[0]["value"]["reducedFlash"] = json!(true);
-    data[7] = 0.;
-    data[8] = 123.;
-    range["data"] = encoded(&data);
-    let zero = grid::observe(&sys, &range, 32, 12, &rows).unwrap();
-    assert_eq!(zero["reason"], "reducedFlash");
-    assert!(zero.get("cells").is_none());
-}
-
 fn wave() -> Value {
     json!({
         "schema":1,"id":"surf",

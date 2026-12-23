@@ -86,36 +86,6 @@ return {frame:r.stamp, image:r.artifact, samples:h.samples, display}
 
 The [display prediction](grading.md) takes one scene-linear value at a time. A screen capture can also include glow, focus blur, sharpening, dither and the interface. Compare the samples against regions that avoid these effects or measure with the effects disabled. GPU readback has a cost. The submission copies eight bytes per location, including the depth channel.
 
-## Measure a draw on the presented frame
-
-An attachment with read access can request one installed plugin draw on the next observation. Use the plugin and pass IDs from the build. This example uses the overlapping layer fixture.
-
-```js
-const sample = await call("runtime.capture", {
-  attachment: ctx.input.attachment,
-  parts: ["renderer", "passes"],
-  measureDraw: {plugin: "resonance", pass: "layers"},
-  hdrPoints: [[0.5, 0.5]],
-  requestKey: ctx.task + "/captured-layers"
-})
-const c = sample.coverage
-if (c.unavailable) return {unavailable: c.unavailable}
-return {
-  instance: sample.instance, build: sample.build, stamp: sample.stamp,
-  color: sample.artifact.id, mask: c.image, dimensions: c.size,
-  surviving: c.depthPassed, contributing: c.positiveWeight,
-  sameFrame: c.frame === sample.stamp.gpuFrame && c.tick === sample.stamp.tick
-}
-```
-
-Use `runtime.query` with the same selector for counts alone. The observer instruments that draw once. Color, optional HDR points and the counters are copied from the same rendered frame before advancing. The next observation has no measurement unless requested. A capture retry with the same key returns the original capture. A live measurement may affect frame timing and adds four bytes per internal pixel plus readback storage. Collect performance baselines separately.
-
-* `depthPassed` counts fragments that survived the depth test and shader discard. `positiveWeight` counts fragments with positive source weight. Later blending or opaque draws can still cover them. A particle center can be hidden even when some of its quad contributes.
-* `pixels` counts covered pixels, `fragments` sums writes and `overlap` counts pixels with multiple writes. `mean` uses covered pixels. `fraction` uses the entire internal image. Bounds use an exclusive upper corner from the top left. Empty coverage has null mean and bounds. The histogram includes zero and uses the lower edges in `histogramStarts`. The last bin begins at 32.
-* Each channel saturates at 2,048 writes per pixel. Treat affected sums, means and peaks as lower bounds when `lowerBound` is true. `saturated` counts those pixels.
-* A capture can attach a second PNG, accessed by `artifact.read` using `coverage.image`. Black is uncovered, purple denotes surviving zero-weight writes only, cyan denotes one positive write, and orange denotes overlap. A mask larger than 2 MiB leaves the counts available and records `imageUnavailable`.
-* Invalid selectors fail before observation. A host that cannot produce a measurement reports `unavailable`. Treat missing timings and unexecuted passes as unknown. The live observer stays outside a standalone export.
-
 ## Studio Activity Feed, Diff & One-Click Revert
 
 When an instance is opened with `editable: true` and `controls: true` (for example via `runtime.open` or `pe play --edit`), the development-only Shadow DOM studio overlay (`tools/live/studio.mjs`) exposes a collapsible **History / Activity Feed** drawer. Press **F1** to pause into live-edit mode and press **H** (or click **History (H)**, or call `runtime.edit` with `historyOpen: true`) to open it. Neither `tools/live/studio.mjs` nor `tools/live/edit.mjs` is ever bundled into standalone exports.

@@ -33,21 +33,6 @@ fn named_event_scoped_to_starting_member() -> Check<()> {
     Ok(())
 }
 
-#[test]
-fn profile_matches_event_tick() -> Check<()> {
-    let system = lower::compile(&sample())?;
-    let mut frame = json!({"observation":{"tick":17,"frame":1,"extensionQueries":{"tick":17,"rows":[
-        {"plugin":"vfx","method":"queuedEvent","args":{"index":0},"tick":17,"cost":{"fuel":32},
-            "value":{"tick":17,"version":1,"ordinal":11}}
-    ]}}});
-    let observed = profile::read(&system, &frame)?;
-    assert_eq!(observed["observed"]["events"][0]["value"]["ordinal"], 11);
-    assert!(observed["counters"]["unavailable"].is_string());
-    frame["observation"]["extensionQueries"]["rows"][0]["value"]["tick"] = json!(16);
-    assert!(profile::read(&system, &frame).is_err());
-    Ok(())
-}
-
 fn missing(mut source: Value, field: &str, value: Value, expected: &str) {
     source["emitters"][0]["events"][0][field] = value;
     let reason = lower::compile(&source)

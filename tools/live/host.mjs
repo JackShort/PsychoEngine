@@ -1,7 +1,6 @@
 // Local development transport. Start once per running game, independent of
 // attachment lifetime. Only the engine-side broker constructs messages.
 import {serve,openGPU,listenLocal} from '../../tests/runtime/harness.mjs'
-import {installCoverageProbe} from './coverage.mjs'
 import {feel} from './feel.mjs'
 import {profileWindow} from './window.mjs'
 import {instrument} from './page.mjs'
@@ -629,7 +628,7 @@ if(config.editable){
   await page.addInitScript(installStudio)
 }
 await page.addInitScript(installUI)
-const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installCoverageProbe.toString()+')()\n;('+installModelHooks.toString()+')()\n'
+const hooks=await fs.readFile(new URL('worker.mjs',import.meta.url),'utf8')+'\n;('+installModelHooks.toString()+')()\n'
 for(const name of ['main.mjs','runtime.mjs']){
   const original=await fs.readFile(path.join(root,manifest.files[name].path))
   if(createHash('sha256').update(original).digest('hex')!==manifest.files[name].sha256)throw Error('Sealed player changed')
@@ -712,7 +711,7 @@ async function captureClip(a){
     const wait=started+i*intervalMs-performance.now()
     if(i>0&&wait>1)await delay(wait)
     const parts=i===0||i===frames-1?a.parts:[]
-    const item=await inspect({...a,parts,hdrPoints:i===0?a.hdrPoints:undefined,gpuRanges:i===0?a.gpuRanges:undefined,extensionQueries:i===0?a.extensionQueries:undefined},true)
+    const item=await inspect({...a,parts,hdrPoints:i===0?a.hdrPoints:undefined},true)
     const png=Buffer.from(item.png,'base64')
     delete item.png
     await fs.writeFile(path.join(pngDir,String(i).padStart(6,'0')+'.png'),png)

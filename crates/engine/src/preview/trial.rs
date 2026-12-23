@@ -685,21 +685,7 @@ struct Sample {
     camera: Option<Value>,
     label: String,
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Range {
-    plugin: String,
-    resource: String,
-    offset: u32,
-    bytes: u32,
-}
 pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
-    if a.get("measureDraw").is_some_and(|v| !v.is_null()) {
-        bail!("measureDraw requires legacy plugin GPU graphs, which have been removed");
-    }
-    if a.get("extensionQueries").is_some_and(|v| !v.is_null()) {
-        bail!("extensionQueries requires legacy plugin GPU graphs, which have been removed");
-    }
     let series: Vec<Series> = serde_json::from_value(a["series"].clone())
         .context("expected series of {samples:[{tick,camera,label}],commands?,seed?,seat?}")?;
     ensure!(
@@ -765,26 +751,6 @@ pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
     ensure!(
         width <= 8192 && height <= 8192 && width * height <= 16_777_216,
         "contact sheet exceeds 8192 px per axis or 16 megapixels"
-    );
-    let ranges: Vec<Range> =
-        serde_json::from_value(a.get("gpuRanges").cloned().unwrap_or(json!([])))?;
-    ensure!(ranges.len() <= 4, "at most four buffer ranges per view");
-    let mut count = 0;
-    for r in &ranges {
-        ensure!(
-            world::valid_id(&r.plugin)
-                && world::valid_id(&r.resource)
-                && r.offset % 4 == 0
-                && r.bytes % 4 == 0
-                && (4..=1024).contains(&r.bytes)
-                && r.offset.checked_add(r.bytes).is_some(),
-            "expected named, word-aligned buffer ranges up to 1024 bytes"
-        );
-        count += r.bytes;
-    }
-    ensure!(
-        count <= 1024,
-        "total counter readback exceeds 1024 bytes per sample"
     );
     Ok(())
 }
@@ -1302,29 +1268,5 @@ mod tests {
         }
 
         Ok(())
-    }
-
-    #[test]
-    fn sweep_rejects_removed_measure_draw_and_extension_queries() {
-        let base = json!({
-            "series": [{"samples": [{"tick": 0, "label": "t0"}]}]
-        });
-        validate(&base, 320, 180).unwrap();
-
-        let mut with_draw = base.clone();
-        with_draw["measureDraw"] = json!({"plugin": "vfx", "pass": "smoke"});
-        let err = validate(&with_draw, 320, 180).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "measureDraw requires legacy plugin GPU graphs, which have been removed"
-        );
-
-        let mut with_ext = base;
-        with_ext["extensionQueries"] = json!([{"plugin": "vfx", "method": "stats", "args": {}}]);
-        let err = validate(&with_ext, 320, 180).unwrap_err().to_string();
-        assert_eq!(
-            err,
-            "extensionQueries requires legacy plugin GPU graphs, which have been removed"
-        );
     }
 }

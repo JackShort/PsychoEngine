@@ -623,7 +623,7 @@ fn sim_plugin_snapshot_restore_light_feed_and_psychoscript_parity() {
 }
 
 // ============================================================================
-// 5. AuthorPlugin, 28 Native Commands, Patch Ops & Flipbook PNG Baking
+// 5. AuthorPlugin, 24 Native Commands, Patch Ops & Flipbook PNG Baking
 // ============================================================================
 
 #[cfg(feature = "author")]
@@ -660,7 +660,7 @@ mod author_tests {
 
         let mut cmds = CommandRegistry::new();
         register_vfx_commands(&mut cmds).unwrap();
-        assert_eq!(cmds.len(), 28, "expected vfx.configure + vfx.clear + 26 cooker/baker methods");
+        assert_eq!(cmds.len(), 24, "expected vfx.configure + vfx.clear + 22 cooker/baker methods");
         for name in [
             "vfx.configure",
             "vfx.clear",
@@ -678,16 +678,12 @@ mod author_tests {
             "vfx.sample",
             "vfx.previewBirth",
             "vfx.previewDisplay",
-            "vfx.inspect",
-            "vfx.profile",
             "vfx.report",
-            "vfx.explain",
             "vfx.baseline",
             "vfx.check",
             "vfx.diff",
             "vfx.publish",
             "vfx.sheet",
-            "vfx.visibility",
             "vfx.bake",
             "vfx.clip",
         ] {

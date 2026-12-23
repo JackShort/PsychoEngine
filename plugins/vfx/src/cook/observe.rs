@@ -82,7 +82,7 @@ pub fn measure(s:&System,a:&Value)->Check<Value>{
         if q.dropped>0{cause("capacity.exhausted","capacity",json!({"requested":q.requested,"dropped":q.dropped,"slots":e.capacity}))}
         if q.birth_limited>0{cause("birth.limit","spawn",json!({"denied":q.birth_limited,"perTick":sim::BIRTH_BUDGET}))}
         if q.surface_misses>0{cause("contact.unavailable","update",json!({"unavailable":q.surface_misses,
-            "backend":"fixedTickReference","check":"Use inspect, runtime.query and profile for committed game contacts. Check fallback on each contact module."}))}
+            "backend":"fixedTickReference","check":"Read stats of the running game for its contacts. Check fallback on each contact module."}))}
         if q.field_misses>0{cause("field.unavailable","update",json!({"unavailable":q.field_misses}))}
         if q.queue_dropped>0{cause("event.truncated","events",json!(q.queue_dropped))}
         if q.requested==0{cause("spawn.inactive","spawn",json!({"rate":e.rate,"param":e.rate_param,"requests":0}))}

@@ -1,8 +1,7 @@
 #![deny(clippy::all)]
 //! End-to-end integration tests for 100% native multi-pass diagnostic buffers
 //! (`render.capture { passes: [...] }` and `view.diagnose`) via the warm
-//! headless `psychoengine-player --preview-worker`, plus clean `measureDraw` /
-//! `extensionQueries` rejection.
+//! headless `psychoengine-player --preview-worker`.
 
 use serde_json::{Value, json};
 use std::{
@@ -600,41 +599,6 @@ fn native_view_diagnose_isolation_warm_reuse_and_downstream_inspection_tools() {
             .as_str()
             .is_some_and(|r| r.contains("Unknown delayed page 999")),
         "unexpected delayPages error: {d_bad_page}"
-    );
-
-    // 8. Verify render.sweep cleanly rejects removed measureDraw & extensionQueries.
-    let err_draw = call_err(
-        &tmp.0,
-        &player,
-        Some(&session),
-        "render.sweep",
-        json!({
-            "requestKey": "sweep-measuredraw",
-            "resolution": [160, 90],
-            "series": [{"samples": [{"tick": 0, "label": "t0"}]}],
-            "measureDraw": {"plugin": "vfx", "pass": "smoke"}
-        }),
-    );
-    assert!(
-        err_draw.contains("measureDraw requires legacy plugin GPU graphs, which have been removed"),
-        "unexpected measureDraw error: {err_draw}"
-    );
-
-    let err_ext = call_err(
-        &tmp.0,
-        &player,
-        Some(&session),
-        "render.sweep",
-        json!({
-            "requestKey": "sweep-extq",
-            "resolution": [160, 90],
-            "series": [{"samples": [{"tick": 0, "label": "t0"}]}],
-            "extensionQueries": [{"plugin": "vfx", "method": "stats", "args": {}}]
-        }),
-    );
-    assert!(
-        err_ext.contains("extensionQueries requires legacy plugin GPU graphs, which have been removed"),
-        "unexpected extensionQueries error: {err_ext}"
     );
 
     let closed = call_ok(&tmp.0, &player, Some(&session), "render.close", json!({}));
