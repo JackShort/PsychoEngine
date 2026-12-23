@@ -174,6 +174,7 @@ What a solution needs, read from the code and not tried:
 1. The picture's size after one backend gives way to another and the quality tier changes with it.
 2. A double-click start with no backend left: whether the message box appears. It does for a game without its content, and a scripted start stops within 30 s with every reason.
 3. The words in the window title while the device opens or the shaders compile for longer than 60 s.
+4. Whether a window that is fully covered or on another virtual desktop still answers while Direct3D 12 opens after Vulkan. The last backend's loading screen draws on the window's thread there (`advance_opening` in `crates/desktop/src/runtime.rs`), and getting a Vulkan image can wait up to a second when nothing takes the frames, as with a display that is off. A minimised window is safe, since `Platform::frame` in `platform.rs` draws nothing for it. Windows reports no other hidden window, and `covered` in `main.rs` only knows macOS. A window that was never shown did get its frames taken: `opening_tests.rs` measured 38 ms at most. To check, start a game with `PSYCHOENGINE_BACKEND_FAIL=vulkan` behind another window and on a second desktop, and time the answers to `WM_NULL`. *Check only.*
 
 **Browsers.** Loading in a hidden tab was checked in Chromium and in WebKit, the engine of Safari, but not in Firefox.
 
