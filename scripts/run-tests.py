@@ -12,6 +12,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "tests" / "manifest.json"
+# Modules that something else imports or starts. On its own such a file does
+# nothing, or waits for settings that never come.
+NOT_TESTS = {"runtime", "helper"}
 
 
 def load_manifest():
@@ -40,6 +43,23 @@ def command_for(name, meta):
     if name.endswith(".py"):
         return [*with_env, sys.executable, "-B", rel]
     return None
+
+
+def run(cmd, env, timeout):
+    """Exit code and output of one test. One that takes too long has failed, the rest still run."""
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+        code, out = proc.returncode, proc.stderr or proc.stdout
+    except subprocess.TimeoutExpired as late:
+        code, out = f"none, stopped after {timeout} s", late.stderr or late.stdout or b""
+    return code, out.decode("utf-8", errors="replace")
 
 
 def main():
@@ -73,6 +93,10 @@ def main():
         print(f"Total: {len(entries)}")
         return 0
 
+    skipped = [name for name, meta in entries if meta["tier"] in NOT_TESTS]
+    if skipped:
+        entries = [e for e in entries if e[1]["tier"] not in NOT_TESTS]
+        print(f"Not tests by themselves, skipped: {', '.join(skipped)}", file=sys.stderr)
     if not entries:
         print("No tests matched selection.", file=sys.stderr)
         return 2
@@ -97,25 +121,15 @@ def main():
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
             t0 = time.monotonic()
-            proc = subprocess.run(
-                cmd,
-                cwd=ROOT,
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=args.timeout,
-            )
+            code, out = run(cmd, env, args.timeout)
             dt = time.monotonic() - t0
-            if proc.returncode == 0:
+            if code == 0:
                 passed += 1
                 print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
             else:
                 failed.append(name)
-                print(f"FAIL [{meta['tier']}] tests/{name} (rc={proc.returncode}, {dt:.2f}s)", file=sys.stderr)
-                tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-15:]
-                for line in tail:
+                print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
+                for line in out.strip().splitlines()[-15:]:
                     print(f"  | {line}", file=sys.stderr)
                 if args.fail_fast:
                     break
