@@ -22,7 +22,7 @@ A ray looks for objects up to 80 m away and for the ground up to 400 m, so a roo
 
 ## Rest and wake
 
-A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.
+A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. Its light stands still: 0 of 10,000 pixels change by more than 2 levels in the median frame after the camera stops in a street, where it was 8 and at times 143. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.
 
 | Change | What wakes |
 | --- | --- |
@@ -100,6 +100,19 @@ With exact timestamps, in the street of the test city, median of 900 frames at 2
 | 100 cars at 14 m/s | 0.081 (29,391) | 0.117 (44,469) | 0.089 (27,492) |
 | Sun moving without a pause | 0.079 (27,494) | 0.100 (35,395) | 0.091 (27,492) |
 
+At 2560 × 1440 in Chrome, the median of two runs of 900 frames each, alone on the card at 1,605 to 1,770 MHz. "Forward" is the pass that lights the surfaces and reads the probes, "frame" is all passes together:
+
+| In ms | `giUpdate` before | now | Forward before | now | Frame before | now |
+| --- | --- | --- | --- | --- | --- | --- |
+| Street, still | 0.102 | 0.087 | 1.53 | 1.87 | 3.47 | 3.77 |
+| Street, walking | 0.116 | 0.098 | 1.76 | 2.08 | 4.04 | 4.27 |
+| Street, one car passing | 0.103 | 0.092 | 1.52 | 1.84 | 3.44 | 3.73 |
+| Open ground, still | 0.072 | 0.070 | 1.94 | 2.14 | 4.25 | 4.41 |
+| Open ground, walking | 0.058 | 0.052 | 1.74 | 1.85 | 4.04 | 4.10 |
+| Open ground, one car passing | 0.073 | 0.068 | 1.94 | 2.09 | 4.26 | 4.33 |
+
+So the update is cheaper, and reading the probes costs more: 0.2 to 0.3 ms a frame in the street, up to 0.2 ms on open ground.
+
 On this card most of the time does not depend on the rays, so a still scene saves little. At the same number of rays the field costs about a tenth more than the earlier grids. A slower card should gain more from the rays that rest, which is not measured.
 
 After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. Compact goes from 5,958 to 553 rays at rest.
@@ -125,6 +138,8 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
 * A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame and a lorry 16,000 to 24,000.
 * When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
+* Clouds that move with the wind and cast shadows count as a change of all light for every 8 m they travel. With them the field never rests and stays at the limit, 27,492 rays a frame on Standard.
+* The box that stands in for a cloth includes the distance it can travel, so it is much larger than the cloth. Things near it get too little light, tinted with its colour.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
 * The first-order harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.
