@@ -15,7 +15,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 1. [Interface in native captures](#interface-in-native-captures), because the native worker is the default now.
 2. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
 3. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore), then [ER-88 tree crowns](#er-88--simplified-trees-lose-their-crown).
+4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
 5. [Films start cloth, hair and ribbons from rest](#films-start-cloth-hair-and-ribbons-from-rest).
 6. Characters: ER-92, then the smaller ones.
 7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
@@ -66,14 +66,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - First record why a cascade is redrawn: sun motion, wind, changing detail or moving actors. `view.diagnose` now ranks the shadow casters of each cascade and says why each one counts as moving (ER-97).
 - Then compare with the same sun path and camera: simpler distant casters, wind that fades out in distant shadows, and the scene as it is.
 - Look at canopy gaps, slow pans, walking back, the near shadow under a moving branch, and cache reuse. Don't turn distant shade off for the whole map.
-
-### ER-88 · Simplified trees lose their crown
-
-*Owner: Claude (Mac), in progress.* *Medium, optional.* Conventional imports (`clustered: false`, `mergeStatic: true`) reduce all materials by one ratio. The top of a distant conifer then disappears and needles hang apart from their twigs.
-
-- **See it.** Import a spruce of 11,846 triangles with coarse targets of 5,400 and 2,220 and `threshold: 8192`, and look at it from three sides against a clear sky. The game's `tree-spruce.glb` shows it well.
-- **Options.** A mode that keeps the covered area when leaf cards are removed, a separate authored coarse mesh, or a budget per material. For masked needles, covered alpha matters more than triangle area.
-- **Check.** Alpha coverage of the top quarter, the largest gap, the shadow's outline, and the transition in both directions with the same wind phase. Also frame time and overdraw. Bark, collision and pivots stay as they are.
 
 ### ER-65 · Foam on shallow, calm water
 

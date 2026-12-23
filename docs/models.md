@@ -129,6 +129,7 @@ Review `warnings` and counts. Submit `fab.import` with the same input, omit `dry
 | `clips`, `fps` | Select clips by name or zero-based index. An empty array omits all. FBX samples animation stacks at 30 Hz by default, clamped to 1–120 Hz. glTF retains step, linear or cubic keyframes. |
 | `morphs` | Defaults to true. Import blend shapes, rest weights and weight animation. Set false to use the original base vertices and remove the associated channels. Also available on `models.prepare`. |
 | `triangles`, `coarseTriangles` | Targets per model between 1 and 500,000. Fine defaults to 32,000. Coarse defaults to one twelfth clamped to 64–2,400. The simplifier considers normals, UVs, common skin influences and each vertex’s largest positional morph. Small islands can raise delivered counts. Inspect both counts. |
+| `keepFoliage` | Off unless asked. Set `true` for a tree or shrub with masked leaf cards, to [keep its crown at the coarse level](#keep-a-crown-at-the-coarse-level). |
 | `clustered` | Off unless asked. Set `true` or specify `{leafTriangles:192,pixelError:1.25,pageKiB:144}` to build a cluster hierarchy for opaque placements, rigid, moving or skinned. Omit it or set `false` for conventional levels. Worth asking for models of about 65,536 source triangles or more in levels that place a few hundred thousand of them near the camera; leave it off for small or distant props, light scenes and where download size matters. [Clustered geometry](clustered-geometry.md#when-to-turn-clusters-on) gives the measured guidance, from one Mac, and explains the per-region error target, residency, parent substitution, budgets and inspection. |
 | `threshold`, `mergeStatic` | Fine geometry activates at a projected diameter of 112 pixels by default, within 1–8,192. Compact mode increases the threshold. Hysteresis reduces popping. Rigid models without skins, morphs or clips bake node transforms and batch compatible opaque materials unless `mergeStatic:false`. Disable merging to retain static hierarchy for later clip authoring. |
 | `maps` | Override files by channel using `color`, `normal`, `orm`, `occlusion`, `metallic`, `roughness`, `alpha` and `emissive`. Set a channel to `null` to remove a link. ORM packs occlusion, roughness and metallic in RGB. Separate scalar maps use red and override the corresponding packed channel. |
@@ -141,6 +142,27 @@ Review `warnings` and counts. Submit `fab.import` with the same input, omit `dry
 | `flipGreen`, `gain`, `roughness`, `metallic`, `emission`, `cutoff` | Flip normal Y, adjust albedo gain from 0.05 to 4, override material factors and glow, or set an alpha mask threshold. |
 
 Tangent-space normals follow glTF: red along the texture's +U and green up the image. A glTF `TANGENT` is kept, and every other vertex gets a generated tangent when the model is stored; see [Vertex tangents](materials.md#vertex-tangents). The renderer handles textured metallic and roughness response, tangent-space normals, coverage masks, alpha blending, vertex colors, shadow maps, environment light, view-dependent reflections and DDGI. Occlusion is baked into albedo. Imported alpha and metal values are losslessly compressed after resampling. Color, tangent XY and roughness use JPEG compression. Levels are 64, 256 and 512 pixels square by default. For closeups, [stream 1K or 2K material pairs](material-detail.md) with `settings.textureEdge` globally or by named material, or [4K pairs as tiles the camera needs](virtual-texturing.md). A mapped emissive channel consumes a separate layer. At runtime all channels share one repeating UV pair per vertex. By default they use the first authored texture coordinates and transform. The optional lightmap import reprojects the surface channels into the second UV atlas before packing. Arbitrary per-map runtime UV sets, point clouds, lines and material graphs are outside this pipeline. FBX reads the first skin deformer on each mesh. Use ordinary triangle geometry and PNG, JPEG, TGA or WebP maps. Review the import warnings for missing texture links and skipped geometry.
+
+### Keep a crown at the coarse level
+
+The coarse level normally reduces every material by the same ratio and drops the smallest separate pieces first. On a tree those are the cards at the top of the crown and the twigs its leaves hang from, so a distant conifer can lose its tip while needles float beside the trunk. Set `keepFoliage:true` on such a model:
+
+```js
+await call("asset.import", {
+  base:ctx.revision, id:"spruce", path:"assets/spruce.glb", requestKey:"import-spruce",
+  author:"Example author", license:"Original example", distribute:true,
+  settings:{visual:true, triangles:12000, coarseTriangles:2200, keepFoliage:true}
+})
+```
+
+- A material counts as foliage if it has an alpha cutoff and consists of at least 16 separate cards, nearly all of 64 triangles or fewer. Without one the import reports a warning and cooks the same bytes as before.
+- Bent cards are flattened first, the smallest ones before the others. If that isn't enough, cards go one by one across the whole crown, and each remaining card stands in for its neighbours. A card stays whole. It may grow to at most twice its length, evenly and from the point where it meets the wood, so its texture isn't stretched. The growth is set so that the crown hides as much of the sky as the detailed one, counting only the opaque part of the texture, and never leaves the crown's bounds.
+- Branches that carry leaves keep their length, with at least eight triangles each as far as the budget goes. The larger parts of the same material, usually the stem, give up to half of their triangles for them.
+- The total stays within `coarseTriangles`. The detailed level, pivot, bounds, UVs, normals, vertex colors and wind weights don't change.
+
+`report.foliage` gives the number of cards at both levels, the largest growth and the `coverage` of each foliage material against the detailed level, where 1 is equal. A coverage well below 1 means the target is too low for this crown. Raise `coarseTriangles`. Cards at twice their length can look coarse up close, so keep `threshold` low enough that the detailed level takes over before that.
+
+The model must be static with `mergeStatic` on, and can't use `lockBorders`, `maxCoarseError` or baked UVs. A placement drawn through [clustered geometry](clustered-geometry.md) uses the levels of its own hierarchy, which this setting doesn't shape.
 
 ### Opaque FBX vertex colors
 

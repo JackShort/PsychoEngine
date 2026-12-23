@@ -17,6 +17,8 @@ mod strands;
 pub(super) const CARRIED: u64 = 1;
 #[path = "coarse_uv.rs"]
 mod coarse_uv;
+#[path = "foliage.rs"]
+mod foliage;
 #[path = "optimize.rs"]
 mod optimize;
 #[path = "morph.rs"]
@@ -399,6 +401,11 @@ impl Source {
                 Some(e)
             }
         };
+        let keep_foliage = match settings.get("keepFoliage") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => bail!("keepFoliage must be true or false"),
+        };
         let coarse_policy = SimplifyPolicy {
             lock_borders,
             max_error: max_coarse_error,
@@ -613,6 +620,27 @@ impl Source {
                 });
             }
         }
+        let foliage = if keep_foliage {
+            ensure!(
+                merge && !atlas && !lock_borders && max_coarse_error.is_none(),
+                "keepFoliage needs a static model with mergeStatic, without baked UVs, lockBorders or maxCoarseError"
+            );
+            let levels = batches.iter_mut().map(|b| foliage::Level {
+                fine: &b.fine,
+                coarse: &mut b.lite,
+                budget: b.coarse_budget,
+            });
+            let kept = foliage::keep(levels.collect(), |p| {
+                let map = p.material.texture.map(|layer| self.maps[layer as usize].as_slice());
+                foliage::Opacity::read(map, p.material.cutoff / p.material.color[3].max(1e-8))
+            })?;
+            if kept.is_none() {
+                self.warnings.insert("keepFoliage found no material with an alpha cutoff on many separate leaf cards, so it changed nothing.".into());
+            }
+            kept
+        } else {
+            None
+        };
         let mut pack = Imported::default();
         pack.model.correction = Some(matrix.to_cols_array());
         pack.model.strand_pixels = tresses.as_ref().map_or(0., |t| t.pixels);
@@ -689,7 +717,13 @@ impl Source {
             } else {
                 None
             };
-            if let Some(chunks) = planned {
+            if let Some(mut chunks) = planned {
+                let mut ready = if foliage.is_some() {
+                    foliage::split(&mut chunks, &batch.fine, &batch.lite)
+                } else {
+                    Vec::new()
+                }
+                .into_iter();
                 let (packed_verts, fine_chunks) =
                     optimize::pack_shared_chunks(&batch.fine.vertices, chunks)?;
                 chunked_batches += 1;
@@ -737,6 +771,13 @@ impl Source {
                     let mut scratch = vec![u32::MAX; packed_verts.len()];
                     let mut coarse_pieces = Vec::with_capacity(fine_chunks.len());
                     for (chunk_ids, &chunk_budget) in fine_chunks.iter().zip(&budgets) {
+                        if let Some(mut chunk_lite) = ready.next() {
+                            deferred |= chunk_lite.indices.len() != chunk_ids.len();
+                            optimize::weld(&mut chunk_lite);
+                            optimize::reorder(&mut chunk_lite)?;
+                            coarse_pieces.push(append(&mut pack.stream, chunk_lite)?);
+                            continue;
+                        }
                         let chunk_fine = optimize::extract_chunk_piece(
                             &packed_verts,
                             chunk_ids,
@@ -878,6 +919,9 @@ impl Source {
                 "maxCoarseError": max_coarse_error,
                 "achievedError": coarse_achieved_error,
             });
+        }
+        if let Some(kept) = &foliage {
+            report["foliage"] = kept.clone();
         }
         if chunked_batches > 0 {
             report["spatialChunks"] = json!({

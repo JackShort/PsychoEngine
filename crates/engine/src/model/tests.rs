@@ -1894,6 +1894,19 @@ fn foliage_wind_weights_support_gltf_attribute_height_fallback_and_anchored_root
     assert_eq!(carried_crown.material.shading.map(|s| s.family), Some(world::shading::Family::Foliage));
     assert!((carried_crown.material.wind.unwrap().amplitude - 0.2).abs() < 1e-6);
 
+    // A crown of one card is no canopy to thin out, so keepFoliage says so and cooks the same bytes.
+    let kept = convert("tree.glb", &authored_glb, &json!({"pivot": "floor", "keepFoliage": true})).unwrap();
+    let usual = convert("tree.glb", &authored_glb, &json!({"pivot": "floor"})).unwrap();
+    assert_eq!(kept.encode().unwrap(), usual.encode().unwrap());
+    assert!(kept.report.get("foliage").is_none() && kept.report["warnings"].to_string().contains("keepFoliage"));
+    for settings in [
+        json!({"keepFoliage": "yes"}),
+        json!({"keepFoliage": true, "mergeStatic": false}),
+        json!({"keepFoliage": true, "lockBorders": true}),
+    ] {
+        assert!(convert("tree.glb", &authored_glb, &settings).is_err());
+    }
+
     // 6. Validation rejects invalid wind parameters and incompatible families.
     assert!(convert("tree.glb", &tree_glb(None, None, None), &json!({"wind": {"amplitude": 0.0}})).is_err());
     assert!(convert("tree.glb", &tree_glb(None, None, None), &json!({"wind": {"amplitude": 5.0}})).is_err());
