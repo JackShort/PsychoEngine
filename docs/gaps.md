@@ -59,8 +59,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Bounce light settles after everything stops.** With global light on, 700 to 1,700 of 10,000 pixels still change by more than 2 levels in some frames, 10 to 14 ticks after the last movement, also without a mirror. With `gi: 3` and no jitter it is 0 to 6. Look again once the rewritten probes are on `main` (see "Bounce light on thin walls"). *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
-- **Meshes and flipbooks of the effects plugin don't show.** An effect may carry `graphics.geometry` and `graphics.sheet`, and `vfx.configure` takes `flipbook`, but `plugins/vfx/src/render.rs` never uploads them. Particles with a mesh get the built-in octahedron, and flipbook sprites their plain shape. Check with an effect whose sprite uses `appearance: "flipbook"`. *Medium.*
-- **Counters that the effects plugin plans for.** `vfx.visibility`, `vfx.explain` with an `observation` and the `gpuRanges` in the report of `vfx.sheet` expect the per-draw counters of the old plugin graphics, which left with that runtime. Feed them from the plugin's own counter buffer or drop them. *Small to medium.*
+- **Meshes and flipbooks of the effects plugin don't show.** *Owner: Claude (gaps-work), in progress.* An effect may carry `graphics.geometry` and `graphics.sheet`, and `vfx.configure` takes `flipbook`, but `plugins/vfx/src/render.rs` never uploads them. Particles with a mesh get the built-in octahedron, and flipbook sprites their plain shape. Check with an effect whose sprite uses `appearance: "flipbook"`. *Medium.*
+- **Counters that the effects plugin plans for.** *Owner: Claude (gaps-work), in progress.* `vfx.visibility`, `vfx.explain` with an `observation` and the `gpuRanges` in the report of `vfx.sheet` expect the per-draw counters of the old plugin graphics, which left with that runtime. Feed them from the plugin's own counter buffer or drop them. *Small to medium.*
 - **ER-42, the browser's resolution floor.** Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop, with the same upscaler. The old reason for 66%, more flicker in motion, is gone: in a panned forest at 2560×1440, 10 to 14% of the edge pixels flicker at 66% and 11 to 14% at 50%. What 50% costs is sharpness: 18% of the edges are clearly off from the full-size picture, against 7 to 9%. It takes 15.2 ms instead of 18.4 ms on an M2 Max. Whether the browser should go to 50% too is best decided on a slow graphics card. The constructor in `web/resolution.mjs` takes a `floor`, but `web/platform.mjs` passes none. *Small, optional.*
 
 ## Streaming and materials
@@ -161,7 +161,7 @@ What a solution needs, read from the code and not tried:
 ## Sound
 
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **DSP nodes of the audio plugin in `play.audio`.** A graph with a `type: "plugin"` node is refused, because `linked_config` in `crates/world/src/audio/library.rs` links against an empty list of libraries. `audio.arrange` links its own and works. *Small.*
+- **DSP nodes of the audio plugin in `play.audio`.** *Owner: Claude (gaps-work), in progress.* A graph with a `type: "plugin"` node is refused, because `linked_config` in `crates/world/src/audio/library.rs` links against an empty list of libraries. `audio.arrange` links its own and works. *Small.*
 
 ## Startup and long frames
 
@@ -172,7 +172,7 @@ What a solution needs, read from the code and not tried:
 
 ## Documentation
 
-- **Guides of the old plugin runtime.** Plugins are compiled in, but several guides still describe packages that a user installs, with grants, fuel, Wasm hooks and commands such as `plugin.install` and `plugin.inspect`. Almost whole: `plugins.md`, `providers.md`, `controller-extensions.md`, `authoring-tools.md`, `animation-bindings.md`, `gpu-order.md`, `gpu-signals.md` and `deformation.md`. In parts: `mass-frames.md`, `mass-properties.md`, `compound.md`, `convex.md`, `atmosphere.md` and `continuous-audio.md`. Some name test scripts that are gone too. Keep what the engine still does and drop the rest. Take a file out of `DOCUMENTS` in `scripts/release/product.py` when it goes. *Medium.*
+- **Guides of the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* Plugins are compiled in, but several guides still describe packages that a user installs, with grants, fuel, Wasm hooks and commands such as `plugin.install` and `plugin.inspect`. Almost whole: `plugins.md`, `providers.md`, `controller-extensions.md`, `authoring-tools.md`, `animation-bindings.md`, `gpu-order.md`, `gpu-signals.md` and `deformation.md`. In parts: `mass-frames.md`, `mass-properties.md`, `compound.md`, `convex.md`, `atmosphere.md` and `continuous-audio.md`. Some name test scripts that are gone too. Keep what the engine still does and drop the rest. Take a file out of `DOCUMENTS` in `scripts/release/product.py` when it goes. *Medium.*
 
 ## Not checked yet
 
