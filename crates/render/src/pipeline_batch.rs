@@ -208,33 +208,44 @@ struct Batch {
 thread_local! {
     static BATCH: RefCell<Option<Batch>> = const { RefCell::new(None) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
-    static RECENT_MODULES: RefCell<VecDeque<(w::ShaderModule, CompileRecord)>> = const { RefCell::new(VecDeque::new()) };
-    static RECENT_PIPELINES: RefCell<VecDeque<(Key, CompileRecord)>> = const { RefCell::new(VecDeque::new()) };
+    static RECENT_MODULES: RefCell<VecDeque<(u64, CompileRecord)>> = const { RefCell::new(VecDeque::new()) };
+    static RECENT_PIPELINES: RefCell<VecDeque<((u64, String), CompileRecord)>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// What tells a module from the others while it exists. The recent timings must
+/// not hold a module itself: that keeps its device open, and the main thread's
+/// lists go only after the graphics driver has shut down, which crashes there.
+/// A later module with the same number replaces the entry as it is made.
+fn identity(module: &w::ShaderModule) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(module)
 }
 
 fn record_recent_module(module: &w::ShaderModule, record: CompileRecord) {
+    let module = identity(module);
     RECENT_MODULES.with_borrow_mut(|recent| {
-        if let Some(entry) = recent.iter_mut().find(|(m, _)| m == module) {
+        if let Some(entry) = recent.iter_mut().find(|(m, _)| *m == module) {
             entry.1 = record;
             return;
         }
         if recent.len() >= RECENT_TIMING_CAP {
             recent.pop_front();
         }
-        recent.push_back((module.clone(), record));
+        recent.push_back((module, record));
     });
 }
 
-fn record_recent_pipeline(key: &Key, record: CompileRecord) {
+fn record_recent_pipeline((module, recipe): &Key, record: CompileRecord) {
+    let key = (identity(module), recipe.clone());
     RECENT_PIPELINES.with_borrow_mut(|recent| {
-        if let Some(entry) = recent.iter_mut().find(|(k, _)| k == key) {
+        if let Some(entry) = recent.iter_mut().find(|(k, _)| *k == key) {
             entry.1 = record;
             return;
         }
         if recent.len() >= RECENT_TIMING_CAP {
             recent.pop_front();
         }
-        recent.push_back((key.clone(), record));
+        recent.push_back((key, record));
     });
 }
 
@@ -243,7 +254,8 @@ pub fn module_timing(module: &w::ShaderModule) -> CompileRecord {
     if let Some(record) = BATCH.with_borrow(|b| b.as_ref()?.module_timings.get(module).copied()) {
         return record;
     }
-    RECENT_MODULES.with_borrow(|recent| recent.iter().rev().find(|(m, _)| m == module).map(|(_, r)| *r).unwrap_or_default())
+    let module = identity(module);
+    RECENT_MODULES.with_borrow(|recent| recent.iter().rev().find(|(m, _)| *m == module).map(|(_, r)| *r).unwrap_or_default())
 }
 
 /// Recorded compile timing for a pipeline created via [`render`]/[`render_timed`] or [`compute`]/[`compute_timed`].
@@ -259,7 +271,8 @@ pub fn pipeline_timing(module: &w::ShaderModule, recipe: &str) -> CompileRecord 
     if let Some(record) = in_batch {
         return record;
     }
-    RECENT_PIPELINES.with_borrow(|recent| recent.iter().rev().find(|(k, _)| k == &key).map(|(_, r)| *r).unwrap_or_default())
+    let key = (identity(module), key.1);
+    RECENT_PIPELINES.with_borrow(|recent| recent.iter().rev().find(|(k, _)| *k == key).map(|(_, r)| *r).unwrap_or_default())
 }
 
 /// Run `f`, whose failed pipelines the caller catches and replaces.
@@ -707,6 +720,20 @@ mod tests {
         });
         assert!(r_rec.elapsed_ms >= 5.0, "expected render duration >= 5 ms, got {} ms", r_rec.elapsed_ms);
         assert_eq!(pipeline_timing(&m, "direct-render"), r_rec);
+    }
+
+    #[test]
+    fn recorded_timings_do_not_keep_a_device_open() {
+        let Some(d) = test_device() else { return };
+        // The device owns its callback, and with it this token.
+        let token = Arc::new(());
+        let held = token.clone();
+        d.set_device_lost_callback(move |_, _| { let _ = &held; });
+        let (m, _) = module_timed(&d, "short-lived", "@compute @workgroup_size(1) fn c() {}".into());
+        let (c, _) = compute_timed(&d, &m, "short-lived".into(), |d, m| make_compute(d, m, "short-lived", "c"));
+        assert_eq!(Arc::strong_count(&token), 2);
+        drop((c, m, d));
+        assert_eq!(Arc::strong_count(&token), 1, "something still holds the device");
     }
 
     #[test]
