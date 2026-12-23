@@ -654,22 +654,24 @@ impl AuthorPluginRegistry {
     }
 }
 
-fn global_store() -> &'static RwLock<AuthorPluginRegistry> {
-    static GLOBAL: OnceLock<RwLock<AuthorPluginRegistry>> = OnceLock::new();
-    GLOBAL.get_or_init(|| RwLock::new(AuthorPluginRegistry::new()))
+fn global_store() -> &'static RwLock<Arc<AuthorPluginRegistry>> {
+    static GLOBAL: OnceLock<RwLock<Arc<AuthorPluginRegistry>>> = OnceLock::new();
+    GLOBAL.get_or_init(|| RwLock::new(Arc::new(AuthorPluginRegistry::new())))
 }
 
 /// Register a compiled-in [`AuthorPlugin`] globally (idempotent for duplicate IDs during startup).
 pub fn register_global_author_plugin<P: AuthorPlugin>(plugin: P) {
     let mut reg = global_store().write().expect("author plugin registry lock");
     if reg.get(plugin.id()).is_none() {
-        reg.register(plugin)
+        Arc::make_mut(&mut reg)
+            .register(plugin)
             .expect("valid compiled author plugin registration");
     }
 }
 
-/// Snapshot of all globally registered compiled [`AuthorPlugin`]s.
-pub fn global_author_registry() -> AuthorPluginRegistry {
+/// Snapshot of all globally registered compiled [`AuthorPlugin`]s. Describing the
+/// commands asks for it thousands of times, so callers share one.
+pub fn global_author_registry() -> Arc<AuthorPluginRegistry> {
     global_store()
         .read()
         .expect("author plugin registry lock")
