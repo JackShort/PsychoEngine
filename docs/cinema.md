@@ -302,7 +302,8 @@ The delivery receipt records decoder delay handling. With audio it also contains
 
 * WebM defaults to the local WebCodecs adapter with VP9 and Opus. The adapter decodes one local image URL at a time and releases the source after each frame. The receipt reports `pngFrames` and `pngBytes` so a long take can be checked for complete source coverage.
 * On macOS, MP4 defaults to AVFoundation with H.264 and AAC when no alternative FFmpeg path is configured. This adapter requires the Swift command-line tool and access to the system codecs.
-* `adapter: "ffmpeg"` uses an optional local FFmpeg and ffprobe installation. Host operators may set `ENGINE_FFMPEG` and `ENGINE_FFPROBE`. The adapter checks encoders before use. No project script supplies shell flags.
+* `adapter: "ffmpeg"` uses an optional local FFmpeg and ffprobe installation, and MP4 defaults to it on Windows and Linux. The engine finds both programs on `PATH`, or in `ENGINE_FFMPEG` and `ENGINE_FFPROBE` when the host operator sets them. An engine that was running before FFmpeg was installed keeps its old `PATH` until it restarts. The adapter checks encoders before use. No project script supplies shell flags.
+* `tests/e2e/film_delivery.py` delivers a short film with sound as MP4 and WebM through FFmpeg.
 * Encoder absence leaves the frame and audio sequences available for inspection and delivery. A movie is an additional file. It is never the replay source.
 
 ## Local review page

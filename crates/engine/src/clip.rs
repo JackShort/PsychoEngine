@@ -151,7 +151,12 @@ fn invoke(
         })
         .spawn()
         .with_context(|| {
-            format!("optional {label} adapter unavailable. Master files are intact")
+            let program = command.get_program().to_string_lossy();
+            let known = match label {
+                "ffmpeg" | "ffprobe" => ". Install FFmpeg, which has both ffmpeg and ffprobe, so that PATH finds them, or name the programs in ENGINE_FFMPEG and ENGINE_FFPROBE",
+                _ => "",
+            };
+            format!("{label} is unavailable, because {program} did not start{known}. Master files are intact")
         })?;
     if let Some(v) = settings {
         child
@@ -208,6 +213,16 @@ pub struct ClipSpec<'a> {
     pub audio_samples: Option<u64>,
 }
 
+/// The numbered frames as FFmpeg reads them. A `%` in a folder's name must not
+/// count as one more number.
+fn frame_pattern(dir: &Path) -> PathBuf {
+    match dir.to_str() {
+        Some(name) if name.contains('%') => PathBuf::from(name.replace('%', "%%")),
+        _ => dir.to_owned(),
+    }
+    .join("png/%06d.png")
+}
+
 fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
     let [p, q] = spec.fps;
     let fmt = spec.format;
@@ -244,7 +259,7 @@ fn external(work: &Path, spec: &ClipSpec<'_>, watch: Watch) -> Result<Value> {
         &spec.start.to_string(),
         "-i",
     ])
-    .arg(spec.input_dir.join("png/%06d.png"));
+    .arg(frame_pattern(spec.input_dir));
     if has_audio {
         cmd.arg("-i")
             .arg(spec.input_dir.join("mix.wav"))
