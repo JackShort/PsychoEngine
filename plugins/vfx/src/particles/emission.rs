@@ -43,6 +43,11 @@ const SIM_FLAG_CLEAR: u32 = 256;
 const PARTICLE_FLAG_BORN: u32 = 2;
 /// Added to the sprite type of an emitter lit by the scene. Mirrors `SCENE_LIT`.
 const SCENE_LIT: u32 = 8;
+/// Ribbon points that lie before `clock` seconds, one per tick. A clock that reaches a tick up
+/// to rounding has not passed its point yet.
+fn ribbon_points(clock: f64) -> f64 {
+    (clock * f64::from(world::HZ) - 0.02).ceil().max(0.)
+}
 /// Longest step the stateful kernel takes, in seconds. Mirrors `MAX_STEP`.
 const MAX_STEP: f32 = 0.1;
 /// The web clock falls back by the unspent fraction of a tick on pause. That is not a rewind.
@@ -457,7 +462,6 @@ pub struct Simulation {
     primary_slots: u32,
     sub_offset: u32,
     sub_capacity: u32,
-    ribbon_history_offset: u32,
     stateful_sprite_capacity: u32,
     analytic_count: u32,
     stateful_count: u32,
@@ -709,7 +713,6 @@ impl Simulation {
             primary_slots,
             sub_offset,
             sub_capacity,
-            ribbon_history_offset,
             stateful_sprite_capacity,
             analytic_count: 0,
             stateful_count: 0,
@@ -1331,7 +1334,7 @@ impl Simulation {
                     dt,
                     clamped_seconds,
                     if depth_valid { 1.0 } else { 0.0 },
-                    0.0,
+                    (kernel_now * f64::from(world::HZ) - ribbon_points(kernel_now) + 1.).min(1.) as f32,
                 ],
                 counts: [
                     self.primary_slots,
@@ -1343,7 +1346,7 @@ impl Simulation {
                     sub_sprite_base,
                     self.packed_stateful.len() as u32,
                     self.frame_seq,
-                    self.ribbon_history_offset,
+                    (ribbon_points(kernel_now) - ribbon_points(self.clock)) as u32,
                 ],
             };
             q.write_buffer(
@@ -2084,12 +2087,13 @@ mod tests {
             std::mem::size_of::<::render::lighting::Frame>(),
         );
 
+        let time = std::cell::Cell::new((|step| step / 60.) as fn(f32) -> f32);
         let mut run_frames = |sim: &mut Simulation, state: &world::State, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
             let mut total_scene_hits = 0u32;
             let mut total_sub_spawned = 0u32;
             let mut last_stats = vec![0u32; 8];
             for step in frames {
-                let sec = step as f32 / 60.0;
+                let sec = time.get()(step as f32);
                 frame.eye.w = sec;
                 frame.settings[1] = u32::from(cut);
                 q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
@@ -2242,6 +2246,29 @@ mod tests {
                 kept += 1;
             }
             assert!(kept >= 8, "{space:?} {kept}");
+
+            // A ribbon of 4 segments spans the last 4/60 s, however the frames come.
+            for (steps, at) in [
+                (45, (|s| s / 30.) as fn(f32) -> f32),
+                (90, |s| s / 60.),
+                (180, |s| s / 120.),
+                (216, |s| s / 144.),
+                (90, |s| (s + 0.45 * (s * 2.).sin()) / 60.),
+            ] {
+                time.set(at);
+                let mut sim = Simulation::new(&d, &moving);
+                let (_, states, sprites) = run_frames(&mut sim, &run.state, 0..steps, false);
+                let mut seen = 0;
+                for (i, s) in states.iter().enumerate().filter(|(_, s)| s.pos_age[3] > 0.2) {
+                    let ribbon = &sprites[i * 4..i * 4 + 4];
+                    let long: f32 = ribbon.iter().map(|s| Vec3::from_slice(&s.shape[1..]).length() * 2.).sum();
+                    let flown = Vec3::from_slice(&s.vel_life).length() * 4. / 60.;
+                    assert!((long / flown - 1.).abs() < 0.02, "{steps} steps: {long} m, not {flown}");
+                    seen += 1;
+                }
+                assert!(seen >= 8, "{steps} steps: {seen}");
+            }
+            time.set(|step| step / 60.);
         }
 
         // Starting over and re-running the same sequence reproduces identical sprites. New render
