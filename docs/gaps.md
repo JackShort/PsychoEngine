@@ -109,7 +109,6 @@ What a solution needs, read from the code and not tried:
 
 - **Distant models are boxes.** *Owner: Claude (Mac), in progress.* Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
 - **A `Light` on an entity in a cell doesn't shine.** *Owner: Claude (Mac), in progress.* Only lamps in the shared scene do, so a town of streamed houses needs all its lamps in one place. There is no error or warning either. *Medium.*
-- **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Plugins don't hear of a moving frame.** *Owner: Claude (Mac), in progress.* Places that a plugin keeps itself, such as a fluid region or the destination of a crowd, hold the old numbers after a `level.rebased` event and then lie elsewhere in the world. What it reads from an actor every tick is right. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
@@ -141,13 +140,6 @@ What a solution needs, read from the code and not tried:
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
 - **Other ways to replace a model drop its rig pin.** *Owner: Claude (gaps-work), in progress.* `asset.import` takes `rebind: true` and says when it drops a pin. `models.prepare`, `models.assemble`, `models.replace` and `fab.import` onto a pinned asset have neither. Read from the code, not tried. *Small, optional.*
-
-### Heights of entities in plugins
-
-*Owner: Claude (Mac), in progress.* *Small each. Read in the code.*
-
-- **Objects of a plugin on high ground.** The y of a root entity counts from the ground below it. Ocean rocks, audio, cloth, vegetation, character animation and crowds take it as a world height, so what they start there can sit too low by the height of the ground. `Project::position_on_ground` gives the right one.
-- **Standing NPCs count as blocked** in the statistics. `plugins/npc/src/sim.rs` asks `is_walkable` with the centre of the body and not with its feet, in two places.
 
 ## Sound
 
