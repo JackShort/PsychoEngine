@@ -2680,8 +2680,8 @@ impl Planner {
                             || (bent && self.bends_moving)
                             || custom_masked_prog
                             || has_wpo;
-                        // Two answers: in a cascade where plants sway, and in a calm one.
-                        let attr_info = [wind_moving, false].map(|wind_moving| self.collect_shadow_attribution.then(|| {
+                        // Differs between a cascade where plants sway and a calm one.
+                        let attribution = |wind_moving: bool| {
                             let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                             use crate::shadow_attribution::{
                                 BoundsAabb, CasterBucket, CasterLod, CasterReasons,
@@ -2733,7 +2733,7 @@ impl Planner {
                                 ((root_index as u64) << 32) | (part_index as u64),
                                 BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
                             )
-                        }));
+                        };
                         let mut sun_stamps = [0u64; 2];
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -2780,7 +2780,8 @@ impl Planner {
                                 if piece_non_wind_dynamic {
                                     self.sun_non_wind_dynamic_hash[k] = self.sun_non_wind_dynamic_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 }
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
+                                if self.collect_shadow_attribution {
+                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
                                     self.sun_dynamic_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,
@@ -2801,7 +2802,8 @@ impl Planner {
                                 self.sun_static[k].pending.push(item);
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
                                 self.sun_static_count[k] += 1;
-                                if let Some((lod, bucket, reasons, instance_key, bounds)) = attr_info[calm as usize] {
+                                if self.collect_shadow_attribution {
+                                    let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
                                     self.sun_static_attr[k].push(crate::shadow_attribution::RawCasterSubmission {
                                         cascade: k,
                                         source: crate::shadow_attribution::CasterSource::Visual,
