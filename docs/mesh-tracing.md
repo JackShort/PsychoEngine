@@ -140,16 +140,18 @@ A graphics card that traces the forward pass with ray queries needs as long with
 | 0.2 | 0.724, 0.698 | 0.806, 0.771 | 0.737, 0.694 |
 | 0.3 | 0.693, 0.635 | 0.654, 0.590 | 0.710, 0.618 |
 
-GPU time of a whole frame on Windows with an RTX 4090 Laptop at 2560 × 1440, standard profile, software walk, without the pass and with it. "Metal" gives the main floor a roughness of 0.3 and makes it metal. Chromium 151 ran headless, two alternating runs of 300 frames each of a player built without the pass and one with it (`scene-speed.mjs`). The desktop renderer drew offscreen, medians of 6 alternating rounds of 64 frames.
+GPU time of a whole frame in Chromium 151 on Windows with an RTX 4090 Laptop at 2560 × 1440, standard profile, headless: a player built without the pass and one with it, medians of three alternating runs of 300 frames each (`scene-speed.mjs`). "Metal" gives the main floor a roughness of 0.3 and makes it metal.
 
-| Scene | Chromium, forward | Chromium, the pass | Chromium, frame | Desktop, frame |
+| Scene | Forward | Compute steps of the pass | Frame | Core clock |
 | --- | --- | --- | --- | --- |
-| Showcase | 6.5 → 5.9 ms | 0.3 ms | 12.8 → 12.6 ms | 14.3 → 13.6 ms |
-| Showcase, metal | 7.0 → 4.7 ms | 0.9 ms | 13.2 → 12.0 ms | 14.0 → 11.7 ms |
-| Courtyard | 5.4 → 3.6 ms | 0.9 ms | 8.9 → 8.2 ms | 8.4 → 7.0 ms |
-| Courtyard, metal | 5.3 → 3.6 ms | not measured | 8.8 → 8.0 ms | 8.3 → 6.9 ms |
+| Showcase | 6.0 → 5.6 ms | 0.2 ms | 12.0 → 11.9 ms | 2,040 → 1,995 MHz |
+| Showcase, metal | 6.5 → 4.3 ms | 0.8 ms | 12.3 → 11.2 ms | 2,040 → 1,965 MHz |
+| Courtyard | 5.1 → 3.5 ms | 0.8 ms | 8.2 → 7.5 ms | 1,965 → 1,830 MHz |
+| Courtyard, metal | 4.9 → 3.4 ms | 0.9 ms | 7.9 → 7.2 ms | 1,965 → 1,845 MHz |
 
-Of the 0.9 ms the rays take 0.5 to 0.6, the shared hits 0.2 and the rest 0.1. With skin in the picture the desktop frames became 0.8 to 2.1 ms shorter. With ray queries the frame time stayed the same (−0.1 to +0.1 ms), which is why such a card does without the pass. These times are from 23 December, before the third probe grid. The core clock was 1,665 to 1,875 MHz, 15 to 105 MHz lower with the pass. `shading.meshTracing.glossyPass.timing` in the renderer report has the time of the three compute steps.
+The card ran at its power limit of about 135 W, so it lowers its clock when the pass runs, and the frame times contain that. The runs closest in clock, 1 to 4 percent apart, differ by 0.05, 1.3, 0.9 and 0.9 ms in the order of the table. In the showcase the gain is as small as the scatter between runs. An earlier measurement of the single steps gave the rays about two thirds of the compute time.
+
+The desktop renderer with the software walk, measured before the third probe grid, gained 0.7 to 2.3 ms a frame, and with skin in the picture 0.8 to 2.1 ms. With ray queries the frame time stayed the same (−0.1 to +0.1 ms), which is why such a card does without the pass. `shading.meshTracing.glossyPass.timing` in the renderer report has the time of the three compute steps.
 
 ## Lamp shadows
 
