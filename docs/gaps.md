@@ -187,7 +187,7 @@ What a solution needs, read from the code and not tried:
 
 ### Plugins and holes in a landscape
 
-*Small. Read in the code, not yet seen in a game.* These still take the height of the ground that is missing in a hole of [terrain.landscape](terrain.md). `Terrain::ground` gives no height there.
+*Owner: Claude (Mac), in progress.* *Small. Read in the code, not yet seen in a game.* These still take the height of the ground that is missing in a hole of [terrain.landscape](terrain.md). `Terrain::ground` gives no height there.
 
 - **Cloth.** `GroundSample::sample` in `plugins/cloth/src/contact.rs` holds a panel up over the hole.
 - **Particles.** `terrain` in `plugins/vfx/src/sim.rs` lets them land on it.
