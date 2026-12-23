@@ -286,7 +286,7 @@ impl Db{
         project::validate(&p)?;
         let rows=change::diff(&original,&p)?;
         let mut result=json!({"base":base,"changes":rows.len(),"diff":rows.iter().take(16).collect::<Vec<_>>(),
-            "truncated":rows.len()>16,"invalidated":change::invalidated(&original,&p)?,"entities":p.scene.entities.len(),"details":details,"tree":fingerprint(&p)});
+            "truncated":rows.len()>16,"invalidated":change::invalidated(&original,&p,&rows)?,"entities":p.scene.entities.len(),"details":details,"tree":fingerprint(&p)});
         if preview{result["dryRun"]=json!(true);return Ok(result)}
         once(&self.sql,&s.actor,op,a,|db|{
             expected(db,s,a)?;

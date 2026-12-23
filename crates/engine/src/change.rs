@@ -2,8 +2,8 @@
 use crate::error::{fault,small};
 use anyhow::{Context,Result,ensure};
 use serde_json::{Value,Map,json};
-use std::collections::BTreeSet;
-use world::Project;
+use std::collections::{BTreeSet,HashMap};
+use world::{Entity,Project,Scene};
 
 fn normalized(p:&Project)->Result<Value>{
     let mut v=serde_json::to_value(p)?;
@@ -70,14 +70,39 @@ fn changed(a:Option<&Value>,b:Option<&Value>,root:&str,rows:&mut Vec<Value>){
     }
 }
 pub fn diff(a:&Project,b:&Project)->Result<Vec<Value>>{
-    let mut rows=vec![];changed(Some(&normalized(a)?),Some(&normalized(b)?),"",&mut rows);Ok(rows)
+    // Nearly all records of a large project are equal in both. Compare those
+    // as they are, and spell out only the ones that differ.
+    fn records(p:&Project)->Result<HashMap<&str,&Entity>>{
+        let mut map=HashMap::with_capacity(p.scene.entities.len());
+        for e in &p.scene.entities{ensure!(map.insert(&*e.id,e).is_none(),"duplicate ID {}",e.id);}
+        Ok(map)
+    }
+    fn differing(p:&Project,entities:&HashMap<&str,&Entity>,other:&Project)->Project{
+        let scene=&p.scene;
+        Project{
+            scene:Scene{
+                entities:scene.entities.iter().filter(|e|entities.get(&*e.id)!=Some(e)).cloned().collect(),
+                schema:scene.schema,scene:scene.scene.clone(),prefabs:scene.prefabs.clone(),prefab_trees:scene.prefab_trees.clone(),
+                recipes:scene.recipes.clone(),instances:scene.instances.clone(),
+            },
+            assets:p.assets.iter().filter(|(k,v)|other.assets.get(*k)!=Some(v)).map(|(k,v)|(k.clone(),v.clone())).collect(),
+            game:p.game.clone(),ui:p.ui.clone(),routes:p.routes.clone(),kits:p.kits.clone(),scripts:p.scripts.clone(),documents:p.documents.clone(),
+            material_functions:p.material_functions.clone(),materials:p.materials.clone(),material_instances:p.material_instances.clone(),
+        }
+    }
+    let (left,right)=(records(a)?,records(b)?);
+    let mut x=normalized(&differing(a,&right,b))?;let mut y=normalized(&differing(b,&left,a))?;
+    let order=|p:&Project|p.scene.entities.iter().map(|e|e.id.clone()).collect::<Vec<_>>();
+    x["scene"]["entityOrder"]=json!(order(a));y["scene"]["entityOrder"]=json!(order(b));
+    let mut rows=vec![];changed(Some(&x),Some(&y),"",&mut rows);Ok(rows)
 }
-pub fn invalidated(a:&Project,b:&Project)->Result<Value>{
+/// What the change from `a` to `b` makes stale. `rows` is their `diff`.
+pub fn invalidated(a:&Project,b:&Project,rows:&[Value])->Result<Value>{
     let mut affected=BTreeSet::new();
     if a.simulation_id()!=b.simulation_id()||a.scripts.get(&a.game.rules)!=b.scripts.get(&b.game.rules){
         affected.extend(["rules","navigation","recordings"]);
     }
-    for row in diff(a,b)?{
+    for row in rows{
         let path=row["path"].as_str().unwrap();
         if path.starts_with("/routes/"){affected.insert("test");continue}
         if path.starts_with("/game/environment/")||path.starts_with("/game/pluginConfigs/ocean"){affected.extend(["landscape","light","history"]);}

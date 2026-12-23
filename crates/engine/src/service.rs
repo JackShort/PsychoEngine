@@ -298,8 +298,9 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         }
         "revision.diff"=>{
             let base=a.text("base")?;let before=store::read(&db.sql,base)?;
-            let mut result=page(change::diff(&before,p)?,&format!("{base}-{rev}"),a)?;
-            result["invalidated"]=change::invalidated(&before,p)?;
+            let rows=change::diff(&before,p)?;let invalidated=change::invalidated(&before,p,&rows)?;
+            let mut result=page(rows,&format!("{base}-{rev}"),a)?;
+            result["invalidated"]=invalidated;
             result["revision"]=json!(rev);Ok(result)
         }
         "scene.query"=>author::query(p,rev,a),
