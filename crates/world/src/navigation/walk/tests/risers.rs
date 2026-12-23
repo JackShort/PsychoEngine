@@ -189,3 +189,35 @@ fn the_access_to_a_riser_can_be_on_a_continuous_slope() {
         assert_eq!(r["plans"], 1, "{r}");
     }
 }
+
+#[test]
+fn a_walker_takes_every_step_under_a_low_ceiling_that_its_route_promises() {
+    // 1.54 m tall, a 20 cm riser and 29.5 cm of step height. The ceiling runs
+    // over both floors, or begins with the upper one.
+    for over in [-3., 0.] {
+        // The bake wants its padding, 12 mm here, over the head as well.
+        for (gap, fits) in [(0.5, true), (0.05, true), (0.02, true), (0.01, false), (-0.002, false)] {
+            let mut physics = Physics::default();
+            let lid = 16.2 + 1.54 + gap;
+            for (name, lo, hi) in [
+                ("lower", [-1., 15., -3.], [1., 16., 0.]),
+                ("upper", [-1., 15., 0.], [1., 16.2, 3.]),
+                ("lid", [-1., lid, over], [1., lid + 0.3, 3.]),
+            ] {
+                let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
+                wall(&mut physics, name, BodyKind::Static, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
+            }
+            let (t, mut p, prior, g) = stairs([0.3125, 16.77012, -1.5625], [0.3125, 16.2, 1.5625], 0.295, None);
+            let walker = p.body("walker").unwrap().clone();
+            p = physics;
+            p.insert("walker", &walker, [0.3125, 16.77012, -1.5625], UNIT).unwrap();
+            let m = Mesh::bake(&prior.config, &t, -2., &p).unwrap();
+            let route = json!({"actor":"walker","to":[0.3125,16.2,1.5625]});
+            let plan = m.route(&t, &p, &parse(route), MAX_EXPANSIONS).unwrap();
+            let run = travel::travel(&m, &t, &mut p, &g, 160, 13);
+            let arrived = run.arrived.contains_key("walker");
+            assert_eq!(plan["reachable"], fits, "{over} {gap} {plan}");
+            assert_eq!(arrived, fits, "{over} {gap} {:?}", run.agents.report("walker"));
+        }
+    }
+}

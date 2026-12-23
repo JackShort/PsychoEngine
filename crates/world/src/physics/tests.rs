@@ -850,6 +850,108 @@ fn controller_can_leave_a_lip_at_terminal_fall_speed() {
     }
 }
 
+/// A 1.68 m capsule walks at a tread under a ceiling, stepping by at most
+/// 0.204 m. Every tick is checked for overlap and for a jump.
+fn low_step(riser: f32, step: Body, more: &[(&str, Body, [f32; 3])]) -> (bool, [f32; 3]) {
+    let mut w = Physics::default();
+    let body = Body {
+        shape: capsule(0.235, 0.605),
+        ..walker()
+    };
+    put(&mut w, "walker", body, [0., 0.84, 0.]);
+    put(&mut w, "floor", solid(cube(4., 0.1, 1.)), [0., -0.1, 0.]);
+    put(&mut w, "step", step, [2., riser * 0.5, 0.]);
+    for (id, body, at) in more {
+        put(&mut w, id, body.clone(), *at);
+    }
+    let (mut stepped, mut last) = (false, 0.84);
+    for tick in 0..60 {
+        let m = walk(&mut w, &void(), riser_motion(1.8, 0., 0.));
+        stepped |= m.stepped;
+        let p = w.pose("walker").unwrap();
+        assert!(p.grounded && p.translation[1] - last <= riser + 0.0005, "{tick} {m:?}");
+        last = p.translation[1];
+        let query = PhysicsQuery::Overlap {
+            shape: capsule(0.235, 0.605),
+            translation: p.translation,
+            rotation: [0., 0., 0., 1.],
+            filter: QueryFilter {
+                ignore: Some("walker".into()),
+                limit: 8,
+                ..Default::default()
+            },
+        };
+        let hits = w.query(&void(), &query).unwrap();
+        assert!(hits.iter().all(|h| h.penetration < 0.00001), "{tick} {hits:?}");
+    }
+    (stepped, w.pose("walker").unwrap().translation)
+}
+
+#[test]
+fn a_low_ceiling_stops_only_a_step_whose_final_pose_does_not_fit() {
+    let tread = |h: f32| solid(cube(1., h * 0.5, 1.));
+    let roof = |x: f32, y: f32| ("roof", solid(cube(2., 0.1, 1.)), [x, y + 0.1, 0.]);
+    let over = 2. + 1.; // a lintel that starts above the edge of the tread
+    for (riser, x, y, fits) in [
+        (0.108, 1., 2.05, true),
+        (0.108, 1., 1.85, true),
+        (0.108, over, 1.85, true),
+        (0.108, 1., 1.79, true),
+        (0.108, over, 1.79, true),
+        (0.108, 1., 1.787, false),
+        (0.108, over, 1.787, false),
+        (0.203, 1., 1.885, true),
+        (0.210, 1., 1.95, false),
+        (0.210, over, 1.95, false),
+        (0.210, 1., 2.5, false),
+    ] {
+        let (stepped, at) = low_step(riser, tread(riser), &[roof(x, y)]);
+        assert_eq!(stepped, fits, "{riser} {x} {y} {at:?}");
+        if fits {
+            assert!(at[0] > 1.7, "{riser} {x} {y} {at:?}");
+            near(at[1], 0.84 + riser, 0.001);
+        } else {
+            assert!(at[0] < 0.9 && at[1] < 0.9, "{riser} {x} {y} {at:?}");
+        }
+    }
+    // The tread and the ceiling can be one body.
+    let slab = |y: f32| Shape::Convex {
+        vertices: [-1., 1.].iter().flat_map(|&x| [-0.054, 0.054].map(|v| (x, v)))
+            .flat_map(|(x, v)| [-1., 1.].map(|z| [x, y + v, z])).collect(),
+        triangles: vec![[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+            [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]],
+    };
+    let hall = solid(Shape::Compound { parts: vec![slab(0.), slab(1.85)] });
+    let (stepped, at) = low_step(0.108, hall, &[]);
+    assert!(stepped && at[0] > 1.7, "{at:?}");
+    // No room is no reason to climb a wall, a post on the tread or a slope
+    // that is too steep.
+    let ramp = Shape::Convex {
+        vertices: vec![[-1., -0.054, -1.], [-1., -0.054, 1.], [1., -0.054, -1.], [1., -0.054, 1.], [1., 3., -1.], [1., 3., 1.]],
+        triangles: vec![[0, 2, 3], [0, 3, 1], [2, 4, 5], [2, 5, 3], [0, 1, 5], [0, 5, 4], [0, 4, 2], [1, 3, 5]],
+    };
+    let post = ("post", solid(cube(0.05, 1., 1.)), [1.1, 1., 0.]);
+    for (step, more) in [
+        (solid(cube(1., 3., 1.)), vec![roof(1., 1.85)]),
+        (tread(0.108), vec![roof(1., 1.85), post]),
+        (solid(ramp), vec![roof(1., 1.85)]),
+    ] {
+        let (stepped, at) = low_step(0.108, step, &more);
+        assert!(!stepped && at[0] < 0.9 && at[1] < 0.9, "{at:?}");
+    }
+    // Nor does an airborne character step up under one.
+    let mut w = Physics::default();
+    let body = Body { shape: capsule(0.235, 0.605), ..walker() };
+    put(&mut w, "walker", body, [0.72, 0.86, 0.]);
+    put(&mut w, "step", tread(0.108), [2., 0.054, 0.]);
+    let (id, body, at) = roof(1., 1.85);
+    put(&mut w, id, body, at);
+    for _ in 0..12 {
+        let m = walk(&mut w, &void(), riser_motion(1.8, -1., 0.));
+        assert!(!m.grounded && !m.stepped && m.displacement[1] <= 0., "{m:?}");
+    }
+}
+
 #[test]
 fn capsule_steps_up_only_with_headroom_and_walkable_tread() {
     for (riser, roof, success) in [(0.2, false, true), (0.5, false, false), (0.2, true, false)] {

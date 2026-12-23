@@ -102,6 +102,15 @@ enum MoveIndex<'a> {
     Shared(&'a FrameTree),
 }
 
+/// What became of one attempt to step up.
+enum Rise {
+    /// Something stops the rise or the travel at its top.
+    NoRoom,
+    /// The way is free, but nothing there to stand on within the budget.
+    NoTread,
+    Landed(V, Hit),
+}
+
 struct Controller<'a> {
     physics: &'a Physics,
     cache: MoveIndex<'a>,
@@ -123,13 +132,24 @@ impl<'a> Controller<'a> {
         time: ScanTime,
         ignore: Option<&str>,
     ) -> Result<Option<Hit>> {
-        let shape = Collider {
+        self.cast(self.collider(p, q), d, time, ignore)
+    }
+    fn collider(&self, p: V, q: Q) -> Collider<'_> {
+        Collider {
             shape: &self.entry.body.shape,
             tree: self.entry.body.tree(),
             hull: self.entry.body.hull(),
             p,
             q,
-        };
+        }
+    }
+    fn cast(
+        &self,
+        shape: Collider<'_>,
+        d: V,
+        time: ScanTime,
+        ignore: Option<&str>,
+    ) -> Result<Option<Hit>> {
         let target = matches!(time, ScanTime::Target);
         let time = match self.cache {
             MoveIndex::None => time,
@@ -181,60 +201,101 @@ impl<'a> Controller<'a> {
         let hit = self.first_with(p, next_q, delta, ScanTime::Target, Some(&ground.id))?;
         Ok((travel(p, delta, hit.as_ref()), next_q, hit))
     }
-    /// A valid step needs headroom, clear forward travel, then a walkable
-    /// landing within budget. A rounded foot can reach the riser a radius
-    /// before its centre reaches the tread, so inspect the tread separately.
+    /// Rise by the whole `stepHeight` if there is room. If something overhead
+    /// stops that rise or the travel at its top, rise only to the tread. There
+    /// the way must be free for a foot's radius more, past the edge that a
+    /// rounded foot meets first. Nobody climbs an edge without room to stand
+    /// behind it.
     fn stair(&self, p: V, q: Q, d: V) -> Result<Option<(V, Hit)>> {
         let height = f64::from(self.request.step_height);
         let forward = d - self.up * d.dot(self.up);
         if height <= SKIN || forward.length_squared() < 1e-14 {
             return Ok(None);
         }
+        match self.rise(p, q, forward, forward, height)? {
+            Rise::Landed(end, hit) => return Ok(Some((end, hit))),
+            Rise::NoTread => return Ok(None),
+            Rise::NoRoom => {}
+        }
+        let ahead = forward + forward.normalize() * self.reach();
+        if let Some(tread) = self.tread(p + ahead, q, height)?
+            && let Rise::Landed(end, hit) = self.rise(p, q, forward, ahead, tread)?
+        {
+            return Ok(Some((end, hit)));
+        }
+        Ok(None)
+    }
+    /// Radius of a rounded foot.
+    fn reach(&self) -> f64 {
+        match self.entry.body.shape {
+            Shape::Sphere { radius } | Shape::Capsule { radius, .. } => f64::from(radius),
+            _ => 0.,
+        }
+    }
+    /// How far the character would have to rise to stand at `p`, if less than
+    /// `height`. A capsule asks with its foot alone. Its head may not fit
+    /// under the ceiling at the height this looks down from.
+    fn tread(&self, p: V, q: Q, height: f64) -> Result<Option<f64>> {
+        let top = height + 2. * SKIN;
+        let mut foot = self.collider(p + self.up * top, q);
+        let sphere;
+        if let Shape::Capsule { radius, half_height } = *foot.shape {
+            sphere = Shape::Sphere { radius };
+            foot.shape = &sphere;
+            foot.p -= q * V::Y * f64::from(half_height);
+        }
+        let hit = self.cast(foot, -self.up * top, ScanTime::Target, None)?;
+        Ok(hit
+            .map(|h| top - (f64::from(h.distance) - SKIN).max(0.))
+            .filter(|rise| (SKIN..height).contains(rise)))
+    }
+    /// A valid step needs headroom, clear forward travel, then a walkable
+    /// landing within budget. A rounded foot can reach the riser a radius
+    /// before its centre reaches the tread, so inspect the tread separately.
+    /// `free` is how far the way must be clear at the top.
+    fn rise(&self, p: V, q: Q, forward: V, free: V, height: f64) -> Result<Rise> {
         let lift = self.up * (height + 2. * SKIN);
         if self.first_with(p, q, lift, ScanTime::Target, None)?.is_some() {
-            return Ok(None);
+            return Ok(Rise::NoRoom);
         }
         let raised = p + lift;
         if self
-            .first_with(raised, q, forward, ScanTime::Target, None)?
+            .first_with(raised, q, free, ScanTime::Target, None)?
             .is_some()
         {
-            return Ok(None);
+            return Ok(Rise::NoRoom);
         }
         let down = height + f64::from(self.request.snap_distance) + 4. * SKIN;
         let Some(hit) = self.probe_with(raised + forward, q, self.up, down, ScanTime::Target)? else {
-            return Ok(None);
+            return Ok(Rise::NoTread);
         };
         let end = travel(raised + forward, -self.up * down, Some(&hit));
         let rise = (end - p).dot(self.up);
         if rise < SKIN || rise > height + 3. * SKIN {
-            return Ok(None);
+            return Ok(Rise::NoTread);
         }
         if self.walkable(&hit) {
-            return Ok(Some((end, hit)));
+            return Ok(Rise::Landed(end, hit));
         }
-        let reach = match self.entry.body.shape {
-            Shape::Sphere { radius } | Shape::Capsule { radius, .. } => f64::from(radius),
-            _ => 0.,
-        };
+        let reach = self.reach();
         if reach == 0. || vec(hit.normal).dot(self.up) <= 0. {
-            return Ok(None);
+            return Ok(Rise::NoTread);
         }
         let extra = forward.normalize() * reach;
         if self
             .first_with(raised + forward, q, extra, ScanTime::Target, None)?
             .is_some()
         {
-            return Ok(None);
+            return Ok(Rise::NoRoom);
         }
         if let Some(tread) =
             self.probe_with(raised + forward + extra, q, self.up, down, ScanTime::Target)?
             && tread.id == hit.id
             && self.walkable(&tread)
         {
-            return Ok(Some((end, tread)));
+            return Ok(Rise::Landed(end, tread));
         }
-        Ok(None)
+        Ok(Rise::NoTread)
     }
     /// The trailing rounded edge of a short step can contact the foot
     /// before the lower floor does. Keep the real edge contact only while
