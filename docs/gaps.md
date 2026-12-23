@@ -20,15 +20,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Rendering
 
-### ER-106 · The grille on a stationary tank flickers in Meridian
-
-*Owner: Codex (Meridian). Investigating.* In PsychoEngine 0.2.2 at `2fb0f375`, a frozen WebGPU view of Floodplain Capital changes along the rear grille of the tank behind the infantry. The game still runs. This fails the still-camera check for the preview upgrade.
-
-- **Reproduce.** From the game's `invasion/` directory, build `node tools/build.mjs meridian --candidate`, then run `./engine/scripts/with-env node tools/meridian-edges.mjs still --candidate --settled --check` with and without `--large`. Standard quality, Apple M3 Max, 40 warm-up frames followed by eight stationary frames. Count interior pixels whose brightness spans at least 32 levels, and at least 96 for severe flashes.
-- **Measured.** At 1440×810, infantry went from 3 flashes and none severe on `bd124dd868923b94b9bb` to 52 and 8 severe on `1cc82a670ce37c775204`. All eight severe pixels are within x=88–107, y=154–155. At 2048×1152, the new export has 111 flashes and none severe. Both city views pass.
-- **Where to check.** Start with history rejection in `fn temporal` in `crates/render/src/shaders/screen.wgsl` at depth and colour edges. The comparison establishes a regression between exports. It does not yet identify a shader or asset cause. The previous preview is available for comparison.
-- **Verify.** Keep detail and contrast, at most 100 flashes and none severe in every stationary view. Run the moving camera checks and `crates/render/src/temporal_tests.rs` to guard against trails.
-
 ### Shadow specks and trails behind moving things
 
 *Medium. Remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
