@@ -516,7 +516,9 @@ pub fn page(w: &World, p: [i32; 2], y: i32) -> Result<Value> {
             let gz = base[1] * n - n / 2 + j * stride;
             heights.push(w.lattice(gx, gz, y));
             let c = [(gx + n / 2).div_euclid(n) as i32, y, (gz + n / 2).div_euclid(n) as i32];
-            let (turf, beach) = w.source(c).map_or((0x6a7f4a, 0xc8b48a), |(_, t)| (rgb(&t.turf), rgb(&t.beach)));
+            // Past the last cell the ground goes on as the game's own, as its height does.
+            let t = w.source(c).map_or_else(|| w.project.game.terrain(), |(_, t)| t);
+            let (turf, beach) = (rgb(&t.turf), rgb(&t.beach));
             let k = noise(gx, gz, 8, w.tiles.seed ^ 151);
             colors.push(if k > 0.82 { beach } else { turf });
         }

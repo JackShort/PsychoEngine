@@ -445,6 +445,14 @@ fn packages_place_statics_and_let_moving_trees_follow_poses() {
     let row = page["cells"].as_array().unwrap().iter().find(|r| r["cell"] == json!(cell)).unwrap();
     let standins = row["proxies"].as_array().unwrap();
     assert!(!standins.is_empty() && standins.len() % far::STRIDE == 0);
+    // Its ground keeps the game's color where no cell is.
+    let mut painted = Project::clone(&w.project);
+    let ground = painted.game.terrain.get_or_insert_default();
+    (ground.turf, ground.beach) = ("#31312a".into(), "#31312a".into());
+    let w = World::new(Arc::new(painted)).unwrap();
+    let edge = (0..).map(|x| [x, 0, 0]).find(|&c| !w.exists(c)).unwrap();
+    let page = far::page(&w, far::page_of(edge).0, 0).unwrap();
+    assert!(page["colors"].as_array().unwrap().iter().all(|c| c == 0x31312a));
 }
 
 #[test]
