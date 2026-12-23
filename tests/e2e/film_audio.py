@@ -1,5 +1,6 @@
 """Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
-away from it, then put a wall in between. Last, film a jump to a cell that no scene names."""
+away from it, then put a wall in between. Capture a trip to another level and back in both, and
+film a jump to a cell that no scene names."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -9,6 +10,7 @@ import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from author import Client, await_build, root
+from geometry_pool import read_png
 
 
 SCRIPT = """
@@ -151,6 +153,57 @@ def wall(client, folder):
     assert all(abs(n / b - 1) < .01 for n, b in zip(*heard.values())), heard
 
 
+TRIP = """
+return {step(f){
+  const out={camera:{eye:[9,5,14],target:[0,2,0],fov:50}}
+  if(f.tick===4||f.tick===24)out.sounds=[{cue:'clap'}]
+  if(f.tick===10||f.tick===30)out.level={to:f.tick===10?'vault':'shore'}
+  return out
+}}
+"""
+
+
+def trip(client, folder):
+    client.session = None
+    client("project.create", path=str(folder / "trip"), template="blank", requestKey="create-trip")
+    opened = client("session.open", project=str(folder / "trip"), requestKey="open-trip")
+    client.session = opened["session"]
+    actor = lambda at, kind, color: dict(Transform=dict(translation=at), Visual=dict(kind=kind, size=[6, 5, 2], color=color))
+    vault = dict(tags=["vault"], terrain=dict(form="flat", water="dry", turf="#315B6D"),
+                 environment=dict(vegetation=0, fog=.12, sun=[.3, .8, -.5]))
+    levels = dict(version=1, initial="shore", shared=["camera"], leadTicks=2, references=[], scenes=dict(shore={}, vault=vault))
+    clap = dict(duration=.05, gain=.9, nodes=[dict(id="n", type="noise", seed=8)])
+    play = dict(state={}, controls=dict(move=False, look=False), levels=levels, audio=dict(reverb=0, graphs=dict(clap=clap)))
+    ops = [dict(op="create", id="key", components=actor([0, 2.5, -1], "box", "#E55525")),
+           dict(op="create", id="gate", tags=["vault"], components=actor([0, 3, -1], "sphere", "#138AD0")),
+           dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=TRIP)]
+    revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey="trip")["revision"]
+    job = await_build(client, client("build.create", revision=revision, requestKey="build-trip"))
+    assert job["state"] == "succeeded", job
+    run = client("run.start", revision=revision, requestKey="start-trip")["run"]
+    client("run.step", run=run, expectedTick=0, ticks=50, requestKey="step-trip")
+    recording = client("run.recording", run=run)["recording"]
+    seen, heard = {}, {}
+    for backend in "native", "browser":
+        shot = dict(build=job["build"], recording=recording, camera="$game", profile="compact", resolution=[320, 180], backend=backend)
+        # Into the vault, on to the shore, and back in time.
+        for turn, tick in enumerate((20, 45, 20, 5)):
+            still = client("render.capture", tick=tick, requestKey=f"trip-{backend}-{turn}", **shot)
+            _, _, depth, rows = read_png(Path(still["previews"][0]))
+            seen[backend, turn] = [v for row in rows for i, v in enumerate(row) if i % depth < 3]
+        clip = client("render.capture", tick=0, frames=25, fps=30, audio=True, requestKey="trip-" + backend, **shot)
+        with wave.open(clip["audioPath"]) as track:
+            def energy(tick):
+                track.setpos(tick * 800)
+                return sum(x[0]**2 for x in struct.iter_unpack("<h", track.readframes(4 * 800)))
+            heard[backend] = [energy(tick) for tick in (4, 24)]
+    apart = lambda a, b: sum(abs(x - y) for x, y in zip(seen[a], seen[b])) / len(seen[a])
+    gaps = [apart(("native", turn), ("browser", turn)) for turn in range(4)]
+    print("a trip to the vault and back: workers differ by", gaps, "and the levels by", apart(("browser", 0), ("browser", 1)), heard)
+    assert max(gaps) < .5 and apart(("browser", 0), ("browser", 2)) < .5 and apart(("browser", 0), ("browser", 1)) > 5
+    assert all(min(claps) > 1e6 for claps in heard.values()), heard
+
+
 CROSSING = """
 return {step(f){
   const out={camera:{eye:[0,2,6],target:[0,1,0],fov:50}}
@@ -184,6 +237,10 @@ def crossing(client, folder):
     run = client("run.start", revision=revision, requestKey="start-crossing")["run"]
     client("run.step", run=run, expectedTick=0, ticks=48, requestKey="step-crossing")
     recording = client("run.recording", run=run)["recording"]
+    for backend in "native", "browser":
+        still = client("render.capture", build=job["build"], recording=recording, camera="$game", profile="compact",
+                       resolution=[160, 90], tick=40, backend=backend, requestKey="crossing-" + backend)
+        assert still["streamedCells"] == [dict(missing=0, settled=True)], (backend, still.get("streamedCells"))
     sequence = dict(version=1, title="Crossing", sensorMm=36, aspect=[16, 9], fps=[10, 1],
                     shots=[dict(id="walk", camera="game", range=[0, 8])])
     plan = client("film.plan", build=job["build"], recording=recording, sequence=sequence, width=160, height=90,
@@ -214,7 +271,7 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, room, wall, crossing:
+            for test in check, room, wall, trip, crossing:
                 try:
                     test(client, folder)
                 finally:

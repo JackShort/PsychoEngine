@@ -120,13 +120,14 @@ async function loadScene(q){
     await page.goto(origin)
     await page.evaluate(installCoverageProbe)
     await page.evaluate(installReplay)
+    await page.evaluate(installLevels,!!q.compact)
     const app='app-'+build
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
     await page.evaluate(async app=>{
       if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
       for(const p of meta.pages.slice(1))await load(p.id)
       window.opening=g.save()
-      window.openingLevel=g.levelStatus?JSON.parse(g.levelStatus())?.id:null
+      window.shownLevel=levelNow()
     },app)
     await active?.page.close()
     active={page,key,signature,width,height,code:read("orders.psbc"),build}
@@ -174,6 +175,32 @@ function installReplay(){
     }else g.seek(tick)
   }
 }
+// Give the renderer the scene of the level that the simulation is in. A clip
+// can cross into another one, and the next capture can start before that.
+function installLevels(compact){
+  window.levelNow=()=>g.levelStatus?JSON.parse(g.levelStatus())?.id:null
+  window.levelPrefix=''
+  window.showLevel=async()=>{
+    const id=levelNow()
+    if(id===shownLevel)return
+    const {stream,scenes}=JSON.parse(await fetchItem('levels.json',true))
+    // The cells of a streamed world share the scene of the opening one.
+    if(!stream){
+      const prefix=scenes[id],raw=await fetchItem(prefix+'scenery.json',true),graph=JSON.parse(raw)
+      const materials=graph.materials??[],none=new Uint8Array()
+      const prepared=await r.prepareLevel(g,id,raw,await fetchItem(prefix+'scenery/foundation.mesh'),
+        materials.length?await fetchItem(prefix+'materials/coarse.mat'):none,
+        JSON.parse(g.levelHeader()).environment.sky?.asset?await fetchItem(prefix+'world.sky'):none)
+      shownLevel=null
+      r.commitLevel(g,prepared)
+      if(!compact&&graph.backgroundWidth)await loadBackground(await fetchItem(prefix+'background.sky'))
+      for(const m of materials)r.materials(await fetchItem(prefix+'materials/'+m.slot+'-'+(compact?256:m.detailEdge??512)+'.mat'))
+      for(const p of graph.pages.slice(1))r.page(p.id,await fetchItem(prefix+'scenery/'+p.name+'.mesh'))
+      levelPrefix=prefix
+    }
+    shownLevel=id
+  }
+}
 // Run the interface from the first tick, beside the game.
 async function openInterface({options,size,app,tick,profile}){
   const digest=g.digest()
@@ -191,7 +218,7 @@ async function pose({tick,recording}){
 async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measureDraw,debug=0}){
   await (interfaceMode?interfaceTo(tick):advanceTo(tick))
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
-  if(g.levelStatus&&JSON.parse(g.levelStatus())?.id!==openingLevel)throw Error('Level changed. Use view.diagnose for a level transition.')
+  await showLevel()
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
   let cam
   if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
@@ -235,9 +262,9 @@ async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measure
   // This renderer stays warm between requests, so its frame count already
   // varies and nothing is gained from whole dither periods. The later frames
   // of a clip are drawn once each and take their tiles as the player does.
-  const tiles=first?await settleTiles(present,{period:1}):null
+  const tiles=first?await settleTiles(present,{period:1,prefix:levelPrefix}):null
   for(let i=0;i<count;i++)await present(first&&i===0,observed)
-  if(!first)await serveTiles()
+  if(!first)await serveTiles(levelPrefix)
   let layer=null
   if(interfaceMode==='layer'){
     const bytes=await host.pixels()
