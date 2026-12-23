@@ -17,6 +17,10 @@ use serde_json::{Map, Value, json};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 use winit::window::{CursorGrabMode, Window};
 
+/// The stored settings that need another renderer.
+const QUALITY: &str = "game.renderer.profile";
+const OUTPUT: &str = "game.renderer.output";
+
 pub fn truthy(v: &Value) -> bool {
     !(v.is_null() || *v == false || *v == 0 || *v == "")
 }
@@ -231,7 +235,7 @@ impl Options {
     /// suits the card.
     pub fn quality(&self, store: &Store) -> Quality {
         let known = |p: &String| p == "auto" || PROFILES.contains(&p.as_str());
-        let named = self.profile.clone().or_else(|| store.get("game.renderer.profile")).filter(known);
+        let named = self.profile.clone().or_else(|| store.get(QUALITY)).filter(known);
         Quality { tier: named.or((!self.scripted).then(|| "auto".into())), graphics_memory: self.graphics_memory }
     }
     /// The display output to request: the flag, else SDR for a scripted
@@ -244,13 +248,15 @@ impl Options {
         if self.scripted {
             return "sdr".into();
         }
-        store.get("game.renderer.output").filter(valid).unwrap_or_else(|| "auto".into())
+        store.get(OUTPUT).filter(valid).unwrap_or_else(|| "auto".into())
     }
 }
 
 pub struct Platform {
     /// The window's.
     title: String,
+    /// Settings and their new values that wait for a renderer.
+    chosen: Vec<(&'static str, String)>,
     pub runtime: Runtime,
     window: Arc<Window>,
     pub display: Display,
@@ -435,6 +441,7 @@ impl Platform {
             follows_default: true,
             camera_arm: None,
             title: String::new(),
+            chosen: vec![],
             phase: if loading { "loading" } else { "menu" }.into(),
             previous_mode: "playing".into(),
             replay_until: 0,
@@ -591,15 +598,31 @@ impl Platform {
         self.cut = true;
         self.previous = 0.;
     }
-    /// Change the quality tier now. Like a new display output it needs new
-    /// pipelines and textures, so the renderer reconnects.
-    fn set_quality(&mut self, mode: &str) -> Res<()> {
+    /// Change the quality tier or the display output. Both need another
+    /// renderer, which opens while the window goes on.
+    fn choose(&mut self, setting: &'static str, mode: &str) {
         let before = self.runtime.compact;
-        self.runtime.set_quality(mode)?;
-        self.suit_tier(before);
+        self.chosen.retain(|c| c.0 != setting);
+        self.chosen.push((setting, mode.to_string()));
+        if setting == QUALITY { self.runtime.set_quality(mode) } else { self.runtime.set_output(mode) }
+        self.settle_choice(before);
+    }
+    /// Store what was chosen once a renderer for it works. Otherwise tell why
+    /// it does not.
+    fn settle_choice(&mut self, before: bool) {
+        self.follow_tier(before);
+        let Some(result) = self.runtime.reopened.take() else { return };
+        let chosen = std::mem::take(&mut self.chosen);
+        match result {
+            Ok(()) => chosen.iter().for_each(|(setting, mode)| {
+                let _ = self.store.set(setting, mode);
+            }),
+            Err(reason) => self.note(&reason),
+        }
         self.resized();
         self.cut = true;
-        Ok(())
+        // The time the game stood still is not a slow frame.
+        self.previous = 0.;
     }
     /// Size the frame and its rate for the tier in use, when `before` (whether
     /// it was a compact one) no longer holds.
@@ -750,21 +773,16 @@ impl Platform {
                 let mode = d["mode"].as_str().unwrap_or_default();
                 if !matches!(mode, "auto" | "sdr" | "hdr") {
                     self.note("Expected output auto, sdr or hdr");
-                } else if let Err(e) = self.runtime.set_output(mode) {
-                    self.note(&e);
                 } else {
-                    let _ = self.store.set("game.renderer.output", mode);
-                    self.cut = true;
+                    self.choose(OUTPUT, mode);
                 }
             }
             "quality" => {
                 let mode = d["mode"].as_str().unwrap_or_default();
                 if mode != "auto" && !PROFILES.contains(&mode) {
                     self.note("Expected quality auto, mobile, compact, standard, high or ultra");
-                } else if let Err(e) = self.set_quality(mode) {
-                    self.note(&e);
                 } else {
-                    let _ = self.store.set("game.renderer.profile", mode);
+                    self.choose(QUALITY, mode);
                 }
             }
             // A test control: the pools follow as if the system had lowered
@@ -1481,8 +1499,11 @@ impl Platform {
         #[cfg(not(windows))]
         self.cadence.callback(scan);
         self.output.pump();
-        for op in std::mem::take(&mut self.ops) {
-            self.run(op);
+        // Another level or a saved game needs the renderer that is on its way.
+        if !self.runtime.reopening() {
+            for op in std::mem::take(&mut self.ops) {
+                self.run(op);
+            }
         }
         if self.ready && self.hidden {
             let before = self.runtime.game.tick();
@@ -1490,7 +1511,7 @@ impl Platform {
             if let Err(reason) = self.runtime.load_unseen() {
                 self.recover(reason, before)?;
             }
-            self.follow_tier(compact);
+            self.settle_choice(compact);
         }
         if !self.ready || self.hidden {
             return Ok(false);
@@ -1567,7 +1588,7 @@ impl Platform {
                 return Ok(false);
             }
         };
-        self.follow_tier(compact);
+        self.settle_choice(compact);
         self.show_title();
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.
@@ -1753,11 +1774,11 @@ mod tests {
         // Captures must not depend on the card, unless asked to.
         assert_eq!(pick(None, true), None);
         assert_eq!(pick(Some("auto"), true).as_deref(), Some("auto"));
-        store.set("game.renderer.profile", "high").unwrap();
+        store.set(QUALITY, "high").unwrap();
         assert_eq!(pick(None, false).as_deref(), Some("high"));
         assert_eq!(pick(Some("compact"), false).as_deref(), Some("compact"));
         assert_eq!(pick(Some("auto"), false).as_deref(), Some("auto"));
-        store.set("game.renderer.profile", "nonsense").unwrap();
+        store.set(QUALITY, "nonsense").unwrap();
         assert_eq!(pick(None, false).as_deref(), Some("auto"));
         std::fs::remove_dir_all(&data).unwrap();
     }

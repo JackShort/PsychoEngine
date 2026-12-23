@@ -213,6 +213,13 @@ impl Levels {
         self.evict(events, now);
         self.job = None;
     }
+    /// Another renderer took over. The level on its way asks it for what it
+    /// opens with.
+    pub fn ask_again(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.pipelines = None;
+        }
+    }
     /// Start reading on another thread. The answer is collected by `settle`.
     fn begin(&mut self, mut job: Job, speculative: bool, events: &mut Vec<Event>, now: f64) -> Job {
         self.requests += 1;

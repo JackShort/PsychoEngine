@@ -1717,6 +1717,18 @@ struct Item {
     background: bool,
 }
 
+/// What the player asks of a renderer, and can go back to.
+struct Choice {
+    tier: Option<String>,
+    output: String,
+}
+/// A renderer on its way in place of one that worked.
+struct Reopening {
+    /// What the interface showed.
+    restore: Option<String>,
+    /// Until it was needed.
+    before: Option<Choice>,
+}
 pub struct Runtime {
     pub bundle: Bundle,
     window: Arc<Window>,
@@ -1760,6 +1772,12 @@ pub struct Runtime {
     level_held: bool,
     pub suspended: bool,
     recoveries: u32,
+    /// Set while a renderer opens in place of one that worked.
+    reopening: Option<Reopening>,
+    /// Why there is no renderer, until the next frame reports it.
+    fault: Option<String>,
+    /// How the reopening ended, once, for the shell to take.
+    pub reopened: Option<Res<()>>,
     last_loss: Option<std::time::Instant>,
     // Levels.
     levels: Option<Levels>,
@@ -1916,6 +1934,9 @@ impl Runtime {
             level_held: false,
             suspended: false,
             recoveries: 0,
+            reopening: None,
+            reopened: None,
+            fault: None,
             last_loss: None,
             levels: None,
             cells: None,
@@ -2100,13 +2121,70 @@ impl Runtime {
     /// Create the device and every resident resource. Also used after a
     /// lost device and when the quality profile changes.
     pub fn connect(&mut self) -> Res<()> {
-        let restore = match (&self.interface, &self.view) {
-            (Some(_), Some(view)) => Some(view.interface_snapshot()),
-            _ => None,
-        };
+        let restore = self.interface_state();
+        let chosen = self.reopening.take().is_some();
         self.begin(None)?;
         while !self.complete(restore.clone(), false)? {}
+        if chosen {
+            self.reopened.get_or_insert(Ok(()));
+        }
         Ok(())
+    }
+    /// What the game's interface shows, for the next renderer to go on with.
+    fn interface_state(&self) -> Option<String> {
+        match (&self.interface, &self.view, &self.reopening) {
+            (Some(_), Some(view), _) => Some(view.interface_snapshot()),
+            (_, None, Some(reopening)) => reopening.restore.clone(),
+            _ => None,
+        }
+    }
+    /// Open another renderer in place of this one, for the tier and output now
+    /// asked for. The window answers meanwhile, and the game stands still
+    /// behind the loading picture. Without a renderer for them, the ones from
+    /// `before` come back. `reopened` tells how it ended.
+    fn reopen(&mut self, before: Choice) {
+        let restore = self.interface_state();
+        // Of several changes in a row, only the first left something that worked.
+        let before = self.reopening.take().and_then(|r| r.before).unwrap_or(before);
+        self.reopening = Some(Reopening { restore, before: Some(before) });
+        self.reopened = None;
+        let begun = self.begin(render::BESIDE.then_some(None));
+        let mut step = self.or_as_before(begun);
+        // A script counts frames, so it waits here, as at the start.
+        let wait = self.render_when_occluded || self.planar && !render::BESIDE;
+        while wait && step.is_ok() && self.reopening.is_some() {
+            step = self.wait_opening();
+        }
+        // The next frame hears of it, as of any other loss.
+        self.fault = step.err();
+    }
+    pub fn reopening(&self) -> bool {
+        self.reopening.is_some()
+    }
+    /// The next step of an opening, without drawing.
+    fn wait_opening(&mut self) -> Res<()> {
+        self.load_unseen()?;
+        if self.planar && self.view.is_none() && self.connecting.is_none() {
+            let made = self.complete(None, false).map(drop);
+            return self.or_as_before(made);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        Ok(())
+    }
+    /// After a failure, go back to the last tier and output that worked.
+    fn or_as_before<T: Default>(&mut self, result: Res<T>) -> Res<T> {
+        let Err(reason) = result else { return result };
+        // A lost device has a way of its own, which keeps the choice.
+        if reason.contains("device_lost") || reason.contains("Device was lost") {
+            return Err(reason);
+        }
+        let Some(before) = self.reopening.as_mut().and_then(|r| r.before.take()) else {
+            return Err(reason);
+        };
+        (self.quality.tier, self.output) = (before.tier, before.output);
+        self.reopened = Some(Err(reason));
+        self.begin(render::BESIDE.then_some(None))?;
+        Ok(T::default())
     }
     /// Create the device and leave the pipelines compiling. With `beside` the
     /// device opens on another thread too, while the screen in it goes on.
@@ -2132,8 +2210,9 @@ impl Runtime {
         }
         let resolve = Some([s.resolve_width, s.resolve_height]);
         let options = Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string());
-        // Only a game with a startup gate knows the loading phase.
-        let loading = match (self.interface.clone(), &self.startup) {
+        // Only a game with a startup gate knows the loading phase, and only at
+        // its start.
+        let loading = match (self.interface.clone(), self.startup.as_ref().filter(|_| self.reopening.is_none())) {
             (Some(interface), Some(_)) => render::Loading::Interface(interface),
             (interface, _) => render::Loading::Picture(self.brand.clone(), interface),
         };
@@ -2207,6 +2286,7 @@ impl Runtime {
     }
     /// Load what the renderer needs besides its pipelines, and draw with it.
     fn install(&mut self, mut next: View, restore: Option<String>) -> Res<()> {
+        let restore = restore.or_else(|| self.interface_state());
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
             // The one that drew the loading screen carries on.
@@ -2229,9 +2309,15 @@ impl Runtime {
         }
         self.queue_materials(resident);
         self.view = Some(next);
+        if let Some(levels) = &mut self.levels {
+            levels.ask_again();
+        }
         self.held.insert(0);
         self.must_refresh = true;
         self.launch.end("scene", render::timestamp());
+        if self.reopening.take().is_some() {
+            self.reopened.get_or_insert(Ok(()));
+        }
         Ok(())
     }
     /// Whether the device still opens or the pipelines still compile, so that
@@ -2267,6 +2353,10 @@ impl Runtime {
         if self.suspended {
             return Ok(());
         }
+        let loaded = self.advance_unseen();
+        self.or_as_before(loaded)
+    }
+    fn advance_unseen(&mut self) -> Res<()> {
         if let Some(connecting) = &mut self.connecting {
             each!(connecting, c => { c.slow(); });
             if each!(connecting, c => c.ready()) {
@@ -2292,6 +2382,10 @@ impl Runtime {
     /// while the pipelines compile. Then create the renderer. Returns whether
     /// there is one.
     fn open_frame(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
+        let opened = self.advance_opening(size, interface);
+        self.or_as_before(opened)
+    }
+    fn advance_opening(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
         self.resize(size);
         if let Some(connecting) = &mut self.connecting {
             if !each!(connecting, c => c.ready()) {
@@ -2303,7 +2397,10 @@ impl Runtime {
             }
         }
         let Some(opening) = &mut self.opening else {
-            return Ok(self.view.is_some());
+            return match self.fault.take() {
+                Some(reason) if self.view.is_none() => Err(reason),
+                _ => Ok(self.view.is_some()),
+            };
         };
         if opening.ready() {
             return self.complete(None, render::BESIDE);
@@ -2324,32 +2421,29 @@ impl Runtime {
         }
     }
     /// Present in another output mode: a new surface configuration and
-    /// pipelines, so it reconnects as a profile change does.
-    pub fn set_output(&mut self, output: &str) -> Res<()> {
+    /// pipelines, so it needs a new renderer as a quality tier does.
+    pub fn set_output(&mut self, output: &str) {
         if output == self.output {
-            return Ok(());
+            return self.unchanged();
         }
+        let before = Choice { tier: self.quality.tier.clone(), output: self.output.clone() };
         self.output = output.to_string();
-        self.suspended = true;
-        self.connect()?;
-        self.suspended = false;
-        Ok(())
+        self.reopen(before)
     }
-    /// Another quality tier, with a new renderer. A tier that fails to open
-    /// gives way to the last one that worked.
-    pub fn set_quality(&mut self, tier: &str) -> Res<()> {
+    /// Another quality tier, with a new renderer.
+    pub fn set_quality(&mut self, tier: &str) {
         if self.quality.tier.as_deref() == Some(tier) {
-            return Ok(());
+            return self.unchanged();
         }
-        let before = self.quality.tier.replace(tier.to_string());
-        self.suspended = true;
-        let result = self.connect();
-        if result.is_err() {
-            self.quality.tier = before;
-            self.connect()?;
+        let before = Choice { tier: self.quality.tier.clone(), output: self.output.clone() };
+        self.quality.tier = Some(tier.to_string());
+        self.reopen(before)
+    }
+    /// The choice in use needs no other renderer.
+    fn unchanged(&mut self) {
+        if self.reopening.is_none() {
+            self.reopened = Some(Ok(()));
         }
-        self.suspended = false;
-        result
     }
     pub fn pretend_memory(&mut self, mib: Option<u32>) {
         self.quality.graphics_memory = mib;
@@ -3313,10 +3407,7 @@ impl Runtime {
             tick: self.game.tick(),
             record: self.game.save(),
             hud: parse(&self.game.hud()),
-            interface: match (&self.interface, &self.view) {
-                (Some(_), Some(view)) => Some(view.interface_snapshot()),
-                _ => None,
-            },
+            interface: self.interface_state(),
         }
     }
     fn resolve_controls(&mut self, proposal: Map<String, Value>, init: bool) -> Res<Value> {
@@ -3416,7 +3507,7 @@ impl Runtime {
     // and automatic reverse rollback on failure.
 
     pub fn swap_ui(&mut self, pack: Vec<u8>) -> Res<Value> {
-        if self.suspended {
+        if self.suspended || self.reopening() {
             return Err("Renderer is suspended".into());
         }
         let Some(view) = &mut self.view else {
@@ -3474,7 +3565,7 @@ impl Runtime {
         target: Bundle,
         expected_tick: Option<u32>,
     ) -> Res<Value> {
-        if self.suspended {
+        if self.suspended || self.reopening() {
             return Err("Renderer is suspended".into());
         }
         let tick = self.game.tick();
@@ -3532,7 +3623,7 @@ impl Runtime {
         expected_tick: Option<u32>,
         keep_collider: bool,
     ) -> Res<Value> {
-        if self.suspended {
+        if self.suspended || self.reopening() {
             return Err("Renderer is suspended".into());
         }
         let tick = self.game.tick();
@@ -3603,7 +3694,7 @@ impl Runtime {
         pose_mode: &str,
         expected_tick: Option<u32>,
     ) -> Res<Value> {
-        if self.suspended {
+        if self.suspended || self.reopening() {
             return Err("Renderer is suspended".into());
         }
         let tick = self.game.tick();

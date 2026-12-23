@@ -199,8 +199,6 @@ What a solution needs, read from the code and not tried:
 2. A double-click start with no backend left: whether the message box appears. It does for a game without its content, and a scripted start stops within 30 s with every reason.
 3. The words in the window title while the device opens or the shaders compile for longer than 60 s.
 
-A change of quality tier or display output opens the device and compiles the shaders on the window's own thread. The window is silent until that is done.
-
 **Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
 
 **Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
