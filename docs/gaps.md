@@ -12,9 +12,9 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Suggested order
 
-1. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-2. The [smaller character items](#smaller-character-items).
-3. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+1. The [smaller character items](#smaller-character-items).
+2. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+3. [Shadow specks and trails](#shadow-specks-and-trails-behind-moving-things) once somebody can compare them in Dreadnaught or Meridian. The drawn scenes show little more.
 
 ## Rendering
 
@@ -27,7 +27,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Buckle and strap.** On the desktop at low frame rates they leave a faint second copy while the pack swings open, at full and automatic scale. No drawn scene shows this: a thin moving straw leaves at most 3 of 255, at 50% as well, where a fast one also loses a third of its strength. It needs a look in Dreadnaught.
 - **Grilles at native scale.** The filter now learns at every scale which details last, and a rule for dark ground is gone. The drawn grilles flash less than before. Compare the real ones in Meridian, which only the Mac has. *Small.*
 - **Finest shiny bars.** Metal bars half a pixel wide still flash a little: about 1,400 of 23,040 pixels in the drawn scene at full scale, 45 at 88%, 300 at 66% and 600 at 50%. Bars 0.8 pixels wide do so on about 900 at full scale. *Medium, optional.*
-- **ER-89, dark bar.** After a dark bar moves in front of wood in grazing light, up to 2.8 of 255 per 8×8 tile remains for a few frames, and nothing with anti-aliasing off. A drawn scene of the same kind keeps 1.2 of 255 at 66% and 0.7 at full scale after 2 frames, and a third of that after 31. Uncovered ground starts from a single sample that then counts for 95% of every later frame, so its grain takes long to settle. Averaging the first frames, as after a cut, needs a count per pixel. Rendered films show clearer trails than the live player. Find out why.
+- **ER-89, dark bar.** Uncovered ground now averages its first samples, and the same after a change of light. A drawn bar in front of wood leaves about half as much as before: 1.2 of 255 per 8×8 tile after 9 frames at full scale, 1.7 at 66% and 1.8 at 50%. Look at the original pose again, where up to 2.8 remained for a few frames.
+- **Trails in rendered films.** They cannot come from this filter, as films never run it. A film adds up `temporal` pictures over the time the shutter is open, half a frame at 180°. So a fast object leaves a blur, or separate copies if there are few pictures. Nobody has compared a film with the player at the same shutter time and with more pictures yet. *Small.*
 - **Outlines behind a bright moving lamp.** Edges it has just left, such as grass and boxes, stay lit for a moment. Seen with a flashlight on ordinary ground, without streaming. Not traced, but it looks like the same history.
 - **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 66% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` has still lines, a ball, a walking figure's shadow and a thin straw.
 
@@ -111,8 +112,6 @@ What a solution needs, read from the code and not tried:
 - **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Plugins don't hear of a moving frame.** *Owner: Claude (Mac), in progress.* Places that a plugin keeps itself, such as a fluid region or the destination of a crowd, hold the old numbers after a `level.rebased` event and then lie elsewhere in the world. What it reads from an actor every tick is right. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
-- **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
-- **`native_pages.py`** *Owner: Claude (gaps-work), in progress.* fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
 
 ## Captures and films
@@ -154,7 +153,7 @@ What a solution needs, read from the code and not tried:
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **Frame shifts of a streamed world.** Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
+- **Frame shifts of a streamed world.** *Owner: Claude (gaps-work), in progress.* Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
 
 ## Startup and long frames
 
@@ -163,10 +162,6 @@ What a solution needs, read from the code and not tried:
 - **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
 - **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
-
-## Custom builds
-
-- **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** *Owner: Claude (gaps-work). Finished, lands on `main` after its last tests on 23 December 2026.* With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
 
 ## Tests
 
