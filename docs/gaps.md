@@ -124,7 +124,7 @@ What a solution needs, read from the code and not tried:
 
 ### Captures of streamed worlds miss parts of the ground
 
-*Small to medium.*
+*Owner: Claude (Mac), in progress.* *Small to medium.*
 
 - With `backend: "browser"`, `render.capture` draws no streamed ground, grass or distant boxes, because the worker never asks for cell packages. The models in cells are there.
 - The first native capture of a streamed view can miss distant ground, because the worker stops waiting after 16 frames (`preview_worker/session.rs`). The second one is complete.
@@ -134,7 +134,7 @@ What a solution needs, read from the code and not tried:
 
 - **The two workers without the interface.** Compare the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first. *Check only.*
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
-- **A closed preview can leave its worker running on a Mac.** The engine sends `close` with `detach` and hangs up. If the client has left before the worker looks, macOS refuses to set the read timeout (`EINVAL`). `read_request_line` in `preview_worker/ipc.rs` then gives up without reading the request, and the worker stays until it has been idle for 180 s. What the client wrote can still be read, so that error shouldn't end the connection. Until then `a_detached_close_is_heard_after_its_client_has_left` and `clients_that_leave_at_once_do_not_block_the_next_one` fail on a Mac, every time. *Small.*
+- **A closed preview can leave its worker running on a Mac.** *Owner: Claude (Mac), in progress.* The engine sends `close` with `detach` and hangs up. If the client has left before the worker looks, macOS refuses to set the read timeout (`EINVAL`). `read_request_line` in `preview_worker/ipc.rs` then gives up without reading the request, and the worker stays until it has been idle for 180 s. What the client wrote can still be read, so that error shouldn't end the connection. Until then `a_detached_close_is_heard_after_its_client_has_left` and `clients_that_leave_at_once_do_not_block_the_next_one` fail on a Mac, every time. *Small.*
 
 ### Cloth differs between live play and films
 
