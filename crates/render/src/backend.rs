@@ -5,7 +5,8 @@
 //! player opens again on the backends that are left, and stops with every
 //! reason once none is. `WGPU_BACKEND` names the backends to start with. A
 //! backend that failed is not tried again while the program runs, so a later
-//! reconnect goes straight to the one that works.
+//! reconnect goes straight to the one that works. The same holds for a backend
+//! that fails while the game runs.
 //!
 //! `PSYCHOENGINE_BACKEND_FAIL`, a list like `WGPU_BACKEND`, breaks a shader on
 //! those backends on purpose, for tests.
@@ -157,9 +158,15 @@ fn attempts_with_fallback<T>(
 }
 
 fn record(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, used: Backends, software: bool, reason: String) {
-    let label = if software { format!("{} (software)", name(used)) } else { name(used) };
-    eprintln!("{label} could not start: {reason}");
+    note(first, all, failed, used, software, reason, "could not start");
+}
+fn note(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, String)>>, used: Backends, software: bool, reason: String, what: &str) {
     let mut failed = failed.lock().unwrap();
+    if failed.iter().any(|(b, _)| *b == used) {
+        return;
+    }
+    let label = if software { format!("{} (software)", name(used)) } else { name(used) };
+    eprintln!("{label} {what}: {reason}");
     failed.push((used, reason));
     let rest = next(first, all, failed.iter().fold(Backends::empty(), |sum, (b, _)| sum | *b));
     if !rest.is_empty() {
@@ -200,6 +207,18 @@ fn finished<T>(first: Backends, all: Backends, failed: &Mutex<Vec<(Backends, Str
         }
         other => other.map(Some),
     }
+}
+
+/// What a renderer's error begins with once `gave_out` has written its backend
+/// off. The host then opens a renderer again.
+pub const GAVE_OUT: &str = "backend_failed: ";
+/// Write a backend off that failed after its renderer had opened, such as over
+/// a pipeline that only a later frame needs. Returns the renderer's error.
+pub fn gave_out(backend: Backend, software: bool, reason: String) -> String {
+    let (first, all) = allowed();
+    let text = format!("{GAVE_OUT}{reason}");
+    note(first, all, if software { &FAILED_SOFTWARE } else { &FAILED }, backend.into(), software, reason, "could not go on");
+    text
 }
 
 /// The backends that failed before this one, for the renderer's report.

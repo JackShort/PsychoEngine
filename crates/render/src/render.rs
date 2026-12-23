@@ -1249,6 +1249,8 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          if info.backend==w::Backend::Dx12{device_info["shaderCompiler"]=json!(if crate::backend::unfit(info.backend).is_none(){"DXC"}else{"FXC"});}
       }
       let clock=crate::timing::Timer::new(&device,&queue);
+      #[cfg(not(target_arch="wasm32"))]
+      let backend=info.backend;
       let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
          let text=e.to_string();
@@ -1256,6 +1258,9 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          web_sys::console::error_1(&text.clone().into());
          #[cfg(not(target_arch="wasm32"))]
          eprintln!("{text}");
+         // The driver could not do what wgpu had accepted.
+         #[cfg(not(target_arch="wasm32"))]
+         let text=if matches!(e,w::Error::Internal{..}){crate::backend::gave_out(backend,software_fallback,text)}else{text};
          *errors.lock().unwrap()=Some(text);
       }));
       let loss=fault.clone();
@@ -2013,6 +2018,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       f.atmosphere(env,&weather_state,None);
       let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size);
       let clouds_changed=if cloud_spec.active{
+          #[cfg(not(target_arch="wasm32"))]
+          self.admit_clouds()?;
           self.steady.clouds.ensure_active(&self.device,&self.queue,&self.program.clouds,&self.steady.uniform,&mut self.steady.dome,&self.program.tile,cloud_spec.seed,cloud_spec.sky_coupled)
       }else{
           self.steady.clouds.sync_sky_coupling(false)
@@ -2110,7 +2117,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // admitting static depth. All views use the same visible model list.
       if !matches!(f.settings[2],4|12){
           let drawn=r.world.visuals.as_ref().map_or(Kinds::default(),|m|m.kinds(vis_active));
-          self.admit_kinds(drawn);
+          self.admit_kinds(drawn)?;
       }
       if vis_active{
           self.targets.ensure_visbuffer(&self.device,&self.program,&self.steady);

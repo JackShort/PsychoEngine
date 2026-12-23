@@ -59,6 +59,10 @@ fn vulkan_takes_over_when_direct3d_12_has_no_shader_compiler() {
     run("vulkan without a compiler", false, &[("WGPU_BACKEND", "dx12")]);
 }
 #[test]
+fn a_pipeline_that_fails_while_the_game_runs_brings_the_other_backend() {
+    run("late", true, &[]);
+}
+#[test]
 fn a_device_lost_while_shaders_compile_and_failed_contents_give_way() {
     run("in turn", true, &[]);
 }
@@ -84,6 +88,7 @@ fn the_case() {
         Ok("vulkan after Dx12") => plays("Vulkan", "Direct3D 12", "broken on purpose"),
         Ok("vulkan without a compiler") => plays("Vulkan", "Direct3D 12", "dxcompiler.dll is not beside the player"),
         Ok("in turn") => in_turn(),
+        Ok("late") => late(),
         Ok("window on Vulkan") => opens_in_a_window(&["Vulkan"], true),
         Ok("window on Dx12") => opens_in_a_window(&["Dx12"], true),
         Ok("window, Dx12 after Vulkan") => opens_in_a_window(&["Vulkan", "Dx12"], true),
@@ -105,12 +110,9 @@ fn begin((game, manifest, base): &(Game, String, Vec<u8>)) -> Opening {
     Renderer::begin_headless(game, manifest, false, 128, 96, 1., false, None, Some(r#"{"tier":"auto"}"#.into()), None, level).unwrap()
 }
 
-/// Open as the desktop player does, with a frame of the loading screen now and
-/// then. The game must end on `backend`, after `failed` did for `reason`.
-fn plays(backend: &str, failed: &str, reason: &str) {
-    let scene = test_scene();
-    let mut renderer = loop {
-        let mut opening = begin(&scene);
+fn opened(scene: &(Game, String, Vec<u8>)) -> Renderer {
+    loop {
+        let mut opening = begin(scene);
         let mut frames = 0;
         while !opening.ready() {
             frames += opening.draw(&scene.0, None).unwrap() as u32;
@@ -120,7 +122,35 @@ fn plays(backend: &str, failed: &str, reason: &str) {
         if let Some(renderer) = opening.finish(&scene.0).unwrap() {
             break renderer;
         }
-    };
+    }
+}
+
+/// A frame needs a pipeline that the game opened without, and the backend
+/// cannot create it. The next one plays on. Once none is left, the message
+/// has every reason.
+fn late() {
+    let scene = test_scene();
+    for backend in ["Vulkan", "Dx12"] {
+        let mut renderer = opened(&scene);
+        let device = serde_json::from_str::<Value>(&renderer.report()).unwrap()["device"].take();
+        assert_eq!(device["backend"], backend, "{device}");
+        assert!(renderer.draw(&scene.0, VIEW).unwrap());
+        // A program without the entry points the pipelines name.
+        renderer.program.surface.lighting = crate::pipeline_batch::module(&renderer.device, "empty", "const NOTHING=0u;".into());
+        renderer.program.surface.kinds = Default::default();
+        let reason = renderer.draw(&scene.0, VIEW).unwrap_err();
+        assert!(reason.starts_with(crate::GAVE_OUT) && !reason.contains("device_lost"), "{reason}");
+    }
+    let failed = crate::backend::failures();
+    let names: Vec<_> = failed.as_array().unwrap().iter().map(|f| f["backend"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Vulkan", "Direct3D 12"], "{failed}");
+}
+
+/// Open as the desktop player does, with a frame of the loading screen now and
+/// then. The game must end on `backend`, after `failed` did for `reason`.
+fn plays(backend: &str, failed: &str, reason: &str) {
+    let scene = test_scene();
+    let mut renderer = opened(&scene);
     let device = serde_json::from_str::<Value>(&renderer.report()).unwrap()["device"].take();
     assert_eq!(device["backend"], backend);
     assert_eq!(device["failedBackends"].as_array().unwrap().len(), 1, "{device}");

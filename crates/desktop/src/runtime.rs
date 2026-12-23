@@ -2326,8 +2326,16 @@ impl Runtime {
     }
     /// Make a new device after a loss, as on the page. A third loss within
     /// a minute of the one before is fatal. Losses further apart, such as
-    /// one for each time a laptop sleeps, never add up.
-    pub fn recover(&mut self, reason: &str) -> bool {
+    /// one for each time a laptop sleeps, never add up. A graphics backend that
+    /// failed is not tried again, so the next one follows, or every reason once
+    /// none is left.
+    pub fn recover(&mut self, reason: String) -> Res<()> {
+        self.suspended = true;
+        if reason.contains(render::GAVE_OUT) {
+            self.connect()?;
+            self.suspended = false;
+            return Ok(());
+        }
         let settled = self.last_loss.is_none_or(|at| at.elapsed().as_secs() >= 60);
         if settled {
             self.recoveries = 0;
@@ -2335,19 +2343,13 @@ impl Runtime {
         if !(reason.contains("device_lost") || reason.contains("Device was lost"))
             || self.recoveries >= 2
         {
-            self.suspended = true;
-            return false;
+            return Err(reason);
         }
         self.recoveries += 1;
         self.last_loss = Some(std::time::Instant::now());
-        self.suspended = true;
-        match self.connect() {
-            Ok(()) => {
-                self.suspended = false;
-                true
-            }
-            Err(_) => false,
-        }
+        self.connect().map_err(|_| reason)?;
+        self.suspended = false;
+        Ok(())
     }
     /// Slot, flags, detail edge and early mark of each material.
     fn layers(&self) -> Vec<(u32, u32, u32, bool)> {

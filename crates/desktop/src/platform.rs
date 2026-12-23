@@ -1585,8 +1585,12 @@ impl Platform {
             self.input.menu.clear();
         }
         self.reset_input();
-        if !self.runtime.recover(&reason) {
-            return Err(reason);
+        let compact = self.runtime.compact;
+        self.runtime.recover(reason)?;
+        // Another backend can come with another graphics card.
+        if self.runtime.compact != compact {
+            self.suit_tier(compact);
+            self.measure();
         }
         sample(&mut self.recoveries, json!({"event":"recovered","tick":tick,"frame":self.sequence}), 8);
         self.reset_presentation(Some(0));

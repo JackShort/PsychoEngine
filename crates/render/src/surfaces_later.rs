@@ -87,12 +87,12 @@ impl Renderer{
         self.invalidate_live_inspector();
     }
     /// Create the kinds this frame draws with and the game opened without.
-    pub(super) fn admit_kinds(&mut self,drawn:Kinds){
+    pub(super) fn admit_kinds(&mut self,drawn:Kinds)->JsResult<()>{
         let missing=|p:&Programs|{
             let held=if p.visuals.is_none(){p.held().union(Kinds::MODELS)}else{p.held()};
             drawn.without(held)
         };
-        if missing(&self.program).is_empty(){return}
+        if missing(&self.program).is_empty(){return Ok(())}
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=self.later.take_if(|l|l.module==self.program.lighting){
             // Wait for the thread to finish them, if it can.
@@ -103,13 +103,36 @@ impl Renderer{
         let (d,p)=(&self.device,&self.program);
         let build=||Kind::ALL.map(|kind|wanted.has(kind).then(||kind_pipeline(d,&p.lighting,kind,p.signals.formats(),p.forward)));
         #[cfg(not(target_arch="wasm32"))]
-        let made=crate::pipeline_batch::together(d,build);
+        let made=self.compile_now(d,build)?;
         #[cfg(target_arch="wasm32")]
         let made=build();
         for (kind,made) in Kind::ALL.into_iter().zip(made){
             if let Some(made)=made{self.store(kind,Made::Surface(made));}
         }
         self.rebind_kinds();
+        Ok(())
+    }
+    /// The same for clouds, which a change of weather can bring.
+    #[cfg(not(target_arch="wasm32"))]
+    pub(super) fn admit_clouds(&mut self)->JsResult<()>{
+        if self.program.clouds.ready(){return Ok(())}
+        let made=self.compile_now(&self.device,||CloudPipelines::new(&self.device))?;
+        self.program.clouds.set(made);
+        Ok(())
+    }
+    /// Compile what the frame cannot go on without. A backend that cannot is
+    /// not opened again, and the host opens the next one: see backend.rs.
+    #[cfg(not(target_arch="wasm32"))]
+    fn compile_now<T>(&self,d:&Device,build:impl Fn()->T)->JsResult<T>{
+        let reason=match crate::ray_query::caught(d,||crate::pipeline_batch::try_together(d,&Default::default(),build)){
+            (Ok(made),None)=>return Ok(made),
+            (_,Some(reason))|(Err(reason),_)=>reason,
+        };
+        // A device that is gone fails here too, and its backend is not to blame.
+        let _=d.poll(w::PollType::Poll);
+        if let Some(lost)=self.fault.lock().unwrap().as_ref().filter(|r|r.contains("device_lost")){return Err(err(lost))}
+        let software=self.device_info["softwareFallback"]==true;
+        Err(err(crate::backend::gave_out(d.adapter_info().backend,software,reason)))
     }
     /// Take what the thread has finished, and start it once the game runs.
     #[cfg(not(target_arch="wasm32"))]

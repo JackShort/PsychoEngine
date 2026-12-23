@@ -137,7 +137,7 @@ fn prepare(view: Option<&mut View>, game: &Game, bundle: &LevelBundle) -> Res<Pr
     )
 }
 fn lost(reason: &str) -> bool {
-    reason.contains("device_lost") || reason.contains("Device was lost")
+    reason.contains("device_lost") || reason.contains("Device was lost") || reason.contains(render::GAVE_OUT)
 }
 
 impl Levels {
