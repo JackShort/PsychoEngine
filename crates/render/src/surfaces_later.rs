@@ -25,7 +25,8 @@ pub(super) fn lit_ground(project:&world::Project,run:&world::Run)->bool{
 /// What this game could draw with after its first frame. A game with levels
 /// brings models this world does not have.
 pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
-    if switching{return Kinds::ALL}
+    // Few levels have cloth, so its pipelines wait for one: see `expect`.
+    if switching{return Kinds::ALL.without(Kinds::one(Kind::Cloth))}
     let mut kinds=Kinds::default();
     // Any model can fade.
     kinds.add(Kind::Blend,true);
@@ -39,10 +40,11 @@ pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
 /// The kind to compile next: one that a level waits for, if there is one.
 fn next(left:Kinds,first:Kinds)->Option<Kind>{left.shared(first).iter().next().or(left.iter().next())}
 
-enum Made{Surface(RenderPipeline),Clouds(CloudPipelines),LitGround(far_field::Pipelines)}
+enum Made{Surface(RenderPipeline),Clouds(CloudPipelines),LitGround(far_field::Pipelines),Cloth(Option<Arc<dyn crate::gpu_sim::SimPrograms>>)}
 fn make(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&'static [TextureFormat],forward:ForwardFeatures)->Made{
     if kind==Kind::LitGround{return Made::LitGround(far_field::Pipelines::new(d,formats,true))}
     if kind==Kind::Clouds{return Made::Clouds(CloudPipelines::new(d))}
+    if kind==Kind::Cloth{return Made::Cloth(crate::gpu_sim::PresentationSim::compile(d))}
     Made::Surface(kind_pipeline(d,module,kind,formats,forward))
 }
 
@@ -53,7 +55,7 @@ pub(super) struct Later{
     ready:std::sync::mpsc::Receiver<(Kind,Made)>,
     stop:Arc<std::sync::atomic::AtomicBool>,
     /// The kinds that the next level opens with.
-    first:Arc<std::sync::atomic::AtomicU8>,
+    first:Arc<std::sync::atomic::AtomicU16>,
     /// What it was asked for, with the kinds of the threads before it.
     asked:Kinds,
     thread:Option<std::thread::JoinHandle<()>>,
@@ -63,7 +65,7 @@ impl Later{
     fn start(d:&Device,p:&Programs,kinds:Kinds,first:Kinds)->Option<Self>{
         let (send,ready)=std::sync::mpsc::channel();
         let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let first=Arc::new(std::sync::atomic::AtomicU8::new(first.bits()));
+        let first=Arc::new(std::sync::atomic::AtomicU16::new(first.bits()));
         let (d,module,forward,formats,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals.formats(),stop.clone(),first.clone());
         // Shader translation recurses deeply in unoptimized builds.
         let thread=std::thread::Builder::new().name("later pipelines".into()).stack_size(16<<20).spawn(move||{
@@ -315,12 +317,17 @@ impl Renderer{
     fn kinds_first(&self)->bool{
         !self.ahead.without(self.known()).firm().any()&&self.compiling(u32::from(self.first.bits()))
     }
+    /// The pipelines of cloth and hair, from an earlier level or this one.
+    pub(super) fn sim_programs(&self)->Option<Arc<dyn crate::gpu_sim::SimPrograms>>{
+        self.program.sims.clone().or_else(||self.steady.world.visuals.as_ref()?.sim_programs())
+    }
     /// Kinds this game may need and has not compiled.
     fn missing(&self)->Kinds{
         let p=&self.program;
         let mut held=p.held();
         held.add(Kind::Clouds,p.clouds.ready());
         held.add(Kind::LitGround,!self.cells.lamps()||p.lit_ground.as_ref().is_some_and(|g|g.fit(p.signals.formats())));
+        held.add(Kind::Cloth,self.sim_programs().is_some());
         held.add(Kind::ViewmodelBlend,!self.switching&&!self.steady.world.visuals.as_ref().is_some_and(|v|v.has_any_viewmodel()));
         if p.visuals.is_none(){held=held.union(Kinds::MODELS)}
         self.possible.without(held)
@@ -330,6 +337,7 @@ impl Renderer{
             Made::Surface(pipeline)=>self.program.surface.kinds[kind as usize]=Some(pipeline),
             Made::Clouds(clouds)=>self.program.clouds.set(clouds),
             Made::LitGround(ground)=>self.program.lit_ground=Some(ground),
+            Made::Cloth(sims)=>self.program.sims=sims,
         }
     }
     pub(super) fn rebind_kinds(&mut self){
@@ -355,8 +363,10 @@ impl Renderer{
         let mut kinds=crate::surfaces::opening(manifest,project);
         kinds.add(Kind::Clouds,cloudy(project,false));
         kinds.add(Kind::LitGround,lamps);
-        self.first=kinds.shared(self.missing());
         self.ahead=Needs::of(manifest,project,self.compact);
+        kinds.add(Kind::Cloth,self.ahead.sim);
+        self.possible.add(Kind::Cloth,self.ahead.sim);
+        self.first=kinds.shared(self.missing());
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=&self.later{later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);}
         let group=if self.ahead.without(self.known()).firm().any(){1<<GROUP}else{0};
@@ -372,7 +382,7 @@ impl Renderer{
     pub fn compiling(&self,what:u32)->bool{
         if !self.live(){return false}
         if what>>GROUP&1!=0&&self.ahead.without(self.known()).firm().any(){return true}
-        if self.missing().shared(Kinds::from_bits(what as u8)).is_empty(){return false}
+        if self.missing().shared(Kinds::from_bits(what as u16)).is_empty(){return false}
         // One that failed is left to the frame that needs it. A thread for
         // another module is followed by one for this.
         #[cfg(not(target_arch="wasm32"))]

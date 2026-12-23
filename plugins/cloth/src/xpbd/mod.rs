@@ -9,7 +9,7 @@ use cloth_wrap::When;
 use ::render::gpu;
 pub use ::render::gpu_sim::{
     FilmMotion, Held, HeldSimHandle, MAX_SIM_DT, PartDiscovery, PieceStreamDesc,
-    PresentationSimHandle, PresentationSimHost, SimPieceKey,
+    PresentationSimHandle, PresentationSimHost, SimPieceKey, SimPrograms,
 };
 use art::cloth::{
     ClothCollider, ClothParams, ClothTopology, ConstraintBatch, DihedralBendConstraint,
@@ -1100,6 +1100,31 @@ pub struct GpuXpbdRunner {
     finalize: w::ComputePipeline,
     sync_pose: w::ComputePipeline,
     emit_hair: w::ComputePipeline,
+    wrapper: cloth_wrap::Pipelines,
+}
+
+/// The renderer keeps them from one level to the next.
+struct Programs(Arc<GpuXpbdRunner>);
+
+impl SimPrograms for Programs {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// One of a group that several threads may compile.
+fn pipeline(d: &Device, module: &w::ShaderModule, entry: &'static str, layout: &w::PipelineLayout) -> w::ComputePipeline {
+    let layout = layout.clone();
+    gpu::compute(d, module, entry.into(), move |d, module| {
+        d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    })
 }
 
 pub struct GpuXpbdBuffers {
@@ -1253,10 +1278,7 @@ fn dispatch_live(pass: &mut w::ComputePass, pipe: &w::ComputePipeline, bg0: &w::
 
 impl GpuXpbdRunner {
     pub fn new(d: &Device) -> Self {
-        let module = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("sim_xpbd compute"),
-            source: w::ShaderSource::Wgsl(XPBD_WGSL.into()),
-        });
+        let module = gpu::module(d, "sim_xpbd compute", XPBD_WGSL.into());
         let storage = |binding: u32, read_only: bool| w::BindGroupLayoutEntry {
             binding,
             visibility: w::ShaderStages::COMPUTE,
@@ -1326,16 +1348,7 @@ impl GpuXpbdRunner {
             bind_group_layouts: &[Some(&layout), Some(&live_layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str, pipeline_layout: &w::PipelineLayout| {
-            d.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
+        let make = |entry, layout: &w::PipelineLayout| pipeline(d, &module, entry, layout);
         let uniform_align = d.limits().min_uniform_buffer_offset_alignment.max(256);
         Self {
             layout,
@@ -1352,6 +1365,7 @@ impl GpuXpbdRunner {
             finalize: make("xpbd_collide_and_finalize", &pl),
             sync_pose: make("xpbd_sync_pose", &live_pl),
             emit_hair: make("xpbd_emit_hair_deltas", &live_pl),
+            wrapper: cloth_wrap::Pipelines::new(d),
         }
     }
 
@@ -3006,14 +3020,13 @@ pub struct PresentationSim {
     grooms: Vec<GroomEntry>,
     pending_detail_grooms: Vec<PendingDetailGroom>,
     lookup: BTreeMap<SimPieceKey, EntryRef>,
-    runner: Option<GpuXpbdRunner>,
+    runner: Option<Arc<GpuXpbdRunner>>,
     crews: Vec<Crew>,
     /// Places kept for fine cloth meshes that have not arrived.
     reserved_fine: Vec<cloth_wrap::Reserved>,
     /// Fine cloth meshes without room, which stay at rest.
     stiff_fine: usize,
     fitting: Vec<FineFitting>,
-    wrapper: Option<cloth_wrap::Pipelines>,
     epoch: u32,
     active_draws: usize,
     delta_bank_bytes: usize,
@@ -3414,13 +3427,27 @@ impl PresentationSim {
         self.reserve_banks(rows_capacity)
     }
 
+    /// Use the pipelines of another level, or of the renderer.
+    fn share_programs(&mut self, programs: &dyn SimPrograms) {
+        if let Some(Programs(runner)) = programs.as_any().downcast_ref() {
+            self.runner.get_or_insert_with(|| runner.clone());
+        }
+    }
+
     /// Lazily compile `GpuXpbdRunner` and upload GPU buffers for all active entries.
     /// Does nothing (0 bytes, 0 pipelines) when no entries exist.
     pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {
         if self.cloth.is_empty() && self.grooms.is_empty() {
             return;
         }
-        let runner = self.runner.get_or_insert_with(|| GpuXpbdRunner::new(d));
+        let runner = self.runner.get_or_insert_with(|| {
+            // Somebody waits for these, so every core helps.
+            #[cfg(not(target_arch = "wasm32"))]
+            let made = ::render::pipeline_batch::together(d, || GpuXpbdRunner::new(d));
+            #[cfg(target_arch = "wasm32")]
+            let made = GpuXpbdRunner::new(d);
+            Arc::new(made)
+        });
         let (small, large): (Vec<_>, Vec<_>) = (self.cloth.iter_mut())
             .filter(|e| e.gpu.is_none())
             .partition(|e| e.sim.triangles.len() <= SMALL_CLOTH_TRIANGLES);
@@ -3438,10 +3465,9 @@ impl PresentationSim {
             }
         }
         for entry in &mut self.cloth {
-            let wrapper = self.wrapper.get_or_insert_with(|| cloth_wrap::Pipelines::new(d));
             if let Some(att) = &entry.gpu {
                 for surface in std::iter::once(&mut entry.coarse).chain(&mut entry.fine) {
-                    self.gpu_buffer_bytes += surface.attach(wrapper, d, att.bufs.node_range(), deltas);
+                    self.gpu_buffer_bytes += surface.attach(&runner.wrapper, d, att.bufs.node_range(), deltas);
                 }
             }
         }
@@ -3786,7 +3812,7 @@ impl PresentationSim {
         }
         let dt = dt.clamp(0.0, MAX_SIM_DT);
         let scene_wind = SCENE_WIND_DIR * (weather_wind * 4.0);
-        let runner = self.runner.as_ref();
+        let runner = self.runner.as_deref();
         let film = self.film.as_ref();
         let shown = film.is_none_or(|f| !f.advance);
 
@@ -3823,10 +3849,8 @@ impl PresentationSim {
                     entry.sim.time = 0.0;
                 }
                 entry.gpu_prepared = Some(prep);
-                if let Some(wrapper) = &self.wrapper {
-                    for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
-                        surface.upload(wrapper, q, entry.pending_root, entry.last_root);
-                    }
+                for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                    surface.upload(&r.wrapper, q, entry.pending_root, entry.last_root);
                 }
             } else {
                 for surface in std::iter::once(&entry.coarse).chain(&entry.fine).filter(|_| shown) {
@@ -3958,7 +3982,7 @@ impl PresentationSim {
         let pass = &mut simulation_pass(enc);
         let show = |pass: &mut w::ComputePass, entry: &ClothEntry, when| {
             let surfaces = std::iter::once(&entry.coarse).chain(&entry.fine);
-            self.wrapper.as_ref().map_or(0, |p| surfaces.map(|s| s.encode(p, pass, when)).sum())
+            surfaces.map(|s| s.encode(&runner.wrapper, pass, when)).sum::<u64>()
         };
         let moving = || self.cloth.iter().filter_map(|e| Some((e, e.gpu.as_ref()?, e.gpu_prepared?)));
         for (entry, att, prep) in moving() {
@@ -4064,6 +4088,14 @@ impl PresentationSimHandle for PresentationSim {
         rows_capacity: &mut usize,
     ) -> Result<(), String> {
         PresentationSim::repack_banks(self, descriptor_rows, rows_capacity)
+    }
+
+    fn share_programs(&mut self, programs: &dyn SimPrograms) {
+        PresentationSim::share_programs(self, programs);
+    }
+
+    fn programs(&self) -> Option<Arc<dyn SimPrograms>> {
+        Some(Arc::new(Programs(self.runner.clone()?)))
     }
 
     fn attach_gpu(&mut self, device: &Device, deltas: &Buffer) {
@@ -4229,6 +4261,10 @@ impl PresentationSimHost for ClothPresentationSimHost {
             parts,
             stream,
         ))
+    }
+
+    fn compile(&self, device: &Device) -> Arc<dyn SimPrograms> {
+        Arc::new(Programs(Arc::new(GpuXpbdRunner::new(device))))
     }
 }
 
@@ -5126,6 +5162,7 @@ pub(crate) mod tests {
             base_stream,
             0,
             &::render::tier::Tier::Standard.resolve(&project, 8192),
+            None,
         )
         .unwrap()
         .expect("visuals created");
@@ -5416,6 +5453,38 @@ pub(crate) mod tests {
         assert!(alone.iter().all(|b| b.chunks(8).any(|v| vec3(v[0], v[1], v[2]).length() > 0.005)));
     }
 
+    /// The renderer has the pipelines made while the level before is played, and keeps them.
+    #[test]
+    fn a_level_takes_over_the_pipelines_that_were_made_for_it() {
+        crate::register_render();
+        let Some((d, _q)) = gpu() else { return };
+        let deltas = gpu::empty(&d, "deltas", Usage::STORAGE | Usage::COPY_DST, 1 << 16);
+        let ahead = ::render::gpu_sim::PresentationSim::compile(&d).expect("a registered host");
+        let Programs(made) = ahead.as_any().downcast_ref().unwrap();
+        let level = |programs: Option<&dyn SimPrograms>| {
+            let mut sim = PresentationSim::default();
+            if let Some(programs) = programs {
+                sim.share_programs(programs);
+            }
+            let params = ClothParams::default();
+            let key = SimPieceKey { root_index: 0, part_index: 0, piece_index: 0, high_lod: false };
+            let mut mesh = art::visual::Stream::default();
+            build_cloth_panel_mesh(&mut mesh, 4, 4, 1., 1.);
+            sim.register_cloth(key, &mesh.vertices, &mesh.indices, params, vec![], None, None).unwrap();
+            sim.attach_gpu(&d, &deltas);
+            assert!(sim.cloth[0].gpu.is_some());
+            sim
+        };
+        let first = level(Some(&*ahead));
+        assert!(Arc::ptr_eq(first.runner.as_ref().unwrap(), made));
+        // The next one takes them from this one.
+        let handed = PresentationSimHandle::programs(&first).unwrap();
+        drop(first);
+        assert!(Arc::ptr_eq(level(Some(&*handed)).runner.as_ref().unwrap(), made));
+        // Nobody knew that this one was coming.
+        assert!(!Arc::ptr_eq(level(None).runner.as_ref().unwrap(), made));
+    }
+
     #[test]
     fn ordinary_scene_without_cloth_or_grooms_allocates_zero_live_sim_bytes() {
         crate::register_render();
@@ -5488,6 +5557,7 @@ pub(crate) mod tests {
             stream,
             0,
             &::render::tier::Tier::Standard.resolve(&project, 8192),
+            None,
         )
         .unwrap()
         .expect("visuals created");
@@ -5562,6 +5632,7 @@ pub(crate) mod tests {
             stream,
             0,
             &::render::tier::Tier::Standard.resolve(&project, 8192),
+            None,
         )
         .unwrap()
         .expect("visuals created");

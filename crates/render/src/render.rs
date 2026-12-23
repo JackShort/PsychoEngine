@@ -110,7 +110,7 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFo
         Kind::ViewmodelBlend=>return viewmodel_blend(d,module,formats,features),
         // Full-screen Visibility Buffer material + depth resolve pass.
         Kind::Resolve=>("fullscreen","vis_resolve"),
-        Kind::Clouds|Kind::LitGround=>unreachable!("these have shader modules of their own"),
+        Kind::Clouds|Kind::LitGround|Kind::Cloth=>unreachable!("these have shader modules of their own"),
     };
     forward_surface(d,module,vs,fs,formats,features)
 }
@@ -164,7 +164,7 @@ impl SurfacePrograms{
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
           signals.land.then(||crate::land::Programs::new(d,lighting,attachments,coverage_writes,forward)),
           lighting.clone(),
-          Kind::ALL.map(|kind|(wanted.has(kind)&&!matches!(kind,Kind::Clouds|Kind::LitGround)&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
+          Kind::ALL.map(|kind|(wanted.has(kind)&&!matches!(kind,Kind::Clouds|Kind::LitGround|Kind::Cloth)&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
           want_custom_resolve.then(||forward_surface(d,lighting,"fullscreen","custom_resolve",attachments,forward)),
        )
     };
@@ -210,6 +210,9 @@ struct Programs{
     lit_ground:Option<far_field::Pipelines>,
     /// Reflections of glossy surfaces. Present with their attachment.
     glossy:Option<crate::glossy::Programs>,
+    /// Those of cloth and hair, once a level had some or one that has them is
+    /// on its way. The first world makes its own.
+    sims:Option<Arc<dyn crate::gpu_sim::SimPrograms>>,
     /// Shared `@group(0)` bind group layout exposed to compiled `RenderPlugin`s.
     plugin_frame_layout:w::BindGroupLayout,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
@@ -253,7 +256,7 @@ impl Programs{
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),
-       lit_ground:wanted.has(Kind::LitGround).then(||far_field::Pipelines::new(d,signals.formats(),true)),
+       lit_ground:wanted.has(Kind::LitGround).then(||far_field::Pipelines::new(d,signals.formats(),true)),sims:None,
        plugin_frame_layout:crate::plugin::create_plugin_frame_bind_group_layout(d),
        sampler,shadow_filter,tile,
     })
@@ -1449,7 +1452,7 @@ impl Contents{
       let Source{manifest,base,coarse}=source;
       let compact=budgets.tier.compact();
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
-      let world=Resources::new(device,queue,project,manifest,&base,budgets)?;
+      let world=Resources::new(device,queue,project,manifest,&base,budgets,None)?;
       let mut transport=Transport::new_with_water(device,&world.manifest,compact,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE));
       if let Some(coarse)=coarse{
          materials.stream(device,queue,&coarse)?;

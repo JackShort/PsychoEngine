@@ -329,6 +329,7 @@ impl Renderer {
             geometry.visuals,
             if self.compact { 0 } else { crate::traced::VISUAL_ROWS },
             &self.render_budgets,
+            self.sim_programs().as_deref(),
         )?;
         let materials = if keep_materials {
             None
@@ -662,7 +663,7 @@ impl Renderer {
                 &self.steady.world.manifest.materials,
                 &manifest.materials,
             );
-            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets)?;
+            let mut world = Resources::new(d, q, &game.project, manifest, base, &self.render_budgets, self.sim_programs().as_deref())?;
             let mut transport = Transport::new_with_water(
                 d,
                 &world.manifest,

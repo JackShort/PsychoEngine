@@ -84,6 +84,12 @@ pub struct FilmMotion {
     pub advance: bool,
 }
 
+/// The compiled pipelines of a host. They belong to a device and to no level, so the renderer can
+/// have them made behind a running game, and keeps them for the levels that follow.
+pub trait SimPrograms: w::WasmNotSendSync + 'static {
+    fn as_any(&self) -> &dyn Any;
+}
+
 /// Live presentation-only cloth & hair-strand groom simulation instance owned by `pe-cloth`.
 pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn is_empty(&self) -> bool;
@@ -94,6 +100,10 @@ pub trait PresentationSimHandle: w::WasmNotSendSync {
         descriptor_rows: usize,
         rows_capacity: &mut usize,
     ) -> Result<(), String>;
+    /// Use these pipelines. Without any, `attach_gpu` makes its own once something needs them.
+    fn share_programs(&mut self, programs: &dyn SimPrograms);
+    /// The pipelines in use, for another level.
+    fn programs(&self) -> Option<Arc<dyn SimPrograms>>;
     fn attach_gpu(&mut self, device: &Device, deltas: &Buffer);
     fn rebind_deltas(&mut self, device: &Device, deltas: &Buffer);
     fn on_detail_installed(
@@ -159,6 +169,8 @@ pub trait PresentationSimHost: Send + Sync + 'static {
         parts: &[PartDiscovery],
         stream: &art::visual::Stream,
     ) -> Box<dyn PresentationSimHandle>;
+    /// Compile every pipeline that a level with cloth or hair needs.
+    fn compile(&self, device: &Device) -> Arc<dyn SimPrograms>;
 }
 
 fn sim_host_store() -> &'static RwLock<Option<Arc<dyn PresentationSimHost>>> {
@@ -239,6 +251,21 @@ impl PresentationSim {
         } else {
             Ok(())
         }
+    }
+
+    /// The pipelines for a level that is on its way.
+    pub fn compile(d: &Device) -> Option<Arc<dyn SimPrograms>> {
+        sim_host().map(|h| h.compile(d))
+    }
+
+    pub fn share_programs(&mut self, programs: &dyn SimPrograms) {
+        if let Some(s) = &mut self.inner {
+            s.share_programs(programs);
+        }
+    }
+
+    pub fn programs(&self) -> Option<Arc<dyn SimPrograms>> {
+        self.inner.as_ref()?.programs()
     }
 
     pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {

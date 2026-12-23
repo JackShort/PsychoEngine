@@ -25,10 +25,12 @@ pub enum Kind {
     Clouds,
     /// Streamed ground under lamps.
     LitGround,
+    /// The compute passes of simulated cloth and hair.
+    Cloth,
 }
 impl Kind {
-    pub const ALL: [Self; 8] =
-        [Self::Solid, Self::Deep, Self::Living, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround];
+    pub const ALL: [Self; 9] =
+        [Self::Solid, Self::Deep, Self::Living, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround, Self::Cloth];
     /// The forward programs with their pipelines, in drawing order.
     pub const OPAQUE: [(Program, Self); 3] =
         [(Program::Plain, Self::Solid), (Program::Deep, Self::Deep), (Program::Living, Self::Living)];
@@ -38,9 +40,9 @@ impl Kind {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Kinds(u8);
+pub struct Kinds(u16);
 impl Kinds {
-    pub const ALL: Self = Self(u8::MAX >> (8 - Kind::ALL.len()));
+    pub const ALL: Self = Self(u16::MAX >> (16 - Kind::ALL.len()));
     /// The pipelines that draw models.
     pub const MODELS: Self = Self((1 << Kind::Clouds as u8) - 1);
     pub fn one(kind: Kind) -> Self {
@@ -67,10 +69,10 @@ impl Kinds {
         self.0 == 0
     }
     /// As one number, for a host that keeps them.
-    pub fn bits(self) -> u8 {
+    pub fn bits(self) -> u16 {
         self.0
     }
-    pub fn from_bits(bits: u8) -> Self {
+    pub fn from_bits(bits: u16) -> Self {
         Self(bits)
     }
     pub fn iter(self) -> impl Iterator<Item = Kind> {
@@ -171,7 +173,8 @@ mod tests {
         a.add(Kind::Clouds, true);
         a.add(Kind::Solid, false);
         assert_eq!(a.iter().collect::<Vec<_>>(), [Kind::Blend, Kind::Clouds]);
-        assert_eq!(Kinds::ALL.iter().count(), 8);
+        assert_eq!(Kinds::ALL.iter().count(), Kind::ALL.len());
+        assert!(Kinds::from_bits(Kinds::ALL.bits()).has(Kind::Cloth));
         assert_eq!(Kinds::MODELS.iter().last(), Some(Kind::Resolve));
         assert!(a.without(Kinds::ALL).is_empty());
         assert_eq!(a.union(Kinds::MODELS).without(Kinds::MODELS).iter().collect::<Vec<_>>(), [Kind::Clouds]);

@@ -3110,6 +3110,7 @@ impl Visuals {
         mut stream: Stream,
         trace_rows: usize,
         budgets: &crate::tier::RenderBudgets,
+        sims: Option<&dyn crate::gpu_sim::SimPrograms>,
     ) -> Result<Option<Self>, String> {
         if manifest.visuals.is_empty() {
             if !stream.vertices.is_empty()
@@ -3274,6 +3275,9 @@ impl Visuals {
                 planner.morphs.size(0) as u64,
                 bytemuck::cast_slice(&stream.deltas),
             );
+        }
+        if let Some(sims) = sims {
+            planner.pres_sim.share_programs(sims);
         }
         planner.pres_sim.attach_gpu(d, &deltas);
         let bytes = [&vertices, &indices, &instances, &instance_ids, &joints, &deltas]
@@ -3569,6 +3573,9 @@ impl Visuals {
         self.planner.filming = filming;
         self.planner.pres_sim.set_film(film);
         self.planner.sim_obstacles = obstacles;
+    }
+    pub(crate) fn sim_programs(&self) -> Option<std::sync::Arc<dyn crate::gpu_sim::SimPrograms>> {
+        self.planner.pres_sim.programs()
     }
     pub fn hold_presentation_sim(&self) -> crate::gpu_sim::Held {
         self.planner.pres_sim.hold()

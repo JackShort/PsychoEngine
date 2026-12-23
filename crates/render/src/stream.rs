@@ -48,7 +48,7 @@ pub struct Resources{
  pub land:Option<crate::land::Land>,
 }
 impl Resources{
- pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
+ pub fn new(d:&w::Device,q:&w::Queue,p:&world::Project,mut manifest:Manifest,base:&[u8],budgets:&crate::tier::RenderBudgets,sims:Option<&dyn crate::gpu_sim::SimPrograms>)->Result<Self,String>{
     let compact=budgets.tier.compact();
     let native=p.budgets().is_native();
     check_manifest(&manifest,native)?;
@@ -57,7 +57,7 @@ impl Resources{
     let fixed_signature=fixed_signature(&manifest,base,g.visuals.byte_len());
     // Traced geometry comes from the same resident pages. The compact profile has none.
     let scenery_trace=crate::traced::scenery(&g,&manifest.traced,if compact{0}else{crate::traced::SCENERY_ROWS});
-    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets)?;
+    let visuals=crate::visual::Visuals::new(d,q,p,&manifest,std::mem::take(&mut g.visuals),if compact{0}else{crate::traced::VISUAL_ROWS},budgets,sims)?;
     let landscape=landscape::valley_instanced(p,compact,&mut manifest.prototypes);g.absorb(&landscape);drop(landscape);
     let instances=crate::instances::Instances::new(d,&manifest.prototypes,&manifest.prototype_hierarchy,budgets.cut_indices,native)?;
     let index_count=g.mesh.indices.len();let vertex_count=g.mesh.verts.len();
