@@ -40,17 +40,17 @@ fn halton(n: u32) -> Vec2 {
 
 /// Colour, depth in front of the camera and own motion at a point of the
 /// picture, in output pixels: still lines thinner than a pixel, and below them
-/// a ball that crosses the ground with its shadow.
-fn scene(p: Vec2, ball: f32, speed: f32) -> (Vec3, f32, f32) {
+/// a ball that crosses the ground with its shadow. All of it is lit by `light`.
+fn scene(p: Vec2, ball: f32, speed: f32, light: f32) -> (Vec3, f32, f32) {
     if p.distance(vec2(ball, 56.)) < RADIUS {
-        return (vec3(1.4, 1., 0.35), GROUND - 0.4, speed);
+        return (vec3(1.4, 1., 0.35) * light, GROUND - 0.4, speed);
     }
     let line = p.y < 32. && ((p.x - 60.3).abs() < 0.3 || (p.x - 0.31 * p.y - 120.).abs() < 0.35 || (p.y - 16.4).abs() < 0.3);
     if line {
-        return (vec3(1.2, 1.2, 1.1), GROUND, 0.);
+        return (vec3(1.2, 1.2, 1.1) * light, GROUND, 0.);
     }
     let shadow = ((p - vec2(ball + 6., 76.)) / vec2(1.5, 0.7)).length() < RADIUS;
-    (vec3(0.05, 0.08, 0.11) * if shadow { 0.4 } else { 1. }, GROUND, 0.)
+    (vec3(0.05, 0.08, 0.11) * light * if shadow { 0.4 } else { 1. }, GROUND, 0.)
 }
 
 struct Bench {
@@ -121,9 +121,9 @@ impl Bench {
     }
     /// Resolve `frames` pictures with the ball `at` a place in each, and return
     /// the asked ones.
-    fn play(&self, scale: f32, frames: u32, at: impl Fn(u32) -> f32, keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+    fn play(&self, scale: f32, light: f32, frames: u32, at: impl Fn(u32) -> f32, keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
         self.film(scale, frames, |p, n| {
-            let (c, depth, own) = scene(p, at(n), at(n) - at(n.max(1) - 1));
+            let (c, depth, own) = scene(p, at(n), at(n) - at(n.max(1) - 1), light);
             (c, depth, vec2(own, 0.))
         }, keep)
     }
@@ -202,15 +202,15 @@ impl Bench {
     }
 }
 
-/// Output pixels that differ by more than about 8 of 255 levels, in the band of
-/// the ball and its shadow, leaving out both where they are now.
-fn residue(now: &[f32], settled: &[f32], ball: f32) -> usize {
+/// Output pixels that differ by more than `least`, in the band of the ball and its
+/// shadow, leaving out both where they are now.
+fn residue(now: &[f32], settled: &[f32], ball: f32, least: f32) -> usize {
     now.iter()
         .zip(settled)
         .enumerate()
         .filter(|&(i, (a, b))| {
             let (x, y) = ((i as u32 % OUT[0]) as f32, (i as u32 / OUT[0]) as f32);
-            y > 40. && x < ball - RADIUS - 4. && (a - b).abs() > 0.03
+            y > 40. && x < ball - RADIUS - 4. && (a - b).abs() > least
         })
         .count()
 }
@@ -222,7 +222,7 @@ fn a_moving_object_leaves_no_outlines_and_still_details_stay_steady() {
     // pixel. Without it about 600, 300 and 340 pixels change visibly. Holding it
     // everywhere kept 700 to 1500 pixels of the ball's and the shadow's outlines.
     for (scale, limit) in [(1., 20), (0.88, 100), (0.6, 330), (0.5, 480)] {
-        let still = bench.play(scale, 96, |_| START, |n| n >= 64);
+        let still = bench.play(scale, 1., 96, |_| START, |n| n >= 64);
         let unsteady = (0..(OUT[0] * 34) as usize)
             .filter(|&i| {
                 let (lo, hi) = still.iter().fold((f32::MAX, 0f32), |(lo, hi), f| (lo.min(f[i]), hi.max(f[i])));
@@ -230,14 +230,22 @@ fn a_moving_object_leaves_no_outlines_and_still_details_stay_steady() {
             })
             .count();
         assert!(unsteady <= limit, "scale {scale}: {unsteady} pixels of still lines flicker");
+        eprintln!("scale {scale}: {unsteady} unsteady pixels at rest");
+    }
+    // On ground near the black point the eye sees smaller steps, and a rule for
+    // dark grilles once kept 250 to 540 pixels of the outlines there.
+    for (scale, light, least, limit) in [
+        (1., 1., 0.03, 10), (0.88, 1., 0.03, 10), (0.6, 1., 0.03, 20), (0.5, 1., 0.03, 20),
+        (1., 0.2, 0.012, 40), (0.66, 0.2, 0.012, 40),
+    ] {
         for speed in [9f32, 2.5] {
             let (warm, steps) = (20, (REACH / speed) as u32);
             let end = warm + steps;
             let at = |n: u32| START + speed * n.saturating_sub(warm).min(steps) as f32;
-            let frames = bench.play(scale, end + 91, at, |n| n == end || n == end + 90);
-            let left = residue(&frames[0], &frames[1], at(end));
-            eprintln!("scale {scale}: {unsteady} unsteady pixels at rest, {left} left behind at {speed} pixels a frame");
-            assert!(left <= 40, "scale {scale}: {left} pixels left behind a ball moving {speed} pixels a frame");
+            let frames = bench.play(scale, light, end + 91, at, |n| n == end || n == end + 90);
+            let left = residue(&frames[0], &frames[1], at(end), least);
+            eprintln!("scale {scale}, light {light}: {left} pixels left behind at {speed} pixels a frame");
+            assert!(left <= limit, "scale {scale}, light {light}: {left} pixels left behind a ball moving {speed} pixels a frame");
         }
     }
 }
@@ -350,13 +358,13 @@ fn the_bars_of_a_still_grille_do_not_flash() {
     let Some(bench) = Bench::new() else { return };
     // Some jitter phases miss every bar of a dense grille at once. Taken for
     // something that has left, up to two thirds of the picture flashed.
-    // Upscaling learns within a few checks that a grille lasts. Before it did, up
-    // to 8500 pixels flashed there.
+    // The resolve learns within a few checks that a grille lasts. Before it did, up
+    // to 8500 pixels flashed.
     for (scale, bars, shine, limits) in [
-        (1., "plain", 0., [60, 60, 15]), (1., "metal", 4., [3000, 1500, 45]),
-        (0.88, "plain", 0., [20, 20, 12]), (0.88, "metal", 4., [4700, 250, 20]),
-        (0.66, "plain", 0., [80, 80, 12]), (0.66, "metal", 4., [700, 900, 30]),
-        (0.5, "plain", 0., [450, 100, 20]), (0.5, "metal", 4., [6000, 500, 75]),
+        (1., "plain", 0., [40, 10, 10]), (1., "metal", 4., [1700, 1100, 20]),
+        (0.88, "plain", 0., [10, 10, 10]), (0.88, "metal", 4., [90, 90, 10]),
+        (0.66, "plain", 0., [10, 10, 10]), (0.66, "metal", 4., [400, 380, 15]),
+        (0.5, "plain", 0., [140, 15, 15]), (0.5, "metal", 4., [750, 300, 40]),
     ] {
         for ((width, period), limit) in [(0.5, 2.3), (0.8, 3.1), (2., 5.1)].into_iter().zip(limits) {
             let grille = |p: Vec2| {
