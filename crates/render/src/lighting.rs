@@ -258,28 +258,40 @@ fn wake_lamps(field:&mut field::Field,lamps:&[&Radiance]){
         for (k,bounce) in LAMP_BOUNCE.into_iter().enumerate(){field.wake(k,p,p,src.w+bounce,field::CHANGED)}
     }
 }
-/// Restart the probes near a box that came, went or moved. A person changes
+/// Wide wakes of one grid in a frame above which they become one.
+const REGIONS:usize=8;
+/// Restart the probes near boxes that came, went or moved. A person changes
 /// the light within a step. A large object also changes what a room or a
-/// street receives, and the ground its shadow falls on.
-fn wake_box(field:&mut field::Field,b:&BoxProxy,sun:Vec3,floor:impl Fn(f32,f32)->f32){
-    let (lo,hi)=(Vec4::from_array(b.min).truncate(),Vec4::from_array(b.max).truncate());
-    let half=(hi-lo).length()*0.5;
-    let across=|f:&field::Field,k:usize|f.levels[k].step.x;
-    for (k,least) in [0.4,0.,2.].into_iter().enumerate(){
-        if half>=least{let m=across(field,k);field.wake(k,lo,hi,m,field::NEAR);}
-    }
-    if half<1.2{return}
-    field.wake(1,lo,hi,12.,field::AROUND);
-    field.wake(0,lo,hi,4.*half+10.,field::AROUND);
-    if half>4.{let m=2.*half+across(field,2);field.wake(2,lo,hi,m,field::AROUND);}
-    if sun.y>0.05{
-        let c=(lo+hi)*0.5;
-        let far=((c.y-floor(c.x,c.z))/sun.y).clamp(0.,60.);
-        let steps=(far/half.max(2.)).ceil().min(8.);
-        for i in 1..=steps as u32{
-            let p=c-sun*far*i as f32/steps;
-            for k in 0..2{let m=half+across(field,k);field.wake(k,p,p,m,field::AROUND);}
+/// street receives, and the ground its shadow falls on. Many of those wake
+/// nearly every probe around them, so then one region around them all does.
+fn wake_boxes(field:&mut field::Field,boxes:&[[Vec3;2]],sun:Vec3,floor:impl Fn(f32,f32)->f32){
+    let mut regions:[Vec<(Vec3,Vec3,f32)>;3]=Default::default();
+    for &[lo,hi] in boxes{
+        let half=(hi-lo).length()*0.5;
+        let across=|f:&field::Field,k:usize|f.levels[k].step.x;
+        for (k,least) in [0.4,0.,2.].into_iter().enumerate(){
+            if half>=least{let m=across(field,k);field.wake(k,lo,hi,m,field::NEAR);}
         }
+        if half<1.2{continue}
+        let mut far=|k:usize,lo,hi,m|if field.reaches(k,lo,hi,m){regions[k].push((lo,hi,m))};
+        far(1,lo,hi,12.);
+        far(0,lo,hi,4.*half+10.);
+        if half>4.{far(2,lo,hi,2.*half+across(field,2));}
+        if sun.y>0.05{
+            let c=(lo+hi)*0.5;
+            let length=((c.y-floor(c.x,c.z))/sun.y).clamp(0.,60.);
+            let steps=(length/half.max(2.)).ceil().min(8.);
+            for i in 1..=steps as u32{
+                let p=c-sun*length*i as f32/steps;
+                for k in 0..2{far(k,p,p,half+across(field,k));}
+            }
+        }
+    }
+    for (k,list) in regions.iter().enumerate(){
+        if list.len()>REGIONS{
+            let (lo,hi)=list.iter().fold((Vec3::MAX,Vec3::MIN),|(a,b),&(lo,hi,m)|(a.min(lo-m),b.max(hi+m)));
+            field.wake(k,lo,hi,0.,field::AROUND);
+        }else{for &(lo,hi,m) in list{field.wake(k,lo,hi,m,field::AROUND);}}
     }
 }
 /// Traced geometry after the box rows of the occluder buffer.
@@ -686,6 +698,7 @@ impl Transport{
     };
     let floor=|x:f32,z:f32|if t.form==world::Landform::Void{f32::MIN}else{t.height(x,z)};
     let sun=f.sun.truncate();
+    let ends=|b:&BoxProxy|[&b.min,&b.max].map(|v|Vec4::from_array(*v).truncate());
     let mut moved=vec![];
     let mut boxes=vec![];
     let offset=now as isize-old as isize;
@@ -696,15 +709,19 @@ impl Transport{
         // A plane that turned keeps its box. Its rows compare with last frame's.
         let turned=old==now&&self.last.len()==now&&self.rigid.changed(&self.last[i],&dynamic[i]);
         if far(&a.min,&b.min)||far(&a.max,&b.max)||a.albedo!=b.albedo||a.max[3]!=b.max[3]||turned{
-            boxes.extend([*a,*b]);moved.push((k,i));
+            let ([lo,hi],[to_lo,to_hi])=(ends(a),ends(b));
+            // A short way counts as one box around both places.
+            if (lo-to_lo).abs().max((hi-to_hi).abs()).max_element()<1.{boxes.push([lo.min(to_lo),hi.max(to_hi)])}
+            else{boxes.extend([[lo,hi],[to_lo,to_hi]])}
+            moved.push((k,i));
         }
     }
     let gone=&self.seen[head..old-tail];
     let come=&raw[head..now-tail];
-    boxes.extend_from_slice(gone);boxes.extend_from_slice(come);
+    boxes.extend(gone.iter().chain(come).map(ends));
     if !changed{
         if gone.len()+come.len()>CROWD{self.field.wake_all(field::CHANGED)}
-        else{for b in &boxes{wake_box(&mut self.field,b,sun,floor)}}
+        else{wake_boxes(&mut self.field,&boxes,sun,floor)}
     }
     // Boxes that stayed keep the place they last woke probes from, so slow
     // motion adds up.
@@ -812,6 +829,27 @@ impl Transport{
         assert_eq!(&record[20..24],&[2.0,3.0,4.0,7.+i as f32]);
         assert_eq!(&record[24..28],&[5.0,6.0,7.0,48.+i as f32]);
         assert_eq!(&record[28..36],&[4.0,9.0,16.0,0.,25.0,36.0,49.0,0.]);
+    }
+ }
+ #[test]fn many_large_boxes_wake_at_least_what_each_one_does(){
+    let rested=||{
+        let mut f=field::Field::new(false);
+        for i in 0..1200{f.follow(Vec3::Y);f.schedule(i,12,false,|_|false);}
+        f.follow(Vec3::Y);f
+    };
+    let sun=vec3(0.4,0.8,0.3).normalize();
+    for n in [1,20,100]{
+        let boxes=(0..n).map(|i|{
+            let (sin,cos)=(i as f32*2.4).sin_cos();
+            let c=vec3(cos,0.,sin)*(3.+i as f32*0.11)+Vec3::Y;
+            [c-vec3(1.,1.,2.2),c+vec3(1.,1.,2.2)]
+        }).collect::<Vec<_>>();
+        let (mut each,mut all)=(rested(),rested());
+        for b in &boxes{wake_boxes(&mut each,&[*b],sun,|_,_|0.);}
+        wake_boxes(&mut all,&boxes,sun,|_,_|0.);
+        assert!(each.awake()>0&&all.awake()>=each.awake(),"{n}");
+        assert!(all.samples.iter().zip(&each.samples).all(|(a,b)|a<=b),"{n}");
+        if n==1{assert_eq!(all.samples,each.samples);}
     }
  }
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){

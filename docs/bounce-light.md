@@ -31,6 +31,8 @@ A probe averages its samples until it holds 40 of them, then rests. A resting fi
 | The sun, sky, fog or weather jumps | Every probe, with little trust in the old light |
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
 
+Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.27 ms.
+
 Small steps of the sun add up. Once their sum matters, the probes wake, so a slow day does not advance in jumps. A film updates every probe on every frame with fixed shares and never rests.
 
 The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames.
@@ -98,7 +100,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
 * Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
-* A lamp or an object that never stops moving keeps the probes around it awake.
+* A lamp or an object that never stops moving keeps the probes around it awake. One car that drives close by costs about 31,000 rays a frame and one lorry about 39,500, which is more than the 27,500 of the earlier grids.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
 * The first-order harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.

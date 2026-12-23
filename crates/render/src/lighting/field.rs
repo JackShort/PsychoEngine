@@ -94,7 +94,7 @@ pub(super) struct Field {
     pub ready: [bool; 3],
     placed: bool,
     /// Updates of each probe since its last restart: see `Level::held`.
-    samples: Vec<u8>,
+    pub(super) samples: Vec<u8>,
     /// Updates of each probe since it entered, which spread its rays evenly.
     turns: Vec<u8>,
     /// This frame's probes, packed by `entry`.
@@ -104,6 +104,8 @@ pub(super) struct Field {
     pub scheduled: u32,
     pub woken: u32,
 }
+/// The most cells a grid has along one axis.
+const MOST_CELLS: usize = 24;
 /// Ray factors of a list entry.
 const MORE: u32 = 1;
 const FEWER: u32 = 2;
@@ -208,23 +210,44 @@ impl Field {
             }
         }
     }
+    /// Whether a level has probes within `margin` metres of a box, about.
+    pub fn reaches(&self, k: usize, lo: Vec3, hi: Vec3, margin: f32) -> bool {
+        let level = &self.levels[k];
+        let (first, last) = (level.place(self.first[k]), level.place(self.first[k] + level.size() - 1));
+        (lo - margin).cmple(last).all() && (hi + margin).cmpge(first).all()
+    }
     /// Restart the probes of a level within `margin` metres of a box.
     pub fn wake(&mut self, k: usize, lo: Vec3, hi: Vec3, margin: f32, samples: u8) {
         let start = self.offset(k);
         let level = &self.levels[k];
-        let base = Vec3::Y * level.ground;
+        let (base, size, first) = (Vec3::Y * level.ground, level.size(), self.first[k]);
         let samples = level.updates(samples);
-        let from = ((lo - margin - base) / level.step).ceil().as_ivec3().max(self.first[k]);
-        let to = ((hi + margin - base) / level.step).floor().as_ivec3().min(self.first[k] + level.size() - 1);
+        let from = ((lo - margin - base) / level.step).ceil().as_ivec3().max(first) - first;
+        let to = ((hi + margin - base) / level.step).floor().as_ivec3().min(first + size - 1) - first;
+        // The square of the distance along each axis, and the part of the slot.
+        let strides = [1, size.x * size.z, size.x];
+        let mut axes = [[(0f32, 0usize); MOST_CELLS]; 3];
+        for a in 0..3 {
+            for i in from[a]..=to[a] {
+                let cell = first[a] + i;
+                let p = cell as f32 * level.step[a] + base[a];
+                let d = p - p.clamp(lo[a], hi[a]);
+                axes[a][i as usize] = (d * d, (cell.rem_euclid(size[a]) * strides[a]) as usize);
+            }
+        }
         for y in from.y..=to.y {
+            let (dy, y) = axes[1][y as usize];
             for z in from.z..=to.z {
+                let (dz, z) = axes[2][z as usize];
+                if dy + dz > margin * margin {
+                    continue;
+                }
                 for x in from.x..=to.x {
-                    let cell = glam::ivec3(x, y, z);
-                    let p = level.place(cell);
-                    if p.distance_squared(p.clamp(lo, hi)) <= margin * margin {
-                        let n = &mut self.samples[start + level.slot(cell)];
-                        self.woken += u32::from(*n > samples);
-                        *n = (*n).min(samples);
+                    let (dx, x) = axes[0][x as usize];
+                    let n = &mut self.samples[start + y + z + x];
+                    if *n > samples && dx + dy + dz <= margin * margin {
+                        self.woken += 1;
+                        *n = samples;
                     }
                 }
             }
@@ -456,6 +479,37 @@ mod tests {
         // A box outside the grid wakes nothing.
         f.wake(1, vec3(500., 0., 0.), vec3(501., 1., 1.), 2., NEAR);
         assert_eq!(f.awake(), woken);
+    }
+    #[test]
+    fn a_box_wakes_exactly_the_probes_within_its_margin() {
+        for compact in [false, true] {
+            let mut f = Field::new(compact);
+            let focus = vec3(103., 7., -41.);
+            run(&mut f, focus, 0..1200);
+            f.follow(focus);
+            let mut plain = f.samples.clone();
+            let before = plain.clone();
+            for i in 0..240u32 {
+                let r = |n: u32| (i.wrapping_mul(2654435761).rotate_left(n * 5) % 1000) as f32 / 1000.;
+                let k = i as usize % 3;
+                let lo = focus + (vec3(r(0), r(1), r(2)) - 0.5) * f.levels[k].step * 26.;
+                let hi = lo + vec3(r(3), r(4), r(5)) * 9.;
+                let margin = r(6) * f.levels[k].step.x * 9.;
+                let samples = [NEAR, AROUND, DRIFT][(i / 3) as usize % 3];
+                f.wake(k, lo, hi, margin, samples);
+                let (level, start) = (&f.levels[k], f.offset(k));
+                for (x, y, z) in (0..level.dims[0]).flat_map(|x| (0..level.dims[1]).flat_map(move |y| (0..level.dims[2]).map(move |z| (x, y, z)))) {
+                    let cell = f.first[k] + glam::uvec3(x, y, z).as_ivec3();
+                    let p = level.place(cell);
+                    if p.distance_squared(p.clamp(lo, hi)) <= margin * margin {
+                        let n = &mut plain[start + level.slot(cell)];
+                        *n = (*n).min(level.updates(samples));
+                    }
+                }
+                assert!(f.samples == plain, "{compact} {i}");
+            }
+            assert!(f.samples != before);
+        }
     }
     #[test]
     fn a_film_traces_every_probe_and_forgets_how_the_field_was_reached() {

@@ -243,14 +243,13 @@ impl Stages {
         match self.step {
             Step::Shade => {
                 let t = &s.transport;
-                let last = ((r.frames - 1) % 2) as usize;
                 list.extend([
                     tex(39, &s.shadow.view),
                     tex(37, &s.distant.image.view),
                     sample(3, &p.shadow_filter),
                     buf(28, &t.lights),
                     buf(29, &t.cluster_words),
-                    buf(6, &t.buffers[last]),
+                    buf(6, &t.buffers[0]),
                     tex(8, &s.noise),
                     tex(11, &s.materials.maps[1]),
                     buf(13, &t.acceleration),
