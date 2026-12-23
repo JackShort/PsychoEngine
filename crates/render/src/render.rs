@@ -72,6 +72,8 @@ struct Camera{
     /// Offline only: find the virtual tiles this view needs and shade nothing.
     tiles_only:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
+    /// Offline only: the run of `filmSimulationStep` calls whose cloth, hair and particles this shows.
+    film_run:Option<cinema::Run>,
     #[cfg(target_arch="wasm32")]live_view:Option<diagnostics::LiveView>,
     /// Cameras of a multi-view frame. The first replaces eye, target, fov and roll above.
     views:Vec<Lens>,
@@ -86,7 +88,7 @@ impl Default for Camera{
       viewmodel_fov:None,viewmodel_near_meters:None,viewmodel:None,
       grade:None,optics:None,_arm:None,clip:None,shading:Default::default(),shadow_cache_mib:None,gpu_budget_mib:None,cluster_error:None,cluster_depth:true,
       mask:[0;4],cut:false,audit:false,focus:0.,debug:0,gi:0,rays:0,lights:None,boxes:vec![],film_lights:vec![],
-      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
+      sun:None,strength:None,rain:None,fog:None,clouds:None,exposure:None,wind:None,effects:true,jitter:true,clear_gi:false,live:false,tiles_only:false,film_run:None,shadow_attribution:false,freeze_shadow_attribution:false,film_shift:[0.;2],film_up:None,film_clip:None,film_actors:Default::default(),film_params:Default::default(),film_previous:false,views:vec![],stereo:vec![],render_targets:Default::default(),
       #[cfg(target_arch="wasm32")]live_view:None}}
 }
 struct VisualPrograms{
@@ -2059,7 +2061,10 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let (sights,seen)=self.sights(view,&lenses,&rtt_views);
       self.admit_presentation_sim();
        self.admit_land();
-      let sim_dt=if reset&&!camera.live{0.}else{
+      let run=camera.film_run.filter(|_|offline);
+      let motion=match run{Some(run)=>Some(self.film_motion(game,run)?),None=>None};
+      let advance=motion.as_ref().is_some_and(|m|m.advance);
+      let sim_dt=if run.is_some(){alpha/world::HZ as f32}else if reset&&!camera.live{0.}else{
           let raw=camera.seconds-last.eye.w;
           if raw.is_finite()&&raw>0.{raw.clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
           else if offline&&ticks>self.last_tick{((ticks-self.last_tick)as f32/world::HZ as f32).clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
@@ -2069,16 +2074,25 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let prep=super::timestamp();
       let sight=Sight::new(&sights[..seen]);
       let poses=super::timestamp();
+      // On the way to a shot its actors may not be there yet.
+      if advance{camera.film_actors.retain(|id,_|game.run.state.presentation(id,camera.alpha).is_some())}
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
-      let entered=r.fx.simulation.enter(game.renderer_epoch,camera.clear_gi&&!camera.live);
+      let rest=motion.as_ref().map_or(camera.clear_gi&&!camera.live,|m|m.from.is_none());
+      let entered=r.fx.simulation.enter(game.renderer_epoch,rest);
       // Cloth and hair follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
-      r.fx.simulation.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
+      // The depth on screen is from the last draw, which can be of any other moment of a film.
+      r.fx.simulation.prepare_with_depth_flag(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
+      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.simulation.collides());}
+      if advance{
+          let state=layered.as_ref().unwrap_or(&game.run.state);
+          return self.advance_film(game,state,f,&camera,sight,sim_dt,center,weather).map(|_|true);
+      }
       let tiles_only=offline&&camera.tiles_only;
       let skip_maps=tiles_only||offline&&matches!(f.settings[2],4|12);
       #[cfg(target_arch="wasm32")]
@@ -2290,7 +2304,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          self.frame.rtt=[0,populated_mask,0,0];
          let r=&mut self.steady;
          r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
-         r.fx.simulation.prepare(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count);
+         r.fx.simulation.prepare_with_depth_flag(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&self.frame));
          if let Some(l)=&mut r.world.land{l.view(&self.queue,&self.frame)}

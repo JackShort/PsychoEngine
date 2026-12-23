@@ -989,7 +989,7 @@ impl Renderer {
                     effects,
                 );
                 r.fx.simulation
-                    .prepare(&self.queue, posed, camera.seconds, alpha, effects, r.fx.count);
+                    .prepare_with_depth_flag(&self.queue, posed, camera.seconds, alpha, effects, r.fx.count, camera.film_run.is_none());
                 if r.fx.airborne()
                     && slot.particles.is_none()
                     && let Some(history) = &slot.history

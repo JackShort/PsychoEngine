@@ -225,6 +225,49 @@ impl XpbdClothSim {
         self.recompute_normals();
     }
 
+    fn hold(&self) -> HeldCloth {
+        let torn = (!self.tears.is_empty()).then(|| {
+            Box::new(Torn {
+                edges: self.distance_constraints.iter().map(|c| c.torn).collect(),
+                bends: self.bend_constraints.iter().map(|c| c.active).collect(),
+                triangles: self.triangle_active.clone(),
+                tears: self.tears.clone(),
+            })
+        });
+        HeldCloth {
+            points: [&self.positions, &self.prev_positions, &self.velocities].map(|v| v.clone()),
+            time: self.time,
+            torn,
+        }
+    }
+
+    fn resume(&mut self, held: &HeldCloth) {
+        self.mend(held.torn.as_deref());
+        let [positions, prev, velocities] = &held.points;
+        self.positions.clone_from(positions);
+        self.prev_positions.clone_from(prev);
+        self.velocities.clone_from(velocities);
+        self.time = held.time;
+        self.recompute_normals();
+    }
+
+    /// Take over the tears of another moment, or have none.
+    fn mend(&mut self, torn: Option<&Torn>) {
+        if torn.is_none() && self.tears.is_empty() {
+            return;
+        }
+        for (i, c) in self.distance_constraints.iter_mut().enumerate() {
+            c.torn = torn.is_some_and(|t| t.edges[i]);
+        }
+        for (i, c) in self.bend_constraints.iter_mut().enumerate() {
+            c.active = torn.is_none_or(|t| t.bends[i]);
+        }
+        for (i, active) in self.triangle_active.iter_mut().enumerate() {
+            *active = torn.is_none_or(|t| t.triangles[i]);
+        }
+        self.tears = torn.map_or_else(Vec::new, |t| t.tears.clone());
+    }
+
     /// Advance the presentation cloth simulation by `dt` seconds (clamped to `[0, 0.05]`).
     pub fn step(&mut self, dt: f32) {
         let dt = dt.clamp(0.0, 0.05);
@@ -712,6 +755,24 @@ impl HairStrandGroomSim {
             self.velocities[i] = Vec3::ZERO;
         }
         self.time = 0.0;
+    }
+
+    fn hold(&self) -> HeldHair {
+        HeldHair {
+            points: [&self.positions, &self.prev_positions, &self.velocities].map(|v| v.clone()),
+            head: self.prev_head_transform,
+            time: self.time,
+        }
+    }
+
+    fn resume(&mut self, held: &HeldHair) {
+        let [positions, prev, velocities] = &held.points;
+        self.positions.clone_from(positions);
+        self.prev_positions.clone_from(prev);
+        self.velocities.clone_from(velocities);
+        self.head_transform = held.head;
+        self.prev_head_transform = held.head;
+        self.time = held.time;
     }
 
     /// Advance guide-strand simulation for the current `head_transform` and frame `dt`.
@@ -2814,6 +2875,51 @@ struct FineFitting {
     fitting: cloth_wrap::Fitting,
 }
 
+/// What a cloth carries from one tick to the next.
+struct HeldCloth {
+    /// Positions, previous positions and velocities.
+    points: [Vec<Vec3>; 3],
+    time: f32,
+    torn: Option<Box<Torn>>,
+}
+struct Torn {
+    edges: Vec<bool>,
+    bends: Vec<bool>,
+    triangles: Vec<bool>,
+    tears: Vec<TearEvent>,
+}
+/// What the hair of one piece carries from one tick to the next.
+struct HeldHair {
+    points: [Vec<Vec3>; 3],
+    head: Mat4,
+    time: f32,
+}
+/// All live cloth and hair of a scene at one tick of a film. A hidden piece has none.
+#[derive(Default)]
+pub struct Held {
+    cloth: Vec<Option<HeldCloth>>,
+    hair: Vec<Option<HeldHair>>,
+}
+impl Held {
+    pub fn bytes(&self) -> usize {
+        let count = |p: &[Vec<Vec3>; 3]| p.iter().map(Vec::len).sum::<usize>();
+        let points = self.cloth.iter().flatten().map(|c| count(&c.points)).sum::<usize>()
+            + self.hair.iter().flatten().map(|h| count(&h.points)).sum::<usize>();
+        points * std::mem::size_of::<Vec3>()
+    }
+}
+/// How a film moves cloth and hair in one draw: from what they were at the tick before, whatever
+/// was drawn last.
+#[derive(Clone)]
+pub struct FilmMotion {
+    /// Without it they start from rest.
+    pub from: Option<std::sync::Arc<Held>>,
+    /// Seconds since the level began. The gusts of a piece that starts from rest follow it.
+    pub clock: f32,
+    /// Advance every piece by a tick, in view or not, and draw none.
+    pub advance: bool,
+}
+
 /// Live presentation-only XPBD cloth & hair-strand groom simulation manager wired
 /// into `Visuals` and `Renderer::draw`.
 ///
@@ -2822,6 +2928,7 @@ struct FineFitting {
 /// no eligible cloth or hair-strand groom pieces.
 #[derive(Default)]
 pub struct PresentationSim {
+    film: Option<FilmMotion>,
     cloth: Vec<ClothEntry>,
     grooms: Vec<GroomEntry>,
     pending_detail_grooms: Vec<PendingDetailGroom>,
@@ -2840,6 +2947,15 @@ pub struct PresentationSim {
     gpu_dispatches: AtomicU64,
     cpu_scratch: Vec<[f32; 4]>,
     hair_world_scratch: Vec<Vec3>,
+}
+
+impl FilmMotion {
+    fn held_cloth(&self, i: usize) -> Option<&HeldCloth> {
+        self.from.as_ref()?.cloth.get(i)?.as_ref()
+    }
+    fn held_hair(&self, i: usize) -> Option<&HeldHair> {
+        self.from.as_ref()?.hair.get(i)?.as_ref()
+    }
 }
 
 impl PresentationSim {
@@ -3454,6 +3570,28 @@ impl PresentationSim {
         }
     }
 
+    pub fn set_film(&mut self, film: Option<FilmMotion>) {
+        self.film = film;
+    }
+
+    /// Whether this draw only advances the pieces.
+    pub fn advancing(&self) -> bool {
+        self.film.as_ref().is_some_and(|f| f.advance)
+    }
+
+    pub fn moves_root(&self, root_index: usize) -> bool {
+        let at = |root_index| SimPieceKey { root_index, part_index: 0, piece_index: 0, high_lod: false };
+        self.lookup.range(at(root_index)..at(root_index + 1)).next().is_some()
+    }
+
+    /// The pieces advanced by this draw.
+    pub fn hold(&self) -> Held {
+        Held {
+            cloth: self.cloth.iter().map(|e| e.submitted.then(|| e.sim.hold())).collect(),
+            hair: self.grooms.iter().map(|e| e.submitted.then(|| e.sim.hold())).collect(),
+        }
+    }
+
     pub fn epoch(&self) -> u32 {
         self.epoch
     }
@@ -3484,10 +3622,13 @@ impl PresentationSim {
             EntryRef::Cloth(i) | EntryRef::Fine(i) => {
                 let e = &mut self.cloth[i];
                 let jump = e.pending_root.w_axis.distance(sim_root.w_axis);
-                let effective_reset = reset
-                    || !e.initialized
-                    || e.last_active_epoch.wrapping_add(1) != epoch
-                    || cut && jump > MAX_CUT_STEP;
+                let effective_reset = match &self.film {
+                    Some(film) => film.held_cloth(i).is_none(),
+                    None => reset
+                        || !e.initialized
+                        || e.last_active_epoch.wrapping_add(1) != epoch
+                        || cut && jump > MAX_CUT_STEP,
+                };
                 e.last_root = e.pending_root;
                 e.pending_root = sim_root;
                 e.pending_reset = effective_reset;
@@ -3511,10 +3652,13 @@ impl PresentationSim {
                     return None;
                 }
                 let e = &mut self.grooms[i];
-                let effective_reset =
-                    reset || !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
+                let absent = !e.initialized || e.last_active_epoch.wrapping_add(1) != epoch;
+                let effective_reset = match &self.film {
+                    Some(film) => film.held_hair(i).is_none(),
+                    None => reset || absent,
+                };
                 let now_bytes = e.bank_offset_bytes + parity * e.bank_bytes;
-                let old_bytes = if effective_reset || cut {
+                let old_bytes = if effective_reset || cut || absent {
                     now_bytes
                 } else {
                     e.bank_offset_bytes + (1 - parity) * e.bank_bytes
@@ -3551,8 +3695,10 @@ impl PresentationSim {
         let dt = dt.clamp(0.0, MAX_SIM_DT);
         let scene_wind = SCENE_WIND_DIR * (weather_wind * 4.0);
         let runner = self.runner.as_ref();
+        let film = self.film.as_ref();
+        let shown = film.is_none_or(|f| !f.advance);
 
-        for entry in &mut self.cloth {
+        for (i, entry) in self.cloth.iter_mut().enumerate() {
             if !entry.submitted {
                 continue;
             }
@@ -3592,8 +3738,12 @@ impl PresentationSim {
                     }
                 }
             } else {
-                for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                for surface in std::iter::once(&entry.coarse).chain(&entry.fine).filter(|_| shown) {
                     surface.write(q, deltas, When::Before, &entry.sim, entry.last_root, &mut self.cpu_scratch);
+                }
+                // What moves from here is the tick before, not the last picture.
+                if let Some(held) = film.and_then(|f| f.held_cloth(i)) {
+                    entry.sim.resume(held);
                 }
                 entry.sim.colliders = entry
                     .local_colliders
@@ -3601,12 +3751,18 @@ impl PresentationSim {
                     .map(|c| c.transform(entry.pending_root))
                     .collect();
                 if entry.pending_reset {
-                    entry.sim.reset(entry.pending_root);
+                    if let Some(film) = film {
+                        entry.sim.mend(None);
+                        entry.sim.reset(entry.pending_root);
+                        entry.sim.time = film.clock;
+                    } else {
+                        entry.sim.reset(entry.pending_root);
+                    }
                 } else {
                     entry.sim.set_root_transform(entry.pending_root);
                     entry.sim.step(dt);
                 }
-                for surface in std::iter::once(&entry.coarse).chain(&entry.fine) {
+                for surface in std::iter::once(&entry.coarse).chain(&entry.fine).filter(|_| shown) {
                     surface.write(q, deltas, When::Now, &entry.sim, entry.pending_root, &mut self.cpu_scratch);
                 }
                 entry.gpu_prepared = None;
@@ -3614,7 +3770,7 @@ impl PresentationSim {
             entry.initialized = true;
         }
 
-        for entry in &mut self.grooms {
+        for (i, entry) in self.grooms.iter_mut().enumerate() {
             if !entry.submitted {
                 continue;
             }
@@ -3648,10 +3804,19 @@ impl PresentationSim {
                 }
                 entry.gpu_prepared = Some(prep);
             } else {
+                if let Some(held) = film.and_then(|f| f.held_hair(i)) {
+                    entry.sim.resume(held);
+                }
                 if entry.pending_reset {
                     entry.sim.reset_to_pose(entry.pending_head);
+                    if let Some(film) = film {
+                        entry.sim.time = film.clock;
+                    }
                 } else {
                     entry.sim.step(entry.pending_head, dt);
+                }
+                if !shown {
+                    continue;
                 }
                 self.hair_world_scratch.resize(entry.bindings.len(), Vec3::ZERO);
                 entry
@@ -4725,6 +4890,40 @@ mod tests {
             run_a.iter().step_by(8).map(|x| x.abs()).fold(0.0f32, f32::max) > 1e-4,
             "offline deterministic run must produce non-zero cloth displacement"
         );
+
+        // 6. A film steps from the state held for the tick before, so other draws in between
+        // leave no trace. The way there touches neither the banks nor the form of the picture.
+        let film = |v: &mut crate::visual::Visuals, from: Option<&Arc<Held>>, tick: u32, share: f32, advance: bool| {
+            v.set_film_motion(Some(FilmMotion { from: from.cloned(), clock: tick as f32 / 60., advance }), true);
+            v.set_wind(2.0, 0.0);
+            v.set_presentation_sim(share / 60.0, true, false);
+            v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64, None);
+        };
+        let ranges = |v: &crate::visual::Visuals| [fine_cape_key, hair_key].map(|key| v.presentation_sim_bank_range(key).unwrap());
+        let read = |v: &crate::visual::Visuals, ranges: [(u32, u32); 2]| {
+            let all: Vec<f32> = read_buf(&d, &q, &v.deltas, (v.deltas.size() / 4) as usize);
+            ranges.map(|(off, bytes)| all[(off / 4) as usize..((off + bytes) / 4) as usize].to_vec())
+        };
+        let banks = |v: &crate::visual::Visuals| read(v, ranges(v));
+        let mut held: Option<Arc<Held>> = None;
+        let mut early = None;
+        for tick in 1..=30 {
+            let shown = (tick == 9).then(|| (ranges(&visuals), banks(&visuals)));
+            film(&mut visuals, held.as_ref(), tick, 1., true);
+            if let Some((at, shown)) = shown {
+                assert_eq!(shown, read(&visuals, at), "a step on the way must not reach the picture");
+                early = held.clone();
+            }
+            held = Some(Arc::new(visuals.hold_presentation_sim()));
+        }
+        film(&mut visuals, held.as_ref(), 31, 0.5, false);
+        let alone = banks(&visuals);
+        film(&mut visuals, None, 1, 1., false);
+        film(&mut visuals, early.as_ref(), 9, 0.25, false);
+        assert_ne!(alone, banks(&visuals));
+        film(&mut visuals, held.as_ref(), 31, 0.5, false);
+        assert_eq!(alone, banks(&visuals), "a film draw must not depend on the draws before it");
+        assert!(alone.iter().all(|b| b.chunks(8).any(|v| vec3(v[0], v[1], v[2]).length() > 0.005)));
     }
 
     #[test]

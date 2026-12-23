@@ -77,6 +77,13 @@ fn spans(seq: &Sequence) -> Vec<Span> {
     spans
 }
 
+/// The frame at which a shot shows the take's time `t`, on its first visit. Its
+/// ends hold.
+pub(super) fn visit(seq: &Sequence, shot: usize, t: f64) -> f64 {
+    let spans = spans(seq).into_iter().filter(|s| s.shot == shot);
+    spans.min_by(|a, b| a.distance(t).total_cmp(&b.distance(t))).map_or(0., |s| s.frame(seq, t))
+}
+
 pub(super) fn schedule(d: &Director, build: &str, shadows: u32) -> Result<(Policy, Vec<Value>)> {
     let ticks = d.seq.take_end().saturating_add(1);
     ensure!(

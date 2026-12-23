@@ -61,6 +61,9 @@ pub(super) struct Worker {
     pub readback_bytes: u64,
     pub batches: u32,
     pub history: history::Usage,
+    /// The level at hand has cloth, hair, ribbons or droplets.
+    simulates: bool,
+    told: lead::Told,
 }
 impl Worker {
     pub fn new(db: &Db, build: &Path, client: &Path) -> Result<Self> {
@@ -94,6 +97,8 @@ impl Worker {
             readback_bytes: 0,
             batches: 1,
             history: history::Usage::default(),
+            simulates: false,
+            told: lead::Told::default(),
         })
     }
     fn spawn(
@@ -124,6 +129,38 @@ impl Worker {
         });
         Ok((process, results))
     }
+    /// Draw `frame`. A worker that has to simulate its way there says so, and
+    /// gets the ticks to go through.
+    pub fn draw(
+        &mut self,
+        director: &clock::Director,
+        shot: &timeline::Shot,
+        frame: u32,
+        message: &Value,
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Value> {
+        if self.simulates {
+            let mut message = message.clone();
+            self.told.attach(director, shot, frame, &mut message)?;
+            let report = self.request(&message, check)?;
+            if report["lead"] != true {
+                return Ok(report);
+            }
+        } else {
+            let report = self.request(message, check)?;
+            if report["lead"] != true {
+                return Ok(report);
+            }
+        }
+        // The first such frame, or the first of a fresh browser.
+        self.simulates = true;
+        self.told.clear();
+        let mut message = message.clone();
+        self.told.attach(director, shot, frame, &mut message)?;
+        let report = self.request(&message, check)?;
+        ensure!(report["lead"] != true, "the film worker lost its simulation");
+        Ok(report)
+    }
     pub fn request(
         &mut self,
         message: &Value,
@@ -147,7 +184,7 @@ impl Worker {
         if message["op"] == "start" {
             self.setup = Some((message.clone(), report.clone()));
         } else {
-            if matches!(message["op"].as_str(),Some("plane"|"masks"))
+            if report["lead"] != true && matches!(message["op"].as_str(),Some("plane"|"masks"))
                 && let Some((setup,_))=&self.setup
                 && let Some(policy)=setup.get("pluginHistory") {
                 self.history.observe(policy,&report["pluginHistory"])?;

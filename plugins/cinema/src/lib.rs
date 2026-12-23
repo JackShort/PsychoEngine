@@ -32,6 +32,7 @@ mod direct;
 mod framing;
 mod history;
 mod inspection;
+mod lead;
 mod levels;
 mod lights;
 mod media;

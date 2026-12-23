@@ -148,6 +148,12 @@ impl GlowWatch {
 /// this width and covers that much less of it. The model shader holds the
 /// same number.
 pub const STRAND_PIXELS: f32 = 1.;
+/// Where a live piece hangs: at the bone that carries it, or at its own node.
+fn sim_root(sims: &crate::gpu_sim::PresentationSim, key: crate::gpu_sim::SimPieceKey, matrix: Mat4, pose: &Pose) -> Mat4 {
+    sims.piece_dominant_bone(key)
+        .and_then(|(skin, bone)| pose.joints.get(pose.starts.get(skin)? + bone))
+        .map_or(matrix, |joint| matrix * *joint)
+}
 /// Frames over which strands fade in over their cards, or out.
 pub const STRAND_FADE: f32 = 8.;
 /// One frame's step of that fade. A cut in the view lands at once.
@@ -1121,6 +1127,8 @@ struct Planner {
     sim_dt: f32,
     sim_offline: bool,
     sim_reset: bool,
+    /// Particles collide with the boxes of the scene, which an advancing draw then collects.
+    sim_obstacles: bool,
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
@@ -1371,6 +1379,7 @@ impl Planner {
             sim_dt: 0.,
             sim_offline: false,
             sim_reset: true,
+            sim_obstacles: false,
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
@@ -1493,7 +1502,13 @@ impl Planner {
         let sun_frustums = self.sun_frustums;
         let mut current = vec![];
         let has_any_pres_sim = !self.pres_sim.is_empty();
+        // Between the pictures of a film only the simulation runs. It needs
+        // the actors that wear cloth and hair, and whatever sparks can hit.
+        let advancing = self.pres_sim.advancing();
         for (root_index, root) in self.roots.iter_mut().enumerate() {
+            if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
+                continue;
+            }
             let mut driven = false;
             let pose = root.controller.as_deref().and_then(&mut lookup);
             let parent = if let Some(v) = &pose {
@@ -1695,6 +1710,20 @@ impl Planner {
                     bounds.union(aabb);
                     seen.union(reach);
                 }
+                if advancing {
+                    for (i, &(matrix, ..)) in current.iter().enumerate() {
+                        for high_lod in [false, true] {
+                            let key = crate::gpu_sim::SimPieceKey { root_index, part_index, piece_index: i, high_lod };
+                            if self.pres_sim.has_piece(key) {
+                                let root = sim_root(&self.pres_sim, key, matrix, &part.pose);
+                                self.pres_sim.submit_piece(key, root, false, false, true);
+                            }
+                        }
+                    }
+                    if !self.sim_obstacles {
+                        continue;
+                    }
+                }
                 let center = bounds.center();
                 let r = bounds.radius();
                 // Refine, sort and estimate texel demand for the view that
@@ -1715,6 +1744,12 @@ impl Planner {
                     (sight.first(), false, 0.)
                 };
                 let last_high=part.high;
+                // The boxes that sparks hit on the way to a picture must not follow the form
+                // that the picture before it chose.
+                let drawn=(part.high,part.tress);
+                if advancing {
+                    (part.high,part.tress)=(false,0.);
+                }
                 let away = center.distance(self.focus);
                 let pad = 0.02;
                 let mut part_cascades = [false; crate::cascades::CASCADES];
@@ -1736,7 +1771,9 @@ impl Planner {
                     }
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
-                    part.high=loaded&&wanted;
+                    if !advancing {
+                        part.high=loaded&&wanted;
+                    }
                 }
                 let section_mask = if driven { state.section_mask } else { part.section_mask };
                 // Classify rigid driven parts dynamically while they move, fade or
@@ -1789,7 +1826,7 @@ impl Planner {
                 // on screen and cards below that. The limit to leave is
                 // lower than the one to enter, and the change takes a few
                 // frames: strands thin out over cards that are still there.
-                if model.strand_pixels > 0. {
+                if model.strand_pixels > 0. && !advancing {
                     let mut wide = 0f32;
                     for (i, piece) in model.pieces.iter().enumerate() {
                         if piece.tress == Some(Tress::Strands) {
@@ -2202,6 +2239,9 @@ impl Planner {
                             push(b, volume.coverage,Some(volume.rest))
                         }
                     }
+                    if advancing {
+                        continue;
+                    }
                     let bc = b.center();
                     let br = b.radius();
                     let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
@@ -2295,20 +2335,7 @@ impl Planner {
                         if self.pres_sim.has_piece(sim_key)
                             && self.morphs.rows.len() + 2 <= self.descriptor_limit
                         {
-                            let sim_root = match self.pres_sim.piece_dominant_bone(sim_key) {
-                                Some((skin_idx, bone_idx))
-                                    if part
-                                        .pose
-                                        .starts
-                                        .get(skin_idx)
-                                        .and_then(|&start| part.pose.joints.get(start + bone_idx))
-                                        .is_some() =>
-                                {
-                                    let start = part.pose.starts[skin_idx];
-                                    matrix * part.pose.joints[start + bone_idx]
-                                }
-                                _ => matrix,
-                            };
+                            let sim_root = sim_root(&self.pres_sim, sim_key, matrix, &part.pose);
                             if let Some(desc) = self.pres_sim.submit_piece(
                                 sim_key,
                                 sim_root,
@@ -2714,6 +2741,9 @@ impl Planner {
                     }
                 }
                 part.drawn = visible;
+                if advancing {
+                    (part.high,part.tress)=drawn;
+                }
             }
             if self.stats.submitted != before {
                 self.stats.visible += 1;
@@ -3446,6 +3476,15 @@ impl Visuals {
         self.planner.sim_reset = reset;
         self.planner.sim_dt = dt.clamp(0.0, crate::gpu_sim::MAX_SIM_DT);
         self.planner.sim_offline = offline;
+    }
+    /// How the next `update` of a film moves cloth and hair. `obstacles` also collects the boxes
+    /// of the scene when it only advances them.
+    pub fn set_film_motion(&mut self, film: Option<crate::gpu_sim::FilmMotion>, obstacles: bool) {
+        self.planner.pres_sim.set_film(film);
+        self.planner.sim_obstacles = obstacles;
+    }
+    pub fn hold_presentation_sim(&self) -> crate::gpu_sim::Held {
+        self.planner.pres_sim.hold()
     }
     pub fn uses_presentation_sim(&self) -> bool {
         !self.planner.pres_sim.is_empty()

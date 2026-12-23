@@ -152,9 +152,21 @@ Each mutating request takes its own key. Reuse a key for an identical retry only
 
 Override `width` and `height` with even dimensions from 64 × 64 to 3840 × 2160. Set `temporal` and `spatial` independently from 1 to 32, with at most 256 samples per exposure, `warmup` from 0 to 64, `rays` from 1 to 192, and `shadows` to 2048 or 4096. `tileSize` is a readback stripe height of 1–256 rows. The camera, GI, filters and full-resolution GPU attachments span the complete image. A smaller stripe does not make an oversized image fit device memory.
 
-Every view starts from a reconstructed replay and fresh GI state. `gpuSim` particles start afresh with it: every particle still alive is flown from its birth to that moment, so a frame rendered alone matches the same frame of the whole film. Their ribbons and `subEmitter` droplets only show what happens within the exposure. Warm-up draws integrate the engine's dynamic irradiance field. A centered shutter samples motion within each exposure. Stratified subpixel and lens samples default to a deterministic rotation tied to the take, shot and frame. Supply an explicit [sampling seed](#lock-camera-sampling-across-takes) to compare different recordings. Parallel pupil shifts preserve the focused plane. The worker accumulates radiance in floating point before display mapping. It does not consume real-time adaptive resolution, TAA or wall-clock animation state. The GI and shadow algorithms remain those of the WebGPU game renderer.
+Every view starts from a reconstructed replay and fresh GI state. `gpuSim` particles start afresh with it: every particle still alive is flown from its birth to that moment, so a frame rendered alone matches the same frame of the whole film. [Live cloth, hair, ribbons and droplets](#cloth-hair-ribbons-and-droplets) are simulated up to it. Warm-up draws integrate the engine's dynamic irradiance field. A centered shutter samples motion within each exposure. Stratified subpixel and lens samples default to a deterministic rotation tied to the take, shot and frame. Supply an explicit [sampling seed](#lock-camera-sampling-across-takes) to compare different recordings. Parallel pupil shifts preserve the focused plane. The worker accumulates radiance in floating point before display mapping. It does not consume real-time adaptive resolution, TAA or wall-clock animation state. The GI and shadow algorithms remain those of the WebGPU game renderer.
 
 For plugins with persistent GPU buffers or textures, opt into [fixed-tick plugin history](cinema-plugin-history.md) with `pluginHistory:"ticks"`. The plan reports its separate replay and memory budgets. Ordinary GI warmup alone cannot reconstruct earlier plugin ticks.
+
+### Cloth, hair, ribbons and droplets
+
+[Live cloth and hair](cloth.md), and the ribbons and `subEmitter` droplets of `gpuSim` particles, depend on where they have been. When a level has any of them, the worker simulates its way to each exposure one tick at a time, without drawing. It uses the poses, weather and camera that the shot has at each tick, and its first or last frame outside of it. There is nothing to switch on, and a level without any of them costs nothing extra.
+
+- The way starts from rest 480 ticks (8 seconds) before the first tick that the shot shows, or where the level was entered if that is later. A shot longer than 1,800 ticks (30 seconds) starts over from rest every 1,800 ticks, again 480 ticks ahead and out of sight.
+- The start depends on the shot and the frame alone. A frame rendered by itself, after a resume or within the whole film is therefore the same. Consecutive frames go on from each other, so only the first frame of a worker or a shot pays for the whole way.
+- After 480 ticks a cape, a flag or long hair no longer shows how it started, unless its `damping` and `drag` are both 0. Tears in cloth that are older than the start are not there.
+- Films simulate cloth and hair on the CPU and live play uses the GPU, except for cloth that can tear. Both follow the same rules, but a cape that swings fast can hang differently.
+- Droplets start where and when they do in live play. Their scatter is drawn from another random sequence.
+- Particles collide with the scene and not with `depthBuffer`, whose picture would be that of another moment.
+- `reports.<pass>.simulation` in `frames/<frame>.json` gives the `ticks` and `seconds` that a pass or the interface spent on the way. Visibility masks come first in a frame and are not counted.
 
 ### Channels and sound
 

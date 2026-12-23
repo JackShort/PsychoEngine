@@ -145,7 +145,7 @@ try{
       steps=0;told=Date.now()
       try{
         report=await page.evaluate(async msg=>window.film[msg.op](msg),msg)
-        if(sink.offset!==limit)throw Error('truncated film data: '+sink.offset+' / '+limit)
+        if(!report.lead&&sink.offset!==limit)throw Error('truncated film data: '+sink.offset+' / '+limit)
       }finally{fs.closeSync(sink.fd);sink=null}
     }
     if(errors.length)throw Error(errors.join('\n'))

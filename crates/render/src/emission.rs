@@ -136,6 +136,7 @@ struct Birth {
     rotation: Quat,
     color: Vec4,
 }
+#[derive(Clone, Copy)]
 struct Pending {
     slot: u32,
     birth: Birth,
@@ -145,7 +146,7 @@ struct Pending {
 ///
 /// Slots form a ring. Every particle of an emitter shares one lifetime, so the next slot in the
 /// ring is always the first to free up.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Births {
     /// Cumulative births taken so far, counted as `source` counts them.
     taken: Option<u32>,
@@ -469,6 +470,25 @@ pub(super) struct Simulation {
     seconds: f32,
     observed: Shared<Option<Value>>,
 }
+/// All stateful particles at one tick of a film.
+pub(super) struct Held {
+    /// Births, and where the emitter was in the last step.
+    sites: Vec<(Births, Option<Vec3>, Vec3)>,
+    seconds: [f32; 2],
+    tick: u32,
+    clock: f64,
+    step: f32,
+    reset_pending: bool,
+    recorded: Option<bool>,
+    frame_seq: u32,
+    states: Buffer,
+    stats: Buffer,
+}
+impl Held {
+    pub fn bytes(&self) -> usize {
+        (self.states.size() + self.stats.size()) as usize
+    }
+}
 impl Simulation {
     pub fn new(d: &Device, p: &world::Project) -> Self {
         let limits = p.budgets().particles;
@@ -709,6 +729,58 @@ impl Simulation {
             self.last_seconds = None;
         }
         start
+    }
+    /// Whether a picture shows more than the particles in flight, which can be flown to their age:
+    /// a trail behind them, or what they left on impact.
+    pub fn remembers(&self) -> bool {
+        self.sub_capacity > 0 || self.stateful_sites.iter().any(|s| s.ribbon_segments >= 2)
+    }
+    /// Whether a particle can hit the scene.
+    pub fn collides(&self) -> bool {
+        self.stateful_sites.iter().any(|s| {
+            let c = s.site.source.simulation.as_ref().unwrap();
+            c.collide_scene.as_ref().is_some_and(|c| c.enabled)
+        })
+    }
+    /// Keep what the last recorded step left, for `resume`.
+    pub fn hold(&self, d: &Device, e: &mut w::CommandEncoder) -> Held {
+        let copy = |e: &mut w::CommandEncoder, b: &Buffer| {
+            let to = gpu::empty(d, "held particles", Usage::COPY_SRC | Usage::COPY_DST, b.size() as usize);
+            e.copy_buffer_to_buffer(b, 0, &to, 0, b.size());
+            to
+        };
+        Held {
+            sites: self.stateful_sites.iter().map(|s| (s.births.clone(), s.left, s.at)).collect(),
+            seconds: [self.last_seconds.unwrap_or_default(), self.stepped_seconds],
+            tick: self.tick,
+            clock: self.clock,
+            step: self.step,
+            reset_pending: self.reset_pending.get(),
+            recorded: self.recorded.get(),
+            frame_seq: self.frame_seq,
+            states: copy(e, &self.state_ping[self.ping.get()]),
+            stats: copy(e, &self.stats),
+        }
+    }
+    /// Go on from there in `world`, whatever was drawn since, even if this is a new simulation of
+    /// the same level. Submit `e` before the next `prepare`.
+    pub fn resume(&mut self, world: u32, held: &Held, e: &mut w::CommandEncoder) {
+        self.world = world;
+        for (site, (births, left, at)) in self.stateful_sites.iter_mut().zip(&held.sites) {
+            site.births.clone_from(births);
+            site.left = *left;
+            site.at = *at;
+        }
+        self.last_seconds = Some(held.seconds[0]);
+        self.stepped_seconds = held.seconds[1];
+        self.tick = held.tick;
+        self.clock = held.clock;
+        self.step = held.step;
+        self.reset_pending.set(held.reset_pending);
+        self.recorded.set(held.recorded);
+        self.frame_seq = held.frame_seq;
+        e.copy_buffer_to_buffer(&held.states, 0, &self.state_ping[self.ping.get()], 0, held.states.size());
+        e.copy_buffer_to_buffer(&held.stats, 0, &self.stats, 0, held.stats.size());
     }
     pub fn has_stateful(&self) -> bool {
         self.primary_slots > 0

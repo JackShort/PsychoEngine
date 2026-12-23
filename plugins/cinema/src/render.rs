@@ -277,8 +277,11 @@ pub(super) fn execute_detailed(
                 name,
                 cmd["samples"].as_array().map_or(0, Vec::len),
             )?;
+            let &(shot, _) = seq.views(frame).iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .context("uncovered frame")?;
             let mut report = worker
-                .request(&cmd, &mut || progress.pulse())
+                .draw(&director, shot, frame, &cmd, &mut || progress.pulse())
                 .with_context(|| format!("frame {frame:06}, pass {name}"))?;
             ensure!(
                 report["samples"].as_u64() == cmd["samples"].as_array().map(|v| v.len() as u64),

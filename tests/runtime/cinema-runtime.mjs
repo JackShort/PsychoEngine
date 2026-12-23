@@ -107,7 +107,8 @@ export async function send(bytes){
 export async function start(config,onVerified){
   settings=config
   timeline=config.pluginHistory
-  cache=undefined
+  cache=run=undefined
+  paths.clear()
   workerSteps=0
   module??=await WebAssembly.compileStreaming(fetch('player_bg.wasm'))
   const [world,orders,meta,base,runtime]=await Promise.all([
@@ -310,6 +311,44 @@ function historyUse(sample,report){
   report.seconds+=(performance.now()-started)/1000
 }
 
+// Cloth, hair, ribbons and the droplets that particles leave depend on where
+// they have been. Before an exposure, take them from rest through the ticks
+// that lead there. Every draw then goes on from the tick before its own, so a
+// picture never depends on the frame before it or on a resumed worker.
+let run
+const paths=new Map()
+async function simulate(group,message,report){
+  await seek(group[0])
+  run=undefined
+  if(!r.filmSimulates?.())return true
+  for(const {run,first,rows} of message.leads??[]){
+    const path=paths.get(run.join())??[]
+    if(path.length<first-run[1])return false
+    if(rows.length)path.splice(first-run[1],Infinity,...rows)
+    paths.set(run.join(),path)
+  }
+  const lead=message.leads?.find(row=>row.shot===group[0].shot)??message.leads?.[0]
+  // The caller sends them and asks again.
+  if(!lead)return false
+  const started=performance.now()
+  const [shot,from]=run=lead.run
+  const path=paths.get(run.join())
+  const goals=[...new Set(group.map(sample=>sample.tick-1))].filter(tick=>tick>=from).sort((a,b)=>a-b)
+  const starts=r.filmSimulationOpen(shot,from,Uint32Array.from(goals))
+  for(const [i,goal] of goals.entries())
+    for(let tick=starts[i]+1;tick<=goal;tick++){
+      const row=path[tick-from]
+      if(row?.tick!==tick)throw Error('no way through tick '+tick)
+      await seek(row)
+      r.filmSimulationStep(g,JSON.stringify({...row.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,
+        rays:settings.rays,debug:0,audit:false,filmRun:run}),tick===goal)
+      // Bound the backlog.
+      if((++report.ticks&15)===0){await r.filmPixels(0,1);finished()}
+    }
+  report.seconds+=(performance.now()-started)/1000
+  return true
+}
+
 // Decoding a page takes far longer than finding or uploading its tiles, so it
 // runs in the player's decode workers.
 const decoders=[]
@@ -357,7 +396,7 @@ async function loadTiles(group){
   for(const sample of group){
     await seek(sample)
     if(scratch)historyUse(sample,scratch)
-    if(!r.draw(g,JSON.stringify({...sample.camera,tilesOnly:true,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
+    if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,tilesOnly:true,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays:settings.rays,debug:0,audit:false})))
       throw Error('GPU sample lost at tick '+sample.tick)
     r.filmTiles(!frames,++frames===group.length)
     // Bound the backlog even for long exposures.
@@ -377,11 +416,13 @@ async function loadTiles(group){
   return settled.report
 }
 
-export async function plane({channel,debug,samples,previous,warmup,measure,pluginHistory}){
+export async function plane(message){
+  const {channel,debug,samples,previous,warmup,measure,pluginHistory}=message
   if(timeline?.key!==pluginHistory?.key)throw Error('mismatched plane history schedule')
   const history=timeline&&historyReport()
   const {width,height,tileSize,rays,tickHashes}=settings
   const start=performance.now()
+  const simulation={ticks:0,seconds:0}
   let n=0,weight=0,draws=0,firstLight,lastLight
   const visits=[],virtualTiles=[]
   const partial=new Map()
@@ -392,7 +433,7 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
       if(changed&&!reset)throw Error('replay level crossed without a camera cut')
       if(visits.at(-1)?.levelSince!==active.levelSince)visits.push({...active,tick})
     }
-    const options={...camera,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
+    const options={...camera,filmRun:run,clearGi:reset,cut:reset,scale:1,jitter:false,gi:0,rays,debug,audit}
     if(history)historyUse(sample,history)
     if(!r.draw(g,JSON.stringify(options)))throw Error('GPU sample lost at tick '+tick)
     draws++
@@ -404,7 +445,9 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
       let end=n+1
       while(end<samples.length&&!samples[end].reset)end++
       const group=samples.slice(n,end)
-      if(history)await historyPrepare(channel==='motion'&&previous?[...group,previous]:group,history)
+      const poses=channel==='motion'&&previous?[...group,previous]:group
+      if(history)await historyPrepare(poses,history)
+      if(!await simulate(poses,message,simulation))return {lead:true}
       const report=await loadTiles(group)
       if(report)virtualTiles.push(report)
     }
@@ -449,6 +492,7 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
   }
   return {samples:n,draws,...(levels?{visits}:{}),seconds:(performance.now()-start)/1000,
     ...(history?{pluginHistory:history}:{}),
+    ...(run?{simulation}:{}),
     ...(virtualTiles.length?{virtualTiles}:{}),
     lighting:report.lighting,irradiance:{initial:firstLight,resolved:lastLight},
     ...(samples.at(-1).camera.filmLights?.length?{lastSampleLights:{
@@ -460,7 +504,8 @@ export async function plane({channel,debug,samples,previous,warmup,measure,plugi
 }
 // The player's interface at a frame's own tick, over nothing. The scene draw
 // before it gives its camera, and the depth that hides markers in the world.
-export async function interface_({sample,options}){
+export async function interface_(message){
+  const {sample,options}=message
   const {width,height,rays,tileSize}=settings
   host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
     presentation:JSON.parse(await read('manifest.json',true)).presentation})
@@ -469,14 +514,16 @@ export async function interface_({sample,options}){
   await host.advance(sample.tick,tick=>{
     if(g.seek(tick)!==tick||g.digest()!==settings.tickHashes[tick])throw Error('interface replay mismatch at tick '+tick)
   },()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
+  const simulation={ticks:0,seconds:0}
+  if(!await simulate([sample],message,simulation))return {lead:true}
   await seek(sample)
   if(history)historyUse(sample,history)
-  if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
+  if(!r.draw(g,JSON.stringify({...sample.camera,filmRun:run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
     throw Error('GPU sample lost at tick '+sample.tick)
   const pixels=await host.pixels(sample.camera.alpha??1)
   for(let row=0;row<height;row+=tileSize)
     await send(pixels.subarray(row*width*4,Math.min(row+tileSize,height)*width*4))
-  return {tick:sample.tick}
+  return {tick:sample.tick,...(run?{simulation}:{})}
 }
 export {interface_ as interface}
 export async function mix(input){
@@ -490,16 +537,18 @@ export async function mix(input){
 // Draw the full depth-tested ID buffer, then isolate each requested object
 // group with the same camera and coverage shader. Union each group before
 // comparing depths, so an actor overlapping their own mount counts once.
-export async function masks({camera:sample,tags}){
+export async function masks(message){
+  const {camera:sample,tags}=message
   const {camera}=sample
   const {width,height,rays,tileSize}=settings
   const history=timeline&&historyReport()
   if(history)await historyPrepare([sample],history)
+  if(!await simulate([sample],message,{ticks:0,seconds:0}))return {lead:true}
   await loadTiles([sample])
   await seek(sample)
   let draws=0
   const readIds=async(min,max)=>{
-    const opts={...camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:4,mask:[min,max,0,0]}
+    const opts={...camera,filmRun:run,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:4,mask:[min,max,0,0]}
     if(history)historyUse(sample,history)
     if(!r.draw(g,JSON.stringify(opts)))throw Error('lost mask sample')
     const ids=await r.objectIds()

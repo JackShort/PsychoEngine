@@ -755,7 +755,7 @@ pub fn visibility(
             None => labels,
         };
         let command = json!({"op":"masks","camera":c.central(),"tags":tags});
-        let response = worker.request(&command, check)?;
+        let response = worker.draw(d, shot, frame, &command, check)?;
         ensure!(response["masks"] == tags.len(), "incomplete mask set");
         let mut masks = worker.mask_reader(count * subjects.len())?;
         for (j, item) in subjects.iter_mut().enumerate() {
