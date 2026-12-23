@@ -276,10 +276,19 @@ fn pixels() -> impl Iterator<Item = (usize, Vec2)> {
 #[test]
 fn a_walking_figure_leaves_no_specks_of_its_shadow() {
     let Some(bench) = Bench::new() else { return };
-    let floor = vec3(0.62, 0.58, 0.5);
+    let paint = vec3(0.62, 0.58, 0.5);
     // Only the light on a still floor changes. Before the resolve told the rim of
     // a shadow from a missed detail, 85 to 160 pixels a frame kept old shade.
-    for (scale, soft, limit) in [(1., 3., 3.), (1., 0.6, 35.), (0.66, 3., 20.), (0.66, 0.6, 75.), (0.5, 3., 40.), (0.5, 0.6, 50.)] {
+    for (scale, soft, exposure, limit) in [
+        (1., 3., 1., 3.), (1., 0.6, 1., 35.),
+        (0.66, 3., 1., 20.), (0.66, 0.6, 1., 75.),
+        (0.5, 3., 1., 40.), (0.5, 0.6, 1., 50.),
+        // Dark paint must not turn the edge of a departing shadow
+        // into a stationary detail, even near the black point.
+        (1., 3., 0.35, 3.), (1., 0.6, 0.35, 35.),
+        (1., 3., 0.1, 3.), (1., 0.6, 0.1, 35.),
+    ] {
+        let floor = paint * exposure;
         let speed = 4.;
         let lit = |p, n| 0.3 + 0.7 * (walker(p, n, speed) / soft * 0.5 + 0.5).clamp(0., 1.);
         let kept = |n| n > 12 && n % 3 == 0;
@@ -293,8 +302,8 @@ fn a_walking_figure_leaves_no_specks_of_its_shadow() {
             })
             .sum();
         let specks = specks as f32 / frames.len() as f32;
-        eprintln!("scale {scale}: {specks} specks a frame beside a shadow with a rim of {soft} pixels");
-        assert!(specks <= limit, "scale {scale}, rim {soft}: {specks} specks a frame");
+        eprintln!("scale {scale}, exposure {exposure}: {specks} specks a frame beside a shadow with a rim of {soft} pixels");
+        assert!(specks <= limit, "scale {scale}, exposure {exposure}, rim {soft}: {specks} specks a frame");
     }
 }
 

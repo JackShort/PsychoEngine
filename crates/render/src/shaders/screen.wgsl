@@ -882,9 +882,9 @@ fn mark_depth(d:f32,left:bool)->f32{
     let bits=pack2x16float(vec2f(clamp(d,-65472.,65472.),0.))&0xfffeu;
     return unpack2x16float(bits|select(0u,1u,left)).x;
 }
-fn marked(d:vec4f)->bool{
+fn marks(d:vec4f)->u32{
     let bits=vec2u(pack2x16float(d.xy),pack2x16float(d.zw))&vec2u(0x00010001u);
-    return any(bits!=vec2u(0u));
+    return countOneBits(bits.x)+countOneBits(bits.y);
 }
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
@@ -1160,8 +1160,16 @@ fn marked(d:vec4f)->bool{
     // would leave a copy. Receding surfaces keep theirs, as their colour stays.
     // On a still pixel all the taps have to agree, so that a thin detail which
     // only some jitter phases catch is not taken for something that left.
-    let near_gap=max(.015,cur_d_abs*.004)+abs(d_slope.x)+abs(d_slope.y)+distance(f.eye.xyz,f.prev_eye.xyz);
-    if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||old_far<min_d-near_gap){
+    let slope=abs(d_slope.x)+abs(d_slope.y);
+    let near_gap=max(.015,cur_d_abs*.004)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
+    // Only the native path filters depth between samples. A dark grille
+    // can jump by more than the slope and another half texel of jitter.
+    let full_still=parked&&!upscaling;
+    let still_edge=full_still&&max_d-min_d>near_gap+.5*slope&&lo_y.x<.12;
+    // On a still grille, jitter can expose the gaps between slats. Only
+    // discard the old foreground here if the new surface is continuous.
+    let flat_reveal=old_far<min_d-near_gap&&(!full_still||max_d-min_d<near_gap);
+    if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||flat_reveal){
         let missing=max(lo_y-hist_y,hist_y-hi_y);
         if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,mark_depth(out_w,true));}
     }
@@ -1176,10 +1184,13 @@ fn marked(d:vec4f)->bool{
         let prev_hi=max(max(n,s),max(e,w));
         let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
         // Judged as the display shows it, or shadows on dim ground pass for equal.
-        let gap=max(disjoint.x,max(disjoint.y,disjoint.z))/clamp(1.6*sqrt(max(hi_y.x,prev_hi.x)),.2,1.);
+        let spread=max(disjoint.x,max(disjoint.y,disjoint.z));
+        let gap=spread/clamp(1.6*sqrt(max(hi_y.x,prev_hi.x)),.2,1.);
         replaced=gap>.04;
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
-        hold=(1.-smoothstep(.025,.10,gap))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
+        // On a still depth edge a bright slat can fall between samples. A
+        // darker phase must not magnify that difference and lose the slat.
+        hold=(1.-smoothstep(.025,.10,select(gap,spread,still_edge)))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
         // Holding is for a detail that this jitter phase missed. The rim of an
         // object or shadow that has left looks the same, and would stay behind as
@@ -1189,11 +1200,23 @@ fn marked(d:vec4f)->bool{
         let beyond=max(lo_y-hist_y,hist_y-hi_y);
         if hold>0.&&!moves&&max(beyond.x,max(beyond.y,beyond.z))>.004{
             let o=inv*max(1.5,1.5/scale);
-            if marked(textureGather(3,history,interpolate_color,old-o))
-                ||marked(textureGather(3,history,interpolate_color,old+o))
-                ||marked(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
-                ||marked(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y))){hold=0.;}
-            else{
+            // One missed slat can mark a single tap. A moving edge or
+            // receding shadow leaves several marks in the same footprint.
+            let changed=marks(textureGather(3,history,interpolate_color,old-o))
+                +marks(textureGather(3,history,interpolate_color,old+o))
+                +marks(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
+                +marks(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y)));
+            // Near black, a missed sample can mark more than one of the
+            // sixteen taps. Require a wider footprint there. On lighter
+            // ground and when upscaling, keep the shadow rim test below.
+            let darkest=min(lo_y.x,prev_lo.x);
+            // On a flat patch coming out of shade it is the old
+            // sample that is darker. Don't pin that shadow to the floor.
+            let shadow=hist_y.x<lo_y.x-.012&&hi_y.x-lo_y.x<=.035&&lo_y.x>=.025;
+            let detail=full_still&&darkest<.12&&!shadow;
+            let limit=select(select(2u,3u,still_edge),6u,darkest<.025);
+            if changed>=select(1u,limit,detail){hold=0.;}
+            else if !detail{
                 // A shadow with thin limbs never replaces a whole neighbourhood, so
                 // nothing marks its rim. But a missed detail falls back to what is
                 // there now on both sides, and a rim on one side only.

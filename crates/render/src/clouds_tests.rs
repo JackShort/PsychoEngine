@@ -1156,10 +1156,10 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
 }
 
-// Probe the shipped temporal pass at x = 0. Each column describes the HDR
+// Probe the shipped temporal pass at (0, 0). Each pixel describes the HDR
 // colour + depth, motion in pixels + reactive mask, and prior colour + depth.
-type TemporalColumn = [[f32; 4]; 3];
-fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32) -> TemporalColumn) -> f32> {
+type TemporalPixel = [[f32; 4]; 3];
+fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPixel) -> f32> {
     let (d, q) = gpu()?;
     const W: u32 = 64;
     const H: u32 = 8;
@@ -1175,10 +1175,10 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32) -> TemporalColumn)
     let vectors = Image::with_usage(&d, "motion", W, H, HDR, w::TextureUsages::COPY_DST);
     let history = Image::with_usage(&d, "previous", W, H, HDR, w::TextureUsages::COPY_DST);
     let result = Image::new(&d, "resolved", W, H, HDR);
-    Some(move |phase: f32, cut: bool, column: &dyn Fn(i32) -> TemporalColumn| {
+    Some(move |phase: f32, cut: bool, pixel: &dyn Fn(i32, i32) -> TemporalPixel| {
         for (slot, image) in [&source, &vectors, &history].into_iter().enumerate() {
             let pixels: Vec<_> = (0..W * H).map(|i| {
-                let mut p = column((i % W) as i32 - X as i32)[slot];
+                let mut p = pixel((i % W) as i32 - X as i32, (i / W) as i32 - (H / 2) as i32)[slot];
                 if slot == 1 { p[0] = (p[0] + phase) / W as f32; }
                 p.map(|v| half::f16::from_f32(v).to_bits())
             }).collect();
@@ -1191,6 +1191,14 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32) -> TemporalColumn)
         let mut f = Frame::default();
         f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
         f.lens = vec4(1., 2. * phase / W as f32, 0., 1.);
+        // Match the velocity from jitter so own_motion sees a stationary
+        // surface. A zero projection would flag every tap as moving.
+        f.previous = crate::lens::perspective_reverse_z(1., W as f32 / H as f32, 0.1, 100.);
+        let (inverse, direction) = crate::lens::inverse_clip_reverse_z(
+            Mat4::IDENTITY, f.previous, Vec2::new(f.lens.y, 0.), Vec3::ZERO, 0.1, 100.,
+        );
+        f.inv_clip = inverse;
+        f.camera_dir = direction.extend(0.);
         f.settings[1] = u32::from(cut);
         let params = upload(&d, "temporal frame", w::BufferUsages::UNIFORM, &[f]);
         let bind = group(&d, &pipe, &[
@@ -1213,7 +1221,7 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
     let sky = [0.95, 0.95, 0.95, 100.0];
     let wall = [0.05, 0.05, 0.05, 10.0];
     let resolve = |phase: f32, sky_motion: f32, depth: f32, cut: bool, reactive: f32| {
-        probe(phase, cut, &|x| {
+        probe(phase, cut, &|x, _| {
             let near = x > 0 || (x == 0 && phase < 0.);
             let history = match (x + 3).cmp(&0) {
                 std::cmp::Ordering::Less => sky,
@@ -1245,13 +1253,40 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     let wall = [0.05, 0.05, 0.05, 10.];
     for phase in [-0.375, 0.125] {
         let missed = |depth, cut, reactive, broad, speed| {
-            probe(phase, cut, &|x| {
+            probe(phase, cut, &|x, _| {
                 let prev = if x == -(speed as i32) || broad { [0.35, 0.35, 0.35, depth] } else { wall };
                 [wall, [speed, 0., reactive, 0.], prev]
             })
         };
         let strip = missed(10., false, 0., false, 0.);
         assert!((0.30..0.35).contains(&strip), "lost strip coverage {strip}");
+        // One isolated history flag can be a missed grille slat. A receding
+        // shadow leaves several changed pixels in the same neighbourhood.
+        let flagged = |two: bool| {
+            probe(phase, false, &|x, y| {
+                let mut old = if x == 0 { [0.35, 0.35, 0.35, 10.] } else { wall };
+                if x == 1 && (y == 1 || (two && y == -1)) {
+                    old[3] += 1. / 128.; // Low bit of the f16 depth at 10.
+                }
+                [wall, [0.; 4], old]
+            })
+        };
+        assert!(flagged(false) > 0.30, "isolated flag erased a stationary strip");
+        assert!(flagged(true) < 0.065, "held a moving edge");
+
+        // The same missed detail at a depth edge must disappear when a
+        // continuous background is revealed across the whole footprint.
+        let reveal = |edge: bool| {
+            probe(phase, false, &|x, _| {
+                let mut now = wall;
+                if edge && x > 0 { now[3] = 10.18; }
+                let l = if x == 0 { 0.35 } else { wall[0] };
+                [now, [0.; 4], [l, l, l, 9.875]] // Unmarked history depth.
+            })
+        };
+        assert!(reveal(true) > 0.30, "lost a stationary depth edge");
+        assert!(reveal(false) < 0.065, "held a departed foreground");
+
         for stale in [
             missed(10., true, 0., false, 0.),  // camera cut
             missed(75., false, 0., false, 0.), // no depth support
@@ -1262,7 +1297,7 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
             assert!((stale - wall[0]).abs() < 0.015, "unexpected trail {stale}");
         }
         // A change of colour alone can leave the luminance exactly the same.
-        let red = probe(phase, false, &|_| {
+        let red = probe(phase, false, &|_, _| {
             [[0., 0., 0.95, 10.], [0.; 4], [0.95, 0., 0., 10.]]
         });
         assert!(red < 0.015, "kept previous colour {red}");
@@ -1271,7 +1306,7 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     // both footprints contain the dark background. No carry across
     // independent motion or when a different surface covers the patch.
     let sliver = |far_speed, prior_background: bool| {
-        probe(-0.375, false, &|x| {
+        probe(-0.375, false, &|x, _| {
             let now = if x > 0 { [0.05, 0.05, 0.05, 11.] } else { wall };
             let prev = if x == 0 || !prior_background { [0.35, 0.35, 0.35, 8.] } else { wall };
             [now, [if x > 0 { far_speed } else { 0. }, 0., 0., 0.], prev]
@@ -1284,7 +1319,7 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     // A coherent pan can keep some coverage where contrast remains, but
     // the same pan over a flat reveal must still erase the previous line.
     let panning = |level| {
-        probe(0.125, false, &|x| {
+        probe(0.125, false, &|x, _| {
             let now = if x > 0 { [level, level, level, 10.] } else { wall };
             let prev = if x == -3 { [0.35, 0.35, 0.35, 10.] } else { wall };
             [now, [3., 0., 0., 0.], prev]
