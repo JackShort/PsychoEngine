@@ -122,7 +122,6 @@ What a solution needs, read from the code and not tried:
 - **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
 - **`native_pages.py`** *Owner: Claude (gaps-work), in progress.* fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
-- **Custom materials in cells.** *Owner: Claude (gaps-work), in progress.* `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
 
 ## Captures and films
 
