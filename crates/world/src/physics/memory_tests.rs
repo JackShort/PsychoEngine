@@ -218,3 +218,67 @@ fn no_edit_leaves_a_stale_contact() {
     assert!(done.len() == 9 && done.values().all(|&n| n >= 5), "{done:?}");
     assert!(reused > 5000, "only {reused} bodies at rest");
 }
+
+/// 300 boxes that rest on the ground, far more than `stacks` holds.
+fn field() -> Physics {
+    let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+    for k in 0..300u16 {
+        let at = [f32::from(k % 20) - 10., 0.21, f32::from(k / 20)];
+        put(&mut w, &format!("f{k:03}"), body(cube(0.2, 0.2, 0.2)), at);
+    }
+    w
+}
+
+/// Run `f` on a new thread, which keeps no memory yet.
+fn afresh<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|s| s.spawn(f).join().unwrap())
+}
+
+#[test]
+fn a_small_or_empty_world_gives_the_memory_of_a_large_one_back() {
+    let _turn = thread_turn();
+    let t = Terrain::default();
+    let run = |w: &mut Physics, ticks: u32| {
+        for _ in 0..ticks {
+            w.step(&t, 0.).unwrap();
+        }
+        solver::kept_bytes()
+    };
+    let alone = afresh(|| run(&mut stacks(), 200));
+    afresh(|| {
+        let large = run(&mut field(), 30);
+        assert!(large > 5 * alone, "{large} and {alone} bytes");
+        let mut w = stacks();
+        assert!(run(&mut w, 100) > large / 2, "given back too soon");
+        // The tick after the release has no memory, and that must not show.
+        for tick in 0..40 {
+            step_both(&mut w, &t, &format!("around the release, tick {tick}"));
+        }
+        let kept = run(&mut w, 1);
+        assert!(kept <= 2 * alone, "still {kept} of {large} bytes, {alone} are enough");
+    });
+    afresh(|| {
+        run(&mut field(), 30);
+        let mut empty = Physics::new(PhysicsConfig::default()).unwrap();
+        assert!(run(&mut empty, 100) > 0);
+        assert_eq!(run(&mut empty, 40), 0);
+    });
+}
+
+#[test]
+fn worlds_of_different_size_that_take_turns_keep_the_memory() {
+    let _turn = thread_turn();
+    let t = Terrain::default();
+    afresh(|| {
+        let (mut large, mut small) = (field(), stacks());
+        for _ in 0..30 {
+            large.step(&t, 0.).unwrap();
+        }
+        let full = solver::kept_bytes();
+        for tick in 0..400 {
+            // The large world gets one tick in a hundred.
+            if tick % 100 == 0 { &mut large } else { &mut small }.step(&t, 0.).unwrap();
+            assert!(solver::kept_bytes() > full / 2, "allocated anew at tick {tick}");
+        }
+    });
+}

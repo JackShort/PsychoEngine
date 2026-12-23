@@ -472,11 +472,60 @@ fn recycle<'b>(mut bodies: Vec<Rigid>) -> Vec<Rigid<'b>> {
     bodies.into_iter().map(|_| unreachable!("the list is empty")).collect()
 }
 
+/// What a thread keeps from tick to tick, so a tick need not ask the system
+/// for megabytes of fresh memory. It belongs to the thread and not to a world,
+/// so no state, digest, save or rollback contains it. A thread that never
+/// steps again keeps its last buffers until it ends.
+#[derive(Default)]
+struct Kept {
+    /// The body list of the last tick, emptied.
+    bodies: Vec<Rigid<'static>>,
+    scratch: constraints::Scratch,
+    /// The most bodies and pairs of a tick since the buffers were new.
+    most: usize,
+    /// Ticks in a row that needed far less than that.
+    slack: u32,
+}
+
+/// Ticks after which buffers that are far too large are given back. Worlds of
+/// different size that take turns on a thread never wait that long.
+const SLACK_TICKS: u32 = 2 * crate::HZ;
+/// Buffers for this many bodies and pairs are too small to give back.
+const SLACK_LEAST: usize = if cfg!(debug_assertions) { 64 } else { 1024 };
+
+impl Kept {
+    /// Give the buffers back when many ticks in a row needed less than a
+    /// quarter of them. The next tick then starts without any memory.
+    fn settle(&mut self, need: usize) {
+        self.most = self.most.max(need);
+        if self.most < SLACK_LEAST || need >= self.most / 4 {
+            self.slack = 0;
+            return;
+        }
+        self.slack += 1;
+        if self.slack == SLACK_TICKS {
+            *self = Self::default();
+        }
+    }
+}
+
+/// A tick of a world without bodies.
+pub(super) fn rest() {
+    let mut kept = KEPT.take();
+    kept.settle(0);
+    KEPT.set(kept);
+}
+
+#[cfg(test)]
+pub(super) fn kept_bytes() -> usize {
+    let kept = KEPT.take();
+    let bytes = kept.bodies.capacity() * size_of::<Rigid>() + kept.scratch.bytes();
+    KEPT.set(kept);
+    bytes
+}
+
 thread_local! {
-    /// The body list of the last tick on this thread, emptied.
-    static BODIES: std::cell::Cell<Vec<Rigid<'static>>> = const { std::cell::Cell::new(Vec::new()) };
-    /// The buffers of the last tick on this thread.
-    static SCRATCH: std::cell::Cell<Option<constraints::Scratch>> = const { std::cell::Cell::new(None) };
+    static KEPT: std::cell::Cell<Kept> = std::cell::Cell::default();
 }
 
 #[derive(Clone, Copy)]
@@ -1096,7 +1145,8 @@ pub(super) fn step(
     }
     let gravity = vec(config.effective_gravity());
     let entries = world.bodies.iter().collect::<Vec<_>>();
-    let mut bodies = recycle(BODIES.take());
+    let mut kept = KEPT.take();
+    let mut bodies = recycle(std::mem::take(&mut kept.bodies));
     bodies.reserve(entries.len() + 1);
     crate::parallel::par_extend(&mut bodies, &entries, BODIES_PARALLEL_THRESHOLD, |_, &(id, e)| {
         Rigid::new(id, e, moves.get(id), config.plane)
@@ -1181,7 +1231,7 @@ pub(super) fn step(
     bodies.push(Rigid::new(GROUND_ID, &ground, None, config.plane));
     let mut seen = Observations::default();
     let stored = &world.joint_impulses;
-    let mut scratch = SCRATCH.take().unwrap_or_default();
+    let mut scratch = std::mem::take(&mut kept.scratch);
     let mut memory = Memory {
         motors: vec![0.; scene.links.len()],
         impulses: (0..scene.links.len())
@@ -1250,8 +1300,9 @@ pub(super) fn step(
         kick(&mut bodies, substep + 1)?;
         constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
+    let need = bodies.len() + memory.patches.len();
     memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies);
-    SCRATCH.set(Some(std::mem::take(&mut memory.scratch)));
+    kept.scratch = std::mem::take(&mut memory.scratch);
     let held = scene.held(&bodies);
     let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
     let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
@@ -1284,7 +1335,9 @@ pub(super) fn step(
     seen.finite(&bodies)?;
     // Nothing fails from here on, so the tick may use up the old state.
     let events = seen.events(&bodies, std::mem::take(&mut world.events));
-    BODIES.set(recycle(bodies));
+    kept.bodies = recycle(bodies);
+    kept.settle(need);
+    KEPT.set(kept);
     let mut frame_motions = frame_motions.into_iter();
     for (entry, (pose, quiet)) in world.bodies.values_mut().zip(outputs) {
         entry.pose = pose;

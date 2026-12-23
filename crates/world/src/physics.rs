@@ -1199,6 +1199,7 @@ impl Physics {
             return Err("Invalid water level".into());
         }
         if self.is_empty() {
+            solver::rest();
             return Ok(());
         }
         let moves = self.moves(terrain)?;

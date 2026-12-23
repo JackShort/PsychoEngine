@@ -597,6 +597,28 @@ pub(super) struct Scratch {
     large: Vec<Rows>,
 }
 
+#[cfg(test)]
+impl Scratch {
+    /// Bytes of all buffers. A new buffer must be named here to compile.
+    pub(super) fn bytes(&self) -> usize {
+        fn of<T>(list: &Vec<T>) -> usize {
+            list.capacity() * size_of::<T>()
+        }
+        let Self {
+            patches, known, ground: _, plane: _, near, candidates, earlier, fresh, unseen, touches, parent, slot,
+            islands, island_bodies, island_touches, island_links, tasks, large,
+        } = self;
+        let Near { valid: _, bounds, padded, pairs, ground } = near;
+        let rows = |Rows { moving, locals, contacts, joints }: &Rows| {
+            of(moving) + of(locals) + of(contacts) + of(joints)
+        };
+        of(patches) + of(known) + of(candidates) + of(earlier) + of(fresh) + of(unseen) + of(touches)
+            + of(parent) + of(slot) + of(islands) + of(island_bodies) + of(island_touches) + of(island_links)
+            + of(tasks) + of(large) + of(bounds) + of(padded) + of(pairs) + of(ground)
+            + large.iter().map(rows).sum::<usize>()
+    }
+}
+
 /// Flat ground as far as contacts depend on it. Other ground has none, so
 /// nothing about it is remembered.
 #[derive(Clone, Copy, PartialEq)]
@@ -679,6 +701,8 @@ struct Pass<'s, 'a> {
 }
 
 thread_local! {
+    /// Kept by every worker for as long as it lives. Only islands below
+    /// `ROWS_PARALLEL_THRESHOLD` come here, so it stays below two megabytes.
     static ROWS: RefCell<Rows> = RefCell::default();
 }
 
