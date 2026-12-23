@@ -807,7 +807,9 @@ impl Transport{
     self.rays=self.field.scheduled;
     self.changed=self.field.woken;
     f.trace=[self.field.list.len()as u32,rays,self.count as u32,changed as u32];
-    let wanted=world::reflections::select_nearest(&self.all_probes,focus,self.probe_capacity);
+    // The volumes stand where the level opened.
+    let origin=self.origin;
+    let wanted=world::reflections::select_nearest(&self.all_probes,focus-origin,self.probe_capacity);
     let first_probes=!self.probe_initialized;
     let mut probes_changed=false;
     if first_probes{
@@ -893,9 +895,9 @@ impl Transport{
     f.reflection_counts=[n,side,self.reflection_rays,first_layer];
     for (i,b) in f.reflections.iter_mut().enumerate() {
         if let Some(p)=self.probes.get(i){
-            b.center_fade=Vec3::from(p.center).extend(p.feather());
+            b.center_fade=(Vec3::from(p.center)+origin).extend(p.feather());
             b.extent_gain=Vec3::from(p.half_extents).extend(p.strength);
-            b.capture=p.origin().extend(0.);
+            b.capture=(p.origin()+origin).extend(0.);
         }else{
             *b=ReflectionBox::default();
         }
@@ -1285,6 +1287,15 @@ impl Transport{
     f.counts[3]=166;
     transport.update(&q,&mut f,vec3(far_x,-600.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
     assert_eq!(transport.cluster_focus[1],-600.);
+    // A streamed world that moves its origin takes the volumes along.
+    let far_ids:Vec<String>=transport.probes.iter().map(|p|p.id.clone()).collect();
+    let before=f.reflections;
+    f.counts[3]=167;f.origin=vec4(-1280.,0.,64.,0.);
+    transport.update(&q,&mut f,vec3(far_x-1280.,-600.,64.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    assert_eq!(transport.probes.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),far_ids);
+    for (old,new) in before.iter().zip(&f.reflections).take(expected_cap){
+        assert_eq!((new.center_fade,new.capture),(old.center_fade+f.origin,old.capture+f.origin));
+    }
 
     // Real GPU verification: write a distinct color into cubemap slice (high slot past old 64 cap on 2048-layer GPUs)
     // via the D2Array storage view and sample it back via the hardware texture_cube_array view.
