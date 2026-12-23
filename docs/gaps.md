@@ -4,7 +4,7 @@ Open work on the engine: requests from the games, follow-ups from finished work,
 
 - **Taking an item.** Write who has it in its first line. Delete it when the change is on `main`.
 - **Adding an item.** Say what happens, how to see it, where it is in the code, and how to check a fix.
-- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-106. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
+- **Numbers.** `ER-` numbers come from the request log and are never reused. The next free one is ER-107. ER-96 and ER-98 are being handled elsewhere. ER-95 has no entry in the request log. Every other number that isn't listed here is finished.
 - **Paths.** `forest/…` is in the game project (Stillwater and Dreadnaught), not in this repository. Its `work/` folder holds generated evidence that may exist on one machine only, so each item says how to see the problem again.
 - **Size.** Small is about one file, medium is one subsystem with tests, large needs a design first.
 
@@ -21,6 +21,15 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
+
+### ER-106 · The grille on a stationary tank flickers in Meridian
+
+*Owner: Codex (Meridian). Investigating.* In PsychoEngine 0.2.2 at `2fb0f375`, a frozen WebGPU view of Floodplain Capital changes along the rear grille of the tank behind the infantry. The game still runs. This fails the still-camera check for the preview upgrade.
+
+- **Reproduce.** From the game's `invasion/` directory, build `node tools/build.mjs meridian --candidate`, then run `./engine/scripts/with-env node tools/meridian-edges.mjs still --candidate --settled --check` with and without `--large`. Standard quality, Apple M3 Max, 40 warm-up frames followed by eight stationary frames. Count interior pixels whose brightness spans at least 32 levels, and at least 96 for severe flashes.
+- **Measured.** At 1440×810, infantry went from 3 flashes and none severe on `bd124dd868923b94b9bb` to 52 and 8 severe on `1cc82a670ce37c775204`. All eight severe pixels are within x=88–107, y=154–155. At 2048×1152, the new export has 111 flashes and none severe. Both city views pass.
+- **Where to check.** Start with history rejection in `fn temporal` in `crates/render/src/shaders/screen.wgsl` at depth and colour edges. The comparison establishes a regression between exports. It does not yet identify a shader or asset cause. The previous preview is available for comparison.
+- **Verify.** Keep detail and contrast, at most 100 flashes and none severe in every stationary view. Run the moving camera checks and `crates/render/src/temporal_tests.rs` to guard against trails.
 
 ### ER-42 · Resolution floors of the two players
 
