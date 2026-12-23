@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf, is_separator},
     process::Command,
     time::Instant,
 };
@@ -920,10 +920,9 @@ fn validate_external_plugin(spec: &ThirdPartyPluginSpec) -> Result<ResolvedThird
         spec.crate_name
     );
     ensure!(
-        !spec
-            .path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir)),
+        // Read from the text, since a Windows path that starts with `\\?\` has no
+        // parent components: there `..` counts as an ordinary name.
+        !raw_str.split(is_separator).any(|part| part == ".."),
         "path traversal ('..') is not allowed in --add-plugin path for {}: {}",
         spec.crate_name,
         spec.path.display()
@@ -942,7 +941,7 @@ fn validate_external_plugin(spec: &ThirdPartyPluginSpec) -> Result<ResolvedThird
         spec.crate_name,
         spec.path.display()
     );
-    let canon = fs::canonicalize(&spec.path).with_context(|| {
+    let canon = project::canonical(&spec.path).with_context(|| {
         format!(
             "failed to canonicalize third-party plugin path {}",
             spec.path.display()
@@ -1076,12 +1075,12 @@ pub fn resolve_engine_root(explicit: Option<&Path>) -> Result<PathBuf> {
             "engine root {} is not a PsychoEngine source checkout",
             path.display()
         );
-        return fs::canonicalize(path)
+        return project::canonical(path)
             .with_context(|| format!("failed to canonicalize engine root {}", path.display()));
     }
     let from_env_or_exe = pack::root();
     if is_engine_checkout(&from_env_or_exe) {
-        return fs::canonicalize(&from_env_or_exe).with_context(|| {
+        return project::canonical(&from_env_or_exe).with_context(|| {
             format!(
                 "failed to canonicalize engine root {}",
                 from_env_or_exe.display()
@@ -1093,7 +1092,7 @@ pub fn resolve_engine_root(explicit: Option<&Path>) -> Result<PathBuf> {
     {
         let compile_time_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         if is_engine_checkout(&compile_time_root) {
-            return fs::canonicalize(&compile_time_root).with_context(|| {
+            return project::canonical(&compile_time_root).with_context(|| {
                 format!(
                     "failed to canonicalize engine root {}",
                     compile_time_root.display()
@@ -1289,8 +1288,14 @@ fn toml_string(s: &str) -> String {
     serde_json::to_string(s).expect("valid UTF-8 string")
 }
 
+/// A path in a manifest. Windows reads `/` too, except in a path that starts
+/// with `\\?\`, which `project::canonical` leaves only where no other spelling works.
 fn toml_path(path: &Path) -> String {
-    toml_string(&path.to_string_lossy())
+    let text = path.to_string_lossy();
+    if cfg!(windows) && !text.starts_with(r"\\?\") {
+        return toml_string(&text.replace('\\', "/"));
+    }
+    toml_string(&text)
 }
 
 fn format_dep_features(features: &[&str]) -> String {
@@ -1777,7 +1782,7 @@ fn prepare_output_dir(output: &Path, engine_root: &Path, force: bool) -> Result<
             "output path {} exists and is not a directory",
             abs.display()
         );
-        let canon = fs::canonicalize(&abs)?;
+        let canon = project::canonical(&abs)?;
         ensure_safe_output_path(&canon, engine_root)?;
         let non_empty = fs::read_dir(&canon)?.next().is_some();
         ensure!(
@@ -1790,7 +1795,7 @@ fn prepare_output_dir(output: &Path, engine_root: &Path, force: bool) -> Result<
 
     // Validate before creating so we never touch engine source trees.
     if let Some(existing_ancestor) = abs.ancestors().find(|a| a.exists())
-        && let Ok(canon_ancestor) = fs::canonicalize(existing_ancestor)
+        && let Ok(canon_ancestor) = project::canonical(existing_ancestor)
         && let Ok(rel) = abs.strip_prefix(existing_ancestor)
     {
         let projected = canon_ancestor.join(rel);
@@ -1798,7 +1803,7 @@ fn prepare_output_dir(output: &Path, engine_root: &Path, force: bool) -> Result<
     }
     fs::create_dir_all(&abs)
         .with_context(|| format!("failed to create output directory {}", abs.display()))?;
-    let canon = fs::canonicalize(&abs)?;
+    let canon = project::canonical(&abs)?;
     ensure_safe_output_path(&canon, engine_root)?;
     Ok(canon)
 }
@@ -2241,7 +2246,8 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
-            Self(dir.canonicalize().unwrap())
+            // Joining `..` to a `\\?\` path would resolve it before the check sees it.
+            Self(project::canonical(&dir).unwrap())
         }
     }
 
@@ -2451,6 +2457,18 @@ mod tests {
         .unwrap();
         assert_eq!(pe.iter().map(|e| e.id).collect::<Vec<_>>(), vec!["cinema"]);
         assert!(pe_warnings.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manifest_paths_use_forward_slashes_where_windows_reads_them() {
+        for (path, text) in [
+            (r"C:\my engine\crates/render", r#""C:/my engine/crates/render""#),
+            (r"\\server\share\engine", r#""//server/share/engine""#),
+            (r"\\?\UNC\server\share", r#""\\\\?\\UNC\\server\\share""#),
+        ] {
+            assert_eq!(toml_path(Path::new(path)), text);
+        }
     }
 
     #[test]

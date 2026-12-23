@@ -16,7 +16,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let root = std::env::temp_dir().join(format!(
-            "pe-custom-build-int-{label}-{}-{}",
+            "pe custom build {label}-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
@@ -32,11 +32,9 @@ impl Drop for TempDir {
     }
 }
 
+/// Spelled as a plugin's author would.
 fn engine_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
+    engine::project::canonical(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
 fn pe_cmd(state_root: &Path) -> Command {
