@@ -40,7 +40,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-65 · Foam on shallow, calm water
 
-*Small, optional.* A few centimetres of nearly still water turn white. The shoreline term `shore_foam` in `crates/render/src/shaders/water.wgsl` adds foam by depth (1 to 24 cm) without any motion.
+*Owner: Claude (gaps-work), in progress.* *Small, optional.* A few centimetres of nearly still water turn white. The shoreline term `shore_foam` in `crates/render/src/shaders/water.wgsl` adds foam by depth (1 to 24 cm) without any motion.
 
 - Measure foam against reflection first, then add a foam gain per water body or a calm preset.
 - **See it.** A lake over an uneven bed, 0.03 m deep, flow `[0.012, -0.004]` m/s, no rain, no wake, seen from above in daylight.
@@ -201,7 +201,7 @@ What a solution needs, read from the code and not tried:
 
 ## Tests
 
-- **Scripts for the old plugin runtime.** 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
+- **Scripts for the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
 - **`run-tests.py --filter cinema`** also starts `tests/runtime/cinema-encode.mjs`, a helper that waits for input. It runs into the time limit and ends the whole run. *Owner: Claude (Mac), in progress.* *Small.*
 
 ## Not checked yet
