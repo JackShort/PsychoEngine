@@ -343,18 +343,10 @@ impl Field {
             usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let upload = |data: &[u8], usage| {
-            use w::util::DeviceExt;
-            d.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("far field"),
-                contents: data,
-                usage,
-            })
-        };
         let shapes = build_builtin_shapes().map(|(v, i)| {
             (
-                upload(bytemuck::cast_slice(&v), w::BufferUsages::VERTEX),
-                upload(bytemuck::cast_slice(&i), w::BufferUsages::INDEX),
+                upload(d, "far field", w::BufferUsages::VERTEX, &v),
+                upload(d, "far field", w::BufferUsages::INDEX, &i),
                 i.len() as u32,
             )
         });
@@ -381,17 +373,8 @@ impl Field {
                 .get(id)
                 .is_none_or(|(rev, _, _, _)| *rev != entry.revision);
             if needs_upload {
-                use w::util::DeviceExt;
-                let vb = device.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: Some("streamed asset vb"),
-                    contents: bytemuck::cast_slice(&entry.vertices),
-                    usage: w::BufferUsages::VERTEX,
-                });
-                let ib = device.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: Some("streamed asset ib"),
-                    contents: bytemuck::cast_slice(&entry.indices),
-                    usage: w::BufferUsages::INDEX,
-                });
+                let vb = upload(device, "streamed asset vb", w::BufferUsages::VERTEX, &entry.vertices);
+                let ib = upload(device, "streamed asset ib", w::BufferUsages::INDEX, &entry.indices);
                 g.asset_meshes
                     .insert(id.clone(), (entry.revision, vb, ib, entry.indices.len() as u32));
             }
@@ -765,17 +748,8 @@ impl Renderer {
             }
             let g = field.gpu.as_mut().unwrap();
             g.terrain = (!ib.is_empty()).then(|| {
-                use w::util::DeviceExt;
-                let v = self.device.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: Some("far ground"),
-                    contents: &vb,
-                    usage: w::BufferUsages::VERTEX,
-                });
-                let i = self.device.create_buffer_init(&w::util::BufferInitDescriptor {
-                    label: Some("far ground"),
-                    contents: bytemuck::cast_slice(&ib),
-                    usage: w::BufferUsages::INDEX,
-                });
+                let v = upload(&self.device, "far ground", w::BufferUsages::VERTEX, &vb);
+                let i = upload(&self.device, "far ground", w::BufferUsages::INDEX, &ib);
                 (v, i, ib.len() as u32)
             });
             field.ground_stats = (

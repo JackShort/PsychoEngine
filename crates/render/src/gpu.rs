@@ -1,6 +1,5 @@
 //! Reusable device resources. Layouts are reflected per shader entry point.
 use wgpu as w;
-use wgpu::util::DeviceExt;
 use w::{Buffer,Device,Texture,TextureView,TextureFormat as F,TextureUsages as T,BufferUsages as B,ShaderModule};
 #[path="forward_features.rs"] mod forward_features;
 pub use forward_features::ForwardFeatures;
@@ -27,7 +26,12 @@ pub fn empty(d:&Device,name:&str,usage:B,n:usize)->Buffer{
  d.create_buffer(&w::BufferDescriptor{label:Some(name),size:n.max(4).next_multiple_of(4)as u64,usage,mapped_at_creation:false})
 }
 pub fn upload<T:bytemuck::Pod>(d:&Device,name:&str,usage:B,src:&[T])->Buffer{
- d.create_buffer_init(&w::util::BufferInitDescriptor{label:Some(name),usage,contents:bytemuck::cast_slice(src)})
+ // Not wgpu's create_buffer_init: it panics on a lost device, which the caller finds out about by itself.
+ let bytes:&[u8]=bytemuck::cast_slice(src);
+ let buffer=d.create_buffer(&w::BufferDescriptor{label:Some(name),size:bytes.len().max(4).next_multiple_of(4)as u64,usage,mapped_at_creation:true});
+ if let Ok(mut to)=buffer.get_mapped_range_mut(..){to.slice(..bytes.len()).copy_from_slice(bytes)}else{return buffer}
+ buffer.unmap();
+ buffer
 }
 #[derive(Clone)]
 pub struct Image{pub texture:Texture,pub view:TextureView,pub bytes:usize,pub name:&'static str,pub width:u32,pub height:u32}
