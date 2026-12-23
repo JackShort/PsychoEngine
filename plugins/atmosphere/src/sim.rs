@@ -622,6 +622,10 @@ impl SimPlugin for AtmospherePlugin {
         AtmosphereConfig::is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        self.is_active(project) || world::climate::clouds::permitted(&project.game.environment)
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         AtmosphereConfig::validate_project_issues(project)
     }

@@ -913,6 +913,10 @@ impl SimPlugin for ClothPlugin {
         ClothConfig::is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        self.is_active(project) || crate::schema::uses_live_models(project)
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         ClothConfig::validate_project_issues(project)
     }

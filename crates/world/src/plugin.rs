@@ -694,6 +694,12 @@ pub trait SimPlugin: Send + Sync + 'static {
     fn is_active(&self, project: &crate::Project) -> bool {
         project.game.plugin_configs.contains_key(self.id())
     }
+    /// Whether a player built for `project` alone needs this crate. A crate that also supplies
+    /// what fields of the engine ask for, such as the clouds of the sky or an `emitter`, adds
+    /// those, also when `pluginConfigs` turns its own simulation off.
+    fn is_used(&self, project: &crate::Project) -> bool {
+        self.is_active(project)
+    }
     /// Optional project-level validation issues (config bounds, owner refs, component caps).
     fn validate_project(&self, _project: &crate::Project) -> Vec<crate::Issue> {
         Vec::new()

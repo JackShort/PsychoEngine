@@ -255,6 +255,10 @@ impl SimPlugin for UiPlugin {
         is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        self.is_active(project) || !project.ui.is_null()
+    }
+
     fn init(&self, ctx: &InitCtx<'_>) -> Result<Box<dyn PluginState>> {
         let state = UiPluginState::from_init(ctx.project, ctx.config, ctx.seed)?;
         Ok(Box::new(state))

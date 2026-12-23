@@ -1244,6 +1244,11 @@ impl SimPlugin for NavigationPlugin {
         NavConfig::is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        let play = project.game.play.as_ref();
+        self.is_active(project) || play.is_some_and(|play| play.navigation.is_some())
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         NavConfig::validate_project_issues(project)
     }

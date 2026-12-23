@@ -627,6 +627,10 @@ impl SimPlugin for VfxPlugin {
         schema::is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        self.is_active(project) || schema::uses_engine_particles(project)
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         schema::validate_project_issues(project)
     }

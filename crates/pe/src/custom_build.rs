@@ -2026,6 +2026,33 @@ pub fn run(req: CustomBuildRequest) -> Result<Value> {
         PluginSelection::Auto => {
             let mut ids = Vec::new();
             if let Some((_, proj)) = &loaded_project {
+                // What the project uses without naming it: its sky, emitters, cloth or characters.
+                let linked = world::plugin::global_sim_registry();
+                // Not every plugin reads `{"enabled": false}`, but all of them know `false`.
+                let mut seen = proj.clone();
+                for (id, config) in &mut seen.game.plugin_configs {
+                    if !is_plugin_enabled(proj, id) {
+                        *config = Value::Bool(false);
+                    }
+                }
+                // A level may have a sky or terrain of its own.
+                let mut seen = vec![seen];
+                let levels = proj.game.play.as_ref().and_then(|play| play.levels.as_ref());
+                for level in levels.into_iter().flat_map(|l| l.scenes.values()) {
+                    if level.environment.is_some() || level.terrain.is_some() {
+                        let mut at = seen[0].clone();
+                        at.game.environment = level.environment.clone().unwrap_or(at.game.environment);
+                        at.game.terrain = level.terrain.clone().or(at.game.terrain);
+                        seen.push(at);
+                    }
+                }
+                ids.extend(
+                    PLUGIN_CATALOG
+                        .iter()
+                        .filter(|entry| entry.supports_target(req.target))
+                        .filter(|entry| linked.get(entry.id).is_some_and(|p| seen.iter().any(|at| p.is_used(at))))
+                        .map(|entry| entry.id.to_owned()),
+                );
                 for id in proj.game.plugin_configs.keys() {
                     if !is_plugin_enabled(proj, id) {
                         continue;

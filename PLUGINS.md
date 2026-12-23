@@ -67,6 +67,10 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
   - Per-entity plugin component data lives under `entity.components.PluginData["<id>.<Comp>"]` (`entity.components.plugin_data`) and participates directly in project validation and simulation fingerprinting.
 - **Topological ordering**: `PluginRegistry` topologically sorts all registered `SimPlugin`s using `dependencies()` (required to be enabled in `game.pluginConfigs`) and `optional_dependencies()` (ordered after the target if registered, without requiring it to be enabled). Cycles are rejected at registration time.
 
+### Players with only the plugins a game uses
+
+`pe build --custom PROJECT --target web|desktop --output DIR` writes a small crate that links only some plugins, and `--compile` builds it. Without a choice of yours it links each plugin whose `SimPlugin::is_used(&Project)` says yes. That is every plugin that `is_active` for the project, and also one that supplies something the engine's own fields ask for: the clouds of the sky (`atmosphere`), an `Emitter`, rain and snow, or a script that mentions `weather` or an emitter (`vfx`), cloth and hair of models (`cloth`), `play.navigation`, characters in `play.npc`, and the game's interface (`ui`). A level with its own `environment` or `terrain` is asked about too. Such a plugin comes along even if `pluginConfigs` turns its own simulation off, as the ordinary players do. The crates `network`, `cinema`, `pcg` and `importers` serve only the authoring tool. No player needs them, and `--target pe` links them when `pluginConfigs` or `--plugins` names them. Pass `--plugins a,b`, `--all-plugins` or `--no-plugins` to choose yourself. Implement `is_used` if your crate registers a host that such fields rely on.
+
 ### Static registration in engine targets
 
 Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register_render()`, `#[cfg(feature = "author")] register_author()`, and a convenience `register_all()` helper. Engine binaries register all compiled workspace plugins once at startup via their `register_plugins()` entry point:

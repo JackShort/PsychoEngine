@@ -277,6 +277,20 @@ fn dormant_without_config_or_components_and_active_when_configured() {
     // Removing pluginConfigs["cloth"] lets entity PluginData components activate it.
     proj.game.plugin_configs.remove("cloth");
     assert!(ClothPlugin.is_active(&proj));
+
+    // A build for a game takes the crate for models whose cloth or hair moves.
+    let with = |settings: Value| {
+        let mut p = blank_project();
+        let asset = json!({"digest":"","format":"glb","source":"","license":"","settings":settings});
+        p.assets.insert("banner".into(), serde_json::from_value(asset).unwrap());
+        assert!(!ClothPlugin.is_active(&p));
+        ClothPlugin.is_used(&p)
+    };
+    assert!(with(json!({"liveCloth": true})));
+    assert!(with(json!({"recipe": {"liveGroom": {"drag": 0.5}}})));
+    assert!(with(json!({"materials": {"hair": {"groom": {"segments": 6}}}})));
+    assert!(with(json!({"materials": {"Red Cape": {"family": "fabric"}}})));
+    assert!(!with(json!({"liveCloth": false, "materials": {"Escape hatch": {}}})));
 }
 
 #[test]

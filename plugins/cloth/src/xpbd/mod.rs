@@ -2314,29 +2314,6 @@ struct PendingDetailGroom {
     bank_bytes: u32,
 }
 
-fn is_cloth_material_tag(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("cloth_sim") || lower.contains("live_cloth") || lower.contains("xpbd_cloth") {
-        return true;
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            matches!(
-                tok,
-                "cape"
-                    | "cloak"
-                    | "mantle"
-                    | "drape"
-                    | "banner"
-                    | "flag"
-                    | "curtain"
-                    | "clothsim"
-                    | "livecloth"
-            )
-        })
-}
-
 fn asset_cloth_setting<'a>(project: &'a world::Project, source: &str) -> Option<&'a Value> {
     let settings = &project.assets.get(source)?.settings;
     let val = settings.get("liveCloth").or_else(|| settings.get("cloth"))?;
@@ -2511,7 +2488,7 @@ fn is_auto_cloth_piece(
         && piece
             .material_name
             .as_deref()
-            .is_some_and(is_cloth_material_tag)
+            .is_some_and(crate::schema::is_cloth_name)
     {
         return Some((ClothParams::default(), Vec::new()));
     }

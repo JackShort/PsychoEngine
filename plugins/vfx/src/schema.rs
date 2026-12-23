@@ -380,12 +380,25 @@ pub fn resolve_config(project: &Project) -> Option<Result<VfxConfig, String>> {
 /// entity component.
 pub fn is_project_active(project: &Project) -> bool {
     if let Some(raw) = project.game.plugin_configs.get("vfx") {
-        let enabled = raw.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        if enabled {
+        let off = matches!(raw, Value::Bool(false)) || raw.get("enabled") == Some(&Value::Bool(false));
+        if !off {
             return true;
         }
     }
     project.scene.entities.iter().any(entity_has_vfx)
+}
+
+/// Whether the project has particles of the engine itself: an `emitter`, rain or snow.
+/// Scripts can change the weather and add emitters, so one that mentions either counts.
+pub fn uses_engine_particles(project: &Project) -> bool {
+    let env = &project.game.environment;
+    let scene = &project.scene;
+    let emits = |c: &world::Components| c.emitter.is_some();
+    scene.entities.iter().any(|e| emits(&e.components))
+        || scene.prefabs.values().any(emits)
+        || env.rain > 0.0
+        || env.atmosphere.as_ref().is_some_and(|a| a.snow > 0.0)
+        || project.scripts.values().any(|s| s.contains("weather") || s.contains("mitter"))
 }
 
 // ============================================================================

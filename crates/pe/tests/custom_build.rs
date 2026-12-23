@@ -206,7 +206,8 @@ fn auto_detects_enabled_project_plugins_and_excludes_disabled() {
     assert_eq!(res["projectId"], json!("harbour_custom"));
     assert_eq!(res["selectionMode"], json!("project"));
     // Deterministic topological order: atmosphere before ocean; vfx and cloth excluded.
-    assert_eq!(res["firstPartyPlugins"], json!(["atmosphere", "ocean"]));
+    // The template has an interface, so its plugin comes along unasked.
+    assert_eq!(res["firstPartyPlugins"], json!(["atmosphere", "ocean", "ui"]));
     assert_eq!(res["thirdPartyPlugins"], json!([]));
     assert_eq!(res["lockfileCopied"], json!(true));
     assert_eq!(res["compiled"], json!(false));
@@ -301,7 +302,39 @@ fn auto_detects_enabled_project_plugins_and_excludes_disabled() {
     );
     let cwd_res: Value = serde_json::from_slice(&cwd_cmd.stdout).unwrap();
     assert_eq!(cwd_res["projectId"], json!("harbour_custom"));
-    assert_eq!(cwd_res["firstPartyPlugins"], json!(["atmosphere", "ocean"]));
+    assert_eq!(cwd_res["firstPartyPlugins"], json!(["atmosphere", "ocean", "ui"]));
+
+    // Without `pluginConfigs`, what the game shows decides: clouds of the sky and particles.
+    let scene_path = project_dir.join("scenes/main.scene.json");
+    let mut scene: Value =
+        serde_json::from_str(&fs::read_to_string(&scene_path).unwrap()).unwrap();
+    scene["entities"].as_array_mut().unwrap().push(json!({
+        "id": "chimney", "name": "Chimney", "components": {
+            "Transform": { "translation": [0, 2, 0] },
+            "Emitter": { "kind": "smoke", "rate": 8, "color": "#808080" }
+        }
+    }));
+    fs::write(&scene_path, serde_json::to_string_pretty(&scene).unwrap()).unwrap();
+    game_doc.as_object_mut().unwrap().remove("pluginConfigs");
+    for (enabled, expected) in [(true, json!(["atmosphere", "ui", "vfx"])), (false, json!(["ui", "vfx"]))] {
+        game_doc["environment"]["atmosphere"] = json!({ "clouds": { "enabled": enabled } });
+        fs::write(&game_json_path, serde_json::to_string_pretty(&game_doc).unwrap()).unwrap();
+        let args = ["build", "--custom", project_dir.to_str().unwrap(), "--target", "desktop", "--output"];
+        let res = run_pe_ok(&tmp.0, &[&args[..], &[out_dir.to_str().unwrap(), "--force"]].concat());
+        assert_eq!(res["firstPartyPlugins"], expected);
+    }
+
+    // The sky and the water of a level count as well.
+    let mut sky = game_doc["environment"].clone();
+    sky["atmosphere"]["clouds"]["enabled"] = json!(true);
+    game_doc["play"]["levels"] = json!({ "version": 1, "initial": "yard", "scenes": {
+        "yard": { "roots": ["chimney"] },
+        "shore": { "environment": sky, "terrain": { "water": "sea" } }
+    } });
+    fs::write(&game_json_path, serde_json::to_string_pretty(&game_doc).unwrap()).unwrap();
+    let args = ["build", "--custom", project_dir.to_str().unwrap(), "--target", "desktop", "--output"];
+    let res = run_pe_ok(&tmp.0, &[&args[..], &[out_dir.to_str().unwrap(), "--force"]].concat());
+    assert_eq!(res["firstPartyPlugins"], json!(["atmosphere", "ocean", "ui", "vfx"]));
 }
 
 #[test]

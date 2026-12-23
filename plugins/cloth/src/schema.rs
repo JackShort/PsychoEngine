@@ -776,6 +776,49 @@ pub fn read_entity_component_raw<'a>(entity: &'a Entity, short_name: &str) -> Op
     entity.components.plugin_data.get(&key)
 }
 
+/// Whether a model of the project may have cloth or hair that moves by itself: through
+/// `liveCloth` or `liveGroom`, through strands from `groom`, or through the name of a fabric.
+pub fn uses_live_models(project: &Project) -> bool {
+    fn asks(value: &Value) -> bool {
+        match value {
+            Value::Object(map) => map.iter().any(|(key, v)| match key.as_str() {
+                "liveCloth" | "cloth" | "liveGroom" | "groomSim" | "groom" => {
+                    matches!(v, Value::Bool(true) | Value::Object(_))
+                }
+                _ => is_cloth_name(key) || asks(v),
+            }),
+            Value::Array(list) => list.iter().any(asks),
+            Value::String(text) => is_cloth_name(text),
+            _ => false,
+        }
+    }
+    project.assets.values().any(|a| asks(&a.settings))
+}
+
+/// Names of fabric materials that move without `liveCloth`.
+pub fn is_cloth_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cloth_sim") || lower.contains("live_cloth") || lower.contains("xpbd_cloth") {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "cape"
+                    | "cloak"
+                    | "mantle"
+                    | "drape"
+                    | "banner"
+                    | "flag"
+                    | "curtain"
+                    | "clothsim"
+                    | "livecloth"
+            )
+        })
+}
+
 /// True when `entity` carries any `cloth.*` plugin_data entry.
 pub fn entity_has_cloth(entity: &Entity) -> bool {
     entity

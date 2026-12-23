@@ -466,6 +466,10 @@ impl SimPlugin for NpcPlugin {
         is_project_active(project)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        self.is_active(project) || world::npc::is_configured(project)
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         let Some(raw) = project.game.plugin_configs.get(PLUGIN_ID) else {
             return Vec::new();

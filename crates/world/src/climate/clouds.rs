@@ -179,6 +179,14 @@ pub struct ResolvedClouds {
     pub shadows: CloudShadows,
 }
 
+/// Whether clouds may show at all. How many there are can change while the game runs.
+pub fn permitted(env: &Environment) -> bool {
+    env.atmosphere
+        .as_ref()
+        .and_then(|a| a.clouds?.enabled)
+        .unwrap_or(env.sky.is_none())
+}
+
 impl ResolvedClouds {
     /// Resolve effective planet-scale cloud settings from authored environment
     /// declarations and live (or field-modulated) weather state.
@@ -198,11 +206,7 @@ impl ResolvedClouds {
         let density = weather.cloud_density.unwrap_or(cfg.density).clamp(0.0, 4.0);
         let cirrus = weather.cirrus.unwrap_or(cfg.cirrus).clamp(0.0, 1.0);
         let planet_radius = cfg.planet_radius.unwrap_or(optics.planet_radius_m);
-        let permitted = match cfg.enabled {
-            Some(false) => false,
-            Some(true) => true,
-            None => env.sky.is_none(),
-        };
+        let permitted = permitted(env);
         let has_cumulus = coverage > 0.0001 && density > 0.0001;
         let cirrus_active = permitted && cirrus > 0.0001;
         let active = permitted && (has_cumulus || cirrus_active);

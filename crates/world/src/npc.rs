@@ -313,6 +313,15 @@ pub trait NpcHost: Send + Sync {
 
 static NPC_HOST: OnceLock<&'static dyn NpcHost> = OnceLock::new();
 
+/// Whether the project has characters of its own: `play.npc`, a policy or a spot.
+pub fn is_configured(p: &Project) -> bool {
+    p.game.play.as_ref().is_some_and(|v| v.npc.is_some())
+        || p.scene
+            .entities
+            .iter()
+            .any(|e| e.components.policy.is_some() || e.components.spot.is_some())
+}
+
 pub fn register_npc_host(host: &'static dyn NpcHost) {
     let _ = NPC_HOST.set(host);
 }
@@ -338,12 +347,7 @@ impl Plan {
         self.0.as_ref()
     }
     pub fn from_project(p: &Project) -> Option<Self> {
-        let has_npc = p.game.play.as_ref().is_some_and(|v| v.npc.is_some())
-            || p.scene
-                .entities
-                .iter()
-                .any(|e| e.components.policy.is_some() || e.components.spot.is_some());
-        if !has_npc {
+        if !is_configured(p) {
             return None;
         }
         npc_host()?.compile_plan(p).map(Self)
