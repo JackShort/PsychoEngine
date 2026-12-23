@@ -58,9 +58,32 @@ A face that lies outside the camera's view is culled and draws nothing. A face t
 
 ### Static casters and actors
 
-Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid, and so does a move of the [frame origin](streaming.md#floating-frame) of a streamed world. Moving a caster redraws only the faces it reaches. Wind on terrain cards redraws every face. A model that sways in the wind redraws only the faces it reaches. In a film it redraws every face.
+Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid, and so does a move of the [frame origin](streaming.md#floating-frame) of a streamed world. Moving a caster redraws only the faces it reaches. A face whose casters changed uses proxy visibility until it is drawn, so an old shadow never stays behind a moved caster.
 
-Every caster that a mapped light reaches is drawn, however far the camera is. [Clustered models](clustered-geometry.md#shadows) cast from the same detail that the camera draws, so light falls through a broken wall where the wall is broken. When that detail changes, a face keeps its depth until its turn: faces that need a draw for any other reason go first, and those with the oldest detail follow with what is left of `updateBudget`. While the camera moves, a face waits until the camera has moved, turned or zoomed far enough for its shadow to show it, or for 60 frames. `refreshed` counts the faces drawn again for new detail in this frame and `waiting` those whose turn is still to come. `clusters` and `cutTurn` of an assignment tell whether clustered models reach the face and which detail it was drawn with.
+Every caster that a mapped light reaches is drawn, however far the camera is. [Clustered models](clustered-geometry.md#shadows) cast from the same detail that the camera draws, so light falls through a broken wall where the wall is broken. When that detail changes, a face keeps its depth until its turn: faces that need a draw for any other reason go first, and those with the oldest detail follow with what is left of `updateBudget`. While the camera moves, a face waits until the camera has moved, turned or zoomed far enough for its shadow to show it, or for 60 frames. Faces that [sway in the wind](#casters-that-sway-in-the-wind) come before those that wait for detail, until these have waited 60 frames. `refreshed` counts the faces drawn again for new detail in this frame and `waiting` those whose turn is still to come. `clusters` and `cutTurn` of an assignment tell whether clustered models reach the face and which detail it was drawn with.
+
+### Casters that sway in the wind
+
+Wind outdates depth without making it wrong: a few frames later a leaf is a little farther along. A model that sways outdates the faces it reaches in every frame, and wind on terrain cards outdates every face. When more faces sway than a frame may draw, the others keep their older depth and take turns. Their state is `held`. Their shadows are whole, thin posts beside the plants included, and only move in larger steps.
+
+Faces that have nothing to show are drawn first. The draws that are left go to the swaying faces, first to the one whose shadow may step farthest on screen: the longer its wait and the nearer its lamp, the sooner. All faces of one lamp take equal turns. A face that has waited 8 frames goes before all others, however far away it is. While moving casters take every draw of a frame, the plants' shadows stand still. Everything else that changes a model, such as its place, pose, detail level, bend volumes and moving materials, still counts as a changed caster.
+
+Films hold no depth. Where the wind sways a model or terrain cards, an exposure shows only the faces that it drew itself, as many as live play draws in a frame, and proxy visibility for the others. No exposure depends on what the ones before it drew.
+
+A room of 12 × 12 m with point lights, a bed of 90 plants (8,100 triangles, `amplitude` 0.14 m, wind 1) and six posts shows the difference. It was measured in the standard profile at 960 × 540, with four faces drawn in every frame: the waits over 600 frames, the light over 48 frames in a row. Every light reaches the plants with all six faces.
+
+| | Two lights, before | Two lights | Three lights, before | Three lights |
+| --- | ---: | ---: | ---: | ---: |
+| Faces with their own depth | 4 of 12 | 12 of 12 | 4 of 18 | 18 of 18 |
+| Longest wait of a face | never drawn | 3 frames | never drawn | 4 frames, 6 at the far light |
+| Direct light off by more than 0.05, of 518,400 pixels | 29,097 | 243 | 33,382 | 480 |
+| Mean error of the direct light | 8.3% | 0.29% | 8.9% | 0.39% |
+| Largest step of 99% of the shadow points of a face | | 2.0 px | | 3.7 px |
+| Largest step of any point | | 8.1 px | | 16.0 px |
+
+The errors compare with the same frame after every face was drawn again. The steps are those of leaf points cast onto the room by calculation, between two turns of a face. With every face drawn in every frame they would be at most 0.7 px and 2.9 px. The largest belong to leaf tips whose shadows fall on a wall at a grazing angle.
+
+### Actors
 
 Rigged actors of the human and horse cast move every frame. When one reaches a requested face, the renderer allocates a second atlas of the same size for static casters. Static depth is drawn into it once. Each frame, every face with an actor restores its static depth into the main atlas and draws only the actors over it, so scenery is not drawn again for an actor walking past a lamp. A project without actors allocates no cache. `staticCache`, `staticBytes`, `composed` and `compositionBudget` report it.
 
@@ -150,9 +173,9 @@ Draw requests accept these members of [`shading`](lighting-depth.md#switch-a-fea
 Open a [development session](live.md) and query `renderer.localShadows`.
 
 * `atlas`, `largestTile`, `smallestTile`, `capacity`, `updateBudget` and `compositionBudget` give the profile's settings and the current edge. `wantedAtlas`, `wantedTexels`, `shrinkAtlas`, `pendingAtlas`, `shrinkFrames` and `resizes` give the [atlas size](#atlas-size) the view asks for, the edge a resize will take next and the delay before a shrink.
-* `requests`, `views`, `cached`, `updated`, `refreshed`, `waiting`, `composed`, `fallback`, `parked`, `culled` and `evicted` count this frame's faces. The report of a running desktop game has the same figures under `graphics.lampShadows`.
+* `requests`, `views`, `cached`, `held`, `updated`, `refreshed`, `waiting`, `composed`, `fallback`, `parked`, `culled` and `evicted` count this frame's faces. `held` counts those whose depth is behind the wind, with or without actors drawn over it. The report of a running desktop game has the same figures under `graphics.lampShadows`.
 * `bytes`, `depthBytes`, `staticBytes`, `pluginBytes`, `bookBytes`, `budgetBytes`, `usedTexels` and `freeTexels` give the memory.
-* Each entry of `assignments` names its light, face, tile and texels, the wanted texels, range, world-space texel size at one metre, score, age, whether actors reach it, `clusters` and `cutTurn` (see [Static casters and actors](#static-casters-and-actors)), and its state: `cached`, `updated`, `composed`, `proxy` or `parked`. Faces 0 through 5 look along +X, −X, +Y, −Y, +Z and −Z. A cone uses 0 along its own axis.
+* Each entry of `assignments` names its light, face, tile and texels, the wanted texels, range, world-space texel size at one metre, score, age, whether actors reach it, `clusters` and `cutTurn` (see [Static casters and actors](#static-casters-and-actors)), and its state: `cached`, `held`, `updated`, `composed`, `proxy` or `parked`. `ageFrames` counts the frames since it was last drawn, and `swayFrames` those its depth is behind the wind. Faces 0 through 5 look along +X, −X, +Y, −Y, +Z and −Z. A cone uses 0 along its own axis.
 * `timings` holds one entry per stage measured in the latest resolved batch: `static`, `composition` or `plugin`, with its frame number. A missing measurement has an explanation.
 
 `renderer.report().shading.lightClusters` and `renderer.report().localLights` summarize local-light shadow traversal cost:
@@ -199,7 +222,7 @@ python3 scripts/author.py tests/fixtures/local-depth.psy --out target/local-dept
 node tests/e2e/local-depth.mjs target/local-depth
 ```
 
-The Rust checks cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, actor composition over the static cache, priority under pressure, spot, override and parking cases, rectangle faces, plugin layers, source validation, editing, interpolation and packing, the highlight table against quadrature, and shader validation. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.
+The Rust checks cover the allocator's splits and merges, coverage sizing and culling, growing and shrinking the atlas with tiles carried over, reuse, turns among swaying faces, changed casters and actors over held depth, films, actor composition over the static cache, priority under pressure, spot, override and parking cases, rectangle faces, plugin layers, source validation, editing, interpolation and packing, the highlight table against quadrature, and shader validation. The shadow fixture measures linear light at the centre of a panel. Its moving mesh has `gi: false`, so the transport hierarchy cannot supply its silhouette. It checks reuse after a colour change, updates after moves, and that all 13 faces hold tiles larger than the earlier layers.
 
 The [local depth fixture](../tests/fixtures/local-depth.psy) runs in both profiles against controls with one feature switched off. Twenty-four mapped point lights each stand beside a post with `gi: false`. Every post must cast its own shadow with maps and none without them, every face must hold a tile, and the atlas must fill at its update budget. It moves the camera close to eight of the lights and back, and requires the atlas to grow by the second frame and every close face to hold a tile once it settles. Back at the far view the atlas must return to the far view's size within four frames after its delay, with no face falling back to proxies around the shrink and every post still shadowed. The penumbra and area rows are described above. They require a soft edge within 35 percent of the ray-cast reference plus the fixed comparison's width, diffuse light within 5 percent of quadrature, and highlight energy within 10 percent of quadrature on all three floors. It writes `local-depth.json` and screenshots to `local-depth-standard` and `local-depth-compact` in the output directory. Use a fresh output directory on each run.
 

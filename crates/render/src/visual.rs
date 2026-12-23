@@ -3100,7 +3100,7 @@ impl Planner {
                             self.jobs.pose(job, joints);
                         }
                     }
-                    let mut piece_stamp = 0u64;
+                    let (mut piece_stamp, mut still_stamp) = (0u64, 0u64);
                     let compute_stamp = |wind_moving: bool| {
                         use std::hash::Hasher;
                         let mut hash = samples::Fold::after(made.stamp);
@@ -3120,11 +3120,17 @@ impl Planner {
                     let lamp_cut = cut.is_some() && piece_shadow && self.shadow_keys.is_some() && sun_frustums.is_some();
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
-                            piece_stamp = compute_stamp(wind_moving);
+                            // Lamps keep depth that only the wind has outdated.
+                            still_stamp = compute_stamp(false);
+                            if !wind_moving {
+                                piece_stamp = still_stamp;
+                            }
+                            let gust = u64::from(self.wind.to_bits()) << 32 | u64::from(self.wind_clock.to_bits());
                             keys.push(crate::shadows::Caster {
                                 center: reach.center(),
                                 radius: reach.radius(),
-                                stamp: piece_stamp,
+                                stamp: still_stamp,
+                                sway: if wind_moving { gust } else { 0 },
                                 cut: lamp_cut,
                             });
                         }
@@ -3224,7 +3230,10 @@ impl Planner {
                             let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                             if sun_stamps[calm as usize] == 0 {
                                 let stamp = if calm {
-                                    compute_stamp(false)
+                                    if still_stamp == 0 {
+                                        still_stamp = compute_stamp(false);
+                                    }
+                                    still_stamp
                                 } else {
                                     if piece_stamp == 0 {
                                         piece_stamp = compute_stamp(wind_moving);

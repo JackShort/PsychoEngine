@@ -470,7 +470,7 @@ impl Atlas {
         if offline && f.counts[3] == 0 {
             self.plan.clear();
         }
-        self.plan.plan(lights, &camera, geometry, &[], wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
+        self.plan.plan(lights, &camera, geometry, &[], wind, !offline, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if !offline && f.shading[2] > 0 {
             clusters.budget_mesh_lamps(&mut self.plan.modes, lights, crate::lighting::clusters::MAX_MESH_LAMPS_PER_CELL);
         }

@@ -1437,7 +1437,10 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     plan.wind_clock = 2.0;
     plan.extract(&m.visuals, &camera(), 2.0, false, false, 16, None, |_| None);
     assert_ne!(plan.sun_dynamic_hash[0], h1, "dynamic sun shadow hash must advance with wind clock");
-    assert_ne!(plan.shadow_keys.as_ref().unwrap()[0].stamp, k1.stamp, "local shadow stamp must advance with wind clock");
+    let k2 = plan.shadow_keys.as_ref().unwrap()[0];
+    assert_ne!(k2.sway, k1.sway, "the sway of a lamp's caster must advance with the wind clock");
+    assert_eq!(k2.stamp, k1.stamp, "wind alone must leave older lamp depth usable");
+    assert!(k1.sway != 0 && plan.shadow_keys.as_ref().unwrap()[1].sway == 0);
 }
 
 #[test]
