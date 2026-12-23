@@ -74,13 +74,13 @@ pub struct DiffractionPath {
 }
 impl DiffractionPath {
     pub(in crate::audio) fn validate(&self) -> Result<()> {
-        if !self.edge.iter().all(|x| x.is_finite() && x.abs() <= 100_000.)
+        if !self.edge.iter().all(|x| x.is_finite() && x.abs() <= REACH)
             || !(0.001..=200_000.).contains(&self.length)
             || !(0.0..=1.0).contains(&self.gain)
             || !(20.0..=OPEN).contains(&self.lowpass)
         {
             return Err(
-                "invalid diffraction path (finite edge ±100000 m, positive length, gain 0–1, lowpass 20–20000 Hz)"
+                "invalid diffraction path (finite edge, positive length, gain 0–1, lowpass 20–20000 Hz)"
                     .into(),
             );
         }

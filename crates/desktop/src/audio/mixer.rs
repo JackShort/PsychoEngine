@@ -17,6 +17,24 @@ pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
 fn unit(v: Option<f64>) -> f64 {
     clamp(v.unwrap_or(0.), 0., 1.)
 }
+/// Metres a sound may be away from where the level opened.
+pub const REACH: f64 = world::audio::REACH as f64;
+/// Sound events count from where a streamed level opened, while its frame moves
+/// on. This is a camera of the current frame there, as `heard` in `web/audio.mjs`.
+/// `carried` marks a cut that comes from such a move alone.
+pub fn heard(camera: &Value, frame: &Value) -> Value {
+    let mut camera = camera.clone();
+    let Some(offset) = vector(&frame["offset"]).filter(|_| vector(&camera["eye"]).is_some()) else {
+        return camera;
+    };
+    for key in ["eye", "target"] {
+        if let Some(at) = vector(&camera[key]) {
+            camera[key] = json!([0, 1, 2].map(|i| at[i] + offset[i]))
+        }
+    }
+    camera["cut"] = json!(camera["cut"] == true && frame["carried"] != true);
+    camera
+}
 pub fn vector(v: &Value) -> Option<[f64; 3]> {
     let a = v.as_array().filter(|a| a.len() == 3)?;
     let mut out = [0.; 3];
@@ -267,7 +285,7 @@ impl Sustained {
     pub fn travel(&self, tick: i64) -> Option<[f64; 3]> {
         let v = self.velocity.unwrap_or_default();
         let seconds = (tick - self.since) as f64 / 60.;
-        self.at.map(|at| std::array::from_fn(|i| (at[i] + v[i] * seconds).clamp(-100000., 100000.)))
+        self.at.map(|at| std::array::from_fn(|i| (at[i] + v[i] * seconds).clamp(-REACH, REACH)))
     }
 }
 
@@ -1366,7 +1384,7 @@ impl Mixer {
             m.tick = tick;
             m.camera = match &state["camera"] {
                 Value::Null => None,
-                camera => Some(camera.clone()),
+                camera => Some(heard(camera, &state["soundFrame"])),
             };
             let tension = unit(state["tension"].as_f64());
             if !m.running || !m.live {
@@ -1957,6 +1975,15 @@ mod tests {
         fs::write(dir.join("audio/short.wav"), changed).unwrap();
         assert!(library.sample_within("short", usize::MAX).unwrap_err().contains("Content has changed"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_listener_stays_where_the_level_opened() {
+        let lens = json!({"eye":[4.,2.,-3.],"target":[4.,2.,-9.],"fov":55,"cut":true});
+        assert_eq!(heard(&lens, &Value::Null), lens);
+        let moved = heard(&lens, &json!({"offset":[512,0,-256],"carried":true}));
+        assert_eq!(moved, json!({"eye":[516.,2.,-259.],"target":[516.,2.,-265.],"fov":55,"cut":false}));
+        assert_eq!(heard(&lens, &json!({"offset":[512,0,-256],"carried":false}))["cut"], true);
     }
 
     #[test]

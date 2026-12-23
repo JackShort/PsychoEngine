@@ -186,6 +186,7 @@ pub(super) fn measure(d: &Director, bank: Option<&Bank>, events: &mut [Value], w
                     && t == tick
                 {
                     lane.next += 1;
+                    lane.probe.frame(run.frame_shift());
                     lane.step(bank, &voices, (s, eye), d.take.rooms.get(t as usize), scene, &mut rows)?;
                 }
             }

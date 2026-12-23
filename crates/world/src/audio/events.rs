@@ -353,6 +353,20 @@ impl SoundTimeline {
         }
         self.push(sample, Action::Packet(packet))
     }
+    /// The frame of a streamed level moved, and sounds that wait for their time move along.
+    pub(crate) fn shift(&mut self, delta: [f32; 3]) {
+        for task in &mut self.pending {
+            match &mut task.action {
+                Action::Packet(packet) => carry(packet, delta.map(f64::from)),
+                Action::Select(call, _) => {
+                    if let Some(at) = &mut call.at {
+                        *at = std::array::from_fn(|i| at[i] + delta[i])
+                    }
+                }
+                Action::Set(..) | Action::Stop(_) => {}
+            }
+        }
+    }
     /// Called on the tick's private candidate. A failed packet rejects the
     /// entire change, including parameters, RNG history and pending actions.
     pub(crate) fn tick(

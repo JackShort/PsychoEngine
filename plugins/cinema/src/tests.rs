@@ -306,7 +306,10 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
             "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
     ]))
     .unwrap();
-    let source = "return {step(f){return {state:{}}}}";
+    // Two sounds 10 m ahead of the hero, before and after its frame has moved.
+    p.game.play.as_mut().unwrap().audio = json!({"cues":{"tap":{"preset":"tap"}}});
+    let source = r#"return {step(f){const [x,y,z]=f.actors.hero.translation
+        return {state:{},sounds:f.tick===70||f.tick===170?[{cue:"tap",at:[x+10,y,z]}]:[]}}}"#;
     p.scripts.insert(p.game.rules.clone(), source.into());
     let code = world::cook_rules(source).unwrap();
     let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
@@ -342,6 +345,19 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
             }
         }
         assert!(shifts >= 1, "{label}: the frame never moved");
+        // Listener and sounds count from where the level opened, so neither jumps.
+        let settings = Settings::new(&json!({"outputs":["png","wav"]}), &seq, false).unwrap();
+        let mix = director.audio(&settings).unwrap();
+        let ears = mix["listeners"].as_array().unwrap().iter().map(|l| l["eye"][0].as_f64().unwrap()).collect::<Vec<_>>();
+        for (i, pair) in ears.windows(2).enumerate().take(46) {
+            assert!((pair[1] - pair[0] - step).abs() <= step * 0.6 + 1e-3, "{label} {i}: {pair:?}");
+        }
+        assert!(mix["listeners"].as_array().unwrap()[1..].iter().all(|l| l["cut"] == false), "{label}");
+        let taps = mix["events"].as_array().unwrap().iter().map(|e| e["at"][0].as_f64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(taps.len(), 2, "{label}");
+        for (at, tick) in taps.iter().zip([70., 170.]) {
+            assert!((at - (40. * tick / 60. + 10.)).abs() < 1., "{label}: {at} at {tick}");
+        }
         for c in cameras.iter().filter(|_| label == "fixed") {
             let lamp: [f64; 3] = serde_json::from_value(c.lighting["filmLights"][0]["position"].clone()).unwrap();
             let moved = take.moved(cameras[0].tick, c.tick);

@@ -362,6 +362,12 @@ impl Transport {
                 .collect(),
         )
     }
+    /// The frame of a streamed level moved. Every sound stays where it is in the world.
+    pub(crate) fn shift(&mut self, delta: [f32; 3]) {
+        for at in self.voices.values_mut().filter_map(|v| v.at.as_mut()) {
+            *at = std::array::from_fn(|i| at[i] + delta[i])
+        }
+    }
     pub(crate) fn advance(&mut self, tick: u32, frozen: bool) -> Result<Vec<Value>> {
         let mut commands = Vec::new();
         for cursor in self.voices.values_mut() {

@@ -1826,10 +1826,17 @@ impl Arcade{
             (id.clone(),state)
         }).collect()
     }
+    /// A sound packet as an event. Its place counts from where a streamed level opened, so a sound
+    /// that plays while the frame moves stays where it is.
+    fn sound_event(&self,stage:&Stage,tick:u32,mut packet:Value)->Event{
+        let moved=||crate::levels::stream::moved(&stage.level.as_ref()?.stream.as_ref()?.world,self.level.as_ref()?);
+        crate::audio::carry(&mut packet,moved().unwrap_or_default().map(|v|-v));
+        Event::new(tick,"audio",&packet.to_string())
+    }
     fn record_effects(&mut self,stage:&Stage,step:&mut Step,tick:u32,seed:u32,changes:&mut Changes)->Result<()>{
         let locked=self.locks.as_ref().is_some_and(|locks|locks.has("audio"));
         for value in self.sound_timeline.tick(stage,&mut self.sounds,tick,seed,locked,std::mem::take(&mut changes.sounds))?{
-            step.events.push(Event::new(tick,"audio",&value.to_string()));
+            step.events.push(self.sound_event(stage,tick,value));
         }
         for signal in changes.events.drain(..){
             if !valid_id(&signal.kind){return Err("invalid game event".into())}
@@ -1882,7 +1889,7 @@ impl State{
         }
         if !game.locks.as_ref().is_some_and(|v|v.has("weather")) { game.advance_weather(); }
         for event in game.sounds.advance(tick,game.locks.as_ref().is_some_and(|v|v.has("audio")))?{
-            step.events.push(Event::new(tick,"audio",&event.to_string()));
+            step.events.push(game.sound_event(stage,tick,event));
         }
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;

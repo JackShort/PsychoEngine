@@ -151,7 +151,6 @@ What a solution needs, read from the code and not tried:
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **Frame shifts of a streamed world.** *Owner: Claude (gaps-work), in progress.* Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
 
 ## Startup and long frames
 

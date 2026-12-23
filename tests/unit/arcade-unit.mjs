@@ -42,4 +42,12 @@ sound.jump([],0)
 sound.events([event],21)
 assert.deepEqual(captions,['Echo','Echo'])
 assert.equal(sound.inspect().scheduled,0)
+// A streamed level moves its frame. The listener stays where the level opened, and the cut of that move alone is none.
+const lens={eye:[4,2,-3],target:[4,2,-9],fov:55,cut:true}
+sound.update(22,{camera:lens})
+assert.deepEqual(sound.camera,lens)
+sound.update(23,{camera:lens,soundFrame:{offset:[512,0,-256],carried:true}})
+assert.deepEqual(sound.camera,{eye:[516,2,-259],target:[516,2,-265],fov:55,cut:false})
+sound.update(24,{camera:lens,soundFrame:{offset:[512,0,-256],carried:false}})
+assert.equal(sound.camera.cut,true)
 console.log('PASS label binding, projection, attenuation, captions and seek')

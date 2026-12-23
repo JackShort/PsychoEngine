@@ -252,7 +252,7 @@ impl Take {
                 lenses.push(game.camera.clone());
                 weather.push(game.weather.clone());
                 if let Some(tracker) = &mut tracker {
-                    rooms.push(tracker.tick(game, tick));
+                    rooms.push(tracker.tick(&run, tick));
                     shifts.push(shifts.last().map_or(0, |n| n + u32::from(tracker.shifted)));
                 }
                 tension.push(game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.));
@@ -981,11 +981,14 @@ impl Director<'_> {
                 }
             }
             let c = self.camera(s, frame as f64)?;
-            eyes.push(c.eye);
+            // Sounds count from where the level opened.
+            let shift = Vec3::from_array(self.take.frames[c.tick as usize]).as_dvec3();
+            let [eye, target] = [c.eye, c.target].map(|p| p - shift);
+            eyes.push(eye);
             if frame > end {
                 continue;
             }
-            let mut listener = json!({"sample":self.seq.sample(frame),"eye":c.eye.to_array(),"target":c.target.to_array(),"roll":c.roll,
+            let mut listener = json!({"sample":self.seq.sample(frame),"eye":eye.to_array(),"target":target.to_array(),"roll":c.roll,
                 "gains":c.gains,"cut":frame==s.range[0]&&s.dissolve==0||self.level_cut(s,c.tick,frame),"tension":self.take.tension[c.tick as usize]});
             if let Some(axes) = c.steady {
                 // Both mixers receive the final banked up axis, exactly as
@@ -1002,7 +1005,7 @@ impl Director<'_> {
                 ticks.push(c.tick);
             }
             if let Some(poses) = self.take.rooms.get(c.tick as usize)
-                && let Some((zone, send)) = world::audio::room_send(&self.take.zones, poses, c.eye.as_vec3().to_array())
+                && let Some((zone, send)) = world::audio::room_send(&self.take.zones, poses, eye.as_vec3().to_array())
             {
                 listener["room"] = json!({"zone":zone,"send":send});
             }

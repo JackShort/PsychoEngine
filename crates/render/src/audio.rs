@@ -145,9 +145,10 @@ impl SoundProbe {
     /// since the last call, with the name the host gave each one-shot voice.
     /// Returns `[{voice, obstruction:[transmission, lowpass, portal
     /// transmission, portal lowpass]}]` for the stream, measured from the
-    /// listener at `x, y, z` against the game's current colliders. With tied
+    /// listener at `x, y, z`, a place in the game's current frame, against its
+    /// colliders. With tied
     /// zones one more row holds `{rooms, cut, room}`: the poses for the stream,
-    /// whether the frame shifted under them, then the strongest of these rooms
+    /// whether they belong to another level than before, then the strongest of these rooms
     /// at the listener as `{zone, send}`. `clock`
     /// is the tick the sounds are timed by, the game's own when omitted. A
     /// network peer passes its confirmed tick, since its predicted game can
@@ -160,10 +161,13 @@ impl SoundProbe {
             self.probe = audio::Probe::live(&self.bank)
         }
         self.tick = tick;
+        // Sounds count from where the level opened, and so does all that is measured here.
+        let shift = game.run.frame_shift();
+        let eye = std::array::from_fn(|i| [x, y, z][i] - shift[i]);
         let mut out = vec![];
-        if let (Some(rooms), Some(play)) = (&mut self.rooms, &state.play) {
-            let poses = rooms.tick(play, tick);
-            let room = audio::room_send(&rooms.zones, &poses, [x, y, z]);
+        if let Some(rooms) = self.rooms.as_mut().filter(|_| state.play.is_some()) {
+            let poses = rooms.tick(&game.run, tick);
+            let room = audio::room_send(&rooms.zones, &poses, eye);
             if let Some(probe) = &mut self.probe {
                 probe.rooms(&poses)
             }
@@ -186,7 +190,8 @@ impl SoundProbe {
         }
         let now = u64::from(tick).saturating_mul(u64::from(audio::TICK));
         if let (Some(play), Some(stage)) = (state.play.as_ref(), game.run.nav.stage.as_ref()) {
-            probe.tick(now, [x, y, z], &play.physics, &stage.terrain).map_err(err)?;
+            probe.frame(shift);
+            probe.tick(now, eye, &play.physics, &stage.terrain).map_err(err)?;
         }
         out.extend(probe.drain(now).into_iter().map(|r| {
             serde_json::json!({"voice":r.voice,"obstruction":[r.transmission,r.lowpass,r.portal_transmission,r.portal_lowpass]})

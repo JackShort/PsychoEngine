@@ -244,6 +244,8 @@ impl Arcade {
             nav.shift(delta)
         }
         self.decals.shift(delta);
+        self.sounds.shift(delta);
+        self.sound_timeline.shift(delta);
         self.bends.shift(delta);
         if let Some(npc) = &mut self.npc {
             npc.shift(delta)

@@ -1,7 +1,8 @@
 // Live playback compiles the graph bank once, off the UI and simulation
 // threads. During offline film mixing the worker already owns the Wasm module.
 // Each PCM source has the same samples, sample rate and digest in both modes.
-const RATE=48000, perTick=800, workerName='engine-procedural-audio'
+// `reach` is `world::audio::REACH`.
+const RATE=48000, perTick=800, reach=1e7, workerName='engine-procedural-audio'
 const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v))
 const errorText=e=>String(e?.message||e)
 const has=(v,k)=>!!v&&Object.hasOwn(v,k)
@@ -9,7 +10,7 @@ const validEvent=v=>Number.isSafeInteger(v)&&v>=0
 const inRange=(x,a,b)=>x==null||Number.isFinite(x)&&x>=a&&x<=b
 function validTrigger(e,buses){
   return (e.offsetSamples==null||validEvent(e.offsetSamples)&&e.offsetSamples<perTick)&&
-    (e.at==null||Array.isArray(e.at)&&e.at.length===3&&e.at.every(v=>Number.isFinite(v)&&Math.abs(v)<=100000))&&
+    (e.at==null||Array.isArray(e.at)&&e.at.length===3&&e.at.every(v=>Number.isFinite(v)&&Math.abs(v)<=reach))&&
     (e.bus==null||typeof e.bus==='string'&&has(buses,e.bus))&&
     (e.id==null||typeof e.id==='string'&&e.id.length>0&&new TextEncoder().encode(e.id).length<=128&&
        !/[\x00-\x1f\x7f-\x9f]/.test(e.id))&&
@@ -569,7 +570,7 @@ class Sources{
     this.recent.push(row)
   }
   // Where a SoundProbe found the zones tied to an entity, `{rooms, room}`.
-  // The stream hears it with the listener of the same tick, so a frame shift
+  // The stream hears it with the listener of the same tick, so another level
   // moves both at once. The page's own send follows with the next listener.
   place(rows){
     const row=Array.isArray(rows)?rows.find(r=>r.rooms):null

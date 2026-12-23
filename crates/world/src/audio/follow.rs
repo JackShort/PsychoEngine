@@ -78,7 +78,7 @@ impl Places {
             if !zones.iter().any(|z| z.id == r.zone && z.entity.is_some()) || !seen.insert(&r.zone) {
                 return Err(format!("room {} must name a graphMix.zones entry with an entity, once per report", r.zone));
             }
-            if !r.at.iter().all(|v| v.abs() <= 100_000.)
+            if !r.at.iter().all(|v| v.abs() <= REACH)
                 || !q.is_finite()
                 || q.length_squared() < 1e-6
                 || !r.velocity.iter().all(|v| v.abs() <= 1000.)
@@ -196,32 +196,36 @@ pub fn room_send(zones: &[Zone], rooms: &[RoomPose], eye: [f32; 3]) -> Option<(S
 /// earlier than the last one, as after a restart or restore, starts it afresh.
 pub struct RoomTracker {
     pub zones: Vec<Zone>,
-    /// The game went on in another frame or level this tick, so the listener
-    /// jumps there with the rooms instead of gliding.
+    /// The game went on in another level this tick, so the listener jumps
+    /// there with the rooms instead of gliding.
     pub shifted: bool,
     rooms: Vec<(String, Option<RoomPose>)>,
     tick: Option<u32>,
-    /// The level visit and frame origin the poses were read in.
-    frame: Value,
+    /// The level visit the poses were read in.
+    visit: Option<u32>,
 }
 impl RoomTracker {
     /// Nothing when no zone is tied to an entity.
     pub fn new(zones: &[Zone]) -> Option<Self> {
         let rooms = zones.iter().filter_map(|z| Some((z.entity.clone()?, None))).collect::<Vec<_>>();
         let zones = zones.iter().filter(|z| z.entity.is_some()).cloned().collect();
-        (!rooms.is_empty()).then_some(Self { zones, shifted: false, rooms, tick: None, frame: Value::Null })
+        (!rooms.is_empty()).then_some(Self { zones, shifted: false, rooms, tick: None, visit: None })
     }
-    pub fn tick(&mut self, game: &crate::Arcade, tick: u32) -> Vec<RoomPose> {
-        let frame = game.level.as_ref().map_or(Value::Null, |l| json!([l.serial, l.stream.as_ref().map(|s| s.origin)]));
+    /// Poses count from where the level opened, like the places of sounds.
+    pub fn tick(&mut self, run: &crate::Run, tick: u32) -> Vec<RoomPose> {
+        let Some(game) = &run.state.play else { return vec![] };
+        let shift = Vec3::from(run.frame_shift());
+        let visit = game.level.as_ref().map(|l| l.serial);
         let passed = self.tick.and_then(|t| tick.checked_sub(t));
         let step = passed.map_or(1., |n| n as f32 / FADE);
-        // Poses of another frame can't be compared.
-        let cut = passed.is_none() || frame != self.frame;
+        // Poses of another level can't be compared.
+        let cut = passed.is_none() || visit != self.visit;
         for (z, (entity, room)) in self.zones.iter().zip(&mut self.rooms) {
             let last = room.take();
             let level = last.as_ref().map_or(0., |r| r.level);
             *room = match (game.standing(entity), last) {
                 (Some((at, rotation)), last) => {
+                    let at = (Vec3::from(at) - shift).to_array();
                     let velocity = match (&last, passed) {
                         (Some(old), Some(0)) => Vec3::from(old.velocity),
                         (Some(old), Some(n)) if !cut => (Vec3::from(at) - Vec3::from(old.at)) * (crate::HZ as f32 / n as f32),
@@ -238,7 +242,7 @@ impl RoomTracker {
         }
         self.shifted = passed.is_some() && cut;
         self.tick = Some(tick);
-        self.frame = frame;
+        self.visit = visit;
         self.rooms.iter().filter_map(|r| r.1.clone()).collect()
     }
 }

@@ -58,11 +58,21 @@ impl Run {
     /// How far a streamed level's frame has moved since it opened, in metres. A place given in the
     /// opening frame, like that of a scene camera, is this far away in the current one.
     pub fn frame_shift(&self) -> [f32; 3] {
-        let moved = || {
-            let (world, level) = (self.stream_world()?, self.active_level()?);
-            Some(levels::stream::offset(world.cell(&level.id)?, level.stream.as_ref()?.origin, world.size()))
-        };
+        let moved = || levels::stream::moved(&*self.stream_world()?, self.active_level()?);
         moved().unwrap_or_default().map(|v| v as f32)
+    }
+    /// True in a tick whose camera cut comes from a move of the frame alone. In the world the
+    /// camera went on as before, so a listener there glides.
+    pub fn carried(&self) -> bool {
+        // Farther than this in one tick is faster than any sound may move.
+        const LEAP: f32 = 1000. / crate::HZ as f32;
+        let (Some(play), tick) = (&self.state.play, self.state.tick) else { return false };
+        let entered = play.level.as_ref().is_some_and(|l| l.entered == tick);
+        let [now, last] = [&play.camera, &play.previous_camera].map(|c| glam::Vec3::from(c.eye));
+        play.camera.cut
+            && !entered
+            && now.distance(last) < LEAP
+            && self.events.iter().rev().take_while(|e| e.tick == tick).any(|e| e.kind == "level.rebased")
     }
     pub fn active_level(&self) -> Option<&Active> {
         self.state.play.as_ref()?.level.as_ref()

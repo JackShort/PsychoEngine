@@ -30,7 +30,8 @@ impl Voice<'_> {
     fn place(&self, at: u64) -> Option<DVec3> {
         let seconds = (at - self.moved) as f64 / 48000.;
         self.origin.map(|p| {
-            (p + self.velocity * seconds).clamp(DVec3::splat(-100000.), DVec3::splat(100000.))
+            let reach = DVec3::splat(f64::from(world::audio::REACH));
+            (p + self.velocity * seconds).clamp(-reach, reach)
         })
     }
 }

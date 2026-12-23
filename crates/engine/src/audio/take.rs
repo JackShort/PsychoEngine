@@ -151,9 +151,11 @@ pub(super) fn replay(
             .as_ref()
             .context("audio run requires scripted play")?;
         let c = &game.camera;
-        let mut cut = c.cut;
+        let shift = run.frame_shift();
+        let [eye, target] = [c.eye, c.target].map(|p| std::array::from_fn(|i| p[i] - shift[i]));
+        let mut cut = c.cut && !run.carried();
         if let Some(tracker) = &mut tracker {
-            let poses = tracker.tick(game, tick);
+            let poses = tracker.tick(&run, tick);
             cut |= tracker.shifted;
             let changed = rooms.as_ref() != Some(&poses);
             if tick < start && changed {
@@ -170,21 +172,22 @@ pub(super) fn replay(
         if tick<start{
             request.stream_history.push(audio::StreamEvent{
                 sample:u64::from(tick)*u64::from(TICK),
-                listener:Some(Listener{eye:c.eye,target:c.target,roll:c.roll,cut,..Default::default()}),
+                listener:Some(Listener{eye,target,roll:c.roll,cut,..Default::default()}),
                 ..Default::default()
             });
             continue
         }
         if let Some(probe) = &mut probe {
             let stage = run.nav.stage.as_ref().context("missing stage")?;
+            probe.frame(shift);
             probe
-                .tick(u64::from(tick - start) * u64::from(TICK), c.eye, &game.physics, &stage.terrain)
+                .tick(u64::from(tick - start) * u64::from(TICK), eye, &game.physics, &stage.terrain)
                 .map_err(anyhow::Error::msg)?;
         }
         request.listeners.push(Listener {
             tick: Some(tick - start),
-            eye: c.eye,
-            target: c.target,
+            eye,
+            target,
             roll: c.roll,
             cut,
             tension: game.ui["tension"].as_f64().unwrap_or(0.).clamp(0., 1.) as f32,
@@ -201,4 +204,59 @@ pub(super) fn replay(
         source["acoustics"] = probe.finish(request);
     }
     Ok(source)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same drive past the same sounds, in a world whose frame moves and in one where it stays.
+    #[test]
+    fn a_replayed_mix_is_the_same_wherever_the_frame_origin_is() {
+        let tone = |hz: u32| json!([{"id":"n","type":"oscillator","hz":hz}]);
+        let config = json!({"graphs":{"hum":{"continuous":true,"nodes":tone(220)},"tap":{"duration":0.2,"nodes":tone(700)}},
+            "graphMix":{"spatial":{"occlusion":{"default":{"transmission":0.2,"lowpass":800}}},
+                "zones":[{"id":"van","entity":"post","center":[0,1,0],"halfExtents":[6,3,6]}]}});
+        let source = r#"return {step(f){
+            const x=f.actors.hero.translation[0]
+            return {camera:{eye:[x,3,6],target:[x+3,3,0],fov:55},sounds:f.tick===5||f.tick===70?[{cue:"hum",instance:"at"+f.tick,at:[x+70,2,0],range:80}]:
+                f.tick%40===0?[{cue:"tap",at:[x+4,2,0]}]:[]}
+        }}"#;
+        let take = |recenter: u32| {
+            let mut p: Project = serde_json::from_value(json!({
+                "game":{"schema":1,"id":"drive","name":"Drive","scene":"drive","seed":1,"tickLimit":400,"rules":"main",
+                    "terrain":{"form":"flat","water":"dry"},"environment":{},
+                    "play":{"state":{},"physics":{"gravity":[0,0,0]},"levels":{"version":1,"initial":"start",
+                        "shared":["camera","hero"],"references":["hero","post"],"scenes":{"start":{}},
+                        "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+                            "terrain":{"segments":16,"seed":9,"relief":0,"ridges":0},
+                            "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,"recenter":recenter}}}}},
+                "scene":{"schema":1,"scene":"drive","entities":[
+                    {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,3,6]},"Camera":{"target":[3,3,0],"fov":55}}},
+                    {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},"Driver":{},
+                        "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}}}},
+                    {"id":"post","name":"Post","components":{"Transform":{"translation":[72,1,3]},"Visual":{"kind":"box","size":[4,6,1]},
+                        "Body":{"kind":"static","shape":{"type":"box","halfExtents":[2,3,0.5]}}}}]},
+                "scripts":{"main":source}
+            }))
+            .unwrap();
+            p.game.play.as_mut().unwrap().audio = config.clone();
+            let mut run = world::Run::new(&p, &world::cook_rules(source).unwrap(), 1, 0).unwrap();
+            run.advance(200).unwrap();
+            let shift = run.frame_shift();
+            let mut bank = Bank::compile(&config).unwrap();
+            let mut request = Request::default();
+            // From within the drive, so that the hum comes in with its history.
+            let report = replay(run, &config, &bank, &json!({"fromTick":60,"mix":{}}), &mut request).unwrap();
+            assert!(report["acoustics"]["probes"].as_u64().unwrap() > 100, "{report}");
+            (shift, request.rooms.len(), audio::render(&mut bank, &request).unwrap())
+        };
+        let ((moved, rooms, near), (still, others, far)) = (take(1), take(8));
+        assert!(moved[0] <= -64. && still == [0.; 3] && rooms == others, "{moved:?} {still:?} {rooms} {others}");
+        assert_eq!(near.frames.len(), far.frames.len());
+        let level = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
+        let apart = level(&mut near.frames.iter().zip(&far.frames).map(|(a, b)| (*a - *b).length()));
+        let all = level(&mut far.frames.iter().map(|v| v.length()));
+        assert!(all > 1. && apart < all * 2e-3, "{apart} of {all}");
+    }
 }

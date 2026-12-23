@@ -4,7 +4,7 @@
 use super::ProgressTracker;
 use crate::audio::{
     engine::Engine,
-    mixer::{Library, Mixer, audio_config, clamp, vector},
+    mixer::{Library, Mixer, audio_config, clamp, heard, vector},
     occlusion::Occlusion,
 };
 use crate::bundle::Res;
@@ -236,7 +236,7 @@ pub fn render_clip_audio(
         mixer.offline_tick(
             t,
             event_frame,
-            &lens,
+            &heard(&lens, &hud["play"]["soundFrame"]),
             tension,
             cursors,
             &batch,

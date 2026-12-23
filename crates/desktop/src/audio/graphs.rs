@@ -2,7 +2,7 @@
 //! finite graphs are rendered once into clips off the main thread, and
 //! continuous graphs run in one Rust sound bank on the output callback.
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
-use super::mixer::{Decoded, Library, Meta, Mixer, Sustained, bus_index, clamp, spatial, vector};
+use super::mixer::{Decoded, Library, Meta, Mixer, REACH, Sustained, bus_index, clamp, spatial, vector};
 use render::SoundBank;
 use serde_json::{Map, Value, json};
 use std::{
@@ -141,7 +141,7 @@ fn measured(obstruction: &Value) -> bool {
 }
 fn valid_trigger(e: &Value) -> bool {
     (e["offsetSamples"].is_null() || whole(&e["offsetSamples"]).is_some_and(|o| o < PER_TICK))
-        && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 100000.))))
+        && (e["at"].is_null() || e["at"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= REACH))))
         && (e["bus"].is_null() || bus_index(&e["bus"]).is_some())
         && (e["id"].is_null() || e["id"].as_str().is_some_and(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(|c| c.is_control())))
         && (e["velocity"].is_null() || e["velocity"].as_array().is_some_and(|a| a.len() == 3 && a.iter().all(|v| v.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= 1000.))))

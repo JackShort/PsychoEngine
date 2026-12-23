@@ -895,7 +895,7 @@ fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
             r.step().unwrap()
         }
         let game = r.state.play.as_ref().unwrap();
-        let rooms = tracker.tick(game, tick);
+        let rooms = tracker.tick(&r, tick);
         let now = live(&r).origin;
         let shifted = now != origin;
         origin = now;
@@ -903,9 +903,11 @@ fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
         match game.poses.get("post") {
             Some(post) => {
                 let room = &rooms[0];
-                // In this tick's frame, with no speed made of a frame shift.
-                assert_eq!((room.at, room.velocity), (post.translation, [0.; 3]), "{tick}");
-                let home = Address::new(now, room.at, 32).unwrap();
+                // Where the level opened, whatever the frame does, and so without any speed.
+                let at = glam::Vec3::from(post.translation) - glam::Vec3::from(r.frame_shift());
+                assert_eq!((glam::Vec3::from(room.at), room.velocity), (at, [0.; 3]), "{tick}");
+                assert!(!tracker.shifted, "{tick}");
+                let home = Address::new(now, post.translation, 32).unwrap();
                 assert_eq!((home.cell, home.local[0], home.local[2]), ([1, 0, 0], 8., 8.), "{tick}");
                 assert!(level == 1. || (level - last - 1. / 15.).abs() < 1e-5, "{tick}: {last} {level}");
                 shifts += usize::from(shifted);
@@ -923,11 +925,100 @@ fn a_room_follows_its_entity_through_cells_frame_shifts_and_seeks() {
     assert!(away > 60 && shifts >= 2 && entered.len() == 1 && last == 1., "{away} {shifts} {entered:?} {last}");
     // A seek back lands in the room as it is there, with no fade.
     r.seek(20).unwrap();
-    assert_eq!(tracker.tick(r.state.play.as_ref().unwrap(), 20)[0].level, 1.);
+    assert_eq!(tracker.tick(&r, 20)[0].level, 1.);
     // Scenery has no pose to follow, and the project says so.
     p.scene.entities.iter_mut().find(|e| e.id == "post").unwrap().components.body = None;
     let said = p.validate().unwrap_err();
     assert!(format!("{said:?}").contains("empty Driver"), "{said:?}");
+}
+
+/// A sound that plays, waits or moves stays where it is in the world, and so does its listener.
+#[test]
+fn sounds_play_on_while_the_frame_origin_moves() {
+    let script = r#"return {step(f){
+        const x=f.actors.hero.translation[0],sounds=[]
+        if(f.tick===2)sounds.push({cue:"hum",instance:"still",at:[x+50,2,0],range:60},
+            {cue:"hum",instance:"along",at:[x+5,2,0],velocity:[40,0,0]},
+            {cue:"clap",instance:"kept",at:[x+20,2,0],loop:true},{event:"late",at:[x+45,2,3],range:60})
+        if(f.tick%25===0)sounds.push({move:"along",at:[x+5,2,1],velocity:[40,0,0]})
+        if(f.tick===130)sounds.push({instance:"kept",action:"rate",rate:0.5})
+        return {sounds,camera:{eye:[x,4,6],target:[x+3,3,0],fov:55,cut:f.tick===60}}
+    }}"#;
+    let tone = |hz: u32| json!([{"id":"n","type":"oscillator","hz":hz}]);
+    let config = json!({"graphs":{"hum":{"continuous":true,"nodes":tone(220)},"clap":{"duration":0.4,"nodes":tone(550)}},
+        "soundEvents":{"late":{"layers":[{"afterSamples":72000,"variants":[{"cue":"clap"}]}]}},
+        "graphMix":{"spatial":{},"zones":[{"id":"hall","center":[90,2,0],"halfExtents":[20,5,20]}]}});
+    let play = |recenter: u32| {
+        let mut p = world(script, [0, 0, 0], 64, 32, [40., 0., 0.]);
+        let play = p.game.play.as_mut().unwrap();
+        play.audio = config.clone();
+        play.levels.as_mut().unwrap().cells.as_mut().unwrap().stream.as_mut().unwrap().recenter = Some(recenter);
+        p.validate().unwrap();
+        run(&p)
+    };
+    let bank = crate::audio::Bank::compile(&config).unwrap();
+    // What both players hand to their mixers, tick by tick.
+    let take = |r: &mut Run| {
+        let (mut rows, mut kept, mut seen) = (vec![], vec![], 0);
+        for tick in 1..=240u32 {
+            r.step().unwrap();
+            let hud = r.hud()["play"].take();
+            let frame = &hud["soundFrame"];
+            let place = |v: &Value| -> [f64; 3] {
+                std::array::from_fn(|i| v[i].as_f64().unwrap() + frame["offset"][i].as_f64().unwrap_or(0.))
+            };
+            let camera = &hud["camera"];
+            let cut = camera["cut"] == true && frame["carried"] != true;
+            assert_eq!(cut, tick == 60, "{tick}");
+            let sample = tick * crate::audio::TICK;
+            rows.push(json!({"sample":sample,"listener":{"eye":place(&camera["eye"]),"target":place(&camera["target"]),"cut":cut}}));
+            for e in r.events[seen..].iter().filter(|e| e.kind == "audio") {
+                let mut row: Value = serde_json::from_str(&e.detail).unwrap();
+                if row.get("cursor").is_some() {
+                    kept.push(row["cursor"]["at"].take());
+                    continue;
+                }
+                let late = row.as_object_mut().unwrap().remove("offsetSamples").map_or(0, |v| v.as_u64().unwrap());
+                row["sample"] = json!(u64::from(sample) + late);
+                rows.push(row)
+            }
+            seen = r.events.len();
+            kept.extend(hud["soundCursors"].get("kept").map(|c| c["at"].clone()));
+        }
+        (rows, kept)
+    };
+    let near = |a: &Value, b: &Value| (0..3).all(|i| (a[i].as_f64().unwrap() - b[i].as_f64().unwrap()).abs() < 1e-3);
+    let (mut moving, mut fixed) = (play(1), play(8));
+    let ((rows, kept), (wanted, held)) = (take(&mut moving), take(&mut fixed));
+    assert!(live(&moving).rebases == 2 && live(&fixed).rebases == 0);
+    assert!(kept.len() > 240 && kept.len() == held.len() && kept.iter().zip(&held).all(|(a, b)| near(a, b) && near(a, &kept[0])));
+    assert_eq!(rows.len(), wanted.len());
+    for (a, b) in rows.iter().zip(&wanted) {
+        assert_eq!(["cue", "instance", "sample", "move"].map(|k| &a[k]), ["cue", "instance", "sample", "move"].map(|k| &b[k]));
+        assert!(a.get("at").is_none_or(|at| near(at, &b["at"])), "{a} {b}");
+    }
+    assert!(rows.iter().any(|v| v["cue"] == "clap" && v["sample"].as_u64().unwrap() > 72_000));
+    let heard = |rows: &[Value]| {
+        let mut stream = crate::audio::Stream::new(&bank);
+        let mut out = vec![];
+        for row in rows {
+            let sample = row["sample"].as_u64().unwrap() as usize;
+            stream.schedule(&[serde_json::from_value(row.clone()).unwrap()]).unwrap();
+            if row.get("listener").is_some() {
+                out.extend(stream.render(sample - out.len() / 2, false).unwrap());
+            }
+        }
+        out
+    };
+    let (a, b) = (heard(&rows), heard(&wanted));
+    let level = |v: &mut dyn Iterator<Item = f32>| (v.map(|x| x * x).sum::<f32>() / a.len() as f32).sqrt();
+    let (apart, all) = (level(&mut a.iter().zip(&b).map(|(a, b)| a - b)), level(&mut b.iter().copied()));
+    assert!(all > 0.01 && apart < all * 2e-3, "{apart} of {all}");
+    // A seek hands over the same.
+    let (hud, events) = (moving.hud(), moving.events.iter().map(|e| e.detail.clone()).collect::<Vec<_>>());
+    moving.seek(90).unwrap();
+    moving.advance(150).unwrap();
+    assert_eq!((moving.hud(), moving.events.iter().map(|e| e.detail.clone()).collect::<Vec<_>>()), (hud, events));
 }
 
 /// Scenery that no cell owns keeps its place in the world, with everything that hangs on it.

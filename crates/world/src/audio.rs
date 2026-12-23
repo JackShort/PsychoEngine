@@ -52,10 +52,28 @@ pub const MAX_FRAMES: u32 = u32::MAX / 2;
 pub const MAX_WORK: u64 = (1 << 53) - 1;
 pub const MAX_EVENTS: usize = crate::budgets::UNLIMITED_COUNT;
 
+/// How far from where the level opened a sound or a listener may be, in metres on each axis.
+/// A streamed world is far larger than the 100 km that one frame may span.
+pub const REACH: f32 = 1e7;
+
 const _: () = assert!(RATE.is_multiple_of(crate::HZ));
 const HZ: f32 = RATE as f32;
 fn default_range() -> f32 {
     20.
+}
+/// Move the place in a sound packet or a cursor row, which stays as it is for a move of zero.
+pub(crate) fn carry(packet: &mut Value, by: [f64; 3]) {
+    if by == [0.; 3] {
+        return;
+    }
+    if let Some(row) = packet.get_mut("cursor") {
+        return carry(row, by);
+    }
+    for (v, by) in packet.get_mut("at").and_then(Value::as_array_mut).into_iter().flatten().zip(by) {
+        if let Some(n) = v.as_f64() {
+            *v = json!(n + by)
+        }
+    }
 }
 fn frames(seconds: f32) -> u32 {
     (seconds * HZ).round() as u32

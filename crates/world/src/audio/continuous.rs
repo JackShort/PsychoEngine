@@ -309,7 +309,7 @@ impl Stream {
                 || e.diffraction.is_some()
                 || e.listener.is_some()
                 || !valid_id(id)
-                || e.at.is_some_and(|p| !point(p, 100000.))
+                || e.at.is_some_and(|p| !point(p, REACH))
             {
                 return Err("move takes an instance, at and velocity".into());
             }
@@ -386,7 +386,7 @@ impl Stream {
                 let pitch = e.pitch.unwrap_or(1.);
                 let priority = e.priority.unwrap_or(base.priority);
                 if e.at
-                    .is_some_and(|p| p.iter().any(|v| !(-100000.0..=100000.).contains(v)))
+                    .is_some_and(|p| !point(p, REACH))
                     || e.range.is_some_and(|r| !(0.1..=10000.).contains(&r))
                     || !(valid_id(instance) || (shot.is_some() && e.instance.is_none()))
                     || !(0.0..=3.).contains(&gain)

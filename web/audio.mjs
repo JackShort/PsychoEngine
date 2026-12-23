@@ -93,6 +93,16 @@ function scoreStep(style,beat,tension,transpose){
   return out
 }
 
+// Metres a sound may be away from where the level opened, as `world::audio::REACH`.
+export const REACH=1e7
+// Sound events count from where a streamed level opened, while its frame moves
+// on. This is a camera of the current frame there. `carried` marks a cut that
+// comes from such a move alone, which the listener doesn't notice.
+export function heard(camera,frame){
+  if(!frame||!vector(camera?.eye))return camera
+  const at=p=>vector(p)?p.map((v,i)=>v+frame.offset[i]):p
+  return {...camera,eye:at(camera.eye),target:at(camera.target),cut:!!camera.cut&&!frame.carried}
+}
 export function spatial(at,camera,range=20){
   if(!vector(at)||!vector(camera?.eye)||!vector(camera.target))return {pan:0,gain:1,hz:20000}
   const [x,y,z]=at.map((v,i)=>v-camera.eye[i])
@@ -956,7 +966,7 @@ export class Mixer {
     return Object.hasOwn(this.config.graphs||{},graph)&&this.config.graphs[graph]?.continuous===true
   }
   // Where a tracked sound, last placed at tick `s.since`, has moved to.
-  travel(s,tick){return s.at.map((x,i)=>clamp(x+(s.velocity?.[i]||0)*(tick-s.since)/60,-100000,100000))}
+  travel(s,tick){return s.at.map((x,i)=>clamp(x+(s.velocity?.[i]||0)*(tick-s.since)/60,-REACH,REACH))}
   // Follow one start, stop, move or parameter of the game's continuous sounds.
   track(cue,event){
     const tick=event.tick??this.tick
@@ -1180,7 +1190,8 @@ export class Mixer {
   }
   update(tick,state){
     this.tick=tick
-    this.camera=this.prefs.motion&&state?.camera?.roll?{...state.camera,roll:0}:state?.camera
+    const camera=heard(state?.camera,state?.soundFrame)
+    this.camera=this.prefs.motion&&camera?.roll?{...camera,roll:0}:camera
     const tension=clamp(state?.tension)
     if(!this.running||this.ctx.state==='suspended')return
     const t=this.ctx.currentTime

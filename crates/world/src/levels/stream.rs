@@ -246,6 +246,10 @@ pub fn gap2(focus: &Address, cell: Cell, size: u32) -> f64 {
 pub fn offset(cell: Cell, origin: Cell, size: u32) -> [f64; 3] {
     std::array::from_fn(|i| (i64::from(cell[i]) - i64::from(origin[i])) as f64 * f64::from(size))
 }
+/// How far the frame of a streamed level has moved since it opened, in metres.
+pub fn moved(world: &World, level: &crate::levels::Active) -> Option<[f64; 3]> {
+    Some(offset(world.cell(&level.id)?, level.stream.as_ref()?.origin, world.size()))
+}
 /// A cell-local point expressed in the frame of `origin`.
 pub fn place(cell: Cell, local: [f32; 3], origin: Cell, size: u32) -> [f32; 3] {
     let o = offset(cell, origin, size);

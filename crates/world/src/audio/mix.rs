@@ -232,7 +232,7 @@ pub(in crate::audio) fn when(sample: Option<u64>, tick: Option<u32>) -> Result<u
     }
 }
 fn point(v: [f32; 3]) -> bool {
-    v.into_iter().all(|v| v.abs() <= 100000.)
+    v.into_iter().all(|v| v.abs() <= REACH)
 }
 fn lerp(a: f32, b: f32, x: f32) -> f32 {
     a + (b - a) * x

@@ -199,11 +199,17 @@ pub struct Tracer<'a> {
     terrain: &'a Terrain,
     config: &'a Occlusion,
     index: Option<QueryIndex<'a>>,
+    /// How far the frame of the colliders lies from the one of the places given here.
+    shift: Vec3,
     pub rays: u32,
 }
 impl<'a> Tracer<'a> {
     pub fn new(physics: &'a Physics, terrain: &'a Terrain, config: &'a Occlusion) -> Self {
-        Self { physics, terrain, config, index: None, rays: 0 }
+        Self { physics, terrain, config, index: None, shift: Vec3::ZERO, rays: 0 }
+    }
+    /// For places that count from where a streamed level opened.
+    pub fn shifted(self, shift: [f32; 3]) -> Self {
+        Self { shift: shift.into(), ..self }
     }
     /// Fold every new collider between two points into `out`. Hits within
     /// `near` of the start or `far` of the end are not obstacles.
@@ -215,6 +221,7 @@ impl<'a> Tracer<'a> {
         seen: &mut Vec<String>,
         out: &mut Obstruction,
     ) -> Result<()> {
+        let (from, to) = (from + self.shift, to + self.shift);
         let (mut a, mut b) = (from.as_dvec3(), to.as_dvec3());
         if let Some(plane) = self.physics.config().plane {
             a = plane.project(a);
@@ -363,8 +370,8 @@ impl<'a> Tracer<'a> {
         }
         let direct = (source - listener).length();
         let edges = diffraction::candidates(
-            listener,
-            source,
+            listener + self.shift,
+            source + self.shift,
             blocker,
             self.physics,
             &self.config.diffraction,
@@ -372,6 +379,7 @@ impl<'a> Tracer<'a> {
         let c = self.config.clearance;
         let mut best: Option<(f32, DiffractionPath)> = None;
         for (edge, length) in edges.into_iter().take(max_edges) {
+            let edge = edge - self.shift;
             let mut seen = vec![];
             let mut leg = Obstruction::CLEAR;
             let d_se = (edge - source).length();
@@ -464,6 +472,7 @@ pub struct Probe {
     probes: u32,
     deferred: u32,
     peak: u32,
+    shift: [f32; 3],
 }
 impl Probe {
     /// `None` when the bank has no spatial block, occlusion is disabled or no
@@ -565,10 +574,15 @@ impl Probe {
             rays: 0,
             probes: 0,
             deferred: 0,
-            peak: 0,
+            peak: 0, shift: [0.; 3],
         }))
     }
     /// Where the zones tied to an entity stand from the next `tick` on.
+    /// How far the frame of the colliders has moved since the level opened, where
+    /// the places of sounds, rooms and the listener count from. See `Run::frame_shift`.
+    pub fn frame(&mut self, shift: [f32; 3]) {
+        self.shift = shift
+    }
     pub fn rooms(&mut self, rooms: &[RoomPose]) {
         let mut places = self.scene.places.clone();
         places.set(&self.scene.zones, rooms, 0);
@@ -598,7 +612,7 @@ impl Probe {
             })
             .collect::<Vec<_>>();
         due.sort_by_key(|&i| (self.sources[i].last.map_or(0, |t| t.saturating_add(1)), i));
-        let mut tracer = Tracer::new(physics, terrain, config);
+        let mut tracer = Tracer::new(physics, terrain, config).shifted(self.shift);
         for i in due {
             let (t, at) = place(&self.sources[i]);
             let route = scene.route(at, eye);
@@ -653,7 +667,7 @@ impl Probe {
     /// voices with `track`, measure with `tick` and collect with `drain`.
     pub fn live(bank: &Bank) -> Option<Self> {
         let scene = Scene::new(&bank.routing).filter(|s| s.spatial.occlusion.enabled)?;
-        Some(Self { scene, sources: vec![], moves: vec![], rows: vec![], rays: 0, probes: 0, deferred: 0, peak: 0 })
+        Some(Self { scene, sources: vec![], moves: vec![], rows: vec![], rays: 0, probes: 0, deferred: 0, peak: 0, shift: [0.; 3] })
     }
     /// Follow a trigger that starts at `start` on the mix clock under the
     /// name the host gives its voice. False when the voice needs no rays:

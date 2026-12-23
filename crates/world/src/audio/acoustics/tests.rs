@@ -873,6 +873,21 @@ fn live_probe_follows_started_moved_and_stopped_voices() {
     probe.halt("engine", 140 * 800);
     assert_eq!((probe.drain(141 * 800).len(), probe.following()), (0, 1));
     assert_eq!((probe.drain(201 * 800).len(), probe.following()), (0, 0));
+    // The frame of a streamed level moves its colliders, and what a voice hears stays the same.
+    let bank = tone_bank(json!({"occlusion":{"default":{"transmission":0.25,"lowpass":800},
+        "diffraction":{"enabled":true,"margin":0.2,"maxDetour":16,"maxEdges":4}}}));
+    let measure = |shift: [f32; 3]| {
+        let mut physics = Physics::default();
+        wall(&mut physics, "slab", [5. + shift[0], 1., shift[2]], [0.2, 3., 3.], 1);
+        let mut probe = Probe::live(&bank).unwrap();
+        probe.frame(shift);
+        probe.track(&bank, "engine", &trigger(json!({"cue":"hum","at":[10,1,1]})), 0);
+        probe.tick(0, eye, &physics, &terrain).unwrap();
+        let row = probe.drain(0).remove(0);
+        (row.transmission, Vec3::from(row.diffraction.unwrap().edge))
+    };
+    let (still, moved) = (measure([0.; 3]), measure([-512., 0., 256.]));
+    assert!(still.0 < 0.3 && still.0 == moved.0 && still.1.distance(moved.1) < 1e-3, "{still:?} {moved:?}");
 }
 
 /// A sound that starts again under its own name sounds as it would under a
