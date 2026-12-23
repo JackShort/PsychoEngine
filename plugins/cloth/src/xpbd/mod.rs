@@ -988,50 +988,77 @@ impl HairStrandGroomSim {
 
     /// Bind arbitrary render hair-card or ribbon local-space vertices to up to `k` nearest guide strands.
     pub fn bind_render_vertices(&self, local_vertices: &[Vec3], k_nearest: usize) -> Vec<HairRenderBinding> {
-        let k = k_nearest.clamp(1, 4);
+        let k = k_nearest.clamp(1, 4).min(self.strands.len());
         if self.strands.is_empty() {
             return vec![HairRenderBinding::default(); local_vertices.len()];
+        }
+        let rest = |s: &StrandRange| &self.rest_local[s.first..s.first + s.count];
+        let boxes: Vec<(Vec3, Vec3)> = self
+            .strands
+            .iter()
+            .map(|s| rest(s).iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p))))
+            .collect();
+        // Rounding moves a distance by far less than this share of the coordinates.
+        let slack = 1e-5 * boxes.iter().fold(0.0f32, |m, (lo, hi)| m.max(lo.abs().max(hi.abs()).max_element()));
+        // Squared distance to one strand, and where on it that is.
+        let nearest = |p: Vec3, s: &StrandRange| {
+            let seg_count = s.count - 1;
+            let mut min_d2 = f32::MAX;
+            let mut best_t = 0.0f32;
+            for (seg, ends) in rest(s).windows(2).enumerate() {
+                let (a, ab) = (ends[0], ends[1] - ends[0]);
+                let l2 = ab.length_squared();
+                let u = if l2 > 1e-12 {
+                    ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d2 = p.distance_squared(a + ab * u);
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                    best_t = (seg as f32 + u) / seg_count as f32;
+                }
+            }
+            (min_d2, best_t)
+        };
+        // Neighbours in the mesh mostly share their guides, so those of the last
+        // vertex bound how far away the guides of this one can be.
+        let mut last = [0u32; 4];
+        for (slot, si) in last.iter_mut().enumerate().take(k) {
+            *si = slot as u32;
         }
         local_vertices
             .iter()
             .map(|&p| {
-                let mut best: Vec<(f32, u32, f32)> = Vec::with_capacity(self.strands.len());
-                for (si, s) in self.strands.iter().enumerate() {
-                    let seg_count = s.count - 1;
-                    let mut min_d2 = f32::MAX;
-                    let mut best_t = 0.0f32;
-                    for seg in 0..seg_count {
-                        let a = self.rest_local[s.first + seg];
-                        let b = self.rest_local[s.first + seg + 1];
-                        let ab = b - a;
-                        let l2 = ab.length_squared();
-                        let u = if l2 > 1e-12 {
-                            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let proj = a + ab * u;
-                        let d2 = p.distance_squared(proj);
-                        if d2 < min_d2 {
-                            min_d2 = d2;
-                            best_t = (seg as f32 + u) / seg_count as f32;
-                        }
+                let bound = last[..k].iter().fold(0.0f32, |m, &si| m.max(nearest(p, &self.strands[si as usize]).0));
+                let reach = bound.sqrt() * (1.0 + 1e-5) + slack + 1e-5 * p.abs().max_element();
+                let mut best = [(f32::MAX, 0u32, 0.0f32); 4];
+                let mut found = 0;
+                for (si, (s, (lo, hi))) in self.strands.iter().zip(&boxes).enumerate() {
+                    if p.distance_squared(p.clamp(*lo, *hi)) > reach * reach {
+                        continue;
                     }
-                    best.push((min_d2, si as u32, best_t));
+                    let (d2, t) = nearest(p, s);
+                    // Of two guides at the same distance the first one stays ahead.
+                    let at = best[..found].iter().position(|b| d2 < b.0).unwrap_or(found);
+                    if at < k {
+                        found = (found + 1).min(k);
+                        best.copy_within(at..found - 1, at + 1);
+                        best[at] = (d2, si as u32, t);
+                    }
                 }
-                best.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                best.truncate(k);
                 let mut bnd = HairRenderBinding {
                     rest_local_offset: p,
                     ..Default::default()
                 };
                 let mut sum_w = 0.0f32;
-                for (slot, &(d2, si, t)) in best.iter().enumerate() {
+                for (slot, &(d2, si, t)) in best[..found].iter().enumerate() {
                     let w = 1.0 / (d2.sqrt() + 1e-3);
                     bnd.guides[slot] = si;
                     bnd.t[slot] = t;
                     bnd.weights[slot] = w;
                     sum_w += w;
+                    last[slot] = si;
                 }
                 if sum_w > 0.0 {
                     for w in &mut bnd.weights {
@@ -4489,6 +4516,103 @@ pub(crate) mod tests {
                 .all(|p| p.is_finite() && p.abs().max_element() < 20.0),
             "tearing must never produce NaNs or exploding vertices"
         );
+    }
+
+    /// The guides of each vertex by trying them all.
+    fn all_guides(sim: &HairStrandGroomSim, local_vertices: &[Vec3], k_nearest: usize) -> Vec<HairRenderBinding> {
+        let k = k_nearest.clamp(1, 4);
+        if sim.strands.is_empty() {
+            return vec![HairRenderBinding::default(); local_vertices.len()];
+        }
+        local_vertices
+            .iter()
+            .map(|&p| {
+                let mut best: Vec<(f32, u32, f32)> = Vec::with_capacity(sim.strands.len());
+                for (si, s) in sim.strands.iter().enumerate() {
+                    let seg_count = s.count - 1;
+                    let mut min_d2 = f32::MAX;
+                    let mut best_t = 0.0f32;
+                    for seg in 0..seg_count {
+                        let a = sim.rest_local[s.first + seg];
+                        let b = sim.rest_local[s.first + seg + 1];
+                        let ab = b - a;
+                        let l2 = ab.length_squared();
+                        let u = if l2 > 1e-12 {
+                            ((p - a).dot(ab) / l2).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let proj = a + ab * u;
+                        let d2 = p.distance_squared(proj);
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                            best_t = (seg as f32 + u) / seg_count as f32;
+                        }
+                    }
+                    best.push((min_d2, si as u32, best_t));
+                }
+                best.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                best.truncate(k);
+                let mut bnd = HairRenderBinding {
+                    rest_local_offset: p,
+                    ..Default::default()
+                };
+                let mut sum_w = 0.0f32;
+                for (slot, &(d2, si, t)) in best.iter().enumerate() {
+                    let w = 1.0 / (d2.sqrt() + 1e-3);
+                    bnd.guides[slot] = si;
+                    bnd.t[slot] = t;
+                    bnd.weights[slot] = w;
+                    sum_w += w;
+                }
+                if sum_w > 0.0 {
+                    for w in &mut bnd.weights {
+                        *w /= sum_w;
+                    }
+                } else {
+                    bnd.weights[0] = 1.0;
+                }
+                bnd
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vertices_find_the_same_guides_as_a_search_of_them_all() {
+        let mut seed = 7u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        for (guides, offset) in [(64, Vec3::ZERO), (64, vec3(40.0, -7.0, 900.0)), (3, Vec3::ZERO), (1, Vec3::ZERO)] {
+            let mut strands: Vec<GuideStrandInput> = (0..guides)
+                .map(|_| {
+                    let root = offset + vec3(random() - 0.5, random() * 0.2, random() - 0.5) * 0.3;
+                    let lean = vec3(random() - 0.5, -1.5, random() - 0.5) * 0.05;
+                    GuideStrandInput {
+                        rest_local_points: (0..=6).map(|k| root + lean * k as f32).collect(),
+                        stiffness: 0.16,
+                    }
+                })
+                .collect();
+            // Two guides in one place are equally near.
+            if guides > 3 {
+                strands[9] = strands[4].clone();
+            }
+            let sim = HairStrandGroomSim::new(&strands, Vec::new(), Mat4::IDENTITY, HairSimParams::default());
+            let vertices: Vec<Vec3> = (0..8400)
+                .map(|v| {
+                    let strand = &strands[(v / 14 * 5) % strands.len()].rest_local_points;
+                    let beside = vec3(random(), random(), random()) * if v % 97 == 0 { 2.0 } else { 0.02 };
+                    strand[v / 2 % 7] + if v % 11 == 0 { Vec3::ZERO } else { beside }
+                })
+                .collect();
+            for k in [1, 4] {
+                let found = sim.bind_render_vertices(&vertices, k);
+                let all = all_guides(&sim, &vertices, k);
+                assert!(found == all, "{guides} guides at {offset}, {k} each");
+            }
+        }
     }
 
     #[test]
