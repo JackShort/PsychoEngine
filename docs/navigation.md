@@ -276,7 +276,7 @@ Levels that share no grid have no common frame. There the goal names where to le
 
 ## Cost per tick
 
-Measured on an Apple M3 Max in a release build, timing the navigation pass alone (planning, live checks and steering, not physics or scripts). Reproduce with `cargo test --release --locked -p world --features compiler --lib measure_ -- --ignored --nocapture`.
+Measured on an Apple M3 Max in a release build, timing the navigation pass alone (planning, live checks and steering, not physics or scripts). Reproduce with `cargo test --release --locked -p pe-navigation --lib measure_ -- --ignored --nocapture`.
 
 | Scene | Followers | Mean | 99th percentile | Worst tick |
 | --- | --- | --- | --- | --- |
