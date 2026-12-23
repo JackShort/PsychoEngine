@@ -1,22 +1,29 @@
-// A reusable six-person order on an open plane. Run with plugin.package.test or script.run.
-const method=(tick,method,args)=>({tick,method,args})
-const entities=[]
-for(let n=0;n<6;n++)entities.push({
- id:"visitor"+(n+1),at:[(n%3-1)*1.2,1,-Math.floor(n/3)*1.5],
- body:{kind:"dynamic",gravityScale:0,terrain:false,friction:0,mass:70,shape:{type:"sphere",radius:.27}},
- components:{Member:{id:n+1,group:1}}
-})
-const calls=[
- method(1,"configure",{group:1,limits:[2.4,7,6,.08],seed:73}),
- method(1,"formation",{group:1,columns:3,spacing:[1.2,1.5]}),
- method(1,"move",{group:1,stamp:7,destination:[0,1,4]}),
- method(58,"trace",{id:4}),
- method(174,"inspect",{group:1})
+// Send six people in formation across an open plane. Run it with script.run in a blank project.
+const setup=await call("crowds.configure",{base:ctx.revision,value:{},requestKey:ctx.task+"/plugin"})
+const ops=[
+  {op:"terrain.configure",value:{form:"flat",water:"dry"}},
+  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[4,3.5,9]},
+  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,1,1]},
+  {op:"game.set",field:"rules",value:"game"},
+  {op:"script.set",id:"game",source:`return {step(f){
+    const crowd=f.plugin("crowds").methods
+    if(f.tick===1){
+      crowd.configure("setup",{group:1,limits:[2.4,7,6,.08],seed:73})
+      crowd.formation("shape",{group:1,columns:3,spacing:[1.2,1.5]})
+      crowd.move("order",{group:1,stamp:7,destination:[0,1,4]})
+    }
+    if(f.tick===2&&!["setup","shape","order"].every(k=>f.results[k].accepted))throw Error("Invalid movement command")
+    const {done,arrived,order}=crowd.inspect({group:1})
+    return {state:{done,arrived,order}}
+  }}`}
 ]
-const {report}=await call("plugin.run",{id:"crowds",case:{ticks:174,entities,calls}})
-const answers=report.methods.map(m=>m.result)
-if(!answers.slice(0,3).every(q=>q.accepted))throw Error("Invalid movement command")
-const member=answers[3],group=answers[4]
-if(!group.done||group.arrived!==6||group.order!==7||member.accepted[2]<=0)
- throw Error("Formation failed to reach the destination")
-return {tick:report.tick,group,member,hash:report.stateDigest}
+for(let n=0;n<6;n++)ops.push({op:"create",id:"visitor"+(n+1),at:[(n%3-1)*1.2,1,-Math.floor(n/3)*1.5],components:{
+  Visual:{kind:"capsule",size:[.54,1.8,.54],color:"#d9a441"},
+  Body:{kind:"dynamic",gravityScale:0,terrain:false,friction:0,mass:70,shape:{type:"sphere",radius:.27}},
+  PluginData:{"crowds.Member":{id:n+1,group:1}}}})
+const edit=await call("scene.patch",{base:setup.revision,ops,requestKey:ctx.task+"/scene"})
+const run=(await call("run.start",{revision:edit.revision,requestKey:ctx.task+"/run"})).run
+await call("run.step",{run,expectedTick:0,ticks:180,requestKey:ctx.task+"/step"})
+const {state}=await call("play.inspect",{run})
+if(!state.done||state.arrived!==6||state.order!==7)throw Error("The group failed to arrive: "+JSON.stringify(state))
+return {revision:edit.revision,tick:180,...state}
