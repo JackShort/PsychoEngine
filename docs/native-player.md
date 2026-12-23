@@ -245,18 +245,14 @@ It isn't notarized. It opens on the Mac that exported it. Downloaded on another 
 
 ## Which games run
 
-A web export picks one of four page shells. Two of them are drawn by the engine and two are built from page elements.
+A web export picks one of two page shells. One is drawn by the engine, the other is built from page elements.
 
 | Game | Native player |
 | --- | --- |
 | Has an engine interface (`interface.pui` in the build, the [portable UI](portable-ui.md)) | Full port of the platform shell. |
-| Single-character journey without an engine interface, such as `examples/lantern-road` | Reduced shell. See below. |
-| Scripted game without an engine interface (the arcade page) | Refused. Its HUD and menus exist only as page elements. Give the game an engine interface. |
-| Battle game with armies (the RTS page) | Refused, for the same reason. |
+| Has none (the arcade page) | Refused. Its HUD and menus exist only as page elements. Give the game an engine interface. |
 
-`export.native` and `pe export --target native` refuse the last two before writing anything, and the player refuses them at start with the same explanation.
-
-### Engine interface games
+`export.native` refuses such a game before writing anything, and the player refuses it when it starts.
 
 Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming behave as on the page, because the interface is the same Rust code and the same pack. The shell maps devices as follows.
 
@@ -269,25 +265,6 @@ Menus, HUD, pause, settings, rebinding, saves, recordings and level streaming be
 | Touch | Touch points arrive as pointer events. Every finger is a contact of its own, also on two touchscreens at once. |
 | Window | Losing focus or being hidden pauses play and releases held controls. A window that is fully covered is not drawn. Covering it while the game loads does not stop the loading: shaders still compile and the menu's materials still upload, and the menu waits. On macOS this also holds for a window that opens behind another one, and only a hidden game that has finished loading may enter App Nap. |
 | Screen and sleep | Windows and macOS do not count a controller as somebody at the computer. The player does it for them, for a game in the foreground: every 30 seconds while a controller is used, during a replay, and during play until nothing was touched for 30 minutes, so that a film inside a game is not cut off. No screen saver starts then either. When the computer goes to sleep the game pauses, and it goes on from the same tick. |
-
-### Journey games
-
-Without an engine interface there is no menu or HUD to draw, so the journey shell is small. The window title carries the menu line, the current goal and dialogue text.
-
-| Key | Action |
-| --- | --- |
-| Enter or Space | Start. Space dashes during play. |
-| W A S D or arrows | Walk, relative to the camera. |
-| Z and X, or drag | Turn the camera. The wheel zooms. |
-| E | Use or talk. |
-| 1 to 8 | Choose a dialogue option. |
-| Escape | Pause, or cancel a dialogue. |
-| F5 and F9 | Save and resume. |
-| M | Sound on or off. The choice is kept. |
-
-The journey page makes its own sounds, and so does this shell: footsteps, the dash, a click for each line of dialogue and chimes for a completed stop or journey, from the same events, notes and levels. The page starts with sound off until the player turns it on, because a browser asks for a gesture first. The desktop program starts with it on.
-
-Not ported from the journey page: click to walk, the camera moving out from behind scenery and the goal marker. Give the game an engine interface to get the full shell.
 
 ## Sound
 
@@ -307,7 +284,6 @@ Differences from the page:
 - Generated music and ambience presets are a port of the page's synthesis and are close, not sample-identical.
 - There are no per-bus spectrum meters. `inspect` reports the mix peak, the loudest scheduled voice and the device callback count instead.
 - Sound never feeds back into the simulation, on either player.
-- A journey game without an engine interface has no mix of its own. Its shell plays the page's footsteps, chimes and clicks through the same output, as described [above](#journey-games).
 
 `--audio null` runs without a device. `--audio-dump FILE` writes the whole mix as a 48 kHz stereo WAV when the player exits, which is how the tests check that a game makes sound.
 
@@ -546,7 +522,7 @@ The page shell's responsibilities, and what replaces each one:
 | Canvas, device-pixel sizing, resolution scaling, context loss | Window surface at physical size, the same resolution governor, renderer recovery with a recovery save. |
 | `requestAnimationFrame`, frame pacing, fixed 60 Hz steps from a time carry | Redraw requests with the same cadence and step logic in `pacing.rs`. Wall-clock time only decides how many fixed steps to run. |
 | Keyboard, pointer, wheel, pointer lock, gamepad polling, touch | Window events and raw mouse motion mapped to browser key codes and the standard controller layout in `input.rs` and `main.rs`. |
-| Shell state machine, menus, settings, rebinding, notices | `platform.rs` for engine interface games, `journey.rs` for journey games. |
+| Shell state machine, menus, settings, rebinding, notices | `platform.rs`. |
 | Web Audio graph, worklet for continuous sound | `audio/`: a software mixer on its own thread, ahead of the device callback. |
 | `localStorage` and save generations | Files under the data folder, in `storage.rs`. |
 | Download and file picker for recordings | A file in `recordings/`, and drag and drop. |

@@ -127,7 +127,7 @@ Mobile sets the same shader flag as Compact, so it adds no shader variant and co
 Each page picks the tier when it starts, and players can change it.
 
 - **Automatically.** A phone gets Mobile: either Android reports `navigator.userAgentData.mobile`, or the primary pointer is coarse and cannot hover and the shorter screen side is under 600 CSS pixels, which covers iPhone. Tablets, touch laptops and desktops fall through to the earlier rule, so they get Standard or Compact exactly as before.
-- **By hand.** The army battle page's (`index.html`) Settings → Graphics list and the arcade page's Quality list both offer Mobile. The journey and portable pages read `localStorage['game.renderer.profile']`, which can be `standard`, `compact` or `mobile`. The embed API accepts `quality: 'mobile'` and `setQuality('mobile')`.
+- **By hand.** The arcade page's Quality list offers Mobile. The portable page reads `localStorage['game.renderer.profile']`, which can be `standard`, `compact` or `mobile`. The embed API accepts `quality: 'mobile'` and `setQuality('mobile')`.
 - **In the renderer.** The worker passes `{"tier":"mobile"}` in the optional trailing JSON argument of `Renderer.connect`. Without that field, the `compact` argument picks Standard or Compact exactly as before. The device report has a `tier` object listing every value above, and `profile` reads `mobile`.
 
 ### Desktop unchanged
@@ -153,19 +153,19 @@ The arcade host test asserts the automatic choice: a 1366 × 768 desktop window 
 
 ## Touch, rotation and unsupported browsers
 
-Every export uses one of four page hosts, depending on the game. The table shows each host on a phone. Entries marked *new* come from this track.
+Every export uses one of two page hosts, depending on the game. The table shows each host on a phone.
 
-| | Army battle (`index.html`) | Journey | Arcade | Portable |
-|---|---|---|---|---|
-| Fingers at once | Pan, pinch zoom and long press | *new:* pinch zoom with two fingers. One finger orbits and a tap walks | Stick, action buttons and look | *new:* each finger tracked on its own |
-| On-screen controls | Page buttons | Page buttons | Stick and buttons built from the bindings | Drawn by the game when `ui.game.touch` is true |
-| Notch and home indicator | Kept clear | *new:* kept clear | Kept clear | Passed to the interface as `viewport.safeArea` |
-| Rotation | *new:* size checked again after rotating | *new:* same | *new:* same | *new:* same |
-| No WebGPU | *new:* shared message | *new:* shared message | *new:* shared message | *new:* shared message |
+| | Arcade | Portable |
+|---|---|---|
+| Fingers at once | Stick, action buttons and look | Each finger tracked on its own |
+| On-screen controls | Stick and buttons built from the bindings | Drawn by the game when `ui.game.touch` is true |
+| Notch and home indicator | Kept clear | Passed to the interface as `viewport.safeArea` |
+| Rotation | Size checked again after rotating | Size checked again after rotating |
+| No WebGPU | Shared message | Shared message |
 
 ### Unsupported browsers
 
-All four hosts use `web/support.mjs`. Before the worker starts, `webgpuIssue(canvas)` names the first missing requirement, and the page shows a heading and advice for it:
+Both hosts use `web/support.mjs`. Before the worker starts, `webgpuIssue(canvas)` names the first missing requirement, and the page shows a heading and advice for it:
 
 | Reason | Heading | Cause |
 |---|---|---|
@@ -176,8 +176,6 @@ All four hosts use `web/support.mjs`. Before the worker starts, `webgpuIssue(can
 | `lost` | Graphics stopped | The device was lost and could not be recreated |
 
 The advice names the browsers to use: a current Chrome or Edge, or Safari 26 or later, with hardware acceleration turned on. Other failures keep their own text. The body's `data-reason` attribute holds the reason, or `other`.
-
-Before this track each host had its own wording. The army battle, journey and arcade pages called any error that mentioned the GPU or an adapter "WebGPU required", including a validation error in a supported browser. The portable page showed the raw error text.
 
 ### Rotation
 
@@ -193,15 +191,11 @@ In the browser test, two fingers held Fire and Fly while each moved 5–6 pixels
 
 The host doesn't add its own stick or buttons. They would sit over the buttons these games already draw in the same corner.
 
-### Journey
-
-Two fingers zoom by the ratio of their spread, within the 3 to 24 range the mouse wheel uses. A pinch never orbits or walks. Input resumes once every finger has lifted. The panels use `env(safe-area-inset-*)` to keep clear of a notch and the home indicator. On a desktop these insets are 0, so nothing moves. The journey host now exports `inspect()` with its phase, quality, render size and camera.
-
 ### How it was checked
 
 This was checked with three-finger and two-finger gestures through Chromium's touch emulation (`Input.dispatchTouchEvent`), a rotated page, no `navigator.gpu`, and a 47-pixel notch emulated with `Emulation.setSafeAreaInsetsOverride`. The scripts have since been removed.
 
-No journey or portable game has been exported from this tree, because exporting needs a release engine build. The two touch tests therefore ran on copies of earlier exports, Periastron and Lantern Road, with this tree's page host copied over the exported one. For Periastron that is `platform.html`, `platform.mjs`, `input.mjs` and `support.mjs`. For Lantern Road it is `journey.html`, `journey.mjs`, `journey.css` and `support.mjs`. Their Wasm players and workers are older. Before the copy, the exported host script differed from this track's starting point by 39 changed lines for Periastron and 3 for Lantern Road. An army battle export whose host was identical to the starting point got the same treatment by hand: with this tree's `main.mjs` and `support.mjs` it loaded on a desktop and a phone, rotated, and showed the WebGPU message, with no console errors.
+The touch test ran on a copy of an earlier export of Periastron with this page host (`platform.html`, `platform.mjs`, `input.mjs` and `support.mjs`) copied over the exported one.
 
 ## Not yet run on a real device
 

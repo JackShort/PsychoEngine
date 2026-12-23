@@ -18,7 +18,6 @@ The setting has three values:
 
 * **Desktop player.** Pass `--output auto|sdr|hdr`, or let the stored preference `game.renderer.output` in the player's data folder decide. Without either the player uses `auto`. A `--script` run uses `sdr` unless `--output` is given, so a scripted capture does not depend on the display it runs on.
 * **Browser.** Each page passes the stored choice (`game.renderer.output` in local storage, default `auto`) and the page's `(dynamic-range: high)` media query to the render worker. A worker cannot query media features itself. When the window moves to a display with a different range, an `auto` choice reconnects the renderer.
-* **Battle page.** Settings has a Display range choice: Automatic, Standard (SDR) and High (HDR). It is stored where every page reads it.
 * **From a game.** `command("output", {mode: "hdr"})` changes the setting, stores it and reconnects the renderer, as `frameLimit` does in [measurements](profiling.md). `ui.game.display.output` gives `requested` and the live `mode`.
 * **`Renderer.connect`.** The options are `output`, `displayRange` (`high` or `standard`) and `headroom` (1–64). Without `output` the renderer presents SDR, so every caller written before this feature, the test fixtures included, is unchanged.
 
