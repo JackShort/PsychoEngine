@@ -749,7 +749,7 @@ pub fn scene_audit(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Resul
         let stage = run.nav.stage.as_deref().context("missing stage in run")?;
         let physics = &game.physics;
         let terrain = &stage.terrain;
-        let poses = Some(&game.poses);
+        let poses = Some(&*game.poses);
         let mut checks = serde_json::Map::new();
         if requested.contains("floating") {
             checks.insert(

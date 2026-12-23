@@ -264,8 +264,8 @@ impl Run{
             if let Some(stage)=next_nav.stage.as_deref(){
                 cur_play.params=cur_play.params.carried(&stage.param_specs,fresh_play.params.clone());
             }
-            cur_play.poses=next_poses;
-            cur_play.previous=next_prev;
+            cur_play.poses=next_poses.into();
+            cur_play.previous=next_prev.into();
             if effective.game.gpu!=self.template.game.gpu{
                 if let Some(gpu)=&effective.game.gpu{
                     let m_ids:std::collections::BTreeSet<&str>=gpu.materials.iter().map(|m|m.id.as_str()).collect();

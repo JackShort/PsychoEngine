@@ -12,12 +12,6 @@ const MAX_AGGREGATES: usize = usize::MAX / 2;
 const MAX_COLUMNS: usize = usize::MAX / 2;
 
 #[derive(Clone)]
-pub(super) struct MemberMeta {
-    pub handle: Handle,
-    pub components: Map<String, Value>,
-}
-
-#[derive(Clone)]
 pub(super) enum ActorMode {
     Full,
     Projected(ActorView),

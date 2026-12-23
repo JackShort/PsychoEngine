@@ -75,12 +75,11 @@ pub(super) struct Scene {
     pub(super) tick: u32,
     seed: u32,
     pub(super) physics: Physics,
-    pub(super) poses: Map<String, Presentation>,
-    previous: Map<String, Presentation>,
+    pub(super) poses: crate::Shared<Presentation>,
+    previous: crate::Shared<Presentation>,
     pub(super) locals: Map<String, crate::Transform>,
-    pub(super) members: Map<String, world_view::MemberMeta>,
+    pub(super) members: crate::Shared<super::Member>,
     pub(super) npc: Option<crate::npc::Storage>,
-    generations: Map<String, u32>,
     native_states: Map<crate::plugin::PluginId, Box<dyn crate::plugin::PluginState>>,
     native_extra: Map<String, Box<dyn crate::plugin::PluginState>>,
     weather: crate::climate::Weather,
@@ -109,24 +108,6 @@ impl<'a> Guard<'a> {
         seed: u32,
     ) -> Result<Self> {
         let stage = nav.stage.clone().ok_or("scene needs a gameplay stage")?;
-        let generations = store
-            .members
-            .iter()
-            .map(|(id, m)| (id.clone(), m.handle.generation))
-            .collect();
-        let members = store
-            .members
-            .iter()
-            .map(|(id, m)| {
-                (
-                    id.clone(),
-                    world_view::MemberMeta {
-                        handle: m.handle.clone(),
-                        components: m.components.clone(),
-                    },
-                )
-            })
-            .collect();
         CURRENT.with(|cell| -> Result<()> {
             let mut slot = cell.borrow_mut();
             if slot.is_some() {
@@ -144,9 +125,8 @@ impl<'a> Guard<'a> {
                 poses: std::mem::take(&mut game.poses),
                 previous: std::mem::take(&mut game.previous),
                 locals: std::mem::take(&mut game.locals),
-                members,
+                members: store.members.clone(),
                 npc: game.npc.take(),
-                generations,
                 navigation: game.navigation.take(),
                 access: Invocation::default(),
                 world: world_view::WorldScope::default(),
@@ -442,8 +422,8 @@ impl Scene {
                     .ok()
                     .and_then(|opt| opt.as_deref())
                     .map(|base| self.navigation.as_ref().map_or(base, |a| a.mesh(base)));
-                let gens = &self.generations;
-                let generation = |id: &str| gens.get(id).copied();
+                let members = &self.members;
+                let generation = |id: &str| members.get(id).map(|m| m.handle.generation);
                 let ctx = crate::npc::SpotsContext {
                     world: &stage.world_id,
                     physics: &self.physics,

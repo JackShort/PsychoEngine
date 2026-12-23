@@ -620,8 +620,8 @@ pub struct Arcade{
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub seat_controls:BTreeMap<u8,BTreeMap<String,i16>>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub xr:Option<xr::XrState>,
     pub physics:Physics,
-    pub poses:BTreeMap<String,Presentation>,
-    pub previous:BTreeMap<String,Presentation>,
+    pub poses:crate::Shared<Presentation>,
+    pub previous:crate::Shared<Presentation>,
     /// Parent-relative local transforms for Scene Graph child entities (empty in v1).
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub locals:BTreeMap<String,Transform>,
@@ -987,6 +987,7 @@ impl Arcade{
             }
         }
         let previous_render_targets=render_targets.clone();
+        let poses=crate::Shared::from(poses);
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
         let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
@@ -2172,6 +2173,18 @@ mod tests{
     let half=moved.sample(&rest,0.5);
     assert!((half.translation[0]-13.2).abs()<1e-5);
     assert_eq!(half.rotation,q);
+ }
+ #[test]fn a_tick_shares_the_poses_it_came_from(){
+    let mut r=start("return {step(f){return {actors:{mover:{translation:[f.tick,0,0]}}}}}");
+    r.advance(3).unwrap();
+    let before=r.state.clone();
+    r.advance(1).unwrap();
+    let (old,new)=(before.play.as_ref().unwrap(),r.state.play.as_ref().unwrap());
+    // The last tick's poses are the previous ones now, without a copy of either.
+    assert!(std::ptr::eq(&*new.previous,&*old.poses));
+    assert_eq!((old.poses["mover"].translation[0],new.poses["mover"].translation[0]),(3.,4.));
+    let text=serde_json::to_string(new).unwrap();
+    assert_eq!(serde_json::from_str::<Arcade>(&text).unwrap(),*new);
  }
  #[test]fn scripted_movement_and_replay(){
     let mut r=start(r#"
