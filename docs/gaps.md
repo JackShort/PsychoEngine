@@ -151,15 +151,6 @@ What a solution needs, read from the code and not tried:
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
 - **Other ways to replace a model drop its rig pin.** *Owner: Claude (gaps-work), in progress.* `asset.import` takes `rebind: true` and says when it drops a pin. `models.prepare`, `models.assemble`, `models.replace` and `fab.import` onto a pinned asset have neither. Read from the code, not tried. *Small, optional.*
 
-### Fluids, crowds and water
-
-*Owner: Claude (Mac), in progress.* *Small each.*
-
-- **A fluid region under higher ground stops the engine.** With `terrain:true` and terrain above the top of the region, `cap = size - bed` in `plugins/fluids/src/transport.rs` turns negative and a later `clamp` panics.
-- **`fluids.Domain` counts its height from zero**, where other entities count from the ground under them.
-- **Crowds on a large walk grid.** Above 10,000 free points the heights are dropped (`crates/world/src/navigation/walk/overlay.rs`, `plugins/navigation/src/sim.rs`), so walkers can't tell stacked floors apart. Read in the code.
-- **Plain water beside a hole in a landscape.** `immersion` in `crates/world/src/physics/surface.rs` asks for the ground at the point itself, so a floating body in a room beside the hole probably gets no lift. Read in the code.
-
 ### Heights of entities in plugins
 
 *Owner: Claude (Mac), in progress.* *Small each. Read in the code.*
@@ -201,7 +192,6 @@ What a solution needs, read from the code and not tried:
 ## Tests
 
 - **Scripts for the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
-- **`run-tests.py --filter cinema`** also starts `tests/runtime/cinema-encode.mjs`, a helper that waits for input. It runs into the time limit and ends the whole run. *Owner: Claude (Mac), in progress.* *Small.*
 
 ## Not checked yet
 
