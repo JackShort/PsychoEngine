@@ -29,7 +29,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Finest shiny bars.** Metal bars half a pixel wide still flash a little: about 1,400 of 23,040 pixels in the drawn scene at full scale, 45 at 88%, 300 at 66% and 600 at 50%. Bars 0.8 pixels wide do so on about 900 at full scale. *Medium, optional.*
 - **ER-89, dark bar.** Uncovered ground now averages its first samples, and the same after a change of light. A drawn bar in front of wood leaves about half as much as before: 1.2 of 255 per 8×8 tile after 9 frames at full scale, 1.7 at 66% and 1.8 at 50%. Look at the original pose again, where up to 2.8 remained for a few frames.
 - **Trails in rendered films.** They cannot come from this filter, as films never run it. A film adds up `temporal` pictures over the time the shutter is open, half a frame at 180°. So a fast object leaves a blur, or separate copies if there are few pictures. Nobody has compared a film with the player at the same shutter time and with more pictures yet. *Small.*
-- **Outlines behind a bright moving lamp.** Edges it has just left, such as grass and boxes, stay lit for a moment. Seen with a flashlight on ordinary ground, without streaming. Not traced, but it looks like the same history.
+- **Outlines behind a bright moving lamp.** *Owner: Claude (gaps-work), in progress.* Edges it has just left, such as grass and boxes, stay lit for a moment. Seen with a flashlight on ordinary ground, without streaming. Not traced, but it looks like the same history.
 - **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 66% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` has still lines, a ball, a walking figure's shadow and a thin straw.
 
 ### ER-71 · Cost of distant sun shadows
@@ -131,7 +131,7 @@ What a solution needs, read from the code and not tried:
 - **`pluginHistory` in films** works only with players from before 22 December 2026, because plugins no longer have GPU graphs of their own. Remove the option with its planner (`plugins/cinema/src/history.rs`), the worker's code and `docs/cinema-plugin-history.md`, unless old films still need it. `plugins/fluids/tests/film.py` uses it too, so it can't run on current builds. *Small.*
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
 - **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine. *Small.*
-- **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
+- **ER-73, long recordings.** *Owner: Claude (gaps-work), in progress.* A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
 
 ## Characters, navigation and physics
 
