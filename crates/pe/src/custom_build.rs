@@ -1523,8 +1523,13 @@ fn run_route(content_dir: &Path, route_path: &Path) -> Result<Value, String> {{
         .map_err(|e| format!("failed to read route {{}}: {{e}}", route_path.display()))?;
     let route: Value =
         serde_json::from_str(&route_text).map_err(|e| format!("invalid route JSON: {{e}}"))?;
+    // What the route leaves out comes from the game, as in the engine's own runners.
+    let config = serde_json::from_str::<Value>(&world_json)
+        .map_err(|e| format!("invalid world.json: {{e}}"))?["game"]
+        .take();
+    let number = |key: &str, other: &str| route[key].as_u64().or(config[other].as_u64());
     let mut game = render::Game::with_navigation(&world_json, &orders, &nav_cache)?;
-    let seed = route["seed"].as_u64().unwrap_or(0) as u32;
+    let seed = number("seed", "seed").unwrap_or(0) as u32;
     let seat = route["seat"].as_u64().unwrap_or(255) as u8;
     game.reset(seed, seat)?;
     for item in route["commands"].as_array().into_iter().flatten() {{
@@ -1533,7 +1538,7 @@ fn run_route(content_dir: &Path, route_path: &Path) -> Result<Value, String> {{
     if route["recording"].is_object() {{
         game.restore(&route["recording"].to_string())?;
     }} else {{
-        let ticks = route["ticks"].as_u64().unwrap_or(1) as u32;
+        let ticks = number("ticks", "tickLimit").ok_or("the route has no length")? as u32;
         game.advance(ticks)?;
     }}
     Ok(json!({{

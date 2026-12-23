@@ -486,6 +486,30 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
         .collect();
     assert_eq!(render_ids, vec!["atmosphere"]);
 
+    // A route without a seed plays with the game's, as in the engine's own runner.
+    let game = engine_root().join("tests/fixtures/bell-yard");
+    let (route_path, content) = (game.join("routes/ring.json"), tmp.0.join("content"));
+    fs::create_dir_all(&content).unwrap();
+    let project = engine::project::read(&game).unwrap();
+    engine::project::cook_for(&project, &game, &content).unwrap();
+    let route: Value = serde_json::from_slice(&fs::read(&route_path).unwrap()).unwrap();
+    assert!(route.get("seed").is_none() && project.game.seed != 0);
+    let code = engine::project::compile(&project).unwrap();
+    let expected = engine::project::play(&project, &code, &route).unwrap();
+    let played = Command::new(&artifact_path)
+        .arg("--route")
+        .args([&content, &route_path])
+        .output()
+        .unwrap();
+    assert!(
+        played.status.success(),
+        "custom desktop route failed: {}",
+        String::from_utf8_lossy(&played.stderr)
+    );
+    let played: Value = serde_json::from_slice(&played.stdout).unwrap();
+    assert_eq!(played["tick"], json!(130));
+    assert_eq!(played["digest"], expected["status"]["digest"], "{expected}");
+
     // 2. Generate a custom `web` crate with `--no-plugins` + `my_custom_plugin` and verify
     //    it passes `cargo check --offline --target wasm32-unknown-unknown` cleanly!
     let web_out = tmp.0.join("custom-web-ext");
