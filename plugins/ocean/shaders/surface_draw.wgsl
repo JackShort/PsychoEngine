@@ -88,6 +88,17 @@ fn waterSurface(rgb: vec3f, position: vec3f, prior: vec3f, reactivity: f32) -> W
     );
 }
 
+// A streamed world shows its ground past the far plane, in a thin band of depth just above the sky.
+// Match behind in far_field.wgsl. The distance comes from the mesh, not from the finished place:
+// reading that here changes how the compiler rounds the picture of worlds that aren't streamed.
+fn behind(clip: vec4f, radius: f32) -> vec4f {
+    if (f.origin.w <= 0.0 || f.camera_dir.w > 0.5) { return clip; }
+    let start = max(1.0, camera_far() * 0.82);
+    let away = length(vec2f(radius, f.eye.y - sea[0].x));
+    let t = clamp((away - start) / max(1.0, f.origin.w - start), 0.0, 1.0);
+    return vec4f(clip.xy, max(clip.z, clip.w * exp2(-24.0 - 12.0 * t)), clip.w);
+}
+
 // Below ground with holes the sea goes on under land that is more than a beach,
 // as in shelf.rs. Rooms below can see it there.
 fn under_land(p: vec2f) -> bool {
@@ -111,7 +122,7 @@ fn under_land(p: vec2f) -> bool {
     let angle = (2.0 * st.x - 1.0) * arc;
     let datum = sea[0].x;
     let base = clamp(2.0 + abs(f.eye.y - datum) * 0.21, 2.0, 250.0);
-    let radius = base * (exp2(st.y * log2(1.0 + 2048.0 / base)) - 1.0);
+    let radius = base * (exp2(st.y * log2(1.0 + max(2048.0, f.origin.w) / base)) - 1.0);
     let spot = f.eye.xz + radius * (cos(angle) * forward + sin(angle) * vec2f(-forward.y, forward.x));
     let oceanW = wavesSample(fftLong, fftMid, fftShort, oRepeat, spot);
     let depthOffset = coastalSample(coast, oClamp, spot).x;
@@ -123,7 +134,7 @@ fn under_land(p: vec2f) -> bool {
     let height = datum + displacement * (1.0 - smoothstep(80.0, 650.0, radius));
     let pos = vec3f(spot.x, height, spot.y);
     let speed = oceanW.y + interactionSample(wake, oClamp, spot).y;
-    return SeaVertex(f.clip * vec4f(pos, 1.0), pos, speed);
+    return SeaVertex(behind(f.clip * vec4f(pos, 1.0), radius), pos, speed);
 }
 
 fn localMirror(p: vec3f, r: vec3f, background: vec3f) -> vec3f {
@@ -274,12 +285,14 @@ fn filmLevel(p: vec2f) -> f32 {
         mirror = mix(mirror, raw.rgb, 0.81 * contact);
     }
     let aeration = smoothstep(0.025, 0.82, local.z) * smoothstep(0.02, 0.41, shore.z);
+    // Patterns are looked up where the level opened, so they stay when the origin moves.
+    let still = opening_place(p).xz;
     var velocity = vec2f(0.0);
     var filaments = vec3f(0.5, 0.5, 0.3);
     if (aeration > 0.001 && metres < 0.25) {
         velocity = washCurrentSample(flow, oClamp, q, exposed);
         let trace = washTrace(sea[0].y);
-        let base = q - sea[0].y * (sea[1].zw + 0.024 * sea[0].z * sea[1].xy);
+        let base = still - sea[0].y * (sea[1].zw + 0.024 * sea[0].z * sea[1].xy);
         let drift = 0.21 * slope;
         let first = bubbleSheet(base - trace.x * velocity, drift);
         let second = bubbleSheet(base - trace.y * velocity, drift);
@@ -321,7 +334,7 @@ fn filmLevel(p: vec2f) -> f32 {
     );
     let rib = 2.3 * (filaments.x - 0.5) + 0.21 * (filaments.z - 0.30);
     let coverage = clamp(density + aeration * (0.16 + rib), 0.0, 1.0);
-    let floe = froth(q, coverage, slope, metres, local.z);
+    let floe = froth(still, coverage, slope, metres, local.z);
     let holes = smoothstep(0.04, 0.4, -rib) * aeration;
     let fill = clamp(0.25 + 0.52 * rib, 0.0, 0.66);
     let foam = min(0.985, floe + aeration * (1.0 - floe) * fill) * (1.0 - 0.57 * holes) * (1.0 - 0.71 * contact);
@@ -338,7 +351,7 @@ fn filmLevel(p: vec2f) -> f32 {
     if (wash > 0.01) {
         let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
         color = washFilmSample(
-            color, p, 0.0, wash, metres, exposed, incident + lamps.diffuse,
+            color, q, still, 0.0, wash, metres, exposed, incident + lamps.diffuse,
             ambientSky(), sea[0].y, washDrift, bubbles, flow, oRepeat, oClamp,
         );
     }

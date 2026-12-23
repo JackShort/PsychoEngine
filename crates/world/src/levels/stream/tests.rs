@@ -1282,6 +1282,11 @@ fn plugins_move_their_places_with_the_frame_origin() {
     let mut again = open(40., false);
     again.restore(&recording).unwrap();
     assert_eq!((again.state.digest(), buoy(&again).at), (end, buoy(&r).at));
+    // The renderer reads the settings of every plugin from the shell.
+    let mut p = world(IDLE, [0, 0, 0], 4, 32, [0.; 3]);
+    p.game.plugin_configs = ["test.harbour", "ocean"].map(|id| (id.to_string(), json!({}))).into();
+    let w = Arc::new(World::new(Arc::new(p.clone())).unwrap());
+    assert_eq!(region::shell(&w, "start").unwrap().game.plugin_configs, p.game.plugin_configs);
     // Nothing is called in a world that stays where it is.
     let mut still = open(0., false);
     still.advance(120).unwrap();

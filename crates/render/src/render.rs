@@ -1991,7 +1991,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let ticks=game.run.state.tick;
       // A streamed world moves its origin. That is no jump: what the last frame left moves along.
       let origin=Vec3::from_array(game.run.frame_shift()).extend(0.);
-      let moved=origin-self.frame.origin;
+      let moved=(origin-self.frame.origin).truncate().extend(0.);
+      // As far as `prepare_cells` draws.
+      let shown=game.run.stream_region().map_or(0.,|r|((r.world.stream.far.cells+16)*r.world.size()) as f32);
       let last=crate::lens::settle(&self.frame,origin);
       let delta=last.eye.truncate().distance(eye);
       let env=&game.project.game.environment;
@@ -2063,7 +2065,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           // The previous depth pyramid cannot occlude after a clip change.
           aux:vec4(if offline{-1.}else{camera.focus},(offline||clip_changed||delta>0.25||focus.distance(last.view.truncate())>0.35)as u32 as f32,last.lens.y,last.lens.z),
           clip_planes:vec4(near,far,near.recip(),far.recip()),
-          camera_dir:camera_dir.extend(directed_clip as u32 as f32),origin,
+          camera_dir:camera_dir.extend(directed_clip as u32 as f32),origin:origin.truncate().extend(shown),
           ..Default::default()
       };
       sky.bind(&mut f);

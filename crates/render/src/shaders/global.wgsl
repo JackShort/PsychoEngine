@@ -111,7 +111,8 @@ struct Frame {
     grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
     grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
     terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
-    origin:vec4f,        // how far the origin of a streamed world has moved since the level opened, in metres
+    origin:vec4f,        // xyz: how far the origin of a streamed world has moved since the level opened, in metres
+                         // w: how far away the ground of a streamed world is drawn, 0 in other worlds
     shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;

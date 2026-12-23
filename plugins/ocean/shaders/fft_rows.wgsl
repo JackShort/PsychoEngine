@@ -30,7 +30,12 @@ fn fftTail(n: vec2i, band: u32, k: vec2f, dk: f32) -> vec4f {
     let omega = sqrt(9.81 * radius);
     let signedOmega = select(-omega, omega, alignment >= 0.0);
     let seed = u32(info.y) | (u32(info.z) << 16u);
-    let angle = fftRandom(n, band, seed) - signedOmega * info.x;
+    var angle = fftRandom(n, band, seed) - signedOmega * info.x;
+    // The ripples stay where they are when the origin of a streamed world moves.
+    let moved = modes[2].xy; // in 48 m tiles
+    if (any(moved != vec2f(0.0))) {
+        angle -= 6.28318530718 * fract(dot(vec2f(n) * select(1.0, 6.0, band == 2u), moved));
+    }
     let h = vec2f(cos(angle), sin(angle)) * magnitude;
     return vec4f(h, vec2f(h.y, -h.x) * signedOmega);
 }

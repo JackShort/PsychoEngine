@@ -356,6 +356,15 @@ impl OceanState {
         self.compiled_hydrology.wakes = wakes;
     }
 
+    /// Keep up with the ground of a streamed world, which comes and goes with its cells.
+    fn follow(&mut self, ctx: &TickCtx<'_>) {
+        let Some(region) = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
+            return;
+        };
+        // The ground of a region follows from these two.
+        self.terrain_digest = format!("{:?}+{}", region.origin, region.span);
+    }
+
     fn pack_impulses(&mut self) {
         self.rebuild_sea_packet();
     }
@@ -1271,6 +1280,8 @@ impl SimPlugin for OceanPlugin {
         if ocean.hulls.len() > MAX_HULLS {
             return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));
         }
+
+        ocean.follow(ctx);
 
         // Refresh rock world positions from physics / presentation poses.
         for (id, rock) in ocean.rocks.iter_mut() {

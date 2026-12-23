@@ -135,7 +135,8 @@ fn entrained(footprint: f32, wash: f32, bubblesAt: f32) -> f32 {
 
 fn washFilmSample(
     color: vec3f,
-    atShell: vec3f,
+    p: vec2f,
+    pattern: vec2f, // where bubbles are looked up, which stays when the origin moves
     dh: f32,
     power: f32,
     metres: f32,
@@ -149,8 +150,7 @@ fn washFilmSample(
     oRepeat: sampler,
     oClamp: sampler,
 ) -> vec3f {
-    let p = atShell.xz;
-    let at = p - seconds * drift;
+    let at = pattern - seconds * drift;
     let flowAt = washCurrentSample(flow, oClamp, p, exposed);
     let trace = washTrace(seconds);
     let a = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.x) * 0.151, 0.0);

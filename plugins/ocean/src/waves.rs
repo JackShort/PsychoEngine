@@ -368,6 +368,9 @@ pub fn pack_modes(m: &Modes) -> ModesPacket {
     let mut packet = [[0.0f32; 4]; 823];
     packet[0] = m.forcing;
     packet[1] = [m.time, (m.seed & 65535) as f32, (m.seed >> 16) as f32, 1.0];
+    // Half of the first row of modes mirrors the other half, so no mode is stored here.
+    let [x, z] = m.frame.map(|moved| (f64::from(moved) / 48.0).rem_euclid(1.0) as f32);
+    packet[2] = [x, z, 0.0, 0.0];
     for w in &m.waves[..m.count as usize] {
         let [x, z] = w.bin;
         let sign = if z < 0 || (z == 0 && x < 0) { -1 } else { 1 };

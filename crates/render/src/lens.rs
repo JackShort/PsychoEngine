@@ -26,7 +26,7 @@ pub(crate) fn viewmodel_enabled(index:usize,view_opt:Option<bool>,camera_opt:Opt
 /// place then. In a streamed world it moves. Motion, history and the test for a jump compare
 /// places of two frames, so they need both in one.
 pub(crate) fn settle(last:&Frame,origin:Vec4)->Frame{
-    let by=origin-last.origin;
+    let by=(origin-last.origin).truncate().extend(0.);
     let mut f=*last;
     if by==Vec4::ZERO{return f}
     f.origin=origin;

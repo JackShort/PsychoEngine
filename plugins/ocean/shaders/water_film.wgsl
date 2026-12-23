@@ -148,7 +148,7 @@ fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
         let incoming = irradiance() * shadowVis + lamps.diffuse;
         let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
         let outRgb = washFilmSample(
-            coatTint, p, fringe.x, fringe.y, raw.a * inv_screen.y, fringe.z, incoming,
+            coatTint, p.xz, opening_place(p).xz, fringe.x, fringe.y, raw.a * inv_screen.y, fringe.z, incoming,
             ambientSky(), sea[0].y, washDrift, bubbles, flow, oRepeat, oClamp,
         );
         return vec4f(outRgb, raw.a);
