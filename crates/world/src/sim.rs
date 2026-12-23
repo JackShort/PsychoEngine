@@ -25,7 +25,7 @@ pub struct MatchEnd {pub winner:Option<u8>,pub reason:String,pub tick:u32,pub ac
 #[serde(rename_all="camelCase")]
 pub struct Event {
  pub tick:u32,pub kind:String,
- #[serde(skip_serializing_if="String::is_empty")] pub detail:String,
+ #[serde(default,skip_serializing_if="String::is_empty")] pub detail:String,
 }
 impl Event{
  pub fn new(tick:u32,kind:&str,detail:&str)->Self {

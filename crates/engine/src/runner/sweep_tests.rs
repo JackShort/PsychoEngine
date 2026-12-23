@@ -749,3 +749,57 @@ fn variants_of_an_experiment_keep_its_interventions_up_to_the_fork() -> Result<(
     }
     Ok(())
 }
+/// A long run goes on from where the last call left it, and nobody can tell from its results.
+#[test]
+fn a_long_run_goes_on_without_a_replay() -> Result<()> {
+    let lab = Lab::new()?;
+    let runs = lab.root.join("game/.engine/runs");
+    let files = || std::fs::read_dir(&runs).map_or(vec![], |d| d.map(|f| f.unwrap().path()).collect::<Vec<_>>());
+    // Everything a call reports, and how often its process ran the script.
+    let look = |run: &str| -> Result<(Value, u64)> {
+        let mut info = lab.call("run.inspect", json!({"run":run}))?;
+        let calls = info.as_object_mut().unwrap().remove("script").unwrap()["calls"].as_u64().unwrap();
+        let rows = |op: &str, a: Value| lab.call(op, a);
+        Ok((json!([info, rows("run.events", json!({"run":run}))?, rows("run.query", json!({"run":run,"table":"receipts"}))?,
+            rows("play.inspect", json!({"run":run}))?, rows("play.actors", json!({"run":run}))?]), calls))
+    };
+    let base = lab.base(20)?;
+    assert!(files().is_empty(), "a short run is not kept");
+    lab.put("run.step", json!({"run":base,"expectedTick":20,"ticks":180}))?;
+    lab.put("run.input", json!({"run":base,"expectedTick":200,"command":{"id":"back","action":"input","tick":350,"input":{"moveX":-1}}}))?;
+    lab.put("run.step", json!({"run":base,"expectedTick":200,"ticks":100}))?;
+    let (known, calls) = look(&base)?;
+    assert!(calls < 10, "replayed {calls} calls");
+    let kept = files();
+    for file in &kept {
+        std::fs::remove_file(file)?;
+    }
+    let (replayed, calls) = look(&base)?;
+    assert!(known == replayed, "{known}\n{replayed}");
+    assert!(calls >= 300 && files().len() == 1 && kept.contains(&files()[0]), "a replay is kept as well");
+
+    // In steps of any size, past a waiting input, from a damaged file and after a seek.
+    let whole = lab.base(200)?;
+    lab.put("run.input", json!({"run":whole,"expectedTick":200,"command":{"id":"back","action":"input","tick":350,"input":{"moveX":-1}}}))?;
+    let whole = lab.put("run.step", json!({"run":whole,"expectedTick":200,"ticks":300}))?;
+    lab.put("run.step", json!({"run":base,"expectedTick":300,"ticks":80}))?;
+    for file in files() {
+        let mut data = std::fs::read(&file)?;
+        let middle = data.len() / 2;
+        data[middle] ^= 1;
+        std::fs::write(&file, data)?;
+    }
+    lab.put("run.step", json!({"run":base,"expectedTick":380,"ticks":70}))?;
+    lab.put("run.seek", json!({"run":base,"expectedTick":450,"tick":260}))?;
+    let end = lab.put("run.step", json!({"run":base,"expectedTick":260,"ticks":240}))?;
+    assert_eq!((&end["digest"], &end["events"], &end["tick"]), (&whole["digest"], &whole["events"], &json!(500)));
+
+    // An experiment never leaves its state to the run without the change.
+    let trial = lab.put("run.fork", json!({"run":base,"expectedTick":500,"tick":500,"experiment":true}))?.text("run")?.to_string();
+    lab.put("run.intervene", json!({"run":trial,"expectedTick":500,"changes":{"gravity":[0,4,0]}}))?;
+    let trial = lab.put("run.step", json!({"run":trial,"expectedTick":500,"ticks":20}))?;
+    let plain = lab.put("run.step", json!({"run":base,"expectedTick":500,"ticks":20}))?;
+    assert_ne!(trial["digest"], plain["digest"]);
+    assert_eq!(look(&base)?.0[0]["digest"], plain["digest"]);
+    Ok(())
+}

@@ -221,7 +221,7 @@ pub(super) fn measure(db:&Db,s:&Session,id:&str,a:&Value)->Result<Value>{
         if simulation!=r.simulation{simulation=r.simulation.clone()}
         Ok(())
     };
-    let mut run=restore(&stored(db),&rev,old.build.as_deref(),old.base_build.as_deref(),&old.recording,false,old.edits,&mut see)?;
+    let mut run=restore(&stored(db),&rev,old.build.as_deref(),old.base_build.as_deref(),&old.recording,false,old.edits,None,&mut see)?;
     // A run that was sought back keeps its recorded future. Measure it by stepping on.
     while run.state.tick<to{
         let before=run.state.tick;

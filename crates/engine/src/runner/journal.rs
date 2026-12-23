@@ -14,7 +14,7 @@ pub(super) fn load(db:&Db,s:&Session,id:&str)->Result<Live>{
   schema(db)?;
   let (rev,blob):(String,Vec<u8>)=db.sql.query_row("select revision,data from run_points where id=? and session=?",
     params![id,s.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.context("unknown or forgotten snapshot")?;
-  from_saved(&stored(db),rev,serde_json::from_slice(&blob)?,false)
+  from_saved(&stored(db),Some(db),rev,serde_json::from_slice(&blob)?,false)
 }
 pub(super) fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
   schema(db)?;

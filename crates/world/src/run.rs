@@ -306,8 +306,29 @@ impl Run{
  /// Restore while a read-only observer sees every committed tick from 0 to the recorded
  /// tick, in order. It runs before the recording is verified. Trust it only on Ok.
  pub fn restore_observed(&mut self,r:&Recording,see:&mut dyn FnMut(&Run)->Result<()>)->Result<()>{
-    if r.inputs.len()>self.input_capacity()||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
     let r=&*r.as_written();
+    let mut fresh=self.loaded(r)?;
+    see(&fresh)?;
+    let end=r.ticks.min(fresh.state.limit);
+    while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
+    fresh.state.invariant()?;
+    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    *self=fresh; Ok(())
+ }
+ /// Restore without a replay, from what an earlier run had at the last tick of `r`: the JSON
+ /// that its digest covers, its events and its receipts. What a state leaves out, such as
+ /// particles and debug drawing, is not there until the next tick.
+ pub fn restore_from(&mut self,r:&Recording,state:&[u8],events:Vec<Event>,receipts:Vec<Receipt>)->Result<()>{
+    let r=&*r.as_written();
+    let mut fresh=self.loaded(r)?;
+    fresh.resume(state)?;
+    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    fresh.events=events;fresh.receipts=receipts;
+    *self=fresh; Ok(())
+ }
+ /// A run at tick 0 with all inputs of `r`.
+ fn loaded(&self,r:&Recording)->Result<Self>{
+    if r.inputs.len()>self.input_capacity()||r.version!=ENGINE_API||r.epochs!=self.epochs()||(r.epochs.is_empty()&&r.simulation!=self.simulation)||r.ticks>self.state.limit{return Err("incompatible_recording".into())}
     let mut fresh=self.fork_empty()?;
     fresh.instrument(self.temp.profile.metrics.enabled);
     if self.temp.profile.capture{
@@ -315,12 +336,7 @@ impl Run{
     }
     fresh.reset(r.seed,r.seat)?;
     for cmd in &r.inputs{fresh.enqueue(cmd.clone())?;}
-    see(&fresh)?;
-    let end=r.ticks.min(fresh.state.limit);
-    while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
-    fresh.state.invariant()?;
-    if fresh.recording()!=*r{return Err("recording_mismatch".into())}
-    *self=fresh; Ok(())
+    Ok(fresh)
  }
  /// Go on from `state`, the JSON that the digest of an earlier run covered. That run must have
  /// had the same build, project, code, seed and seat, and the same inputs up to its tick.

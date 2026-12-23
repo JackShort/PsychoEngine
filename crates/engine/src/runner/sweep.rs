@@ -181,6 +181,7 @@ impl Programs {
                 seen.1.insert(key, (p, code));
                 Ok(run)
             },
+            None,
             rev.to_string(),
             old,
             false,

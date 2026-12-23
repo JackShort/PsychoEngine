@@ -4,6 +4,8 @@
 
 Blank projects default to 36,000 ticks (ten minutes at 60 Hz). For games using `game.play`, set `game.tickLimit` explicitly when the design requires a longer session. For example, 216,000 ticks allow one hour. The upper bound is the last full tick representable by the unsigned 32-bit sample clock at 48 kHz, reported as `limits.scriptedTicks`. Each individual `run.step` call still advances at most 36,000 ticks. Use consecutive calls with the preceding committed tick as `expectedTick`. Legacy matches retain the original maximum.
 
+A run is stored as its inputs. From 30 ticks on, the project also keeps the state at its last tick in `.engine/runs`, so the next call goes on from there. The state must match the digest in the recording. If the file is missing, damaged or from another build of the engine, the call replays the run from tick zero, with the same result. Runs with interventions or code changes are always replayed, and so are captures and `audio.render`. `script` in the answer counts the work of that one call. The folder holds at most 128 MiB, and you can delete it at any time.
+
 ## Run the developer proof
 
 The Psychoscript program creates two behavior bindings, timers, a message, world state and keyed random draws in a blank project. It drives the public APIs itself. It needs no changes to the engine or to a bundled game.

@@ -1725,6 +1725,7 @@ fn execute(raw: Vec<String>, op: &mut String, pretty: &mut bool) -> Result<Optio
 
 fn main() {{
     register_plugins();
+    engine::checkpoint::pin();
     jobs::enable_cli_workers();
     let mut op = String::new();
     let mut pretty = false;

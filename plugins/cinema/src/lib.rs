@@ -63,7 +63,6 @@ pub struct CinemaPlugin;
 /// Register `CinemaPlugin` globally as an `engine::plugin::AuthorPlugin` and
 /// `CinemaJobHandler` as the `engine::jobs::FilmJobHandler`.
 pub fn register_author() {
-    checkpoint::pin();
     engine::plugin::register_global_author_plugin(CinemaPlugin);
     engine::jobs::register_film_handler(CinemaJobHandler);
 }

@@ -1,10 +1,11 @@
 //! Durable headless runs. Store a verified input ledger, never executable process state.
-use crate::{store::{self,Db,Session},project,error::{Args,page,fault}};
+use crate::{checkpoint::{self,Mark},store::{self,Db,Session},project,error::{Args,page,fault}};
 use anyhow::{Result,ensure,Context};
 use serde::{Deserialize,Serialize};
 use serde_json::{json,Value};
 use rusqlite::{params,OptionalExtension};
-use world::{Run,Recording,Project,Command,PLAYER_NONE,Pos};
+use std::path::PathBuf;
+use world::{Event,Receipt,Run,Recording,Project,Command,PLAYER_NONE,Pos};
 mod observe;
 mod journal;
 mod profile;
@@ -57,10 +58,33 @@ fn fork_point(epochs:&[world::Epoch],revision:&str,build:&Option<String>,patches
     };
     (revision,build,patches.iter().filter(|x|x["tick"].as_u64().unwrap_or_default()<=t as u64).cloned().collect())
 }
+/// Below this the replay of a light game takes no longer than reading the file. A heavy one
+/// needs up to 50 ms for each tick.
+const KEEP_FROM:u32=30;
+/// Bytes of kept runs in a project.
+const KEEP_BYTES:u64=128<<20;
+type Ended=Mark<(Vec<Event>,Vec<Receipt>)>;
+/// Where the end of `r` is kept. The name covers the inputs, the seed, the game and the program.
+fn kept(db:&Db,r:&Recording)->Option<PathBuf>{
+    if r.ticks<KEEP_FROM||!r.epochs.is_empty(){return None}
+    let name=format!("{}-{}",r.integrity,checkpoint::program()?);
+    Some(project::local(&db.root,".engine/runs").ok()?.join(name))
+}
 struct Live{origin:Option<String>,build:Option<String>,base_build:Option<String>,stream:u32,revision:String,run:Run,version:u32,patches:Vec<Value>}
 impl Live{
     fn saved(&self)->Saved{
         Saved{origin:self.origin.clone(),build:self.build.clone(),base_build:self.base_build.clone(),stream:self.stream,edits:self.run.interventions().to_vec(),recording:self.run.recording(),horizon:self.run.horizon,version:self.version,patches:self.patches.clone(),paused:self.run.paused_error.clone()}
+    }
+    /// Keep the end of this run, so that the next call goes on from there. A full disk only
+    /// costs that call some time.
+    fn keep(&self,db:&Db,r:&Recording){
+        if !self.run.interventions().is_empty()||self.run.horizon!=r.ticks{return}
+        let Some(path)=kept(db,r)else{return};
+        if !path.exists()&&checkpoint::State::of(&self.run)
+            .and_then(|state|Mark{ledger:(&self.run.events,&self.run.receipts),state}.write(&path)).is_err(){return}
+        if let (Some(folder),Some(name))=(path.parent(),path.file_name().and_then(|n|n.to_str())){
+            checkpoint::trim(folder,&[name.to_owned()],KEEP_BYTES);
+        }
     }
     fn info(&self,id:&str)->Value{
         let mut v=self.run.inspect();v["build"]=json!(self.build);v["baseBuild"]=json!(self.base_build);v["stream"]=json!(self.stream);
@@ -118,9 +142,12 @@ fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
 type Observer<'a>=dyn FnMut(&Run)->std::result::Result<(),String>+'a;
 // A live reload can move the active revision off the build without changing
 // the program needed to reproduce every tick preceding that code epoch.
-fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>,see:&mut Observer)->Result<Run>{
+fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&Recording,profile:bool,edits:Vec<world::Intervention>,ended:Option<Ended>,see:&mut Observer)->Result<Run>{
     let load=|rev:&str,build:Option<&str>|->Result<Run>{programs(rev,build,r.seed,r.seat)};
     let mut run=load(r.epochs.first().map_or(revision,|e|&e.from),base.or(pin.filter(|_|r.epochs.is_empty())))?;
+    // Anything in it that doesn't fit the recording costs only the replay.
+    if let Some(Mark{ledger:(events,receipts),state})=ended
+        &&state.json().is_ok_and(|state|run.restore_from(r,&state,events,receipts).is_ok()){return Ok(run)}
     if let Some(last)=r.epochs.last(){
         let active=load(revision,pin)?;
         ensure!(last.target==active.simulation,"recording targets a different revision");
@@ -135,22 +162,31 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
     Ok(run)
 }
 fn resume(db:&Db,s:&Session,id:&str)->Result<Live>{recover(db,s,id,false)}
+/// For pictures and sound. A kept state has no particles and no debug drawing.
+fn replay(db:&Db,s:&Session,id:&str)->Result<Live>{
+    let (rev,old)=saved(db,s,id)?;
+    from_saved(&stored(db),None,rev,old,false)
+}
 pub fn read_only_take(db:&Db,s:&Session,id:&str)->Result<(String,Run)>{
-    let live=resume(db,s,id)?;
+    let live=replay(db,s,id)?;
     Ok((live.revision,live.run))
 }
 pub fn read_only_live(db:&Db,s:&Session,id:&str)->Result<(String,Option<String>,Run)>{
-    let live=resume(db,s,id)?;
+    let live=replay(db,s,id)?;
     Ok((live.revision,live.build,live.run))
 }
 fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
     let (rev,old)=saved(db,s,id)?;
-    from_saved(&stored(db),rev,old,profile)
+    from_saved(&stored(db),Some(db).filter(|_|!profile),rev,old,profile)
 }
-fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
+/// With `keep`, go on from the end that the project keeps of this run, or replay and keep it.
+fn from_saved(programs:&Loader,keep:Option<&Db>,rev:String,old:Saved,profile:bool)->Result<Live>{
     let base_build=old.base();
     let r=&old.recording;
-    let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits,&mut |_|Ok(()))?;
+    let keep=keep.filter(|_|old.edits.is_empty()&&old.horizon==r.ticks);
+    let ended=keep.and_then(|db|kept(db,r)).and_then(|path|Ended::read(&path));
+    let fresh=ended.is_none();
+    let mut run=restore(programs,&rev,old.build.as_deref(),old.base_build.as_deref(),r,profile,old.edits,ended,&mut |_|Ok(()))?;
     // Profile the committed prefix exactly once. Replaying a saved future and
     // then seeking back would double-count invocations and attribute future marks.
     if !profile&&old.horizon>run.state.tick{
@@ -158,7 +194,9 @@ fn from_saved(programs:&Loader,rev:String,old:Saved,profile:bool)->Result<Live>{
         run.seek(r.ticks).map_err(anyhow::Error::msg)?;
     }
     run.paused_error=old.paused;
-    Ok(Live{base_build,origin:old.origin,build:old.build,stream:old.stream,revision:rev,run,version:old.version,patches:old.patches})
+    let live=Live{base_build,origin:old.origin,build:old.build,stream:old.stream,revision:rev,run,version:old.version,patches:old.patches};
+    if let Some(db)=keep.filter(|_|fresh){live.keep(db,&old.recording);}
+    Ok(live)
 }
 fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
     let rev=resolve(db,s,a)?;
@@ -170,7 +208,7 @@ fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
         build
     };
     let run=if let Some(r)=recording{
-        restore(&stored(db),&rev,build,base,&r,false,vec![],&mut |_|Ok(()))?
+        restore(&stored(db),&rev,build,base,&r,false,vec![],None,&mut |_|Ok(()))?
     }else{
         let (p,code,run)=source(db,&rev,build)?;
         project::begin(&p,&code,run,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
@@ -253,8 +291,9 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     }
     live.run.state.invariant().map_err(anyhow::Error::msg)?;
     if !create{live.version+=1;}
-    let data=serde_json::to_vec(&live.saved())?;
-    store::once(&db.sql,&s.actor,op,a,|sql|{
+    let now=live.saved();
+    let data=serde_json::to_vec(&now)?;
+    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
         store::check_active(sql,s)?;
         if let Some(run)=parent{
             let (_,current)=saved(db,s,run)?;
@@ -283,7 +322,9 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         if op=="run.restore"{event["snapshot"]=a["snapshot"].clone()}
         store::event(sql,op,&s.actor,&event)?;
         Ok(result)
-    })
+    })?;
+    if op!="run.stop"{live.keep(db,&now.recording);}
+    Ok(result)
 }
 fn compare(mut left:Run,mut right:Run)->Result<Value>{
     let end=left.state.tick.min(right.state.tick);

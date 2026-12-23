@@ -324,6 +324,7 @@ fn register_plugins(){
 }
 
 fn main(){
+    engine::checkpoint::pin();
     register_plugins();
     #[cfg(windows)]
     keep_output_from_workers();

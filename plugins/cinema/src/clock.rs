@@ -148,7 +148,7 @@ fn reach(run: &mut world::Run, states: &[checkpoint::State], tick: u32) -> Resul
     if let Some(state) = states[..index.min(states.len())].last()
         && (run.state.tick > tick || run.state.tick < index as u32 * STEP)
     {
-        state.resume(run)?;
+        run.resume(&state.json()?).map_err(anyhow::Error::msg)?;
     }
     ensure!(run.state.tick <= tick, "the take is past tick {tick}");
     let at = run.advance(tick - run.state.tick).map_err(anyhow::Error::msg)?;
