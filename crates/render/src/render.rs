@@ -2091,7 +2091,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       r.fx.simulation.prepare_with_depth_flag(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
-      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.simulation.collides());}
+      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.simulation.collides(),self.film.is_some());}
       if advance{
           let state=layered.as_ref().unwrap_or(&game.run.state);
           return self.advance_film(game,state,f,&camera,sight,sim_dt,center,weather).map(|_|true);

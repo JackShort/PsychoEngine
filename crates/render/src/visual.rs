@@ -1126,6 +1126,8 @@ struct Planner {
     descriptor_limit: usize,
     sim_dt: f32,
     sim_offline: bool,
+    /// The pictures of a film don't depend on each other.
+    filming: bool,
     sim_reset: bool,
     /// Particles collide with the boxes of the scene, which an advancing draw then collects.
     sim_obstacles: bool,
@@ -1378,6 +1380,7 @@ impl Planner {
             descriptor_limit,
             sim_dt: 0.,
             sim_offline: false,
+            filming: false,
             sim_reset: true,
             sim_obstacles: false,
             stats: Stats::default(),
@@ -1744,10 +1747,10 @@ impl Planner {
                     (sight.first(), false, 0.)
                 };
                 let last_high=part.high;
-                // The boxes that sparks hit on the way to a picture must not follow the form
-                // that the picture before it chose.
+                // Neither a film's picture nor the boxes that sparks hit on the way to it may
+                // follow the form that the picture before it chose.
                 let drawn=(part.high,part.tress);
-                if advancing {
+                if advancing || reset && self.filming {
                     (part.high,part.tress)=(false,0.);
                 }
                 let away = center.distance(self.focus);
@@ -3479,7 +3482,9 @@ impl Visuals {
     }
     /// How the next `update` of a film moves cloth and hair. `obstacles` also collects the boxes
     /// of the scene when it only advances them.
-    pub fn set_film_motion(&mut self, film: Option<crate::gpu_sim::FilmMotion>, obstacles: bool) {
+    /// Without anything to move, `filming` alone says that this is a film.
+    pub fn set_film_motion(&mut self, film: Option<crate::gpu_sim::FilmMotion>, obstacles: bool, filming: bool) {
+        self.planner.filming = filming;
         self.planner.pres_sim.set_film(film);
         self.planner.sim_obstacles = obstacles;
     }

@@ -4819,7 +4819,7 @@ mod tests {
         // 6. A film steps from the state held for the tick before, so other draws in between
         // leave no trace. The way there touches neither the banks nor the form of the picture.
         let film = |v: &mut crate::visual::Visuals, from: Option<&Arc<Held>>, tick: u32, share: f32, advance: bool| {
-            v.set_film_motion(Some(FilmMotion { from: from.cloned(), clock: tick as f32 / 60., advance }), true);
+            v.set_film_motion(Some(FilmMotion { from: from.cloned(), clock: tick as f32 / 60., advance }), true, true);
             v.set_wind(2.0, 0.0);
             v.set_presentation_sim(share / 60.0, true, false);
             v.update(&q, &manifest.visuals, state, sight, 1.0, true, false, 64, None);

@@ -368,6 +368,25 @@ fn animation_previous_pose_script_override_detail_and_camera_seek() {
     });
     assert_eq!(plan.stats.missing_clips, 1);
     assert!(plan.requests.is_empty());
+
+    // Live play keeps the fine mesh down to 0.82 of the threshold, also through a cut. A film
+    // chooses for each picture by itself.
+    let mut fine = |manifest: &Manifest, reset: bool, film: bool| {
+        plan.filming = film;
+        plan.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| None);
+        plan.stats.high == 1
+    };
+    while fine(&manifest, false, false) {
+        manifest.visuals.models[0].detail.as_mut().unwrap().threshold *= 1.02;
+    }
+    manifest.visuals.models[0].detail.as_mut().unwrap().threshold /= 1.1;
+    assert!(!fine(&manifest, true, false), "0.9 of the threshold is too small to begin with");
+    for film in [false, true] {
+        manifest.visuals.models[0].detail.as_mut().unwrap().threshold /= 2.;
+        assert!(fine(&manifest, true, film));
+        manifest.visuals.models[0].detail.as_mut().unwrap().threshold *= 2.;
+        assert_eq!(fine(&manifest, true, film), !film);
+    }
 }
 
 #[test]
