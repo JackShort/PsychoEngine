@@ -341,6 +341,10 @@ pub struct Scene {
     rows: w::Buffer,
     blas: Vec<(w::Blas, w::BlasTriangleGeometrySizeDescriptor)>,
     firsts: Vec<u32>,
+    /// Models that others have replaced. wgpu keeps those of the last build
+    /// alone alive, and frees them as it submits the next one, although an
+    /// earlier frame may still trace them. `build` lets go of them in time.
+    replaced: RefCell<Vec<w::Blas>>,
     fits: bool,
     staged: RefCell<Option<Staged>>,
     pending_instance_rows: RefCell<Option<Vec<Row>>>,
@@ -381,6 +385,7 @@ impl Scene {
             rows: buffer,
             blas: vec![],
             firsts: vec![],
+            replaced: RefCell::new(vec![]),
             fits: false,
             staged: RefCell::new(None),
             pending_instance_rows: RefCell::new(None),
@@ -474,7 +479,8 @@ impl Scene {
             self.fail(e);
             return;
         }
-        self.blas = blas;
+        let old = std::mem::replace(&mut self.blas, blas);
+        self.replaced.borrow_mut().extend(old.into_iter().map(|(blas, _)| blas));
         self.firsts = firsts;
         self.fits = fits;
         let _ = self.pack_active_instances(mesh);
@@ -591,6 +597,10 @@ impl Scene {
             }
             q.submit([e.finish()]);
         });
+        let replaced = self.replaced.take();
+        if !replaced.is_empty() {
+            q.on_submitted_work_done(move || drop(replaced));
+        }
         match failure {
             None => {
                 if full {
@@ -782,6 +792,72 @@ mod tests {
             assert_eq!(rep["stages"], json!(["probes", "reflections", "lampShadows"]));
         } else {
             assert_eq!(rep["stages"], json!(["probes"]));
+        }
+    }
+
+    /// A frame that traces the old models may still run when others replace
+    /// them. The library frees the old ones as it submits the next build.
+    #[test]
+    fn replaced_models_stay_until_the_frames_that_trace_them_are_done() {
+        fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+            let (mut fut, mut cx) = (std::pin::pin!(fut), std::task::Context::from_waker(std::task::Waker::noop()));
+            loop {
+                if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    return out;
+                }
+                std::thread::yield_now();
+            }
+        }
+        for backends in [w::Backends::VULKAN, w::Backends::DX12] {
+            let instance = w::Instance::new(w::InstanceDescriptor { backends, ..w::InstanceDescriptor::new_without_display_handle() });
+            let Ok(adapter) = block_on(instance.request_adapter(&Default::default())) else { continue };
+            if !adapter.features().contains(RAY_QUERY) {
+                continue;
+            }
+            let desc = w::DeviceDescriptor { required_features: RAY_QUERY, ..Default::default() };
+            let Ok((d, q)) = block_on(request_device(&adapter, desc)) else { continue };
+            let mesh = |n: u32| {
+                let mut lib = crate::traced::Library::new(1024);
+                for k in 0..n {
+                    let model = lib.model(&crate::traced::cube(art::vec3(0.1 * k as f32, 0.2, 0.2)), None).unwrap();
+                    assert!(lib.place(model, art::Mat4::from_translation(art::vec3(k as f32, 0.5, -4.)), art::Vec3::ONE, 0., 2001 + k));
+                }
+                crate::traced::assemble(&[&lib], 0)
+            };
+            let held = || d.generate_allocator_report().map(|r| r.allocations.iter().filter(|a| a.name == "traced model").count());
+            let mut scene = Scene::new(&d, 1024, &mesh(3));
+            assert!(scene.build(&q), "{:?}", scene.summary());
+            assert_eq!(held(), Some(3));
+            // A frame that traces them.
+            let module = crate::gpu::module(&d, "one ray", "enable wgpu_ray_query;
+                @group(0) @binding(58) var scene:acceleration_structure;
+                @group(0) @binding(0) var<storage,read_write> hits:array<atomic<u32>>;
+                @compute @workgroup_size(8,8) fn trace(@builtin(global_invocation_id) i:vec3u){
+                    for(var n=0u;n<64u;n++){
+                        var q:ray_query;
+                        rayQueryInitialize(&q,scene,RayDesc(0u,0xffu,.01,100.,vec3f(f32(i.x)*.01,.5,0.),vec3f(0.,0.,-1.)));
+                        while rayQueryProceed(&q){}
+                        if rayQueryGetCommittedIntersection(&q).kind!=0u{atomicAdd(&hits[0],1u);}
+                    }
+                }".into());
+            let pipeline = crate::gpu::cs(&d, &module, "trace");
+            let hits = crate::gpu::empty(&d, "hits", B::STORAGE, 16);
+            let [tlas, _] = scene.entries();
+            let group = crate::gpu::group(&d, &pipeline, &[crate::gpu::buf(0, &hits), tlas]);
+            let mut e = d.create_command_encoder(&Default::default());
+            {
+                let mut pass = e.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(8, 8, 1);
+            }
+            q.submit([e.finish()]);
+            // Others come in their place.
+            scene.install(&mesh(2));
+            assert!(scene.build(&q), "{:?}", scene.summary());
+            assert_eq!(held(), Some(5), "{backends:?}: freed while a frame may still trace them");
+            d.poll(w::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(held(), Some(2), "{backends:?}: the old models stay for good");
         }
     }
 }
