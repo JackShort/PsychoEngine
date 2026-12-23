@@ -4,7 +4,7 @@ First-party plugins in this repository use the [MIT license](LICENSE) (Copyright
 
 ## Two-tier plugin architecture
 
-PsychoEngine follows an Unreal-style two-tier extensibility model:
+PsychoEngine has two tiers of extensions:
 
 1. **Tier 1 — Compiled Rust Plugin Crates (`plugins/*`)**: High-performance simulation, rendering, and authoring subsystems written in pure Rust and WGSL, statically linked into the engine targets (`crates/pe`, `crates/desktop`, and `crates/player`) with zero secondary VM overhead, zero ABI marshalling, and zero runtime cost when a project does not enable the plugin.
 2. **Tier 2 — Kits (`kits/*`)**: Portable, text-native Psychoscript gameplay libraries, prefabs, scenes, and assets distributed with a `kit.json` manifest. Kits declare any compiled plugins they depend on via `"requiresPlugins": ["ocean", ...]` in `kit.json`; applying a kit validates that every listed plugin is registered and enabled in `game.pluginConfigs`.
