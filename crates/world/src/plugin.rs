@@ -711,6 +711,11 @@ pub trait SimPlugin: Send + Sync + 'static {
     fn validate_project(&self, _project: &crate::Project) -> Vec<crate::Issue> {
         Vec::new()
     }
+    /// Nodes that sound graphs may use with `{type:"plugin",plugin:<id>,node:<name>}`,
+    /// as a library of plain graph nodes. See `crate::audio::link_libraries`.
+    fn dsp_library(&self) -> Option<Value> {
+        None
+    }
     /// Build a static `WaterField` for offline/bake contexts (navmesh, PCG, scatter, art, terrain query).
     fn build_static_water_field(
         &self,

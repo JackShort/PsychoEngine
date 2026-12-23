@@ -172,6 +172,16 @@ def check(project, browser):
         {"id":"hall","center":[0,0,0],"halfExtents":[50,50,50],"fade":2,"send":.55}]
     ops[0]["value"]["audio"]["cues"].update({
         "beep":{"file":"tone"}, "alias":{"file":"tone","pitch":1.5}})
+    # A node of the audio plugin must sound like the engine nodes it stands for, here and in the exported player.
+    ring = {"id":"ring","type":"envelope","input":"body","attack":.004,"decay":.2,"sustain":.1,"release":.05}
+    graphs = {
+        "chime":{"duration":.4,"nodes":[
+            {"id":"body","type":"plugin","plugin":"audio","node":"glass","controls":{"hz":660}}, ring]},
+        "chimePlain":{"duration":.4,"nodes":[
+            {"id":"mod","type":"oscillator","hz":1256},
+            {"id":"tone","type":"oscillator","hz":660,"modulator":"mod","depth":330},
+            {"id":"body","type":"gain","input":"tone","gain":.24}, ring]}}
+    ops.extend({"op":"audio.set", "id":name, "value":graph} for name, graph in graphs.items())
     ops.extend([{"op":"script.set", "id":"game", "source":sample("audio","js")},
                 {"op":"ui.set", "source":UI}])
     plan = call("script.run", requestKey="write", input=dict(ops=ops), source="""
@@ -180,7 +190,7 @@ def check(project, browser):
     """)["result"]
     rev = plan["revision"]
     assert project.mcp("audio.inspect", bake=True, source=True) == plan
-    assert plan["verdict"] == "pass" and len(plan["graphs"]) == 2, plan
+    assert plan["verdict"] == "pass" and len(plan["graphs"]) == 4, plan
     costs = plan["files"]
     assert costs["decodeRate"] == 16000 and costs["encodedBytes"] == 8044, costs
     assert costs["decodePolicy"] == "source" and costs["decodeRates"] == [16000]
@@ -193,6 +203,9 @@ def check(project, browser):
     assert clips["bell"]["frames"]==35520 and clips["air"]["frames"]==48000, clips
     assert all(0.01<c["levels"]["peak"]<1 and not c["levels"]["clipped"]
                for c in clips.values()), clips
+    assert clips["chime"]["digest"] == clips["chimePlain"]["digest"], clips
+    strange = {"duration":1, "nodes":[{"id":"a","type":"plugin","plugin":"nobody","node":"glass"}]}
+    call("audio.set", base=rev, id="strange", value=strange, dryRun=True, reject="plugin nobody")
     cycle = {"duration":1, "nodes":[{"id":"a","type":"gain","input":"a"}]}
     call("audio.set", base=rev, id="bad", value=cycle, dryRun=True, reject="cycle")
     call("audio.remove", base=rev, id="bell", dryRun=True, reject="bell")

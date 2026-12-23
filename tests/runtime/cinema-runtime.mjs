@@ -410,7 +410,7 @@ export {interface_ as interface}
 export async function mix(input){
   const {soundtrack}=await import('./mix.mjs')
   let heard=0
-  return soundtrack(input,scene.game.play?.audio,settings.build,send,scene.game.play?.plugins,position=>{
+  return soundtrack(input,scene.game.play?.audio,settings.build,send,position=>{
     if(position>heard){heard=position;finished()}
   })
 }

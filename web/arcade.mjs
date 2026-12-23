@@ -554,7 +554,7 @@ function configure(data){
   readSlots()
   input=new PlayerInput(canvas,config.controls||{},prefs,{pause,notice,back,accept,key:keyboard})
   display=new Display(ui,prefs,input)
-  audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule,config.plugins)
+  audio=new Mixer(config.audio,prefs,build,(caption,ms)=>display.caption(caption,ms),data.audioModule)
   const mixer=audio
   mixer.graphLoad?.then(()=>{if(mixer.occlusion)post('acoustics',{config:mixer.occlusion})})
   bindSettings()

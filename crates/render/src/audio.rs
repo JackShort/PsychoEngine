@@ -23,16 +23,6 @@ impl SoundBank {
             last: None,
         })
     }
-    /// Resolve the validated, explicitly granted DSP node libraries before
-    /// sending this description to another realm. No guest code is loaded.
-    pub fn link(config: &str, libraries: &str) -> JsResult<String> {
-        let audio = world::parse_json(config).map_err(err)?;
-        let libraries = world::parse_json(libraries).map_err(err)?;
-        let raw = audio::link_libraries(&audio, &libraries)
-            .map_err(err)?
-            .to_string();
-        Ok(raw)
-    }
     #[wasm_bindgen(js_name=resetStream)]
     pub fn reset_stream(&mut self) {
         self.stream = audio::Stream::new(&self.bank);

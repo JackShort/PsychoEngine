@@ -21,14 +21,14 @@ function find(keys,sample){
 }
 
 // `progress(done,total)` hears how far the render has got, twice a second.
-export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics,rooms},base,build,send,plugins,progress){
+export async function soundtrack({samples,offset,events,listeners,audio,stem,acoustics,rooms},base,build,send,progress){
   if(!Number.isSafeInteger(samples)||!Number.isSafeInteger(offset)||offset<0||samples<1||
      offset+samples>rate*600||!listeners?.length)throw Error('invalid PCM range or listener')
   const options={...base,...audio,cues:{...base?.cues,...audio?.cues}}
   if(base?.graphs||audio?.graphs)options.graphs={...base?.graphs,...audio?.graphs}
   const config={sound:true,volume:1,ambient:1,music:1,dialogue:1,effects:1,ui:1}
   const ctx=new OfflineAudioContext(2,guard+offset+samples,rate)
-  const m=new Mixer(options,config,build,undefined,undefined,plugins)
+  const m=new Mixer(options,config,build)
   m.install(ctx)
   await m.preload()
   if(m.errors.length)throw Error('missing audio: '+m.errors.join(', '))

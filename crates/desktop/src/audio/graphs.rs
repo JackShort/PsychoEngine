@@ -19,19 +19,18 @@ pub struct Prepared {
     clips: Vec<(String, Arc<Clip>, Value)>,
     impulse: Option<Vec<f32>>,
     stream: Option<SoundBank>,
-    /// The linked config, for a probe beside the game when the stream places sounds in 3D.
-    linked: String,
+    /// The sound config, for a probe beside the game when the stream places sounds in 3D.
+    config: String,
     milliseconds: f64,
 }
 
 fn parse(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
-fn synthesize(config: &Value, libraries: Map<String, Value>, budgets: &Value, library: &Library) -> Result<Prepared, String> {
+fn synthesize(config: &Value, budgets: &Value, library: &Library) -> Result<Prepared, String> {
     let start = Instant::now();
-    let raw = config.to_string();
-    let linked = if libraries.is_empty() { raw } else { SoundBank::link(&raw, &Value::Object(libraries).to_string())? };
-    let mut bank = SoundBank::new(&linked)?;
+    let text = config.to_string();
+    let mut bank = SoundBank::new(&text)?;
     if !budgets.is_null() {
         bank.limit_samples(&budgets.to_string())?;
     }
@@ -48,7 +47,7 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, budgets: &Value, li
         let limit = |key: &str| plan["samples"]["limits"][key].as_u64().unwrap_or(0) as usize;
         let mut remaining = limit("bytes") + limit("streamBytes");
         let largest = limit("bytes").min(limit("fileBytes")).max(limit("streamBytes").min(limit("streamFileBytes")));
-        let streaming: HashSet<String> = parse(&linked)?["graphs"]
+        let streaming: HashSet<String> = config["graphs"]
             .as_object()
             .into_iter()
             .flat_map(|g| g.values())
@@ -93,7 +92,7 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, budgets: &Value, li
     // exists without a continuous graph and takes the clips baked here.
     let spatial = !plan["graphMix"]["spatial"].is_null();
     let stream = if continuous || spatial {
-        let mut bank = SoundBank::new(&linked)?;
+        let mut bank = SoundBank::new(&text)?;
         for (id, bytes) in &files {
             bank.bind_sample(id, bytes)?;
         }
@@ -106,26 +105,14 @@ fn synthesize(config: &Value, libraries: Map<String, Value>, budgets: &Value, li
     } else {
         None
     };
-    Ok(Prepared { plan, clips, impulse, stream, linked, milliseconds: start.elapsed().as_secs_f64() * 1000. })
+    Ok(Prepared { plan, clips, impulse, stream, config: text, milliseconds: start.elapsed().as_secs_f64() * 1000. })
 }
 /// Compile the graph bank once, off the main and output threads.
-pub fn load(config: Value, plugins: &Value, budgets: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
+pub fn load(config: Value, budgets: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut libraries = Map::new();
-    for (id, p) in plugins.as_object().into_iter().flatten() {
-        let dsp = &p["manifest"]["dsp"];
-        if dsp.is_null() || *dsp == false {
-            continue;
-        }
-        if !p["grants"].as_array().is_some_and(|g| g.iter().any(|g| g == "audio.dsp")) {
-            let _ = tx.send(Err(format!("Missing audio.dsp grant for {id}")));
-            return rx;
-        }
-        libraries.insert(id.clone(), dsp.clone());
-    }
     let budgets = budgets.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(synthesize(&config, libraries, &budgets, &library));
+        let _ = tx.send(synthesize(&config, &budgets, &library));
     });
     rx
 }
@@ -178,13 +165,13 @@ pub struct Graphs {
     /// When each stream voice starts, to time the obstruction measured for
     /// it, and whether it has a name of its own or goes by its instance.
     starts: VecDeque<(String, f64, bool)>,
-    /// The linked config when the stream places sounds in 3D or a zone is
+    /// The sound config when the stream places sounds in 3D or a zone is
     /// tied to an entity.
     pub occlusion: Option<String>,
 }
 impl Graphs {
     pub fn new(prepared: Prepared, e: &mut Engine) -> Self {
-        let Prepared { plan, clips, impulse, stream, linked, milliseconds } = prepared;
+        let Prepared { plan, clips, impulse, stream, config, milliseconds } = prepared;
         let live = plan["graphs"]
             .as_array()
             .into_iter()
@@ -225,7 +212,7 @@ impl Graphs {
             rooms: Value::Null,
             heard: 0,
             starts: VecDeque::new(),
-            occlusion: (e.stream.as_ref().is_some_and(|s| s.wide()) || tied).then_some(linked),
+            occlusion: (e.stream.as_ref().is_some_and(|s| s.wide()) || tied).then_some(config),
         }
     }
     /// Switch to deterministic offline sample-accurate timing (zero real-time lead).

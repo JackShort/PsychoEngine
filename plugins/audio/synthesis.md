@@ -20,9 +20,9 @@ Frequency, gain, pan and FM controls take a number or a linear curve such as `{"
 
 ## Hold a note in a game
 
-The nodes below are small sound graphs made of the nodes of the engine. A score or an emitter of [an arrangement](arrangements.md) plays them with `{"type":"patch","node":"glass"}`. Changes of a control keep the phase and the effect history of the voice.
+The nodes below are small sound graphs made of the nodes of the engine. A graph in `play.audio` uses one as the node `{"id":"body","type":"plugin","plugin":"audio","node":"glass"}`, with `inputs` and `controls` by name. This needs no settings of the plugin. [glass.json](examples/glass.json) is a whole `play.audio` with three of them. A score or an emitter of [an arrangement](arrangements.md) plays them with `{"type":"patch","node":"glass"}`. Changes of a control keep the phase and the effect history of the voice.
 
-`audio.describe` returns the whole [library](dsp.json) under `dsp`. Each node has named controls. In an arrangement a control is a constant.
+`audio.describe` returns the whole [library](dsp.json) under `dsp`. Each node has named controls. In a graph a control is a number or a parameter, in an arrangement it is a constant.
 
 | Node | Inputs | Controls |
 |---|---|---|

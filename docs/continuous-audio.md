@@ -48,49 +48,20 @@ Lower-level `audio.render` accepts the same events with `sample`, or with `tick`
 
 For run-based rendering a nonzero `fromTick` reconstructs continuous history before the crop. Use `mix.offset` to preserve all native mixer effects, including room tails. Keep film clips in temporal order when a stream extends across cuts. Moving to an unrelated time in the take does not implicitly synthesize earlier starts.
 
-## Publish a reusable node
+## Use the nodes of a plugin
 
-A version 1 DSP library lives at `manifest.dsp` on a `simulation-v2` plugin. Add `audio.dsp` to both capabilities and grants. A data-only library uses no imports, no guest module and no systems. The guest can have separate simulation hooks, subject to their normal limits. For compiled Rust audio plugins (`pe-audio`), see [PLUGINS.md](../PLUGINS.md).
-
-```json
-{
-  "version": 1,
-  "nodes": {
-    "trim": {
-      "inputs": [
-        "dry"
-      ],
-      "controls": {
-        "level": {
-          "default": 0.25,
-          "min": 0,
-          "max": 1
-        }
-      },
-      "nodes": [
-        {
-          "id": "out",
-          "type": "gain",
-          "input": "dry",
-          "gain": {
-            "control": "level"
-          }
-        }
-      ],
-      "output": "out"
-    }
-  }
-}
-```
-
-After installation as `trimLib`, append this node to the motor graph.
+A plugin of the build can offer DSP nodes. The Audio plugin has [six of them](../plugins/audio/synthesis.md#hold-a-note-in-a-game). A finite or continuous graph uses one like any other node. Append this one to the motor graph:
 
 ```json
-{"id":"level","type":"plugin","plugin":"trimLib","node":"trim",
- "inputs":{"dry":"filtered"},"controls":{"level":{"parameter":"rpm"}}}
+{"id":"space","type":"plugin","plugin":"audio","node":"bloom",
+ "inputs":{"dry":"filtered"},"controls":{"wet":0.3}}
 ```
 
-The compiler isolates internal node names and preserves caller wiring. A library contains up to eight named definitions with at most eight inputs, eight controls and 24 primitive body nodes each. Recursive plugin calls, unused controls and external references in a body fail validation. A library may occupy 64 KiB and a linked graph may contain 48 nodes. Expanded configurations with graphs are capped at 256 KiB.
+`inputs` names a node of the graph for each input. `controls` takes a number or a parameter. A control that is left out has its default. The plugin needs no entry in `game.pluginConfigs`.
+
+Before it compiles a graph, the engine replaces each such node by the plain nodes of its definition. Native rendering, the browser, films and `audio.render` all do that, so they play the same samples. No code of the plugin runs on the audio thread. The expanded graph may have 48 nodes. A node of a plugin that the build does not have is an error that names both.
+
+To offer nodes from your own crate, return a library from `SimPlugin::dsp_library`. Its format is that of [dsp.json](../plugins/audio/dsp.json): `version` 1 and `nodes` by name, each with `inputs`, `controls`, up to 24 body `nodes` and the `output`. A body refers to its inputs by name and to a control with `{"control":"level"}`. It must use every control, and it can use neither plugin nodes nor samples. See [PLUGINS.md](../PLUGINS.md) for the rest of the trait.
 
 ## Clock diagnostics
 
@@ -117,12 +88,7 @@ Browsers start sound only after a click, tap or key press. A menu's own sound sw
 - The Wasm `SoundBank` offers `stream(json,frames)`, `streamBuses(json,frames)`, `resetStream()` and `streamInspect()`. Under [`graphMix.spatial`](spatial-audio.md#reverb) `streamBuses` returns ten stereo lanes a frame instead of five. Schedule absolute 48 kHz samples for a maximum of 4,096 outstanding commands. Render 1–4,096 frames at a time. Separate lanes are frame-major stereo pairs in music, ambient, effects, dialogue and UI order.
 - Live playback requires AudioWorklet on a secure origin, including localhost. It waits for sound activation. Film uses the same Rust stream in bounded offline packets routed directly to Web Audio buses. Device playback never enters authoritative simulation.
 
-
 ```sh
 cargo test -p world audio::
 python3 -B tests/plugins/audio.py --engine target/release/engine --client target/client --browser
 ```
-
-**Verified 2026-12-16.** The release 179 fixture installed a data-only DSP plugin through the public API. It checked denial without grants, replayed two ramps and a named start and stop, and recovered the exact suffix starting at tick 20. The 48,800 native PCM frames and browser Wasm PCM had the same SHA-256. Rendering 127-frame packets and mixing the same source in the offline film adapter produced zero maximum absolute difference in both comparisons. The muted 44.1 kHz live worklet measured a 0.343 peak, one edit, one stop, no pending or late commands and no dropped voices. Physical speaker output remains unmeasured.
-
-Thirteen isolated Rust tests also passed for finite graph regressions, graph linking, packet segmentation, interrupted smoothing, priority stealing, stem rendering and replay history. These results cover the tested graph and clock schedules.

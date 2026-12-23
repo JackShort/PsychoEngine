@@ -245,13 +245,8 @@ fn dispatch_cook(ctx: &AuthorCtx<'_>, method: &str, raw_args: &Value) -> Result<
         raw_args.clone()
     };
 
-    let (mut report, products) =
+    let (report, products) =
         cook::handler(method, &inner_args, &files).map_err(anyhow::Error::msg)?;
-    // play.audio does not know the DSP nodes of this plugin. Give the caller plain nodes.
-    if let Some(audio) = report.pointer_mut("/install/audio") {
-        let own = BTreeMap::from([("audio".to_string(), crate::dsp_library())]);
-        *audio = world::audio::link_libraries(audio, &own).map_err(anyhow::Error::msg)?;
-    }
     if method == "validate" {
         return Ok(report);
     }

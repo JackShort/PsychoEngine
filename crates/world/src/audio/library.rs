@@ -1,9 +1,10 @@
-//! Versioned DSP packages are checked graph libraries. They run through
-//! the same engine processors as locally authored nodes. No plugin code
-//! or host imports run on an audio rendering thread.
+//! Plugins offer DSP nodes as checked graph libraries (`SimPlugin::dsp_library`).
+//! Linking replaces each such node by plain nodes, so they run through the same
+//! engine processors as locally authored ones and no plugin code runs on an
+//! audio thread.
 use super::graph::{Control, Graph, Plan};
 use super::*;
-pub const DSP_GRANT: &str = "audio.dsp";
+use std::borrow::Cow;
 pub const DSP_VERSION: u32 = 1;
 
 #[derive(Deserialize)]
@@ -57,6 +58,10 @@ fn body(
             .ok_or("DSP body must contain graph nodes")?;
         if obj.get("type").and_then(Value::as_str) == Some("plugin") {
             return Err("DSP library bodies cannot nest plugin nodes".into());
+        }
+        // A sample names a file of the project, which a library cannot know.
+        if obj.get("type").and_then(Value::as_str) == Some("sample") {
+            return Err("DSP library bodies cannot read samples".into());
         }
         for (key, value) in obj {
             match key.as_str() {
@@ -135,18 +140,15 @@ fn check(def: &Definition) -> Result<()> {
 fn parse(raw: &Value) -> Result<Library> {
     let lib: Library = serde_json::from_value(raw.clone()).map_err(|e| e.to_string())?;
     if lib.version != DSP_VERSION || lib.nodes.is_empty() {
-        return Err("manifest.dsp requires version 1 and at least 1 node definition".into());
+        return Err("a DSP library requires version 1 and at least 1 node definition".into());
     }
     for (name, def) in &lib.nodes {
         if !valid_id(name) {
             return Err(format!("invalid DSP node name {name}"));
         }
-        check(def).map_err(|e| format!("manifest.dsp.nodes.{name}: {e}"))?
+        check(def).map_err(|e| format!("DSP library node {name}: {e}"))?
     }
     Ok(lib)
-}
-pub fn validate_library(raw: &Value) -> Result<()> {
-    parse(raw).map(drop)
 }
 
 fn expand(
@@ -160,11 +162,11 @@ fn expand(
     let Some(list) = graph.get_mut("nodes").and_then(Value::as_array_mut) else {
         return Ok(());
     };
-    if list.len() > MAX_NODES {
-        return Err("graph exceeds 48 nodes".into());
-    }
     if !list.iter().any(|v| v["type"] == "plugin") {
         return Ok(());
+    }
+    if list.len() > MAX_NODES {
+        return Err("graph exceeds 48 nodes".into());
     }
     let mut reserved = BTreeSet::new();
     for node in list.iter() {
@@ -196,15 +198,16 @@ fn expand(
             continue;
         }
         let call: Call = serde_json::from_value(node).map_err(|e| e.to_string())?;
-        let def = libs
-            .get(&call.plugin)
-            .and_then(|lib| lib.nodes.get(&call.node))
-            .ok_or_else(|| {
-                format!(
-                    "unknown or ungranted DSP node {}.{}",
-                    call.plugin, call.node
-                )
-            })?;
+        let lib = libs.get(&call.plugin).ok_or_else(|| {
+            format!(
+                "node {} comes from the plugin {}, which this build does not have or which offers no DSP nodes",
+                call.id, call.plugin
+            )
+        })?;
+        let def = lib.nodes.get(&call.node).ok_or_else(|| {
+            let known = lib.nodes.keys().cloned().collect::<Vec<_>>().join(", ");
+            format!("the plugin {} has no DSP node {}, choose from {known}", call.plugin, call.node)
+        })?;
         if call.kind != "plugin"
             || call.inputs.len() != def.inputs.len()
             || def
@@ -263,8 +266,18 @@ fn expand(
     Ok(())
 }
 
-/// Link only authorized DSP descriptions. The resulting graph can be
-/// compiled independently by the runtime with no package access.
+/// The names of the plugins whose DSP nodes the graphs of `audio` use.
+pub fn dsp_plugins(audio: &Value) -> BTreeSet<&str> {
+    let graphs = audio["graphs"].as_object().into_iter().flat_map(|m| m.values());
+    graphs
+        .filter_map(|g| g["nodes"].as_array())
+        .flatten()
+        .filter(|n| n["type"] == "plugin")
+        .map(|n| n["plugin"].as_str().unwrap_or_default())
+        .collect()
+}
+
+/// Replace the nodes of `libraries` by plain ones.
 pub fn link_libraries(audio: &Value, libraries: &BTreeMap<String, Value>) -> Result<Value> {
     let params = parameters(audio)?;
     let libs = libraries
@@ -282,8 +295,19 @@ pub fn link_libraries(audio: &Value, libraries: &BTreeMap<String, Value>) -> Res
     }
     Ok(out)
 }
-pub fn linked_config(_play: &crate::Play, base: &Value) -> Result<Value> {
-    link_libraries(base, &BTreeMap::new())
+/// Link with the libraries of the plugins in this build. `Bank::compile` does it
+/// too, so every player hears the same from the text of the project.
+pub fn linked_config(audio: &Value) -> Result<Cow<'_, Value>> {
+    let used = dsp_plugins(audio);
+    if used.is_empty() {
+        return Ok(Cow::Borrowed(audio));
+    }
+    let registry = crate::plugin::global_sim_registry();
+    let libraries = used
+        .into_iter()
+        .filter_map(|id| Some((id.to_string(), registry.get(id)?.dsp_library()?)))
+        .collect();
+    link_libraries(audio, &libraries).map(Cow::Owned)
 }
 
 #[cfg(test)]
@@ -318,7 +342,8 @@ mod tests {
         assert_eq!(g["nodes"][3]["gain"], 0.1_f32);
         let bank = Bank::compile(&linked).unwrap();
         assert!(bank.is_continuous("first"));
-        assert!(link_libraries(&graph, &BTreeMap::new()).is_err());
+        let missing = Bank::compile(&graph).err().unwrap();
+        assert!(missing.contains("audio.graphs.first") && missing.contains("plugin fixture"), "{missing}");
         graph["parameters"]["pressure"]["max"] = json!(1.1);
         assert!(link_libraries(&graph, &libs).is_err());
         let mut graph = config();
@@ -338,7 +363,7 @@ mod tests {
         ] {
             let mut library = library();
             *library.pointer_mut(pointer).unwrap() = bad;
-            assert!(validate_library(&library).is_err(), "{pointer}");
+            assert!(parse(&library).is_err(), "{pointer}");
         }
     }
 }

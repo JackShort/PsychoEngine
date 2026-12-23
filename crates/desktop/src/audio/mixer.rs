@@ -430,7 +430,7 @@ pub struct Mixer {
     graph_load: Option<Receiver<Result<graphs::Prepared, String>>>,
     graph_failure: Option<String>,
     wants_graphs: bool,
-    /// The linked config for a probe beside the game, once, when the
+    /// The sound config for a probe beside the game, once, when the
     /// graphs are ready and the bank places sounds in 3D.
     occlusion: Option<String>,
     pub running: bool,
@@ -471,7 +471,7 @@ pub struct Counters {
 }
 
 impl Mixer {
-    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, plugins: &Value, budgets: &Value) -> Self {
+    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, budgets: &Value) -> Self {
         let limit = |key: &str, max: f64| clamp(config["voiceLimits"][key].as_f64().unwrap_or(max), 1., max) as usize;
         let ambient = match &config["ambient"] {
             Value::Array(list) => list.iter().map(options).take(4).collect(),
@@ -523,7 +523,7 @@ impl Mixer {
             config,
         };
         if wants_graphs {
-            this.graph_load = Some(graphs::load(this.config.clone(), plugins, budgets, this.library.clone()));
+            this.graph_load = Some(graphs::load(this.config.clone(), budgets, this.library.clone()));
         }
         this.settings();
         this
@@ -1940,7 +1940,7 @@ mod tests {
             "rain":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"long","loop":true}]}
         },"cues":{"steps":{"file":"short"}}});
         let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null, &Value::Null);
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
         mixer.preload();
         mixer.scene("playing", 1);
         let start = Instant::now();
@@ -2003,7 +2003,7 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"wall-test","files":{}}"#).unwrap();
         let library = Library::new(&Bundle::open(&dir).unwrap());
         let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library, &Value::Null, &Value::Null);
+        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library, &Value::Null);
         mixer.preload();
         mixer.scene("playing", 1);
         let start = Instant::now();

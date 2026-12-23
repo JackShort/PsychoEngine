@@ -121,6 +121,7 @@ fn alias(value: &Value, path: &str) -> Result<Alias> {
 }
 impl Bank {
     pub fn compile(audio: &Value) -> Result<Self> {
+        let audio = &*linked_config(audio)?;
         let parameters = parameters(audio)?;
         let routing: Routing = audio
             .get("graphMix")

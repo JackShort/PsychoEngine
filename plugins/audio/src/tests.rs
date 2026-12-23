@@ -127,7 +127,6 @@ fn make_hall_config() -> Value {
 #[test]
 fn embedded_dsp_library_validates_and_links_glass_example() {
     let lib = dsp_library();
-    world::audio::validate_library(&lib).expect("embedded dsp.json must validate");
     let nodes = lib["nodes"].as_object().unwrap();
     for name in ["reed", "glass", "air", "echo", "bloom", "tremolo"] {
         assert!(nodes.contains_key(name), "missing DSP node {name}");
@@ -137,8 +136,17 @@ fn embedded_dsp_library_validates_and_links_glass_example() {
     let libs = BTreeMap::from([("audio".to_string(), lib)]);
     let linked = world::audio::link_libraries(&glass, &libs).unwrap();
     world::audio::validate(&linked).unwrap();
-    let bank = world::audio::Bank::compile(&linked).unwrap();
+
+    // The same graph in play.audio, with nothing in pluginConfigs.
+    crate::register_sim();
+    let bank = world::audio::Bank::compile(&glass).unwrap();
     assert!(bank.is_continuous("chime"));
+    assert_eq!(*world::audio::linked_config(&glass).unwrap(), linked);
+    let mut proj = blank_project();
+    assert!(!AudioPlugin.is_used(&proj));
+    proj.game.play.get_or_insert_default().audio = glass;
+    assert!(!AudioPlugin.is_active(&proj) && AudioPlugin.is_used(&proj));
+    world::audio::validate_play(proj.game.play.as_ref().unwrap()).unwrap();
 }
 
 #[test]
@@ -2117,9 +2125,10 @@ mod author_and_cooker_tests {
         let arr_res = (cmds.get("audio.arrange").unwrap().handler)(&ctx, &json!({"args": hall})).unwrap();
         assert_eq!(arr_res["report"]["install"]["library"], "hall");
         assert!(arr_res["products"]["source"]["json"].is_object());
-        // A project takes the graphs as they are, without the DSP nodes of this plugin.
+        // A project takes the graphs as they are, with the DSP nodes of this plugin.
+        crate::register_sim();
         let ready = &arr_res["report"]["install"]["audio"];
-        assert!(!ready.to_string().contains(r#""type":"plugin""#));
+        assert!(ready.to_string().contains(r#""type":"plugin""#));
         world::audio::validate(ready).unwrap();
     }
 }

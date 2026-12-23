@@ -19,10 +19,9 @@ function validTrigger(e,buses){
     (e.priority==null||validEvent(e.priority)&&e.priority<=5)
 }
 
-// Resolve only identities requested by the validated Rust plans, including
-// any expanded DSP nodes. The same PCM16 bytes feed both execution paths.
+// Resolve only identities requested by the validated Rust plans. The same PCM16 bytes feed both execution paths.
 export const sampleLibraryVersion=1
-async function bindFiles(bank,plan,build,linked,samples,progress){
+async function bindFiles(bank,plan,build,config,samples,progress){
   const files=[]
   if(samples!=null){
     if(!(samples instanceof Map))throw Error('Expected a sample map')
@@ -42,7 +41,7 @@ async function bindFiles(bank,plan,build,linked,samples,progress){
   const limits=plan.samples.limits
   let remaining=limits.bytes+limits.streamBytes
   const largest=Math.max(Math.min(limits.bytes,limits.fileBytes),Math.min(limits.streamBytes,limits.streamFileBytes))
-  const graphs=Object.values(JSON.parse(linked).graphs)
+  const graphs=Object.values(config.graphs)
   const streaming=new Set(graphs.filter(g=>g.continuous).flatMap(g=>
     g.nodes.filter(n=>n.type==='sample').map(n=>n.file)))
   for(const id of Object.keys(plan.samples.files)){
@@ -61,18 +60,17 @@ async function bindFiles(bank,plan,build,linked,samples,progress){
   return files
 }
 
-async function synthesize(config,module,libraries,build,samples,budgets,progress){
+async function synthesize(config,module,build,samples,budgets,progress){
   const player=await import('./player.js')
   if(module)player.initSync({module})
   if(!player.SoundBank)throw Error('This player build does not include the sound graph runtime')
-  const raw=JSON.stringify(config)
-  const linked=libraries&&Object.keys(libraries).length?player.SoundBank.link(raw,JSON.stringify(libraries)):raw
-  const bank=new player.SoundBank(linked)
+  const text=JSON.stringify(config)
+  const bank=new player.SoundBank(text)
   try{
     if(budgets)bank.limitSamples(JSON.stringify(budgets))
     const plan=JSON.parse(bank.inspect()),sources=[]
     if(plan.rate!==RATE||plan.samplesPerTick!==perTick)throw Error('Incompatible audio clock')
-    const files=await bindFiles(bank,plan,build,linked,samples,progress)
+    const files=await bindFiles(bank,plan,build,config,samples,progress)
     for(const graph of plan.graphs){
       if(graph.continuous)continue
       const pcm=bank.clip(graph.id)
@@ -82,15 +80,15 @@ async function synthesize(config,module,libraries,build,samples,budgets,progress
     }
     const impulse=plan.impulseBytes?bank.impulse():null
     if((impulse?.byteLength||0)!==(plan.impulseBytes||0))throw Error('Incomplete room response')
-    return {plan,sources,impulse,linked,files}
+    return {plan,sources,impulse,config:text,files}
   }finally{bank.free()}
 }
 
 if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope&&self.name===workerName){
   self.addEventListener('message',async event=>{
-    const {module,config,libraries,build,samples,budgets}=event.data
+    const {module,config,build,samples,budgets}=event.data
     try{
-      const result=await synthesize(config,module,libraries,build,samples,budgets,()=>self.postMessage({progress:true}))
+      const result=await synthesize(config,module,build,samples,budgets,()=>self.postMessage({progress:true}))
       const buffers=result.sources.map(v=>v.pcm.buffer)
       for(const file of result.files)buffers.push(file.bytes.buffer)
       if(result.impulse)buffers.push(result.impulse.buffer)
@@ -99,8 +97,8 @@ if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope&&se
   },{once:true})
 }
 
-function load(config,module,libraries,build,samples,budgets){
-  if(!module||!globalThis.Worker)return synthesize(config,module,libraries,build,samples,budgets)
+function load(config,module,build,samples,budgets){
+  if(!module||!globalThis.Worker)return synthesize(config,module,build,samples,budgets)
   return new Promise((resolve,reject)=>{
     const worker=new Worker(new URL('./audio-graphs.mjs',import.meta.url),{type:'module',name:workerName})
     // Bounds a stall, not the whole bank: each finished file restarts it.
@@ -116,13 +114,13 @@ function load(config,module,libraries,build,samples,budgets){
     worker.onmessage=({data})=>data.progress?watch():finish(data,data.error)
     worker.onerror=e=>{e.preventDefault();finish(null,e.message||'sound graph worker failed')}
     worker.onmessageerror=()=>finish(null,'sound graph transfer failed')
-    try{worker.postMessage({config,module,libraries,build,samples,budgets})}catch(e){finish(null,errorText(e))}
+    try{worker.postMessage({config,module,build,samples,budgets})}catch(e){finish(null,errorText(e))}
   })
 }
 
 // Live occlusion under graphMix.spatial. It runs beside the game, in the
 // simulation worker: `SoundProbe` is the player export and `config` the
-// linked sound config of the mixer (`Mixer.occlusion`). It reads the game's
+// sound config of the mixer (`Mixer.occlusion`). It reads the game's
 // colliders and never changes the game, so replays and digests are unaffected.
 // It also reports where the zones tied to an entity stand.
 // A network peer runs it on the page against its predicted game.
@@ -225,7 +223,7 @@ class Continuous{
   constructor(m,bank,module){
     this.m=m
     this.module=module
-    this.config=bank.linked
+    this.config=bank.config
     this.files=bank.files
     this.live=new Set(bank.plan.graphs.filter(v=>v.continuous).map(v=>v.id))
     // Under graphMix.spatial the stream also plays positional clips, and
@@ -365,7 +363,7 @@ class Sources{
     this.clips=new Map(bank.sources.map(v=>[v.id,v]))
     this.milliseconds=milliseconds
     this.impulse=bank.impulse
-    this.linked=bank.linked
+    this.config=bank.config
     this.scheduled=0
     this.dropped=0
     this.rebases=0
@@ -640,12 +638,7 @@ class Sources{
 
 export async function prepare(mixer,module,spatial,samples=null){
   const start=performance.now()
-  const libraries=Object.fromEntries(Object.entries(mixer.plugins||{}).flatMap(([id,p])=>{
-    if(!p.manifest?.dsp)return []
-    if(!p.grants?.includes('audio.dsp'))throw Error('Missing audio.dsp grant for '+id)
-    return [[id,p.manifest.dsp]]
-  }))
-  const bank=await load(mixer.config,module,libraries,mixer.build,samples,mixer.budgets)
+  const bank=await load(mixer.config,module,mixer.build,samples,mixer.budgets)
   const result=new Sources(mixer,bank,performance.now()-start,spatial,module)
   if(mixer.ctx)result.bind(mixer.ctx)
   if(mixer.pausedFrom)result.pause(true)

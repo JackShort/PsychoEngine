@@ -1469,6 +1469,15 @@ impl SimPlugin for AudioPlugin {
         configured || project.scene.entities.iter().any(entity_has_audio_component)
     }
 
+    fn is_used(&self, project: &Project) -> bool {
+        let play = project.game.play.as_ref();
+        self.is_active(project) || play.is_some_and(|play| world::audio::dsp_plugins(&play.audio).contains("audio"))
+    }
+
+    fn dsp_library(&self) -> Option<Value> {
+        Some(crate::dsp_library())
+    }
+
     fn validate_project(&self, project: &Project) -> Vec<Issue> {
         AudioPluginConfig::validate_project_issues(project)
     }

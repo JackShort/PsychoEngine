@@ -100,11 +100,8 @@ pub fn file_users(p: &Project, id: &str) -> Vec<String> {
     budget::users(&linked(p, &config).unwrap_or(config), id)
 }
 pub fn linked(p:&Project, base:&Value)->Result<Value>{
-    if let Some(play)=p.game.play.as_ref(){
-        audio::linked_config(play,base).map_err(anyhow::Error::msg)
-    }else{
-        Ok(base.clone())
-    }
+    if p.game.play.is_none(){return Ok(base.clone())}
+    Ok(audio::linked_config(base).map_err(anyhow::Error::msg)?.into_owned())
 }
 pub fn inspect(root: &Path, p: &Project, rev: &str, a: &Value) -> Result<Value> {
     let config = a.get("value").cloned().unwrap_or_else(|| effective(p));

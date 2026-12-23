@@ -488,9 +488,8 @@ export function audioConfig(base,overlay){
 }
 
 export class Mixer {
-  constructor(config,prefs,build,caption,module,plugins,budgets){
+  constructor(config,prefs,build,caption,module,budgets){
     this.budgets=budgets
-    this.plugins=plugins||{}
     this.config=config||{}
     this.prefs=prefs
     this.build=build
@@ -1121,11 +1120,11 @@ export class Mixer {
     }
     this.acoustics(acoustics)
   }
-  // The linked sound config for a SoundProbe beside the game, once the
+  // The sound config for a SoundProbe beside the game, once the
   // graphs are ready, when the bank places sounds in 3D or ties a zone to an entity.
   get occlusion(){
     const g=this.graphs
-    return g&&(g.stream?.wide||g.policy.zones?.some(z=>z.entity))?g.linked:null
+    return g&&(g.stream?.wide||g.policy.zones?.some(z=>z.entity))?g.config:null
   }
   // What that probe measured since the last update.
   acoustics(rows){

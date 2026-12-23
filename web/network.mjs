@@ -1707,7 +1707,7 @@ export class NetworkPeer{
       if(components.Camera&&(!visible||visible.has(id)))cameras[id]={eye:components.Transform.translation,target:components.Camera.target,fov:components.Camera.fov}
     }
     const {name,description,id,play}=this.#scene.game
-    return structuredClone({name,description,id,cameras,controls:play?.controls,audio:play?.audio,plugins:play?.plugins&&Object.fromEntries(Object.entries(play.plugins).filter(([,p])=>p.manifest?.dsp).map(([id,p])=>[id,{manifest:{dsp:p.manifest.dsp},grants:p.grants}]))})
+    return structuredClone({name,description,id,cameras,controls:play?.controls,audio:play?.audio})
   }
   // The server saves the receipt for each (client, generation, sequence).
   // Reissue the original message once if a transport loses its response.

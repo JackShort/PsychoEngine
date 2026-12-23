@@ -136,7 +136,6 @@ pub fn render_clip_audio(
         prefs,
         engine.clone(),
         library,
-        &world["game"]["play"]["plugins"],
         &world["game"]["budgets"],
     );
     mixer.preload();
@@ -349,7 +348,7 @@ mod tests {
         let engine = Arc::new(Mutex::new(Engine::new(f64::from(SAMPLE_RATE), 0.1)));
         let config = json!({"cues": {"hit": {"preset": "beep", "gain": 0.8}}});
         let prefs = json!({"sound": true, "volume": 0.82, "ambient": 1, "music": 1, "effects": 1, "ui": 1, "dialogue": 1});
-        let mut mixer = Mixer::new(config, prefs, engine.clone(), library, &Value::Null, &Value::Null);
+        let mut mixer = Mixer::new(config, prefs, engine.clone(), library, &Value::Null);
         mixer.preload();
         mixer.wait_ready().unwrap();
         mixer.offline_start(0, GUARD_SAMPLES);

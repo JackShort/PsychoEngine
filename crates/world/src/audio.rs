@@ -18,7 +18,7 @@ mod sample;
 mod continuous;
 pub use continuous::{MAX_BLOCK, MAX_STREAM_COST, Stream, StreamEvent};
 mod library;
-pub use library::{DSP_GRANT, DSP_VERSION, link_libraries, linked_config, validate_library};
+pub use library::{DSP_VERSION, dsp_plugins, link_libraries, linked_config};
 mod parameters;
 pub use parameters::{MAX_PARAMETERS, Parameter, parameters};
 mod mix;
@@ -99,13 +99,8 @@ pub fn validate(audio: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Produce the portable declaration shared by graph consumers.
-pub fn runtime_config(play: &crate::Play) -> Result<Value> {
-    linked_config(play,&play.audio)
-}
-
 pub fn validate_play(play: &crate::Play) -> Result<()> {
-    validate(&runtime_config(play)?)
+    validate(&*linked_config(&play.audio)?)
 }
 
 /// Only an actor has a pose to follow. An entity that isn't in the scene may

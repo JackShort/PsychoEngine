@@ -40,7 +40,7 @@ export class NetworkEffects{
     // With the player module the sound bank's audio worklet starts, so graph
     // sounds play in 3D under graphMix.spatial.
     this.mixer=new Mixer({...cfg,events},this.settings,manifest.build,
-      (text,ms)=>this.caption(text,ms),peer.module,description.plugins)
+      (text,ms)=>this.caption(text,ms),peer.module)
     if(context)this.mixer.install(context)
     else this.settings.sound=false
     this.prepared=this.mixer.preload().catch(error=>this.mixer.error(error.message))

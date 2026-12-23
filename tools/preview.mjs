@@ -322,7 +322,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   // before each 3D sound, and where the zones tied to an entity stand.
   let probe
   if(baseAudio.graphMix?.spatial||baseAudio.graphMix?.zones?.some(z=>z.entity)){
-    const m=new Mixer(baseAudio,{sound:true,volume:1},build,undefined,undefined,world.game.play?.plugins)
+    const m=new Mixer(baseAudio,{sound:true,volume:1},build)
     await m.graphLoad
     if(m.errors.length)throw Error('Occlusion: '+m.errors.join(', '))
     const [{Occlusion},{SoundProbe}]=await Promise.all([import('./'+app+'/audio-graphs.mjs'),import('./'+app+'/player.js')])
@@ -453,7 +453,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   }
   const report=await soundtrack(
     {samples,offset,events,listeners,audio:{},rooms,acoustics},
-    baseAudio,build,send,world.game.play?.plugins,
+    baseAudio,build,send,
     (done,total)=>previewStep('audio',done,total)
   )
   return {...report,eventCount:events.length,listenerCount:listeners.length,prerollTicks}

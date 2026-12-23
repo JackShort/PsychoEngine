@@ -157,10 +157,6 @@ What a solution needs, read from the code and not tried:
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. Every `run.step` used to replay the run from tick zero. At 50 ms a tick, 600 ticks in one call take 30 s and in calls of 20 ticks about 8 minutes, so this may explain it. Since 23 December a call goes on from the last tick. Time the same run again in the game, in one call and in many. *Check only.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
 
-## Sound
-
-- **DSP nodes of the audio plugin in `play.audio`.** *Owner: Claude (gaps-work), in progress.* A graph with a `type: "plugin"` node is refused, because `linked_config` in `crates/world/src/audio/library.rs` links against an empty list of libraries. `audio.arrange` links its own and works. *Small.*
-
 ## Startup and long frames
 
 - **A slow first frame on the desktop.** The first frame of Dreadnaught takes 0.10 to 0.18 s on the graphics card, against 0.03 s later, and the third frame waits for it. Distant sun shadows are about 20 ms of the difference. The wait was once 0.46 to 1.56 s when memory was short. That didn't come back in 22 launches with 8 GB or more free. The game clock that once stood still for about 0.47 s early in a run was most likely the same wait: `Runtime::frame` in `crates/desktop/src/runtime.rs` counts at most 0.24 s of a frame, so a wait of 0.71 s holds the clock for 0.47 s. *Check only.*

@@ -21,7 +21,7 @@ fn truthy(v: &Value) -> bool {
 }
 
 impl Occlusion {
-    /// `config` is the mixer's linked sound config. Nothing when it has no
+    /// `config` is the mixer's sound config. Nothing when it has no
     /// occlusion, and sound goes on without it when the probe cannot open.
     pub fn open(config: &str) -> Option<Self> {
         let probe = SoundProbe::open(config).ok()??;
