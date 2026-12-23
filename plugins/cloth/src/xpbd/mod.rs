@@ -4235,7 +4235,7 @@ impl PresentationSimHost for ClothPresentationSimHost {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod cloth_wrap_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use art::cloth::Pattern;
     use std::sync::{Arc, Mutex};
@@ -4247,7 +4247,7 @@ mod tests {
         fn wake(self: Arc<Self>) {}
     }
 
-    fn wait<F: std::future::Future>(d: Option<&Device>, f: F) -> F::Output {
+    pub(crate) fn wait<F: std::future::Future>(d: Option<&Device>, f: F) -> F::Output {
         let mut f = std::pin::pin!(f);
         let waker = Waker::from(Arc::new(NoopWake));
         let mut cx = Context::from_waker(&waker);
@@ -4266,26 +4266,30 @@ mod tests {
         }
     }
 
-    pub(super) fn gpu() -> Option<(Device, Queue)> {
-        let instance = w::Instance::default();
-        let adapter = wait(
-            None,
-            instance.request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }),
-        )
-        .ok()?;
-        wait(
-            None,
-            adapter.request_device(&w::DeviceDescriptor {
-                label: Some("gpu_sim xpbd test device"),
-                ..Default::default()
-            }),
-        )
-        .ok()
+    /// The graphics card, for each test that needs one. A machine without a fit one skips the test and
+    /// says so. A card that is fit and does not open is a fault.
+    ///
+    /// Windows takes Vulkan. `WGPU_BACKEND=dx12` with `WGPU_DX12_COMPILER=dxc` and `target/native` in
+    /// PATH tests Direct3D 12 with the compiler of the player. The compiler in Windows refuses
+    /// `xpbd_small_cloths`.
+    pub(crate) fn gpu() -> Option<(Device, Queue)> {
+        let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
+        let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
+        let adapter = match wait(None, instance.request_adapter(&options)) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                eprintln!("skipped without a graphics card: {e}");
+                return None;
+            }
+        };
+        let info = adapter.get_info();
+        if !w::Limits::default().check_limits(&adapter.limits()) {
+            eprintln!("skipped, {} on {} has too low limits", info.name, info.backend);
+            return None;
+        }
+        let desc = w::DeviceDescriptor { label: Some("cloth test device"), ..Default::default() };
+        let opened = wait(None, adapter.request_device(&desc));
+        Some(opened.unwrap_or_else(|e| panic!("{} did not open on {}: {e}", info.name, info.backend)))
     }
 
     pub(super) fn read_buf<T: Pod>(d: &Device, q: &Queue, src: &Buffer, count: usize) -> Vec<T> {
@@ -4531,10 +4535,7 @@ mod tests {
 
     #[test]
     fn gpu_sim_xpbd_cloth_and_hair_match_invariants() {
-        let Some((d, q)) = gpu() else {
-            eprintln!("[gpu_sim::tests] skipping GPU test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
         let runner = GpuXpbdRunner::new(&d);
 
         // 1. GPU XPBD Cloth: pinned top row, gravity, wind, rest-length preservation, capsule collider.
@@ -4975,10 +4976,7 @@ mod tests {
     #[test]
     fn live_visuals_cloth_and_groom_auto_discover_step_with_slab_reset_and_telemetry() {
         crate::register_render();
-        let Some((d, q)) = gpu() else {
-            eprintln!("[xpbd::tests] skipping live Visuals GPU test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
 
         // 1. Build a hero model with:
         //    - Piece 0: Family::Fabric cape WITH a Wave 3A Substrate Coat+Sheen slab
@@ -5411,10 +5409,7 @@ mod tests {
     #[test]
     fn ordinary_scene_without_cloth_or_grooms_allocates_zero_live_sim_bytes() {
         crate::register_render();
-        let Some((d, q)) = gpu() else {
-            eprintln!("[xpbd::tests] skipping zero-overhead GPU test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
 
         // Include BOTH a Standard triangle AND a static 4-vertex Family::Fabric quad ("body"),
         // matching substrate_tests.rs, to prove static fabric allocates 0 live-sim bytes.
@@ -5506,10 +5501,7 @@ mod tests {
     #[test]
     fn explicit_register_cloth_tearing_updates_telemetry_without_nans() {
         crate::register_render();
-        let Some((d, q)) = gpu() else {
-            eprintln!("[xpbd::tests] skipping explicit registration test: no adapter available");
-            return;
-        };
+        let Some((d, q)) = gpu() else { return };
 
         let mut stream = art::visual::Stream::default();
         let piece = build_cloth_panel_mesh(&mut stream, 4, 4, 0.4, 0.4);

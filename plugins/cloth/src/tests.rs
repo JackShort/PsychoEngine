@@ -1278,34 +1278,8 @@ fn live_wgpu_cloth_pipelines_and_passes_validate() {
         FrameView, GpuCtx, RenderPassCtx, RenderPlugin, RenderStage,
         create_plugin_frame_bind_group_layout,
     };
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake, Waker};
 
-    struct NoopWake;
-    impl Wake for NoopWake {
-        fn wake(self: Arc<Self>) {}
-    }
-    fn wait<F: std::future::Future>(f: F) -> F::Output {
-        let mut f = std::pin::pin!(f);
-        let waker = Waker::from(Arc::new(NoopWake));
-        let mut cx = Context::from_waker(&waker);
-        loop {
-            if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
-                return v;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    let instance = wgpu::Instance::default();
-    let Ok(adapter) = wait(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-        return;
-    };
-    let Ok((device, queue)) = wait(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-    else {
-        return;
-    };
-
+    let Some((device, queue)) = crate::xpbd::tests::gpu() else { return };
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let group0_layout = create_plugin_frame_bind_group_layout(&device);
     let gpu = GpuCtx {
@@ -1599,7 +1573,7 @@ fn live_wgpu_cloth_pipelines_and_passes_validate() {
     render_inst.encode(RenderStage::Opaque, &mut encoder, &pass_ctx);
     queue.submit(Some(encoder.finish()));
 
-    if let Some(err) = wait(scope.pop()) {
+    if let Some(err) = crate::xpbd::tests::wait(None, scope.pop()) {
         panic!("pe-cloth wgpu pipeline/pass creation or encoding failed validation: {err}");
     }
 }
