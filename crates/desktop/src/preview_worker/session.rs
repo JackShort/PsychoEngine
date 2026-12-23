@@ -49,6 +49,8 @@ pub struct Fingerprints {
     pub profile: String,
     pub renderer: String,
     pub gpu_graph: String,
+    /// `game.budgets`, which a renderer reads only when it opens.
+    pub budgets: String,
     pub fixed_scenery: String,
     pub visuals: String,
     pub materials: String,
@@ -72,7 +74,7 @@ pub enum ReloadTier {
     Models,
     /// Static scenery, entities, terrain, or sky changed (`replace_scene_now`, preserving `Device` & compiled WGSL `Programs`).
     Scene,
-    /// Custom `game.gpu` graph, `standard <-> compact` profile, or `spatial <-> planar` renderer changed.
+    /// Custom `game.gpu` graph, `game.budgets`, `standard <-> compact` profile, or `spatial <-> planar` renderer changed.
     Full,
 }
 
@@ -107,6 +109,7 @@ pub fn classify_reload(prev: Option<&Fingerprints>, next: &Fingerprints) -> Relo
     if prev.profile != next.profile
         || prev.renderer != next.renderer
         || prev.gpu_graph != next.gpu_graph
+        || prev.budgets != next.budgets
     {
         return ReloadPlan {
             tier: ReloadTier::Full,
@@ -448,6 +451,7 @@ fn resolve_fingerprints(
         profile: pick("profile", "profile", derived.profile),
         renderer: pick("renderer", "renderer", derived.renderer),
         gpu_graph: pick("gpu_graph", "gpuGraph", derived.gpu_graph),
+        budgets: derived.budgets,
         fixed_scenery,
         visuals: pick("visuals", "visuals", derived.visuals),
         materials,
@@ -577,6 +581,7 @@ fn derive_fingerprints(
         profile: profile.to_string(),
         renderer: renderer.to_string(),
         gpu_graph,
+        budgets: sha256_hex(world_val["game"]["budgets"].to_string().as_bytes()),
         fixed_scenery,
         visuals,
         materials,
@@ -2456,6 +2461,7 @@ mod tests {
             profile: "standard".into(),
             renderer: "spatial".into(),
             gpu_graph: "g1".into(),
+            budgets: "b1".into(),
             fixed_scenery: "f1".into(),
             visuals: "v1".into(),
             materials: "m1".into(),
@@ -2545,11 +2551,17 @@ mod tests {
             ReloadPlan { tier: ReloadTier::Scene, resize: false }
         );
 
-        // Tier 7: Custom GPU graph, standard<->compact profile, or spatial<->planar renderer
+        // Tier 7: Custom GPU graph, budgets, standard<->compact profile, or spatial<->planar renderer
         let mut gpu = base.clone();
         gpu.gpu_graph = "g2".into();
         assert_eq!(
             classify_reload(Some(&base), &gpu),
+            ReloadPlan { tier: ReloadTier::Full, resize: false }
+        );
+        let mut budgets = base.clone();
+        budgets.budgets = "b2".into();
+        assert_eq!(
+            classify_reload(Some(&base), &budgets),
             ReloadPlan { tier: ReloadTier::Full, resize: false }
         );
         let mut compact = base.clone();
