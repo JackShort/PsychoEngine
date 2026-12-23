@@ -164,6 +164,10 @@ What a solution needs, read from the code and not tried:
 - **ER-71, frame time in the starting cabin.** *Owner: Claude (Mac), in progress.* The graphics card now takes 23 ms a frame there instead of 32, and 19 instead of 26 outside, at 1280×720 and half resolution on a busy M3 Max. What is left is mostly the processor: about 16 ms for the update and 13 ms for encoding. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
+## Custom builds
+
+- **Commands of a plugin that was left out.** In a `--target pe` build without `pe-pcg`, `geometry.convex` and the other `geometry` commands only answer `unknown_operation`, "Use search to find an available operation". `get` in `crates/engine/src/registry.rs` knows no command of a plugin that isn't linked. A game that needs `pe-navigation` or `pe-npc` does name the plugin. Check with `pe build --custom --target pe --plugins ocean --compile` and one `geometry` command. *Small.*
+
 ## Not checked yet
 
 **Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
