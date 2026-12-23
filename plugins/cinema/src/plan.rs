@@ -20,6 +20,9 @@ pub(super) struct Settings {
     // Omitted in historical schedules that suppressed held/reverse motion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_pairs: Option<u8>,
+    // Omitted in schedules whose spatial samples share the time of their temporal sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_times: Option<u8>,
     // Preserve the serialization and identity of plans using take-based jitter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sampling_seed: Option<u32>,
@@ -37,6 +40,15 @@ pub(super) struct Settings {
     pub review: inspection::Review,
 }
 impl Settings {
+    /// When each sample is taken, as a part of the open shutter around its middle. A film
+    /// shows one copy of a fast object for every distinct time, so each sample has its own.
+    /// One temporal sample freezes the picture.
+    pub fn phases(&self) -> impl Iterator<Item = f64> + use<> {
+        let own = self.own_times == Some(1) && self.temporal > 1;
+        let shared = if own { 1 } else { self.spatial };
+        let count = f64::from(self.temporal * self.spatial / shared);
+        (0..self.temporal * self.spatial).map(move |n| (f64::from(n / shared) + 0.5) / count - 0.5)
+    }
     pub fn new(a: &Value, seq: &Sequence, preview: bool) -> Result<Self> {
         let preset = a
             .opt("preset")
@@ -177,6 +189,7 @@ impl Settings {
         };
         let result = Self {
             motion_pairs: None,
+            own_times: None,
             sampling_seed: sampling::parse(a)?,
             interface: engine::interface_layer::parse(a.get("interface"), [width, height])?,
             mix_through,
@@ -515,6 +528,10 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
         && fs::read_to_string(player.join("player.js"))?.contains("filmMotionVersion(") {
         settings.motion_pairs = Some(1);
     }
+    // With one spatial sample the times are the same, and so is the plan's identity.
+    if settings.temporal > 1 && settings.spatial > 1 {
+        settings.own_times = Some(1);
+    }
     if sequence.shots.iter().any(clip::authored) {
         ensure!(fs::read_to_string(player.join("player.js"))?.contains("filmClipVersion("),
             "clip tracks require filmClipVersion 1. Rebuild the game with the current player or set ENGINE_CINEMA_CLIENT");
@@ -551,9 +568,8 @@ pub(super) fn create(db: &Db, s: &Session, a: &Value, preview: bool) -> Result<(
     for &index in &settings.frames {
         for (shot, _) in sequence.views(index) {
             let width = director.camera(shot, index as f64)?.shutter / 360.;
-            for j in 0..settings.temporal {
-                let t = index as f64 + ((j as f64 + 0.5) / settings.temporal as f64 - 0.5) * width;
-                director.shutter_camera(shot, index, t)?;
+            for phase in settings.phases() {
+                director.shutter_camera(shot, index, index as f64 + phase * width)?;
             }
         }
     }

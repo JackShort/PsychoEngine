@@ -1058,24 +1058,19 @@ impl Director<'_> {
                 let seed = sampling::frame_seed(
                     settings.sampling_seed, &self.take.recording.integrity, &shot.id, frame,
                 )?;
-                for temporal in 0..settings.temporal {
-                    let delta =
-                        ((temporal as f64 + 0.5) / settings.temporal as f64 - 0.5) * exposure;
-                    let camera = self.shutter_camera(shot, frame, frame as f64 + delta)?;
-                    for spatial in 0..settings.spatial {
-                        let n = temporal * settings.spatial + spatial;
-                        let mut shift = [0.; 2];
-                        let mut lens = [0.; 2];
-                        if total > 1 {
-                            let d = |base| radical(n + 1, base, seed);
-                            shift = [d(2) - 0.5, d(3) - 0.5];
-                            let r = d(5).sqrt();
-                            let phi = std::f64::consts::TAU * d(7);
-                            lens = [r * phi.cos(), r * phi.sin()];
-                        }
-                        samples.push(camera.stamp(json!({"tick":camera.tick,"camera":camera.optics(shift,lens),
-                            "reset":n==0,"weight":weight/total as f64,"shot":shot.id,"sample":n,"seed":seed,"takeTick":camera.raw})));
+                for (n, phase) in (0..).zip(settings.phases()) {
+                    let camera = self.shutter_camera(shot, frame, frame as f64 + phase * exposure)?;
+                    let mut shift = [0.; 2];
+                    let mut lens = [0.; 2];
+                    if total > 1 {
+                        let d = |base| radical(n + 1, base, seed);
+                        shift = [d(2) - 0.5, d(3) - 0.5];
+                        let r = d(5).sqrt();
+                        let phi = std::f64::consts::TAU * d(7);
+                        lens = [r * phi.cos(), r * phi.sin()];
                     }
+                    samples.push(camera.stamp(json!({"tick":camera.tick,"camera":camera.optics(shift,lens),
+                        "reset":n==0,"weight":weight/total as f64,"shot":shot.id,"sample":n,"seed":seed,"takeTick":camera.raw})));
                 }
             }
         }

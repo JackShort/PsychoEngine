@@ -121,6 +121,15 @@ fn settings_validate_structure_and_allow_high_end_mastering() {
     ] {
         assert!(Settings::new(&args, &seq, false).is_ok(), "{args}");
     }
+    let phases = |temporal, spatial, own_times| {
+        let args = json!({"temporal":temporal,"spatial":spatial});
+        let settings = Settings { own_times, ..Settings::new(&args, &seq, false).unwrap() };
+        settings.phases().collect::<Vec<_>>()
+    };
+    assert_eq!(phases(2, 2, Some(1)), [-0.375, -0.125, 0.125, 0.375], "one copy per sample");
+    assert_eq!(phases(2, 2, Some(1)), phases(4, 1, None));
+    assert_eq!(phases(2, 2, None), [-0.25, -0.25, 0.25, 0.25], "older plans keep theirs");
+    assert_eq!(phases(1, 3, Some(1)), [0.; 3], "a frozen picture");
 }
 fn ramp(rate: Value, muted: bool) -> Sequence {
     serde_json::from_value(json!({"version":1,"fps":[24,1],"shots":[

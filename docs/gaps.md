@@ -28,7 +28,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **Grilles at native scale.** The filter now learns at every scale which details last, and a rule for dark ground is gone. The drawn grilles flash less than before. Compare the real ones in Meridian, which only the Mac has. *Small.*
 - **Finest shiny bars.** Metal bars half a pixel wide still flash a little: about 1,400 of 23,040 pixels in the drawn scene at full scale, 45 at 88%, 300 at 66% and 600 at 50%. Bars 0.8 pixels wide do so on about 900 at full scale. *Medium, optional.*
 - **ER-89, dark bar.** Uncovered ground now averages its first samples, and the same after a change of light. A drawn bar in front of wood leaves about half as much as before: 1.2 of 255 per 8×8 tile after 9 frames at full scale, 1.7 at 66% and 1.8 at 50%. Look at the original pose again, where up to 2.8 remained for a few frames.
-- **Trails in rendered films.** They cannot come from this filter, as films never run it. A film adds up `temporal` pictures over the time the shutter is open, half a frame at 180°. So a fast object leaves a blur, or separate copies if there are few pictures. Nobody has compared a film with the player at the same shutter time and with more pictures yet. *Small.*
 - **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 66% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` has still lines, a ball, a walking figure's shadow and a thin straw.
 
 ### Bounce light on thin walls and at the edge of its range
@@ -180,7 +179,7 @@ What a solution needs, read from the code and not tried:
 2. A double-click start with no backend left: whether the message box appears. It does for a game without its content, and a scripted start stops within 30 s with every reason.
 3. The words in the window title while the device opens or the shaders compile for longer than 60 s.
 
-**Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
+**Browsers.** Loading in a hidden tab was checked in Chromium and in WebKit, the engine of Safari, but not in Firefox.
 
 **Particle counts in the games.** Emitters that fire in bursts take a `burst` value since ER-38. Suggested for Dreadnaught: report 6, muzzleGlow 6, plume0 3, plume1 3, plume2 2. The game sets these, not the engine.
 
