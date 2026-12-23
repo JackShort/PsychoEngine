@@ -58,8 +58,16 @@ export const chromium={async launch(){
   const address=path.join(dir,'gpu')
   await until(()=>fs.existsSync(address)&&(!windows||fs.statSync(address).size===48),'the worker did not start')
   const connect=async()=>{
-    const socket=net.connect(windows?'\\\\.\\pipe\\psychoengine-'+fs.readFileSync(address,'utf8'):address)
-    await once(socket,'connect')
+    // The address is there a moment before the worker listens on it.
+    let socket
+    for(const start=Date.now();!socket;){
+      const attempt=net.connect(windows?'\\\\.\\pipe\\psychoengine-'+fs.readFileSync(address,'utf8'):address)
+      try{await once(attempt,'connect');socket=attempt}
+      catch(error){
+        if(Date.now()-start>20000)throw error
+        await new Promise(r=>setTimeout(r,20))
+      }
+    }
     socket.write(JSON.stringify({channel:path.basename(dir),work,width:16,height:16})+'\n')
     return socket
   }
