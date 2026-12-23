@@ -24,7 +24,7 @@ impl TempDir {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        Self(root.canonicalize().unwrap())
+        Self(engine::project::canonical(&root).unwrap())
     }
 }
 
