@@ -92,6 +92,7 @@ pub fn render_clip_audio(
     opening: &str,
     recording: Option<&Value>,
     world: &Value,
+    presentation: &Value,
     library: Library,
     camera_spec: &Value,
     clip_tick: u32,
@@ -117,7 +118,7 @@ pub fn render_clip_audio(
 
     replay_to(game, opening, recording, base_tick)?;
 
-    let config = audio_config(&world["game"]["play"]["audio"], &world["ui"]["presentation"]["audio"]);
+    let config = audio_config(&world["game"]["play"]["audio"], &presentation["audio"]);
     let reverb = clamp(config["reverb"].as_f64().unwrap_or(0.19), 0., 1.) as f32;
     let prefs = json!({
         "sound": true,

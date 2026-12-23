@@ -386,6 +386,11 @@ impl Renderer {
             ),
         )
     }
+    /// The interface layer that `interface_layer` last drew, as RGBA bytes
+    /// whose colour is multiplied by its alpha.
+    pub fn interface_pixels_now(&self) -> JsResult<Vec<u8>> {
+        wait(Some(&self.device), self.layer_bytes())
+    }
     /// Synchronously accumulate path-traced reference samples on the last committed frame.
     pub fn reference_frame_now(&self, game: &Game, text: &str) -> JsResult<diagnostics::ReferenceOutput> {
         wait(Some(&self.device), self.reference_frame_data(game, text))

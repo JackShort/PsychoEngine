@@ -253,11 +253,12 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   const targetEndTick=tick+Math.ceil(samples/800)
   const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
   await replayTo(recording,baseTick)
-  const [{soundtrack},{audioConfig,Mixer}]=await Promise.all([
+  const [{soundtrack},{audioConfig,Mixer},{presentation}]=await Promise.all([
     import('./'+app+'/mix.mjs'),
-    import('./'+app+'/audio.mjs')
+    import('./'+app+'/audio.mjs'),
+    fetch(app+'/manifest.json').then(r=>r.json())
   ])
-  const baseAudio=audioConfig(world.game.play?.audio,world.ui?.presentation?.audio)||{}
+  const baseAudio=audioConfig(world.game.play?.audio,presentation?.audio)||{}
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
   const resolveLens=()=>{
     let cam

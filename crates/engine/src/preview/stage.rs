@@ -870,6 +870,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
         if let Ok(manifest) =
             project::json_file::<Value>(stage.dir.join("manifest.json"))
             && manifest["version"] == crate::VERSION
+            && manifest.get("presentation").is_some()
         {
             return Ok(stage);
         }
@@ -886,7 +887,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
     let planar = p.ui["plane"].is_object();
 
     let stage_hex = &world::fingerprint(&(
-        "pe-preview-stage-v1",
+        "pe-preview-stage-v2",
         crate::VERSION,
         &p.game.id,
         planar,
@@ -1045,6 +1046,7 @@ pub(super) fn prepare(db: &Db, s: &Session, rev: &str) -> Result<PreparedStage> 
         "version": crate::VERSION,
         "renderer": if planar { "planar" } else { "spatial" },
         "audioLimits": audio_cached.audio_limits,
+        "presentation": p.ui["presentation"],
         "files": manifest_files,
     });
     let manifest_bytes = serde_json::to_vec(&manifest)?;

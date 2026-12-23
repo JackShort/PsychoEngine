@@ -431,7 +431,7 @@ These tests used pair 161, Chromium 147.0.7727.15 and two builds authored on sep
 
 Before the projection fix, two frames of a stationary ticket in build `000d2f8affda9d143321` differed by up to 0.711 logical pixels on one axis. The corrected live test observed all eight distinct camera jitter offsets with maximum corner movement of 0.000062 pixels. The shader test checks both pipeline variants and the packed buffer layouts.
 
-`render.capture` with `interface: "composite"` or `"layer"` draws the packaged interface over a replayed tick, and [films](cinema.md#the-players-interface) take the same option. Such a capture runs in the browser preview worker and says so in `backendFallback`, because the native worker cannot draw the interface yet.
+`render.capture` with `interface: "composite"` or `"layer"` draws the packaged interface over a replayed tick, and [films](cinema.md#the-players-interface) take the same option. Both preview workers draw it. A clip takes `composite` only. A planar project's picture is its interface, so its captures always show it.
 
 ## Repeat the checks
 

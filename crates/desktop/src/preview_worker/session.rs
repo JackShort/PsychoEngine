@@ -4,6 +4,7 @@ use super::{
     ProgressTracker,
     audio_mix,
     image_io::{compose_grid, compose_sweep_sheet, encode_png, encode_thumbnail},
+    interface_host::{InterfaceHost, Stage},
 };
 use crate::{
     audio::mixer::Library,
@@ -684,6 +685,12 @@ impl HeadlessView {
             Self::Planar(r) => r.take_capture(),
         }
     }
+    fn stage(&mut self) -> &mut dyn Stage {
+        match self {
+            Self::Spatial(r) => &mut **r,
+            Self::Planar(r) => &mut **r,
+        }
+    }
     fn resize(&mut self, w: u32, h: u32) {
         match self {
             Self::Spatial(r) => r.resize(w, h, 1.0, None, None),
@@ -710,6 +717,36 @@ struct Active {
     current_level: Option<String>,
     level_prefix: String,
     cells: Option<StreamedCellFeed>,
+}
+
+impl Active {
+    /// The interface to draw for a request's `interface` option. A planar
+    /// picture is drawn by its interface, so it always has one.
+    fn interface(&self, options: Option<&Value>) -> Res<Option<InterfaceHost>> {
+        let planar = self.view.spatial().is_none();
+        let plain = json!({"mode": "composite"});
+        let options = match options.filter(|v| v.is_object()) {
+            Some(options) => options,
+            None if planar => &plain,
+            None => return Ok(None),
+        };
+        if planar && options["mode"] == "layer" {
+            return Err("A planar project has no scene behind its interface. Use interface composite".into());
+        }
+        if !self.store.has("interface.pui") {
+            return Err("This project has no interface to capture".into());
+        }
+        InterfaceHost::new(
+            options,
+            self.store.read("interface.pui")?,
+            &self.game,
+            &self.world,
+            &self.store.bundle.manifest["presentation"],
+            [self.fingerprints.width, self.fingerprints.height],
+            &self.fingerprints.profile,
+        )
+        .map(Some)
+    }
 }
 
 /// Persistent warm GPU session owned by the dedicated GPU worker thread.
@@ -753,6 +790,7 @@ impl PreviewSession {
         if let Some(r) = active.view.spatial_mut() {
             r.set_debug_draw(debug_draw);
             r.set_anti_aliasing("tsr");
+            r.interface_close();
         }
 
         if let Some(series) = req.get("series").filter(|v| v.is_array()) {
@@ -786,6 +824,14 @@ impl PreviewSession {
             progress,
         )?;
 
+        let mut interface = active.interface(req.get("interface"))?;
+        if let Some(host) = &mut interface {
+            host.advance(active.view.stage(), &mut active.game, tick, cancelled, progress)?;
+            if active.game.digest() != digest {
+                return Err("Replay for the interface reached another state".into());
+            }
+        }
+
         let total_draws = (views.len() as u64) * u64::from(frames);
         progress.step_phase("frames", Some(0), Some(total_draws));
         if frames > 1 {
@@ -807,6 +853,9 @@ impl PreviewSession {
                 let t = tick + ((f64::from(i) * 60.0 / f64::from(fps)).round() as u32);
                 let first = i == 0;
                 let draw_count = if first { warmup + 1 } else { 1 };
+                if let Some(host) = &mut interface {
+                    host.advance(active.view.stage(), &mut active.game, t, cancelled, progress)?;
+                }
                 let (image8, lens, settled) = draw_view(
                     active,
                     spec,
@@ -818,6 +867,14 @@ impl PreviewSession {
                     cancelled,
                     progress,
                 )?;
+                if first
+                    && let Some(host) = interface.as_ref().filter(|host| host.apart)
+                    && let Some(r) = active.view.spatial_mut()
+                {
+                    let path = work.join(format!("interface-{}.rgba", lenses.len()));
+                    fs::write(&path, host.pixels(r, &active.game)?)
+                        .map_err(|e| format!("Failed to write {}: {e}", path.display()))?;
+                }
                 if first {
                     first_images.push(image8.rgba.clone());
                     lenses.push(lens);
@@ -840,12 +897,14 @@ impl PreviewSession {
             let audio_samples = req["audioSamples"].as_u64().unwrap_or(0);
             let library = active.store.library();
             let world_snapshot = active.world.clone();
+            let presentation = active.store.bundle.manifest["presentation"].clone();
             let opening_snapshot = active.opening.clone();
             let (wav_bytes, report) = audio_mix::render_clip_audio(
                 &mut active.game,
                 &opening_snapshot,
                 recording,
                 &world_snapshot,
+                &presentation,
                 library,
                 &views[0],
                 tick,
@@ -1979,8 +2038,6 @@ fn draw_view_with_game(
     loaded_pages: &mut HashSet<u32>,
     virtual_cache: &mut VirtualPageCache,
     cells: &mut Option<StreamedCellFeed>,
-    width: u32,
-    height: u32,
     spec: &Value,
     tick: u32,
     count: u32,
@@ -2126,13 +2183,6 @@ fn draw_view_with_game(
                 present_spatial(r, game, cells, reset, is_last, debug)?;
             }
             HeadlessView::Planar(r) => {
-                let ui_frame = json!({
-                    "viewport": {"width": width, "height": height, "scale": 1.0},
-                    "timeMs": f64::from(tick) / 60.0 * 1000.0,
-                    "model": parse(&game.hud()),
-                    "events": [],
-                });
-                let _ = r.interface_frame(&ui_frame.to_string());
                 if is_last {
                     r.request_capture();
                 }
@@ -2171,7 +2221,6 @@ fn draw_view(
 ) -> Res<(Image8, Value, Settled)> {
     advance_to(&mut active.game, tick, "replay", tick, cancelled, progress)?;
     sync_active_level(active, cancelled, progress)?;
-    let (w, h) = (active.fingerprints.width, active.fingerprints.height);
     draw_view_with_game(
         &mut active.view,
         &mut active.game,
@@ -2182,8 +2231,6 @@ fn draw_view(
         &mut active.loaded_pages,
         &mut active.virtual_cache,
         &mut active.cells,
-        w,
-        h,
         spec,
         tick,
         count,
@@ -2255,6 +2302,7 @@ fn run_sweep(
 
     let ranges = req["ranges"].as_array().cloned().unwrap_or_default();
     let default_seed = active.world["game"]["seed"].as_u64().unwrap_or(1) as u32;
+    let mut interface = active.interface(None)?;
 
     let mut tiles: Vec<Value> = Vec::with_capacity(total as usize);
     let mut tile_images: Vec<(Vec<u8>, String)> = Vec::with_capacity(total as usize);
@@ -2311,6 +2359,9 @@ fn run_sweep(
         );
 
         let samples = row["samples"].as_array().ok_or("Series missing samples")?;
+        if let Some(host) = &mut interface {
+            host.restart();
+        }
         for sample in samples {
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
@@ -2318,6 +2369,9 @@ fn run_sweep(
             let spec = sample.get("camera").unwrap_or(&Value::Null);
             let tick = sample["tick"].as_u64().ok_or("Sample missing tick")? as u32;
             let label = sample["label"].as_str().unwrap_or_default().to_string();
+            if let Some(host) = &mut interface {
+                host.advance(active.view.stage(), game, tick, cancelled, progress)?;
+            }
 
             let (image8, lens, settled) = draw_view_with_game(
                 &mut active.view,
@@ -2329,8 +2383,6 @@ fn run_sweep(
                 &mut active.loaded_pages,
                 &mut active.virtual_cache,
                 &mut active.cells,
-                width,
-                height,
                 spec,
                 tick,
                 warmup + 1,

@@ -693,6 +693,10 @@ macro_rules! interface_api {
                 self.overlay = Some(overlay);
                 Ok(info.to_string())
             }
+            /// Drop the interface, so that later frames draw none.
+            pub fn interface_close(&mut self) {
+                self.overlay = None;
+            }
             pub fn interface_frame(&mut self, data: &str) -> JsResult<()> {
                 self.overlay.as_mut().ok_or_else(|| err("no UI loaded"))?.frame(data)
             }
@@ -749,13 +753,8 @@ interface_api!(Renderer, false);
 interface_api!(PlanarRenderer, true);
 
 /// The interface apart from the frame, for captures and films.
-#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 impl Renderer {
-    /// Drop the interface, so that later frames draw none.
-    pub fn interface_close(&mut self) {
-        self.overlay = None;
-    }
     /// Leave the loaded interface out of drawn frames.
     #[wasm_bindgen(setter)]
     pub fn set_interface_apart(&mut self, on: bool) {
@@ -772,6 +771,14 @@ impl Renderer {
         self.overlay = Some(layer);
         done
     }
+    /// The layer as rows of RGBA bytes, encoded for the display, its colour
+    /// multiplied by its alpha: over a picture it is `rgb + (1 - a) * picture`.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn interface_pixels(&self) -> JsResult<Vec<u8>> {
+        self.layer_bytes().await
+    }
+}
+impl Renderer {
     fn interface_pass(&self, layer: &mut Overlay, game: &Game, alpha: f32, show: bool) -> JsResult<()> {
         let size = w::Extent3d { width: self.config.width, height: self.config.height, depth_or_array_layers: 1 };
         if show && layer.layer.as_ref().is_none_or(|t| t.size() != size) {
@@ -811,9 +818,7 @@ impl Renderer {
         self.queue.submit([commands.finish()]);
         done
     }
-    /// The layer as rows of RGBA bytes, encoded for the display, its colour
-    /// multiplied by its alpha: over a picture it is `rgb + (1 - a) * picture`.
-    pub async fn interface_pixels(&self) -> JsResult<Vec<u8>> {
+    pub(crate) async fn layer_bytes(&self) -> JsResult<Vec<u8>> {
         let image = self.overlay.as_ref().and_then(|l| l.layer.clone()).ok_or_else(|| err("no interface layer drawn"))?;
         let (width, height) = (image.width(), image.height());
         let swap = match image.format() {

@@ -1,4 +1,4 @@
-"""End-to-end debug draw check through public operations.
+"""End-to-end check of debug draw and of the interface in captures, through public operations.
 
 Needs the web player (scripts/wasm.sh web) and a WebGPU browser for render.capture.
 """
@@ -28,10 +28,20 @@ function step(f){
 }
 return {step}
 """
+# The bar fades in from the first tick on, so tick 12 shows it part of the way.
+INTERFACE = dict(
+    jsx="""function handle(){}
+function view(u){
+  const n=u.game.state.n
+  return <screen><text id="tick">{"Tick "+n}</text><panel id="bar" class={n>0?"on":"off"}/></screen>
+}""",
+    css="""text{color:#ffffff;font-size:28px}
+#bar{position:absolute;left:0;bottom:0;width:100%;height:60px;background:#ff8000;opacity:0;transition:opacity 400ms linear}
+#bar.on{opacity:1}""")
 
 
-def decode(path):
-    """Read an 8-bit RGB or RGBA PNG into rows of pixel tuples."""
+def decode(path, channels=3):
+    """Read an RGB or RGBA PNG into rows of pixel tuples, from 0 to 255 at any depth."""
     data = Path(path).read_bytes()
     assert data[:8] == b"\x89PNG\r\n\x1a\n", path
     at, parts, head = 8, [], None
@@ -44,8 +54,9 @@ def decode(path):
             parts.append(body)
         at += size + 12
     width, height, depth, colour, _, _, interlace = head
-    assert depth == 8 and colour in (2, 6) and interlace == 0, head
-    n = 4 if colour == 6 else 3
+    assert depth in (8, 16) and colour in (2, 6) and interlace == 0, head
+    samples = 4 if colour == 6 else 3
+    n = samples * depth // 8
     raw = zlib.decompress(b"".join(parts))
     stride = width * n
     rows, last = [], bytearray(stride)
@@ -65,7 +76,8 @@ def decode(path):
                 p = a + b - c
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-        rows.append([tuple(line[x * n:x * n + 3]) for x in range(width)])
+        values = line if depth == 8 else [v / 257 for v in struct.unpack(f">{stride // 2}H", line)]
+        rows.append([tuple(values[x:x + channels]) for x in range(0, width * samples, samples)])
         last = line
     return rows
 
@@ -100,6 +112,7 @@ def main():
         dict(op="terrain.configure", value=dict(form="flat", water="dry", turf="#48556a")),
         dict(op="game.set", field="play", value=dict(state=dict(n=0))),
         dict(op="script.set", id="game", source=SCRIPT),
+        dict(op="ui.set", source=INTERFACE),
         dict(op="component.set", entity="camera", component="Transform", value=dict(translation=[0, 2, 9])),
         dict(op="component.set", entity="camera", component="Camera", value=dict(target=[0, 1.4, 0], fov=50)),
         # A wall between the camera's far point and the lens hides the one mark that is not x-ray.
@@ -137,6 +150,30 @@ def main():
     assert with_marks["blue"] > 200, with_marks
     left = count([row[:320] for row in drawn], BLUE)
     assert 50 < left < with_marks["blue"] - 50, (left, with_marks)
+
+    # The interface: laid over the plain picture, its layer is the composite. Both
+    # preview workers draw the same one, and the next plain picture has none.
+    workers = dict.fromkeys(["browser", plain["backend"]])
+    layers = {}
+    for name in workers:
+        both = {mode: client("render.capture", **shot, interface=mode, backend=name, requestKey=f"{mode}-{name}")
+                for mode in ("layer", "composite")}
+        assert all(c["backend"] == name and c["digest"] == plain["digest"] for c in both.values()), both
+        layer = layers[name] = decode(both["layer"]["interfaceLayers"][0]["path"], 4)
+        scene, composite = decode(both["layer"]["previews"][0]), decode(both["composite"]["previews"][0])
+        most = max(abs(c * a / 255 + s * (1 - a / 255) - o) for line, under, over in zip(layer, scene, composite)
+                   for (*colour, a), below, result in zip(line, under, over) for c, s, o in zip(colour, below, result))
+        assert most <= 3, (name, most)
+        fade = layer[-10][20]
+        assert fade[0] > 250 and 60 < fade[3] < 200, (name, fade)
+        assert count([row[:200] for row in layer[:60]], lambda r, g, b, a: a > 200) > 100, "the text is missing"
+    gap = lambda one, two: max(abs(a - b) for row, other in zip(one, two) for p, q in zip(row, other) for a, b in zip(p, q))
+    apart = gap(layers["browser"], layers[plain["backend"]])
+    assert apart <= 1, ("the workers draw different interfaces", apart)
+    after = client("render.capture", **shot, requestKey="plain-after-interface")
+    # Two plain pictures differ by up to 3 steps here, an interface left behind by far more.
+    assert gap(clean, decode(after["previews"][0])) <= 8, "a later plain picture changed"
+    print("interface", list(workers), "most between them", apart, "fade", fade, flush=True)
 
     # Exports leave the pass off unless asked.
     off = client("export.web", build=build, path="dist/plain", requestKey="export-plain")

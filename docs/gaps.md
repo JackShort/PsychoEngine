@@ -12,13 +12,12 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Suggested order
 
-1. [Interface in native captures](#interface-in-native-captures), because the native worker is the default now.
-2. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
-3. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
-5. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
-6. Characters: ER-92, then the smaller ones.
-7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+1. [ER-42 resolution floors](#er-42--resolution-floors-of-the-two-players), which decides the picture most desktop players see.
+2. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
+3. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
+4. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
+5. Characters: ER-92, then the smaller ones.
+6. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
 
@@ -149,40 +148,6 @@ What a solution needs, read from the code and not tried:
 
 ## Captures and films
 
-### Interface in native captures
-
-*Owner: Claude. Finished, being tested before the push.* *Medium.* `render.capture` uses the native preview worker by default, but only the browser worker draws the player's interface. A capture with `interface` therefore runs in the browser and says so in `backendFallback`. With `backend: "native"` it is refused.
-
-**Wanted.** `"composite"`, `"layer"` and the object form for stills and clips, equal to the browser worker at the same tick.
-
-**The behaviour to match.** `installInterface` in `tests/runtime/harness.mjs` builds the interface's input (phase, settings, cameras, viewport, captions) and steps it from tick 0. `openInterface` and `drawView` in `tools/preview.mjs` use it.
-
-**A way to build it**
-
-1. In `crates/render/src/ui.rs`, `interface_close`, `set_interface_apart`, `interface_layer` and `interface_pixels` are compiled for the browser only. Make them available natively, with a blocking `interface_pixels` like the other `_now` functions in `native.rs`.
-2. Port `interfaceHost` to Rust as a new module in `crates/desktop/src/preview_worker/`.
-3. In `session.rs`, let `handle_request` read `req["interface"]`, which the engine already sends. Load `interface.pui` after `pose`, replay from tick 0, and check that the digest hasn't changed.
-4. For a layer, write `interface-{view}.rgba` into the work folder: RGBA bytes with the colour multiplied by alpha. `preview.rs` already turns that into the PNG.
-5. Remove `interface_backend` and its test lines in `crates/engine/src/preview.rs`, and its sentence in [portable UI](portable-ui.md).
-
-**Traps**
-
-- `advance_to` moves up to four ticks at once, and `draw_view` calls it for later clip frames. The interface needs `interface_frame` and `interface_layer(game, 1, false)` on every tick, or transitions and captions come out wrong.
-- A loaded interface stays in a warm renderer and would show in the next plain capture. Close it at the start of every request.
-- For a layer, set `apart` right after loading, or the plain picture contains the interface.
-- Captions follow the `listen` rules in `harness.mjs`, including `minTicks`. A cue lasts `captionMs × 0.06` ticks. The desktop player uses real time there, so its timer can't be reused.
-- The browser reads `presentation` from the build's `manifest.json`. `preview/stage.rs` never mentions it, so check that quickly staged builds carry it.
-- `interface_pixels` takes only 8-bit formats, and a headless HDR output is 16-bit float.
-- After a level change the browser worker refuses a capture, while the native one follows with `sync_active_level`.
-
-**Check.** A small world with borders that show a hit's direction, a caption, a fade, a gauge inside the scene and a label tied to a place. Compare both workers at ticks before, during and after each of them, then with larger text, contrast, half scale, a clip, and a plain capture right after one with the interface. The plain picture must not change, and the layer laid over it must equal the composite. In the browser worker the largest difference was one brightness step. Don't use Dreadnaught during play for this: it draws nothing over the picture there, only in its menus (`phase: "paused"`).
-
-**Also open**
-
-- Compare the two workers without the interface: the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first.
-- A label tied to a place in the world showed in neither the player nor the capture of the test world. It may have been a mistake in that world.
-- Captures and films with the interface haven't run on Windows, nor on the injury route of Stillwater.
-
 ### ER-103 · Preserve camera clip distances in offline previews
 
 *Owner: Claude. Finished, being tested before the push.* *Optional. Reproduced in Meridian on `433d2efc`, code checked on `3739de85`.* The district overview shows sky in a native `render.sweep` while five closer views render. Set a named camera's eye to [503.4235, 536.9042, 410.451], target [154, 20, −79], vertical FOV 32°, `nearMeters: 0.07`, `farMeters: 1940`. Put a solid building at the target, 793 m away. Sweep the named view at tick 96, 1280 × 720, 10 warmup frames. Inspect the tile lens. Both clip distances are missing.
@@ -195,9 +160,14 @@ What a solution needs, read from the code and not tried:
 
 *Small to medium.*
 
-- With `backend: "browser"`, `render.capture` draws no streamed ground, grass or distant boxes, because the worker never asks for cell packages. A capture with the interface always takes that path today. The models in cells are there.
+- With `backend: "browser"`, `render.capture` draws no streamed ground, grass or distant boxes, because the worker never asks for cell packages. The models in cells are there.
 - The first native capture of a streamed view can miss distant ground, because the worker stops waiting after 16 frames (`preview_worker/session.rs`). The second one is complete.
 - **Check.** The same view from both workers, cold and warm, against the desktop player.
+
+### Checks left from native captures
+
+- **The two workers without the interface.** Compare the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first. *Check only.*
+- **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
 
 ### Cloth differs between live play and films
 
