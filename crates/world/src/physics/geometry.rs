@@ -664,7 +664,7 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
         (Primitive::Round(a), Primitive::Round(b)) => round_round(a, b),
         (Primitive::Round(a), Primitive::Poly(b)) => round_poly(a, b),
         (Primitive::Poly(a), Primitive::Round(b)) => round_poly(b, a).flipped(),
-        (Primitive::Poly(a), Primitive::Poly(b)) => polygons::separate(a, b, None),
+        (Primitive::Poly(a), Primitive::Poly(b)) => polygons::separate(a, b),
         (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
         (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
         (Primitive::Curved(_), _) | (_, Primitive::Curved(_)) => support::separate(a, b),
@@ -685,6 +685,12 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
         });
         return;
     }
+    if let (Primitive::Poly(a), Primitive::Poly(b)) = (a, b) {
+        polygons::manifold(a, b, margin, |c| {
+            out.add_feature(if flip { c.flipped() } else { c }, feature)
+        });
+        return;
+    }
     let c = separation(a, b);
     if c.gap > margin {
         return;
@@ -694,10 +700,6 @@ fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: b
             out.add_feature(if flip { candidate.flipped() } else { candidate }, feature);
         }
     };
-    if let (Primitive::Poly(a), Primitive::Poly(b)) = (a, b) {
-        polygons::separate(a, b, Some(&mut add));
-        return;
-    }
     add(c);
     // A capsule lying parallel to a face or another capsule needs a second
     // witness to resist torque. Point contacts at either end are sufficient.

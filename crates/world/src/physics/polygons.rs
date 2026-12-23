@@ -196,7 +196,8 @@ enum Feature {
     Edge(usize, usize),
 }
 
-pub(super) fn separate(a: Poly, b: Poly, mut emit: Option<&mut dyn FnMut(Contact)>) -> Contact {
+/// The axis of least overlap or widest gap, pointing from b to a.
+fn separating_axis(a: Poly, b: Poly) -> (V, f64, Feature) {
     let mut n = V::X;
     let mut gap = f64::NEG_INFINITY;
     let mut feature = Feature::FaceA;
@@ -223,10 +224,44 @@ pub(super) fn separate(a: Poly, b: Poly, mut emit: Option<&mut dyn FnMut(Contact
             test(ea.cross(eb), Feature::Edge(i, j));
         }
     }
-    if gap > CAST_EPS && emit.is_none() {
+    (n, gap, feature)
+}
+
+/// The deepest contact. Its point is unset when the shapes are apart.
+pub(super) fn separate(a: Poly, b: Poly) -> Contact {
+    let (n, gap, feature) = separating_axis(a, b);
+    if gap > CAST_EPS {
         // During conservative advancement only the separating plane matters.
         return Contact { p: V::ZERO, n, gap };
     }
+    witnesses(a, b, n, gap, feature, |_| {})
+}
+
+/// Report every contact no further apart than `margin`, or none when the
+/// shapes themselves are further apart.
+pub(super) fn manifold(a: Poly, b: Poly, margin: f64, mut add: impl FnMut(Contact)) {
+    let (n, gap, feature) = separating_axis(a, b);
+    if gap > CAST_EPS && gap > margin {
+        return;
+    }
+    // A clipped polygon has at most twelve corners.
+    let mut found = [Contact::default(); 13];
+    let mut count = 0;
+    let deepest = witnesses(a, b, n, gap, feature, |c| {
+        found[count] = c;
+        count += 1;
+    });
+    if gap <= CAST_EPS && deepest.gap > margin {
+        return;
+    }
+    for &c in &found[..count] {
+        if c.gap <= margin {
+            add(c);
+        }
+    }
+}
+
+fn witnesses(a: Poly, b: Poly, n: V, gap: f64, feature: Feature, mut push: impl FnMut(Contact)) -> Contact {
     if let Feature::Edge(i, j) = feature {
         let (u, v) = a.edge(i, -n);
         let (r, s) = b.edge(j, n);
@@ -236,9 +271,7 @@ pub(super) fn separate(a: Poly, b: Poly, mut emit: Option<&mut dyn FnMut(Contact
             n,
             gap,
         };
-        if let Some(push) = emit {
-            push(c);
-        }
+        push(c);
         return c;
     }
     let (reference, side, incident) = match feature {
@@ -262,16 +295,12 @@ pub(super) fn separate(a: Poly, b: Poly, mut emit: Option<&mut dyn FnMut(Contact
         if distance < deepest.gap {
             deepest = c;
         }
-        if let Some(push) = &mut emit {
-            push(c);
-        }
+        push(c);
     }
     if clipped.count == 0 || deepest.gap > gap + CAST_EPS {
         // Near-parallel edge degeneracy. Retain the SAT witness as a fallback.
         deepest.gap = gap;
-        if let Some(push) = emit {
-            push(deepest);
-        }
+        push(deepest);
     }
     deepest
 }
