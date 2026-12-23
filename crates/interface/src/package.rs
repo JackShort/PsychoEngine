@@ -195,9 +195,10 @@ pub mod compiler {
             pixels,
         })
     }
-    fn exceeded(limit: usize, native: bool) -> String {
+    fn exceeded(limit: usize, native: bool, code: usize) -> String {
         let hint = if native { "" } else { ", or set game.budgets.target to \"native\" for a desktop game" };
-        format!("UI package exceeds {} MiB. Use smaller or fewer images{hint}", limit >> 20)
+        let code = code as f32 / (1 << 20) as f32;
+        format!("UI package exceeds {} MiB, with {code:.1} MiB of compiled code. Use smaller or fewer images{hint}", limit >> 20)
     }
     pub fn build(
         value: &Value,
@@ -219,6 +220,7 @@ pub mod compiler {
             (MAX_PACKAGE_BYTES, draw::MAX_EDGE)
         };
         let (config, sheet, code) = compile(value)?;
+        let size = code.len();
         let mut fonts = vec!["system".to_string()];
         let primary = match config.fonts.get("system").map(String::as_str) {
             Some("builtin:mono") => epaint_default_fonts::HACK_REGULAR.to_vec(),
@@ -247,7 +249,7 @@ pub mod compiler {
             }
             pixels += item.pixels.len();
             if pixels > limit {
-                return Err(exceeded(limit, native));
+                return Err(exceeded(limit, native, size));
             }
             images.push((name.clone(), item.size));
             blobs.push(item.pixels);
@@ -269,7 +271,7 @@ pub mod compiler {
             out.extend_from_slice(&data);
         }
         if out.len() > limit {
-            return Err(exceeded(limit, native));
+            return Err(exceeded(limit, native, size));
         }
         Ok(out)
     }

@@ -1,23 +1,20 @@
 //! A build-only transform. Lower JSX elements to Psychoscript calls. It never
 //! evaluates the file and the shipped program contains no source parser.
 use crate::Result;
+use std::cell::Cell;
 use world::Program;
 pub const TYPES: &str=include_str!("ui.d.ts");
 pub(crate) const FILE: &str = "ui/game.jsx";
-/// Longest accepted source, in bytes of UTF-8.
-const LIMIT: usize = 48 * 1024;
+/// Elements nested in one another. Each level is a nested call of the parser,
+/// so this keeps a runaway file from overflowing the stack. The size of a file
+/// and the number of its elements have no limit of their own. The compiled
+/// code counts towards the size of the package.
+const DEPTH: usize = 32;
 pub fn transform(src: &str) -> Result<Program> {
-    if src.len() > LIMIT {
-        return Err(format!(
-            "{FILE} has {} bytes of UTF-8, {} more than the limit of {LIMIT} (48 KiB). Move fixed data such as item lists and texts to `initial` in ui/config.json and read it from the UI state",
-            src.len(),
-            src.len() - LIMIT
-        ));
-    }
     let mut p = Parser {
         s: src.as_bytes(),
         i: 0,
-        count: 0,
+        line: Cell::new((0, 1, 0)),
         out: Program::default(),
     };
     p.out.open(FILE, src);
@@ -27,7 +24,9 @@ pub fn transform(src: &str) -> Result<Program> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
-    count: usize,
+    /// A place already found, its line and where that line starts. The next
+    /// search goes on from there, so a long file is read once.
+    line: Cell<(usize, usize, usize)>,
     out: Program,
 }
 fn quote(s: &str) -> String {
@@ -64,12 +63,16 @@ impl Parser<'_> {
         self.out.copy(&text, start)
     }
     fn location(&self) -> String {
-        let before = &self.s[..self.i];
-        format!(
-            "{FILE}:{}:{}",
-            before.iter().filter(|&&c| c == b'\n').count() + 1,
-            before.iter().rev().take_while(|&&c| c != b'\n').count() + 1
-        )
+        let (mut at, mut line, mut start) = self.line.get();
+        if at > self.i {
+            (at, line, start) = (0, 1, 0);
+        }
+        for (i, _) in self.s[at..self.i].iter().enumerate().filter(|&(_, &c)| c == b'\n') {
+            line += 1;
+            start = at + i + 1;
+        }
+        self.line.set((self.i, line, start));
+        format!("{FILE}:{line}:{}", self.i - start + 1)
     }
     fn err<T>(&self, msg: &str) -> Result<T> {
         Err(format!("{} {msg}", self.location()))
@@ -177,10 +180,9 @@ impl Parser<'_> {
         Ok(())
     }
     fn element(&mut self, depth: usize) -> Result<()> {
-        if depth > 32 || self.count >= 1024 {
-            return self.err("too many JSX elements or levels");
+        if depth > DEPTH {
+            return self.err("JSX elements are nested more than 32 levels deep");
         }
-        self.count += 1;
         let span = self.location();
         if !self.take("<") {
             return self.err("expected <");
@@ -322,21 +324,25 @@ impl Parser<'_> {
     }
 }
 #[test]
-fn source_limit_counts_utf8_bytes() {
-    // Two bytes each, so the text has far fewer characters than the limit.
-    let source = |bytes: usize| {
-        let (head, tail) = ("// ", "\nreturn <screen>\n<a></screen>");
-        let fill = bytes - head.len() - tail.len();
-        format!("{head}{}{}{tail}", "é".repeat(fill / 2), "x".repeat(fill % 2))
-    };
-    // At the limit the file is read, and its errors name the right line.
-    let full = source(LIMIT);
-    assert_eq!(full.len(), LIMIT);
-    let error = transform(&full).unwrap_err();
-    assert!(error.starts_with("ui/game.jsx:3:"), "{error}");
-    let error = transform(&source(LIMIT + 1)).unwrap_err();
-    assert!(error.starts_with("ui/game.jsx has 49153 bytes of UTF-8, 1 more than the limit of 49152"), "{error}");
-    assert!(error.contains("`initial` in ui/config.json"), "{error}");
+fn long_sources_have_no_size_limit() {
+    // More text and more elements than any interface so far.
+    let row = "    <text className=\"price\">{u.game.coins + \" é\"}</text>\n";
+    let rows = 1024 * 1024 / row.len();
+    let source = format!("function view(u) {{ return <screen>\n{}</screen> }}\n", row.repeat(rows));
+    assert!(source.len() > 1000 * 1024 && rows > 10_000);
+    let out = transform(&source).unwrap();
+    assert_eq!(out.matches("__jsx(\"text\",").count(), rows);
+    // Elements name their own line, and so does an error on the last one.
+    assert!(out.contains("\"ui/game.jsx:2:5\"") && out.contains(&format!("\"ui/game.jsx:{}:5\"", rows + 1)));
+    let error = transform(&format!("{source}\nreturn <screen>\n<a></screen>")).unwrap_err();
+    assert!(error.starts_with(&format!("ui/game.jsx:{}:", rows + 5)), "{error}");
+}
+#[test]
+fn deep_nesting_is_refused() {
+    let nest = |n: usize| transform(&format!("return {}{}", "<a>".repeat(n), "</a>".repeat(n)));
+    assert!(nest(DEPTH).is_ok());
+    let error = nest(100_000).unwrap_err();
+    assert!(error.contains("nested more than 32 levels deep"), "{error}");
 }
 #[test]
 fn jsx_nesting() {
