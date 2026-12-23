@@ -1140,7 +1140,6 @@ impl Mixer {
             "offsetSamples":offset,"clockSample":(t*48000.).round(),"eventSample":tick*800+offset,"pan":pan,
             "file":if clip.is_some(){def["file"].clone()}else{Value::Null}}));
     }
-    /// Route one batch of simulation events to cues at their own ticks.
     /// The game went to `tick` by a load, a seek or a new run, and `events`
     /// is all that happened before. Nothing of it sounds again, and what the
     /// game does from here is new, even where it has been before. Continuous
@@ -1165,6 +1164,7 @@ impl Mixer {
             }
         })
     }
+    /// Route one batch of simulation events to cues at their own ticks.
     /// `acoustics` is what a probe beside the game measured with these
     /// events. A sound that starts here takes its row along, so a wall
     /// muffles it from its first sample.

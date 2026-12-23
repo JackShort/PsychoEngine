@@ -135,6 +135,8 @@ What a solution needs, read from the code and not tried:
 - **The two workers without the interface.** Compare the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first. *Check only.*
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
 - **A closed preview can leave its worker running on a Mac.** *Owner: Claude (Mac), in progress.* The engine sends `close` with `detach` and hangs up. If the client has left before the worker looks, macOS refuses to set the read timeout (`EINVAL`). `read_request_line` in `preview_worker/ipc.rs` then gives up without reading the request, and the worker stays until it has been idle for 180 s. What the client wrote can still be read, so that error shouldn't end the connection. Until then `a_detached_close_is_heard_after_its_client_has_left` and `clients_that_leave_at_once_do_not_block_the_next_one` fail on a Mac, every time. *Small.*
+- **A browser capture across a level change** stops with "Level changed. Use view.diagnose for a level transition" (`drawView` in `tools/preview.mjs`). The native worker renders the same range. *Owner: Claude (Mac), in progress.* *Small.*
+- **Tension of ambient beds** glides over 0.31 s in the native preview (`offline_tick` in `crates/desktop/src/audio/mixer.rs`), where films and the browser preview follow it tick by tick. Read in the code. *Owner: Claude (Mac), in progress.* *Small.*
 
 ### Cloth differs between live play and films
 
@@ -151,7 +153,6 @@ What a solution needs, read from the code and not tried:
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
 - **Detail level across a cut.** *Owner: Claude (Mac), in progress.* `part.high` in `crates/render/src/visual.rs` keeps a margin from the last picture, so a frame rendered by itself near the threshold could differ from the same frame in the whole film. Read in the code; four camera distances didn't show it. *Small.*
 - **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine. *Small.*
-- **Level change into an unnamed streamed cell.** *Owner: Claude (Mac), in progress.* A film across `to: "c20_0_0"` stops with "native / WebAssembly level mismatch". The check is in `tests/runtime/cinema-runtime.mjs`, and `named(level)` is the likely cause. *Small.*
 - **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
 
 ## Characters, navigation and physics
@@ -185,10 +186,8 @@ What a solution needs, read from the code and not tried:
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **One-shots after a seek or load.** *Owner: Claude (Mac), in progress.* Seek back to just before a sound, and it stays silent: both players count it as a repeat (`duplicates` in the audio report). To see it, play a clap at tick 130 and `seek` to 126. `seen` in `web/audio.mjs` and `crates/desktop/src/audio/mixer.rs` survives the restore. The opposite happens too: after a load, a clap from about 11 ticks before the save sounds again. That cause isn't traced. *Small, worth doing.*
-- **3D sound in a streamed world with 256 m cells.** *Owner: Claude (Mac), in progress.* `audio.render` with a `run` stops with "Invalid terrain sampling dimensions" after about 420 ticks of fast travel. Cells of 128 m work. The occlusion rays call `check` in `crates/world/src/physics/surface.rs`, which allows a terrain center up to 512 m from the origin. That is probably the limit it meets, but it isn't confirmed. *Small to medium.*
-- **Sound in the two preview workers.** *Owner: Claude (Mac), in progress.* The browser one doesn't measure occlusion (`tools/preview.mjs`), the native one does. The native one fades its room send in over the first 0.1 s, so a clap at tick 2 has about half the tail. *Small.*
 - **Frame shifts of a streamed world.** Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
+- **Occlusion after a load to a later tick.** The probe keeps following continuous sounds of the timeline the game has left, because `SoundProbe::measure` starts over only when the tick goes back. That costs rays, not correctness. Read in the code. *Small, low priority.*
 
 ## Startup and long frames
 
