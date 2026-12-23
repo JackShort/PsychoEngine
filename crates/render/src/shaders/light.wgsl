@@ -298,41 +298,51 @@ fn umbra(p:vec3f,n:vec3f,wide:bool,px:vec2f)->f32{
    }
    return lit;
 }
-fn grid_offset(coord:vec3i,dims:vec4u)->u32{
-   let c=vec3u(coord);
-   return c.x+dims.x*(c.z+c.y*dims.z);
+// The probe update reads the frame before's records, whose grids may have
+// stood elsewhere. Every other pass reads this frame's.
+var<private> grid_before:bool=false;
+// Where a level's cells lie and are stored, for lookups in `field`.
+struct GridView{dims:vec4u,origin:vec3f,spacing:vec3f,shift:vec3u,first:u32,ready:bool}
+fn grid_view(level:u32)->GridView{
+   let shift=f.grid_shift[level].xyz;
+   var v=GridView(grid_dims(level),grid_origin(level).xyz,grid_spacing(level),shift&vec3u(0xffffu),grid_first(level),true);
+   if grid_before{
+      v.origin=f.grid_old[level].xyz;v.shift=shift>>vec3u(16u);v.ready=f.grid_old[level].w>0.;
+   }
+   return v;
 }
-fn grid_coord(index:u32,dims:vec4u)->vec3f{
-   return vec3f(vec3u(index%dims.x,index/(dims.x*dims.z),(index/dims.x)%dims.z));
-}
-fn grid_spacing(level:u32)->vec3f{
-   let d=select(f.grid0.w,f.grid1.w,level>0u);
-   return vec3f(d,f.grid_params[level],d);
-}
+fn grid_at(v:GridView,slot:vec3u)->u32{return v.first+slot.x+v.dims.x*(slot.z+slot.y*v.dims.z);}
 fn grid_dir(p:Probe,n:vec3f)->vec3f{
    let r0=unpack2x16float(p.sh0.x);let r1=unpack2x16float(p.sh0.y);
    let x0=unpack2x16float(p.sh0.z);let x1=unpack2x16float(p.sh0.w);
    let y0=unpack2x16float(p.sh1.x);let y1=unpack2x16float(p.sh1.y);
    return max(vec3f(0.),vec3f(r0,r1.x)+n.x*vec3f(x0,x1.x)+n.y*vec3f(y0,y1.x)+n.z*vec3f(r1.y,x1.y,y1.y));
 }
+// How much of the light at a probe counts `dst` away along `v`. A probe keeps
+// the mean distance to what surrounds it along each half axis, and the mean
+// square. Each axis is tested alone, as a wall across it: a point is hidden
+// once it lies past the wall. A blend of the axes would let a probe just
+// under a floor see through it at a slant, along the open room it stands in.
 fn probe_visibility(probe:Probe,v:vec3f,dst:f32)->f32{
-    let axis=v*v;
     let p_xy=unpack2x16float(probe.sh1.z);
     let pm=unpack2x16float(probe.sh1.w);
     let m_yz=unpack2x16float(probe.vis.x);
-    let plus=vec3f(p_xy,pm.x);
-    let minus=vec3f(pm.y,m_yz);
-    let mu=dot(axis,select(minus,plus,v>=vec3f(0.)));
-    // On the near side of the visibility mean the upper bound is one,
-    // independent of the second moment. Open cells are the common case.
-    let offset=dst-mu-.046;
-    if offset<=0.{return 1.;}
+    let ahead=v>=vec3f(0.);
+    let mean=select(vec3f(pm.y,m_yz),vec3f(p_xy,pm.x),ahead);
+    // Rays spread around an axis, so the mean to a flat wall is 7/6 of its
+    // distance. In front of every wall the bound is one, whatever the second
+    // moment. Open cells are the common case.
+    let past=max(vec3f(0.),abs(v)*dst-mean*.857-.046);
+    if all(past<=vec3f(0.)){return 1.;}
     let p2_xy=unpack2x16float(probe.vis.y);
     let pm2=unpack2x16float(probe.vis.z);
     let m2_yz=unpack2x16float(probe.vis.w);
-    let second=dot(axis,select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),v>=vec3f(0.)));
-    let variance=abs(second-mu*mu)+.012;
-    let weight=variance/(variance+offset*offset);
+    let second=select(vec3f(pm2.y,m2_yz),vec3f(p2_xy,pm2.x),ahead);
+    // The spread alone gives a flat wall a variance of .029 of the mean's
+    // square. The rest means the wall ends or steps, which softens the test.
+    let variance=max(vec3f(0.),second-1.02*mean*mean)+.012;
+    let bound=variance/(variance+past*past);
+    let weight=min(bound.x,min(bound.y,bound.z));
     return weight*weight*weight;
 }
 fn observed(probe:Probe,delta:vec3f)->f32{
@@ -346,7 +356,8 @@ fn tap_weight(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->f32{
     let dd=dot(d,d);
     let inv=inverseSqrt(max(1e-8,dd));
     let direction=d*inv;
-    let facing=sq(max(.0,.5-.5*dot(direction,n)))+.032;
+    // A probe behind the surface counts only where none is in front.
+    let facing=sq(max(.0,.5-.5*dot(direction,n)))+.0005;
     // In the epsilon region dst stays below the minimum visibility bias.
     let visibility=max(.00032,probe_visibility(probe,direction,dd*inv));
     return spatial*valid*facing*visibility;
@@ -355,27 +366,30 @@ fn irradiance_tap(biased:vec3f,n:vec3f,probe:Probe,spatial:f32)->vec4f{
     let weight=tap_weight(biased,n,probe,spatial);
     return vec4f(grid_dir(probe,n)*weight,weight);
 }
+// The eight probes around a point: slots of the lower and the upper corner,
+// and the place between them.
+struct GridCorners{lo:vec3u,hi:vec3u,w:vec3f}
+fn grid_corners(p:vec3f,v:GridView)->GridCorners{
+   let u=(p-v.origin)/v.spacing;
+   let b=clamp(u,vec3f(0.),vec3f(v.dims.xyz)-1.001);
+   let low=vec3u(floor(b));
+   return GridCorners(grid_wrap(low,v.shift,v.dims),grid_wrap(low+1u,v.shift,v.dims),fract(b));
+}
 fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
-   let dims=select(f.dims0,f.dims1,level==1u);
-   let origin=select(f.grid0,f.grid1,level==1u);
-   let spacing=grid_spacing(level);
-   let bias=n*min(.179,.118*spacing.x);
-   let u=(p+bias-origin.xyz)/spacing;
-   let limit=vec3f(dims.xyz)-1.;
-   let b=clamp(u,vec3f(0.),limit-.001);
-   let low=vec3i(floor(b));let w=fract(b);
-   let base=grid_offset(low,dims)+select(0u,f.dims0.w,level==1u);
-   let row=dims.x*dims.z;
+   let v=grid_view(level);
+   if !v.ready{return vec4f(0.);}
+   let biased=p+n*min(.179,.118*v.spacing.x);
+   let c=grid_corners(biased,v);
    var total=vec4f(0.);
    // Each X pair shares row and plane weights. Read each probe at its
    // tap so both records need not stay live at the same time.
    for(var j=0u;j<4u;j++){
       let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-      let id=base+select(0u,row,k.x)+select(0u,dims.x,k.y);
-      let t=select(1.-w.yz,w.yz,k);
+      let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
+      let t=select(1.-c.w.yz,c.w.yz,k);
       let spatial=t.x*t.y;
-      total+=irradiance_tap(p+bias,n,field[id],spatial*(1.-w.x));
-      total+=irradiance_tap(p+bias,n,field[id+1u],spatial*w.x);
+      total+=irradiance_tap(biased,n,field[grid_at(v,vec3u(c.lo.x,slot))],spatial*(1.-c.w.x));
+      total+=irradiance_tap(biased,n,field[grid_at(v,vec3u(c.hi.x,slot))],spatial*c.w.x);
    }
    return vec4f(total.xyz/max(.0001,total.w),total.w);
 }
@@ -385,59 +399,61 @@ fn grid_gather(p:vec3f,n:vec3f,level:u32)->vec4f{
 // radiance, irradiance over pi.
 struct LightPair{n:vec3f,r:vec3f,weight:f32}
 fn grid_gather_pair(p:vec3f,n:vec3f,r:vec3f,level:u32)->LightPair{
-   let dims=select(f.dims0,f.dims1,level==1u);
-   let origin=select(f.grid0,f.grid1,level==1u);
-   let spacing=grid_spacing(level);
-   let bias=n*min(.179,.118*spacing.x);
-   let u=(p+bias-origin.xyz)/spacing;
-   let limit=vec3f(dims.xyz)-1.;
-   let b=clamp(u,vec3f(0.),limit-.001);
-   let low=vec3i(floor(b));let w=fract(b);
-   let base=grid_offset(low,dims)+select(0u,f.dims0.w,level==1u);
-   let row=dims.x*dims.z;
+   let v=grid_view(level);
+   if !v.ready{return LightPair(vec3f(0.),vec3f(0.),0.);}
+   let biased=p+n*min(.179,.118*v.spacing.x);
+   let c=grid_corners(biased,v);
    var along_n=vec4f(0.);
    var along_r=vec3f(0.);
    for(var j=0u;j<4u;j++){
       let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-      let id=base+select(0u,row,k.x)+select(0u,dims.x,k.y);
-      let t=select(1.-w.yz,w.yz,k);
+      let slot=vec2u(select(c.lo.y,c.hi.y,k.x),select(c.lo.z,c.hi.z,k.y));
+      let t=select(1.-c.w.yz,c.w.yz,k);
       let spatial=t.x*t.y;
-      let a=field[id];
-      let wa=tap_weight(p+bias,n,a,spatial*(1.-w.x));
+      let a=field[grid_at(v,vec3u(c.lo.x,slot))];
+      let wa=tap_weight(biased,n,a,spatial*(1.-c.w.x));
       along_n+=vec4f(grid_dir(a,n)*wa,wa);
       along_r+=grid_dir(a,r)*wa;
-      let c=field[id+1u];
-      let wc=tap_weight(p+bias,n,c,spatial*w.x);
-      along_n+=vec4f(grid_dir(c,n)*wc,wc);
-      along_r+=grid_dir(c,r)*wc;
+      let b=field[grid_at(v,vec3u(c.hi.x,slot))];
+      let wb=tap_weight(biased,n,b,spatial*c.w.x);
+      along_n+=vec4f(grid_dir(b,n)*wb,wb);
+      along_r+=grid_dir(b,r)*wb;
    }
    let inv=1./max(.0001,along_n.w);
    return LightPair(along_n.xyz*inv,along_r*inv,along_n.w);
 }
+// Fine, coarse and wide probes in turn, each as far as it reaches, then the
+// directional sky. Most points read one level. A point whose fine probes are
+// all buried or hidden takes the next level, which keeps its confidence.
 fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
-    if f.settings.w==3u{return LightPair(vec3f(0.),vec3f(0.),0.);}
-    let s=(p-f.grid1.xyz)/grid_spacing(1u);
-    let margin=min(s,vec3f(f.dims1.xyz)-1.-s);
-    let blend=sat(min(margin.x,min(margin.z,margin.y+.95)));
-    let fine=blend>.001;
-    let detail=grid_gather_pair(p,n,r,select(0u,1u,fine));
-    if !fine||(blend>.999&&detail.weight>=.001){return detail;}
-    let coarse=grid_gather_pair(p,n,r,0u);
-    let t=blend*sat(detail.weight*1000.);
-    return LightPair(mix(coarse.n,detail.n,t),mix(coarse.r,detail.r,t),detail.weight);
+    var sum=LightPair(vec3f(0.),vec3f(0.),0.);
+    if f.settings.w==3u{return sum;}
+    var rest=1.;
+    for(var i=0u;i<3u&&rest>.001;i++){
+        let level=select(1u-i,2u,i==2u);
+        let share=grid_weight(p,level);
+        if share<=.001{continue;}
+        let g=grid_gather_pair(p,n,r,level);
+        let t=rest*share*select(1.,sat(g.weight*1000.),level==1u);
+        sum.n+=g.n*t;sum.r+=g.r*t;sum.weight=max(sum.weight,g.weight);
+        rest-=t;
+    }
+    if rest>.001{sum.n+=environment_diffuse(n)*rest;sum.r+=environment_diffuse(r)*rest;}
+    return sum;
 }
 fn indirect(p:vec3f,n:vec3f)->vec3f{
     if f.settings.w==3u{return vec3f(0.);}
-    let s=(p-f.grid1.xyz)/grid_spacing(1u);
-    let margin=min(s,vec3f(f.dims1.xyz)-1.-s);
-    let blend=sat(min(margin.x,min(margin.z,margin.y+.95)));
-    // Keep a single coherent eight-neighbour loop on either side of
-    // the border. Only the transition and invalid fine cells read both.
-    let fine=blend>.001;
-    let detail=grid_gather(p,n,select(0u,1u,fine));
-    // The fast path must agree with the blend at the confidence
-    // threshold. At .0001 the fine field still has only 10% weight.
-    if !fine||(blend>.999&&detail.w>=.001){return detail.xyz;}
-    let coarse=grid_gather(p,n,0u).xyz;
-    return mix(coarse,detail.xyz,blend*sat(detail.w*1000.));
+    var sum=vec3f(0.);
+    var rest=1.;
+    for(var i=0u;i<3u&&rest>.001;i++){
+        let level=select(1u-i,2u,i==2u);
+        let share=grid_weight(p,level);
+        if share<=.001{continue;}
+        let g=grid_gather(p,n,level);
+        let t=rest*share*select(1.,sat(g.w*1000.),level==1u);
+        sum+=g.xyz*t;
+        rest-=t;
+    }
+    if rest>.001{sum+=environment_diffuse(n)*rest;}
+    return sum;
 }

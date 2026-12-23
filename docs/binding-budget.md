@@ -70,7 +70,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 0, 1, 2 of group 1 (forward) | `scene_color`, `scene_depth`, `scene_filter` | texture, depth texture, sampler | The opaque scene that glass refracts | the internal target | transparent only |
 | 0, 1 of group 1 (image) | `indirect_gbuf`, `ssgi_map` | `rgba16uint` texture, 2D texture | 64-bit packed forward indirect metadata MRT (separated env specular, DDGI diffuse, weights) and filtered half-res SSGI | internal × 8 B, half-res × 8 B | `compose_lit` only (`ssgi_half` reads `indirect_gbuf` at `@52`) |
 | 3 | `oe_shadow_compare` | comparison sampler | Sun cascade filter. The same sampler object as 34 | | probes, live |
-| 6 | `field` | storage | Irradiance probes | 64 B a probe | probes (with 7, the next field), live |
+| 6 | `field` | storage | Irradiance probes | 64 B a probe | probes (with 7, the updated records), live |
 | 8 | `material_map` | 2D texture | Tiling noise for procedural materials, 256² RGBA8 with mips | 349,524 B | live |
 | 9 | `tile_sampler` | sampler | Repeating trilinear filter. The same sampler object as 23 | | coverage, live |
 | 10, 11 | `materials_rgb`, `materials_orm` | 2D arrays | Material colour and response layers (materials.rs) | per project | coverage (10), live |
@@ -119,7 +119,7 @@ Every change keeps each value the shaders read. The fixtures read the same value
 
 ## Headroom left
 
-- **Probe updates use all 8 storage buffers with ray queries.** A new storage buffer there needs another one to go first. The terrain heights (9) and the dirty cells (10) are both 32-bit arrays that only this pass reads, so one buffer could hold both. That needs a change to lighting.rs, the GI session's code.
+- **Probe updates use all 8 storage buffers with ray queries.** A new storage buffer there needs another one to go first. The terrain heights (9) and the list of probes to update (10) are both 32-bit arrays that only this pass reads, so one buffer could hold both.
 - **The light profiles could leave the texture budget.** They are read by texel loads, so a storage buffer of packed RGBA8 texels with a 256-entry sRGB table would give the same values, provided the table matches the GPU's own sRGB decode. That would free a texture in every lit pass. It would also take a storage buffer from probe updates, which have none to spare.
 - **Two sampler pairs are one object each.** Bindings 3 and 34 both hold the comparison filter, and 9 and 23 both hold the repeating filter. One binding each would free two sampler slots. With 6 of 16 in use at most, samplers are not short.
 - **Merging sun cascades further needs one size.** The distant array could take the near and far layers only if a film rendered its distant cascades at the film's size. That would change film output.

@@ -29,45 +29,47 @@ fn z_at(uv: vec2f) -> f32 {
     return textureLoad(depth_map, p, 0);
 }
 
+// Kept in step with `ssr_probe_gather` in the renderer's screen.wgsl.
 fn ssr_probe_gather(p: vec3f, r: vec3f, level: u32) -> vec4f {
-    let dims = select(f.dims0, f.dims1, level == 1u);
-    let origin = select(f.grid0, f.grid1, level == 1u);
-    let d = select(f.grid0.w, f.grid1.w, level == 1u);
-    let spacing = vec3f(d, f.grid_params[level], d);
-    let u = (p + r * min(0.25, 0.2 * d) - origin.xyz) / spacing;
-    let limit = vec3f(dims.xyz) - 1.0;
-    if (any(u < vec3f(-0.5)) || any(u > limit + vec3f(0.5))) { return vec4f(0.0); }
-    let b = clamp(u, vec3f(0.0), limit - 0.001);
-    let low = vec3u(floor(b));
+    let share = grid_weight(p, level);
+    if (share <= 0.001) { return vec4f(0.0); }
+    let dims = grid_dims(level);
+    let origin = grid_origin(level);
+    let shift = f.grid_shift[level].xyz & vec3u(0xffffu);
+    let u = (p + r * min(0.25, 0.2 * origin.w) - origin.xyz) / grid_spacing(level);
+    let b = clamp(u, vec3f(0.0), vec3f(dims.xyz) - 1.001);
     let w = fract(b);
-    let base = low.x + dims.x * (low.z + low.y * dims.z) + select(0u, f.dims0.w, level == 1u);
-    let row = dims.x * dims.z;
+    let lo = grid_wrap(vec3u(floor(b)), shift, dims);
+    let hi = grid_wrap(vec3u(floor(b)) + 1u, shift, dims);
     var acc = vec4f(0.0);
     for (var j = 0u; j < 4u; j++) {
         let k = (vec2u(j) & vec2u(1u, 2u)) != vec2u(0u);
-        let id = base + select(0u, row, k.x) + select(0u, dims.x, k.y);
+        let row = grid_first(level) + dims.x * (select(lo.z, hi.z, k.y) + select(lo.y, hi.y, k.x) * dims.z);
         let t = select(1.0 - w.yz, w.yz, k);
         let sp = t.x * t.y;
-        let pa = field[id];
+        let pa = field[row + lo.x];
         if ((pa.pos.w & 1u) != 0u) {
             acc += vec4f(grid_dir(pa, r) * sp * (1.0 - w.x), sp * (1.0 - w.x));
         }
-        let pb = field[id + 1u];
+        let pb = field[row + hi.x];
         if ((pb.pos.w & 1u) != 0u) {
             acc += vec4f(grid_dir(pb, r) * sp * w.x, sp * w.x);
         }
     }
     if (acc.w < 0.001) { return vec4f(0.0); }
-    return vec4f(acc.xyz / acc.w, sat(acc.w * 2.0));
+    return vec4f(acc.xyz / acc.w, share * sat(acc.w * 2.0));
 }
 
 fn ssr_fallback(p: vec3f, r: vec3f, sky: vec3f) -> vec3f {
     if (f.settings.w == 3u) { return sky; }
-    var probe = ssr_probe_gather(p, r, 1u);
-    if (probe.w < 0.5) {
-        let coarse = ssr_probe_gather(p, r, 0u);
-        probe = mix(coarse, probe, probe.w);
+    // Fine, coarse and wide probes in turn.
+    var probe = vec4f(0.0);
+    for (var i = 0u; i < 3u && probe.w < 0.999; i++) {
+        let next = ssr_probe_gather(p, r, select(1u - i, 2u, i == 2u));
+        let t = (1.0 - probe.w) * next.w;
+        probe = vec4f(probe.rgb + next.rgb * t, probe.w + t);
     }
+    probe = vec4f(probe.rgb / max(probe.w, 0.001), probe.w);
     if (probe.w <= 0.001) { return sky; }
     let sky_vis = sat(0.18 + r.y * 0.85);
     let combined = mix(probe.rgb, sky, sky_vis * 0.55);

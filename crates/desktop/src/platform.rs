@@ -1695,7 +1695,7 @@ impl Platform {
             "geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
             "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
             "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-            "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"gpu":gpu,"output":report["output"]})
+            "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"]})
     }
     pub fn inspect(&mut self) -> Value {
         // Whoever asks wants the picture on screen, not that of up to 31 frames ago.

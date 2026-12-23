@@ -63,38 +63,40 @@ fn ssr_probe_dir(p:SSRProbe,n:vec3f)->vec3f{
 // Evaluate the 64-byte FP16 GI probe field as an indoor/local reflection fallback
 // whenever a screen-space reflection ray misses or exits the viewport.
 fn ssr_probe_gather(p:vec3f,r:vec3f,level:u32)->vec4f{
-    let dims=select(f.dims0,f.dims1,level==1u);
-    let origin=select(f.grid0,f.grid1,level==1u);
-    let d=select(f.grid0.w,f.grid1.w,level==1u);
-    let spacing=vec3f(d,f.grid_params[level],d);
-    let u=(p+r*min(.25,.2*d)-origin.xyz)/spacing;
-    let limit=vec3f(dims.xyz)-1.;
-    if any(u<vec3f(-.5))||any(u>limit+vec3f(.5)){return vec4f(0.);}
-    let b=clamp(u,vec3f(0.),limit-.001);
-    let low=vec3u(floor(b));let w=fract(b);
-    let base=low.x+dims.x*(low.z+low.y*dims.z)+select(0u,f.dims0.w,level==1u);
-    let row=dims.x*dims.z;
+    let share=grid_weight(p,level);
+    if share<=.001{return vec4f(0.);}
+    let dims=grid_dims(level);
+    let origin=grid_origin(level);
+    let shift=f.grid_shift[level].xyz&vec3u(0xffffu);
+    let u=(p+r*min(.25,.2*origin.w)-origin.xyz)/grid_spacing(level);
+    let b=clamp(u,vec3f(0.),vec3f(dims.xyz)-1.001);
+    let w=fract(b);
+    let lo=grid_wrap(vec3u(floor(b)),shift,dims);
+    let hi=grid_wrap(vec3u(floor(b))+1u,shift,dims);
     var acc=vec4f(0.);
     for(var j=0u;j<4u;j++){
         let k=(vec2u(j)&vec2u(1u,2u))!=vec2u(0u);
-        let id=base+select(0u,row,k.x)+select(0u,dims.x,k.y);
+        let row=grid_first(level)+dims.x*(select(lo.z,hi.z,k.y)+select(lo.y,hi.y,k.x)*dims.z);
         let t=select(1.-w.yz,w.yz,k);
         let sp=t.x*t.y;
-        let pa=gi_probes[id];
+        let pa=gi_probes[row+lo.x];
         if (pa.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pa,r)*sp*(1.-w.x),sp*(1.-w.x));}
-        let pb=gi_probes[id+1u];
+        let pb=gi_probes[row+hi.x];
         if (pb.pos.w&1u)!=0u{acc+=vec4f(ssr_probe_dir(pb,r)*sp*w.x,sp*w.x);}
     }
     if acc.w<.001{return vec4f(0.);}
-    return vec4f(acc.xyz/acc.w,sat(acc.w*2.));
+    return vec4f(acc.xyz/acc.w,share*sat(acc.w*2.));
 }
 fn ssr_fallback(p:vec3f,r:vec3f,sky:vec3f)->vec3f{
     if f.settings.w==3u{return sky;}
-    var probe=ssr_probe_gather(p,r,1u);
-    if probe.w<.5{
-        let coarse=ssr_probe_gather(p,r,0u);
-        probe=mix(coarse,probe,probe.w);
+    // Fine, coarse and wide probes in turn, as in `indirect`.
+    var probe=vec4f(0.);
+    for(var i=0u;i<3u&&probe.w<.999;i++){
+        let next=ssr_probe_gather(p,r,select(1u-i,2u,i==2u));
+        let t=(1.-probe.w)*next.w;
+        probe=vec4f(probe.rgb+next.rgb*t,probe.w+t);
     }
+    probe=vec4f(probe.rgb/max(probe.w,.001),probe.w);
     if probe.w<=.001{return sky;}
     let sky_vis=sat(.18+r.y*.85);
     let combined=mix(probe.rgb,sky,sky_vis*.55);

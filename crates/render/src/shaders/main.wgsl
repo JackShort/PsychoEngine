@@ -1954,37 +1954,10 @@ fn shade_lit_surface(s:LitInput,model_slot:bool,living:bool,deep:bool)->Pixel{
            bounce=s.baked_indirect/max(base*(1.-metal*.698),vec3f(.05));
            toward=bounce;
        }else if allow_light{
-           if f.settings.w!=3u{
-               // Beyond the probe volume use the directional sky instead of
-               // smearing the lighting at the last cell over distant objects.
-               let cell=(p-f.grid0.xyz)/grid_spacing(0u);
-               let edge=min(cell,vec3f(f.dims0.xyz)-1.-cell);
-               var outside=sat(-min(edge.x,min(edge.y,edge.z))*.66);
-               // Open country shows the grid's border and its steps, so there the
-               // field gives way to the sky around the focus instead.
-               if f.grid_params.z>0.{
-                   let middle=f.grid1.xz+.5*f.grid1.w*vec2f(f.dims1.xz);
-                   outside=max(outside,smoothstep(.4,1.,distance(p.xz,middle)/f.grid_params.z));
-               }
-               if outside>=1.{
-                   // Once fully outside both grids the clamped field has zero
-                   // weight. Avoid reading 8 neighboring probes per fragment.
-                   bounce=environment_diffuse(diffuse_n);
-                   toward=environment_diffuse(gather_n);
-               }else{
-                   let pair=indirect_pair(p,diffuse_n,gather_n);
-                   bounce=pair.n;
-                   toward=pair.r;
-                   if outside>.0{
-                       bounce=mix(bounce,environment_diffuse(diffuse_n),outside);
-                       toward=mix(toward,environment_diffuse(gather_n),outside);
-                   }
-               }
-           }else{
-               let pair=indirect_pair(p,diffuse_n,gather_n);
-               bounce=pair.n;
-               toward=pair.r;
-           }
+           // Beyond the probe grids this is the directional sky.
+           let pair=indirect_pair(p,diffuse_n,gather_n);
+           bounce=pair.n;
+           toward=pair.r;
        }
        let hair=living&&layer.family==4u;
        let ndl=dot(n,f.sun.xyz);

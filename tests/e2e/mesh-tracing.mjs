@@ -106,7 +106,7 @@ for(const compact of [false,true]){
       check.equal(report.scene.cookedTrees,2)
       check(report.scene.triangles>=48*8&&report.scene.bytes>0,'The pipe must be traced as triangles')
       const lum=k=>luminance(leak.points[k].traced)
-      check(kept.entry>1.5&&kept.middle>2&&kept.side>1.25,'A hollow pipe must not go dark inside its solid box proxy')
+      check(kept.entry>1.5&&lum('middle')>.015*lum('open')&&kept.side>1.25,'A hollow pipe must not go dark inside its solid box proxy')
       check(lum('middle')<lum('entry'),'Light inside the pipe must fade away from its open end')
       check(lum('middle')<.1*lum('open'),'The middle of the pipe must stay far darker than open ground')
       check(kept.open>.85&&kept.open<1.15&&kept.open2>.85&&kept.open2<1.15,'Open ground must keep its light')
@@ -123,11 +123,10 @@ for(const compact of [false,true]){
     row.sealed={luminance:shut,gpuMs:sealed.gpu}
     console.log(profile,'sealed luminance',round(shut))
     if(!compact){
-      // The box control is dark inside by construction: its probes there
-      // are buried. Traced probes there are live and must see no more.
+      // The box control says nothing here: its pipe is solid, so no probe
+      // inside it is valid.
       for(const [k,v] of Object.entries(shut)){
-        check(v.traced<1.25*v.boxes+.0005,'Light must not leak through the wall of a sealed pipe: '+k)
-        check(v.traced<.03*luminance(leak.points.open.traced),'A sealed pipe must stay dark: '+k)
+        check(v.traced<.015*luminance(leak.points.open.traced),'Light must not leak through the wall of a sealed pipe: '+k)
       }
       check(shut.middle.traced<.5*luminance(leak.points.middle.traced),'Sealing the pipe must darken its middle')
     }

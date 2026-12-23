@@ -304,8 +304,8 @@ pub(super) struct RttSlot {
     pub contact_filter: BindGroup,
     pub clouds: crate::clouds::CloudTargets,
     pub water: Image,
-    /// `compose[probe_idx][cloud_idx]` decouples DDGI probe ping-pong
-    /// (`self.frames % 2`) from per-slot cloud history ping-pong (`history_idx`).
+    /// `compose[frame][cloud_idx]`. The probe records no longer alternate with
+    /// the frame, only the cloud history of each slot does (`history_idx`).
     pub compose: [[BindGroup; 2]; 2],
     pub indirect_fallback: Option<Image>,
     pub ssgi_dummy: Image,
@@ -339,7 +339,7 @@ impl RttSlot {
     ) -> [[BindGroup; 2]; 2] {
         let u = &r.uniform;
         let sky_refl = r.dome.reflection_view(r.clouds.sky_coupled());
-        std::array::from_fn(|probe| {
+        std::array::from_fn(|_| {
             std::array::from_fn(|cloud| {
                 group(
                     d,
@@ -352,7 +352,7 @@ impl RttSlot {
                         sample(4, &p.sampler),
                         tex(7, &contact.view),
                         tex(8, &r.shadow.view),
-                        buf(26, &r.transport.buffers[probe]),
+                        buf(26, &r.transport.buffers[0]),
                         tex(22, sky_refl),
                         sample(23, &p.tile),
                         buf(28, &r.transport.lights),

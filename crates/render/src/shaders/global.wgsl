@@ -40,13 +40,13 @@ struct Frame {
     lens: vec4f,      // pixel focal length, current jitter in NDC, scale
     grid0: vec4f,     // cell origin + xz spacing
     grid1: vec4f,
-    old_grid1: vec4f,
+    grid2: vec4f,
     dims0: vec4u,     // dimensions, cell count
     dims1: vec4u,
-    grid_params: vec4f, // height spacing coarse, fine, reach of the coarse grid on a landscape or 0, output transfer
+    grid_params: vec4f, // height spacing coarse, fine, wide, output transfer
     counts: vec4u,    // clusters, bvh nodes, lights, frame
     settings: vec4u,  // compact, reset, debug view, GI mode
-    trace: vec4u,     // probes, rays, refresh modulus, invalidate
+    trace: vec4u,     // probes to update, rays, all probes, invalidate
     aux: vec4f,       // focus, camera flag, previous jitter
     mask: vec4u,      // optional isolated tag range and material class
     land: vec4f,      // diffuse terrain tint, legacy valley
@@ -70,7 +70,7 @@ struct Frame {
     display:array<vec4f,5>, // world::grading::Transform
     optics:vec4f, // realtime lens DoF parameters
     solar:vec4f, lunar:vec4f, direct:vec4f, aerial:vec4f,
-    domain:vec4f, // light tile xz origin, terrain heightmap xz origin
+    domain:vec4f, // light tile xz origin, near terrain samples' xz origin
     exposure_ctrl:vec4f, // auto-exposure key, min, max, speed
     prev_eye:vec4f, // previous frame eye position and volumetric reach
     motion_ctrl:vec4f, // shutter fraction, max blur px, aperture blades, least share of a new frame while history settles
@@ -106,6 +106,11 @@ struct Frame {
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
     bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then how much each moved, 4 bits a row
     bends:array<FoliageBend,16>, // 8 for this frame, then 8 for the last one
+    dims2:vec4u,                 // wide probe grid: dimensions, cell count
+    grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
+    grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
+    grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
+    terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;
@@ -121,6 +126,39 @@ fn reflection_exit(volume:ReflectionBox,p:vec3f,d:vec3f)->f32{
     return min(step.x,min(step.y,step.z));
 }
 fn sq(x:f32) -> f32 {return x*x;}
+// Probe grids. Level 0 is coarse, 1 fine and 2 wide, stored in that order.
+// Each follows the focus on all three axes, and a probe keeps its slot, the
+// remainder of its world cell, while the grid moves: see lighting/field.rs.
+fn grid_dims(level:u32)->vec4u{
+   if level==0u{return f.dims0;}
+   return select(f.dims2,f.dims1,level==1u);
+}
+fn grid_origin(level:u32)->vec4f{
+   if level==0u{return f.grid0;}
+   return select(f.grid2,f.grid1,level==1u);
+}
+fn grid_first(level:u32)->u32{
+   return select(0u,f.dims0.w,level>0u)+select(0u,f.dims1.w,level>1u);
+}
+fn grid_spacing(level:u32)->vec3f{
+   let d=max(grid_origin(level).w,.001);
+   return vec3f(d,max(f.grid_params[level],.001),d);
+}
+// Slot of a cell counted from the grid's origin.
+fn grid_wrap(cell:vec3u,shift:vec3u,dims:vec4u)->vec3u{
+   let c=cell+shift;
+   return select(c,c-dims.xyz,c>=dims.xyz);
+}
+// Share of a level's light at a place: one inside, zero before the outermost
+// cells, whose probes may be new.
+fn grid_weight(p:vec3f,level:u32)->f32{
+   let dims=grid_dims(level);
+   if dims.w==0u{return 0.;}
+   let half=.5*(vec3f(dims.xyz)-1.)-vec3f(1.,.75,1.);
+   let reach=f.grid_reach[level];
+   let m=(half-abs(p-reach.xyz)/grid_spacing(level))/(reach.w*vec3f(1.,.667,1.));
+   return sat(min(m.x,min(m.y,m.z)));
+}
 fn rgb(x:vec3f) -> vec3f { return x*x; }
 fn luma(c:vec3f) -> f32 {return dot(c,vec3f(.2126,.7152,.0722));}
 fn uv_for(clip:vec4f) -> vec2f {return clip.xy/max(clip.w,.000001)*vec2f(.5,-.5)+.5;}

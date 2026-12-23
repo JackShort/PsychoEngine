@@ -66,7 +66,7 @@ This is the continuous distance-dependent method known as CDLOD. Nested rings ar
 
 - **Motion.** The slide belongs to the camera, not the ground, so motion vectors hold only the camera’s movement and the temporal filter keeps its history.
 - **Shadows.** Every sun cascade and shadowed lamp selects its own patches. The sun’s come from the same rings as the view, so a coarse hill never lies in the shadow of its own finer shape. Cascades stay cached while their selection does not change. Lamps always see the finest cells.
-- **Bounce light.** Light probes span the ground around the camera’s target, give way to plain sky light over about 45 m, and read the ground within 64 m, with the painted layers’ mean colours. Near a hole the fine probes also reach into the room below it.
+- **Bounce light.** [Light probes](bounce-light.md) follow the camera’s target in height too, and give way to plain sky light at about 200 m, or 35 m above or below it. They read the ground within 320 m, with the painted layers’ mean colours. The fine probes reach into the room below a hole.
 - **Plants.** Cover grows in 16 m tiles in a ring around the camera, at most one new tile a frame.
 - **Far plane.** A camera on a landscape sees 1.5 times its side, up to 10 km, unless it sets `farMeters`.
 

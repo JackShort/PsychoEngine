@@ -123,6 +123,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |
 | [terrain.md](terrain.md) | Kilometres of ground drawn from a quadtree (`terrain.landscape`), painted layers, holes, and how collision, navigation and shadows read them. |
+| [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
 | [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, 256-light clusters, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |
 | [light-profiles.md](light-profiles.md) | Photometric IES (`.ies`) distributions and projected image gobos on spot lights. |

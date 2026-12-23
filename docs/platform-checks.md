@@ -151,6 +151,23 @@ Read from the code. On Windows the backend, block compression and ray queries ma
 * **Block compression.** BC7 where the device offers BC, which every desktop GPU does. Otherwise ASTC 4×4, then ETC2, then RGBA8. The tile cache and arrays take whichever was chosen. Tiles are 136 texels, a multiple of the 4-texel block. The BC7 cache is 42 × 42 slots, 5,712 texels on a side, inside the default 8,192 limit.
 * **Shadow atlases** use only WebGPU core formats, the same on every backend.
 
+## NVIDIA event 153 on the Windows PC
+
+On this PC a GPU test sometimes fails for no reason of its own: its picture reads back black, or a buffer is lost (`BufferAsyncError`). At the same second Windows logs event 153 of `nvlddmkm`, "Error occurred on GPUID: 100".
+
+* **Seen.** Seven errors on 2026-12-22, and each matched one failed GPU test of the `player` suite. The driver was 621.47 on an RTX 4090 Laptop GPU with Windows 11 build 26300. Four more that day were not matched to a test. Older entries go back to 22 December 2025, before this work.
+* **When.** Every time, a game player ran on Vulkan next to a `player` test suite. It also happened with builds of `main`. No player reported a lost device. Eleven suites without errors either ran alone or overlapped a Vulkan player only in part. Suites next to Direct3D 12 players had none, but those were fewer runs, so that is a hint and not proof.
+* **Not the cause.** No single test, no resize of a memory pool and no camera movement is needed. One failing test draws only 240 × 96 pixels.
+* **Not known.** Whether the driver or our use of Vulkan is at fault. Vulkan's validation layers are not installed on this PC, so nothing has checked that use. wgpu's own validation reports nothing.
+
+When a GPU test fails at random, compare its time with the log:
+
+```powershell
+Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='nvlddmkm'} -MaxEvents 10 | Format-List TimeCreated, Id, Message
+```
+
+If an entry has the same second, run the test again without a player beside it before looking for a bug. To find the cause, run a suite next to a Vulkan player with the Vulkan SDK's validation layers, or with another driver version.
+
 ## A game exported on a Mac
 
 About ten minutes on a Windows 10 or 11 PC. `tests/e2e/desktop_windows.py` does steps 1 to 8 by itself, except playing: [run it with `WINDOWS_GAME`](native-player.md#checking-parity) on the copied folder. On the Mac:

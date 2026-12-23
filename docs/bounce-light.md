@@ -1,0 +1,118 @@
+# Bounce light
+
+Light that has bounced at least once comes from a field of probes around the camera's focus. Each probe keeps the light arriving from every direction as first-order harmonics, and the mean distance to what surrounds it along six directions. A compute pass traces rays from the probes against the [scene's boxes and meshes](mesh-tracing.md#indirect-light). Surfaces, glossy reflections and air read the field.
+
+## The grids
+
+Three grids share one buffer. All of them follow the focus, the point the camera looks at, on all three axes.
+
+| | Fine | Coarse | Wide |
+| --- | --- | --- | --- |
+| Standard: probes | 24 × 12 × 24 | 24 × 12 × 24 | 24 × 12 × 24 |
+| Standard: spacing across, up | 1.22 m, 1.04 m | 4.91 m, 2.16 m | 20.2 m, 8 m |
+| Standard: size | 28 × 11 m | 113 × 24 m | 465 × 88 m |
+| Compact: probes | 16 × 8 × 16 | 18 × 10 × 18 | 18 × 8 × 18 |
+| Compact: spacing across, up | 1.65 m, 1.36 m | 6.6 m, 2.63 m | 27 m, 11 m |
+
+A probe keeps its record while a grid moves. A step of one cell replaces one plane of probes, and the others stay as they are. New probes get four times the rays on their first updates. Each grid stands a little higher than the focus, since probes under the ground are wasted. The fine one still reaches 3 m below it, into a room under a hole in the ground.
+
+A point reads the finest grid that covers it and blends into the next over the outer cells: 2.5 cells for the fine grid, 3 for the coarse one, 2 for the wide one. The blend follows the focus itself rather than the grid's steps, so a step moves no light. Past the wide grid the sky lights the surface.
+
+A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m.
+
+## Rest and wake
+
+A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.
+
+| Change | What wakes |
+| --- | --- |
+| A box or model appears, moves or leaves | Probes around its old and new place, and those its sun shadow reaches |
+| A lamp changes, moves, or goes on or off | Probes within its reach, before and after. Those close to it get four times the rays |
+| The sun, sky, fog or weather jumps | Every probe, with little trust in the old light |
+| The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
+
+Small steps of the sun add up. Once their sum matters, the probes wake, so a slow day does not advance in jumps. A film updates every probe on every frame with fixed shares and never rests.
+
+The reflection volumes rest too. After 120 frames without a change they trace one batch every 16 frames.
+
+## Light stays behind walls
+
+Two rules keep light out of closed rooms:
+
+* **A ray sees the far wall.** A ray that meets nothing within its reach gets the light of the sky. The fine probes used to look only 11 m far, so a probe at one end of a 16 m hall saw sky where the far wall was.
+* **Each axis is tested alone.** A surface asks how far a probe can see in its direction. The distances along the axes used to be blended, so a probe just under a floor seemed to see up through it at a slant. Now each axis counts as a wall across it, at the distance the probe measured. For flat walls along the axes this is exact, corners included.
+
+Mean light in a room 16 m wide with walls 0.3 m thick, against the [path-traced reference](mesh-tracing.md#path-traced-reference) at 512 paths a pixel. Error is the summed difference over the reference's light, and includes the reference's own noise of 4 to 12 percent.
+
+| View | Reference | Before | Now | Error before | Error now |
+| --- | --- | --- | --- | --- | --- |
+| Closed room, ground floor | 0 | 0.0294 | 0.0005 | | |
+| Closed room, 10th floor | 0 | 0.1403 | 0.0007 | | |
+| Open room, ground floor | 0.053 | 0.088 | 0.060 | 58% | 16% |
+| Open room, 10th floor | 0.061 | 0.140 | 0.070 | 145% | 19% |
+| Back of the 10th floor | 0.035 | 0.144 | 0.044 | 311% | 31% |
+| Street | 0.113 | 0.118 | 0.118 | 38% | 15% |
+| City from the 10th floor | 0.113 | 0.117 | 0.113 | 22% | 11% |
+
+Before, the 10th floor was above both grids and got plain sky light.
+
+## Cost
+
+Test city with a 12-storey tower, on a Windows 11 laptop with an RTX 4090. "Before" is the pair of grids that this field replaces. Other work shared the computer, and the card changed its clock with the load, so each time stands with its clock.
+
+`giUpdate` on desktop at 1080p, still camera, in ms at the core clock in MHz:
+
+| View | Vulkan before | Vulkan now | Direct3D 12 before | Direct3D 12 now |
+| --- | --- | --- | --- | --- |
+| Room, 10th floor | 0.184 at 945 | 0.039 at 1451 | 0.098 at 2166 | 0.089 at 1644 |
+| City from the 10th floor | 0.143 at 665 | 0.039 at 1331 | 0.077 at 2308 | 0.042 at 2310 |
+| From the air | 0.124 at 465 | 0.036 at 1815 | 0.094 at 2340 | 0.095 at 1768 |
+| Street | 0.065 at 1222 | 0.037 at 1121 | 0.069 at 2305 | 0.065 at 1788 |
+
+The fair pairs are those with about the same clock: the street on Vulkan and the city on Direct3D 12, each a little over half the earlier time. The rest shows how much the clock hides.
+
+In Chrome at 1280 × 720, Standard. Chrome rounds pass times to 0.066 ms:
+
+| | Rays a frame, before | now | `giUpdate` before | now |
+| --- | --- | --- | --- | --- |
+| Still, three views | 27,494 | 1,945 | 0.07 to 0.13 at 1950 to 2355 | 0.07 to 0.13 at 2175 to 2355 |
+| Sun moving without a pause | 27,494 | 34,075 | 0.13 at 2355 | 0.20 at 2355 |
+| Walking | 27,542 | 16,503 | 0.07 at 2355 | 0.07 at 2355 |
+| Rising 2.4 m a second | 27,494 | 31,361 | 0.07 at 2340 | 0.07 at 2355 |
+
+After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. So a still scene saves work, and a sun that never stops costs more than before, since there are three times the probes. Compact goes from 5,958 to 553 rays at rest, and to 9,333 under a moving sun.
+
+A jump of the sun indoors is 91 to 95 percent done after 30 frames, and a lamp switched on or off 87 to 89 percent. The old grids needed 30 frames for 63 and 90 percent.
+
+Memory for the whole field, with the ground heights and the reflection volumes:
+
+| Quality level | Before | Now |
+| --- | --- | --- |
+| Mobile, Compact | 1.34 MB | 2.08 MB |
+| Standard, High, Ultra | 2.01 MB | 3.94 MB |
+
+It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). In the browser the test city's total on Standard goes from 162.0 to 163.9 MB.
+
+## Limits
+
+* The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
+* Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
+* The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
+* A lamp or an object that never stops moving keeps the probes around it awake.
+* Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
+* The first-order harmonics blur light from small bright openings.
+* Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.
+
+## Inspect it
+
+`renderer.report().lighting` gives `grids` (three entries, with their probe counts), `probes`, `probesUpdated`, `probesAwake` and `raysScheduled`. `grid`, `spacingY` and `gridShift` give each grid's corner, height step and wrap. The desktop player's `inspect` has `probes`, `probesAwake` and `raysScheduled` under `metrics.graphics.lighting`. `giUpdate` in the pass times covers probes and reflection volumes.
+
+The moving planes, the sleeping probes and the blend at grid edges follow [Scaling probe-based real-time dynamic global illumination for production](https://jcgt.org/published/0010/02/01/) (Majercik and others, 2021). Two things from it are left out. It decides on the graphics card which probes sleep, from how much their light varies, and that needs a readback that arrives at a different time in every run. It also keeps distances in an octahedral map per probe, which takes several times the memory of the six directions here.
+
+## Verification
+
+```sh
+cargo test --locked -p render lighting
+```
+
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 12 percent of the old light remains half a second after a change, that a slow change never restarts the probes, and that only probes near a change wake. One runs the shaders' visibility test on the graphics card: a probe must light its room up to the corners and nothing past a wall.

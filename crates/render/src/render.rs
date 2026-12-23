@@ -396,18 +396,18 @@ impl SteadyBindings{
     let u=&r.uniform;
     let t=&r.transport;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
-    let gi=std::array::from_fn(|i|{
+    let gi=std::array::from_fn(|_|{
         #[allow(unused_mut)]
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-        buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[1-i]),buf(7,&t.buffers[i]),
+        buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),buf(7,&t.buffers[1]),
         buf(13,&t.acceleration),buf(9,&t.heights),buf(10,&t.changes),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_write),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         #[cfg(not(target_arch="wasm32"))]
         if let Some(h)=&t.hardware{list.extend(h.entries())}
         group(d,&p.update,&list)
     });
-    let forward=|i:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>,uses_params:bool,rq:bool|{
+    let forward=|_:usize,u:&Buffer,program:&RenderPipeline,vertex:Option<(u32,&Buffer)>,uses_params:bool,rq:bool|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),tex(8,&r.noise),sample(9,&p.tile),tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),sample(34,&p.shadow_filter)];
         if let Some((slot,v))=vertex{
             list.push(buf(slot,v));
             if slot==14{
@@ -530,14 +530,14 @@ impl SteadyBindings{
         }else{None}
     };
     let simulate=r.fx.create_simulate_bindings(d,&p.particles,u,water_records);
-    let plugin_frame=std::array::from_fn(|i|{
+    let plugin_frame=std::array::from_fn(|_|{
         d.create_bind_group(&w::BindGroupDescriptor{
             label:Some("plugin frame"),
             layout:&p.plugin_frame_layout,
             entries:&[
                 buf(0,u),
                 sample(3,&p.shadow_filter),
-                buf(6,&t.buffers[i]),
+                buf(6,&t.buffers[0]),
                 buf(13,&t.acceleration),
                 tex(22,sky_refl),
                 sample(23,&p.tile),
@@ -661,7 +661,7 @@ impl Targets{
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     std::array::from_fn(|i|group(d,&p.compose,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),sample(4,&p.sampler),tex(7,&contact.view),
-        tex(8,&r.shadow.view),buf(26,&r.transport.buffers[i]),tex(22,sky_refl),sample(23,&p.tile),
+        tex(8,&r.shadow.view),buf(26,&r.transport.buffers[0]),tex(22,sky_refl),sample(23,&p.tile),
         buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
@@ -691,9 +691,9 @@ impl Targets{
     let t=&r.transport;
     let maps=&r.materials;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
-    Some(std::array::from_fn(|i|{
+    Some(std::array::from_fn(|_|{
         let mut list=vec![buf(0,u),tex(39,&r.shadow.view),sample(3,&p.shadow_filter),tex(37,&r.distant.image.view),
-            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[i]),tex(8,&r.noise),sample(9,&p.tile),
+            buf(28,&t.lights),buf(29,&t.cluster_words),buf(6,&t.buffers[0]),tex(8,&r.noise),sample(9,&p.tile),
             tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),buf(13,&t.acceleration),
             buf(15,&models.instances),tex(22,sky_refl),sample(23,&p.tile),tex(32,&t.reflection_map.view),
             tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),
@@ -708,10 +708,10 @@ impl Targets{
     let t=&r.transport;
     let sky_refl=r.dome.reflection_view(r.clouds.sky_coupled());
     let pipe=p.surface.custom_resolve(d);
-    (0..2).map(|i|{
+    (0..2).map(|_|{
         #[allow(unused_mut)]
         let mut list=vec![
-            buf(0,u),sample(3,&p.shadow_filter),buf(6,&t.buffers[i]),buf(13,&t.acceleration),
+            buf(0,u),sample(3,&p.shadow_filter),buf(6,&t.buffers[0]),buf(13,&t.acceleration),
             tex(22,sky_refl),sample(23,&p.tile),buf(28,&t.lights),buf(29,&t.cluster_words),
             tex(32,&t.reflection_map.view),tex(33,&r.local.image.view),sample(34,&p.shadow_filter),
             tex(37,&r.distant.image.view),tex(39,&r.shadow.view),buf(44,&r.local.book),
@@ -1742,7 +1742,7 @@ impl Renderer{
                 info["timing"]=json!({"frame":frame,"gpu":ms,"unit":"ms","source":"timestamp-query"});
               }info
           }),"device":self.device_info,"profile":self.tier.name(),"frame":self.frames,
-          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
+          "grade":self.grade,"optics":self.optics,"exposureMultiplier":f.grade.y*self.grade.stops.exp2(),"jitter":f.lens.to_array(),"grid":[f.grid0.to_array(),f.grid1.to_array(),f.grid2.to_array()],"spacingY":[f.grid_params.x,f.grid_params.y,f.grid_params.z],"exposure":f.grade.y,"reset":f.settings[1],"tick":self.last_tick,"memoryEstimate":bytes,"sky":{"background":r.dome.background_state(),"width":r.dome.width,"resident":r.dome.ready,"bytes":r.dome.bytes,"cloudSkyBytes":r.dome.cloud_sky_bytes(),"mode":if r.dome.filtered{"ggx"}else if r.dome.ready{"box"}else if f.sky.x>0.5{"constant"}else{"procedural"},"diffuseBands":if r.dome.filtered||(f.cloud_ctrl[3]&2)!=0{3}else{0}},"allocations":allocations,"terrainLayers":{"slotsPlusOne":f.ground_layers,"repeatsPerMeter":f.ground_rates,"meanLinearRgb":f.ground_albedo.map(|v|v.truncate().to_array())},"materialBytes":r.materials.bytes,"materialDetail":r.materials.detail_report(),"inheritedMaterials":r.materials.inherited,"materials":r.materials.parameters.iter().map(|q|q[0]as u32).collect::<Vec<_>>(),
           "internal":self.targets.dimensions(),"display":[self.config.width,self.config.height],"effects":r.fx.report(self.clock.as_ref()),"geometry":r.world.report(),"lighting":r.transport.summary(),"localLights":r.lamps.report(),"cellLights":r.lamps.cells_report(),
           "pluginLights":Value::Null,"localShadows":r.local.report(self.clock.as_ref()),
           "matrix":f.clip.to_cols_array(),"sun":f.sun.to_array(),"target":f.view.to_array(),"eye":f.eye.to_array(),
@@ -1752,6 +1752,7 @@ impl Renderer{
        ray_query_report(&self.device,&mut report["device"]);
         // A separate member keeps the literal above inside the macro's depth.
         report["nativePlugins"]=self.native_plugins_report();
+        report["gridShift"]=json!(f.grid_shift.map(|v|v.map(|n|n&0xFFFF)));
         report["geometry"]["presentationSim"]=r.world.visuals.as_ref().map_or_else(crate::gpu_sim::PresentationSim::empty_report,|v|v.presentation_sim_report());
         report["shading"]=self.shading_report();
        report["viewmodel"]=json!({
@@ -2172,7 +2173,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           r.transport.refit_traced(&self.queue,models.traced_updates());
       }
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
-      r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
+      r.transport.update(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
       // A model's stamp follows its own sway. The generated props have none.
       // A film keeps no face where a model sways, so that no exposure shows
@@ -3085,7 +3086,8 @@ impl Renderer{
     let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build(&self.queue));
     #[cfg(target_arch="wasm32")]
     let ready=true;
-    if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],(r.transport.count as u32*crate::lighting::PROBE_LANES+r.transport.reflection_rays).div_ceil(64),1,compute(3));}
+    if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],r.transport.threads().div_ceil(64),1,compute(3));r.transport.publish(e);}
+    else{r.transport.skipped.store(true,std::sync::atomic::Ordering::Relaxed)}
     encoded
   }
   /// `k` is the display view being drawn (`0` carries pass timers). Shared
@@ -3784,9 +3786,9 @@ impl Renderer{
     #[wasm_bindgen(js_name = probeField)]
     pub async fn probe_field(&self)->JsResult<Vec<f32>>{
         if self.frames==0{return Err(err("draw a frame first"))}
-        let buf=&self.steady.transport.buffers[((self.frames-1)%2)as usize];
+        let buf=&self.steady.transport.buffers[0];
         let data=self.copy_buffer(buf).await?;
-        Ok(crate::lighting::unpack_probes(&data))
+        Ok(crate::lighting::unpack_probes(&data,self.light_frame.wrapping_sub(1)))
     }
     #[cfg(test)]
     pub(crate) fn test_reconcile_custom_env(

@@ -21,9 +21,12 @@ async function fieldStats(page){
     const frame=JSON.parse(r.report()), field=await r.probeField()
     let active=0,invalid=0,relocated=0,maxAge=0,maxEnergy=0,age=0,samples=0,lit=0
     const levels=[],neighbors=[]
-    for(let l=0,offset=0;l<2;l++){
+    for(let l=0,offset=0;l<frame.lighting.grids.length;l++){
       const [w,h,d,size]=frame.lighting.grids[l]
       const [x,y,z,step]=frame.grid[l]
+      // A probe keeps its slot while the grid moves, so cell 0 can lie anywhere.
+      const [sx,sy,sz]=frame.gridShift[l]
+      const cell=(slot,shift,n)=>(slot-shift+n)%n
       let ready=0
       for(let k=0;k<size;k++){
         const base=(offset+k)*36
@@ -33,7 +36,7 @@ async function fieldStats(page){
         if(!valid){invalid++;continue}
         if(![px,py,pz,r,g,b,elapsed].every(Number.isFinite))throw Error('Non-finite probe data')
         active++;ready++
-        const moved=Math.hypot(px-x-(k%w)*step,py-y-Math.floor(k/(w*d))*frame.spacingY[l],pz-z-(Math.floor(k/w)%d)*step)
+        const moved=Math.hypot(px-x-cell(k%w,sx,w)*step,py-y-cell(Math.floor(k/(w*d)),sy,h)*frame.spacingY[l],pz-z-cell(Math.floor(k/w)%d,sz,d)*step)
         if(moved>0.003)relocated++
         if(!elapsed)samples+=field[base+27]
         maxEnergy=Math.max(r,g,b,maxEnergy)
