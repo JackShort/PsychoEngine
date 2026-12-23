@@ -1,6 +1,6 @@
 # Sun detail cascade
 
-The near sun cascade is sized to the view, at least 18 m across. At 2,048 texels its texel is 8.8 mm, several pixels wide on a surface a metre or two from the camera. The detail cascade adds a finer map for that part of the view: a square 8 m across, updated whenever the camera, sun or intersecting casters change and cached on unchanged frames. It closes most of the gap to virtual shadow maps at close range, without their page tables.
+The near sun cascade is sized to the view, at least 18 m across. At 2,048 texels its texel is 8.8 mm, several pixels wide on a surface a metre or two from the camera. The detail cascade adds a finer map for that part of the view: a square 8 m across. It is drawn again when the camera has moved by 6 cm, the sun has [turned far enough](lighting-depth.md#near-and-far-views) or a caster in it changed. It closes most of the gap to virtual shadow maps at close range, without their page tables.
 
 | Profile | Sun map side | Near cascade texel, at its smallest | Detail cascade texel |
 | --- | --- | --- | --- |

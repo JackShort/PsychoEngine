@@ -5,12 +5,16 @@ use super::*;
 use crate::shadow_cache::{Budget, Policy};
 use crate::cascades::{
     self, Action, CASCADES, CascadeCache, DETAIL, DETAIL_CASCADE, DETAIL_WIDTH, DISTANT,
-    DynamicKey, Frustum, Held, LAYERS, Plan, RefreshInput, RefreshReason, StaticKey,
+    DynamicKey, Frustum, Held, LAYERS, Near, Plan, RefreshInput, RefreshReason, StaticKey,
 };
 use wgpu as w;
 
 /// Timestamp pair of the detail cascade's depth pass.
 const DETAIL_PAIR: usize = 7;
+
+/// The far cascade draws plants that sway in every third frame. In between
+/// they move by a small part of its texel, 7 cm in the standard profile.
+const SWAY_TURNS: u32 = 3;
 
 struct StaticLayer {
     texture: w::Texture,
@@ -24,6 +28,8 @@ struct StaticLayer {
 pub(crate) struct ShadowState {
     pub static_hashes: [u64; CASCADES],
     pub static_counts: [u32; CASCADES],
+    /// The static fingerprints without the casters' detail levels.
+    pub static_places: [u64; CASCADES],
     pub dynamic_hashes: [u64; CASCADES],
     pub dynamic_counts: [u32; CASCADES],
     pub wind_hashes: [u64; CASCADES],
@@ -41,6 +47,19 @@ pub(crate) struct FrustumPlan {
     pub widths: [u32; CASCADES],
     pub cadence_due: [bool; CASCADES],
     pub suns: [Vec3; CASCADES],
+    /// Views of the near, far and detail cascade, or `None` in a frame
+    /// without shadow maps.
+    near: Option<[Near; 3]>,
+    /// The view stays for a while, so still casters are worth keeping.
+    lasts: [bool; CASCADES],
+}
+impl FrustumPlan {
+    /// Draw and shade the frame with the views of the near and far cascade.
+    pub fn bind(&self, f: &mut Frame, side: u32) {
+        if let Some([near, ..]) = self.near {
+            (f.sun_near, f.sun_far, f.grade.z) = (self.frustums[0].clip, self.frustums[1].clip, near.width / side as f32);
+        }
+    }
 }
 
 pub(super) struct Distant {
@@ -54,6 +73,7 @@ pub(super) struct Distant {
     pub clip: [Mat4; LAYERS],
     valid: [bool; LAYERS],
     held: [Held; DISTANT],
+    near: Option<[Near; 3]>,
     /// Layers that require GPU work (render or static restore) this frame.
     pub due: [bool; LAYERS],
     /// Per-cascade action for all 5 sun cascades (0=near, 1=far, 2..3=distant, 4=detail).
@@ -114,6 +134,7 @@ impl Distant {
             clip: [Mat4::IDENTITY; LAYERS],
             valid: [false; LAYERS],
             held: [Held { center: Vec3::ZERO, sun: Vec3::Y }; DISTANT],
+            near: None,
             due: [false; LAYERS],
             actions: [Action::Skip; CASCADES],
             reasons: std::array::from_fn(|_| vec![RefreshReason::ColdStart]),
@@ -203,8 +224,7 @@ impl Distant {
     pub fn frustums(
         &self,
         plan: Plan,
-        near_clip: Mat4,
-        far_clip: Mat4,
+        pair_side: u32,
         near_width: f32,
         center: Vec3,
         detail: Vec3,
@@ -219,15 +239,25 @@ impl Distant {
         if skip {
             return out;
         }
-        let center_bits = center.to_array().map(f32::to_bits);
-        let detail_bits = detail.to_array().map(f32::to_bits);
-        out.frustums[0] = Frustum::from_clip(near_clip);
-        out.centers[0] = center_bits;
-        out.widths[0] = near_width.to_bits();
-        out.frustums[1] = Frustum::from_clip(far_clip);
-        out.centers[1] = center_bits;
-        out.widths[1] = 148f32.to_bits();
         let side = self.image.width;
+        let mut views = [(center, near_width), (center, 148.), (detail, DETAIL_WIDTH)].map(|(c, w)| Near::new(c, sun, w));
+        let mut taken = false;
+        for (i, (k, side)) in [(0, pair_side), (1, pair_side), (DETAIL_CASCADE, side)].into_iter().enumerate() {
+            if k == DETAIL_CASCADE && !plan.detail {
+                continue;
+            }
+            if let Some(old) = self.near.filter(|_| !fresh) {
+                views[i] = old[i].next(views[i], side, plan.taps[1] > 0, taken);
+                taken |= views[i].sun != old[i].sun;
+            }
+            let view = views[i];
+            out.frustums[k] = Frustum::from_clip(view.clip(side));
+            out.centers[k] = view.center.to_array().map(f32::to_bits);
+            out.widths[k] = view.width.to_bits();
+            out.suns[k] = view.sun;
+            out.lasts[k] = view.lasts;
+        }
+        out.near = Some(views);
         for layer in 0..plan.distant {
             let cadence_turn = plan.due(layer, frame, false);
             let changed = self.caches[2 + layer].scene_changed(self.scene_gen);
@@ -237,17 +267,12 @@ impl Distant {
                 let clip = cascades::matrix(view.center, view.sun, width, side, cascades::reach(width));
                 out.frustums[2 + layer] = Frustum::from_clip(clip);
                 out.frustums[2 + layer].calm = !offline;
+                out.lasts[2 + layer] = !offline;
                 out.centers[2 + layer] = view.center.to_array().map(f32::to_bits);
                 out.suns[2 + layer] = view.sun;
                 out.widths[2 + layer] = width.to_bits();
                 out.cadence_due[2 + layer] = cadence_turn;
             }
-        }
-        if plan.detail {
-            out.frustums[DETAIL_CASCADE] =
-                Frustum::from_clip(cascades::matrix(detail, sun, DETAIL_WIDTH, side, 118.));
-            out.centers[DETAIL_CASCADE] = detail_bits;
-            out.widths[DETAIL_CASCADE] = DETAIL_WIDTH.to_bits();
         }
         out
     }
@@ -276,6 +301,7 @@ impl Distant {
         self.reasons = std::array::from_fn(|_| Vec::new());
         self.frames = self.frames.saturating_add(1);
         self.last_skip = skip;
+        self.near = fp.near.or(self.near);
         self.has_dynamic = std::array::from_fn(|k| state.dynamic_counts[k] > 0);
         self.wind = state.wind;
         let side = self.image.width;
@@ -327,7 +353,9 @@ impl Distant {
                 cut_or_reset,
                 offline,
                 allow_static_cache: !offline,
-                held: frustums[k].calm,
+                held: fp.lasts[k],
+                places: state.static_places[k],
+                sway_turns: if k == 1 && !offline { SWAY_TURNS } else { 0 },
                 cadence_due: fp.cadence_due[k],
             });
             want[k] = matches!(

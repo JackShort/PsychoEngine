@@ -93,6 +93,8 @@ pub(super) struct Made {
     pub relief: Option<u32>,
     pub second: Option<u32>,
     /// Of all that shapes its shadow, but for the wind and what bends it.
+    /// `place` also leaves out the mesh of its detail level.
+    pub place: u64,
     pub stamp: u64,
 }
 /// Where a piece is seen this frame.

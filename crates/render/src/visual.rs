@@ -1441,6 +1441,8 @@ struct Planner {
     /// See `Cuts::turn`.
     cut_detail: crate::shadows::Detail,
     sun_static_hash: [u64; crate::cascades::CASCADES],
+    /// The same without what the detail level changes.
+    sun_static_places: [u64; crate::cascades::CASCADES],
     sun_static_count: [u32; crate::cascades::CASCADES],
     sun_dynamic_hash: [u64; crate::cascades::CASCADES],
     sun_dynamic_count: [u32; crate::cascades::CASCADES],
@@ -1738,6 +1740,7 @@ impl Planner {
             casts: vec![],
             cut_detail: Default::default(),
             sun_static_hash: [0; crate::cascades::CASCADES],
+            sun_static_places: [0; crate::cascades::CASCADES],
             sun_static_count: [0; crate::cascades::CASCADES],
             sun_dynamic_hash: [0; crate::cascades::CASCADES],
             sun_dynamic_count: [0; crate::cascades::CASCADES],
@@ -1881,6 +1884,7 @@ impl Planner {
         };
         self.cut_casters.clear();
         self.sun_static_hash = [0; crate::cascades::CASCADES];
+        self.sun_static_places = [0; crate::cascades::CASCADES];
         self.sun_static_count = [0; crate::cascades::CASCADES];
         self.sun_dynamic_hash = [0; crate::cascades::CASCADES];
         self.sun_dynamic_count = [0; crate::cascades::CASCADES];
@@ -2217,7 +2221,8 @@ impl Planner {
                         (non_lod_stamp, h.finish().max(1))
                     };
                     part.stamped = true;
-                    if reset {
+                    // A mover out of view still casts and still moves.
+                    if cut {
                         part.last_shadow_stamp = stamp;
                         part.last_non_lod_stamp = non_lod_stamp;
                         part.dynamic_ttl = 0;
@@ -2937,14 +2942,12 @@ impl Planner {
                     let shadow_master = if has_wpo || custom_masked_prog { custom_mat[0] } else { 0 };
                     let shadow_masked = custom_masked_prog
                         || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
-                    let stamp = if row.is_some() || hits.near || hits.sun() {
+                    let (place, stamp) = if row.is_some() || hits.near || hits.sun() {
                         // Track draw data that can affect depth, including
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
                         use std::hash::Hasher;
                         let mut hash = samples::Fold::default();
-                        hash.write_u32(start);
-                        hash.write_u32(count);
                         match self.frame {
                             None => hash.write(bytemuck::bytes_of(&object.current)),
                             // Its place in the world, to 4 mm, which the frame does not change.
@@ -2990,9 +2993,13 @@ impl Planner {
                                 hash.write_u64(custom_param_hash);
                             }
                         }
-                        hash.finish()
+                        // The mesh of its detail level comes last.
+                        let place = hash.finish();
+                        hash.write_u32(start);
+                        hash.write_u32(count);
+                        (place, hash.finish())
                     } else {
-                        0
+                        (0, 0)
                     };
                     let made = rest::Made {
                         object,
@@ -3022,6 +3029,7 @@ impl Planner {
                         },
                         relief,
                         second,
+                        place,
                         stamp,
                     };
                     if let Some(row) = &mut row {
@@ -3191,9 +3199,9 @@ impl Planner {
                         }
                     }
                     let (mut piece_stamp, mut still_stamp) = (0u64, 0u64);
-                    let compute_stamp = |wind_moving: bool| {
+                    let compute_stamp = |from: u64, wind_moving: bool| {
                         use std::hash::Hasher;
-                        let mut hash = samples::Fold::after(made.stamp);
+                        let mut hash = samples::Fold::after(from);
                         if wind_moving {
                             hash.write_u32(self.wind.to_bits());
                             hash.write_u32(self.wind_clock.to_bits());
@@ -3212,7 +3220,7 @@ impl Planner {
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
                             // Lamps keep depth that only the wind has outdated.
-                            still_stamp = compute_stamp(false);
+                            still_stamp = compute_stamp(made.stamp, false);
                             if !wind_moving {
                                 piece_stamp = still_stamp;
                             }
@@ -3317,6 +3325,8 @@ impl Planner {
                                 BoundsAabb::from_min_max(reach.lo.to_array(), reach.hi.to_array()),
                             )
                         };
+                        // Mix entity tag and piece index so identical instances cannot cancel.
+                        let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
                         let mut sun_stamps = [0u64; 2];
                         let mut static_mask = 0u8;
                         let mut dynamic_mask = 0u8;
@@ -3331,17 +3341,15 @@ impl Planner {
                             if sun_stamps[calm as usize] == 0 {
                                 let stamp = if calm {
                                     if still_stamp == 0 {
-                                        still_stamp = compute_stamp(false);
+                                        still_stamp = compute_stamp(made.stamp, false);
                                     }
                                     still_stamp
                                 } else {
                                     if piece_stamp == 0 {
-                                        piece_stamp = compute_stamp(wind_moving);
+                                        piece_stamp = compute_stamp(made.stamp, wind_moving);
                                     }
                                     piece_stamp
                                 };
-                                // Mix entity tag and piece index so identical instances cannot cancel.
-                                let id_mix = ((u64::from(root.tag) << 32) | (i as u64)).wrapping_mul(0x9e3779b97f4a7c15);
                                 // The kept depth of a cut follows the camera's detail.
                                 let turn = if cut.is_some() { self.cut_detail.turn.wrapping_mul(0xd6e8_feb8_6659_fd93) } else { 0 };
                                 sun_stamps[calm as usize] = (stamp ^ id_mix ^ turn).max(1);
@@ -3393,6 +3401,7 @@ impl Planner {
                                     self.sun_static[k].pending.push(item);
                                 }
                                 self.sun_static_hash[k] = self.sun_static_hash[k].wrapping_mul(0x100000001b3) ^ sun_stamp;
+                                self.sun_static_places[k] = self.sun_static_places[k].wrapping_mul(0x100000001b3) ^ compute_stamp(made.place, false) ^ id_mix;
                                 self.sun_static_count[k] += 1;
                                 if self.collect_shadow_attribution {
                                     let (lod, bucket, reasons, instance_key, bounds) = attribution(wind_moving);
@@ -4540,6 +4549,9 @@ impl Visuals {
             self.planner.sun_dynamic_hash,
             self.planner.sun_dynamic_count,
         )
+    }
+    pub fn sun_static_places(&self) -> [u64; crate::cascades::CASCADES] {
+        self.planner.sun_static_places
     }
     pub fn sun_dynamic_split_hashes(&self) -> ([u64; crate::cascades::CASCADES], [u64; crate::cascades::CASCADES]) {
         (self.planner.sun_wind_hash, self.planner.sun_non_wind_dynamic_hash)

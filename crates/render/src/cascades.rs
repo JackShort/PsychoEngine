@@ -209,6 +209,10 @@ pub struct RefreshInput {
     /// The light view stays for several turns, so static depth is worth
     /// keeping from its first draw on.
     pub held: bool,
+    /// Fingerprint of the static casters without their detail levels.
+    pub places: u64,
+    /// Turns for which casters that only sway keep their depth.
+    pub sway_turns: u32,
     pub cadence_due: bool,
 }
 
@@ -218,6 +222,11 @@ pub struct Decision {
     pub action: Action,
     pub reasons: Vec<RefreshReason>,
 }
+
+/// Turns for which still casters keep the detail level they were drawn with.
+/// A walking camera refines some model in most frames, which hardly shows in
+/// a shadow.
+const DETAIL_TURNS: u32 = 8;
 
 /// Per-cascade dirty-state and static/dynamic split controller.
 /// Pure state machine with two-frame stability hysteresis so a smoothly moving
@@ -232,6 +241,10 @@ pub struct CascadeCache {
     live_width_bits: Option<u32>,
     live_wind_hash: u64,
     live_non_wind_hash: u64,
+    live_places: u64,
+    /// Turns since the live layer and its static casters were drawn.
+    since: u32,
+    static_since: u32,
     invalidated_by_scene: bool,
     pub has_static_texture: bool,
 }
@@ -319,7 +332,23 @@ impl CascadeCache {
     /// Decide the cascade action and attribute every observed reason for a
     /// refresh. If a refresh occurred without any tracked cause changing,
     /// explicitly reports `[RefreshReason::Unknown]`.
-    pub fn decide_explained(&mut self, input: RefreshInput) -> Decision {
+    pub fn decide_explained(&mut self, mut input: RefreshInput) -> Decision {
+        self.since = self.since.saturating_add(1);
+        self.static_since = self.static_since.saturating_add(1);
+        if let (Some(live), Some(moving), false) = (self.live_static, self.live_dynamic, input.force_full) {
+            let refined = StaticKey { hash: live.hash, ..input.static_key };
+            if refined == live && self.live_places == input.places && self.static_since < DETAIL_TURNS {
+                input.static_key = live;
+            }
+            if input.static_key == live
+                && moving.hash != input.dynamic_key.hash
+                && moving.count == input.dynamic_key.count
+                && self.live_non_wind_hash == input.non_wind_hash
+                && self.since < input.sway_turns
+            {
+                return Decision { action: Action::Skip, reasons: vec![RefreshReason::CadenceHold] };
+            }
+        }
         let prev_static = self.live_static;
         let prev_dynamic = self.live_dynamic;
         let prev_center = self.live_center_bits;
@@ -339,6 +368,13 @@ impl CascadeCache {
         self.live_width_bits = Some(input.width_bits);
         self.live_wind_hash = input.wind_hash;
         self.live_non_wind_hash = input.non_wind_hash;
+        if action != Action::Skip {
+            self.since = 0;
+        }
+        if action.draws_static() {
+            self.static_since = 0;
+            self.live_places = input.places;
+        }
         self.invalidated_by_scene = false;
 
         if action == Action::Skip {
@@ -429,11 +465,65 @@ impl Held {
     pub fn next(held: Option<Self>, now: Self, width: f32, side: u32, turn: bool) -> Option<Self> {
         let Some(old) = held else { return Some(now) };
         let texels = old.sun.distance(now.sun) * 0.5 * side as f32;
-        if !turn && texels <= 4. {
+        let away = old.center.distance(now.center) * 128. / width;
+        if !turn && texels <= 4. && away <= 4. {
             return None;
         }
-        let stay = texels <= 1. && old.center.distance(now.center) <= width / 128.;
-        Some(if stay { old } else { now })
+        Some(if texels <= 1. && away <= 1. { old } else { now })
+    }
+}
+
+/// Texels that the sun may turn before a cascade up to 74 m takes a new view,
+/// counted like those of `Held`. A soft edge hides more of a step.
+const TURN: [f32; 2] = [0.5, 1.];
+
+/// The held light view of the near, far or detail cascade. These draw their
+/// moving casters in every frame, but what stands still only for a new view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Near {
+    pub center: Vec3,
+    pub sun: Vec3,
+    pub width: f32,
+    /// A corner of the texel grid. The grid turns with the sun around this
+    /// point, so near it no edge falls on other texels than before.
+    grid: Vec3,
+    /// Draws since the view was taken.
+    draws: u32,
+    /// The view before this one lasted, so this one probably will too and
+    /// its still casters are worth a copy.
+    pub lasts: bool,
+}
+impl Near {
+    pub fn new(center: Vec3, sun: Vec3, width: f32) -> Self {
+        Self { center, sun, width, grid: Vec3::ZERO, draws: 0, lasts: false }
+    }
+    /// The view to draw with. The held one stays until the sun has turned
+    /// too far, the focus is 1/128 of the width off, or the width changed by
+    /// 1/32. With `wait`, another cascade takes a new view in this frame, and
+    /// a slow sun gives this one a little longer.
+    pub fn next(self, now: Self, side: u32, soft: bool, wait: bool) -> Self {
+        let turned = self.sun.distance(now.sun) * 0.5 * side as f32;
+        let most = TURN[soft as usize] * if wait { 1.5 } else { 1. };
+        if turned <= most
+            && self.center.distance(now.center) <= self.width / 128.
+            && (now.width - self.width).abs() <= self.width / 32.
+        {
+            return Self { draws: self.draws.saturating_add(1), ..self };
+        }
+        let grid = if self.sun == now.sun { self.grid } else { self.corner(now.center, side) };
+        Self { grid, lasts: self.draws > 0, ..now }
+    }
+    /// The corner of the held texel grid next to `point`.
+    fn corner(&self, point: Vec3, side: u32) -> Vec3 {
+        let pitch = self.width / side as f32;
+        let basis = light_basis(self.sun);
+        let q = basis.transform_vector3(point - self.grid);
+        let snapped = vec3((q.x / pitch).round() * pitch, (q.y / pitch).round() * pitch, q.z);
+        self.grid + basis.transpose().transform_vector3(snapped)
+    }
+    pub fn clip(&self, side: u32) -> Mat4 {
+        let on = |center| matrix(center, self.sun, self.width, side, 118.);
+        if self.grid == Vec3::ZERO { on(self.center) } else { on(self.center - self.grid) * Mat4::from_translation(-self.grid) }
     }
 }
 
@@ -500,12 +590,15 @@ pub fn detail_center(eye: Vec3, focus: Vec3) -> Vec3 {
     let distance = ahead.length();
     if distance < 1e-4 { eye } else { eye + ahead * ((0.5 * DETAIL_WIDTH).min(distance) / distance) }
 }
+fn light_basis(sun: Vec3) -> Mat4 {
+    let up = if sun.y.abs() > 0.992 { Vec3::Z } else { Vec3::Y };
+    Mat4::look_to_rh(Vec3::ZERO, -sun, up)
+}
 /// Orthographic light view of a square `width` metres wide around
 /// `center`, snapped to whole texels so a moving focus does not shimmer.
 /// `reach` is how far the view extends toward and away from the sun.
 pub fn matrix(center: Vec3, sun: Vec3, width: f32, res: u32, reach: f32) -> Mat4 {
-    let up = if sun.y.abs() > 0.992 { Vec3::Z } else { Vec3::Y };
-    let basis = Mat4::look_to_rh(Vec3::ZERO, -sun, up);
+    let basis = light_basis(sun);
     let pitch = width / res as f32;
     let q = basis.transform_point3(center);
     let eye = vec3((q.x / pitch).round() * pitch, (q.y / pitch).round() * pitch, q.z + reach);
@@ -583,6 +676,45 @@ mod tests {
         // A fast sun, or a layer without depth, does not wait.
         assert_eq!(next(at(texel * 4.1, 0.), false), Some(at(texel * 4.1, 0.)));
         assert_eq!(Held::next(None, old, width, side, false), Some(old));
+        // Nor does one whose focus went somewhere else.
+        assert_eq!(next(at(0., 13.), false), Some(at(0., 13.)));
+    }
+    #[test]
+    fn a_near_view_stays_under_a_slow_sun_and_its_texels_stay_near_the_focus() {
+        let (width, side) = (18., 2048);
+        let texel = 2. / side as f32;
+        let sun = |turned: f32| vec3((0.7 + turned).cos(), (0.7 + turned).sin(), 0.2).normalize();
+        let at = |turned: f32, away: f32| Near::new(vec3(410. + away, 2., -350.), sun(turned), width);
+        let old = at(0., 0.);
+        assert_eq!(old.clip(side), crate::lighting::shadow_matrix(old.center, old.sun, width, side));
+        let next = |now, soft, wait| old.next(now, side, soft, wait);
+        let stays = |view: Near| view.sun == old.sun && view.center == old.center && view.clip(side) == old.clip(side);
+        assert!(stays(next(at(texel * 0.9, 0.13), true, false)));
+        assert!(!stays(next(at(texel * 1.1, 0.), true, false)));
+        assert!(stays(next(at(texel * 1.1, 0.), true, true)) && !stays(next(at(texel * 1.6, 0.), true, true)));
+        assert!(!stays(next(at(0., 0.15), true, false)));
+        assert!(!stays(next(at(texel * 0.6, 0.), false, false)) && stays(next(at(texel * 0.4, 0.), false, false)));
+        assert!(!stays(next(Near { width: 19., ..at(0., 0.) }, true, false)));
+        // Only a view after one that lasted keeps a copy of its still casters.
+        let held = next(at(texel * 0.5, 0.), true, false);
+        assert!(!next(at(texel * 2., 0.), true, false).lasts && held.next(at(texel * 2., 0.), side, true, false).lasts);
+        // Whole texels lie between two views at the focus. Metres away the
+        // grid turns by less than a texel.
+        let mut view = held;
+        for step in 1..40 {
+            let new = view.next(at(texel * 1.2 * step as f32, 0.02 * step as f32), side, true, false);
+            assert_ne!(new.sun, view.sun);
+            let texels = |v: Near, p: Vec3| v.clip(side).project_point3(p) * side as f32 * 0.5;
+            let off = |p: Vec3| {
+                let moved = (texels(new, p) - texels(view, p)).truncate();
+                (moved - moved.round()).abs().max_element()
+            };
+            // The first turn leaves the grid of the world's origin.
+            if step > 1 {
+                assert!(off(new.center) < 0.05, "{step}: {}", off(new.center));
+            }
+            view = new;
+        }
     }
     #[test]
     fn a_wide_view_holds_low_sun_casters_and_snaps_to_texels() {
@@ -715,6 +847,8 @@ mod tests {
             offline: false,
             allow_static_cache: true,
             held: false,
+            places: sh,
+            sway_turns: 0,
             cadence_due: false,
         };
 
@@ -755,6 +889,28 @@ mod tests {
         let d6 = c.decide_explained(mystery);
         assert_eq!(d6.action, Action::Full);
         assert_eq!(d6.reasons, vec![RefreshReason::Unknown]);
+
+        // Casters that only took another detail level wait. A caster that
+        // came, went or moved does not.
+        let mut c = CascadeCache::default();
+        let at = |sh, places, sc, dh, wh, nwh, sway_turns| RefreshInput {
+            places,
+            sway_turns,
+            ..mk(clip_a, sun_a, center_a, 0, sh, sc, dh, 2, wh, nwh)
+        };
+        assert_eq!(c.decide_explained(at(10, 1, 5, 1, 1, 7, 0)).action, Action::Full);
+        for _ in 1..DETAIL_TURNS {
+            assert_eq!(c.decide_explained(at(11, 1, 5, 1, 1, 7, 0)).action, Action::Skip);
+        }
+        assert_eq!(c.decide_explained(at(11, 1, 5, 1, 1, 7, 0)).reasons, vec![RefreshReason::StaticCastersChanged]);
+        assert!(c.decide_explained(at(12, 2, 5, 1, 1, 7, 0)).action.draws_static());
+        assert!(c.decide_explained(at(13, 2, 6, 1, 1, 7, 0)).action.draws_static());
+        // Plants that only sway wait their turns, but not beside a caster
+        // that moves.
+        assert!(c.decide_explained(at(13, 2, 6, 2, 2, 7, 3)).reasons == vec![RefreshReason::CadenceHold]);
+        assert!(c.decide_explained(at(13, 2, 6, 3, 3, 7, 3)).reasons == vec![RefreshReason::CadenceHold]);
+        assert_eq!(c.decide_explained(at(13, 2, 6, 4, 4, 7, 3)).action, Action::BuildStaticAndCompose);
+        assert_eq!(c.decide_explained(at(13, 2, 6, 5, 5, 8, 3)).action, Action::ComposeOverStatic);
 
         // Explicit scene invalidation reports SceneOrPageChanged, not ColdStart
         c.invalidate();

@@ -96,8 +96,8 @@ The sun had two shadow maps: a near one sized to the view and a far one 148 m wi
 
 | Cascade | Width | Texel, standard | Texel, compact | Drawn |
 | --- | --- | --- | --- | --- |
-| Near | 18 to 56 m, from the view | 0.9 to 2.7 cm | 1.8 to 5.5 cm | every frame |
-| Far | 148 m | 7 cm | 14 cm | every frame |
+| Near | 18 to 56 m, from the view | 0.9 to 2.7 cm | 1.8 to 5.5 cm | movers every frame, the rest when the [view changes](#near-and-far-views) |
+| Far | 148 m | 7 cm | 14 cm | the same, and plants in the wind at least every third frame |
 | Distant 1 | 384 m | 19 cm | 38 cm | at most every second frame; every third in the compact profile |
 | Distant 2 | 1,024 m | 50 cm | none | at most every fourth frame |
 
@@ -108,6 +108,32 @@ A shaded point uses the finest cascade that contains it and blends into the next
 A distant cascade keeps the light view it was last drawn with, and each one snaps to its own texel grid, so a skipped frame shades with a consistent map. On its turn it takes a new view only when the focus has moved by more than 1/128 of its width, 3 m or 8 m, or the sun has turned by more than one texel at half its width, 0.056 degrees in the standard profile. Until then its static depth is reused, and only casters that move are drawn over it. A sun that jumps by more than four such texels, a new page and a camera cut do not wait for the turn. A caster that moves inside a distant cascade can lag its shadow by up to three frames there.
 
 In play, plants cast from their windless shape into the distant cascades, so a steady wind does not outdate their depth. The near and far cascades, up to 74 m from the focus, still sway. Films draw every cascade with wind and with the exact sun of each exposure.
+
+### Near and far views
+
+The clock of a day cycle turns the sun a little in every tick. The near, far and detail cascades keep their light view meanwhile, so their static depth is drawn once and only what moves is drawn over it in each frame. A cascade takes a new view when
+
+- the sun has turned by 0.056 degrees, one texel at half the width of a standard map. That is every 14th frame of a day of 24 minutes at 60 frames a second. Compact maps have the same limit, half of one of their texels, because their edges are hard;
+- the focus has moved by more than 1/128 of the width, 14 cm for the smallest near cascade and 1.2 m for the far one;
+- or the near cascade's width has changed by 1/32.
+
+A slow sun moves one of them per frame. The others wait up to half as long again, so the redraws don't fall together. A sun that jumps, or that turns by more than one and a half times the limit in every tick, changes all of them at once, and so do a cut, a restore and a streamed world that moves its origin.
+
+A new view keeps the texel grid in place at the focus and turns it around that point. Otherwise the grid would hang on the world's origin and slide under every edge as the sun turns. Shading uses the sun's exact direction, which is at most one and a half times the limit, 0.08 degrees, away from that of the map.
+
+Still casters that only change their detail level keep the depth they were drawn with for up to 8 frames, because a walking camera refines some model in most frames. In the far cascade, plants that only sway are drawn in every third frame if nothing else moves there. In between they move by a small part of its texel. A caster that moves is drawn in every frame, also while it is out of the camera's sight.
+
+Films hold nothing. Every exposure draws every cascade for its own sun.
+
+A yard of 420 finely modelled pylons, 200 fences, 160 swaying trees and two walkers was measured on an M2 Max under the sun of a 24 minute day, camera standing. All values are milliseconds of graphics time.
+
+| | Near, before | Near, now | Far, before | Far, now |
+| --- | --- | --- | --- | --- |
+| Standard, 1280 × 720 | 0.25 | 0.09 | 1.77 | 0.61 |
+| Standard, 2560 × 1440 | 0.27 | 0.10 | 3.88 | 1.03 |
+| Compact, 1280 × 720 | 0.15 | 0.07 | 1.19 | 0.35 |
+
+The frame in which a cascade takes a new view still pays for the whole cascade. The copies of static depth that this needs come out of the [shadow pool](graphics-memory.md) and are the first to go when it is full. A creeping sun now uses as many as a still one: up to 48 MiB more than before in the standard profile and 12 MiB more in the compact one. Without a copy a cascade is drawn whole whenever something in it moves.
 
 Casters were collected within about 140 m of the eye. Each distant cascade now collects its own list: every caster within the cascade's half diagonal of the focus, which leaves a margin past the sphere for a tall caster outside it. With distant cascades on, the near and far pair also takes casters by distance from the focus, so a camera far from its focus leaves no unshadowed ring around it.
 

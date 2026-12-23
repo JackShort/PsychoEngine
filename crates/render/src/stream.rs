@@ -228,6 +228,7 @@ impl Resources{
         let (wh,nwh)=v.sun_dynamic_split_hashes();
         state.static_hashes=sh;
         state.static_counts=sc;
+        state.static_places=v.sun_static_places();
         state.dynamic_hashes=dh;
         state.dynamic_counts=dc;
         state.wind_hashes=wh;
@@ -248,6 +249,7 @@ impl Resources{
             }else{
                 let h=(self.shadow_count as u64).wrapping_mul(0x9e3779b97f4a7c15);
                 state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.static_places[k]=state.static_places[k].wrapping_mul(0x100000001b3)^h;
                 state.static_counts[k]+=1;
             }
         }
@@ -260,6 +262,7 @@ impl Resources{
                 state.dynamic_counts[k]+=self.instances.cascade_counts[k];
             }else{
                 state.static_hashes[k]=state.static_hashes[k].wrapping_mul(0x100000001b3)^h;
+                state.static_places[k]=state.static_places[k].wrapping_mul(0x100000001b3)^h;
                 state.static_counts[k]+=self.instances.cascade_counts[k];
             }
         }

@@ -2208,7 +2208,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
       r.local.plan.detail=r.world.visuals.as_mut().map(|v|v.turn_cut(look)).unwrap_or_default();
-      let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
+      let frustum_plan=r.distant.frustums(quality.cascades,shadows,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
+      frustum_plan.bind(&mut f,shadows);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
