@@ -17,7 +17,7 @@
 @group(1) @binding(13) var waterplane: texture_2d<f32>;
 
 fn filmSeafloor(p: vec2f) -> f32 {
-    let g = clamp((p + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
+    let g = clamp((p - sea[7].xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
     let i = min(vec2u(g), vec2u(254u));
     let a = g - vec2f(i);
     let j = i.y * 256u + i.x;
@@ -96,21 +96,22 @@ fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
     let upright = 1.0 - smoothstep(0.44, 0.82, abs(g.y) / max(1.0e-8, length(g)));
     let height = sea[0].x
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, eye.xz).x
-        + coastalSample(coast, oClamp, eye.xz).x;
+        + coastalSample(coast, oClamp, eye.xz - sea[7].xy).x;
     if (eye.y < height) {
         let fog = exp(-vec3f(0.41, 0.172, 0.119) * max(0.0, raw.a));
         return vec4f(mix(ambientSky() * vec3f(0.03, 0.13, 0.17), raw.rgb, fog), raw.a);
     }
-    if (raw.a <= 0.0 || max(abs(p.x), abs(p.z)) > 64.0 || abs(p.y - sea[0].x) > 5.0) {
+    let near = p.xz - sea[7].xy;
+    if (raw.a <= 0.0 || max(abs(near.x), abs(near.y)) > 64.0 || abs(p.y - sea[0].x) > 5.0) {
         return raw;
     }
-    let k = coastalSample(coast, oClamp, p.xz);
+    let k = coastalSample(coast, oClamp, near);
     var fringe = vec3f(0.0);
     var coatTint = vec3f(0.0);
     if (sea[5].x > 0.5 && k.z > 0.10 && upright > 0.01) {
-        let plane = smoothstep(0.0, 1.0, textureSampleLevel(waterplane, oClamp, coastUV(p.xz), 0.0).z);
+        let plane = smoothstep(0.0, 1.0, textureSampleLevel(waterplane, oClamp, coastUV(near), 0.0).z);
         if (plane < 0.96) {
-            let local = interactionSample(wake, oClamp, p.xz);
+            let local = interactionSample(wake, oClamp, near);
             let area = upright * (1.0 - plane) * smoothstep(0.08, 0.4, local.w);
             let wash = entrained(area, local.z, k.z);
             let dh = p.y - (sea[0].x + k.x + wavesSample(fftLong, fftMid, fftShort, oRepeat, p.xz).x);
@@ -148,7 +149,7 @@ fn surfaceSun(n: vec3f, v: vec3f, alpha: f32) -> vec3f {
         let incoming = irradiance() * shadowVis + lamps.diffuse;
         let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
         let outRgb = washFilmSample(
-            coatTint, p.xz, opening_place(p).xz, fringe.x, fringe.y, raw.a * inv_screen.y, fringe.z, incoming,
+            coatTint, near, opening_place(p).xz, fringe.x, fringe.y, raw.a * inv_screen.y, fringe.z, incoming,
             ambientSky(), sea[0].y, washDrift, bubbles, flow, oRepeat, oClamp,
         );
         return vec4f(outRgb, raw.a);

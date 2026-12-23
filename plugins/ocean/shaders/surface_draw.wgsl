@@ -99,11 +99,16 @@ fn behind(clip: vec4f, radius: f32) -> vec4f {
     return vec4f(clip.xy, max(clip.z, clip.w * exp2(-24.0 - 12.0 * t)), clip.w);
 }
 
+// A place on the coast's grid.
+fn near(p: vec2f) -> vec2f {
+    return p - sea[7].xy;
+}
+
 // Below ground with holes the sea goes on under land that is more than a beach,
 // as in shelf.rs. Rooms below can see it there.
 fn under_land(p: vec2f) -> bool {
     return (ocean.ids.w & 16u) != 0u
-        && textureSampleLevel(drive, oClamp, coastUV(p), 0.0).z < -0.5;
+        && textureSampleLevel(drive, oClamp, coastUV(near(p)), 0.0).z < -0.5;
 }
 
 @vertex fn vs_main(@builtin(vertex_index) v: u32) -> SeaVertex {
@@ -125,15 +130,15 @@ fn under_land(p: vec2f) -> bool {
     let radius = base * (exp2(st.y * log2(1.0 + max(2048.0, f.origin.w) / base)) - 1.0);
     let spot = f.eye.xz + radius * (cos(angle) * forward + sin(angle) * vec2f(-forward.y, forward.x));
     let oceanW = wavesSample(fftLong, fftMid, fftShort, oRepeat, spot);
-    let depthOffset = coastalSample(coast, oClamp, spot).x;
-    let film = interactionSample(wake, oClamp, spot).w;
-    let shallow = coastFade(spot) * (1.0 - smoothstep(0.021, 0.34, film));
-    let signedDepth = textureSampleLevel(drive, oClamp, coastUV(spot), 0.0).z;
+    let depthOffset = coastalSample(coast, oClamp, near(spot)).x;
+    let film = interactionSample(wake, oClamp, near(spot)).w;
+    let shallow = coastFade(near(spot)) * (1.0 - smoothstep(0.021, 0.34, film));
+    let signedDepth = textureSampleLevel(drive, oClamp, coastUV(near(spot)), 0.0).z;
     let sheet = film - signedDepth - 0.005 * (1.0 - smoothstep(0.0, 0.025, film));
     let displacement = mix(oceanW.x + depthOffset, sheet, select(shallow, 0.0, under_land(spot)));
     let height = datum + displacement * (1.0 - smoothstep(80.0, 650.0, radius));
     let pos = vec3f(spot.x, height, spot.y);
-    let speed = oceanW.y + interactionSample(wake, oClamp, spot).y;
+    let speed = oceanW.y + interactionSample(wake, oClamp, near(spot)).y;
     return SeaVertex(behind(f.clip * vec4f(pos, 1.0), radius), pos, speed);
 }
 
@@ -199,7 +204,7 @@ fn froth(p: vec2f, cap: f32, slope: vec2f, metres: f32, wash: f32) -> f32 {
 }
 
 fn filmLevel(p: vec2f) -> f32 {
-    let uv = coastUV(p);
+    let uv = coastUV(near(p));
     return textureSampleLevel(wake, oClamp, uv, 0.0).w - textureSampleLevel(drive, oClamp, uv, 0.0).z;
 }
 
@@ -210,9 +215,10 @@ fn filmLevel(p: vec2f) -> f32 {
     let inv_screen = 1.0 / max(f.screen.xy, vec2f(1.0));
     let metres = dist * inv_screen.y;
     let q = p.xz;
-    let shore = coastalSample(coast, oClamp, q);
-    var local = interactionSample(wake, oClamp, q);
-    let interactionWeight = coastFade(q);
+    let grid = near(q);
+    let shore = coastalSample(coast, oClamp, grid);
+    var local = interactionSample(wake, oClamp, grid);
+    let interactionWeight = coastFade(grid);
     if (under_land(q)) { local.w = 20.0; } // open water, no film on land
     if (interactionWeight > 0.998 && local.w < 0.0035) { discard; }
     let halfTexel = vec2f(0.5 / 128.0);
@@ -224,8 +230,8 @@ fn filmLevel(p: vec2f) -> f32 {
     let fadeL = smoothstep(0.5, 2.14, metres);
     let gradient = swell.zw * (1.0 - 0.83 * fadeL) + chop.zw * (1.0 - 0.92 * fadeM) + fine.zw * (1.0 - fadeS);
     let changes = vec2f(
-        coastalSample(coast, oClamp, q + vec2f(0.28, 0.0)).x - coastalSample(coast, oClamp, q - vec2f(0.28, 0.0)).x,
-        coastalSample(coast, oClamp, q + vec2f(0.0, 0.28)).x - coastalSample(coast, oClamp, q - vec2f(0.0, 0.28)).x,
+        coastalSample(coast, oClamp, grid + vec2f(0.28, 0.0)).x - coastalSample(coast, oClamp, grid - vec2f(0.28, 0.0)).x,
+        coastalSample(coast, oClamp, grid + vec2f(0.0, 0.28)).x - coastalSample(coast, oClamp, grid - vec2f(0.0, 0.28)).x,
     ) / 0.56;
     var slope = gradient + changes;
     if (interactionWeight > 0.995 && local.w < 0.34) {
@@ -239,7 +245,7 @@ fn filmLevel(p: vec2f) -> f32 {
     var n = normalize(vec3f(-slope.x, 1.0, -slope.y));
     let eyeWater = sea[0].x
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, f.eye.xz).x
-        + coastalSample(coast, oClamp, f.eye.xz).x;
+        + coastalSample(coast, oClamp, near(f.eye.xz)).x;
     if (f.eye.y < eyeWater) {
         let opticalDepth = exp(-0.32 * dist);
         let transmission = skyRay(normalize(-view + 0.22 * n), 0.55);
@@ -274,7 +280,7 @@ fn filmLevel(p: vec2f) -> f32 {
     var skyVisibility = 1.0;
     var exposed = 1.0;
     if (sea[5].x > 0.5 && interactionWeight > 0.0) {
-        let rawMask = textureSampleLevel(waterplane, oClamp, coastUV(q), 0.0).zw;
+        let rawMask = textureSampleLevel(waterplane, oClamp, coastUV(grid), 0.0).zw;
         let mask = vec2f(smoothstep(0.0, 1.0, rawMask.x), rawMask.y);
         exposed = mask.x;
         chine = 4.0 * mask.x * (1.0 - mask.x) * smoothstep(0.28, 0.83, local.z);
@@ -290,7 +296,7 @@ fn filmLevel(p: vec2f) -> f32 {
     var velocity = vec2f(0.0);
     var filaments = vec3f(0.5, 0.5, 0.3);
     if (aeration > 0.001 && metres < 0.25) {
-        velocity = washCurrentSample(flow, oClamp, q, exposed);
+        velocity = washCurrentSample(flow, oClamp, grid, exposed);
         let trace = washTrace(sea[0].y);
         let base = still - sea[0].y * (sea[1].zw + 0.024 * sea[0].z * sea[1].xy);
         let drift = 0.21 * slope;
@@ -303,7 +309,7 @@ fn filmLevel(p: vec2f) -> f32 {
     let skyDiffuse = ambientSky() * skyVisibility;
     let lamps = harbourLight(p, n, view, alpha);
     let diffuse = skyDiffuse + (lamps.diffuse + incident * max(0.0, dot(n, f.sun.xyz))) * 0.33;
-    let sh = (1.0 - smoothstep(0.5, 7.0, local.w)) * coastFade(q);
+    let sh = (1.0 - smoothstep(0.5, 7.0, local.w)) * coastFade(grid);
     let crest = smoothstep(-0.14, 1.48, p.y - sea[0].x);
     let forward = power5(max(0.0, dot(-view, f.sun.xyz)));
     let transmitted = vec3f(0.017, 0.19, 0.146) * crest * (0.11 + 0.62 * forward) * incident;
@@ -317,7 +323,7 @@ fn filmLevel(p: vec2f) -> f32 {
 
     let openSea = smoothstep(0.15, 0.35, length(gradient)) * smoothstep(0.15, 0.74, swell.x + chop.x);
     let cap = select(0.0, openSea, (u32(sea[4].y) & 1u) != 0u);
-    let offshore = (1.0 - coastFade(q)) * cap;
+    let offshore = (1.0 - coastFade(grid)) * cap;
     let coating = mix(0.36, 0.76, sh) * shore.z * (0.35 + 0.65 * shore.z);
     let taper = smoothstep(0.003, 0.021, local.w) * (1.0 - smoothstep(0.045, 0.245, local.w));
     let lace = taper * smoothstep(0.08, 0.63, shore.z) * interactionWeight;
@@ -351,7 +357,7 @@ fn filmLevel(p: vec2f) -> f32 {
     if (wash > 0.01) {
         let washDrift = sea[1].zw + 0.024 * sea[0].z * sea[1].xy;
         color = washFilmSample(
-            color, q, still, 0.0, wash, metres, exposed, incident + lamps.diffuse,
+            color, grid, still, 0.0, wash, metres, exposed, incident + lamps.diffuse,
             ambientSky(), sea[0].y, washDrift, bubbles, flow, oRepeat, oClamp,
         );
     }

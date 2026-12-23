@@ -12,8 +12,14 @@ pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
 }
 
 /// How far from the middle of the detailed water its ground is looked up: 64 m on the grid, the
-/// 14 m that a wave came over, and some spare.
+/// 14 m that a wave came over, and the 3 m that the actor in its middle may be ahead.
 pub const SIGHT: f32 = 82.0;
+
+/// How far a point is from the middle of the detailed water, along the farther axis.
+#[inline]
+pub fn reach(sea: &[Row], x: f32, z: f32) -> f32 {
+    (x - sea[7][0] + 0.25).abs().max((z - sea[7][1] + 0.25).abs())
+}
 
 fn terrain_bed(terrain: &Terrain, level: f32, x: f32, z: f32) -> f32 {
     terrain.ground(x, z).unwrap_or(level - 10_000.0)
@@ -45,7 +51,7 @@ fn floor(packet: &[Row], terrain: &Terrain, p: [f32; 2]) -> f32 {
 pub fn contact(sea: &[Row], basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (Sample, f32, bool) {
     let level = sea[0][0];
     let shelf = sea[4][1] as u32 & 256 != 0;
-    let outside = (x + 0.25).abs().max((z + 0.25).abs());
+    let outside = reach(sea, x, z);
     let taper = if shelf {
         1.0 - smooth(57.5, 63.75, outside)
     } else {

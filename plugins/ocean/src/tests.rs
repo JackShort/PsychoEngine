@@ -1058,8 +1058,9 @@ fn water_keeps_its_place_when_the_frame_origin_moves() {
     world::fixtures::streamed(proj, source, registry, 180, |run| {
         let state = run.plugin_state("ocean").unwrap().as_any().downcast_ref::<OceanState>().unwrap();
         let [dx, _, dz] = run.frame_shift();
-        // Waves are interpolated between points 1.5 m apart, so they differ by a centimetre.
-        let sea = [[60.0, -45.0], [70.0, 30.0], [130.5, -70.0], [-90.0, 50.0]].map(|[x, z]| {
+        // Waves are interpolated between points 1.5 m apart, so they differ by a centimetre. The
+        // last two are in the surf beside the skerry, while the courier is near.
+        let sea = [[60.0, -45.0], [70.0, 30.0], [130.5, -70.0], [-90.0, 50.0], [28.3, 7.2], [24.4, 9.4]].map(|[x, z]| {
             let at = vec3(x + dx, 0.0, z + dz);
             [at.x, state.sample(at, run.state.tick as f32 / 60.0).unwrap().height, at.z]
         });

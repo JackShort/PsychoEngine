@@ -12,7 +12,7 @@ pub type Sea = Vec<Row>;
 pub type ModesPacket = [Row; 823];
 pub type Sample = (f32, [f32; 3], [f32; 3]);
 
-pub const SEA_HEADER_WORDS: usize = 7;
+pub const SEA_HEADER_WORDS: usize = 8;
 pub const SEA_MIN_WORDS: usize = 48;
 
 pub fn empty_sea() -> Sea {

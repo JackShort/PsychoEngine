@@ -130,6 +130,9 @@ pub struct OceanState {
     pub bodies_frame: [f32; 3],
     /// The same since `config.dry` was given.
     pub dry_frame: [f32; 3],
+    /// The middle in XZ of the 128 m where the coast, foam and wakes are worked out. It stays
+    /// at the origin unless the world is streamed, and follows `cells.focus` there.
+    pub coast: [f32; 2],
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub basis: Modes,
@@ -238,6 +241,7 @@ impl OceanState {
             frame: [0.0; 3],
             bodies_frame: [0.0; 3],
             dry_frame: [0.0; 3],
+            coast: [0.0; 2],
             basis: Modes::EMPTY,
             sea_packet: waves::empty_sea(),
             modes_packet: [[0.0; 4]; 823],
@@ -292,6 +296,7 @@ impl OceanState {
             rock_off as f32,
             imp_tick_off as f32,
         ];
+        self.sea_packet[7][..2].copy_from_slice(&self.coast);
         self.sea_packet[hull_off..hull_off + hull_count * 4]
             .copy_from_slice(&self.hull_packet[..hull_count * 4]);
         for (i, imp) in self.impulses.iter().enumerate() {
@@ -327,6 +332,7 @@ impl OceanState {
         for frame in [&mut self.frame, &mut self.bodies_frame, &mut self.dry_frame] {
             shift_place(frame, delta);
         }
+        self.coast = (Vec2::from(self.coast) + add.xz()).to_array();
         self.spectral.level += add.y;
         if let Some(authored) = &mut self.config.spectral {
             authored.level += add.y;
@@ -388,8 +394,22 @@ impl OceanState {
         self.live_ground = Some(stage.terrain.clone());
         Ok(())
     }
-    fn live_ground(&self) -> &Terrain {
+    pub(crate) fn live_ground(&self) -> &Terrain {
         self.live_ground.as_ref().unwrap_or(&self.terrain_snapshot)
+    }
+
+    /// Keep the coast around what the cells of a streamed world follow, in steps of 2 m so that
+    /// its half-metre grid lies the same in the world after every step.
+    fn follow(&mut self, ctx: &TickCtx<'_>) {
+        let Some(region) = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
+            return;
+        };
+        let focus = region.world.grid.focus.as_ref().and_then(|id| ctx.poses.get(id));
+        let at = focus.map_or(Vec2::ZERO, |pose| Vec3::from(pose.translation).xz());
+        if (at - Vec2::from(self.coast)).abs().max_element() > 3.0 {
+            let frame = Vec2::from(self.frame_xz());
+            self.coast = (((at - frame) * 0.5).round() * 2.0 + frame).to_array();
+        }
     }
 
     /// Take the decks, the wakes and the hulls from the bodies as they are now. Answers with the
@@ -973,10 +993,11 @@ impl PluginState for OceanState {
             w.f32s(&rock.position);
         }
 
-        // Only a world whose origin has moved has these.
+        // Only a streamed world has these.
         let frames = [self.frame, self.bodies_frame, self.dry_frame];
-        if frames != [[0.0; 3]; 3] {
+        if frames != [[0.0; 3]; 3] || self.coast != [0.0; 2] {
             frames.iter().for_each(|frame| w.f32s(frame));
+            w.f32s(&self.coast);
         }
 
         w.0
@@ -1215,6 +1236,7 @@ impl PluginState for OceanState {
                 *frame = r.f32_array()?;
             }
         }
+        let coast = if r.pos < r.data.len() { r.f32_array()? } else { [0.0; 2] };
         if r.pos != r.data.len() {
             return Err("trailing bytes in pe-ocean snapshot".into());
         }
@@ -1233,6 +1255,7 @@ impl PluginState for OceanState {
         self.piece_parts = piece_parts;
         self.rocks = rocks;
         [self.frame, self.bodies_frame, self.dry_frame] = frames;
+        self.coast = coast;
         self.rebuild_derived(None);
         Ok(())
     }
@@ -1324,6 +1347,8 @@ impl SimPlugin for OceanPlugin {
         if ocean.hulls.len() > MAX_HULLS {
             return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));
         }
+
+        ocean.follow(ctx);
 
         // Refresh rock world positions from physics / presentation poses.
         for (id, rock) in ocean.rocks.iter_mut() {
