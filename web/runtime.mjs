@@ -219,7 +219,7 @@ const virtualPages=new VirtualPages({
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
-let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, loadGeneration = 0, backgroundRequest = false
+let recoveryCount = 0, lastLoss = -Infinity, activeLoads = 0, activePages = 0, loadGeneration = 0, backgroundRequest = false
 // Slot and edge of the material maps among the active loads.
 const reading = []
 const held = new Set(), failed = new Set(), failedDetails = new Map(), complete = []
@@ -747,9 +747,11 @@ const startupUploadMs=12
 // Reads at once, and the decoded bytes they may hold. That is several 1K
 // pairs, but still one 2K pair at a time.
 const startupReads=4,startupBytes=64*1024*1024
-// How long a frame during play may go on uploading maps whose blocks are
-// ready, and how many are read at once.
-const playUploadMs=2,playReads=3
+// How long a frame during play may go on uploading geometry pages and maps
+// whose blocks are ready, how many maps are read at once, and how many pages
+// may be on their way or wait for their upload. A page holds some 20 KB.
+const playUploadMs=2,playReads=3,playPages=16
+const isPage=item=>item.id>=0
 // Base maps go first, and detail waits for the last of them, so none can
 // replace its own detail.
 function startEarly(){
@@ -777,7 +779,8 @@ function stream(earlyOnly=false) {
   }
   // One upload a frame, and more while the next is only a copy.
   const begin=now()
-  while(upload()&&now()-begin<playUploadMs&&complete.length&&complete[0].id<0&&encoded(complete[0].bytes));
+  const copy=item=>isPage(item)||!item.background&&encoded(item.bytes)
+  while(upload()&&now()-begin<playUploadMs&&complete.length&&copy(complete[0]));
   // A graphics card without block formats takes a 2048 pair as 42.7 MiB with
   // mips. Then one map starts a frame, detail waits for an idle queue, and at
   // most one large packet is in flight. In blocks a pair is a quarter of that,
@@ -786,20 +789,18 @@ function stream(earlyOnly=false) {
   // Gate the selected job, including retries, while a sliced packet is live.
   followGoals()
   const blocks=blockFormat()!==0
-  let reads=blocks?playReads:2
-  while(materialRequests.length&&activeLoads<reads&&complete.length<reads){
+  const reads=blocks?playReads:2,staged=complete.filter(i=>!isPage(i)).length
+  while(materialRequests.length&&activeLoads<reads&&staged<reads){
     const detail=reading.filter(r=>r.edge>512)
     const layer=blocks
       // Two at a time, one per decoder. The third read stays free for base maps.
       ?nextMaterial(detail.length<2,detail.length>0,
         [...reading.filter(r=>r.edge<=512).map(r=>r.slot),...complete.filter(i=>i.id<0&&i.edge<=512).map(i=>-1-i.id)])
-      :nextMaterial(activeLoads===0&&complete.length===0,detail.length>0)
+      :nextMaterial(activeLoads+activePages===0&&complete.length===0,detail.length>0)
     if(layer)loadMaterial(layer)
     if(!layer||!blocks)break
   }
-  // Materials leave one more read for mesh pages.
-  if(blocks)reads++
-  if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!complete.length){
+  if(backgroundRequest&&!materialRequests.length&&!activeLoads&&!activePages&&!complete.length){
     const job=loadGeneration
     backgroundRequest=false
     activeLoads++
@@ -822,15 +823,16 @@ function stream(earlyOnly=false) {
   if(decoders.length&&!materialRequests.length&&!activeLoads&&!virtualPages.busy&&decoders.every(d=>!d.jobs.size))for(const d of decoders.slice())stopDecoder(d)
   // An evicted hierarchy page, or one refused room, may be fetched again.
   if (renderer.released) for (const id of renderer.released()) held.delete(id)
-  if (activeLoads >= reads) return
+  let pages = activePages+complete.filter(isPage).length
+  if (pages >= playPages) return
   for (const id of renderer.requests()) {
-    // At most one staged packet beside the running jobs.
-    if (activeLoads >= reads || activeLoads+complete.length > reads) break
+    if (pages >= playPages) break
     if (held.has(id) || failed.has(id)) continue
     const file = scenery.pages.find(p=>p.id===id)
     if (!file) continue
     held.add(id)
-    activeLoads++
+    pages++
+    activePages++
     const job = loadGeneration
     const url = levelPrefix+'scenery/'+file.name+'.mesh'
     asset(url,false,streamAbort.signal)
@@ -839,7 +841,7 @@ function stream(earlyOnly=false) {
        if (job!==loadGeneration) return
        failed.add(id)
        recordDetailFailure(`mesh:${id}`, {kind:'mesh', id, name:file.name+'.mesh', url, reason:message(e)}, 'Detail unavailable. Keeping distant scenery.')
-     }).finally(()=>activeLoads--)
+     }).finally(()=>activePages--)
   }
 }
 // Maps load with the frames, which stop while the tab is hidden. The ones the
@@ -984,7 +986,7 @@ async function render(data) {
   // Before opening controls are usable, only opted-in startup maps may load.
   // A completed upload affects the next draw. Sample before and after dispatch
   // so this frame cannot claim detail while applying or requesting more work.
-  const settled=()=>!materialRequests.length&&!activeLoads&&!complete.length&&!backgroundRequest
+  const settled=()=>!materialRequests.length&&!activeLoads&&!activePages&&!complete.length&&!backgroundRequest
   const detail=!data.deferDetail&&settled()
   if(!data.deferDetail)stream(data.earlyOnly)
   const streamed=now()
@@ -1020,7 +1022,7 @@ async function render(data) {
       ...(cameraArm&&{cameraArm}),...((views.length||image)&&{views:JSON.parse(renderer.viewLayout()).views.map(v=>v.port)}),...(image&&{stereo:image}),
       breakdown,worker:now()-before,memory:decoders.reduce((sum,d)=>sum+d.bytes,wasm.memory.buffer.byteLength),
       detail:settledNow,detailComplete:settledNow&&failedDetail.length===0,...(failedDetail.length&&{failedDetail}),
-      complete:Math.max(1,held.size-activeLoads-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
+      complete:Math.max(1,held.size-activeLoads-activePages-complete.length),sequence:data.sequence},image?[matrix.buffer,image]:[matrix.buffer])
 }
 function checkpoint(id) {
   if (!g) return

@@ -216,10 +216,12 @@ const STARTUP_UPLOADS: std::time::Duration = std::time::Duration::from_millis(12
 /// Reads at once, and the decoded bytes they may hold. That is several 1K
 /// pairs, but still one 2K pair at a time.
 const STARTUP_READS: usize = 4;
-/// How long a frame during play may go on uploading maps whose blocks are
-/// ready, and how many are read at once.
+/// How long a frame during play may go on uploading geometry pages and maps
+/// whose blocks are ready, and how many maps are read at once.
 const PLAY_UPLOADS: std::time::Duration = std::time::Duration::from_millis(2);
 const PLAY_READS: usize = 3;
+/// Geometry pages being read or waiting for their upload. They hold some 20 KB.
+const PLAY_PAGES: usize = 16;
 const STARTUP_BYTES: usize = 64 << 20;
 
 /// A single startup barrier, independent of simulation time. The target is
@@ -1787,6 +1789,15 @@ struct Item {
     offset: u32,
     background: bool,
 }
+impl Item {
+    fn page(&self) -> bool {
+        !self.background && self.id >= 0
+    }
+    /// Whether its upload is only a copy: nothing is left to decode or encode.
+    fn copy(&self) -> bool {
+        self.page() || encoded(&self.packet)
+    }
+}
 
 /// What the player asks of a renderer, and can go back to.
 struct Choice {
@@ -1879,6 +1890,8 @@ pub struct Runtime {
     virtual_pages: VirtualPageStream,
     background: bool,
     active: usize,
+    /// Geometry pages being read. `active` counts the other reads.
+    paging: usize,
     /// Edges of the material maps among the active reads.
     reading: Vec<(u32, u32)>,
     tx: Sender<(u64, Loaded, Option<Vec<u8>>, Res<Vec<u8>>)>,
@@ -2033,6 +2046,7 @@ impl Runtime {
             virtual_pages: VirtualPageStream::default(),
             background: false,
             active: 0,
+            paging: 0,
             reading: vec![],
             tx,
             rx,
@@ -2799,7 +2813,10 @@ impl Runtime {
         }
     }
     fn load(&mut self, name: String, kind: Loaded) {
-        self.active += 1;
+        match kind {
+            Loaded::Page(_) => self.paging += 1,
+            _ => self.active += 1,
+        }
         let tx = self.tx.clone();
         let generation = self.generation;
         let job = self.bundle.job(&name);
@@ -2883,7 +2900,10 @@ impl Runtime {
                 }
                 continue;
             }
-            self.active = self.active.saturating_sub(1);
+            match kind {
+                Loaded::Page(_) => self.paging = self.paging.saturating_sub(1),
+                _ => self.active = self.active.saturating_sub(1),
+            }
             if let Loaded::Material { slot, edge, .. } = kind
                 && let Some(i) = self.reading.iter().position(|r| *r == (slot, edge))
             {
@@ -3015,19 +3035,20 @@ impl Runtime {
         self.follow_goals();
         // One upload a frame, and more while the next is only a copy.
         let begin = Instant::now();
-        while self.upload() && begin.elapsed() < PLAY_UPLOADS && self.complete.front().is_some_and(|i| encoded(&i.packet)) {}
+        while self.upload() && begin.elapsed() < PLAY_UPLOADS && self.complete.front().is_some_and(Item::copy) {}
         // A graphics card without block formats takes a 2048 pair as 42.7 MiB
         // with mips. Then one map starts a frame, detail waits for an idle
         // queue, and at most one large packet is in flight. In blocks a pair
         // is a quarter of that, so only the reads are bounded.
         let blocks = self.block_format() != 0;
         let reads = if blocks { PLAY_READS } else { 2 };
-        while !self.requests.is_empty() && self.active < reads && self.complete.len() < reads {
+        let staged = self.complete.iter().filter(|i| !i.page()).count();
+        while !self.requests.is_empty() && self.active < reads && staged < reads {
             let allow_extra = if blocks {
                 // Two at a time, and the third read stays free for base maps.
                 self.reading.iter().filter(|r| r.1 > 512).count() < 2
             } else {
-                self.active == 0 && self.complete.is_empty()
+                self.active + self.paging == 0 && self.complete.is_empty()
             };
             let Some(request) = self.next_material(allow_extra) else {
                 break;
@@ -3037,9 +3058,7 @@ impl Runtime {
                 break;
             }
         }
-        // Materials leave one more read for mesh pages.
-        let reads = if blocks { PLAY_READS + 1 } else { 2 };
-        if self.background && self.requests.is_empty() && self.active == 0 && self.complete.is_empty() {
+        if self.background && self.requests.is_empty() && self.active + self.paging == 0 && self.complete.is_empty() {
             self.background = false;
             let name = format!("{}background.sky", self.level_prefix);
             self.load(name, Loaded::Background);
@@ -3055,7 +3074,8 @@ impl Runtime {
                 self.held.remove(&id);
             }
         }
-        if self.active >= reads {
+        let mut pages = self.paging + self.complete.iter().filter(|i| i.page()).count();
+        if pages >= PLAY_PAGES {
             return;
         }
         let wanted = match &self.view {
@@ -3063,8 +3083,7 @@ impl Runtime {
             _ => return,
         };
         for id in wanted {
-            // At most one staged packet beside the running jobs.
-            if self.active >= reads || self.active + self.complete.len() > reads {
+            if pages >= PLAY_PAGES {
                 break;
             }
             if self.held.contains(&id) || self.failed.contains(&(id as i64)) {
@@ -3075,6 +3094,7 @@ impl Runtime {
             };
             self.held.insert(id);
             self.load(name, Loaded::Page(id));
+            pages += 1;
         }
     }
     /// What the renderer holds and drew last. [`Event::Statistics`] brings it

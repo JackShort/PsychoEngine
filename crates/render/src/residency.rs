@@ -312,6 +312,8 @@ impl Residency{
         self.limit=bytes.unwrap_or(self.budget);
         self.limit
     }
+    #[cfg(test)]
+    fn fits(&self,v:u32,i:u32,demand:&Demand)->bool{self.bytes(v,i)<=self.vacancy(demand)}
     fn bytes(&self,v:u32,i:u32)->usize{v as usize*self.stride+i as usize*4}
     fn evictable(&self,page:u32,entry:&Entry,demand:&Demand)->bool{
         demand.seen>=entry.installed+HOLD&&demand.last(page)+HOLD<=demand.seen
@@ -333,13 +335,11 @@ impl Residency{
             self.evicted.insert(page);
         }
     }
-    /// Whether a page of this size could be installed now, counting the
-    /// space eviction may free. Fragmentation can still defer it.
-    pub fn admissible(&self,v:u32,i:u32,demand:&Demand)->bool{
-        let bytes=self.bytes(v,i);
-        if bytes>self.limit||v>self.vertices.capacity()||i>self.indices.capacity(){return false}
-        let spare=self.candidates(demand).iter().map(|p|self.entries[p].bytes).sum::<usize>();
-        self.used+bytes<=self.limit.saturating_add(spare)
+    /// Bytes of pages that could be installed now, counting the space eviction
+    /// may free. Fragmentation can still defer one.
+    pub fn vacancy(&self,demand:&Demand)->usize{
+        let spare=self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand)).map(|(_,e)|e.bytes).sum::<usize>();
+        self.limit.saturating_add(spare).saturating_sub(self.used)
     }
     fn place(&mut self,v:u32,i:u32)->Option<(u32,u32)>{
         let a=self.vertices.alloc(v)?;
@@ -517,10 +517,10 @@ mod tests{
         d=demand(30,&[(32,23),(34,29)]);
         assert!(r.candidates(&d).is_empty());
         assert!(r.admit(35,10,30,30,&d).is_none());
-        assert!(!r.admissible(10,30,&d));
+        assert!(!r.fits(10,30,&d));
         // Returning to 33 re-installs it once 32 goes quiet.
         d=demand(40,&[(32,31),(34,39)]);
-        assert!(r.admissible(10,30,&d));
+        assert!(r.fits(10,30,&d));
         assert_eq!(r.admit(33,10,30,40,&d).unwrap().evicted,[32]);
         let report=r.report(&d);
         assert_eq!((report["evictions"].as_u64(),report["returns"].as_u64(),report["deferred"].as_u64()),(Some(2),Some(1),Some(2)));
@@ -537,7 +537,7 @@ mod tests{
         r.admit(33,10,30,1,&d).unwrap();
         // Larger than the ceiling. No resident page may go for it.
         assert!(r.admit(34,40,120,50,&d).is_none());
-        assert!(!r.admissible(40,120,&d));
+        assert!(!r.fits(40,120,&d));
         assert_eq!(r.resident().count(),2);
         r.set_limit(Some(small));
         assert_eq!(r.trim(&d),[32]);

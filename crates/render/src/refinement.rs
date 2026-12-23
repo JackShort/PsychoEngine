@@ -235,7 +235,8 @@ const REFUSED:u64=600;
 struct Need{
     output:f32,
     pool:f32,
-    /// Page marks from before the last change have run out.
+    /// Page marks from before the last change have run out. For a full pool, also
+    /// those of the view before a cut, which count beside the new view until then.
     settled:bool,
     refused:f32,
 }
@@ -301,6 +302,8 @@ pub(crate) struct Cuts{
     adjusted:u64,
     /// What the views need of the page pool, as a share of its budget.
     pub crowd:f32,
+    /// The last observed frame at which the pool held all that was asked for.
+    roomy:u64,
     /// The last scale that crowded the pool, and until which frame it is
     /// not tried again.
     refused:(f32,u64),
@@ -460,7 +463,7 @@ impl Cuts{
         let skinned_gpu=SkinnedGpu::new(device,&records,&elements,&bones);
         let bytes=[&nodes,&placements,&addresses,&status,&commands,&compacted,&sw_queue,&feedback,&floors,&grants].into_iter().chain(&ring).map(|v|v.size()as usize).sum::<usize>()+skinned_gpu.as_ref().map_or(0,|s|s.bytes);
         Ok(Some(Self{prototype,bytes,records,elements,pages,committed:offsets.clone(),offsets,committed_extent:extent.clone(),extent,nodes,placements,addresses,floors,grants,sw_queue,
-            sizing,bones,skinned_gpu,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,crowd:0.,refused:(0.,0),cpu_ms:0.,status,commands,compacted,feedback,
+            sizing,bones,skinned_gpu,floor_rows,posed:vec![],output,cap:output,scale:1.,adjusted:0,crowd:0.,roomy:0,refused:(0.,0),cpu_ms:0.,status,commands,compacted,feedback,
             pipelines,bindings:RefCell::new(vec![]),ring,readback:Arc::default(),upload:Vec::new(),frame:0}))
     }
     /// Publish a page after its vertex and index writes are queued.
@@ -509,7 +512,9 @@ impl Cuts{
         if pixels>=0.||s.frame<self.adjusted||s.latest.len()<FIELDS{return}
         let demand=s.latest[18] as f32;
         let output=self.cap as f32;
-        let need=Need{output:demand/output.max(1.),pool:self.crowd,settled:s.frame>=self.adjusted+crate::residency::HOLD,
+        if self.crowd<=1.{self.roomy=s.frame}
+        let lasting=self.crowd<=1.||s.frame>=self.roomy+2*crate::residency::HOLD;
+        let need=Need{output:demand/output.max(1.),pool:self.crowd,settled:lasting&&s.frame>=self.adjusted+crate::residency::HOLD,
             refused:if self.frame<self.refused.1{self.refused.0}else{0.}};
         let next=need.scale(self.scale);
         drop(s);
@@ -964,10 +969,13 @@ impl crate::stream::Resources{
         requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
         let mut out=Vec::with_capacity(requested.len()+self.requests.len());
         let mut seen=BTreeSet::new();
-        // A hierarchy page that cannot find room waits until the cut lets
-        // a resident page go, instead of being fetched and refused.
-        let room=|id|self.visuals.as_ref().is_none_or(|v|v.admissible(&self.manifest,id));
-        let mut add=|id|if !self.resident.contains(&id)&&room(id)&&seen.insert(id){out.push(id)};
+        // The pages wanted most share the room there is. The others wait until
+        // the cut lets a resident page go, instead of being fetched and refused.
+        let (mut vacancy,sizes)=self.visuals.as_ref().map_or((usize::MAX,None),|v|v.vacancy());
+        let mut add=|id|if !self.resident.contains(&id)&&seen.insert(id){
+            let bytes=sizes.and_then(|s|s.get(&id)).copied().unwrap_or(0);
+            if bytes<=vacancy{vacancy-=bytes;out.push(id)}
+        };
         for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id)}
         for &id in &self.requests{add(id)}
         for (_,id) in requested{add(id)}

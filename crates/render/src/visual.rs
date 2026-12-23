@@ -3677,13 +3677,13 @@ impl Visuals {
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }
     }
-    /// Whether a missing hierarchy page has room to land now. Other pages
-    /// always do.
-    pub fn admissible(&self,manifest:&Manifest,page:u32)->bool{
-        let (Some(c),Some(r))=(&self.cuts,&self.residency)else{return true};
-        if !c.pages.contains(&page){return true}
-        manifest.pages.iter().find(|p|p.id==page)
-            .is_some_and(|p|r.admissible(p.visual_vertices,p.visual_indices,&c.need()))
+    /// Bytes that missing hierarchy pages may take now, and the size of each
+    /// such page. Other pages always have room.
+    pub fn vacancy(&self)->(usize,Option<&BTreeMap<u32,usize>>){
+        match (&self.cuts,&self.residency){
+            (Some(c),Some(r))=>(r.vacancy(&c.need()),Some(&r.sizes)),
+            _=>(usize::MAX,None),
+        }
     }
     pub fn residency_report(&self)->Value{
         match (&self.cuts,&self.residency){

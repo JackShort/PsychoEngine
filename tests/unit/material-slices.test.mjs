@@ -19,7 +19,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
   let clock=0
   const ctx={
     now:()=>slow?clock+=100:clock,
-    reading:[],activeLoads:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
+    reading:[],activeLoads:0,activePages:0,loadGeneration:1,backgroundRequest:false,levelPrefix:'',AbortController,streamAbort:new AbortController(),
     virtualPages:{reset(){}},
     decoders:[],complete:[],held:new Set(),failed:new Set(),failedDetails:new Map(),materialRequests:requests.slice(),
     scenery:{pages:Array.from({length:pages},(_,i)=>({id:i+1,name:'page'+i}))},
@@ -46,7 +46,7 @@ function stream(requests,{pages=0,prepare=decoded,slow=false}={}){
 }
 
 test('one staged packet yields to pages and prevents further large downloads until committed',async()=>{
-  const t=stream([layer(9),layer(6,1024)],{pages:12})
+  const t=stream([layer(9),layer(6,1024)],{pages:40})
   const {ctx,events,packets}=t
   let peak=0
   for(let i=0;i<35;i++){
@@ -54,7 +54,7 @@ test('one staged packet yields to pages and prevents further large downloads unt
     t.tick()
     assert(packets.length-n<=1)
     assert(ctx.activeLoads<=2)
-    peak=Math.max(peak,ctx.activeLoads+ctx.complete.length)
+    peak=Math.max(peak,ctx.activeLoads+ctx.complete.filter(i=>!(i.id>=0)).length)
     await settle()
   }
   assert(peak<=3)
@@ -66,7 +66,7 @@ test('one staged packet yields to pages and prevents further large downloads unt
   const committed=events.findIndex(e=>e[0]==='part'&&e[3]===20)
   assert(events.slice(first,committed).some(e=>e[0]==='page'))
   assert(events.findIndex(e=>e[1]==='materials/6-1024.mat')>committed)
-  assert.equal(events.filter(e=>e[0]==='page').length,12)
+  assert.equal(events.filter(e=>e[0]==='page').length,40)
   assert.equal(packets[0],packets[2])
   assert.notEqual(packets[0],packets[3])
   assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
@@ -143,21 +143,37 @@ test('maps that arrive as blocks upload several a frame, and detail waits only f
   demand[2]=.5;demand[4]=.4
   ctx.renderer.materialDemand=()=>demand
   t.tick()
-  // Both visible base maps and one more, but no detail of theirs, and a page.
+  // Both visible base maps and one more, but no detail of theirs, and the pages.
   const got=()=>events.filter(e=>e[0]==='get').map(e=>e[1])
-  assert.deepEqual(got(),['materials/2-512.mat','materials/4-512.mat','materials/1-512.mat','scenery/page0.mesh'])
+  assert.deepEqual(got(),['materials/2-512.mat','materials/4-512.mat','materials/1-512.mat','scenery/page0.mesh','scenery/page1.mesh'])
   await settle()
   const before=events.length
   t.tick()
-  // One page a frame as before, and every staged map beside it.
-  assert.deepEqual(events.slice(before).filter(e=>e[0]!=='get').map(e=>e[0]),['page','full','full','full'])
-  assert.deepEqual(got().slice(4,7),['materials/3-512.mat','materials/2-1024.mat','materials/4-2048.mat'])
+  // Every page and every staged map.
+  assert.deepEqual(events.slice(before).filter(e=>e[0]!=='get').map(e=>e[0]),['page','page','full','full','full'])
+  assert.deepEqual(got().slice(5,8),['materials/3-512.mat','materials/2-1024.mat','materials/4-2048.mat'])
   for(let i=0;i<12;i++){await settle();t.tick()}
   assert.equal(events.filter(e=>e[0]==='page').length,2)
   assert.equal(events.filter(e=>e[0]==='full').length,4)
   assert.equal(events.filter(e=>e[0]==='part'&&e[3]===20).length,3)
   assert.equal(ctx.complete.length+ctx.activeLoads+ctx.materialRequests.length,0)
   assert.deepEqual(t.warnings,[])
+})
+
+test('geometry pages load many at a time and share the upload time of a frame',async()=>{
+  for(const slow of [false,true]){
+    const t=stream([],{pages:40,slow})
+    const count=kind=>t.events.filter(e=>e[0]===kind).length
+    t.tick()
+    assert.equal(count('get'),16)
+    await settle()
+    t.tick()
+    // A slow upload ends the frame's share after one page, and one more is asked for.
+    assert.deepEqual([count('page'),count('get')],slow?[1,17]:[16,32])
+    for(let i=0;i<45;i++){await settle();t.tick()}
+    assert.deepEqual([count('page'),count('get')],[40,40])
+    assert.equal(t.ctx.complete.length+t.ctx.activePages,0)
+  }
 })
 
 test('a failed partial upload leaves no dangling job and the next packet can proceed',async()=>{
