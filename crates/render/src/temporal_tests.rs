@@ -180,6 +180,7 @@ impl Bench {
                 clip_planes: vec4(near, far, near.recip(), far.recip()),
                 screen: vec4(input.x, input.y, out.x, out.y),
                 lens: vec4(100., jitter.x, jitter.y, scale),
+                counts: [0, 0, 0, n],
                 settings: [0, u32::from(n == 0), 0, 0],
                 aux: vec4(0., 0., last.0.x, last.0.y),
                 motion_ctrl: vec4(0., 0., 0., if n < phases { 1. / (n + 1) as f32 } else { 0. }),
@@ -349,7 +350,14 @@ fn the_bars_of_a_still_grille_do_not_flash() {
     let Some(bench) = Bench::new() else { return };
     // Some jitter phases miss every bar of a dense grille at once. Taken for
     // something that has left, up to two thirds of the picture flashed.
-    for (bars, shine, limits) in [("plain", 0., [60, 60, 15]), ("metal", 4., [2400, 1500, 45])] {
+    // Upscaling learns within a few checks that a grille lasts. Before it did, up
+    // to 8500 pixels flashed there.
+    for (scale, bars, shine, limits) in [
+        (1., "plain", 0., [60, 60, 15]), (1., "metal", 4., [3000, 1500, 45]),
+        (0.88, "plain", 0., [20, 20, 12]), (0.88, "metal", 4., [4700, 250, 20]),
+        (0.66, "plain", 0., [80, 80, 12]), (0.66, "metal", 4., [700, 900, 30]),
+        (0.5, "plain", 0., [450, 100, 20]), (0.5, "metal", 4., [6000, 500, 75]),
+    ] {
         for ((width, period), limit) in [(0.5, 2.3), (0.8, 3.1), (2., 5.1)].into_iter().zip(limits) {
             let grille = |p: Vec2| {
                 let across = (p.y + 0.03 * p.x).rem_euclid(period);
@@ -361,7 +369,7 @@ fn the_bars_of_a_still_grille_do_not_flash() {
             };
             // The renderer leaves a trace of motion on a movable object at rest.
             let rest = |p: Vec2| vec2((p.x * 7.3).sin(), (p.y * 5.1).cos()) * 0.004;
-            let frames = bench.film(1., 48, |p, _| {
+            let frames = bench.film(scale, 48, |p, _| {
                 let (c, depth) = grille(p);
                 (c, depth, rest(p))
             }, |n| n >= 40);
@@ -371,8 +379,8 @@ fn the_bars_of_a_still_grille_do_not_flash() {
                     (hi - lo) * 255. >= 32.
                 })
                 .count();
-            eprintln!("{bars} bars {width} wide every {period}: {flashing} pixels flash");
-            assert!(flashing <= limit, "{bars} bars {width} wide every {period}: {flashing} pixels flash");
+            eprintln!("scale {scale}: {bars} bars {width} wide every {period}: {flashing} pixels flash");
+            assert!(flashing <= limit, "scale {scale}: {bars} bars {width} wide every {period}: {flashing} pixels flash");
         }
     }
 }

@@ -874,18 +874,30 @@ fn own_motion(at:vec2f)->f32{
     let still=at-uv_for(f.previous*vec4f(p,1.));
     return length((textureLoad(vectors,texel,0).xy-still)*f.screen.xy);
 }
-// The lowest bit of the half-float depth in the history marks a pixel whose
-// colour cannot stand for a still detail: something moving by itself was there,
-// or all it held was replaced. The depth keeps nine mantissa bits, a step of at most .2%, which is
-// half the smallest difference the tests below act on.
-fn mark_depth(d:f32,left:bool)->f32{
-    let bits=pack2x16float(vec2f(clamp(d,-65472.,65472.),0.))&0xfffeu;
-    return unpack2x16float(bits|select(0u,1u,left)).x;
+// The lowest bits of the half-float depth in the history hold what the last
+// frames told of a pixel. LEFT: its colour cannot stand for a still detail, as
+// something moving by itself was there, or all it held was replaced. Upscaling
+// takes a second bit to tell a fine detail that stays, such as a grille, from the
+// rim of something that passes: it had contrast at one check, or at two in a row.
+// The depth is off by .1% at most, or .3% when upscaling, less than the smallest
+// difference the tests below act on.
+const LEFT:u32=1u;
+const LEARNING:u32=2u;
+const LASTING:u32=3u;
+// Checks are this many frames apart: longer than a rim takes to pass, and never
+// in step with the 16 jitter phases.
+const DETAIL_CHECK:u32=7u;
+const DETAIL_CONTRAST:f32=.25;
+fn with_state(d:f32,state:u32,mask:u32)->f32{
+    let bits=pack2x16float(vec2f(clamp(d,-65472.,65472.),0.));
+    return unpack2x16float((bits&(0xffffu^mask))|state).x;
 }
-fn marks(d:vec4f)->u32{
-    let bits=vec2u(pack2x16float(d.xy),pack2x16float(d.zw))&vec2u(0x00010001u);
-    return countOneBits(bits.x)+countOneBits(bits.y);
+fn marks(d:vec4f,mask:u32)->u32{
+    let bits=vec4u(pack2x16float(vec2f(d.x,0.)),pack2x16float(vec2f(d.y,0.)),pack2x16float(vec2f(d.z,0.)),pack2x16float(vec2f(d.w,0.)));
+    return dot(select(vec4u(0u),vec4u(1u),(bits&vec4u(mask))==vec4u(LEFT)),vec4u(1u));
 }
+// How much of a difference in tone-mapped colour the display shows at this luma.
+fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
 @fragment fn temporal(v:Quad)->@location(0) vec4f{
     let px=1./f.screen.xy;
     let half_in=px*.5;
@@ -893,6 +905,7 @@ fn marks(d:vec4f)->u32{
     let scale=clamp(select(f.screen.x/max(1.,f.screen.z),f.lens.w,f.lens.w>.01),.25,1.);
     let upscaling=scale<.99;
     let upscale_t=sat((1.-scale)*2.);
+    let mask=select(1u,3u,upscaling);
     let current=textureSampleLevel(image,interpolate_color,uv,0.);
     // Exact texel depth avoids bilinear sign cancellation across viewmodel (w<0) / world (w>0) boundaries.
     let img_max=vec2i(f.screen.xy)-vec2i(1);
@@ -1016,7 +1029,7 @@ fn marks(d:vec4f)->u32{
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
-        return vec4f(cur_rgb,mark_depth(out_w,moves));
+        return vec4f(cur_rgb,with_state(out_w,select(0u,LEFT,moves),mask));
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -1044,6 +1057,11 @@ fn marks(d:vec4f)->u32{
     let hist_px=clamp(vec2i(old*dim),vec2i(0),vec2i(dim)-vec2i(1));
     let exact_hw=textureLoad(history,hist_px,0).w;
     let hist_vm=exact_hw<0.;
+    let state=select(0u,pack2x16float(vec2f(exact_hw,0.))&3u,upscaling);
+    let lasting=state==LASTING;
+    // For history that is dropped below. Between the bars of a grille the depth
+    // jumps with the jitter, and nothing has left.
+    let gone=select(LEFT,0u,lasting&&!moves);
     let vm_case=has_vm||hist_vm;
     let cur_d_abs=abs(out_w);
     // One-sided depth-plane slope prevents false disocclusion on oblique planes
@@ -1112,7 +1130,7 @@ fn marks(d:vec4f)->u32{
     let normal_weight=mix(select(mix(base,stable_target,stable),base*layered,stale),mix(mix(.915,.935,upscale_t)-.14*reactive,mix(.86,.915,upscale_t),stable),adjacent);
     let weight=mix(normal_weight,pan_target,pan);
     let parked=jittered&&screen_motion<.20&&mismatch<.44&&reactive<.64&&!vm_case&&!hard_disocc;
-    if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,mark_depth(out_w,true));}
+    if weight<=0.&&!(parked&&(support||edge)){return vec4f(cur_rgb,with_state(out_w,gone,mask));}
 
     let north=textureSampleLevel(history,interpolate_color,vec2f(tc12.x,tc0.y),0.);
     let west=textureSampleLevel(history,interpolate_color,vec2f(tc0.x,tc12.y),0.);
@@ -1153,7 +1171,7 @@ fn marks(d:vec4f)->u32{
     let old_far=max(max(north.w,south.w),max(east.w,west.w));
     let shared_edge=edge&&old_far>=min_d-tolerance&&old_near<=max_d+tolerance
         &&old_far>=world_hd-margin&&old_near<=world_hd+margin;
-    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,mark_depth(out_w,true));}
+    if bg_reveal&&!(parked&&shared_edge){return vec4f(cur_rgb,with_state(out_w,gone,mask));}
     // The tolerance above is wide enough to take a pack for the ground under
     // it. Where whatever was here last frame stood nearer than anything here
     // now, and its colour is gone too, it moved off this surface: its history
@@ -1171,8 +1189,9 @@ fn marks(d:vec4f)->u32{
     let flat_reveal=old_far<min_d-near_gap&&(!full_still||max_d-min_d<near_gap);
     if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||flat_reveal){
         let missing=max(lo_y-hist_y,hist_y-hi_y);
-        if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,mark_depth(out_w,true));}
+        if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,with_state(out_w,gone,mask));}
     }
+    var prev_lo=hist_y;var prev_hi=hist_y;
     var hold=0.;
     var replaced=false;
     if (parked&&(support||shared_edge))||pan>0.{
@@ -1180,21 +1199,21 @@ fn marks(d:vec4f)->u32{
         let s=rgb_to_ycocg(taa_tonemap(south.rgb));
         let e=rgb_to_ycocg(taa_tonemap(east.rgb));
         let w=rgb_to_ycocg(taa_tonemap(west.rgb));
-        let prev_lo=min(min(n,s),min(e,w));
-        let prev_hi=max(max(n,s),max(e,w));
+        prev_lo=min(min(n,s),min(e,w));
+        prev_hi=max(max(n,s),max(e,w));
         let disjoint=max(prev_lo-hi_y,lo_y-prev_hi)-min(vec3f(.08),.55*(prev_hi-prev_lo));
         // Judged as the display shows it, or shadows on dim ground pass for equal.
         let spread=max(disjoint.x,max(disjoint.y,disjoint.z));
-        let gap=spread/clamp(1.6*sqrt(max(hi_y.x,prev_hi.x)),.2,1.);
-        replaced=gap>.04;
+        let gap=spread/shown_scale(max(hi_y.x,prev_hi.x));
+        replaced=gap>.04&&!lasting;
         let carry=.65*pan*smoothstep(.005,.04,hi_y.x-lo_y.x);
         // On a still depth edge a bright slat can fall between samples. A
         // darker phase must not magnify that difference and lose the slat.
-        hold=(1.-smoothstep(.025,.10,select(gap,spread,still_edge)))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
+        hold=(1.-smoothstep(.025,.10,select(gap,spread,still_edge||lasting)))*max(carry,1.-smoothstep(.015,.20,screen_motion))*
             (1.-smoothstep(.10,.44,mismatch))*(1.-smoothstep(.20,.64,reactive))*(1.-var_disocc);
         // Holding is for a detail that this jitter phase missed. The rim of an
         // object or shadow that has left looks the same, and would stay behind as
-        // an outline. mark_depth() tells them apart: the object marked the rim
+        // an outline. The state tells them apart: the object marked the rim
         // while it was there, and a shadow leaves replaced history right beside
         // it. Look only where the clamp would change anything.
         let beyond=max(lo_y-hist_y,hist_y-hi_y);
@@ -1202,10 +1221,10 @@ fn marks(d:vec4f)->u32{
             let o=inv*max(1.5,1.5/scale);
             // One missed slat can mark a single tap. A moving edge or
             // receding shadow leaves several marks in the same footprint.
-            let changed=marks(textureGather(3,history,interpolate_color,old-o))
-                +marks(textureGather(3,history,interpolate_color,old+o))
-                +marks(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
-                +marks(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y)));
+            let changed=marks(textureGather(3,history,interpolate_color,old-o),mask)
+                +marks(textureGather(3,history,interpolate_color,old+o),mask)
+                +marks(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)),mask)
+                +marks(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y)),mask);
             // Near black, a missed sample can mark more than one of the
             // sixteen taps. Require a wider footprint there. On lighter
             // ground and when upscaling, keep the shadow rim test below.
@@ -1216,10 +1235,11 @@ fn marks(d:vec4f)->u32{
             let detail=full_still&&darkest<.12&&!shadow;
             let limit=select(select(2u,3u,still_edge),6u,darkest<.025);
             if changed>=select(1u,limit,detail){hold=0.;}
-            else if !detail{
+            else if !detail&&!lasting{
                 // A shadow with thin limbs never replaces a whole neighbourhood, so
                 // nothing marks its rim. But a missed detail falls back to what is
                 // there now on both sides, and a rim on one side only.
+                // The bars of a grille have other bars there, and last instead.
                 let side=inv*(1.+1./scale);
                 let out=hist_y-clamp(hist_y,lo_y,hi_y);
                 let per=1./max(1e-9,dot(out,out));
@@ -1251,7 +1271,7 @@ fn marks(d:vec4f)->u32{
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);
-    if k<=0.{return vec4f(cur_rgb,mark_depth(out_w,moves));}
+    if k<=0.{return vec4f(cur_rgb,with_state(out_w,select(0u,LEFT,moves),mask));}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
     var fresh=cur_rgb;
@@ -1277,8 +1297,25 @@ fn marks(d:vec4f)->u32{
         fresh=mix(corrected,current.rgb,stable*.94*(1.-k));
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
+    var next=select(0u,LEFT,moves||replaced);
+    if upscaling&&!moves{
+        // A check looks at the contrast in this frame alone, as old shade in the
+        // history would confirm itself. Only when both are flat is it forgotten.
+        let top=max(hi_y,max(hist_y,prev_hi));
+        let shown=1./shown_scale(top.x);
+        let here=(hi_y-lo_y)*shown;
+        let whole=(top-min(lo_y,min(hist_y,prev_lo)))*shown;
+        let check=f.counts.w%DETAIL_CHECK==0u;
+        var kept=select(0u,state,state>=LEARNING);
+        if max(whole.x,max(whole.y,whole.z))<.08{
+            kept=select(0u,select(LASTING,LEARNING,check),lasting);
+        }else if check&&max(here.x,max(here.y,here.z))>DETAIL_CONTRAST{
+            kept=select(LEARNING,LASTING,state>=LEARNING);
+        }
+        next=select(next,kept,kept>=LEARNING);
+    }
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
-    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),mark_depth(out_w,moves||replaced));
+    return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),with_state(out_w,next,mask));
 }
 fn bloom_karis_weight(c:hp3)->hp{
     return hp(1.)/(hp(1.)+dot(c,hp3(.2126,.7152,.0722)));
