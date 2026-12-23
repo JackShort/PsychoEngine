@@ -17,9 +17,6 @@ pub fn example()->Project{
             gpu:None,
             budgets:None,
             play:Some(Play::default()),
-            package_lock:Default::default(),
-            #[cfg(feature="compiler")]
-            native_extensions:Default::default(),
             terrain:Some(Terrain::default()),
             plugin_configs:Default::default(),
             requirements:vec![],

@@ -9,7 +9,6 @@ pub struct PreparedLevel {
     catalog: bool,
     dimensions: [u32; 4],
     steady: Persistent,
-    extensions:extensions::Runtime,
     native_plugins: Vec<Box<dyn crate::plugin::RenderPluginInstance>>,
     bind: SteadyBindings,
     detail_program: bool,
@@ -113,9 +112,7 @@ impl Renderer {
         let select = p.select.bind(d,u,s,&t.hiz.view);
         let compose = Targets::compose_groups(d, p, &steady, &t.color, &t.motion, &t.depth, &t.contact, &t.clouds);
         let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
-        let extensions=extensions::Runtime::new(d,q,project,t,p,&steady)?;
         Ok(PreparedLevel {
-            extensions,
             native_plugins,
             id: project.scene.scene.clone(),
             catalog,
@@ -235,7 +232,6 @@ impl Renderer {
         if self.targets.dimensions() != level.dimensions || !matched {
             return Err(err("staged level no longer matches the current frame"));
         }
-        self.extensions=level.extensions;
         self.native_plugins = level.native_plugins;
         self.steady = level.steady;
         self.rtt_slots = Default::default();

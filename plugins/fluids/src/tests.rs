@@ -26,7 +26,6 @@ fn empty_project() -> Project {
     p.game.plugin_configs.clear();
     for e in &mut p.scene.entities {
         e.components.plugin_data.clear();
-        e.components.extensions.clear();
     }
     p
 }
@@ -134,17 +133,16 @@ fn dormant_activation_and_entity_component_fallback() {
     proj.scene.entities.push(ent);
     assert!(FluidsPlugin.is_active(&proj));
 
-    // Legacy Extensions["fluids"]["Emitter"] fallback attaches to region 7
+    // Entity PluginData["fluids.Emitter"] attaches to region 7
     let mut em_ent = Entity {
-        id: "tap_legacy".into(),
+        id: "tap_emitter".into(),
         name: "Tap".into(),
         parent: None,
         tags: Vec::new(),
         components: world::Components::default(),
     };
-    let mut legacy_map = BTreeMap::new();
-    legacy_map.insert(
-        "Emitter".into(),
+    em_ent.components.plugin_data.insert(
+        "fluids.Emitter".into(),
         json!({
             "region": 7,
             "id": 9,
@@ -152,10 +150,6 @@ fn dormant_activation_and_entity_component_fallback() {
             "velocity": [0.0, 0.0, 1.0]
         }),
     );
-    em_ent
-        .components
-        .extensions
-        .insert("fluids".into(), legacy_map);
     proj.scene.entities.push(em_ent);
 
     let ctx = InitCtx {

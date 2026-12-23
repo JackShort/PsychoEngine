@@ -1066,21 +1066,13 @@ impl VegetationConfig {
     }
 }
 
-/// Read a vegetation component from `plugin_data["vegetation.<Name>"]`, falling back to
-/// legacy `extensions["vegetation"]["<Name>"]` so existing scenes migrate seamlessly.
+/// Read a vegetation component from `plugin_data["vegetation.<Name>"]`.
 pub fn read_entity_component_raw<'a>(
     entity: &'a world::Entity,
     short_name: &str,
 ) -> Option<&'a Value> {
     let key = format!("vegetation.{short_name}");
-    if let Some(v) = entity.components.plugin_data.get(&key) {
-        return Some(v);
-    }
-    entity
-        .components
-        .extensions
-        .get("vegetation")
-        .and_then(|ext| ext.get(short_name))
+    entity.components.plugin_data.get(&key)
 }
 
 // ============================================================================

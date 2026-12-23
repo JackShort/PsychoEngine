@@ -108,7 +108,7 @@ pub extern "C" fn step(token:u32) -> i32 {
 }
 ```
 
-A `body.mass` writer can request automatic inertia by supplying `AUTO_INERTIA` and the identity rotation. A round trip of the currently derived convex basis with that flag is accepted too. The solver recomputes the basis for the new mass and pivot. See [simulation extensions](simulation-extensions.md) for phase permissions and atomic failure behavior.
+A `body.mass` writer can request automatic inertia by supplying `AUTO_INERTIA` and the identity rotation. A round trip of the currently derived convex basis with that flag is accepted too. The solver recomputes the basis for the new mass and pivot. See [PLUGINS.md](../PLUGINS.md) for compiled simulation plugin hooks and deterministic state behavior.
 
 ## Limits and verification
 

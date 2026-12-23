@@ -569,7 +569,6 @@ impl Simulation {
                 } else if (!site.mount.direct
                     || c.driver.is_some()
                     || c.body.is_some()
-                    || !c.extensions.is_empty()
                     || config.burst > 0)
                     && trail_slots.saturating_add(trail) <= max_trail_slots
                 {

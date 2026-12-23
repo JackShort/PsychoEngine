@@ -5,7 +5,6 @@
 #[cfg(target_arch = "wasm32")]
 mod imp {
     pub(crate) type Shared<T> = std::rc::Rc<std::cell::RefCell<T>>;
-    pub(crate) type Flag = std::rc::Rc<std::cell::Cell<bool>>;
     pub(crate) use js_sys::Uint8Array as Packet;
     pub(crate) fn same(a: &Packet, b: &Packet) -> bool {
         js_sys::Object::is(a, b)
@@ -13,10 +12,7 @@ mod imp {
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
-    use std::sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     pub(crate) struct Shared<T>(Arc<Mutex<T>>);
     impl<T> Clone for Shared<T> {
         fn clone(&self) -> Self {
@@ -34,16 +30,6 @@ mod imp {
         }
         pub(crate) fn borrow_mut(&self) -> MutexGuard<'_, T> {
             self.borrow()
-        }
-    }
-    #[derive(Clone, Default)]
-    pub(crate) struct Flag(Arc<AtomicBool>);
-    impl Flag {
-        pub(crate) fn get(&self) -> bool {
-            self.0.load(Ordering::Acquire)
-        }
-        pub(crate) fn set(&self, value: bool) {
-            self.0.store(value, Ordering::Release)
         }
     }
     /// An immutable prepared upload. Slices identify the packet by address,
@@ -77,7 +63,7 @@ mod imp {
         Arc::ptr_eq(&a.0, &b.0)
     }
 }
-pub(crate) use imp::{Flag, Shared, same};
+pub(crate) use imp::{Shared, same};
 #[cfg(target_arch = "wasm32")]
 pub(crate) use imp::Packet;
 #[cfg(not(target_arch = "wasm32"))]

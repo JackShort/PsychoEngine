@@ -111,9 +111,8 @@ impl Arcade {
         if let Some(grid)=rebase {
             self.physics.transfer_solids(&old.physics,grid,&previous.id,&level.id,request)?;
         }
-        Arcade::check_carry_plugins(&old.extensions, &old.native_states, carry)?;
-        Arcade::check_carry_plugins(&self.extensions, &self.native_states, carry)?;
-        self.extensions.inherit_extensions(&old.extensions, stage, carry)?;
+        Arcade::check_carry_plugins(&old.native_states, carry)?;
+        Arcade::check_carry_plugins(&self.native_states, carry)?;
         for plugin in stage.native_plugins.iter() {
             let id = plugin.id();
             if let (Some(prev), Some(next)) = (

@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use world::{Entity, Presentation, Project, State};
 
 mod film;
-mod published;
 pub(crate) use film::Cue;
 
 pub(crate) struct Mount {
@@ -61,7 +60,6 @@ pub(crate) struct Lamps {
     current: Vec<Radiance>,
     overridden: bool,
     film_names: Vec<String>,
-    published: published::Published,
 }
 impl Lamps {
     pub fn new(p: &Project) -> Self {
@@ -92,7 +90,6 @@ impl Lamps {
             current: vec![],
             overridden: false,
             film_names: vec![],
-            published: published::Published::new(p),
         }
     }
     pub(crate) fn source_count(&self) -> usize {
@@ -108,7 +105,6 @@ impl Lamps {
         self.overridden = overrides.is_some();
         self.current.clear();
         self.film_names.clear();
-        self.published.clear();
         if let Some(lights) = overrides {
             self.current.extend_from_slice(lights);
             return &self.current;
@@ -156,12 +152,11 @@ impl Lamps {
                 v["inner"] = json!(l.cone[0].clamp(-1., 1.).acos().to_degrees());
                 v["outer"] = json!(l.direction[3].clamp(-1., 1.).acos().to_degrees());
             }
-            if let Some(id) = i.checked_sub(self.current.len() - self.published.added - self.film_names.len())
+            if let Some(id) = i.checked_sub(self.current.len() - self.film_names.len())
                 .and_then(|j| self.film_names.get(j))
             {
                 v["filmLight"] = json!(id);
             }
-            self.published.annotate(i, &mut v);
             list.push(v)
         }
         Value::Array(list)

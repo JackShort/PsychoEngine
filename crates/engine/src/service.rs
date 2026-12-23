@@ -130,26 +130,10 @@ impl Service{
             let ctx=crate::plugin::AuthorCtx::new(self,None);
             return (def.handler)(&ctx,&a)
         }
-        if crate::packages::operation(op){return crate::packages::dispatch(self,op,&a)}
         match op{
             "guide"=>return registry::guide(a.opt("topic").unwrap_or("start")),
             "describe"=>return crate::topics::describe(a.text("name")?),
-            "search"=>{
-                let mut out=registry::search(&a)?;
-                if a.opt("kind").is_none_or(|k|k=="package"){
-                    let limit=a.int("limit",8)?.clamp(1,20);
-                    if let Ok(pkg)=crate::packages::dispatch(self,"plugin.package.search",&json!({"query":a.text("query")?,"limit":limit}))
-                        && let Some(rows)=pkg.get("rows").and_then(Value::as_array)
-                        && !rows.is_empty()
-                    {
-                        out["packages"]=json!(rows);
-                        out["packagesTotal"]=pkg["total"].clone();
-                    }else{
-                        out["packageSearch"]=json!("plugin.package.search");
-                    }
-                }
-                return Ok(out)
-            }
+            "search"=>return registry::search(&a),
             "gpu.validate"=>return serde_json::from_value::<world::graphics::Graph>(a["graph"].clone())?.report().map_err(anyhow::Error::msg),
             "material.presets"=>return crate::materials::presets(&a),
             "material.validate"=>{
@@ -193,7 +177,6 @@ impl Service{
         if op=="session.close"{let receipt=db.close(&s,&a)?;crate::preview::release(&db,&s);return Ok(receipt)}
         s.require(cmd.grant)?;
         match op{
-            _ if op.starts_with("native.")=>crate::native_extensions::dispatch(&db,&s,op,&a),
             _ if op.starts_with("library.")=>crate::library::dispatch(self,&db,&s,op,&a),
             _ if op=="project.files"||op.starts_with("dependencies.")=>crate::dependencies::dispatch(&db,&s,op,&a),
             "session.attach"=>{let mut current=s.info();current["project"]=json!(db.root);current["schemaDigest"]=json!(&*registry::DIGEST);Ok(current)}
@@ -219,10 +202,7 @@ impl Service{
                 let p=store::read(&db.sql,&rev)?;
                 crate::npc::spots(&p,&rev,&a,Some(run))
             },
-            "plugin.tools"=>crate::packages::cook::discover(self,&db,&s,&a),
-            "plugin.cook"=>crate::packages::cook::dispatch(self,&db,&s,&a),
             "audio.render"=>crate::audio::render(&db,&s,&a),
-            "plugin.preflight"|"plugin.swap"=>crate::plugins::live::dispatch(&db,&s,op,&a),
             "models.preflight"|"models.swap"=>crate::model::pipeline::prep::dispatch(&db,&s,op,&a),
             _ if op.starts_with("runtime.")=>crate::live::dispatch(&db,&s,op,&a),
             "fab.search"|"fab.inspect"|"fab.sellers"=>crate::fab::catalog(op,&a),
@@ -264,9 +244,6 @@ impl Service{
                     "fab.import" if matches!(a.opt("kind"),Some("sky"|"audio"|"font"|"image"))=>crate::media::import(&db.root,p,&a),
                     "fab.import"=>crate::surfaces::import(&db.root,p,&a),
                     "models.replace"=>crate::model::pipeline::prep::replace(&db.root,p,&a),
-                    "plugin.apply"=>crate::packages::cook::bind(&db,p,&a),
-                    "plugin.bake"=>crate::packages::cook::materialize(&db,p,&a),
-                    "plugin.animation.bind"=>crate::plugins::animation::bind(&db.root,p,&a),
                     "geometry.fit"=>crate::geometry::fit(&db.root,p,&a),
                     "models.refinement"=>crate::model::pipeline::prep::refinement::configure(&db.root,p,&a),
                     "models.prepare"=>crate::model::pipeline::prep::prepare(&db.root,p,&a),
@@ -344,7 +321,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
                 .collect();
             crate::plugin::global_author_registry().validate_project(p,&mut issues);
             if issues.is_empty(){
-                if let Err(e)=project::validate(p).and_then(|_|crate::plugins::deformation::validate(&db.root,p,None)){issues.push(json!({"rule":"project.compile","message":format!("{e:#}")}))}
+                if let Err(e)=project::validate(p){issues.push(json!({"rule":"project.compile","message":format!("{e:#}")}))}
             }
             Ok(json!({"verdict":if issues.is_empty(){"pass"}else{"fail"},"issues":issues,"revision":rev,"entities":p.scene.entities.len()}))
         }
@@ -365,9 +342,6 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         "npc.policy.inspect"=>crate::npc::policy_inspect(p,rev,a),
         "npc.spots"=>crate::npc::spots(p,rev,a,None),
         _ if op.starts_with("level.")=>crate::levels::inspect(p,rev,op,a),
-        "plugin.documents"=>crate::packages::cook::documents(p,rev,a),
-        "plugin.deformation.inspect"=>crate::plugins::deformation::inspect(&db.root,p,rev,a),
-        _ if op.starts_with("plugin.")=>crate::plugins::inspect(p,rev,op,a),
         "geometry.query"|"geometry.sample"=>crate::geometry::inspect_at(&db.root,crate::levels::scope(p,a)?.as_ref(),rev,op,a),
         _ if op.starts_with("geometry.")=>crate::geometry::inspect_at(&db.root,p,rev,op,a),
         "prefab.list"=>{

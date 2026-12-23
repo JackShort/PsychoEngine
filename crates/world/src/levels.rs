@@ -77,7 +77,7 @@ pub struct Context {
     pub shared: Set<String>,
     pub references: Map<String, Option<String>>,
     /// Fixed-tick animation queries distinguish known dormant identities.
-    pub(crate) inactive_animation:Set<u32>,
+    pub inactive_animation: Set<u32>,
     pub lead_ticks: u32,
     pub cancel_input: Option<String>,
     /// The live region of a streamed world.
@@ -337,7 +337,7 @@ impl Arcade {
                 if level.pending.is_some() {
                     return Err("a transition is already pending".into());
                 }
-                match Arcade::check_carry_plugins(&self.extensions, &self.native_states, &request.carry).and_then(|()|request.check(context, tick, limit)) {
+                match Arcade::check_carry_plugins(&self.native_states, &request.carry).and_then(|()|request.check(context, tick, limit)) {
                     Ok(at) => {
                         step.events.push(Event::new(
                             tick,

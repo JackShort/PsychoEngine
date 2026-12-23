@@ -157,10 +157,19 @@ impl Layout {
             names: c.scenes.keys().cloned().collect(),
             shared: c.shared.iter().cloned().collect(),
             references,
-            inactive_animation: if crate::plugins::simulation::bones::required(p){
-                self.owners.keys().filter(|id|!self.includes(id,level))
-                    .map(|id|crate::plugins::simulation::key(id)).collect()
-            }else{Default::default()},
+            inactive_animation: if p
+                .assets
+                .values()
+                .any(|a| a.settings.get(crate::visual::bones::asset::FIELD).is_some())
+            {
+                self.owners
+                    .keys()
+                    .filter(|id| !self.includes(id, level))
+                    .map(|id| crate::plugin::entity_key(id))
+                    .collect()
+            } else {
+                Default::default()
+            },
             lead_ticks: c.lead_ticks,
             cancel_input: c.cancel_input.clone(),
             stream: None,

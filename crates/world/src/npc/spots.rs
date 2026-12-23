@@ -2045,7 +2045,7 @@ pub fn evaluate_project(p: &Project, query: &Value) -> Result<Value> {
     let mut tags = Map::new();
     for e in &p.scene.entities {
         let c = &e.components;
-        if c.driver.is_none() && c.body.is_none() && c.extensions.is_empty() {
+        if c.driver.is_none() && c.body.is_none() && c.plugin_data.is_empty() {
             continue;
         }
         let mut t = c.transform.translation;

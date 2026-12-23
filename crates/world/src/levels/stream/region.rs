@@ -46,7 +46,7 @@ fn needs_full_stage(p: &Project, entities: &[crate::Entity], shared_count: usize
     entities[shared_count..].iter().any(|e| {
         let c = &e.components;
         c.collider.is_some()
-            || !c.extensions.is_empty()
+            || !c.plugin_data.is_empty()
             || c.ragdoll.is_some()
             || c.policy.is_some()
             || c.spot.is_some()

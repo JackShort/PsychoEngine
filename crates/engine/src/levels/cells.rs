@@ -146,7 +146,7 @@ pub(super) fn inspect(
         &play.npc,
         &active.scripts,
         &play.controls,
-        &play.plugins,
+        &active.game.plugin_configs,
         actors,
         grid,
     ));

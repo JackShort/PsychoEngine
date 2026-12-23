@@ -133,11 +133,6 @@ impl ActorView {
             || matches!(self, Self::Fields(p) if p.ids.as_ref().is_some_and(Set::is_empty))
     }
 
-    pub(crate) fn filters_actors(&self) -> bool {
-        matches!(self, Self::Mode(ViewMode::None))
-            || matches!(self, Self::Fields(p) if p.ids.is_some())
-    }
-
     pub(crate) fn includes(&self, id: &str) -> bool {
         match self {
             Self::Mode(m) => matches!(m, ViewMode::Handles),

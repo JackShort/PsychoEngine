@@ -86,7 +86,7 @@ fn deliberate_height_and_optical_depth_changes() {
 }
 #[test]
 fn field_grid_and_fade_are_bounded() {
-    use crate::plugins::simulation::{FieldCell, FieldHeader};
+    use super::field::{FieldCell, FieldHeader};
     let h = FieldHeader {
         version: 1,
         size: [2, 2, 2],

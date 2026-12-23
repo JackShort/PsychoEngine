@@ -338,28 +338,18 @@ impl Default for VfxDecalComponent {
 }
 
 // ============================================================================
-// Component Lookup (PluginData["vfx.*"] + legacy Extensions["vfx"] fallback)
+// Component Lookup (PluginData["vfx.*"])
 // ============================================================================
 
-/// Read a typed VFX component from `entity.components.plugin_data["vfx.<Short>"]`, falling
-/// back to legacy `entity.components.extensions["vfx"]["<Short>"]` or lowercase key.
+/// Read a typed VFX component from `entity.components.plugin_data["vfx.<Short>"]`.
 pub fn read_entity_component<T: for<'de> Deserialize<'de>>(
     entity: &Entity,
     full_name: &str,
 ) -> Option<Result<T, String>> {
-    if let Some(raw) = entity.components.plugin_data.get(full_name) {
-        return Some(
-            serde_json::from_value(raw.clone())
-                .map_err(|e| format!("entity '{}' {full_name}: {e}", entity.id)),
-        );
-    }
-    let short = full_name.strip_prefix("vfx.").unwrap_or(full_name);
-    let lower = short.to_ascii_lowercase();
-    let legacy = entity.components.extensions.get("vfx")?;
-    let raw = legacy.get(short).or_else(|| legacy.get(&lower))?;
+    let raw = entity.components.plugin_data.get(full_name)?;
     Some(
         serde_json::from_value(raw.clone())
-            .map_err(|e| format!("entity '{}' legacy extensions.vfx.{short}: {e}", entity.id)),
+            .map_err(|e| format!("entity '{}' {full_name}: {e}", entity.id)),
     )
 }
 
@@ -376,14 +366,6 @@ pub fn entity_has_vfx(entity: &Entity) -> bool {
             .components
             .plugin_data
             .contains_key(VfxDecalComponent::COMPONENT_NAME)
-        || entity.components.extensions.get("vfx").is_some_and(|v| {
-            v.get("Emitter").is_some()
-                || v.get("emitter").is_some()
-                || v.get("Source").is_some()
-                || v.get("source").is_some()
-                || v.get("Decal").is_some()
-                || v.get("decal").is_some()
-        })
 }
 
 /// Extract `VfxConfig` from `project.game.plugin_configs["vfx"]`.

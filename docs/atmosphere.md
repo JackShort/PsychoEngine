@@ -139,11 +139,11 @@ The optional `to` defaults to `point`. Scene queries share the 64-item SDK tick 
 
 Renderer reports expose `atmosphere.optics` with sample data, spectral transmittance, primary direction, incident light, volume densities, lookup resolution, last upload size, CPU integration time, invalidation reason and history reset flags. The frame graph includes `atmosphere.history` and the most recent completed GPU timings for the shared forward, composition and temporal passes. These are full-pass costs. Timings can be unavailable on unsupported devices, before a 32-frame batch completes or after the host drains it. The local scattering grid reports its own timing when active.
 
-The same masked field is available to [WebGPU receivers](extension-gpu.md#read-local-weather) through `oe_atmosphere(p)`. It can return a lit point even with no direct light at the eye.
+The same masked field is available to [WebGPU render plugins](../PLUGINS.md) through `oe_atmosphere(p)`. It can return a lit point even with no direct light at the eye.
 
 ## A portable field provider
 
-The core integrates and lights air, including in a blank project. A package can supply spatial inputs without implementing a renderer. [Simulation ABI 2](simulation-extensions.md) owns the tick, grants and snapshot. The [provider slot](providers.md) `simulation.providers["atmosphere.field"]` associates one named CPU publication channel with this consumer. The earlier `simulation.atmosphere` spelling is also accepted. Choose one spelling per manifest. The channel is local to the declaring plugin. No special plugin ID is reserved.
+The core integrates and lights air, including in a blank project. A plugin can supply spatial inputs without implementing a renderer. The [plugin trait contract](../PLUGINS.md) owns the tick, state and snapshot. The [provider slot](providers.md) `simulation.providers["atmosphere.field"]` associates one named CPU publication channel with this consumer. The earlier `simulation.atmosphere` spelling is also accepted. Choose one spelling per manifest. The channel is local to the declaring plugin. No special plugin ID is reserved.
 
 ```json
 {
@@ -193,7 +193,7 @@ All providers use the normal package and plugin validation path. A second active
 
 ### Lighting input for render plugins
 
-[GPU ABI 1](extension-gpu.md) provides the primary directional light, solar and lunar directions, air extinction and a common sky sampler. Bind `@sky` as `dome` and `@repeat` as `sam` and call `oe_sample_sky(dome,sam,direction,0.)`. The return value is linear radiance before exposure. Use the same normalized world-space reflection direction as the surface BRDF. Use `oe.direct.rgb` for a separate direct-light specular response. The shared lookup omits the analytic luminous disks. Add a direct highlight once. Panorama assets may already include a photographed sun.
+[Render plugins](../PLUGINS.md) receive the primary directional light, solar and lunar directions, air extinction and a common sky sampler. Bind `@sky` as `dome` and `@repeat` as `sam` and call `oe_sample_sky(dome,sam,direction,0.)`. The return value is linear radiance before exposure. Use the same normalized world-space reflection direction as the surface BRDF. Use `oe.direct.rgb` for a separate direct-light specular response. The shared lookup omits the analytic luminous disks. Add a direct highlight once. Panorama assets may already include a photographed sun.
 
 `oe.sun.xyz` is the unit direction **towards** the primary, used for the directional shadow projections. `oe.solar.xyz` and `oe.lunar.xyz` distinguish the day and night bodies. `oe.solar.w` is solar visibility and `oe.lunar.w` is phase. `oe_sample_sky` reads an authored panorama, constant tint or the procedural lookup according to `oe.sky.x`. The procedural lookup uses linear RGB and a view transmittance alpha. `oe_sky_uv(normalize(d), vec2f(textureDimensions(dome,0)))` computes its exact sampling coordinates. `oe_aerial_transmittance(eye,point)` evaluates the clear-path height fog. Keep local horizon radiance, underwater absorption and direct specular paths separate to avoid counting air twice.
 

@@ -243,15 +243,6 @@ impl<'a> Turn<'a>{
             (frame,rows)
         };
         frame["mode"]=json!(mode);
-        if module=="world"&&self.plan.config.actor_view.as_ref().is_some_and(ActorView::filters_actors)
-            && !self.stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){
-            // A fixed, narrow generation lookup only for extension commands
-            // by known name. Hidden nonreceivers remain outside the snapshot.
-            let slots=store.members.iter().filter(|(id,m)|
-                self.stage.actors[*id].receive!=Some(false)||!m.bindings.is_empty())
-                .map(|(id,m)|(id,m.handle.generation)).collect::<Map<_,_>>();
-            frame["extensionRefs"]=json!({"world":self.plan.world,"slots":slots});
-        }
         frame["rows"]=Value::Array(rows);
         Ok(frame)
     }

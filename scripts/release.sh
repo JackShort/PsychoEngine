@@ -1,6 +1,6 @@
 #!/bin/sh
 # Maintainer's Mac entry point. No hosted builder is involved.
-# Usage: ./scripts/release.sh [all|engine|plugins|plugin] [flags...]
+# Usage: ./scripts/release.sh [engine] [VERSION | --bump patch|minor|major] [flags...]
 # Omitting the subcommand defaults to `engine` for backward compatibility.
 set -eu
 cd "$(dirname "$0")/.."

@@ -1,5 +1,5 @@
 //! Native cloth component records loaded from `Entity.components.plugin_data`
-//! (with legacy `Entity.components.extensions["cloth"]` fallback).
+//! from `Entity.components.plugin_data["cloth.*"]`.
 
 use crate::schema::{
     AnchorsComponent, EdgeCurvesComponent, EmblemComponent, FabricComponent, GarmentComponent,

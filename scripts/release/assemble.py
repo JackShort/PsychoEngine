@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 
-from product import TRIPLES, common, encode, require, write
+from product import TRIPLES, common, encode, package as package_product, require, verify as verify_product, write
 from signing import installers, archive, seal
 import private_documents as privacy
 
@@ -44,10 +44,8 @@ def build_assets(root, folder, version, native, player, binaries, private, *, fi
         out = staging / "psychoengine"
         notices = as_json(root, "release_licenses.py", licenses, "--target", TRIPLES[target], "--binary", binary.resolve(),
                           *([] if fixture else ["--strict"]))
-        args = [out, "--distribution", "--source", root]
-        built = as_json(root, "plugin-sdk.py", *args, "--version", version, "--target", target,
-                        "--binary", binary.resolve(), "--resources", shared, "--licenses", licenses)
-        verified = as_json(root, "plugin-sdk.py", *args, "--verify", "--expect", built["sha256"])
+        built = package_product(out, root, binary.resolve(), shared, licenses, target, version)
+        verified = verify_product(out, built["sha256"])
         require(verified == built, "Package changed between generation and verification")
         artifact = archive(out, folder)
         entries, members = check_package(artifact, (out / "distribution.json").read_bytes(), verified)

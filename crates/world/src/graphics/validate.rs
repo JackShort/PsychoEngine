@@ -114,7 +114,7 @@ impl Graph {
         }
         let common = include_str!("../../../render/src/shaders/global.wgsl");
         if !self.materials.is_empty() {
-            use crate::extension_gpu::illumination::{NATIVE_LOCAL,NATIVE_SUN};
+            use crate::graphics::illumination::{NATIVE_LOCAL, NATIVE_SUN};
             let trace = include_str!("../../../render/src/shaders/trace.wgsl");
             let material =
                 self.apply_materials(include_str!("../../../render/src/shaders/main.wgsl"));

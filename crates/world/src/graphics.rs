@@ -6,6 +6,8 @@ use std::collections::BTreeSet;
 #[cfg(feature = "compiler")]
 mod validate;
 mod schedule;
+pub mod deformation;
+pub mod illumination;
 pub use schedule::{Plan, Resource};
 
 pub const MAX_SCREEN_PASSES: usize = 64;

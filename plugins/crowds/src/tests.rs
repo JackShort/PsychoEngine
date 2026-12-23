@@ -76,11 +76,8 @@ fn add_walker(
         "Transform": {"translation": pos},
         "Body": body,
     });
-    if legacy_extensions {
-        comps["Extensions"] = json!({"crowds": {"Member": member}});
-    } else {
-        comps["PluginData"] = json!({"crowds.Member": member});
-    }
+    let _ = legacy_extensions;
+    comps["PluginData"] = json!({"crowds.Member": member});
     p.scene.entities.push(
         serde_json::from_value(json!({
             "id": id,
@@ -284,17 +281,17 @@ fn dormant_activation_and_legacy_extensions_fallback() {
     let enabled = flat_project(Some(json!({})));
     assert!(CrowdsPlugin.is_active(&enabled));
 
-    let mut legacy = flat_project(None);
+    let mut native = flat_project(None);
     add_walker(
-        &mut legacy,
+        &mut native,
         "w1",
         [0.0, 0.9, 0.0],
         json!({"id": 1, "group": 1}),
         false,
-        true,
+        false,
     );
-    assert!(CrowdsPlugin.is_active(&legacy));
-    let state = init_state(&legacy, 73);
+    assert!(CrowdsPlugin.is_active(&native));
+    let state = init_state(&native, 73);
     assert_eq!(state.ids, vec![1]);
     assert_eq!(state.members[1].entity_id, "w1");
     assert_eq!(state.members[1].slot, 1);

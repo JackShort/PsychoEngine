@@ -4,7 +4,7 @@
 //! reverse order if a later step fails.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use world::{InputChange, InputReview, ParamSource};
+use world::ParamSource;
 
 /// Parsed key for a virtual material page in a build manifest:
 /// `materials/<slot>-v<level>-<x>-<y>.mat` or
@@ -281,10 +281,6 @@ impl VirtualTextureTransition {
 
 #[derive(Clone, Debug)]
 pub(super) enum PlannedStep {
-    PluginSwap {
-        id: String,
-        review: InputReview,
-    },
     SceneSwap {
         changed_entities: Vec<String>,
         environment_changed: bool,
@@ -316,7 +312,6 @@ pub(super) enum PlannedStep {
 impl PlannedStep {
     pub(super) fn kind(&self) -> &'static str {
         match self {
-            Self::PluginSwap { .. } => "pluginSwap",
             Self::SceneSwap { .. } => "sceneSwap",
             Self::MaterialSwap { .. } => "materialSwap",
             Self::ModelSwap { .. } => "modelSwap",
@@ -327,13 +322,6 @@ impl PlannedStep {
     }
     pub(super) fn summary(&self) -> Value {
         match self {
-            Self::PluginSwap { id, review } => json!({
-                "kind": "pluginSwap",
-                "id": id,
-                "module": review.module,
-                "from": review.change.expected,
-                "to": review.target,
-            }),
             Self::SceneSwap {
                 changed_entities,
                 environment_changed,
@@ -439,10 +427,6 @@ fn manifest_diff(old: &Value, next: &Value) -> (usize, u64, usize, u64) {
     (reused_n, reused_b, rebuilt_n, rebuilt_b)
 }
 
-fn host_mut(p: &mut world::Project) -> Option<&mut world::Play> {
-    p.game.play.as_mut()
-}
-
 fn changed_entity_ids(old: &world::Project, next: &world::Project) -> Vec<String> {
     let mut ids = BTreeSet::new();
     for e in old.scene.entities.iter().chain(&next.scene.entities) {
@@ -464,9 +448,6 @@ fn scene_swap_compatible(old: &Snapshot, next: &Snapshot) -> std::result::Result
         || old.project.game.play.is_some() != next.project.game.play.is_some()
     {
         return Err("Game identity, scene ID or simulation mode changed; restart required".into());
-    }
-    if old.project.game.package_lock != next.project.game.package_lock {
-        return Err("Installed plugin package lock changed; restart required".into());
     }
     Ok(())
 }
@@ -626,76 +607,11 @@ pub(super) fn plan_between_with_pose(
         }
     }
 
-    // 2. Decompose compiled plugin input changes.
-    let old_inputs = old
-        .project
-        .game
-        .play
-        .as_ref()
-        .map(|h| &h.plugin_inputs);
-    let next_inputs = next
-        .project
-        .game
-        .play
-        .as_ref()
-        .map(|h| &h.plugin_inputs);
-    let mut plugin_ids = BTreeSet::new();
-    if let Some(m) = old_inputs {
-        plugin_ids.extend(m.keys().cloned());
-    }
-    if let Some(m) = next_inputs {
-        plugin_ids.extend(m.keys().cloned());
-    }
-    for id in plugin_ids {
-        let before = old_inputs.and_then(|m| m.get(&id));
-        let after = next_inputs.and_then(|m| m.get(&id));
-        if before == after {
-            continue;
-        }
-        let (Some(prev), Some(curr)) = (before, after) else {
-            restart_required = true;
-            issues.push(json!({
-                "domain": "plugins",
-                "code": "plugin_input_topology",
-                "id": id,
-                "message": format!("Plugin input {id} was added or removed; restart required"),
-            }));
-            continue;
-        };
-        // Isolate this plugin input edit from simultaneous UI or model asset edits.
-        let mut isolated_next = old.project.clone();
-        if let Some(h) = host_mut(&mut isolated_next) {
-            h.plugin_inputs.insert(id.clone(), curr.clone());
-        }
-        match InputReview::between(
-            &old.project,
-            &isolated_next,
-            &InputChange {
-                id: id.clone(),
-                expected: prev.digest.clone(),
-            },
-        ) {
-            Ok(review) => steps.push(PlannedStep::PluginSwap { id, review }),
-            Err(why) => {
-                restart_required = true;
-                issues.push(json!({
-                    "domain": "plugins",
-                    "code": "incompatible_plugin_input",
-                    "id": id,
-                    "message": why,
-                }));
-            }
-        }
-    }
-
-    // 3. Decompose scene / material / model changes (normalizing out UI, scripts, and planned plugin inputs).
-    let mut old_models = old.project.clone();
+    // 2. Decompose scene / material / model changes (normalizing out UI and scripts).
+    let old_models = old.project.clone();
     let mut next_models = next.project.clone();
     next_models.ui = old_models.ui.clone();
     next_models.scripts = old_models.scripts.clone();
-    if let (Some(oh), Some(nh)) = (host_mut(&mut old_models), host_mut(&mut next_models)) {
-        nh.plugin_inputs = oh.plugin_inputs.clone();
-    }
     let model_report =
         crate::model::pipeline::prep::compare_live(root, &old_models, &next_models, keep_collider)?;
     if let Some(w) = model_report["warnings"].as_array() {
@@ -1020,32 +936,6 @@ fn ui_payload(snap: &Snapshot, build: &str) -> Result<Value> {
     Ok(json!({"path": path, "digest": asset["sha256"], "sourceBuild": build}))
 }
 
-fn plugin_payload(
-    id: &str,
-    from: &Snapshot,
-    from_build: &str,
-    to: &Snapshot,
-    to_build: &str,
-    expected: Option<u32>,
-    review: &InputReview,
-) -> Result<Value> {
-    let source = resolve_manifest_file(to, to_build, "world.json")?;
-    let digest = to.manifest["files"]["world.json"]["sha256"]
-        .as_str()
-        .context("missing world seal")?;
-    Ok(json!({
-        "id": id,
-        "fromBuild": from_build,
-        "inputBuild": to_build,
-        "fromRevision": from.revision,
-        "inputRevision": to.revision,
-        "expectedTick": expected,
-        "review": review,
-        "world": source,
-        "sha256": digest,
-    }))
-}
-
 fn program_payload(
     from: &Snapshot,
     from_build: &str,
@@ -1072,47 +962,6 @@ fn program_payload(
         "code": code_path,
         "codeSha256": code_sha,
     }))
-}
-
-/// Compute an isolated reverse `InputReview` for rolling back a single
-/// `PluginSwap` without tripping over simultaneous scene, UI or sibling plugin
-/// changes that were not part of this step.
-fn plugin_rollback_review(
-    old: &world::Project,
-    next: &world::Project,
-    id: &str,
-) -> Result<InputReview> {
-    let rev_target = old
-        .game
-        .play
-        .as_ref()
-        .and_then(|h| h.plugin_inputs.get(id))
-        .context("missing prior plugin input for rollback")?;
-    let cur_input = next
-        .game
-        .play
-        .as_ref()
-        .and_then(|h| h.plugin_inputs.get(id))
-        .context("missing current plugin input for rollback")?;
-    // Isolate from `old` with ONLY this plugin updated to `cur_input`, then
-    // reverse back to `old`, matching the exact forward isolation invariant.
-    let mut with_cur = old.clone();
-    if let Some(h) = host_mut(&mut with_cur) {
-        h.plugin_inputs.insert(id.to_string(), cur_input.clone());
-    }
-    let mut restored = with_cur.clone();
-    if let Some(h) = host_mut(&mut restored) {
-        h.plugin_inputs.insert(id.to_string(), rev_target.clone());
-    }
-    InputReview::between(
-        &with_cur,
-        &restored,
-        &InputChange {
-            id: id.to_string(),
-            expected: cur_input.digest.clone(),
-        },
-    )
-    .map_err(anyhow::Error::msg)
 }
 
 fn declaration<'a>(snap: &'a Snapshot, name: &str) -> Option<&'a world::ParamSpec> {
@@ -1297,11 +1146,6 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         |idx, step| {
             let step_a = step_args(a, format!("{key}/step-{idx}"));
             match step {
-                PlannedStep::PluginSwap { id, review } => {
-                    let payload =
-                        plugin_payload(id, &old, from, &next, build, expected, review)?;
-                    intervene(db, s, "pluginSwap", &step_a, &payload)
-                }
                 PlannedStep::SceneSwap { pose_mode, .. } => {
                     let payload = json!({
                         "fromBuild": from,
@@ -1359,12 +1203,6 @@ pub(super) fn apply(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         |idx, step, applied_res| {
             let rb_a = step_args(a, format!("{key}/rollback-{idx}"));
             match step {
-                PlannedStep::PluginSwap { id, .. } => {
-                    let rev_review = plugin_rollback_review(&old.project, &next.project, id)?;
-                    let payload =
-                        plugin_payload(id, &next, build, &old, from, None, &rev_review)?;
-                    intervene(db, s, "pluginSwap", &rb_a, &payload)
-                }
                 PlannedStep::SceneSwap { .. } => {
                     let payload = json!({
                         "fromBuild": build,

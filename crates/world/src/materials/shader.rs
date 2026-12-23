@@ -2608,7 +2608,7 @@ fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {
         }
 
         if has_programmable_materials(project) {
-            use crate::extension_gpu::illumination::{NATIVE_LOCAL, NATIVE_SUN};
+            use crate::graphics::illumination::{NATIVE_LOCAL, NATIVE_SUN};
             let common = include_str!("../../../render/src/shaders/global.wgsl");
             let trace = include_str!("../../../render/src/shaders/trace.wgsl");
             let main_base = include_str!("../../../render/src/shaders/main.wgsl");
@@ -3616,7 +3616,7 @@ return o;"#
     #[cfg(feature = "compiler")]
     #[test]
     fn compiled_master_bindings_match_naga_entry_point_global_uses_exactly() {
-        use crate::extension_gpu::illumination::{NATIVE_LOCAL, NATIVE_SUN};
+        use crate::graphics::illumination::{NATIVE_LOCAL, NATIVE_SUN};
         use naga::valid::{Capabilities, ValidationFlags, Validator};
 
         let common = include_str!("../../../render/src/shaders/global.wgsl");

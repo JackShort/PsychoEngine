@@ -2082,7 +2082,6 @@ pub struct PartDiscovery {
     pub part_index: usize,
     pub model_slot: usize,
     pub viewmodel: bool,
-    pub has_plugin_deformation: bool,
     pub part_shading: Option<world::shading::Shading>,
 }
 
@@ -2331,10 +2330,9 @@ fn is_auto_cloth_piece(
     part_shading: Option<world::shading::Shading>,
     piece: &art::visual::Piece,
     clustered: bool,
-    has_plugin_deform: bool,
     viewmodel: bool,
 ) -> Option<(ClothParams, Vec<ClothCollider>)> {
-    if viewmodel || has_plugin_deform || clustered || piece.morph.is_some() || piece.count < 24 {
+    if viewmodel || clustered || piece.morph.is_some() || piece.count < 24 {
         return None;
     }
     if asset_cloth_disabled(project, &model.source) {
@@ -2360,10 +2358,9 @@ fn is_auto_cloth_piece(
 fn is_auto_groom_piece(
     piece: &art::visual::Piece,
     clustered: bool,
-    has_plugin_deform: bool,
     viewmodel: bool,
 ) -> bool {
-    !viewmodel && !has_plugin_deform && !clustered && piece.tress == Some(art::visual::Tress::Strands)
+    !viewmodel && !clustered && piece.tress == Some(art::visual::Tress::Strands)
 }
 
 fn detect_dominant_bone(
@@ -2872,11 +2869,10 @@ impl PresentationSim {
                     return false;
                 };
                 if let Some(model) = catalog.models.get(slot as usize) {
-                    let has_deform = v.deformation.is_some();
                     for (pi, piece) in model.pieces.iter().enumerate() {
                         let is_c = clustered.contains(&(slot as usize, pi));
-                        if is_auto_groom_piece(piece, is_c, has_deform, vm)
-                            || is_auto_cloth_piece(project, model, v.shading, piece, is_c, has_deform, vm)
+                        if is_auto_groom_piece(piece, is_c, vm)
+                            || is_auto_cloth_piece(project, model, v.shading, piece, is_c, vm)
                                 .is_some()
                         {
                             return true;
@@ -2927,7 +2923,7 @@ impl PresentationSim {
                 let piece_indices = &stream.indices[first..end];
 
                 // 1. Hair-strand groom discovery (`Tress::Strands`).
-                if is_auto_groom_piece(piece, is_c, part.has_plugin_deformation, part.viewmodel) {
+                if is_auto_groom_piece(piece, is_c, part.viewmodel) {
                     let (hair_params, hair_cols) = asset_groom_setting(project, &model.source)
                         .map(parse_groom_config)
                         .unwrap_or_default();
@@ -2989,7 +2985,6 @@ impl PresentationSim {
                     part.part_shading,
                     piece,
                     is_c,
-                    part.has_plugin_deformation,
                     part.viewmodel,
                 ) && let Some(ext) = build_cloth_from_piece(
                     &stream.vertices,

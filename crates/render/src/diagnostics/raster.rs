@@ -485,8 +485,8 @@ fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
         r.program.signals.feedback,
         r.program.rtt,
     );
-    if r.program.signals.deformation {
-        forward = world::extension_gpu::deformation::link(forward);
+    if r.program.signals.presentation_sim {
+        forward = world::graphics::deformation::link(forward);
     }
     let diag = include_str!("../shaders/diagnostics.wgsl");
     let base = shader(&r.device, "observation", &[forward.as_str(), diag].join("\n"), true);

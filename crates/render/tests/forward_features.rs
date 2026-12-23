@@ -11,9 +11,9 @@ fn fragment_overrides_preserve_resource_layouts() {
     let source = [
         include_str!("../src/shaders/global.wgsl"),
         "\n",
-        world::extension_gpu::illumination::NATIVE_LOCAL,
+        world::graphics::illumination::NATIVE_LOCAL,
         "\n",
-        world::extension_gpu::illumination::NATIVE_SUN,
+        world::graphics::illumination::NATIVE_SUN,
         "\n",
         include_str!("../src/shaders/trace.wgsl"),
         "\n",

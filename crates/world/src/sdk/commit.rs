@@ -45,8 +45,8 @@ pub(super) fn destroyed(store:&Storage,stage:&Stage,rows:&[Row])->Result<Set<Str
 pub(super) struct Changeset<'a>{
     store:&'a mut Storage,game:&'a mut Arcade,nav:&'a Navigation,plan:&'a Plan,stage:&'a Stage,
     step:&'a mut Step,tick:u32,out:&'a mut Value,writes:Set<(String,String)>,retire:Set<String>,
-    seed:u32,plugins:crate::plugins::Batch,
-    cache:crate::physics::FrameQueries,poses:crate::physics::animated::PoseCache,extensions:crate::plugins::simulation::Budget,
+    seed:u32,
+    cache:crate::physics::FrameQueries,poses:crate::physics::animated::PoseCache,
     creators:Map<String,String>,root_births:usize,root_retires:usize,queries:usize,visits:usize,commands:usize,results:Map<String,Value>,
 }
 impl<'a> Changeset<'a>{
@@ -61,7 +61,7 @@ impl<'a> Changeset<'a>{
                 }
             }
         }else{out["actors"]=json!({});}
-        Ok(Self{seed,plugins:Default::default(),store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),extensions:scene.extensions,creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
+        Ok(Self{seed,store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
         if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
@@ -392,22 +392,6 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 }
                 self.game.run_native_command(self.stage,self.tick,self.seed,&plugin,&method,&args)?
             },
-            Some("extension")=>{
-                let crate::plugins::simulation::script::Request::Extension{plugin,method,args}=value(query)?;
-                if self.module(owner).is_some_and(|m|!m.plugins.contains(&plugin)){
-                    return Err(format!("undeclared plugin {plugin}"))
-                }
-                self.game.run_method(self.stage,self.tick,self.seed,&mut self.extensions,&plugin,&method,&args)?.0
-            },
-            Some("plugin")=>{
-                let mut payload=query.clone();
-                payload.as_object_mut().ok_or("plugin request must be an object")?.remove("type");
-                let request:crate::plugins::Request=value(&payload)?;
-                if self.module(owner).is_some_and(|m|!m.plugins.contains(&request.plugin)){
-                    return Err(format!("undeclared plugin {}",request.plugin))
-                }
-                json!(self.plugins.call(self.stage,self.tick,self.seed,&request)?)
-            },
             Some("route"|"routeCheck")=>self.game.request_navigation(self.stage,self.tick,query)?,
             Some("spots")=>{
                 let members=&self.store.members;
@@ -522,18 +506,6 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 let id=&h.id;
                 self.controls(owner,id)?;
                 match op{
-                    "extensionWrite"=>{
-                        let plugin=c["plugin"].as_str().ok_or("missing plugin name")?;
-                        let component=c["component"].as_str().ok_or("missing component name")?;
-                        if self.module(owner).is_some_and(|m|!m.plugins.contains(plugin)){
-                            return Err(format!("undeclared plugin {plugin}"))
-                        }
-                        let patch=&c["value"];
-                        for key in patch.as_object().ok_or("expected component fields")?.keys(){
-                            self.reserve(id,&format!("Extensions/{plugin}/{component}/{key}"))?;
-                        }
-                        self.game.extensions.patch(self.stage,plugin,id,component,patch)
-                    },
                     "change"=>self.change(owner,id,&c["value"],None),
                     "write"|"add"|"remove"=>self.component(owner,id,op,c),
                     "destroy"=>{

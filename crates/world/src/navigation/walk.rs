@@ -18,7 +18,6 @@ mod cross;
 mod drive;
 mod graph;
 mod hop;
-pub(crate) mod guest;
 mod live;
 mod overlay;
 pub use overlay::{Mark, Preview};

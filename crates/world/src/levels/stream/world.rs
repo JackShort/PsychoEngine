@@ -49,7 +49,7 @@ impl std::fmt::Debug for World {
 }
 pub(super) fn actor(e: &Entity) -> bool {
     let c = &e.components;
-    c.driver.is_some() || c.body.is_some() || !c.extensions.is_empty()
+    c.driver.is_some() || c.body.is_some() || !c.plugin_data.is_empty()
 }
 /// True for anything that can leave its authored cell.
 pub(super) fn mobile(e: &crate::Components) -> bool {

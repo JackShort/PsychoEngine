@@ -1,6 +1,6 @@
 # Ordering passes across GPU plugins
 
-Two independent [GPU ABI 1](extension-gpu.md) plugins can process the same scene in a specified order. The dependency belongs to the installed plugin ID and its public pass ID. Repositories, filenames, installation time and version strings play no part in choosing the order.
+Two independent [render plugins](../PLUGINS.md) can process the same scene in a specified order. The dependency belongs to the plugin ID and its public pass ID. Repositories, filenames, installation time and version strings play no part in choosing the order.
 
 ## Declare an order
 
@@ -30,7 +30,7 @@ The order contract carries no grant, resource alias, shared storage or automatic
 
 Without an `order` object on any installed graph, mode `package` preserves the historical order. The renderer visits ascending plugin IDs, recording all passes in their original order before moving to the next plugin.
 
-One or more `order` objects select mode `ordered` for the whole set, including peers using earlier manifests. An empty `edges` array opts into the stage barriers. All passes remain subject to the same [stage cadence](extension-gpu.md#pass-behavior).
+One or more `order` objects select mode `ordered` for the whole set, including peers using earlier manifests. An empty `edges` array opts into the stage barriers. All passes follow the shared `RenderStage` ordering documented in [PLUGINS.md](../PLUGINS.md).
 
 | Phase | Stages | When recorded |
 |---|---|---|

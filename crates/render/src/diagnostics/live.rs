@@ -288,8 +288,8 @@ impl LiveInspector {
             r.program.signals.feedback,
             r.program.rtt,
         );
-        if r.program.signals.deformation {
-            forward = world::extension_gpu::deformation::link(forward);
+        if r.program.signals.presentation_sim {
+            forward = world::graphics::deformation::link(forward);
         }
         let diag = include_str!("../shaders/diagnostic_live.wgsl");
         let diag_module = shader(

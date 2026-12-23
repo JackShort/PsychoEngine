@@ -1010,21 +1010,13 @@ impl CrowdsConfig {
     }
 }
 
-/// Read a crowds component from `plugin_data["crowds.<Name>"]`, falling back to legacy
-/// `extensions["crowds"]["<Name>"]` so existing scenes migrate seamlessly.
+/// Read a crowds component from `plugin_data["crowds.<Name>"]`.
 pub fn read_entity_component_raw<'a>(
     entity: &'a world::Entity,
     short_name: &str,
 ) -> Option<&'a Value> {
     let key = format!("crowds.{short_name}");
-    if let Some(v) = entity.components.plugin_data.get(&key) {
-        return Some(v);
-    }
-    entity
-        .components
-        .extensions
-        .get("crowds")
-        .and_then(|ext| ext.get(short_name))
+    entity.components.plugin_data.get(&key)
 }
 
 // ============================================================================

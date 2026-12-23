@@ -251,7 +251,7 @@ fn read_asset(
         }
     };
     let info = json!({
-        "version":VERSION,"revision":revision,"asset":name,"assetKey":world::plugins::simulation::key(name),
+        "version":VERSION,"revision":revision,"asset":name,"assetKey":world::plugin::entity_key(name),
         "digest":asset.digest,"meshId":mesh_id,"rigId":rig_id,"pin":pin,"table":table,
         "lod":lod,"stream":if detail {"fine"}else{"coarse"},"piece":piece,
         "summary":{

@@ -11,33 +11,7 @@ pub fn rule(r:&str)->Value{
     };
     json!({"rule":r,"explanation":text})
 }
-pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Extensions","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Custom"];
-
-fn deformation_schema() -> Value {
-    let span = json!({
-        "type":["object","null"],"additionalProperties":false,"required":["first","count"],
-        "description":"Vertex range in the stream. Count must match the selected models.mesh detail level. first + count must fit in a u32.",
-        "properties":{
-            "first":{"type":"integer","minimum":0,"maximum":u32::MAX - 1},
-            "count":{"type":"integer","minimum":1,"maximum":u32::MAX}
-        }
-    });
-    json!({
-        "type":["object","null"],"additionalProperties":false,
-        "description":"Bind an imported model to a gpu.deform stream. Supply coarse, fine or both. An absent plugin leaves the binding dormant.",
-        "required":["plugin","stream","meshId"],
-        "properties":{
-            "plugin":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$"},
-            "stream":{"type":"string","pattern":"^[A-Za-z][A-Za-z0-9_]{0,63}$"},
-            "meshId":{"type":"string","pattern":"^[0-9a-f]{64}$","description":"Mesh digest from models.mesh."},
-            "coarse":span,"fine":span
-        },
-        "anyOf":[
-            {"required":["coarse"],"properties":{"coarse":{"type":"object"}}},
-            {"required":["fine"],"properties":{"fine":{"type":"object"}}}
-        ]
-    })
-}
+pub const COMPONENTS:&[&str]=&["Transform","Driver","Body","Visual","Prop","Collider","Light","Camera","RenderTarget","Emitter","Decal","BendVolume","Policy","Spot","Custom"];
 
 pub fn component(name:&str)->Result<Value>{
     let point=json!({"type":"array","minItems":3,"maxItems":3,"items":{"type":"number"}});
@@ -91,7 +65,6 @@ pub fn component(name:&str)->Result<Value>{
             "size":point,"translation":point,"scale":point,"rotation":{"type":"array","minItems":4,"maxItems":4,"items":{"type":"number"}},
             "color":color,"tint":color,"opacity":range(0.,1.,"fraction"),"emission":range(0.,128.,"multiplier"),"roughness":range(0.,1.,"fraction"),"metallic":range(0.,1.,"fraction"),
             "wetness":range(0.,1.,"rain wetness response multiplier, 0 keeps surface matte in rain, default 1"),
-            "deformation":deformation_schema(),
             "shading":{"type":["object","null"],"required":["family"],"additionalProperties":false,"properties":{
                 "family":{"enum":world::shading::FAMILIES},"weight":range(0.,1.,"fraction"),"roughness":range(0.,1.,"layer roughness"),"ior":range(1.,2.5,"index of refraction"),
                 "iris":range(0.05,0.5,"eye only: iris radius in texture space from the map centre, default 0.16"),"depth":range(0.,1.,"eye only: iris depth under the cornea as a share of its radius, default 0.45"),"skinSpecular":range(0.,1.,"reflection strength for skin only")}},
@@ -214,10 +187,6 @@ pub fn component(name:&str)->Result<Value>{
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},
-        "Extensions"=>return Ok(json!({"name":"Extensions","version":1,"class":"simulation","grant":"stage",
-            "schema":{"type":"object","description":"Map installed simulation-v2 plugin IDs to component maps on scene roots. plugin.inspect returns exact manifest.simulation.components field types, bounds and defaults.",
-                "additionalProperties":{"type":"object","minProperties":1,"additionalProperties":{"type":"object"}}},
-            "example":{"springs":{"Mount":{"rest":0.9}}}})),
         "Custom"=>("extension",json!({}),json!([])),
         _=>anyhow::bail!("unknown component. Inspect installed kit schemas with kit.describe")
     };
@@ -225,8 +194,6 @@ pub fn component(name:&str)->Result<Value>{
     if name=="Visual" {
         schema["not"]=json!({"required":["color","tint"]});
         schema["allOf"]=json!([
-            {"if":{"required":["deformation"],"properties":{"deformation":{"type":"object"}}},
-             "then":{"required":["kind"],"properties":{"kind":{"const":"model"}}}},
             {"if":{"required":["kind"],"properties":{"kind":{"const":"model"}}},
              "then":{"required":["asset"],"properties":{"asset":{"type":"string","minLength":1}}}},
             {"if":{"required":["kind"],"properties":{"kind":{"const":"torus"}}},

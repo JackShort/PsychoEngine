@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 
 if __package__:
-    from . import plugin_notices as guests, release_licenses as licenses
+    from . import browser_notices as common, release_licenses as licenses
 else:
-    import plugin_notices as guests
+    import browser_notices as common
     import release_licenses as licenses
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def zig_runtime(prefix=None):
 
 
 def render(book, root=ROOT, runtime=()):
-    first = guests.read(root, "LICENSE")
+    first = common.read(root, "LICENSE")
     require(first.startswith(b"MIT License\n") and b"Copyright (c) 2026 John Osman-Short\n" in first,
             "review the first-party license change")
     used = {k: p for k, p in licenses.packages(book.data).items()
@@ -59,7 +59,7 @@ def render(book, root=ROOT, runtime=()):
              "This notice covers the engine software supplied with the game.",
              "Game content, third-party plugins and imported assets keep their own terms.",
              "First-party plugin code is included under the same MIT license as the engine."]
-    guests.append_text(lines, "PsychoEngine and first-party code", first)
+    common.append_text(lines, "PsychoEngine and first-party code", first)
     lines += ["", "Dependency index", "================",
               "Each entry identifies the source archive, declared terms and the notices",
               "reproduced below. Build dependencies are included for completeness.",
@@ -91,7 +91,7 @@ def render(book, root=ROOT, runtime=()):
     rust = book.data["rust"]
     lines += ["", "Rust " + rust["version"] + " · " + rust["commit"]]
     for key in rust["notices"]:
-        if key != guests.LIBRARY:
+        if key != common.LIBRARY:
             lines.append(f"  [{ref(key)}] {key}")
     if runtime:
         lines += ["", "C and C++ runtime", "Linked into the program from Zig's distribution of MinGW-w64 and LLVM."]
@@ -99,11 +99,11 @@ def render(book, root=ROOT, runtime=()):
             lines.append(f"  [{texts.setdefault(raw, 'N%03d' % (1 + len(texts)))}] {title}")
     lines += ["", "License and attribution texts", "============================="]
     for raw, label in texts.items():
-        guests.append_text(lines, f"[{label}]", raw)
-    if guests.LIBRARY in book.files:
+        common.append_text(lines, f"[{label}]", raw)
+    if common.LIBRARY in book.files:
         lines += ["", "Rust library copyright and license details",
                   "==========================================",
-                  guests.render_library(book.files[guests.LIBRARY])]
+                  common.render_library(book.files[common.LIBRARY])]
     body = ("\n".join(lines) + "\n").encode()
     require(not licenses.PRIVATE.search(body), "machine path in desktop notices")
     return body, sorted(k for k in open_items if k in used)

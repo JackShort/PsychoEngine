@@ -46,19 +46,12 @@ fn add_plot_entity(
     id: &str,
     pos: [f32; 3],
     plot: Value,
-    legacy_extensions: bool,
+    _unused: bool,
 ) {
-    let comps = if legacy_extensions {
-        json!({
-            "Transform": {"translation": pos},
-            "Extensions": {"vegetation": {"Plot": plot}}
-        })
-    } else {
-        json!({
-            "Transform": {"translation": pos},
-            "PluginData": {"vegetation.Plot": plot}
-        })
-    };
+    let comps = json!({
+        "Transform": {"translation": pos},
+        "PluginData": {"vegetation.Plot": plot}
+    });
     p.scene.entities.push(
         serde_json::from_value(json!({
             "id": id,
@@ -218,20 +211,20 @@ fn dormant_by_default_and_activates_on_config_or_components() {
     assert!(VegetationPlugin.is_active(&enabled));
     assert!(VegetationPlugin.validate_project(&enabled).is_empty());
 
-    // Legacy Extensions.vegetation.Plot activates cleanly.
-    let mut legacy = flat_project(None);
+    // Native PluginData["vegetation.Plot"] activates cleanly without pluginConfigs.
+    let mut plot_proj = flat_project(None);
     add_plot_entity(
-        &mut legacy,
-        "oak-legacy",
+        &mut plot_proj,
+        "oak-plot",
         [2.0, 0.0, -3.0],
         json!({"stable": 701, "guild": 1, "initial": 0.8}),
-        true,
+        false,
     );
-    assert!(VegetationPlugin.is_active(&legacy));
-    assert!(VegetationPlugin.validate_project(&legacy).is_empty());
-    let st = init_state(&legacy, 73);
-    assert!(st.roster.contains_key("oak-legacy"));
-    assert_eq!(st.roster["oak-legacy"].input.stable, 701);
+    assert!(VegetationPlugin.is_active(&plot_proj));
+    assert!(VegetationPlugin.validate_project(&plot_proj).is_empty());
+    let st = init_state(&plot_proj, 73);
+    assert!(st.roster.contains_key("oak-plot"));
+    assert_eq!(st.roster["oak-plot"].input.stable, 701);
 
     // Native PluginData["vegetation.Plot"] ingests cleanly.
     let mut native = flat_project(None);

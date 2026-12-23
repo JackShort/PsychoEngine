@@ -8,7 +8,6 @@ pub use schema::Schema;
 mod dispatch;
 mod commit;
 mod profile;
-pub(crate) mod extensions;
 pub(crate) mod library;
 mod instrumentation;
 pub(crate) use instrumentation::Cut;
@@ -154,7 +153,7 @@ impl Config{
         let mut count=0;
         for(k,m)in &self.behaviors{
             for id in &m.plugins{
-                let installed=p.game.play.as_ref().is_some_and(|v|v.plugins.contains_key(id))||p.game.plugin_configs.contains_key(id);
+                let installed=p.game.plugin_configs.contains_key(id);
                 if !installed{return Err(format!("behavior {k}: uninstalled plugin {id}"))}
             }
             if !p.scripts.contains_key(&m.script){return Err(format!("behavior {k}: missing script {}",m.script))}
@@ -171,7 +170,7 @@ impl Config{
                     m.params.value(&format!("{key}/{id}.params"),&b.params)?;
                     m.state.value(&format!("{key}/{id}.state"),&b.state)?;
                     for other in &b.controls{
-                        if p.by_id(other).is_none_or(|e|!self.uses_scene_graph()&&e.components.driver.is_none()&&e.components.body.is_none()&&e.components.extensions.is_empty()){return Err(format!("{key}/{id}: missing controlled actor {other}"))}
+                        if p.by_id(other).is_none_or(|e|!self.uses_scene_graph()&&e.components.driver.is_none()&&e.components.body.is_none()&&e.components.plugin_data.is_empty()){return Err(format!("{key}/{id}: missing controlled actor {other}"))}
                     }
                 }
                 for(k,v)in &d.components{
@@ -495,10 +494,8 @@ pub fn link(project:&Project,game:&str)->Result<crate::Program>{
         return Ok(crate::Program::script(&file,game));
     };
     sdk.validate_project(project)?;
-    let mut api=String::from(include_str!("sdk/api.psy"));
-    crate::plugins::simulation::script::link(&mut api,project.game.play.as_ref().unwrap())?;
     let mut text=crate::Program::default();
-    text.push_str(&api);
+    text.push_str(include_str!("sdk/api.psy"));
     for (id,key) in &sdk.libraries{
         project.scripts.get(key).ok_or_else(||format!("library {id}: missing script {key}"))?;
     }

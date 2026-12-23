@@ -342,7 +342,7 @@ fn entity_chain(p: &Project, id: &str) -> Option<(Vec<HierarchyNode>, bool)> {
             chain.reverse();
             let root_actor = current.components.driver.is_some()
                 || current.components.body.is_some()
-                || !current.components.extensions.is_empty();
+                || !current.components.plugin_data.is_empty();
             return Some((chain, root_actor));
         };
         current = p.by_id(parent_id)?;

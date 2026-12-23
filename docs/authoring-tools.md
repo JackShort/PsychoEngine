@@ -33,7 +33,7 @@ The normal [package schema](../schemas/plugin.schema.json), release hash, lock, 
 Each package may declare 1–32 tools. Tools can share one module. The authoring module supports no imports, WASI, start function, filesystem, clock or direct engine calls. Each invocation gets a fresh interpreter with a hard fuel and allocation ceiling. An approved runtime grant does not add an authoring import. The maximum is 4,000,000,000 fuel and 4,096 pages of 64 KiB. The default registry limit is 2 MiB per file, 4 MiB of package content, 5 MiB per archive. Keep large source content in the project.
 ## Wire format version 1
 
-Export `memory`, `alloc(size:i32) -> i32` and `cook(ptr:i32, size:i32) -> i64`. The host writes the packet to `alloc`'s address. Return a packed unsigned value with the output pointer in bits 0–31 and its byte count in bits 32–63. The [Rust helper](../sdk/authoring/mod.rs) implements framing, allocation and output ownership. See [the VFX entry](../plugins/vfx/cook/lib.rs).
+Export `memory`, `alloc(size:i32) -> i32` and `cook(ptr:i32, size:i32) -> i64`. The host writes the packet to `alloc`'s address. Return a packed unsigned value with the output pointer in bits 0–31 and its byte count in bits 32–63. For compiled Rust authoring plugins (`AuthorPlugin`), see [PLUGINS.md](../PLUGINS.md).
 
 Packets contain a four-byte little-endian JSON header length, UTF-8 JSON, then the file bodies in header order. There is no padding. Both directions allow at most 32 MiB total and 1 MiB of header. Supply up to eight files with unique IDs. Each tool can allow `application/json`, `application/octet-stream`, `audio/wav` and `image/png`. Outputs must be nonempty, well-framed and valid for their declared type.
 
@@ -79,7 +79,7 @@ Call `plugin.apply` with the same plan plus a new `requestKey` to commit. Use `p
 
 One immutable input per guest is currently bound, at most 256 KiB per guest and 1 MiB for the project. Include your own index if one guest needs several records. `plugin.apply {base,id,clear:true,requestKey}` disconnects the input and retains the source. Removing a package releases its input, runtime and render graph. Keep optional provider lookups conditional. Scripts that depend on an extension can declare `play.extensionRequirements` to reject missing modules, missing inputs, changed method modes or missing passes before a project revision becomes playable.
 
-To change a managed package while its document stays bound, use the [atomic recook option](plugin-packages.md#keep-a-required-input-live-during-an-update) on project updates and rollbacks. The host supplies the saved JSON to the reviewed tool, verifies source identity and compiles the replacement products inside one project edit. A `plugin_recook_required` error lists the affected input bindings before any authoring tools run.
+To change a managed plugin input while its document stays bound, recook the replacement products inside one project edit. A `plugin_recook_required` error lists the affected input bindings before any authoring tools run.
 
 Use `plugin.bake` for WAV and PNG outputs. Supply `base`, `id`, `invocation`, `product` (output name), `artifact`, a **new** `asset` ID, `author`, `license` and `requestKey`. A WAV may take `cue`. Distribution is off by default. The baked asset records its source chain. For distribution, editable recipe inputs are checked against their invocation digest and all inherited asset digests and grants. Missing, changed or restricted sources block the bake. A recipe built from conflicting versions of an asset must be refreshed. An authoring tool cannot award distribution rights.
 
@@ -100,11 +100,11 @@ return {check,bind}
 
 Set `expected` when replacing an existing document. Every emitted graph product needs its matching buffer key. The host rejects unknown slots, cross-invocation products, wrong product names and incomplete triangles before commit. Private preview bindings accept the same shape. A missing optional output uses the package initializer. `plugin.documents` includes the product name, actual size and SHA-256 of each replacement. After a clear or removal the exported build stays pinned to its original inputs.
 
-The guest's `config` import still reads only the CPU plan. The input fingerprint covers the CPU plan and ordered GPU bindings. The project limit is 4 MiB across GPU products. Each must fit both its signed allocation and the 1,025 KiB per-buffer cap. See [project buffers](extension-gpu.md#project-buffers) for draw counts.
+The guest's `config` import still reads only the CPU plan. The input fingerprint covers the CPU plan and ordered GPU bindings. The project limit is 4 MiB across GPU products. Each must fit both its signed allocation and the 1,025 KiB per-buffer cap. See [PLUGINS.md](../PLUGINS.md) for compiled render plugin architecture.
 
 ## Live replacement
 
-Use [compiled input replacement](plugin-reload.md) to publish a recooked product without reloading unrelated guests. It covers static review, the control attachment, the private step, GPU staging and replay.
+For live hot-swapping on a running game, see [live.md](live.md).
 
 ## Observation
 

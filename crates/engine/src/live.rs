@@ -613,18 +613,9 @@ fn inspect(db: &Db, h: &Host, op: &str, a: &Value) -> Result<Value> {
             "limit must be 1..128"
         )
     }
-    if let Some(selection)=a.get("measureDraw"){
+    if a.get("measureDraw").is_some(){
         ensure!(matches!(op,"query"|"capture"),"measureDraw requires runtime.query or runtime.capture");
-        ensure!(selection.as_object().is_some_and(|o|o.len()==2)
-            && ["plugin","pass"].iter().all(|k|selection[*k].as_str().is_some_and(world::valid_id)),
-            "measureDraw expects exactly {{plugin,pass}} with the two installed identifiers");
-        // Reject unsupported or unknown shaders before touching the game.
-        // A live input replacement preserves the graph from this build.
-        let project=store::read(&db.sql,&h.revision)?;
-        let graph=project.game.play.as_ref().and_then(|game|game.plugins.get(selection["plugin"].as_str().unwrap()))
-            .and_then(|p|p.manifest.gpu.as_ref()).context("unknown plugin for measureDraw")?;
-        let pass=graph.passes.iter().find(|p|p.id==selection["pass"]).context("unknown draw pass for measureDraw")?;
-        graph.coverage_wgsl(pass).map_err(anyhow::Error::msg)?;
+        anyhow::bail!("measureDraw requires legacy plugin GPU graphs, which have been removed");
     }
     if let Some(rows)=a.get("extensionQueries"){
         ensure!(rows.as_array().is_some_and(|r|(1..=32).contains(&r.len()))&&serde_json::to_vec(rows)?.len()<=65536,

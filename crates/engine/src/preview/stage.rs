@@ -3,7 +3,7 @@
 //! Materializes an immutable `.engine/preview-stages/stage-<hex>/` directory
 //! directly for `psychoengine-player --preview-worker`, completely bypassing
 //! `player_bg.wasm`, HTML/JS templates, gzip/Brotli compression, `pack::verify`,
-//! `native_extensions::web`, and the `jobs` `build.create` queue.
+//! and the `jobs` `build.create` queue.
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -237,7 +237,6 @@ fn prop_ancestors(p: &Project) -> BTreeSet<&str> {
 ///   edits skip `levels::cook` (`cook_key` unchanged -> `cooked == false`) while
 ///   invalidating `ComponentHashes.materials` for warm `ReloadTier::Materials` updates.
 pub(super) fn materials_hashes(p: &Project) -> Result<(String, String)> {
-    let host = p.game.play.as_ref();
     let level_cfg = world::levels::config(p);
     let surface_assets: BTreeMap<_, _> = p
         .assets
@@ -258,29 +257,11 @@ pub(super) fn materials_hashes(p: &Project) -> Result<(String, String)> {
                 .collect()
         })
         .unwrap_or_default();
-    let plugin_material_bindings: Vec<_> = host
-        .map(|h| {
-            h.plugins
-                .iter()
-                .filter_map(|(pid, module)| {
-                    let graph = module.manifest.gpu.as_ref()?;
-                    let layers: Vec<_> = graph
-                        .passes
-                        .iter()
-                        .flat_map(|pass| &pass.bindings)
-                        .filter_map(|b| world::extension_gpu::material(&b.resource))
-                        .collect();
-                    (!layers.is_empty()).then_some((pid.as_str(), layers))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let referenced_material_surfaces = world::materials::referenced_surfaces_in_project(p);
     let cooked_materials = sha_json(&(
         &surface_assets,
         &p.game.terrain().surfaces,
         &level_surfaces,
-        &plugin_material_bindings,
         &referenced_material_surfaces,
     ))?;
     let materials = sha_json(&(
@@ -295,20 +276,10 @@ pub(super) fn materials_hashes(p: &Project) -> Result<(String, String)> {
 /// Compute separate deterministic SHA-256 component hashes for incremental preview
 /// caching and warm worker resource diffing.
 pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
-    let host = p.game.play.as_ref();
-    let gpu_graph = if p.game.gpu.is_none()
-        && p.game.package_lock.is_empty()
-        && host.is_none_or(|h| h.plugins.is_empty())
-        && p.game.plugin_configs.is_empty()
-    {
+    let gpu_graph = if p.game.gpu.is_none() && p.game.plugin_configs.is_empty() {
         String::new()
     } else {
-        sha_json(&(
-            &p.game.gpu,
-            &p.game.package_lock,
-            host.map(|h| &h.plugins),
-            &p.game.plugin_configs,
-        ))?
+        sha_json(&(&p.game.gpu, &p.game.plugin_configs))?
     };
 
     let geom_budget = p.budgets().geometry;

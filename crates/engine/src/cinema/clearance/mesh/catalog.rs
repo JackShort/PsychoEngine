@@ -232,8 +232,6 @@ impl Survey {
             }
             let reason = if v.anchor.controller.is_some() && p.game.play.is_some() {
                 Some("driven")
-            } else if v.visual.deformation.is_some() {
-                Some("deformed")
             } else if v.visual.clip.is_some() {
                 Some("animated")
             } else if m

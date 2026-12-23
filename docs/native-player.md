@@ -423,5 +423,5 @@ Not replaced, because nothing on a desktop needs them or they belong to a page: 
 - An export is for one platform. A Mac exports for itself and Windows. There is no code signing and no installer. The application bundle is macOS only.
 - The shells are ports of the page shells as of 2026-12-18. Page-side work after that is not in the desktop shells until it is ported. Several controllers, local seats, rumble (with per-pad disconnect cancellation, pause suppression and platform diagnostics), cross-platform clipboard (macOS, Windows, Linux Wayland/X11), split-screen views, [streamed worlds](streaming.md), streamed music, positional clips in the spatial stream, live occlusion, and in-place live swaps with rollback and virtual-texture cache fencing are ported. These stay with the page: stereo headset views (WebXR), the touch button overlay, and the live inspector, which only the editor's development preview turns on.
 - One game window. A monitor must offer a matching video mode for exclusive fullscreen.
-- Network play and [native extensions](native-extensions.md) are not part of this target.
+- Network play is not part of this target.
 - Before the game's files, the player is about 28 MB on a Mac, 36 MB on Windows and 40 MB for Windows from a Mac. The shader compiler adds 16 MB.

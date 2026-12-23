@@ -284,7 +284,6 @@ impl Db{
             _=>apply(&mut p)?
         };
         project::validate(&p)?;
-        crate::plugins::deformation::validate(&self.root,&p,Some(&original))?;
         let rows=change::diff(&original,&p)?;
         let mut result=json!({"base":base,"changes":rows.len(),"diff":rows.iter().take(16).collect::<Vec<_>>(),
             "truncated":rows.len()>16,"invalidated":change::invalidated(&original,&p)?,"entities":p.scene.entities.len(),"details":details,"tree":fingerprint(&p)});
@@ -324,7 +323,6 @@ impl Db{
             let prior=read(db,&base)?;let original=read(db,&rev)?;
             let candidate=change::merge(&original,&prior,&p)?;
             project::validate(&candidate)?;
-            crate::plugins::deformation::validate(&self.root,&candidate,Some(&prior))?;
             let rows=change::diff(&prior,&candidate)?;
             let mut result=json!({"base":base,"revision":base,"changedFiles":source::changes(&old,&disk),"changes":rows.len(),"diff":rows.iter().take(16).collect::<Vec<_>>()});
             if a.flag("dryRun"){result["dryRun"]=json!(true);return Ok(result)}

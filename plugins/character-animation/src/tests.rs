@@ -408,29 +408,6 @@ fn script_schema_exports_all_25_components_and_legacy_methods() {
     }
 }
 
-#[test]
-fn legacy_extensions_fallback_loads_components() {
-    let mut proj = base_project(true);
-    let rig = test_rig_component();
-    let mut ext_inner = BTreeMap::new();
-    ext_inner.insert("Rig".to_string(), serde_json::to_value(&rig).unwrap());
-    let mut ext_map = BTreeMap::new();
-    ext_map.insert(PLUGIN_ID.to_string(), ext_inner);
-    proj.scene.entities.push(Entity {
-        id: "legacyRig".into(),
-        name: "legacyRig".into(),
-        parent: None,
-        tags: Vec::new(),
-        components: Components {
-            extensions: ext_map,
-            ..Components::default()
-        },
-    });
-    let state = AnimationState::from_project(&proj, AnimationConfig::default(), 1).unwrap();
-    assert!(state.rigs.contains_key("legacyRig"));
-    assert_eq!(state.rigs["legacyRig"].joints, 10);
-}
-
 // ============================================================================
 // 2. Legacy MotionBank + Performer + Speech Articulation (>16 Unbounded Actors)
 // ============================================================================

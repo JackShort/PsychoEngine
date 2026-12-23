@@ -147,7 +147,7 @@ impl Planner {
                 let model = &catalog.models[part.slot];
                 part.traced = vec![false; model.pieces.len()];
                 part.traced_slot = None;
-                if budget == 0 || !reachable || !part.gi || !model.rig.is_empty() || part.deformation.is_some() || part.finish.color[3] < 1. {
+                if budget == 0 || !reachable || !part.gi || !model.rig.is_empty() || part.finish.color[3] < 1. {
                     continue;
                 }
                 let pieces: Vec<bool> = model.pieces.iter().map(|p| traceable(part, p)).collect();

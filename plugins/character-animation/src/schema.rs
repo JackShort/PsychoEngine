@@ -229,21 +229,13 @@ impl AnimationConfig {
     }
 }
 
-/// Read a character-animation component from `plugin_data["character-animation.<Name>"]`,
-/// falling back to legacy `extensions["character-animation"]["<Name>"]`.
+/// Read a character-animation component from `plugin_data["character-animation.<Name>"]`.
 pub fn read_entity_component_raw<'a>(
     entity: &'a world::Entity,
     short_name: &str,
 ) -> Option<&'a Value> {
     let key = format!("{PLUGIN_ID}.{short_name}");
-    if let Some(v) = entity.components.plugin_data.get(&key) {
-        return Some(v);
-    }
-    entity
-        .components
-        .extensions
-        .get(PLUGIN_ID)
-        .and_then(|ext| ext.get(short_name))
+    entity.components.plugin_data.get(&key)
 }
 
 // ============================================================================

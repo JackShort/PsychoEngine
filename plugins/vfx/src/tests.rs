@@ -3,7 +3,7 @@ use crate::engine;
 use crate::modules::{compiler, runtime as ir};
 use crate::plan::SLOTS;
 use crate::schema::{
-    self, VfxBudgets, VfxConfig, VfxInstanceSpec, VfxSourceComponent,
+    self, VfxBudgets, VfxConfig, VfxDecalComponent, VfxInstanceSpec, VfxSourceComponent,
 };
 use crate::sim::VfxState;
 use crate::VfxPlugin;
@@ -29,7 +29,6 @@ fn blank_entity(id: &str) -> world::Entity {
     let mut e = world::fixtures::example().scene.entities.into_iter().next().unwrap();
     e.id = id.into();
     e.components.plugin_data.clear();
-    e.components.extensions.clear();
     e
 }
 
@@ -237,25 +236,22 @@ fn dormancy_component_lookup_and_legacy_extensions_fallback() {
     assert!(VfxPlugin.is_active(&ent_proj));
     assert!(VfxPlugin.validate_project(&ent_proj).is_empty());
 
-    // Legacy Extensions["vfx"]["Decal"] fallback also activates and validates
-    let mut legacy_proj = empty_project();
-    let mut le = blank_entity("scorch_mark");
-    le.components.extensions.insert(
-        "vfx".into(),
-        BTreeMap::from([(
-            "Decal".into(),
-            json!({
-                "size": [2.0, 0.4, 2.0],
-                "opacity": 0.9,
-                "filterMode": "allow",
-                "materialIds": [2, 5]
-            }),
-        )]),
+    // Entity with native PluginData["vfx.Decal"] also activates and validates
+    let mut decal_proj = empty_project();
+    let mut de = blank_entity("scorch_mark");
+    de.components.plugin_data.insert(
+        VfxDecalComponent::COMPONENT_NAME.into(),
+        json!({
+            "size": [2.0, 0.4, 2.0],
+            "opacity": 0.9,
+            "filterMode": "allow",
+            "materialIds": [2, 5]
+        }),
     );
-    legacy_proj.scene.entities.push(le);
-    assert!(VfxPlugin.is_active(&legacy_proj));
-    assert!(VfxPlugin.validate_project(&legacy_proj).is_empty());
-    let bundle = schema::compile_project_vfx(&legacy_proj).unwrap();
+    decal_proj.scene.entities.push(de);
+    assert!(VfxPlugin.is_active(&decal_proj));
+    assert!(VfxPlugin.validate_project(&decal_proj).is_empty());
+    let bundle = schema::compile_project_vfx(&decal_proj).unwrap();
     assert!(!bundle.compiled.surfaces.is_empty(), "filtered decal must emit surfaces table");
 }
 

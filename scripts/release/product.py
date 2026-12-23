@@ -1,7 +1,6 @@
 """Build a relocatable PsychoEngine product from an allowlist.
 
-Ordinary installs never run this module or need Python/Cargo. The development
-SDK remains a different, explicitly selected product of plugin-sdk.py.
+Ordinary installs never run this module or need Python/Cargo.
 """
 import hashlib
 import json
@@ -32,14 +31,13 @@ animation-bindings atmosphere audio-loops audio authoring-tools blender-lightmap
 cell-collision cells characters cinema-actors cinema-clipping cinema-focus
 cinema-levels cinema-lighting cinema-motion cinema-plugin-history cinema cloth clustered-geometry near-support
 compound continuous-audio controller-extensions convex deformation delivery
-dependencies district embed environment extension-gpu fab foliage forward-lighting gameplay-recording
+dependencies district embed environment fab foliage forward-lighting gameplay-recording
 geometry gpu-order gpu-signals grading graphics install instrumentation kits
 levels libraries live-audio live local-shadows locomotion mass-frames
 mass-properties material-detail materials model-lod-advice model-mesh models
-motion-sweep native-extensions navigation network-services network npc
-physics-planar physics planar plugin-budgets plugin-lights
-plugin-packages plugin-reload plugin-sdk plugins portable-ui presentation profiling
-providers scene-queries sdk simulation-extensions sound-cursors startup
+motion-sweep navigation network-services network npc
+physics-planar physics planar plugins portable-ui presentation profiling
+providers scene-queries sdk sound-cursors startup
 visual-diagnostics visual-samples water
 """.split()
 
@@ -202,7 +200,7 @@ def verify(root, expected=None):
 def product_paths(root):
     yield "LICENSE", safe_source(root,"LICENSE")
     safe_source(root,"web/THIRD-PARTY-NOTICES.txt")
-    for part in ("web","sdk","tools/live","crates/engine/skills/psychoengine"):
+    for part in ("web","tools/live","crates/engine/skills/psychoengine"):
         for key,p in entries(root/part):
             dest=part if part!="crates/engine/skills/psychoengine" else "skills/psychoengine"
             if part=="web":
@@ -210,8 +208,6 @@ def product_paths(root):
                 if key=="THIRD-PARTY-NOTICES.txt":
                     allowed.add(".txt")
                 require(p.suffix!=".html" or key in privacy.WEB_PAGES, "Unexpected public page "+key)
-            elif part=="sdk":
-                allowed={".rs",".h"}
             elif part=="tools/live":
                 allowed={".mjs"}
             else:

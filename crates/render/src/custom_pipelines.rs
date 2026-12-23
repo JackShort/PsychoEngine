@@ -53,7 +53,6 @@ pub(super) struct GbufEnvKey {
     pub ids: bool,
     pub material_ids: bool,
     pub normals_offset: bool,
-    pub has_deform: bool,
     pub has_pres_sim: bool,
     pub graph_digest: [u8; 32],
 }
@@ -64,9 +63,7 @@ impl GbufEnvKey {
             normals: self.normals_offset,
             ids: self.ids,
             material_ids: self.material_ids,
-            deformation: self.has_deform,
             presentation_sim: self.has_pres_sim,
-            fixed_products: false,
             scatter: false,
             feedback: self.feedback,
             indirect: false,
@@ -82,8 +79,7 @@ impl GbufEnvKey {
             | (u8::from(self.ids) << 2)
             | (u8::from(self.material_ids) << 3)
             | (u8::from(self.normals_offset) << 4)
-            | (u8::from(self.has_deform) << 5)
-            | (u8::from(self.has_pres_sim) << 6);
+            | (u8::from(self.has_pres_sim) << 5);
         h.update(&[bits]);
         h.update(&self.graph_digest);
         *h.finalize().as_bytes()
@@ -131,7 +127,6 @@ impl ForwardEnvKey {
             ids: s.ids,
             material_ids: s.material_ids,
             normals_offset: s.normals && (s.ids || s.material_ids || s.feedback),
-            has_deform: s.deformation,
             has_pres_sim: s.presentation_sim,
             graph_digest: self.graph_digest,
         }
@@ -146,12 +141,10 @@ impl ForwardEnvKey {
         let signal_bits: u16 = u16::from(s.normals)
             | (u16::from(s.ids) << 1)
             | (u16::from(s.material_ids) << 2)
-            | (u16::from(s.deformation) << 3)
-            | (u16::from(s.presentation_sim) << 4)
-            | (u16::from(s.fixed_products) << 5)
-            | (u16::from(s.scatter) << 6)
-            | (u16::from(s.feedback) << 7)
-            | (u16::from(s.indirect) << 8);
+            | (u16::from(s.presentation_sim) << 3)
+            | (u16::from(s.scatter) << 4)
+            | (u16::from(s.feedback) << 5)
+            | (u16::from(s.indirect) << 6);
         let env_bits: u8 = u8::from(self.detail)
             | (u8::from(self.rtt) << 1)
             | (u8::from(self.ray_queries) << 2);

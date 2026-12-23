@@ -14,8 +14,8 @@ fn lit(src: &str) -> String {
     [
         PRECISION,
         include_str!("../src/shaders/global.wgsl"),
-        world::extension_gpu::illumination::NATIVE_LOCAL,
-        world::extension_gpu::illumination::NATIVE_SUN,
+        world::graphics::illumination::NATIVE_LOCAL,
+        world::graphics::illumination::NATIVE_SUN,
         include_str!("../src/shaders/trace.wgsl"),
         src,
     ]
@@ -30,7 +30,7 @@ fn image_formation() -> String {
     [
         PRECISION,
         include_str!("../src/shaders/global.wgsl"),
-        world::extension_gpu::illumination::NATIVE_LOCAL,
+        world::graphics::illumination::NATIVE_LOCAL,
         include_str!("../src/shaders/air.wgsl"),
         include_str!("../src/shaders/screen.wgsl"),
     ]

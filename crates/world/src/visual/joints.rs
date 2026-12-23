@@ -60,7 +60,7 @@ impl History {
         }
     }
     pub fn direct(&mut self, id: &str, pose: &super::film::Pose) {
-        use crate::plugins::simulation::key;
+        use crate::plugin::entity_key as key;
         if !pose.joints.is_empty() {
             self.directed.get_or_insert_with(Default::default).insert(
                 (key(id), key(&pose.part), key(&pose.asset)),
@@ -77,7 +77,7 @@ impl History {
             self.current.clone_from(&self.previous);
         } else if !self.previous.is_empty() {
             for id in &locks.actors {
-                let key = crate::plugins::simulation::key(id);
+                let key = crate::plugin::entity_key(id);
                 if let Some(value) = self.previous.get(&key) {
                     self.current.insert(key, value.clone());
                 }
@@ -113,6 +113,7 @@ impl History {
 }
 
 impl<'a> Blend<'a> {
+    #[cfg(test)]
     pub(crate) fn exact(layers: Option<&'a Layers>, base: bool) -> Self {
         Self {
             base,

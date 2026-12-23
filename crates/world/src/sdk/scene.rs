@@ -5,7 +5,6 @@
 use super::*;
 use crate::{
     Physics,
-    plugins::simulation::{Budget,script::Barrier},
     navigation::walk::Agents,
     physics::{CharacterMove, FrameQueries, PhysicsQuery, ScanStats},
 };
@@ -37,8 +36,6 @@ pub(super) struct Meter {
     bounds_tests: u64,
     candidates: u64,
     full_scan: u64,
-    extension_fuel: u64,
-    extension_host_calls: u64,
 }
 impl Meter {
     pub(super) fn merge(&mut self, s: Self) {
@@ -54,8 +51,6 @@ impl Meter {
         self.bounds_tests += s.bounds_tests;
         self.candidates += s.candidates;
         self.full_scan += s.full_scan;
-        self.extension_fuel += s.extension_fuel;
-        self.extension_host_calls += s.extension_host_calls;
     }
 }
 #[derive(Default)]
@@ -63,7 +58,6 @@ pub(super) struct Reservation {
     pub queries: usize,
     pub cache: FrameQueries,
     pub poses: crate::physics::animated::PoseCache,
-    pub extensions: Budget,
 }
 #[derive(Default)]
 struct Invocation {
@@ -82,14 +76,11 @@ pub(super) struct Scene {
     seed: u32,
     pub(super) physics: Physics,
     pub(super) poses: Map<String, Presentation>,
-    owns_poses: bool,
     previous: Map<String, Presentation>,
-    owns_previous: bool,
     pub(super) locals: Map<String, crate::Transform>,
     pub(super) members: Map<String, world_view::MemberMeta>,
     pub(super) npc: Option<crate::npc::Storage>,
     generations: Map<String, u32>,
-    extensions: Option<Barrier>,
     native_states: Map<crate::plugin::PluginId, Box<dyn crate::plugin::PluginState>>,
     native_extra: Map<String, Box<dyn crate::plugin::PluginState>>,
     weather: crate::climate::Weather,
@@ -104,11 +95,7 @@ pub(super) struct Scene {
 }
 impl Scene {
     pub(super) fn previous_poses(&self) -> &Map<String, Presentation> {
-        if let Some(ext) = &self.extensions {
-            ext.previous()
-        } else {
-            &self.previous
-        }
+        &self.previous
     }
 }
 
@@ -145,34 +132,17 @@ impl<'a> Guard<'a> {
             if slot.is_some() {
                 return Err("nested SDK scene dispatch".into());
             }
-            let has_extensions = !game.extensions.is_empty();
-            let (poses, owns_poses, previous, owns_previous, extensions) = if has_extensions {
-                let snapshot = game.poses.clone();
-                let ext = Barrier::take(game, &stage, seed);
-                (snapshot, false, Map::new(), false, ext)
-            } else {
-                (
-                    std::mem::take(&mut game.poses),
-                    true,
-                    std::mem::take(&mut game.previous),
-                    true,
-                    None,
-                )
-            };
             let (native_states, native_extra) = game.native_states.take_for_registry(&stage.native_plugins);
             *slot = Some(Scene {
                 tick,
                 seed,
                 weather: game.weather(&stage).clone(),
-                extensions,
                 native_states,
                 native_extra,
                 stage,
                 physics: std::mem::take(&mut game.physics),
-                poses,
-                owns_poses,
-                previous,
-                owns_previous,
+                poses: std::mem::take(&mut game.poses),
+                previous: std::mem::take(&mut game.previous),
                 locals: std::mem::take(&mut game.locals),
                 members,
                 npc: game.npc.take(),
@@ -192,17 +162,10 @@ impl<'a> Guard<'a> {
     fn restore(&mut self) -> Option<Reservation> {
         let game = self.0.take()?;
         let scene = CURRENT.with(RefCell::take)?;
-        if let Some(barrier) = scene.extensions {
-            barrier.restore(game)
-        }
         game.native_states
             .restore_from_registry(scene.native_states, scene.native_extra);
-        if scene.owns_poses {
-            game.poses = scene.poses;
-        }
-        if scene.owns_previous {
-            game.previous = scene.previous;
-        }
+        game.poses = scene.poses;
+        game.previous = scene.previous;
         game.locals = scene.locals;
         game.physics = scene.physics;
         game.npc = scene.npc;
@@ -255,7 +218,7 @@ pub(super) fn begin(
             transforms: spec.is_none_or(|m| m.read.contains("Transform")),
             bodies: spec.is_none_or(|m| m.read.contains("Body")),
             plugins: spec
-                .filter(|_| s.extensions.is_some() || !s.native_states.is_empty())
+                .filter(|_| !s.native_states.is_empty())
                 .map(|m| m.plugins.clone()),
             before: s.reservation.cache.stats(),
             ..Default::default()
@@ -325,14 +288,6 @@ impl Scene {
         let kind = request["type"]
             .as_str()
             .ok_or("scene item needs a query type")?;
-        if kind == "extension" {
-            let barrier=self.extensions.as_ref().ok_or("no active extension")?;
-            let (reply,cost)=barrier.read(request,self.access.plugins.as_ref(),
-                &mut self.reservation.extensions,stage,&self.physics,self.tick)?;
-            self.access.meter.extension_fuel+=cost.fuel;
-            self.access.meter.extension_host_calls+=u64::from(cost.host_calls);
-            return Ok(reply);
-        }
         if kind == "nativePlugin" {
             fn default_args() -> Value {
                 json!({})
@@ -406,8 +361,7 @@ impl Scene {
                     if !point.iter().chain(&to).all(|x| x.abs() <= 100000.) {
                         return Err("scene atmosphere coordinates outside ±100 km".into());
                     }
-                    let binding = self.extensions.as_ref().and_then(|s| s.atmosphere(stage));
-                    Ok(stage.sample_atmosphere(point, to, self.tick, &self.weather, binding))
+                    Ok(stage.sample_atmosphere(point, to, self.tick, &self.weather, None))
                 }
                 Extra::Terrain { point: [x, z] } => {
                     crate::plugin::services::validate_water_point([x, 0., z])?;

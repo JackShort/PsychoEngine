@@ -101,7 +101,7 @@ impl Workspace {
             engine: engine::VERSION.to_string(),
             host_api: world::ENGINE_API,
             save_schema: game.game.schema,
-            plugin_lock: seal(&game.game.package_lock)?,
+            plugin_lock: seal(&game.game.plugin_configs)?,
             routes: game.routes.keys().cloned().collect(),
             created_ms: now(),
         };

@@ -61,13 +61,13 @@ pub(crate) fn prepare(p: &Project) -> Result<Models> {
         };
         if source
             .settings
-            .get(crate::plugins::simulation::bones::asset::FIELD)
+            .get(crate::visual::bones::asset::FIELD)
             .is_none()
         {
             continue;
         }
         let (rig, keys, correction) =
-            crate::plugins::simulation::bones::binding(source, &mut total)
+            crate::visual::bones::binding(source, &mut total)
                 .map_err(|e| fail(format!("model {id}: {e}")))?;
         let anchor = placement::Anchor::new(p, entity).map_err(fail)?;
         let direct = anchor.controller.as_deref() == Some(entity.id.as_str());
@@ -315,13 +315,13 @@ fn load_bound_asset(
     };
     if source
         .settings
-        .get(crate::plugins::simulation::bones::asset::FIELD)
+        .get(crate::visual::bones::asset::FIELD)
         .is_none()
     {
         return Ok(None);
     }
     let (rig, keys, correction) =
-        crate::plugins::simulation::bones::binding(source, total)?;
+        crate::visual::bones::binding(source, total)?;
     let sockets = rig
         .nodes
         .iter()
@@ -474,7 +474,7 @@ impl Catalog {
             };
             if source
                 .settings
-                .get(crate::plugins::simulation::bones::asset::FIELD)
+                .get(crate::visual::bones::asset::FIELD)
                 .is_none()
             {
                 continue;

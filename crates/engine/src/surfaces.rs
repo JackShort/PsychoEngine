@@ -435,17 +435,6 @@ pub fn bake_with_models(root:&Path,p:&Project,index:&mut art::scene::Manifest,di
         ensure!(write_pages(dir,slot,layer.flags,&bytes)?==layer.virtual_edge,"virtual material pages do not match layer {slot}");
         index.materials.push(layer);
     }
-    if let Some(play)=&p.game.play{
-        for (id,plugin) in &play.plugins{
-            if let Some(graph)=&plugin.manifest.gpu{
-                for b in graph.passes.iter().flat_map(|p|&p.bindings){
-                    if let Some((layer,_))=world::extension_gpu::material(&b.resource){
-                        ensure!(index.materials.iter().any(|m|m.id==layer),"plugin {id} needs material layer {layer} in this level");
-                    }
-                }
-            }
-        }
-    }
     if !small.is_empty(){project::atomic(dir.join("materials/coarse.mat"),small)?}
     index.materials.sort_by_key(|m|m.slot);
     material::detail::Layout::new(&index.materials).map_err(anyhow::Error::msg)?;

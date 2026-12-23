@@ -14,7 +14,6 @@ PROPTEST_CASES=512 ./scripts/with-env cargo test --locked --manifest-path verify
 # Prove stateful models actually catch injected bugs (negative controls)
 VERIFY_PLANT_BUG=store-drop-conflict ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml --test mbt_store -- --nocapture
 VERIFY_PLANT_BUG=net-stale-gen ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml --test mbt_network -- --nocapture
-VERIFY_PLANT_BUG=pkg-skip-tamper ./scripts/with-env cargo test --locked --manifest-path verify/Cargo.toml --test mbt_packages -- --nocapture
 ```
 
 ## P: Native Property-Based Tests
@@ -28,7 +27,6 @@ VERIFY_PLANT_BUG=pkg-skip-tamper ./scripts/with-env cargo test --locked --manife
 - **P-PARSE-1**: Random byte mutations, bit flips, truncations, and splices on `.usda`, `.usdc`, `.glb`, and `.obj` seeds never panic in `model::pipeline` (and never report an unexpected worker panic).
 - **P-PARSE-2**: Random byte streams fed in arbitrary chunk boundaries to `network::rfc6455::FrameParser` (both masked client and unmasked server modes) never panic and reject oversized or RSV-bit frames cleanly.
 - **P-PARSE-3**: Random byte buffers and mutations fed to `ktx::rgba` and `transport::protocol::frame` never panic; valid JSON envelopes under `REQUEST_LIMIT` round-trip bit-exactly, and lines over `REQUEST_LIMIT` fail closed.
-- **P-PARSE-4**: Package path hygiene (`packages::test_hooks::validate_relative_path`) rejects traversal (`..`), absolute paths, backslashes, NUL bytes, Windows reserved device names, and empty segments without panicking on arbitrary UTF-8 strings.
 
 ## M: Stateful Model-Based Tests
 
@@ -43,9 +41,3 @@ VERIFY_PLANT_BUG=pkg-skip-tamper ./scripts/with-env cargo test --locked --manife
 - **M-NET-2**: Reconnecting increments client generation; stale generations are fenced and rejected on `network.input` / `network.disconnect`.
 - **M-NET-3**: After arbitrary impaired inputs and reconnects, settling the room (`network.advance { settle: true }`) converges every connected peer's committed simulation state to the unimpaired authoritative server digest.
 - **M-NET-4**: Negative control (`VERIFY_PLANT_BUG=net-stale-gen`) proves the model catches generation-fencing regressions.
-
-### `tests/mbt_packages.rs` — Plugin Package Install, Upgrade, Tamper & Rollback
-- **M-PKG-1**: Randomized DAG sequences of `registry.add`, `plugin.package.install`, `plugin.package.update`, `plugin.package.remove`, and `plugin.package.rollback` (both project and global scopes) conserve exact SHA-256 pins in the lockfile and match the reference lock model after every step.
-- **M-PKG-2**: Tampering with any archive byte or digest, introducing dependency cycles, attempting version downgrades via `plugin.package.update`, or supplying missing/out-of-closure `allow` permissions fails closed and leaves the project head revision and global lock digest byte-identical.
-- **M-PKG-3**: Project rollback (`to: r_...`) and global rollback (`to: <digest>`) restore exact prior pins and versions.
-- **M-PKG-4**: Negative control (`VERIFY_PLANT_BUG=pkg-skip-tamper`) proves the model catches integrity-check bypasses.

@@ -428,7 +428,7 @@ pub fn query_live(run: &Run, args: &Value) -> Result<Value> {
             "poses": "committed",
             "configured": ocean.spectral_active || ocean.compiled_hydrology.configured,
             "samples": samples,
-            "providers": run.providers(),
+            "providers": { "water": "ocean" },
             "providerCost": {},
         }));
     }
@@ -454,7 +454,7 @@ pub fn query_live(run: &Run, args: &Value) -> Result<Value> {
         "poses": "committed",
         "configured": false,
         "samples": samples,
-        "providers": run.providers(),
+        "providers": {},
         "providerCost": {},
     }))
 }

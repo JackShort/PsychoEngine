@@ -379,8 +379,6 @@ fn registry_handler_dispatch_parity_without_external_side_effects() {
         ("sdk.types", json!({})),
         ("schema.list", json!({})),
         ("session.list", json!({})),
-        ("registry.list", json!({})),
-        ("plugin.package.list", json!({"global": true})),
         ("session.attach", json!({"session": lab.session})),
         ("project.inspect", json!({"session": lab.session})),
         ("project.validate", json!({"session": lab.session})),

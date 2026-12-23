@@ -387,7 +387,6 @@ impl Visuals<'_> {
             }
             if visible {
                 if driven
-                    || v.deformation.is_some()
                     || v.clip.is_some()
                     || model
                         .pieces

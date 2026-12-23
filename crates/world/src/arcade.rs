@@ -165,10 +165,6 @@ pub struct Driver{
 pub struct Play{
     #[serde(skip_serializing_if="Option::is_none")]pub navigation:Option<crate::navigation::walk::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub levels:Option<crate::levels::Config>,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugins:BTreeMap<String,crate::plugins::Plugin>,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_budgets:BTreeMap<String,crate::plugins::simulation::FuelBudget>,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub plugin_inputs:BTreeMap<String,crate::plugins::simulation::config::Input>,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]pub extension_requirements:BTreeMap<String,crate::plugins::Requirement>,
     #[serde(skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Config>,
     #[serde(skip_serializing_if="Option::is_none")]pub sdk:Option<crate::sdk::Config>,
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub params:BTreeMap<String,crate::params::ParamSpec>,
@@ -333,7 +329,7 @@ pub(crate) fn scene_graph_actor_ids_for(sg:bool,entities:&[Entity])->std::collec
     }
     entities.iter().filter_map(|e|{
         let c=&e.components;
-        let include=c.driver.is_some()||c.body.is_some()||!c.extensions.is_empty()||!c.plugin_data.is_empty()
+        let include=c.driver.is_some()||c.body.is_some()||!c.plugin_data.is_empty()
             ||(sg&&(e.parent.is_some()||parents_with_children.contains(e.id.as_str())));
         include.then(||e.id.clone())
     }).collect()
@@ -432,7 +428,6 @@ impl EmitterSpec{
 pub struct Stage{
     pub walk:Result<Option<std::sync::Arc<crate::navigation::walk::Mesh>>>,
     pub level:Option<crate::levels::Context>,
-    pub plugins:Result<crate::plugins::Plan>,
     pub native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
     pub audio:crate::audio::Sources,
     pub sound_bank:Result<crate::audio::EventBank>,
@@ -476,7 +471,6 @@ impl Stage{
         }).collect();
         let emitters=EmitterSpec::from_project(p,&actor_ids);
         let hierarchy=SceneHierarchy::from_project(p,&actor_ids);
-        let plugins=crate::plugins::Plan::from_project(p);
         let sound_bank=p.game.play.as_ref().map_or_else(||Ok(Default::default()),|v|crate::audio::EventBank::compile(&v.audio));
         let (param_specs,trigger_specs)=p.game.play.as_ref().map_or_else(Default::default,|h|(h.params.clone(),h.triggers.clone()));
         let has_gpu=p.game.gpu.is_some();
@@ -492,7 +486,7 @@ impl Stage{
             }
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),plugins,native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p),animated_models:crate::physics::animated::Catalog::prepare(p)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,
@@ -611,8 +605,6 @@ pub struct Arcade{
     pub sound_timeline:crate::audio::SoundTimeline,
     #[serde(default,skip_serializing_if="Option::is_none")]pub navigation:Option<crate::navigation::walk::Agents>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub level:Option<crate::levels::Active>,
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugins:BTreeMap<String,crate::plugins::Reply>,
-    #[serde(default,skip_serializing_if="crate::plugins::simulation::Storage::is_empty")]pub extensions:crate::plugins::simulation::Storage,
     #[serde(default,skip_serializing_if="crate::plugin::PluginStates::is_empty")]pub native_states:crate::plugin::PluginStates,
     #[serde(default,skip_serializing_if="Option::is_none")]pub npc:Option<crate::npc::Storage>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub locks:Option<Locks>,
@@ -677,7 +669,6 @@ struct ActorBatch{
 struct Changes{
     level:Option<crate::levels::Directive>,
     distant:BTreeMap<String,crate::levels::cells::Command>,
-    plugins:BTreeMap<String,crate::plugins::Request>,
     npc:Option<crate::npc::Changes>,
     weather:Option<crate::climate::WeatherEdit>,
     state:Option<Value>,camera:Option<Lens>,ui:Option<Value>,
@@ -773,15 +764,6 @@ struct Change{
     actions:Vec<BodyAction>,
 }
 impl Change {
-    // Rotation alone composes with a controller's translation. A competing
-    // target, enabled-state edit or velocity would silently replace one owner.
-    fn changes_controller(&self)->bool {
-        self.translation.is_some() || self.velocity.is_some() || self.angular_velocity.is_some()
-            || self.enabled.is_some() || self.actions.iter().any(|a| matches!(a,
-                BodyAction::MoveAndSlide(_) | BodyAction::KinematicTarget{..}
-                | BodyAction::Teleport{..} | BodyAction::Velocity(_)
-                | BodyAction::AngularVelocity(_) | BodyAction::Enabled(_)))
-    }
     // All property fields constitute one mutation before other body actions.
     fn take_mass(&mut self)->Result<Option<physics::MassProperties>>{
         let short=physics::MassProperties{
@@ -797,10 +779,6 @@ impl Change {
         });
         if duplicate{return Err("conflicting mass property writes".into())}
         Ok(patch)
-    }
-    fn changes_mass(&self)->bool {
-        self.mass_properties.is_some()||self.mass.is_some()||self.inertia.is_some()||self.inertia_orientation.is_some()||self.center_of_mass.is_some()
-            ||self.actions.iter().any(|a|matches!(a,BodyAction::MassProperties(_)))
     }
 }
 impl Presentation{
@@ -868,7 +846,6 @@ impl Arcade{
         config.validate()?;
         stage.native_plugins.validate_enabled(p.game.plugin_configs.keys())?;
         if !config.physics.hit_regions.is_empty(){stage.animated_models.as_ref().map_err(Clone::clone)?;}
-        let extensions=stage.plugins.as_ref().map_err(Clone::clone)?.initialize(p)?;
         let mut native_states=crate::plugin::PluginStates::new();
         let null_config=Value::Null;
         for plugin in stage.native_plugins.iter(){
@@ -1008,7 +985,7 @@ impl Arcade{
         }
         let previous_render_targets=render_targets.clone();
         let bends=RuntimeBends::start(p,|x,z|stage.terrain.height(x,z),&poses)?;
-        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,plugins:Default::default(),extensions,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
+        let mut game=Self{sounds:Default::default(),sound_timeline:Default::default(),level:crate::levels::Active::start(stage),navigation,native_states,npc:None,sdk:None,locks:None,weather:None,weather_blend:None,physics,joint_layers:Default::default(),previous:poses.clone(),poses,locals,camera:camera.clone(),previous_camera:camera,views:vec![],previous_views:vec![],render_targets,previous_render_targets,state,
             ui:json!({}),controls:Default::default(),seat_controls:Default::default(),xr:None,hits:json!({}),params,emitter_trails:BTreeMap::new(),emission:Default::default(),material_params:BTreeMap::new(),previous_material_params:BTreeMap::new(),pass_params:BTreeMap::new(),previous_pass_params:BTreeMap::new(),named_material_params:BTreeMap::new(),previous_named_material_params:BTreeMap::new(),decals:RuntimeDecals::default(),bends,debug:Default::default(),telemetry};
         if let Some(plan)=&stage.plan{plan.start(&mut game,stage)?}
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
@@ -1026,6 +1003,19 @@ impl Arcade{
             }
         }
         None
+    }
+    pub(crate) fn step_bodies(
+        &mut self,
+        stage: &Stage,
+        tick: u32,
+        locks: &Locks,
+    ) -> Result<()> {
+        let native_water = stage.native_plugins.iter().find_map(|plugin| {
+            let state = self.native_states.get_raw(plugin.id())?;
+            plugin.water_field(state)
+        });
+        self.physics
+            .step_locked(&stage.terrain, stage.water_y, tick, locks, native_water)
     }
     /// Run a compiled plugin phase (`pre_physics`, `animation`, or `post_physics`)
     /// across all active native plugins in topological `PluginRegistry` order.
@@ -1095,12 +1085,11 @@ impl Arcade{
         res
     }
     pub(crate) fn check_carry_plugins(
-        extensions:&crate::plugins::simulation::Storage,
         native_states:&crate::plugin::PluginStates,
         carry:&crate::levels::Carry,
     )->Result<()>{
         for id in &carry.extensions{
-            if !native_states.contains(id) && !extensions.contains(id){
+            if !native_states.contains(id){
                 return Err(format!("inactive simulation extension {id}"));
             }
         }
@@ -1290,7 +1279,6 @@ impl Arcade{
         let bank=stage.sound_bank.as_ref().map_err(Clone::clone)?;
         if bank.has_parameters(){frame["soundParameters"]=self.sound_timeline.parameters(bank,tick)}
         if let Some(level)=self.level_view(stage){frame["level"]=level}
-        if !stage.plugins.as_ref().map_err(Clone::clone)?.is_empty(){frame["plugins"]=json!(self.plugins)}
         if let (Some(npc),Some(plan))=(&self.npc,&stage.npc){frame["npc"]=npc.frame_with(plan,self,stage)?;}
         frame["weather"]=json!(self.weather(stage));
         Ok((frame,receiving))
@@ -1957,7 +1945,6 @@ impl State{
             let poses=&game.poses;
             game.bends.apply(bc,|id|poses.contains_key(id))?;
         }
-        game.call_plugins(stage,tick,self.seed,std::mem::take(&mut changes.plugins))?;
         game.record_effects(stage,&mut step,tick,self.seed,&mut changes)?;
         temp.mark(crate::sdk::Cut::Changes);
         for batch in std::mem::take(&mut changes.actor_batches){
@@ -2064,8 +2051,6 @@ impl State{
             }
         }
         temp.mark(crate::sdk::Cut::Navigation);
-        let mut changed_mass=std::collections::BTreeSet::new();
-        let mut changed_motion=std::collections::BTreeSet::new();
         let mut snapped=std::collections::BTreeSet::new();
         for(id,mut change)in changes.actors{
             if locks.actors.contains(&id)||locks.has("physics")&&game.physics.body(&id).is_some(){continue}
@@ -2073,8 +2058,6 @@ impl State{
             if change.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|q|q.enabled){
                 stage.timelines.require_locomotion(&id)?;
             }
-            if !game.extensions.is_empty() && change.changes_mass(){changed_mass.insert(id.clone());}
-            if !game.extensions.is_empty() && change.changes_controller(){changed_motion.insert(id.clone());}
             game.apply_in_stage(stage,&id,change,&mut snapped).map_err(|e|format!("actors.{id}: {e}"))?;
         }
         game.propagate_transforms(stage,&snapped)?;
@@ -2083,9 +2066,6 @@ impl State{
             if !game.physics.config().ragdolls.is_empty(){game.switch_ragdolls(stage,tick,&locks)?;}
         }
         temp.measure(3);
-        if !game.extensions.is_empty()&&!locks.has("physics"){
-            game.systems_owned(stage,tick,self.seed,crate::plugins::simulation::Phase::PrePhysics,changed_mass,changed_motion)?;
-        }
         if !game.native_states.is_empty()&&!locks.has("physics"){
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PrePhysics)?;
         }
@@ -2112,25 +2092,12 @@ impl State{
                 step.events.push(Event::new(tick,kind,&json!([&c.a,&c.b]).to_string()))
             }
         }
-        // A post hook that consumes final joint attachments needs the same
-        // foot planting/IK controls the renderer receives at alpha = 1.
-        let post = !game.extensions.is_empty()&&!locks.has("physics");
-        let posed = post && stage.plugins.as_ref().is_ok_and(|p|p.final_pose_hooks());
-        if post&&!posed{
-            game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
-        }
         temp.mark(crate::sdk::Cut::Physics);
         if !locks.has("animation"){
             stage.timelines.locomote(&mut game,&stage.terrain,tick,&locks)?;
-            if !game.extensions.is_empty() && stage.plugins.as_ref().is_ok_and(|p|p.animation_hooks()) {
-                game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::Animation)?;
-            }
             if !game.native_states.is_empty(){
                 game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::Animation)?;
             }
-        }
-        if posed{
-            game.systems(stage,tick,self.seed,crate::plugins::simulation::Phase::PostPhysics)?;
         }
         if !game.native_states.is_empty()&&!locks.has("physics"){
             game.run_native_phase(stage,tick,self.seed,crate::plugin::NativePhase::PostPhysics)?;
@@ -2425,22 +2392,6 @@ mod tests{
     fork.advance(3).unwrap();
     assert_ne!(fork.state.digest(),d5);
     assert!((fork.gpu_params(None)[0][0]-0.9).abs()<1e-6);
-    // GPU extension shader binding `@params` validates and compiles via Naga
-    let graph:crate::extension_gpu::Graph=serde_json::from_value(json!({
-        "abi":1,
-        "budget":{"bytes":4096,"invocations":64,"vertices":0},
-        "resources":{"out":{"kind":"buffer","format":"f32","bytes":16}},
-        "passes":[{
-            "id":"read_params","stage":"compute","groups":[1,1,1],"workgroup":[1,1,1],
-            "bindings":[
-                {"resource":"@params","name":"params"},
-                {"resource":"out","name":"dst","access":"readWrite"}
-            ],
-            "source":"@compute @workgroup_size(1) fn cs_main(){dst[0]=params[0].x+params[64].x;}"
-        }]
-    })).unwrap();
-    let grants=["gpu.frame","gpu.storage","gpu.compute"].into_iter().map(String::from).collect();
-    crate::extension_gpu::validate(&graph,&grants,&grants,&Default::default()).unwrap();
  }
  fn door(src:&str)->Run{
     let mut p=fixtures::example();

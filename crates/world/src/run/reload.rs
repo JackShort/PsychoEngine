@@ -2,8 +2,6 @@
 //! never bytecode. Only the project host can resolve a historical revision.
 use super::*;
 use std::sync::Arc;
-mod inputs;
-pub use inputs::{InputChange, InputReceipt, InputReview, PendingInput};
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="camelCase")]
 pub enum PoseMode{
@@ -28,8 +26,6 @@ pub struct Epoch{
     pub tick:u32,pub from:String,pub to:String,pub source:String,pub target:String,
     pub before:String,pub after:String,
     #[serde(default,skip_serializing_if="Option::is_none")]
-    pub input:Option<InputReceipt>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
     pub kind:Option<String>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub pose_mode:Option<PoseMode>,
@@ -49,9 +45,8 @@ fn topology(p:&Project)->String{
         let bindings=c.driver.as_ref().map(|d|(&d.pool,d.bindings.iter().map(|(k,b)|(k,&b.module)).collect::<Vec<_>>()));
         Some((&e.id,&e.parent,&c.transform,&c.body,&c.collider,bindings))
     }).collect();
-    let base=fingerprint(&(&p.game.id,&p.game.scene,&p.game.terrain,p.game.environment.water_y,p.game.play.as_ref().map(|c|(&c.physics,&c.levels,&c.plugins)),p.game.tick_limit,actors,crate::levels::layout_signature(p)));
-    let base=if !p.game.plugin_configs.is_empty(){fingerprint(&(base,"plugin-configs.v1",&p.game.plugin_configs))}else{base};
-    crate::plugins::simulation::bind(p,base)
+    let base=fingerprint(&(&p.game.id,&p.game.scene,&p.game.terrain,p.game.environment.water_y,p.game.play.as_ref().map(|c|(&c.physics,&c.levels)),p.game.tick_limit,actors,crate::levels::layout_signature(p)));
+    if !p.game.plugin_configs.is_empty(){fingerprint(&(base,"plugin-configs.v1",&p.game.plugin_configs))}else{base}
 }
 impl Run{
     fn edition(&self)->Edition{Edition{template:self.template.clone(),nav:self.nav.clone(),code:Arc::new(self.code.clone()),simulation:self.simulation.clone()}}
@@ -65,9 +60,6 @@ impl Run{
         let e=e.clone();self.use_edition(&e,Rules::new(e.code.as_slice())?);Ok(())
     }
     fn try_edition(&self,e:&Edition)->Result<(State,Rules)>{
-        if inputs::changed(&self.template,&e.template) {
-            return Err("restart_required: a compiled plugin input changed. Review and name that input explicitly".into())
-        }
         if topology(&self.template)!=topology(&e.template){return Err("restart_required: changed physical or binding topology".into())}
         let override_nav=super::level_runtime::matching_navigation(&e.template,&self.state,&e.nav)?;
         let nav=override_nav.as_ref().unwrap_or(&e.nav);
@@ -104,7 +96,7 @@ impl Run{
         let next=next.edition();
         let (state,rules)=self.try_edition(&next)?;
         let epoch=Epoch{tick:self.state.tick,from:from.into(),to:to.into(),source:self.simulation.clone(),
-            target:next.simulation.clone(),before:self.state.digest(),after:state.digest(),input:None,kind:None,pose_mode:None};
+            target:next.simulation.clone(),before:self.state.digest(),after:state.digest(),kind:None,pose_mode:None};
         self.transitions.truncate(self.applied);
         let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
         self.accept(&tr,state,rules);self.sync_level()?;
@@ -122,18 +114,48 @@ impl Run{
             return Err("wrong module for recording epoch".into())
         }
         let previous=self.transitions.last().map_or_else(||self.edition(),|t|t.next.clone());
-        // Build-backed runs omit authoring metadata. Reconstruct an input
-        // epoch on its original template and copy only the verified product.
-        let next=if let Some(receipt)=&epoch.input {
-            Self::trust_input(&previous,next,receipt)?
-        }else{next.edition()};
+        let next=next.edition();
         self.transitions.push(Transition{epoch,previous,next});
         Ok(())
     }
-    fn try_program_edition(&self,e:&Edition)->Result<(State,Rules)>{
-        if inputs::changed(&self.template,&e.template){
-            return Err("restart_required: a compiled plugin input changed. Review and name that input explicitly".into())
+    /// A player starting a new game keeps its current edition. Do not schedule
+    /// old development edits against a different seed or different inputs.
+    pub fn restart(&mut self, seed: u32, seat: u8) -> Result<()> {
+        if self.transitions.is_empty() && self.edits.is_empty() {
+            return self.reset(seed, seat);
         }
+        let mut fresh = self.fork_empty()?;
+        fresh.transitions.clear();
+        fresh.edits.clear();
+        fresh.instrument(self.temp.profile.metrics.enabled);
+        fresh.reset(seed, seat)?;
+        *self = fresh;
+        Ok(())
+    }
+    /// A checkpoint taken before a live edit is an exact prefix of the
+    /// locally trusted timeline. Reconstruct on a private cursor so a failed
+    /// load never truncates a valid development recording.
+    pub fn restore_known(&mut self, r: &Recording) -> Result<()> {
+        if r.epochs.len() >= self.transitions.len() {
+            return self.restore(r);
+        }
+        if !self
+            .transitions
+            .iter()
+            .zip(&r.epochs)
+            .all(|(t, epoch)| t.epoch == *epoch)
+        {
+            return Err("incompatible_recording".into());
+        }
+        let mut previous = self.fork_empty()?;
+        previous.rewind_rules(None)?;
+        previous.transitions.truncate(r.epochs.len());
+        previous.instrument(self.temp.profile.metrics.enabled);
+        previous.restore(r)?;
+        *self = previous;
+        Ok(())
+    }
+    fn try_program_edition(&self,e:&Edition)->Result<(State,Rules)>{
         if topology(&self.template)!=topology(&e.template){
             return Err("restart_required: changed physical or binding topology".into())
         }
@@ -349,7 +371,7 @@ impl Run{
             tick:self.state.tick,from:from.into(),to:to.into(),
             source:self.simulation.clone(),target:next.simulation.clone(),
             before:self.state.digest(),after:state.digest(),
-            input:None,kind:Some("program".into()),pose_mode:None,
+            kind:Some("program".into()),pose_mode:None,
         };
         self.transitions.truncate(self.applied);
         let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
@@ -378,7 +400,7 @@ impl Run{
             tick:self.state.tick,from:from.into(),to:to.into(),
             source:self.simulation.clone(),target:next.simulation.clone(),
             before:self.state.digest(),after:candidate.digest(),
-            input:None,kind:Some("scene".into()),pose_mode:Some(pose_mode),
+            kind:Some("scene".into()),pose_mode:Some(pose_mode),
         };
         self.transitions.truncate(self.applied);
         let tr=Transition{epoch:epoch.clone(),previous:self.edition(),next};
@@ -411,8 +433,7 @@ impl Run{
 
     fn accept(&mut self,t:&Transition,state:State,rules:Rules){
         self.use_edition(&t.next,rules);
-        let kind=if t.epoch.input.is_some(){"plugin.inputChanged"}
-            else if t.epoch.kind.as_deref()==Some("scene"){"scene.swapped"}
+        let kind=if t.epoch.kind.as_deref()==Some("scene"){"scene.swapped"}
             else{"module.reloaded"};
         self.events.push(Event::new(state.tick,kind,&json!(t.epoch).to_string()));
         self.state=state;self.applied+=1;self.paused_error=None;
@@ -420,9 +441,7 @@ impl Run{
     pub(super) fn cross_epoch(&mut self)->Result<()>{
         while let Some(t)=self.transitions.get(self.applied).filter(|t|t.epoch.tick==self.state.tick).cloned(){
             if self.state.digest()!=t.epoch.before||self.simulation!=t.epoch.source{return Err("pre-migration state mismatch".into())}
-            let (state,rules)=if let Some(receipt)=&t.epoch.input{
-                self.replay_input(&t.next,receipt)?
-            }else if t.epoch.kind.as_deref()==Some("scene"){
+            let (state,rules)=if t.epoch.kind.as_deref()==Some("scene"){
                 let mode=t.epoch.pose_mode.unwrap_or(PoseMode::Preserve);
                 let (_,_,_,candidate,_)=self.apply_scene_edition(&t.next.template,mode)?;
                 (candidate,Rules::new(t.next.code.as_slice())?)

@@ -21,8 +21,7 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Clipboard | Its unit tests pass. The player calls Windows itself and starts no helper program, so there is none to stop. |
 | Sound | A streamed FLAC track and a streamed ADPCM bed played together on the sound device. The dumped mix holds both tones. |
 | `pe fork` | The whole cycle works: an edited renderer was built, compared, pinned, run and rolled back. A fork had left out the engine's icon, so `build` had failed on every system. |
-| Plugin SDK | `scripts/plugin-sdk.py` packaged a kit from this build, and its own `--verify` accepted it. |
-| Plugins | All 14 built and passed their tests in a scratch copy, with 14 examples and 4 compositions, in 9 minutes. `scripts/verify-plugins.sh` itself stops on every system, because published plugins have changed without a new version. |
+| Plugins | First-party plugins (`plugins/*`) are compiled Rust workspace crates tested via `cargo test --workspace` (see [PLUGINS.md](../PLUGINS.md)). |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
 | `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. Each launch is scripted. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
@@ -55,7 +54,6 @@ The card changes its clock with the load, so GPU times differ between launches m
 ### Not run on Windows
 
 * `motion_roster.py`, `motion-sweep.mjs`, `browser.mjs`, the banner stage of `clustered_geometry.py`, the crowd plugin's banner check and the cloth plugin's ensemble check play games whose assets are private, such as Four Banners.
-* `plugin_packages.py` stops on every system, for the reason in the plugin row above.
 * `distribution.py` needs published release archives, and `grade-film.py` needs FFmpeg.
 * The `tear/` workspace needs its Git dependency, two crates and npm packages that are not in the main lock files.
 * `parity.mjs` reads a file that nothing in the repository writes any more.

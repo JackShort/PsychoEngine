@@ -618,7 +618,7 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
                     );
                 }
                 for plugin_id in &beh.plugins {
-                    if !play.plugins.contains_key(plugin_id) {
+                    if !p.game.plugin_configs.contains_key(plugin_id) {
                         audit.push(
                             "error",
                             "broken_plugin_reference",

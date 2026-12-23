@@ -129,7 +129,6 @@ impl Scene {
         if let Some(p) = &mut projection {
             p.game.play = Some(Default::default());
             p.game.gpu = None;
-            p.game.package_lock.clear();
             p.assets.clear();
             p.documents.clear();
             p.kits.clear();

@@ -274,16 +274,8 @@ fn dormant_without_config_or_components_and_active_when_configured() {
         .insert("cloth".into(), Value::Bool(false));
     assert!(!ClothPlugin.is_active(&proj));
 
-    // Removing pluginConfigs["cloth"] lets entity components activate it (both PluginData and legacy Extensions).
+    // Removing pluginConfigs["cloth"] lets entity PluginData components activate it.
     proj.game.plugin_configs.remove("cloth");
-    assert!(ClothPlugin.is_active(&proj));
-
-    proj.scene.entities.clear();
-    let mut legacy = make_entity("legacy_sail", [0.0, 3.0, 0.0], None);
-    let mut legacy_cloth = BTreeMap::new();
-    legacy_cloth.insert("Fabric".into(), json!({"kind": 2}));
-    legacy.components.extensions.insert("cloth".into(), legacy_cloth);
-    proj.scene.entities.push(legacy);
     assert!(ClothPlugin.is_active(&proj));
 }
 

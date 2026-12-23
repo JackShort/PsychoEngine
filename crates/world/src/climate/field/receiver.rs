@@ -50,12 +50,12 @@ impl Receiver {
     }
 }
 const _: () =
-    assert!(size_of::<Receiver>() as u64 == crate::extension_gpu::illumination::ATMOSPHERE_BYTES);
+    assert!(size_of::<Receiver>() as u64 == crate::graphics::illumination::ATMOSPHERE_BYTES);
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plugins::simulation::FieldHeader;
+    use super::super::FieldHeader;
     #[test]
     fn public_lanes_and_unused_bytes() {
         let node = FieldCell {

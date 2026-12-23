@@ -38,8 +38,8 @@ fn virtual_tiles_add_only_their_own_bindings_to_material_readers() {
             let main = if tiles { main.replace("/*OE_COVERAGE_ID*/", "_=virtual_request(v);") } else { main };
             let src = [
                 include_str!("../src/shaders/global.wgsl"),
-                world::extension_gpu::illumination::NATIVE_LOCAL,
-                world::extension_gpu::illumination::NATIVE_SUN,
+                world::graphics::illumination::NATIVE_LOCAL,
+                world::graphics::illumination::NATIVE_SUN,
                 include_str!("../src/shaders/trace.wgsl"),
                 main.as_str(),
                 include_str!("../src/shaders/diagnostics.wgsl"),
@@ -77,14 +77,14 @@ fn linked_color_depth_and_observation_bind_only_declared_banks() {
         let main = detail::link(include_str!("../src/shaders/main.wgsl").to_owned(), enabled);
         let main = detail::link_virtual(main, tiles);
         let main = if deformation {
-            world::extension_gpu::deformation::link(main)
+            world::graphics::deformation::link(main)
         } else {
             main
         };
         let src = [
             include_str!("../src/shaders/global.wgsl"),
-            world::extension_gpu::illumination::NATIVE_LOCAL,
-            world::extension_gpu::illumination::NATIVE_SUN,
+            world::graphics::illumination::NATIVE_LOCAL,
+            world::graphics::illumination::NATIVE_SUN,
             include_str!("../src/shaders/trace.wgsl"),
             main.as_str(),
             include_str!("../src/shaders/diagnostics.wgsl"),
@@ -189,8 +189,8 @@ fn rtt_adds_bindings_52_and_53_only_to_forward_shading_entries() {
             let main = detail::link_rtt(main, rtt);
             let src = [
                 include_str!("../src/shaders/global.wgsl"),
-                world::extension_gpu::illumination::NATIVE_LOCAL,
-                world::extension_gpu::illumination::NATIVE_SUN,
+                world::graphics::illumination::NATIVE_LOCAL,
+                world::graphics::illumination::NATIVE_SUN,
                 include_str!("../src/shaders/trace.wgsl"),
                 main.as_str(),
                 include_str!("../src/shaders/diagnostics.wgsl"),

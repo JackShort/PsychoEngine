@@ -15,7 +15,7 @@ An empty `providers` object means all defaults. A binding includes `owner`, `ver
 
 ## Declare bindings
 
-The example is the `simulation` section inside a [portable manifest](simulation-extensions.md). The surface method can have any valid method name. A guest may declare either slot independently.
+For compiled Rust plugin service providers (`WaterField`, `AtmosphereField`, `PoseProvider`, `LightFeed`, `NavProvider`), see [PLUGINS.md](../PLUGINS.md). The example below illustrates a legacy provider binding declaration.
 
 ```json
 {
@@ -39,9 +39,9 @@ The example is the `simulation` section inside a [portable manifest](simulation-
 }
 ```
 
-Declare `water.surface` and `water.render` in the manifest capabilities for the corresponding slots. Include `psy_v2.param` and `psy_v2.result` imports with `method.read` and `method.write` for the query. Declare the [GPU graph](extension-gpu.md) with an existing `draw` pass named `surfaceDraw` and all the GPU capabilities it needs. Separately review and grant all of the selected permissions. A data-only field provider can use `atmosphere.field` with `{"version":1,"channel":"field"}`, described below.
+Declare `water.surface` and `water.render` in the manifest capabilities for the corresponding slots. Include `psy_v2.param` and `psy_v2.result` imports with `method.read` and `method.write` for the query. Declare the [render pass](../PLUGINS.md) with an existing `draw` pass named `surfaceDraw` and all the GPU capabilities it needs. Separately review and grant all of the selected permissions. A data-only field provider can use `atmosphere.field` with `{"version":1,"channel":"field"}`, described below.
 
-The compiler rejects an unknown slot, version mismatch, malformed signature, non-query method, missing pass, wrong pass stage, missing grant or second owner. Removing a provider or installing a compatible package version without that binding restores the corresponding built-in algorithm on the next build. No base terrain, water configuration or environment is rewritten. A failed edit leaves the previous project revision available. Use [package rollback](plugin-packages.md) to restore a previous set of releases and grants.
+The compiler rejects an unknown slot, version mismatch, malformed signature, non-query method, missing pass, wrong pass stage, missing grant or second owner. Removing a provider restores the corresponding built-in algorithm on the next build. No base terrain, water configuration or environment is rewritten. A failed edit leaves the previous project revision available.
 
 ## Water queries
 

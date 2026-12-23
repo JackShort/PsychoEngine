@@ -375,9 +375,8 @@ impl Arcade {
     pub(crate) fn sense_npc(&mut self, stage: &crate::Stage, tick: u32) -> Result<()> {
         if let Some(plan) = &stage.npc {
             let mut state = self.npc.take().ok_or("Missing NPC state")?;
-            let field = self.extensions.atmosphere(stage).and_then(|b| b.field);
             let mesh = self.walk_mesh(stage);
-            state.sense(plan, self, &stage.terrain, tick, field, mesh)?;
+            state.sense(plan, self, &stage.terrain, tick, None, mesh)?;
             self.npc = Some(state);
         }
         Ok(())

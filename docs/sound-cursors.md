@@ -56,7 +56,7 @@ PsySoundCursor voice;
 int found = psy_v2_sound_cursor(psy_key("narrator"), (uintptr_t)&voice, 0, 0, 0);
 ```
 
-Rust guests call `sound_cursor(key("narrator"))`. The [shared layout](../sdk/simulation/types.rs) and [generated C header](../sdk/simulation/psy_v2.h) define the `SoundCursor` version 1 fields and flag constants.
+Compiled Rust plugins access sound cursors through `world::plugin` (see [PLUGINS.md](../PLUGINS.md)). The `SoundCursor` version 1 fields and flag constants are defined below.
 
 | Bytes | Contents |
 |---|---|

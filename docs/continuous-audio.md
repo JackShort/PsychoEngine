@@ -50,7 +50,7 @@ For run-based rendering a nonzero `fromTick` reconstructs continuous history bef
 
 ## Publish a reusable node
 
-A version 1 DSP library lives at `manifest.dsp` on a `simulation-v2` plugin. Add `audio.dsp` to both capabilities and grants. A data-only library uses no imports, no guest module and no systems. The guest can have separate simulation hooks, subject to their normal limits. A package can expose the following library through the [package manager](plugin-packages.md).
+A version 1 DSP library lives at `manifest.dsp` on a `simulation-v2` plugin. Add `audio.dsp` to both capabilities and grants. A data-only library uses no imports, no guest module and no systems. The guest can have separate simulation hooks, subject to their normal limits. For compiled Rust audio plugins (`pe-audio`), see [PLUGINS.md](../PLUGINS.md).
 
 ```json
 {

@@ -234,12 +234,6 @@ impl Game{
         let detail:Value=if detail_json.trim().is_empty(){Value::Null}else{serde_json::from_str(detail_json).map_err(err)?};
         self.run.trigger(name,detail).map_err(err)
     }
-    /// Same pure query methods visible to gameplay. No direct storage access.
-    pub fn extension_queries(&self,queries:&str)->JsResult<String>{
-        if queries.len()>65536{return Err(err("extensionQueries exceeds 64 KiB"))}
-        let requests=world::parse_json(queries).map_err(err)?;
-        self.run.extension_queries(&requests).map(|r|r.to_string()).map_err(err)
-    }
     pub fn game_camera(&self,alpha:f32)->String{
         if let Some(sample)=self.sequence.as_ref().and_then(|s|s.last_sample.as_ref()){
             return json!(sample.camera).to_string();

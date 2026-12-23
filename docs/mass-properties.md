@@ -73,5 +73,5 @@ pub extern "C" fn step(token:u32) -> i32 {
 }
 ```
 
-Use `plugin.run` to inspect `entities[id].massProperties`, method costs and hook costs. See [simulation extensions](simulation-extensions.md) for imports and budgets and [physics](physics.md) for shape and motion limits.
+See [PLUGINS.md](../PLUGINS.md) for compiled simulation plugin hooks and [physics](physics.md) for shape and motion limits.
 The public integration test compiles the guest from this page, runs the script from a blank project, checks denial and restore, and compares native and exported state with `--client target/client`.

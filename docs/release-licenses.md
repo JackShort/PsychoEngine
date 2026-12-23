@@ -29,7 +29,7 @@ The command writes a single JSON summary on success and sends errors to stderr.
 
 - `NOTICE.md` links to the actual packaged notices, exact original crate archives and clean upstream commits when recorded. The URLs are references. Assembly uses only local files.
 - `manifest.json` lists the native and player targets, lock digest, Rust version and commit, package versions, declared license expressions, source archive hashes, usage roles, notice hashes, embedded source offsets, font identities and review items. It hashes every file except itself.
-- `cargo/` holds original license, copyright, attribution and notice files from Cargo archives. The collector checks each selected archive against the SHA-256 in `Cargo.lock`, then checks selected members against the unpacked registry files. It also copies exact relevant notices from the SQLite and meshoptimizer sources, Symphonia and wasmparser headers and bundled libraries such as ring. Ancillary notices can cover optional functionality in a source archive.
+- `cargo/` holds original license, copyright, attribution and notice files from Cargo archives. The collector checks each selected archive against the SHA-256 in `Cargo.lock`, then checks selected members against the unpacked registry files. It also copies exact relevant notices from the SQLite and meshoptimizer sources, Symphonia headers and bundled libraries such as ring. Ancillary notices can cover optional functionality in a source archive.
 - `fonts/` holds the Ubuntu Light and Hack Regular notices. Assembly compares the repository copies to the locked font crate byte for byte. The manifest records the font hashes and embedded copyright fields. The source package's code grant is reviewed separately.
 - `rust/` holds the installed standard library's copyright record and associated license texts. Missing toolchain notices raise a review item.
 - `third-party.json` ties `upstream/` texts to specific packages and revisions. `attributions/` preserves additional acknowledgements and the provenance of embedded code. The collector validates the supplied bytes and keeps the decisions about applicability separate.
@@ -57,17 +57,7 @@ The notice for a Windows player built with Zig also has the texts for the C and 
 
 The summary lists `reviewRequired`: desktop packages with open review items. On macOS these are window, sound and controller bindings whose source archives declare MIT, Apache-2.0 or Zlib terms but contain no license file. Each is a `missingText` blocker in the inventory and is marked in the notice's dependency index with its declared terms. Supply and review the texts in `licenses/upstream/` with `third-party.json` before redistributing a desktop game, as for any other `missingText` entry. The tracked web notice does not change.
 
-Every current first-party plugin package carries `LICENSE` and `THIRD-PARTY-NOTICES.txt`. Generate the embedded third-party texts with `--from-source`. Check the actual ZIPs using the staged registry and the verified platform inventory. Use a new output path for each generation. This example creates and checks additional standalone copies with the first-party grant included.
-
-```sh
-python3 -B scripts/plugin_notices.py --from-source --licenses "$INVENTORY" --output "$TEXTS"
-python3 -B scripts/plugin_notices.py --registry "$STAGED" --licenses "$INVENTORY" \
-  --first-party LICENSE --output "$COMPANIONS"
-python3 -B scripts/plugin_notices.py --registry "$STAGED" --licenses "$INVENTORY" \
-  --first-party LICENSE --output "$COMPANIONS" --verify
-```
-
-The release driver checks each embedded notice and the exact archive digest. Publish changes to those files under a new package version so existing project locks continue to identify the same bytes.
+First-party plugins (`plugins/*`) are compiled Rust workspace crates licensed under the same root MIT `LICENSE`, and their Cargo dependencies are covered directly by the main engine, desktop, and web player license inventories above.
 
 ## Review before redistribution
 

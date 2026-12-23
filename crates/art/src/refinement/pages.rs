@@ -76,8 +76,6 @@ struct Use {
     moving: bool,
     /// A clip poses the model's joints, or moves its nodes rigidly.
     clip: bool,
-    /// A bound deformation rewrites the vertices themselves.
-    deformed: bool,
     blend: bool,
 }
 
@@ -155,18 +153,17 @@ impl Models {
         !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some())
     }
     pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
-        fn visit(p:&Project, v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
+        fn visit(v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
             let opaque = opaque && v.opacity >= 0.9999;
             if let Some(name) = &v.asset {
                 let u = out.entry(name.clone()).or_default();
                 u.placements += 1;
                 u.moving |= moving;
                 u.clip |= v.clip.is_some();
-                u.deformed |= v.deformation.as_ref().is_some_and(|b|b.resolve(p).ok().flatten().is_some());
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
             }
             for child in &v.parts {
-                visit(p, child, moving, opaque, out)
+                visit(child, moving, opaque, out)
             }
         }
         let mut uses = BTreeMap::new();
@@ -185,7 +182,7 @@ impl Models {
                         .is_some_and(|b| b.kind != world::physics::BodyKind::Static);
                 entity = e.parent.as_deref().and_then(|s| p.by_id(s));
             }
-            visit(p, v, moving, true, &mut uses);
+            visit(v, moving, true, &mut uses);
         }
         let geom = p.budgets().geometry;
         let max_vertices = geom.vertices.min(u32::MAX as usize);
@@ -198,8 +195,7 @@ impl Models {
             };
             budget.vertices += model.stream.vertices.len() + model.detail.vertices.len();
             budget.indices += model.stream.indices.len() + model.detail.indices.len();
-            if !u.deformed
-                && !u.blend
+            if !u.blend
                 && !Self::model_transparent(&model.model)
                 && !Self::model_deformed(&model.model)
             {
@@ -216,7 +212,7 @@ impl Models {
     #[cfg(test)]
     pub(crate) fn cook_reason(&self, name: &str) -> Option<&'static str> {
         let u = self.uses.get(name)?;
-        Some(if u.deformed { "animated" } else if u.blend { "transparent" } else { "clustered" })
+        Some(if u.blend { "transparent" } else { "clustered" })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -243,9 +239,6 @@ impl Models {
         let Some(u) = self.uses.get(name) else {
             return Ok("unplaced");
         };
-        if u.deformed {
-            return Ok("animated");
-        }
         let model = &data.model;
         if u.blend || Self::model_transparent(model) {
             return Ok("transparent");

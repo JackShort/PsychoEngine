@@ -92,7 +92,7 @@ fn make_entity(id: &str) -> Entity {
     }
 }
 
-fn build_panel_fixture(use_legacy_extensions: bool) -> (Project, Physics) {
+fn build_panel_fixture() -> (Project, Physics) {
     let mut proj = world::fixtures::example();
     proj.game.terrain = Some(flat_terrain());
     proj.scene.entities.clear();
@@ -181,39 +181,26 @@ fn build_panel_fixture(use_legacy_extensions: bool) -> (Project, Physics) {
     fp.normalize();
 
     let mut panel_ent = make_entity("panel");
-    if use_legacy_extensions {
-        panel_ent.components.extensions.insert(
-            "destruction".into(),
-            BTreeMap::from([
-                ("Collection".into(), serde_json::to_value(&col).unwrap()),
-                ("Links".into(), serde_json::to_value(&links).unwrap()),
-                ("Dispatch".into(), serde_json::to_value(&disp).unwrap()),
-                ("Debris".into(), serde_json::to_value(&deb).unwrap()),
-                ("FragmentPolicy".into(), serde_json::to_value(&fp).unwrap()),
-            ]),
-        );
-    } else {
-        panel_ent
-            .components
-            .plugin_data
-            .insert("destruction.Collection".into(), serde_json::to_value(&col).unwrap());
-        panel_ent
-            .components
-            .plugin_data
-            .insert("destruction.Links".into(), serde_json::to_value(&links).unwrap());
-        panel_ent
-            .components
-            .plugin_data
-            .insert("destruction.Dispatch".into(), serde_json::to_value(&disp).unwrap());
-        panel_ent
-            .components
-            .plugin_data
-            .insert("destruction.Debris".into(), serde_json::to_value(&deb).unwrap());
-        panel_ent
-            .components
-            .plugin_data
-            .insert("destruction.FragmentPolicy".into(), serde_json::to_value(&fp).unwrap());
-    }
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.Collection".into(), serde_json::to_value(&col).unwrap());
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.Links".into(), serde_json::to_value(&links).unwrap());
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.Dispatch".into(), serde_json::to_value(&disp).unwrap());
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.Debris".into(), serde_json::to_value(&deb).unwrap());
+    panel_ent
+        .components
+        .plugin_data
+        .insert("destruction.FragmentPolicy".into(), serde_json::to_value(&fp).unwrap());
     proj.scene.entities.push(panel_ent);
 
     let mut physics = Physics::new(Default::default()).unwrap();
@@ -229,16 +216,9 @@ fn build_panel_fixture(use_legacy_extensions: bool) -> (Project, Physics) {
             owner: Some("panel".into()),
             members,
         };
-        if use_legacy_extensions {
-            ent.components.extensions.insert(
-                "destruction".into(),
-                BTreeMap::from([("Node".into(), serde_json::to_value(&node).unwrap())]),
-            );
-        } else {
-            ent.components
-                .plugin_data
-                .insert("destruction.Node".into(), serde_json::to_value(&node).unwrap());
-        }
+        ent.components
+            .plugin_data
+            .insert("destruction.Node".into(), serde_json::to_value(&node).unwrap());
         let body = Body {
             kind,
             shape: Shape::Box { half_extents: half },
@@ -358,11 +338,11 @@ fn dormant_activation_and_legacy_extension_fallback() {
     let issues = DestructionPlugin.validate_project(&proj);
     assert!(!issues.is_empty());
 
-    // Legacy Extensions["destruction"] activates without pluginConfigs["destruction"].
-    let (legacy_proj, _) = build_panel_fixture(true);
-    assert!(DestructionPlugin.is_active(&legacy_proj));
+    // Entity PluginData["destruction.*"] activates without pluginConfigs["destruction"].
+    let (panel_proj, _) = build_panel_fixture();
+    assert!(DestructionPlugin.is_active(&panel_proj));
     let ctx = InitCtx {
-        project: &legacy_proj,
+        project: &panel_proj,
         config: &Value::Null,
         seed: 1,
     };
@@ -543,7 +523,7 @@ fn rank_strongest_matches_sorted_oracle() {
 
 #[test]
 fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
-    let (proj, mut physics) = build_panel_fixture(false);
+    let (proj, mut physics) = build_panel_fixture();
     let stage = Stage::from_project(&proj);
     let mut poses = BTreeMap::new();
     let other_states = BTreeMap::new();
@@ -939,7 +919,7 @@ fn end_to_end_fracture_handoff_physics_landing_clearance_restore_and_debris() {
 
 #[test]
 fn snapshot_restore_pede_is_bit_exact_and_replays_deterministically() {
-    let (proj, mut physics_a) = build_panel_fixture(false);
+    let (proj, mut physics_a) = build_panel_fixture();
     let stage = Stage::from_project(&proj);
     let mut poses_a = BTreeMap::new();
     let mut poses_b = BTreeMap::new();
@@ -1124,7 +1104,7 @@ fn optional_atmosphere_and_ocean_services_couple_into_debris() {
         }
     }
 
-    let (proj, mut physics) = build_panel_fixture(false);
+    let (proj, mut physics) = build_panel_fixture();
     let stage = Stage::from_project(&proj);
     let mut poses = BTreeMap::new();
     let mut reg = PluginRegistry::new();
@@ -1257,7 +1237,7 @@ fn live_wgpu_pipelines_bind_groups_and_command_encoding_validate() {
         frame_bind_group_layout: &group0_layout,
     };
 
-    let (proj, _) = build_panel_fixture(false);
+    let (proj, _) = build_panel_fixture();
     assert!(RenderPlugin::is_active(&DestructionPlugin, &proj));
     let mut sim_state =
         DestructionState::from_project(&proj, crate::schema::DestructionConfig::default()).unwrap();

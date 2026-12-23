@@ -1,10 +1,8 @@
-//! Warm multi-tier hot-reloading preview session with full `tools/preview.mjs`
-//! capture parity (still / multi-view, clips with offline audio, and `render.sweep`
-//! with `gpuRanges`, `extensionQueries`, and `measureDraw` coverage heatmaps).
+//! Warm multi-tier hot-reloading preview session with full capture parity
+//! (still / multi-view, clips with offline audio, and `render.sweep`).
 use super::{
     ProgressTracker,
     audio_mix,
-    coverage::{self, COVERAGE_IMAGE_BUDGET},
     image_io::{compose_grid, compose_sweep_sheet, encode_png, encode_thumbnail},
 };
 use crate::{
@@ -301,7 +299,6 @@ fn strip_dynamic_world(world: &Value) -> Value {
     if let Some(game) = copy.get_mut("game").and_then(Value::as_object_mut) {
         game.remove("seed");
         game.remove("gpu");
-        game.remove("packageLock");
         if let Some(env) = game.get_mut("environment").and_then(Value::as_object_mut) {
             for k in [
                 "sun",
@@ -323,9 +320,6 @@ fn strip_dynamic_world(world: &Value) -> Value {
         }
         if let Some(play) = game.get_mut("play").and_then(Value::as_object_mut) {
             play.remove("state");
-            play.remove("plugin_inputs");
-            play.remove("pluginInputs");
-            play.remove("plugins");
             play.remove("audio");
         }
     }
@@ -490,8 +484,7 @@ fn derive_fingerprints(
             "scene": world_val["game"]["scene"],
             "hasPlay": world_val["game"]["play"].is_object(),
             "gpu": world_val["game"]["gpu"],
-            "packageLock": world_val["game"]["packageLock"],
-            "playPlugins": world_val["game"]["play"]["plugins"],
+            "pluginConfigs": world_val["game"]["pluginConfigs"],
             "planarInterface": if renderer == "planar" { store.sha256("interface.pui") } else { None },
         })
         .to_string()
@@ -816,7 +809,6 @@ impl PreviewSession {
                     draw_count,
                     first,
                     jitter,
-                    None,
                     debug,
                     cancelled,
                     progress,
@@ -1989,7 +1981,6 @@ fn draw_view_with_game(
     count: u32,
     first: bool,
     jitter: bool,
-    measure_draw: Option<&Value>,
     debug: u32,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
@@ -2006,7 +1997,6 @@ fn draw_view_with_game(
                            cells: &mut Option<StreamedCellFeed>,
                            reset: bool,
                            capture: bool,
-                           md: Option<&Value>,
                            dbg: u32|
      -> Res<()> {
         let mut opts = lens.as_object().cloned().unwrap_or_default();
@@ -2018,9 +2008,6 @@ fn draw_view_with_game(
         opts.insert("clearGi".into(), json!(reset));
         if dbg != 0 {
             opts.insert("debug".into(), json!(dbg));
-        }
-        if let Some(m) = md {
-            opts.insert("measureDraw".into(), m.clone());
         }
         if capture {
             r.request_capture();
@@ -2045,7 +2032,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, cells, step == 0, false, None, 0)?;
+            present_spatial(r, game, cells, step == 0, false, 0)?;
             let in_flight = cells
                 .as_ref()
                 .and_then(|c| c.report()["inFlight"].as_u64())
@@ -2067,7 +2054,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, cells, frames_drawn == 0, false, None, 0)?;
+            present_spatial(r, game, cells, frames_drawn == 0, false, 0)?;
             frames_drawn += 1;
             let served = serve_pages(r, store, scenery, prefix, loaded_pages)?;
             pages += served;
@@ -2095,7 +2082,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, cells, frames_drawn == 0, false, None, 0)?;
+            present_spatial(r, game, cells, frames_drawn == 0, false, 0)?;
             frames_drawn += 1;
             let names = serve_tiles(r, store, prefix, virtual_cache)?.unwrap_or_default();
             let had_new = !names.is_empty();
@@ -2131,7 +2118,7 @@ fn draw_view_with_game(
         let reset = first && i == 0;
         match view {
             HeadlessView::Spatial(r) => {
-                present_spatial(r, game, cells, reset, is_last, measure_draw, debug)?;
+                present_spatial(r, game, cells, reset, is_last, debug)?;
             }
             HeadlessView::Planar(r) => {
                 let ui_frame = json!({
@@ -2173,7 +2160,6 @@ fn draw_view(
     count: u32,
     first: bool,
     jitter: bool,
-    measure_draw: Option<&Value>,
     debug: u32,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
@@ -2198,178 +2184,44 @@ fn draw_view(
         count,
         first,
         jitter,
-        measure_draw,
         debug,
         cancelled,
         progress,
     )
 }
 
-/// Retain at most `max` rows while keeping the `wanted` row even if beyond `max`,
-/// preserving execution order (exact port of `tools/preview.mjs` `retain()`).
-fn retain_rows<T: Clone>(rows: &[T], max: usize, wanted: impl Fn(&T) -> bool) -> Vec<T> {
-    if rows.len() <= max {
-        return rows.to_vec();
-    }
-    if let Some(idx) = rows.iter().position(wanted)
-        && idx >= max
-    {
-        let mut out = rows[..max - 1].to_vec();
-        out.push(rows[idx].clone());
-        return out;
-    }
-    rows[..max].to_vec()
-}
-
 fn inspect_tile(
     view: &HeadlessView,
     game: &Game,
     ranges: &[Value],
-    queries: Option<&Value>,
-    measure_draw: Option<&Value>,
-) -> Res<(Value, Option<Vec<u8>>)> {
+) -> Res<Value> {
     let report = view.report();
     let frame = view.frame_number();
     let tick = game.tick();
-    let extensions = &report["extensions"];
 
     let mut checks = Vec::with_capacity(ranges.len());
     for range in ranges {
         let mut row = range.as_object().cloned().unwrap_or_default();
-        let plugin = range["plugin"].as_str().unwrap_or_default();
-        let resource = range["resource"].as_str().unwrap_or_default();
-        let offset = range["offset"].as_u64().unwrap_or(0) as u32;
-        let bytes = range["bytes"].as_u64().unwrap_or(0) as u32;
-        let read = match view.spatial() {
-            Some(r) => r.extension_data_now(plugin, resource, offset, 0, bytes, 1),
-            None => Err("gpuRanges requires the spatial renderer".into()),
-        };
-        match read {
-            Ok(data) if data.len() == bytes as usize => {
-                let words: Vec<u32> = data
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|&c| u32::from_le_bytes(c))
-                    .collect();
-                row.insert("frame".into(), json!(frame));
-                row.insert("tick".into(), json!(tick));
-                row.insert("words".into(), json!(words));
-            }
-            Ok(_) => {
-                row.insert("unavailable".into(), json!("Unexpected readback length"));
-            }
-            Err(err) => {
-                let clipped: String = err.chars().take(140).collect();
-                row.insert("unavailable".into(), json!(clipped));
-            }
-        }
+        row.insert(
+            "unavailable".into(),
+            json!("Legacy GPU extension readback has been removed"),
+        );
         checks.push(Value::Object(row));
     }
-
-    let (coverage_val, coverage_png) = if let Some(selection) = measure_draw {
-        let r = view
-            .spatial()
-            .ok_or("measureDraw requires the spatial renderer")?;
-        let (cov, png) =
-            coverage::measure_draw(r, &report, frame, tick, selection, COVERAGE_IMAGE_BUDGET)?;
-        (Some(cov), png)
-    } else {
-        (None, None)
-    };
 
     if game.tick() != tick || view.frame_number() != frame {
         return Err("Counter readback crossed a presentation".into());
     }
 
-    let selected: HashSet<&str> = ranges
-        .iter()
-        .filter_map(|r| r["plugin"].as_str())
-        .collect();
-    let cov_plugin = coverage_val
-        .as_ref()
-        .and_then(|c| c["plugin"].as_str());
-    let cov_order = coverage_val.as_ref().map(|c| &c["order"]);
-
-    let packages = extensions["packages"].as_array().cloned().unwrap_or_default();
-    let owners: Vec<Value> = packages
-        .into_iter()
-        .filter(|p| {
-            let id = p["id"].as_str().unwrap_or_default();
-            selected.is_empty() || selected.contains(id) || Some(id) == cov_plugin
-        })
-        .collect();
-    let kept_owners = retain_rows(&owners, 4, |p| p["id"].as_str() == cov_plugin);
-    let passes: Vec<Value> = kept_owners
-        .into_iter()
-        .map(|p| {
-            let pid = p["id"].as_str().unwrap_or_default().to_string();
-            let raw_passes = p["passes"].as_array().cloned().unwrap_or_default();
-            let truncated = raw_passes.len() > 16;
-            let kept_passes = retain_rows(&raw_passes, 16, |x| {
-                Some(pid.as_str()) == cov_plugin && cov_order == Some(&x["order"])
-            });
-            let mapped: Vec<Value> = kept_passes
-                .into_iter()
-                .map(|x| {
-                    let mut entry = Map::new();
-                    entry.insert("name".into(), x["name"].clone());
-                    entry.insert("executed".into(), x["executed"].clone());
-                    entry.insert("gpuMs".into(), x["timing"]["gpu"].clone());
-                    entry.insert("sampleFrame".into(), x["timing"]["frame"].clone());
-                    if x["stage"].as_str() == Some("draw") {
-                        for k in [
-                            "vertices",
-                            "instances",
-                            "instanceRows",
-                            "vertexRows",
-                            "verticesPerInstance",
-                            "submittedVertices",
-                            "submittedInstances",
-                            "ignoredTailBytes",
-                        ] {
-                            entry.insert(k.into(), x[k].clone());
-                        }
-                    }
-                    Value::Object(entry)
-                })
-                .collect();
-            json!({
-                "id": pid,
-                "bytes": p["bytes"],
-                "truncated": truncated,
-                "passes": mapped,
-            })
-        })
-        .collect();
-
-    let ext_queries = match queries {
-        Some(q) => Some(parse(&game.extension_queries(&q.to_string())?)),
-        None => None,
-    };
-
-    let timing = if extensions["timers"] == true || extensions["timers"].is_object() {
-        "delayed timestamps, ms"
-    } else {
-        "unavailable"
-    };
-
-    let mut stamp = json!({
+    Ok(json!({
         "frame": frame,
         "tick": tick,
         "digest": game.digest(),
         "internal": report["internal"],
         "checks": checks,
-        "passes": passes,
-        "timing": timing,
-    });
-    if let Some(eq) = ext_queries {
-        stamp["extensionQueries"] = eq;
-    }
-    if let Some(cov) = coverage_val {
-        stamp["coverage"] = cov;
-    }
-    Ok((stamp, coverage_png))
+        "passes": [],
+        "timing": "unavailable",
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2397,8 +2249,6 @@ fn run_sweep(
     progress.step_phase("frames", Some(0), Some(total));
 
     let ranges = req["ranges"].as_array().cloned().unwrap_or_default();
-    let measure_draw = req.get("measureDraw").filter(|v| v.is_object());
-    let extension_queries = req.get("extensionQueries").filter(|v| v.is_array());
     let default_seed = active.world["game"]["seed"].as_u64().unwrap_or(1) as u32;
 
     let mut tiles: Vec<Value> = Vec::with_capacity(total as usize);
@@ -2481,20 +2331,13 @@ fn run_sweep(
                 warmup + 1,
                 true,
                 jitter,
-                measure_draw,
                 0,
                 cancelled,
                 progress,
             )?;
 
-            let (stamp, cov_png) =
-                inspect_tile(&active.view, game, &ranges, extension_queries, measure_draw)?;
+            let stamp = inspect_tile(&active.view, game, &ranges)?;
             let tile_idx = tiles.len();
-            if let Some(mask_bytes) = cov_png {
-                let cov_path = work.join(format!("coverage-{tile_idx}.png"));
-                fs::write(&cov_path, &mask_bytes)
-                    .map_err(|e| format!("Failed to write {}: {e}", cov_path.display()))?;
-            }
             if stamp["tick"].as_u64() != Some(u64::from(tick)) {
                 return Err("Sampled a different tick".into());
             }

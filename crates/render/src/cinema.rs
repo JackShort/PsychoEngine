@@ -81,9 +81,6 @@ impl Renderer {
             self.steady.distant.invalidate();
             self.bind = SteadyBindings::new(d, &self.program, &self.steady, self.water_records_buffer());
             self.targets.rebind_steady(d, &self.program, &self.steady, self.bind.viewmodel_uniform());
-            // A film can choose a different atlas size from the new player's
-            // default. Rebind any scene readers before the first shutter sample.
-            self.extensions.lighting_changed();
         }
         let sum = empty(d, "film linear accumulation", B::STORAGE | B::COPY_SRC, size);
         let params = empty(d, "sample weight and channel", B::UNIFORM | B::COPY_DST, 16);

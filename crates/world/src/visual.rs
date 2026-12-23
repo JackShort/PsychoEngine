@@ -67,8 +67,6 @@ pub struct Visual {
     pub uv_meters: Option<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
-    #[serde(skip_serializing_if="Option::is_none")]
-    pub deformation: Option<crate::extension_gpu::deformation::Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clip: Option<String>,
     #[serde(skip_serializing_if = "one")]
@@ -157,7 +155,6 @@ impl Default for Visual {
             repeat: 1.,
             uv_meters: None,
             asset: None,
-            deformation: None,
             clip: None,
             speed: 1.,
             looping: true,
@@ -338,10 +335,6 @@ impl Visual {
                 "Expected speed between -32 and 32 and a nonempty clip name of at most 256 bytes"
                     .into(),
             );
-        }
-        if let Some(binding)=&self.deformation{
-            if self.kind!="model"{return Err("deformation requires an imported model".into())}
-            binding.resolve(project)?;
         }
         if self.kind != "model" && (self.asset.is_some() || self.clip.is_some()) {
             return Err("asset and clip belong on a model".into());
@@ -644,6 +637,7 @@ mod tests {
     }
 }
 
+pub mod bones;
 pub mod evaluator;
 pub mod film;
 pub mod joints;

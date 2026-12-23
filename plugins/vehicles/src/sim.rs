@@ -1342,7 +1342,6 @@ impl SimPlugin for VehiclesPlugin {
                 .plugin_data
                 .keys()
                 .any(|k| k.starts_with("vehicles."))
-                || e.components.extensions.contains_key("vehicles")
         })
     }
 

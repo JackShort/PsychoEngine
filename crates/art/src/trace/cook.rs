@@ -184,7 +184,7 @@ fn controlled(p: &Project, entity: &Entity) -> bool {
 pub fn cook(project: &Project, catalog: &Catalog, base: &Geometry) -> Cooked {
     fn visit(v: &Visual, slots: &mut std::slice::Iter<'_, u32>, fixed: bool, alpha: f32, root: bool, out: &mut BTreeSet<(u32, bool)>) {
         let alpha = if root || v.visible { alpha * v.opacity } else { 0. };
-        let fixed = fixed && v.gi && alpha >= 1. && v.deformation.is_none();
+        let fixed = fixed && v.gi && alpha >= 1.;
         if v.kind != "group" {
             let Some(&slot) = slots.next() else { return };
             if fixed {

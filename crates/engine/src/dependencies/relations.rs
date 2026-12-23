@@ -278,14 +278,6 @@ impl Graph {
 
     fn behaviors(&mut self, p: &Project) {
         let Some(play) = p.game.play.as_ref() else { return };
-        for (id, plugin) in &play.plugins {
-            let key = format!("plugin:{id}");
-            let bytes = format!("wasm:{}", plugin.digest);
-            self.node(key.clone(),"plugin",&fingerprint(plugin),json!({"version":plugin.manifest.version,"abi":plugin.manifest.abi,"grants":plugin.grants}));
-            self.node(bytes.clone(), "wasm", &plugin.digest, json!({}));
-            self.edge(&key, &bytes, "extension module");
-            self.edge("file:game.json", &key, "pinned extension");
-        }
         let Some(sdk) = &play.sdk else { return };
         for (name, schema) in &sdk.components {
             let key = format!("component:{name}");

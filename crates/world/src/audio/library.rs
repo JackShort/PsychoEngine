@@ -282,17 +282,8 @@ pub fn link_libraries(audio: &Value, libraries: &BTreeMap<String, Value>) -> Res
     }
     Ok(out)
 }
-pub fn linked_config(play: &crate::Play, base: &Value) -> Result<Value> {
-    let mut libs = BTreeMap::new();
-    for (id, plugin) in &play.plugins {
-        if let Some(library) = &plugin.manifest.dsp {
-            if !plugin.grants.iter().any(|g| g == DSP_GRANT) {
-                return Err(format!("{id} did not receive the audio.dsp grant"));
-            }
-            libs.insert(id.to_string(), library.clone());
-        }
-    }
-    link_libraries(base, &libs)
+pub fn linked_config(_play: &crate::Play, base: &Value) -> Result<Value> {
+    link_libraries(base, &BTreeMap::new())
 }
 
 #[cfg(test)]

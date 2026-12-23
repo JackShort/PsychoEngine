@@ -84,8 +84,8 @@ impl Stamp {
             .ok_or_else(|| format!("stamp {}: unknown prefab {}", self.id, self.prefab))?;
         let sdk = p.game.play.as_ref().and_then(|play| play.sdk.as_ref());
         let check_node = |c: &crate::Components| -> Result<()> {
-            if !c.extensions.is_empty() || c.camera.is_some() {
-                return Err(format!("stamp {}: a stamped prefab cannot hold extensions or a camera", self.id));
+            if !c.plugin_data.is_empty() || c.camera.is_some() {
+                return Err(format!("stamp {}: a stamped prefab cannot hold pluginData or a camera", self.id));
             }
             if let (Some(sdk), Some(d)) = (sdk, &c.driver) {
                 if d.pool.is_some() {

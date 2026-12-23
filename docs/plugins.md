@@ -1,10 +1,8 @@
 # Portable WebAssembly plugins
 
-For discovery, versioned archives, grants, dependency resolution, release staging and rollback, see [Agent plugin packages](plugin-packages.md).
+For PsychoEngine's compiled Rust plugin crates (`plugins/*`), core simulation/render/authoring traits, and portable kits (`kits/*`), see [PLUGINS.md](../PLUGINS.md).
 
-For operator-approved CPU authoring in a separate process, see [Native extensions](native-extensions.md). That host can bake portable data or compare a native query against a simulation-v2 substitute.
-
-For persistent systems, typed per-entity components, forces, inspection, channels and native guest bindings, see [simulation-v2](simulation-extensions.md). This page describes the compatible integer-v1 profile.
+This page documents the legacy portable WebAssembly plugin profile for historical reference.
 
 A scripted game can call small, versioned Wasm modules from Psychoscript. Native headless runs and browser play use the same pinned Wasmi interpreter, eager translation and fuel accounting. Each call gets fresh globals and memory. Scripts retain any durable result in world or binding state. Browser hosts never instantiate these guests as JavaScript modules.
 
@@ -62,7 +60,7 @@ The required entry point is `run(argc: i32) -> i32`. A module may use integer ar
 ## Budgets and revision binding
 
 - Declare `version` as three unsigned decimal components, `abi:1`, `profile:"integer-v1"` and both `web` and `headless` targets. Native-only dependencies fail before publication.
-- Supply either standard base64 `wasm` or `wat` source. WAT compilation is an authoring operation. Each binary may contain up to 128 KiB and each source up to 256 KiB. A game permits 16 plugins and up to 4 MiB of base64 code in total across both ABIs. See [project limits](plugin-budgets.md).
+- Supply either standard base64 `wasm` or `wat` source. WAT compilation is an authoring operation. Each binary may contain up to 128 KiB and each source up to 256 KiB. A game permits 16 plugins and up to 4 MiB of base64 code in total across both ABIs.
 - Each request accepts up to 256 signed i32 words. A call may declare 1–250,000 fuel, 0–16 memory pages of 64 KiB, 0–1,024 host calls and 0–256 output words. Stack and recursion ceilings are 64 KiB and 128 frames. Stack overflow, out-of-range access, memory growth beyond the limit, fuel exhaustion and excess emissions trap.
 - Each tick reserves the declared fuel before execution. The world and SDK batches each admit 16 calls and 1,000,000 reserved fuel. SDK calls also count toward the shared query limit. Fuel measurements remain diagnostic.
 - `plugin.inspect` lists installed versions, BLAKE3 bytecode digests, declared imports, grants and host ceilings. Installation and removal accept an optional `expected` previous digest. Use `plugin.remove` together with removal of SDK dependencies. Code and grants are part of the simulation fingerprint. Changing them requires a new run.

@@ -79,7 +79,7 @@ Prior 2D-column baseline measurements on an integrated Radeon 890M at 1280 × 72
 
 ### Limits
 
-Vertical stratification covers 4 bands per level (16 m at level 0, 64 m at level 1, 256 m at level 2); lamps stacked further apart vertically fall into the coarser levels or saturate at the outer Y slices. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [GPU extensions](extension-gpu.md#read-scene-lighting) keep the fixed 64-light tile grid. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
+Vertical stratification covers 4 bands per level (16 m at level 0, 64 m at level 1, 256 m at level 2); lamps stacked further apart vertically fall into the coarser levels or saturate at the outer Y slices. Mesh emitters name their lamp in eight bits: a light that drives an emissive mesh must be among the first 255. [Render plugins](../PLUGINS.md) link against the core `@group(0)` lighting bindings. Film shots and diagnostic camera light overrides sent through the engine remain limited to 64 lights, and each staged level to 64.
 
 ## Separated specular SSR & screen-space near-field GI (SSGI)
 
@@ -125,7 +125,7 @@ Soft filtering has no pass of its own. It runs inside the forward pass for every
 
 ### Limits
 
-The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [GPU extensions](extension-gpu.md#read-scene-lighting) read the near and far pair with the fixed comparison. Rigged actors of the earlier cast system keep their own caster range around the eye. Local lights have a [soft filter](local-shadows.md#soft-local-shadows) of their own.
+The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [Render plugins](../PLUGINS.md) read the near and far shadow pair via the core `@group(0)` bindings. Rigged actors of the earlier cast system keep their own caster range around the eye. Local lights have a [soft filter](local-shadows.md#soft-local-shadows) of their own.
 
 ## Refraction
 

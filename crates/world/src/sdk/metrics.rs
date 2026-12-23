@@ -150,14 +150,6 @@ pub(crate) struct Metrics {
     calls: u64,
 }
 impl Metrics {
-    pub(super) fn extension_rows(&mut self,rows:Vec<Value>,dropped:u64){
-        self.dropped+=dropped;
-        for mut row in rows{
-            self.calls+=1;
-            row["call"]=json!(self.calls);
-            self.push(row)
-        }
-    }
     fn push(&mut self, row: Value) {
         if self.samples.len() >= LIMIT {
             self.samples.pop_front();

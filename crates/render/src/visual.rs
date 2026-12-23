@@ -23,8 +23,6 @@ mod demand;
 mod samples;
 #[path = "visual_morph.rs"]
 mod morph;
-#[path="visual_stream.rs"]
-mod deformation;
 #[path="visual_traced.rs"]
 mod traced;
 #[path="visual_cells.rs"]
@@ -531,7 +529,6 @@ fn resolve_piece_materials(
 struct Part {
     slot: usize,
     part_key: u32,
-    deformation:Option<Box<deformation::Slot>>,
     cluster_jobs:Vec<Option<usize>>,
     primary: bool,
     imported: bool,
@@ -626,8 +623,6 @@ impl Root {
         &mut self,
         v: &Visual,
         project: &Project,
-        // Streamed cells bind no plugin deformation.
-        streams: &mut Option<&mut deformation::Streams>,
         manifest: &Manifest,
         rtt_slots: &BTreeMap<&str, u32>,
         slots: &mut dyn FnMut(&Visual) -> Option<u32>,
@@ -731,8 +726,7 @@ impl Root {
                 .transpose()?;
             self.parts.push(Part {
                 slot,
-                part_key: world::plugins::simulation::key(path),
-                deformation:match streams{Some(streams)=>streams.bind(project,v,model)?,None=>None},
+                part_key: world::plugin::entity_key(path),
                 cluster_jobs:vec![],
                 primary: root,
                 imported: v.kind == "model",
@@ -774,7 +768,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, streams, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1122,7 +1116,6 @@ struct Planner {
     joints: Vec<Joint>,
     stamps: samples::Stamps,
     morphs: MorphRows,
-    streams:deformation::Streams,
     pres_sim: crate::gpu_sim::PresentationSim,
     descriptor_limit: usize,
     sim_dt: f32,
@@ -1161,7 +1154,6 @@ impl Planner {
         catalog.validate_for(stream, p.budgets().is_native())?;
         art::refinement::validate_models(manifest,stream)?;
         let mut roots = vec![];
-        let mut streams=deformation::Streams::default();
         let mut slots = catalog.slots.iter();
         let rtt_slots: BTreeMap<&str, u32> = p
             .scene
@@ -1178,7 +1170,6 @@ impl Planner {
                 root.attach(
                     v,
                     p,
-                    &mut Some(&mut streams),
                     manifest,
                     &rtt_slots,
                     &mut |_| slots.next().copied(),
@@ -1205,9 +1196,6 @@ impl Planner {
                 for part in &mut root.parts{
                     if part.viewmodel {
                         continue;
-                    }
-                    if part.deformation.is_some()&&catalog.hierarchy.iter().any(|g|g.slot as usize==part.slot){
-                        return Err("a bound deformation requires conventional model topology".into())
                     }
                     part.cluster_jobs=(0..catalog.models[part.slot].pieces.len()).map(|piece|
                         lookup.get(&(part.slot,piece)).map(|&g|jobs.add(g,root.tag))).collect();
@@ -1325,7 +1313,6 @@ impl Planner {
                         part_index,
                         model_slot: part.slot,
                         viewmodel: part.viewmodel,
-                        has_plugin_deformation: part.deformation.is_some(),
                         part_shading: part.finish.shading,
                     })
             })
@@ -1339,7 +1326,6 @@ impl Planner {
         );
         morphs.capacity += pres_sim.header_rows();
         let descriptor_limit = morphs.capacity;
-        streams.reserve(&mut morphs)?;
         pres_sim.reserve_banks(&mut morphs.capacity)?;
         Ok(Self {
             jobs,
@@ -1380,7 +1366,6 @@ impl Planner {
             joints: vec![],
             stamps: Default::default(),
             morphs,
-            streams,
             pres_sim,
             descriptor_limit,
             sim_dt: 0.,
@@ -1592,7 +1577,7 @@ impl Planner {
                         looping,
                     };
                     let layers = joints.map(|(history, alpha)| {
-                        use world::plugins::simulation::key;
+                        use world::plugin::entity_key as key;
                         history.blend(key(&root.id), part.part_key, key(&model.source), alpha)
                     }).unwrap_or_default();
                     let (stats,key,reused)=gpu.samples.clips.sample(&model.rig,&self.keys,controls,&mut part.pose,layers);
@@ -1677,7 +1662,7 @@ impl Planner {
                         aabb.lo -= Vec3::splat(pm.max_displacement);
                         aabb.hi += Vec3::splat(pm.max_displacement);
                     }
-                    if has_any_pres_sim && part.deformation.is_none() {
+                    if has_any_pres_sim {
                         let sim_travel = self
                             .pres_sim
                             .piece_travel(crate::gpu_sim::SimPieceKey {
@@ -1712,19 +1697,17 @@ impl Planner {
                 }
                 let center = bounds.center();
                 let r = bounds.radius();
-                let binding=part.deformation.as_deref();
-                let travel=binding.map_or(0.,|s|s.travel);
                 // Refine, sort and estimate texel demand for the view that
                 // sees this part largest. Viewmodel parts cull and LOD against
                 // the dedicated viewmodel frustum (independent FOV and tight near clip).
                 let active_sight = if part.viewmodel { vm_sight } else { Some(sight) };
                 let (view, visible, px) = if let Some(s) = active_sight {
-                    let view = s.nearest(center, r + travel + 0.05);
+                    let view = s.nearest(center, r + 0.05);
                     if self.has_viewmodels || s.views().len() > 1 {
                         self.demand.aim(view.clip);
                     }
                     let distance = center.distance(view.eye);
-                    let visible = s.visible_box(seen.lo, seen.hi, travel + 0.05);
+                    let visible = s.visible_box(seen.lo, seen.hi, 0.05);
                     let min_dist = if part.viewmodel { 0.01 } else { 0.05 };
                     let px = 2. * r * view.px / (distance - 0.3 * r).max(min_dist);
                     (view, visible, px)
@@ -1733,7 +1716,7 @@ impl Planner {
                 };
                 let last_high=part.high;
                 let away = center.distance(self.focus);
-                let pad = travel + 0.02;
+                let pad = 0.02;
                 let mut part_cascades = [false; crate::cascades::CASCADES];
                 if let Some(frustums) = sun_frustums
                     && part.casts
@@ -1745,22 +1728,20 @@ impl Planner {
                 let any_sun = part_cascades.iter().any(|&v| v);
                 let shadow = (sun_frustums.is_none() || self.shadow_keys.is_some())
                     && part.casts
-                    && (sight.distance(center) <= 140. + r + travel || self.pair > 0. && away <= self.pair + r + travel);
+                    && (sight.distance(center) <= 140. + r || self.pair > 0. && away <= self.pair + r);
                 if let Some(detail) = &model.detail {
                     let limit = detail.threshold * if view.compact { 1.23 } else { 1. };
-                    let force=binding.is_some_and(|s|s.force_fine());
-                    if (visible || force && (shadow || any_sun)) && (px>=limit*0.65||force)
-                        && binding.is_none_or(|s|s.has_fine()) && gpu.loaded.is_none() {
+                    if visible && px >= limit * 0.65 && gpu.loaded.is_none() {
                         self.requests.insert(detail.page);
                     }
                     let wanted=px >= limit * if part.high { 0.82 } else { 1. };
                     let loaded=gpu.loaded.is_some()&&!self.pres_sim.is_fitting(part.slot);
-                    part.high=binding.map_or(loaded&&wanted,|s|s.high(loaded,wanted));
+                    part.high=loaded&&wanted;
                 }
                 let section_mask = if driven { state.section_mask } else { part.section_mask };
                 // Classify rigid driven parts dynamically while they move, fade or
                 // switch LOD so they do not thrash cached static village depth.
-                let part_rigged = !model.rig.is_empty() || part.deformation.is_some();
+                let part_rigged = !model.rig.is_empty();
                 let part_dynamic = if part_rigged {
                     true
                 } else if root.controller.is_some() && any_sun {
@@ -2172,10 +2153,9 @@ impl Planner {
                             high_lod: part.high,
                         };
                         let piece_has_sim = has_any_pres_sim
-                            && binding.is_none()
                             && self.pres_sim.has_piece(sim_key);
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
-                            && offset.is_none() && binding.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
+                            && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
                         let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
                         let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
@@ -2224,12 +2204,12 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, travel + 0.04));
+                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts
-                        && (sight.distance(bc) <= 140. + br + travel
-                            || self.pair > 0. && piece_away <= self.pair + br + travel);
+                        && (sight.distance(bc) <= 140. + br
+                            || self.pair > 0. && piece_away <= self.pair + br);
                     let mut piece_cascades = [false; crate::cascades::CASCADES];
                     if let Some(frustums) = sun_frustums
                         && any_sun
@@ -2249,15 +2229,15 @@ impl Planner {
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     if piece_visible {
-                        self.demand.include(b, travel, opacity, response.texture,
+                        self.demand.include(b, 0., opacity, response.texture,
                             if eff_rtt_slot.is_some() {
                                 None
                             } else {
                                 response.emissive_map.filter(|_| glow.max_element() > 0.)
                             });
                         // Relief and secondary layered maps are read where their colour map is.
-                        self.demand.include(b, travel, opacity, relief, None);
-                        self.demand.include(b, travel, opacity, second, None);
+                        self.demand.include(b, 0., opacity, relief, None);
+                        self.demand.include(b, 0., opacity, second, None);
                     }
                     let joints = piece
                         .skin
@@ -2304,15 +2284,8 @@ impl Planner {
                         }
                     }
                     let mut has_pres_sim = false;
-                    let mut meta = self.streams.write(
-                        &mut self.morphs,
-                        binding,
-                        if part.high { gpu.detail_base } else { model.vertex_base },
-                        part.high,
-                        morph,
-                        reset || last_high != part.high,
-                    );
-                    if has_any_pres_sim && binding.is_none() {
+                    let mut meta = morph;
+                    if has_any_pres_sim {
                         let sim_key = crate::gpu_sim::SimPieceKey {
                             root_index,
                             part_index,
@@ -2396,7 +2369,6 @@ impl Planner {
                     let moving = matrix != old
                         || piece.skin.is_some()
                         || morph != 0
-                        || binding.is_some()
                         || has_pres_sim
                         || wind_moving
                         || has_wpo;
@@ -2490,7 +2462,7 @@ impl Planner {
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                             used_cluster = true;
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && binding.is_none() && !has_pres_sim && wind_cfg.is_none() && !has_slab;
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && wind_cfg.is_none() && !has_slab;
                             let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
@@ -2532,9 +2504,6 @@ impl Planner {
                         // Storage offsets can change when an unrelated object
                         // is hidden. Only hash the data the shadow shader reads.
                         hash.write_u32(object.meta[2]);
-                        if binding.is_some() {
-                            hash.write_u32(self.streams.epoch);
-                        }
                         if has_pres_sim {
                             hash.write_u32(self.pres_sim.epoch());
                         }
@@ -2583,7 +2552,7 @@ impl Planner {
                             piece_stamp = compute_stamp(&mut self.stamps);
                             keys.push(crate::shadows::Caster {
                                 center: reach.center(),
-                                radius: reach.radius() + travel,
+                                radius: reach.radius(),
                                 stamp: piece_stamp,
                             });
                         }
@@ -2627,7 +2596,7 @@ impl Planner {
                                 if piece.skin.is_some() {
                                     r.insert(CasterReasons::SKINNED);
                                 }
-                                if has_pres_sim || part.deformation.is_some() {
+                                if has_pres_sim {
                                     r.insert(CasterReasons::PRESENTATION_SIM);
                                 }
                                 if !model.rig.is_empty() && piece.skin.is_none() {
@@ -3397,7 +3366,6 @@ impl Visuals {
     ) {
         let frame = &mut self.planner;
         self.bytes += frame.pres_sim.fit_fine(&self.device, &self.deltas, frame.sim_offline);
-        frame.streams.begin(alpha);
         let seconds = (state.tick as f32 - (1. - alpha)).max(0.) / world::HZ as f32;
         let joints = state.play.as_ref()
             .filter(|game| !game.joint_layers.is_empty())
@@ -3500,12 +3468,6 @@ impl Visuals {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn repack_deltas_for_dynamic_sim(&mut self, q: &Queue) -> Result<bool, String> {
-        if self.uses_deformation() {
-            return Err(
-                "dynamic presentation-sim registration cannot coexist with plugin deformation buffers"
-                    .into(),
-            );
-        }
         let old_cap = self.planner.morphs.capacity;
         let old_sim_gpu = self.planner.pres_sim.gpu_bytes();
         self.planner.descriptor_limit += 2;
@@ -3930,8 +3892,8 @@ impl Visuals {
             "partsSubmitted":s.submitted,"partsCulled":s.culled,"partsFine":s.high,"partsShadow":s.shadow,"partsTransparent":s.transparent,
             "skinnedParts":s.skinned,"joints":s.logical_joints,"missingClips":s.missing_clips,
             "morphControls":s.morph_controls,"morphParts":s.morph_parts,
-            "morphTargets":p.morphs.rows.len().saturating_sub(s.morph_parts+s.slab_rows+(p.streams.active+p.pres_sim.active_draws())*2),
-            "deformation":self.deformation_report(),
+            "morphTargets":p.morphs.rows.len().saturating_sub(s.morph_parts+s.slab_rows+p.pres_sim.active_draws()*2),
+            "deformation":Value::Null,
             "morphBytes":self.deltas.size(),"morphUpload":p.morphs.rows.len()*16,
             "fades":s.fades,"layers":s.layers,"lookTargets":s.look,"ikChains":s.ik,"unresolvedTargets":s.unresolved,
             "footPlants":s.plants,"maxPlantError":s.plant_error,

@@ -107,7 +107,7 @@ impl Lamps {
     /// Map GPU slots only for the additions at the end of the current list.
     /// Existing scene lights keep their original precedence and diagnostics.
     pub(crate) fn film_slots<'a>(&'a self, slots: &'a [u32]) -> impl Iterator<Item = &'a str> {
-        let start = self.current.len() - self.published.added - self.film_names.len();
+        let start = self.current.len() - self.film_names.len();
         self.film_names
             .iter()
             .enumerate()
@@ -124,7 +124,6 @@ mod tests {
             sources: Vec::new(),
             current: Vec::new(),
             film_names: Vec::new(),
-            published: Default::default(),
             overridden: false,
         };
         for i in 0..count {

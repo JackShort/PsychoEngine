@@ -1,5 +1,5 @@
 //! One sky solution shared by the camera, shadow atlas, GI updates, reflections,
-//! particles, local scattering, water and GPU extensions.
+//! particles, local scattering, and water.
 use super::{Dome, Quality, w};
 use crate::lighting::Frame;
 use glam::{Vec3, Vec4};
@@ -13,7 +13,6 @@ use world::climate::{
 pub struct Illumination {
     pub sun: Vec4,
     pub direct: Vec4,
-    pub incident: Vec4,
     pub solar: Vec4,
     pub lunar: Vec4,
     pub aerial: Vec4,
@@ -295,7 +294,6 @@ impl Dome {
             solar: source.sun.extend(source.solar_visibility),
             lunar: source.moon.extend(source.phase),
             direct: direct.extend(sky_power),
-            incident: source.direct.extend(unattenuated),
             ambient_color,
             abrupt_weather,
             exposure_gain: if env.sky.is_none() {

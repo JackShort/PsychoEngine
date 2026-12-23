@@ -18,6 +18,18 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 pub type PluginId = &'static str;
 
+/// FNV-1a 32-bit hash over the exact UTF-8 identifier.
+pub const fn entity_key(id: &str) -> u32 {
+    let bytes = id.as_bytes();
+    let mut value = 2166136261u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        value = (value ^ bytes[i] as u32).wrapping_mul(16777619);
+        i += 1;
+    }
+    value
+}
+
 /// Deterministic, typed per-plugin runtime state living inside `Arcade` / `world::State`.
 /// Cloned on branch/fork, snapshotted for checkpoints/saves, and hashed for replay verification.
 pub trait PluginState: Any + Send + Sync {

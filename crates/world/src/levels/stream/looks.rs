@@ -135,7 +135,6 @@ fn bare(v: &Visual) -> Visual {
         opacity: 1.,
         visible: true,
         render_target: None,
-        deformation: None,
         parts: vec![],
         ..v.clone()
     }

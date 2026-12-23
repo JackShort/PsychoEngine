@@ -205,19 +205,6 @@ impl Materials{
         }
         Ok(())
     }
-    /// This view exposes exactly one approved material layer. Resident mip 0
-    /// moves as upgrade packets arrive, so sampling cannot address a blank mip.
-    pub(crate) fn extension_view(&self,id:&str,response:bool)->Result<(w::TextureView,u32),String>{
-        let (slot,_)=self.names.get(id).ok_or_else(||format!("missing plugin material {id}"))?;
-        let layer=self.parameters[*slot as usize];
-        let first=if layer[0]>0.{layer[1] as u32}else{self.dim.ilog2()};
-        let (texture,slice)=self.location(*slot,response as usize);
-        let view=texture.create_view(&w::TextureViewDescriptor{
-            dimension:Some(w::TextureViewDimension::D2),base_array_layer:slice,array_layer_count:Some(1),
-            base_mip_level:first,..Default::default()
-        });
-        Ok((view,first))
-    }
     pub fn install(&mut self,q:&w::Queue,stream:&[u8])->Result<(),String>{
         if material::is_prepared(stream){
             let packet=material::prepared(stream)?;

@@ -12,7 +12,7 @@ Fork toolchains with `sourcePaths:"remap1"` apply the same checks to the copied 
 
 ## Trial workflow
 
-From a complete source checkout, build the engine, then create a small project with [the GPU example](extension-gpu.md) or substitute an existing project that has regression routes. Choose a new directory outside the project, either under the engine's `target` or outside the engine tree. The workspace contains private asset copies if the source project does.
+From a complete source checkout, build the engine, then create a small project with [custom graphics passes](graphics.md) or substitute an existing project that has regression routes. Choose a new directory outside the project, either under the engine's `target` or outside the engine tree. The workspace contains private asset copies if the source project does.
 
 ```sh
 python3 -B scripts/author.py tests/fixtures/extension-grid.psy --out "$PWD/target/trial-project"

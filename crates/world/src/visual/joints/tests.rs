@@ -3,7 +3,7 @@ use super::super::{
     evaluator::{Node, Playback, Pose, Rig},
 };
 use super::*;
-use crate::plugins::simulation::key;
+use crate::plugin::entity_key as key;
 use glam::Mat4;
 
 fn rig() -> Rig {

@@ -6,7 +6,7 @@ The development observer binds to the worker’s own `player.js` module, even wh
 
 The default attachment is read-only. A host created with `controls:true` also accepts a separate `access:"control"` attachment if the caller has the execute grant. Reads, control requests and direct interventions are distinct. `runtime.input` logs actions with receipts. Only use ordinary key or pointer actions to show what a player can do. A direct node activation, viewport override or injected screen is an experiment. `runtime.detach` releases that attachment and its watches. The game continues. `runtime.close` ends the instance and all its attachments. A hidden idle host expires after 30 minutes by default. Set `idleMs` from 60,000 to 86,400,000 on open.
 
-Set `profile` on `runtime.open` to `standard` or `compact` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. [Live plugin input changes](plugin-reload.md) carry separate build and revision fields on the frame stamp.
+Set `profile` on `runtime.open` to `standard` or `compact` to select a starting renderer profile independently of viewport dimensions. The host sets preferences in an isolated browser context. With no override the game chooses. Confirm `renderer.profile` on the actual frame. Live config/input updates carry separate build and revision fields on the frame stamp.
 
 ## Follow an instance
 

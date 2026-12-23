@@ -471,21 +471,13 @@ impl DestructionConfig {
     }
 }
 
-/// Read a destruction component from `plugin_data["destruction.<Name>"]`, falling back to
-/// legacy `extensions["destruction"]["<Name>"]` so existing scenes migrate seamlessly.
+/// Read a destruction component from `plugin_data["destruction.<Name>"]`.
 pub fn read_entity_component_raw<'a>(
     entity: &'a world::Entity,
     short_name: &str,
 ) -> Option<&'a Value> {
     let key = format!("destruction.{short_name}");
-    if let Some(v) = entity.components.plugin_data.get(&key) {
-        return Some(v);
-    }
-    entity
-        .components
-        .extensions
-        .get("destruction")
-        .and_then(|ext| ext.get(short_name))
+    entity.components.plugin_data.get(&key)
 }
 
 // ============================================================================

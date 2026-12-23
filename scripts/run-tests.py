@@ -47,7 +47,7 @@ def main():
     parser.add_argument(
         "--tier",
         action="append",
-        choices=["unit-node", "unit-py", "e2e", "runtime", "plugin-sdk", "helper"],
+        choices=["unit-node", "unit-py", "e2e", "runtime", "plugins", "helper"],
         help="Tier(s) to list or execute (may be repeated).",
     )
     parser.add_argument(

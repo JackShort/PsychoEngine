@@ -28,9 +28,7 @@ pub(super) enum Pass {
     Occlusion,
     Clouds,
     Compose,
-    GeometryInputs,
     Deformation,
-    Extensions,
     NativePlugin(usize, crate::plugin::RenderStage),
     Program(usize),
     Temporal,
@@ -98,10 +96,6 @@ impl Layout {
             atmosphere: None,
             native_plugins: vec![],
         }
-    }
-    pub(super) fn persistent_image(&mut self,key:&str,img:&Image){
-        self.image(key,img,true);
-        self.resources.last_mut().unwrap()["physical"]=json!(key);
     }
     pub(super) fn image(&mut self, key: &str, img: &Image, persistent: bool) {
         self.resources.push(json!({"id":key,"physical":img.name,"extent":[img.width,img.height],
@@ -552,16 +546,11 @@ impl Renderer {
                         &["lights", "particles"],
                     )
                 }
-                Pass::GeometryInputs => self.extensions.describe(&mut out,true),
-                Pass::Deformation=>{
-                    if let Some(models)=self.steady.world.visuals.as_ref(){
-                        for (owner,id,_,_) in models.deformation_copies(){
-                            let key=format!("plugin/{owner}/{id}");
-                            out.stage(&format!("{owner}.deform.{id}"),"copy",&[],&[],&[&key,"vertex history"]);
-                        }
+                Pass::Deformation => {
+                    if self.steady.world.visuals.as_ref().is_some_and(|m| m.has_gpu_presentation_sim()) {
+                        out.stage("presentationSim", "compute", &[], &[], &["vertex history"]);
                     }
                 }
-                Pass::Extensions => self.extensions.describe(&mut out,false),
                 Pass::NativePlugin(idx, stage) => {
                     if let Some(plugin) = self.native_plugins.get(idx) {
                         use crate::plugin::RenderStage;

@@ -21,7 +21,6 @@ pub struct Bridge {
     protocol: String,
     active: Option<String>,
     dynamic: BTreeSet<String>,
-    packages: Vec<Value>,
     notify: bool,
     listed: bool,
     resources_listed: bool,
@@ -128,7 +127,6 @@ impl Bridge {
             protocol: LATEST.to_string(),
             active: session.map(str::to_string),
             dynamic: BTreeSet::new(),
-            packages: vec![],
             notify: false,
             listed: false,
             resources_listed: false,
@@ -154,24 +152,7 @@ impl Bridge {
                 active.insert(k.to_string());
             }
         }
-        let mut packages = vec![];
-        if let Some(sid) = &id
-            && (active.contains("plugin") || self.fixed(&registry::get("plugin.cook")?))
-        {
-            let catalog = self
-                .client
-                .call("plugin.tools", json!({"session":sid,"compact":true}))?;
-            if catalog["executable"] == true {
-                packages = catalog["rows"].as_array().cloned().unwrap_or_default();
-            }
-        }
-        // Pinned authoring schemas include the active session as a JSON
-        // Schema const. The same package lock can appear in several sessions.
-        let rebound = !packages.is_empty() && id != self.active;
-        self.notify = announce
-            && self.listed
-            && (rebound || active != self.dynamic || self.packages != packages);
-        self.packages = packages;
+        self.notify = announce && self.listed && active != self.dynamic;
         self.active = id;
         self.dynamic = active;
         Ok(())
@@ -181,29 +162,11 @@ impl Bridge {
         for c in registry::all_commands().into_iter().filter(|c| self.direct(c)) {
             let mut tool = json!({"name":name(&c),"description":c.summary,"inputSchema":c.input(),
                 "annotations":{"readOnlyHint":matches!(c.effect,"read"|"catalog"|"preview"),"destructiveHint":matches!(c.effect,"edit"|"checkout"|"cancel"|"close"),
-                    "idempotentHint":!matches!(c.effect,"program"|"wait"),"openWorldHint":matches!(c.effect,"acquire"|"catalog"|"program")||matches!(c.name,"native.run"|"native.verify"|"native.bake")}});
+                    "idempotentHint":!matches!(c.effect,"program"|"wait"),"openWorldHint":matches!(c.effect,"acquire"|"catalog"|"program")}});
             if self.output {
                 tool["outputSchema"] = c.output()
             }
             out.push(tool)
-        }
-        for row in &self.packages {
-            let mut tool = json!({"name":row["mcp"],
-                "description":format!("Pinned package {} {}. Isolated authoring. Untrusted package description: {}",
-                    row["package"],row["version"],row["description"]),
-                "inputSchema":{"type":"object","additionalProperties":false,"properties":{
-                    "session":{"type":"string","const":self.active},"revision":{"type":"string"},
-                    "args":{"type":"object","additionalProperties":true},
-                    "files":{"type":"array","maxItems":8,"items":{"type":"object"}},
-                    "requestKey":{"type":"string"}},"required":["session","requestKey"]},
-                "_meta":{"engine/plugin":row},
-                "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}});
-            if self.output {
-                tool["outputSchema"] = registry::get("plugin.cook")
-                    .expect("registry command")
-                    .output()
-            }
-            out.push(tool);
         }
         let mut call = json!({"name":"call","description":"Invoke one exact dotted registry operation from describe. Bind session at the top level for all project commands. Omit session for global operations such as project.create.",
             "inputSchema":{"type":"object","properties":{"session":{"type":"string"},"name":{"type":"string"},"args":{"type":"object","additionalProperties":true}},
@@ -219,25 +182,6 @@ impl Bridge {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        if let Some(row) = self.packages.iter().find(|r| r["mcp"] == tool) {
-            ensure!(
-                self.active.as_deref() == Some(args.text("session")?),
-                "authoring tool belongs to a different session"
-            );
-            let mut data = args;
-            for (key, field) in [
-                ("id", "package"),
-                ("sha256", "sha256"),
-                ("method", "method"),
-            ] {
-                ensure!(
-                    data.get(key).is_none(),
-                    "pinned authoring argument {key} cannot be overridden"
-                );
-                data[key] = row[field].clone();
-            }
-            return self.client.call("plugin.cook", data);
-        }
         if tool == "call" {
             ensure!(
                 args.as_object().is_some_and(|o| o
@@ -252,7 +196,7 @@ impl Bridge {
                 data.is_object() && data.get("session").is_none(),
                 "pass args as an object and session on the call"
             );
-            if c.session() && (!crate::packages::operation(op) || args.get("session").is_some()) {
+            if c.session() {
                 data["session"] = json!(args.text("session")?)
             }
             return self.client.call(op, data);
@@ -271,7 +215,6 @@ impl Bridge {
         let tool = params.text("name")?;
         ensure!(
             tool == "call"
-                || self.packages.iter().any(|r| r["mcp"] == tool)
                 || registry::all_commands()
                     .iter()
                     .any(|c| self.direct(c) && name(c) == tool),
@@ -291,7 +234,6 @@ impl Bridge {
             } else if matches!(op.as_str(), "session.open" | "session.attach")
                 || op.starts_with("toolset.")
                 || (op == "script.run"
-                    || op.starts_with("plugin.package.")
                     || matches!(
                         op.as_str(),
                         "revision.revert" | "tx.commit" | "workspace.import"

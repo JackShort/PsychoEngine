@@ -138,10 +138,6 @@ impl Cook<'_> {
                     ));
                 }
             }
-            if let Some(binding)=&v.deformation && binding.resolve(self.project)?.is_some(){
-                let model=&self.catalog.models[slot as usize];
-                binding.check_mesh(&model.mesh_id,model.vertex_count,model.detail_vertex_count)?;
-            }
             self.catalog.slots.push(slot);
             if self.catalog.slots.len() > max_parts(self.project.budgets().is_native()) {
                 return Err("too many placed visual parts".into());

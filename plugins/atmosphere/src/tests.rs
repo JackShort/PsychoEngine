@@ -99,33 +99,31 @@ fn dormant_by_default_and_activates_on_config_or_components() {
     let enabled = base_project(Some(json!({})));
     assert!(AtmospherePlugin.is_active(&enabled));
 
-    // Legacy `extensions["atmosphere"]` component activates and ingests cleanly.
-    let mut with_legacy = base_project(None);
-    with_legacy.scene.entities.push(
+    // Entity `PluginData["atmosphere.WeatherRegion"]` activates and ingests cleanly without pluginConfigs.
+    let mut with_region = base_project(None);
+    with_region.scene.entities.push(
         serde_json::from_value(json!({
             "id": "storm-beacon",
             "name": "StormBeacon",
             "components": {
                 "Transform": {"translation": [15, 10, -5]},
-                "Extensions": {
-                    "atmosphere": {
-                        "WeatherRegion": {
-                            "id": 7,
-                            "shape": 2,
-                            "radii": [40, 40, 40],
-                            "rain": 0.9,
-                            "wind": [12, 0, -4]
-                        }
+                "PluginData": {
+                    "atmosphere.WeatherRegion": {
+                        "id": 7,
+                        "shape": 2,
+                        "radii": [40, 40, 40],
+                        "rain": 0.9,
+                        "wind": [12, 0, -4]
                     }
                 }
             }
         }))
         .unwrap(),
     );
-    assert!(AtmospherePlugin.is_active(&with_legacy));
-    assert!(AtmospherePlugin.validate_project(&with_legacy).is_empty());
+    assert!(AtmospherePlugin.is_active(&with_region));
+    assert!(AtmospherePlugin.validate_project(&with_region).is_empty());
 
-    let state = init_state(&with_legacy);
+    let state = init_state(&with_region);
     let sample = state.sample(Vec3::new(15.0, 10.0, -5.0), 0.0);
     assert!((sample.rain - 0.9).abs() < 1e-5);
     assert!((sample.wind.x - 12.0).abs() < 1e-5);

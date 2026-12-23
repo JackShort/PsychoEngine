@@ -20,18 +20,6 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     out.extend(world::levels::stream::stamped_visuals(p).into_iter().filter(|(_,v)|v.uses(id)).map(|(k,_)|format!("prefab:{k}/visual")).collect::<BTreeSet<_>>());
     if let Some(surface)=&p.game.terrain().surfaces{out.extend(surface.users(id))}
     out.extend(crate::geometry::collision_users(p,id));
-    if let Some(play)=&p.game.play{
-        for (name,module) in &play.plugins{
-            if let Some(graph)=&module.manifest.gpu{
-                for pass in &graph.passes{
-                    if pass.bindings.iter().any(|b|world::extension_gpu::material(&b.resource)
-                        .is_some_and(|(layer,_)|layer.split('/').next()==Some(id))){
-                        out.push(format!("plugin:{name}/{}",pass.id));
-                    }
-                }
-            }
-        }
-    }
     for kind in ["fonts","images"]{
         if p.ui[kind].as_object().is_some_and(|refs|refs.values().any(|v|v.as_str()==Some(id))){out.push(format!("ui:{kind}"))}
     }

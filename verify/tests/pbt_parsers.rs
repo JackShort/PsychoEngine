@@ -1,12 +1,11 @@
-//! P-PARSE-1..4: shrinking property-based fuzzers for 3D model importers (USD, OBJ, GLB),
-//! RFC 6455 WebSocket framing, daemon JSON framing, KTX2 decoding, and package path hygiene.
+//! P-PARSE-1..3: shrinking property-based fuzzers for 3D model importers (USD, OBJ, GLB),
+//! RFC 6455 WebSocket framing, daemon JSON framing, and KTX2 decoding.
 #![deny(clippy::all)]
 
 use engine::{
     ktx,
     model::pipeline::convert_for_test,
     network::test_hooks::feed_ws_chunks,
-    packages::test_hooks::validate_relative_path,
     transport::protocol::{REQUEST_LIMIT, frame},
 };
 use proptest::prelude::*;
@@ -201,25 +200,6 @@ proptest! {
         let mut noise_cur = Cursor::new(noise.as_slice());
         let _ = frame(&mut noise_cur);
         let _ = ktx::rgba(&noise);
-    }
-
-    /// P-PARSE-4: package relative path hygiene fails closed on every unsafe path class.
-    #[test]
-    fn p_parse_4_package_path_hygiene_fails_closed(raw in "\\PC{0,64}") {
-        let result = validate_relative_path(&raw);
-        let unsafe_class = raw.is_empty()
-            || raw.starts_with('/')
-            || raw.contains('\\')
-            || raw.contains('\0')
-            || raw.contains("..")
-            || raw.contains("//")
-            || raw.split('/').any(|seg| seg.starts_with('.') || seg.ends_with('.'));
-        if unsafe_class {
-            prop_assert!(
-                result.is_err(),
-                "P-PARSE-4: accepted unsafe path {raw:?}"
-            );
-        }
     }
 }
 

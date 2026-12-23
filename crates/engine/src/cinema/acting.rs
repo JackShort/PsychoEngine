@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use timeline::{Actor, Shot, Track};
 use world::{
     Presentation,
-    plugins::simulation::key,
+    plugin::entity_key as key,
     visual::{self, evaluator, film, joints::History, placement},
 };
 

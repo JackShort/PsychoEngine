@@ -128,9 +128,6 @@ pub fn write(base:&Path,p:&Project)->Result<()>{
     Ok(())
 }
 pub fn compile(p:&Project)->Result<Vec<u8>>{
-    crate::native_extensions::validate(p)?;
-    crate::packages::validate_lock(&p.game.package_lock)?;
-    crate::packages::cook::validate_documents(p)?;
     p.validate().map_err(anyhow::Error::msg)?;
     crate::kit::validate(p)?;
     let module=world::cook_rules(&crate::kit::program(p)?).map_err(anyhow::Error::msg)?;
@@ -188,10 +185,21 @@ fn live_simulation(settings:&Value)->Vec<(&'static str,Value)>{
         (value.is_boolean()||value.is_object()).then(||(key,value.clone()))
     }).collect()
 }
+fn retain_bones(root:&Path,model:&world::Asset)->Result<Option<Value>>{
+    let Some(binding)=model.settings.get(world::visual::bones::asset::FIELD) else{
+        return Ok(None);
+    };
+    let data=crate::model::pipeline::prep::mesh::imported(root,model)?;
+    let (mesh,rig)=data.mesh_ids();
+    ensure!(
+        binding["sourceDigest"]==model.digest && binding["meshId"]==mesh && binding["rigId"]==rig,
+        "stale animation pin on model asset"
+    );
+    Ok(Some(binding.clone()))
+}
 pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
     let mut c=p.clone();
     crate::plugin::global_author_registry().cook_project(root,&mut c)?;
-    c.game.native_extensions.clear();
     // A streamed world stamps its cells from prefabs while it runs.
     let stamped=p.game.play.as_ref().and_then(|v|v.levels.as_ref()?.cells.as_ref()?.stream.as_ref()).map(|s|s.stamps.iter().map(|v|v.prefab.clone()).collect::<Vec<_>>()).unwrap_or_default();
     c.scene.recipes.clear();c.scene.instances.clear();c.scene.prefabs.retain(|k,_|stamped.contains(k));
@@ -207,9 +215,8 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
     // First-class materials, instances and functions are retained verbatim on `c`
     // into world.json, and assets::users(p, k) transitively keeps surfaces they reference.
     c.assets.retain(|k,_|!crate::assets::users(p,k).is_empty());
-    let poses=world::plugins::simulation::bones::required(p);
     for asset in c.assets.values_mut(){
-        let binding=crate::plugins::animation::retain(root,asset,poses)?;
+        let binding=retain_bones(root,asset)?;
         let live=live_simulation(&asset.settings);
         asset.source.clear();asset.settings=if asset.format=="wav"{
             let mut meta=serde_json::json!({"cue":asset.settings["cue"],"caption":asset.settings["caption"]});
@@ -221,17 +228,12 @@ pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
         // The player builds its light profile texture from the raster.
         }else if asset.format=="profile"{serde_json::json!({"profile":asset.settings["profile"]})}
         else if let Some(m)=asset.settings.get("motion"){serde_json::json!({"motion":m})}else{Value::Null};
-        if let Some(data)=binding{asset.settings[world::plugins::simulation::bones::asset::FIELD]=data;}
+        if let Some(data)=binding{asset.settings[world::visual::bones::asset::FIELD]=data;}
         for(key,value) in live{asset.settings[key]=value;}
     }
     Ok(c)
 }
 pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
-    if p.budgets().is_native() {
-        crate::native_extensions::validate(p)?;
-    } else {
-        crate::native_extensions::web(p)?;
-    }
     let bytes=compile(p)?;
     crate::assets::check_rights(p)?;
     crate::levels::cook(p,root,dir)?;

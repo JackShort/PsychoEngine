@@ -190,7 +190,6 @@ impl Renderer {
                 self.targets.dimensions(),
                 self.frame.uses_lens(),
             );
-            self.extensions.targets_changed();
             self.resize_native_plugins();
         } else {
             if let Some((select, dust)) = staged_targets {
@@ -288,7 +287,6 @@ impl Renderer {
     ) -> Result<(Option<Visuals>, Option<Materials>, SteadyBindings), String> {
         let native = game.project.budgets().is_native();
         check_manifest(next, native)?;
-        self.extensions.check_layers(next)?;
         let world = &self.steady.world;
         let geometry = scene::Geometry::decode_for(&next.pages[0], base, native)?;
         if fixed_signature(next, base, geometry.visuals.byte_len()) != world.fixed_signature {
@@ -415,7 +413,6 @@ impl Renderer {
         if let Some(materials) = materials {
             self.steady.materials = materials;
         }
-        self.extensions.material_change();
         self.steady.local.plan.clear();
         self.steady.distant.invalidate();
         let outcome = self
@@ -484,7 +481,6 @@ impl Renderer {
         let staged = if keep_materials {
             (|| -> Result<Option<(Materials, SteadyBindings)>, String> {
                 check_manifest(&manifest, native)?;
-                self.extensions.check_layers(&manifest)?;
                 if !coarse.is_empty() {
                     material::check_initial(&manifest.materials, &coarse)?;
                 }
@@ -496,7 +492,6 @@ impl Renderer {
             let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
             let built = (|| -> Result<(Materials, SteadyBindings), String> {
                 check_manifest(&manifest, native)?;
-                self.extensions.check_layers(&manifest)?;
                 if !coarse.is_empty() {
                     material::check_initial(&manifest.materials, &coarse)?;
                 }
@@ -545,7 +540,6 @@ impl Renderer {
             if !coarse.is_empty() {
                 self.steady.transport.ingest_material_albedo(&self.queue, &coarse);
             }
-            self.extensions.material_change();
             Some(bindings)
         } else {
             None
@@ -635,7 +629,7 @@ impl Renderer {
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
-        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, extensions::Runtime, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
+        let staged = (|| -> Result<(Persistent, SteadyBindings, scene_order::Selection, ParticleGroups, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
             check_manifest(&manifest, game.project.budgets().is_native())?;
             let d = &self.device;
             let q = &self.queue;
@@ -714,15 +708,14 @@ impl Renderer {
             let s = &steady.world;
             let select = p.select.bind(d, u, s, &t.hiz.view);
             let dust = Targets::dust_group(d, p, &steady, &t.depth, &t.water);
-            let extensions = extensions::Runtime::new(d, q, &game.project, t, p, &steady)?;
-            Ok((steady, bind, select, dust, extensions, native_plugins))
+            Ok((steady, bind, select, dust, native_plugins))
         })();
         let validation_error = validation.pop().await;
         let memory_error = memory.pop().await;
         if let Some(error) = validation_error.or(memory_error) {
             return Err(err(error));
         }
-        let (steady, bind, select, dust, extensions, native_plugins) = staged.map_err(err)?;
+        let (steady, bind, select, dust, native_plugins) = staged.map_err(err)?;
         if game.tick() != expected_tick {
             return Err(err("Game moved beyond the requested scene replacement boundary"));
         }
@@ -731,7 +724,6 @@ impl Renderer {
         }
         self.steady = steady;
         self.rtt_slots = Default::default();
-        self.extensions = extensions;
         self.native_plugins = native_plugins;
         let outcome = self
             .reconcile_surface_programs_async(

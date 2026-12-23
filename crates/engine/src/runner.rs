@@ -226,24 +226,10 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let rev=a.text("revision")?;
             let p=store::read(&db.sql,rev)?;
             let next=project::run(&p,&project::compile(&p)?,live.run.initial.seed,live.run.initial.player)?;
-            let input=a.get("pluginInput").map(|v|serde_json::from_value::<world::InputChange>(v.clone())).transpose()?;
-            if live.run.simulation!=next.simulation||input.is_some(){
+            if live.run.simulation!=next.simulation{
                 let from=live.run.revision_at(&live.revision).to_string();
-                let outcome=if let Some(change)=input{
-                    let prior=store::read(&db.sql,&from)?;
-                    world::InputReview::between(&prior,&p,&change).and_then(|review|{
-                        let product=next.plugin_input(&change.id).ok_or("missing new input")?;
-                        let plan=live.run.prepare_product(&from,rev,&change,product.clone())?;
-                        if plan.receipt().target!=next.simulation ||
-                            plan.receipt().input.as_ref().is_none_or(|i|i.review!=review){
-                            return Err("pinned build and new revision disagree on the plugin transition".into())
-                        }
-                        live.run.commit_input(plan)
-                    })
-                }else{live.run.reload(&next,&from,rev)};
-                match outcome{
+                match live.run.reload(&next,&from,rev){
                     Ok(epoch)=>{
-                        if let Some(change)=&epoch.input {extra["pluginInput"]=json!(change)}
                         live.patches.retain(|e|e["tick"].as_u64().is_some_and(|k|k<=live.run.state.tick as u64));
                         live.patches.push(json!(epoch))
                     },
@@ -285,7 +271,6 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         if op=="run.stop"{result["stopped"]=json!(true)}
         if op=="run.fork"{result["parent"]=json!(parent)}
         let mut event=json!({"run":id,"revision":live.revision,"tick":live.run.state.tick,"stream":live.stream,"experiment":live.origin.is_some()});
-        if let Some(input)=result.get("pluginInput"){event["pluginInput"]=input.clone()}
         if op=="run.intervene"{event["intervention"]=result["intervention"].clone()}
         if op=="run.restore"{event["snapshot"]=a["snapshot"].clone()}
         store::event(sql,op,&s.actor,&event)?;
@@ -381,8 +366,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         }
         if op=="play.inspect"{
             let mut sight=vec![];
-            let binding=run.atmosphere_provider();
-            let optics=stage.sample_atmosphere(game.camera.eye,game.camera.target,tick,game.weather(stage),binding);
+            let optics=stage.sample_atmosphere(game.camera.eye,game.camera.target,tick,game.weather(stage),None);
             if let Some(lines)=a.get("sightLines"){
                 let lines=lines.as_array().context("sightLines expects a list of {from, to} points in metres")?;
                 ensure!(lines.len()<=64,"at most 64 atmosphere sight lines per request");
@@ -390,19 +374,17 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     let from:[f32;3]=serde_json::from_value(q["from"].clone())?;
                     let to:[f32;3]=serde_json::from_value(q["to"].clone())?;
                     ensure!(from.iter().chain(&to).all(|x|x.abs()<=100000.),"sight line outside ±100 km");
-                    let mut line=stage.sample_atmosphere(from,to,tick,game.weather(stage),binding);
+                    let mut line=stage.sample_atmosphere(from,to,tick,game.weather(stage),None);
                     line["index"]=json!(index);
                     sight.push(line);
                 }
             }
-            let probes=a.get("extensionQueries").map(|q|run.extension_queries(q).map_err(anyhow::Error::msg)).transpose()?;
-            let mut report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
-                "lines":sight,"optics":optics,"source":"Height fog, eye-local field and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"plugins":game.plugins,"extensions":game.extensions.describe(),"jointControls":game.joint_controls(stage),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
+            let report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
+                "lines":sight,"optics":optics,"source":"Height fog, eye-local field and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
                 "cameraSource":"scripted",
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
                 "outcome":run.state.result,"hits":game.hits,"digest":run.state.digest()});
-            if let Some(probes)=probes{report["extensionQueries"]=probes;}
             return Ok(report)
         }
         let near:Option<[f32;3]>=a.get("near").cloned().map(serde_json::from_value).transpose()?;
@@ -419,10 +401,6 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             if let Some(handle)=game.level_handle(stage,k){result["handle"]=json!(handle);}
             if let Some(m)=game.sdk.as_ref().and_then(|s|s.members.get(k)){
                 result["handle"]=json!(m.handle);result["components"]=json!(m.components);
-            }
-            if !game.extensions.is_empty() {
-                let ext=game.extensions.records(k);
-                if !ext.is_empty(){ result["extensions"]=json!(ext); }
             }
             if let Some(fields)=a["fields"].as_array(){
                 result.as_object_mut().unwrap().retain(|n,_|fields.iter().any(|v|v==n));

@@ -118,7 +118,7 @@ impl Planner {
                         .ok_or("missing observation palette")?,
                 };
                 let (shapes, stream) =
-                    descriptors(&self.morphs.rows, instance.meta[3], self.streams.active > 0)?;
+                    descriptors(&self.morphs.rows, instance.meta[3], self.pres_sim.active_draws() > 0)?;
                 let layer = instance.meta[2] & 255;
                 placements.push(Placement {
                     tag: instance.meta[0] & TAG_MASK,

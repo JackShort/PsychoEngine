@@ -1,6 +1,5 @@
 //! Assemble exactly the same WGSL for browser pipelines and offline checks.
-//! Native light adapters include code shared with installed GPU extensions.
-use world::extension_gpu::illumination::{NATIVE_LOCAL, NATIVE_SUN};
+use world::graphics::illumination::{NATIVE_LOCAL, NATIVE_SUN};
 
 /// Lean material-only thin G-buffer shader for Phase 3 programmable custom
 /// Master Materials (zero local lights, sun shadows, DDGI probes, or ray tracing).
@@ -400,13 +399,13 @@ mod live_shader_tests {
         }
 
         // Validate across all starter + custom masters with detail + virtual + deformation.
-        let gbuf_full_host = world::extension_gpu::deformation::link(link_detail_and_virtual(
+        let gbuf_full_host = world::graphics::deformation::link(link_detail_and_virtual(
             CUSTOM_GBUF,
             true,
             true,
             false,
         ));
-        let main_full_host = world::extension_gpu::deformation::link(link_detail_and_virtual(
+        let main_full_host = world::graphics::deformation::link(link_detail_and_virtual(
             include_str!("shaders/main.wgsl"),
             true,
             true,

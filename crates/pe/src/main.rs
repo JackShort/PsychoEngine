@@ -40,15 +40,6 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe mesh <coordinator|shard|proxy>   Run a Layer 2 multi-server world mesh node
   pe proxy --bind ADDR --coordinator  Run a Layer 2 edge replication WebSocket proxy
   pe fab.accept --session ID          Record a human's Fab decision locally
-  pe registry add --official --online --key official-1
-  pe registry add ID --source DIR --key register-1
-  pe plugin search QUERY              Search verified offline snapshots
-  pe plugin inspect ID               Inspect documentation and permissions
-  pe plugin tools ID --session SID     Discover installed package methods
-  pe plugin cook ID --session SID --method METHOD --sha256 HASH --key ID
-  pe plugin create ID --path DIR --key new-1
-  pe plugin <install|test|update|remove|rollback|list|publish> [ID]
-  pe guide packages                   Installation, tests and release staging
   pe fork <init|status|build|verify|compare|pin|rollback|run> --path DIR
   pe api                                Export the command schemas and script declarations
   pe doctor                             Verify the active runtime and report missing dependencies
@@ -141,9 +132,8 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     if let Some(actor)=parsed.actor{client.service.actor=actor;}
     if let Some(socket)=parsed.socket{client.socket=Some(socket);}
     if let Some(allowed)=parsed.allowed{client.service.allowed=allowed;}
-    let mut data=parsed.data;let domains=parsed.domains;let output=parsed.output;
+    let data=parsed.data;let domains=parsed.domains;let output=parsed.output;
     if op.is_empty(){print!("{HELP}");return Ok(None)}
-    if engine::packages::operation(op){engine::packages::cli_paths(&mut data)?;}
     if client.socket.is_some()&&op!="daemon"{
         ensure!(client.service.scope.is_none()&&client.service.allowed.len()==GRANTS.len(),"configure scope and grants on the daemon")
     }

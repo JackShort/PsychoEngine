@@ -1353,12 +1353,6 @@ impl DesktopSwapPlan {
                         restart_required = true;
                         issues.push("Custom GPU pipeline graph changed; restart required".into());
                     }
-                    if ga["packageLock"] != gb["packageLock"] {
-                        restart_required = true;
-                        issues.push(
-                            "Installed plugin package lock changed; restart required".into(),
-                        );
-                    }
                 }
                 _ => {
                     restart_required = true;

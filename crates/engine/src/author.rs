@@ -664,14 +664,9 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         }
         "ui.set"=>{crate::ui::set(p,op)?;},
         "game.set"=>{
-            ensure!(op.text("field")?.split('.').next()!=Some("nativeExtensions"),"use native.install or native.remove to manage native pins");
-            ensure!(op.text("field")?.split('.').next()!=Some("packageLock"),"use engine plugin install, update, remove or rollback to manage packageLock");
             ensure!(!matches!(op.text("field")?,"id"|"schema"),"project identity and schema need explicit migration");
             let mut next=serde_json::to_value(&p.game)?;
             assign(&mut next,op)?;
-            if op.text("field")?.split('.').next()==Some("play"){
-                crate::packages::numbers::exact_pins(&p.game,&mut next)?;
-            }
             p.game=serde_json::from_value(next)?;
         },
         "script.set"=>{
@@ -695,7 +690,6 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         _ if key.starts_with("animation.")=>return crate::animation::edit(p,key,op),
         _ if key.starts_with("npc.")=>return crate::npc::edit(p,key,op),
         _ if key.starts_with("level.")=>return crate::levels::edit(p,key,op),
-        _ if key.starts_with("plugin.")=>return crate::plugins::edit(p,key,op),
         _ if key.starts_with("geometry.")=>return crate::geometry::edit(p,key,op),
         "material.set"|"material.instance"|"material.function"|"material.remove"=>return crate::materials::edit(p,key,op),
         "asset.remove"=>ensure!(p.assets.remove(op.text("id")?).is_some(),"unknown asset"),
@@ -711,7 +705,7 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
     Ok(json!({"op":key}))
 }
 pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
-    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("plugin.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"||crate::plugin::global_author_registry().command(op).is_some(){
+    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"||crate::plugin::global_author_registry().command(op).is_some(){
         let mut v=args.clone();v["op"]=if op=="scene.generate"{json!("scatter")}else{json!(op)};
         return apply(p,&v)
     }

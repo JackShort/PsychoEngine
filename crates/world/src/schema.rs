@@ -40,11 +40,6 @@ pub struct Game {
     #[serde(default,skip_serializing_if="Option::is_none")]pub gpu:Option<crate::graphics::Graph>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub budgets:Option<crate::Budgets>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub play:Option<crate::Play>,
-    /// Exact project-owned pins. Local paths, account names and credentials are never game data.
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub package_lock:BTreeMap<String,PackagePin>,
-    /// Authoring pins and typed delivery proofs. Stripped after checking the web target.
-    #[cfg(feature="compiler")]
-    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub native_extensions:BTreeMap<String,serde_json::Value>,
     #[serde(default,skip_serializing_if="Option::is_none")]pub terrain:Option<crate::Terrain>,
     /// Enabled compiled Tier 1 plugin crates and their typed project-level configuration.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugin_configs:BTreeMap<String,serde_json::Value>,
@@ -57,82 +52,6 @@ pub struct Game {
 fn no_armies<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<(),D::Error>{
     if Vec::<serde::de::IgnoredAny>::deserialize(d)?.is_empty(){return Ok(())}
     Err(serde::de::Error::custom("armies belong to the battle mode, which the engine no longer has"))
-}
-
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
-pub struct PackagePin {
-    pub version:String,
-    pub registry:String,
-    /// Optional only for earlier checkouts produced before source-qualified locks.
-    #[serde(default,skip_serializing_if="Option::is_none")]pub source:Option<PackageSource>,
-    /// SHA-256 of the individual, immutable release archive.
-    pub sha256:String,
-    /// Fingerprint of the expanded manifest, grants and compiled guest.
-    pub runtime:String,
-    pub permissions:BTreeSet<String>,
-    pub dependencies:BTreeMap<String,String>,
-    #[serde(default,skip_serializing_if="Option::is_none")]pub request:Option<String>,
-}
-/// Portable provenance, excluding paths and account names. The engine checks
-/// the SemVer range when importing a project and before it builds a player.
-#[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(deny_unknown_fields,rename_all="camelCase")]
-pub struct PackageSource {
-    pub kind:String,
-    pub identity:String,
-    #[serde(default,skip_serializing_if="Option::is_none")]pub index:Option<String>,
-    #[serde(default,skip_serializing_if="Option::is_none")]pub commit:Option<String>,
-    pub engine:String,
-    pub abi:u32,
-    pub targets:BTreeSet<String>,
-}
-impl PackageSource {
-    pub fn valid(&self, archive:&str)->bool{
-        let hex=|s:&str,n:usize|s.len()==n&&s.bytes().all(|b|b.is_ascii_hexdigit()&&!b.is_ascii_uppercase());
-        if !hex(&self.identity,64)||self.engine.is_empty()||self.engine.len()>96||
-            self.index.as_ref().is_some_and(|d|!hex(d,64)){return false}
-        match self.kind.as_str(){
-            "github"|"githubMirror"=>self.index.is_some()&&self.commit.as_ref().is_some_and(|c|hex(c,40)),
-            "snapshot"=>self.index.as_ref()==Some(&self.identity)&&self.commit.is_none(),
-            "archive"=>self.identity==archive&&self.index.is_none()&&self.commit.is_none(),
-            _=>false,
-        }
-    }
-}
-impl Game {
-    fn packages_match(&self)->bool{
-        let lock=&self.package_lock;
-        if lock.is_empty(){return true}
-        let Some(play)=self.play.as_ref() else{return false};
-        if lock.len()>crate::plugins::MAX_PLUGINS{return false}
-        let mut used=BTreeSet::new();
-        let mut ready=BTreeSet::new();
-        for (id,pin) in lock{
-            let Some(plugin)=play.plugins.get(id) else{return false};
-            if let Some(source)=&pin.source{
-                if !source.valid(&pin.sha256)||source.abi!=plugin.manifest.abi||
-                    source.targets!=plugin.manifest.targets{return false}
-            }
-            if !valid_id(&pin.registry)||pin.sha256.len()!=64||!pin.sha256.bytes().all(|b|b.is_ascii_hexdigit())||
-                pin.version!=plugin.manifest.version||pin.permissions!=plugin.grants||
-                pin.runtime!=fingerprint(plugin)||pin.request.as_ref().is_some_and(|v|v.is_empty()||v.len()>96)||
-                pin.dependencies.len()>lock.len()||pin.dependencies.values().any(|v|v.is_empty()||v.len()>96){return false}
-            if pin.request.is_some(){used.insert(id);}
-            used.extend(pin.dependencies.keys());
-        }
-        // Every pin is either requested directly or reachable from a direct root.
-        // Repeatedly eliminating leaves also rejects cycles and missing dependencies.
-        for _ in 0..lock.len(){
-            for (id,pin) in lock{
-                if used.contains(id)&&pin.dependencies.keys().all(|k|ready.contains(k)){
-                    ready.insert(id);
-                }
-            }
-            if ready.len()==lock.len(){return true}
-        }
-        false
-    }
 }
 
 #[derive(Clone,Debug,Serialize,PartialEq)]
@@ -468,9 +387,6 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     if overlay.transform != Transform::default() {
         base.transform = overlay.transform.clone();
     }
-    for (k, v) in &overlay.extensions {
-        base.extensions.insert(k.clone(), v.clone());
-    }
     for (k, v) in &overlay.plugin_data {
         base.plugin_data.insert(k.clone(), v.clone());
     }
@@ -736,8 +652,6 @@ pub struct Entity {
 #[serde(default,deny_unknown_fields,rename_all="PascalCase")]
 pub struct Components {
     pub transform:Transform,
-    #[serde(skip_serializing_if="BTreeMap::is_empty")]
-    pub extensions:crate::plugins::simulation::Attachments,
     /// Native compiled Tier 1 plugin component data attached to this entity.
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
     pub plugin_data:BTreeMap<String,serde_json::Value>,
@@ -1030,12 +944,10 @@ impl Project {
                 }
             }
         }
-        check(self.game.packages_match(),"package.lock","game.packageLock","Package graph, runtime or permissions disagree with the project lock");
         if let Some(play)=&self.game.play{
             if let Some(levels)=&play.levels && let Err(e)=levels.validate_project(self){
                 check(false,"level.invalid","game.play.levels",&e)
             }
-            if let Err(e)=crate::plugins::Plan::from_project(self){check(false,"plugin.invalid","game.play.plugins",&e)}
             if let Some(plan)=&play.sdk{
                 if let Err(e)=plan.validate_project(self){check(false,"sdk.invalid","game.play.sdk",&e)}
             }
@@ -1144,7 +1056,6 @@ impl Project {
             if let Some(driver)=&c.driver{
                 check(self.game.play.as_ref().is_some_and(|s|s.sdk.is_some())||(driver.pool.is_none()&&driver.bindings.is_empty()&&driver.components.is_empty()),"sdk.required",id,"Actor bindings and pools need a play.sdk contract");
             }
-            if !c.extensions.is_empty() && self.game.play.is_none(){check(false,"plugin.invalid",id,"Extensions require an installed module")}
             for pid in c.plugin_data.keys() {
                 check(
                     valid_id(pid),
@@ -1253,7 +1164,6 @@ impl Project {
             let graph=self.scene.entities.iter().map(|e|(&e.id,&e.name,&e.parent,&e.tags,&e.components.transform,&e.components.light,&e.components.emitter)).collect::<Vec<_>>();
             fingerprint(&(base,"sceneGraph.v1",graph))
         }else{base};
-        let base=crate::plugins::simulation::bind(self,base);
         let npc_entities:Vec<_>=self.scene.entities.iter().filter(|e|e.components.policy.is_some()||e.components.spot.is_some()).map(|e|(&e.id,&e.parent,&e.components.transform,&e.components.policy,&e.components.spot)).collect();
         let base=if !npc_entities.is_empty(){fingerprint(&(base,"npc-components.v1",npc_entities))}else{base};
         let base=if self.game.budgets.is_some(){fingerprint(&(base,"budgets.v1",self.budgets()))}else{base};

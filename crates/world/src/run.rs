@@ -6,7 +6,7 @@ mod hud;
 #[path="run/levels.rs"]mod level_runtime;
 mod experiment;
 pub use experiment::{Locks,Intervention};
-pub use reload::{Epoch,InputChange,InputReceipt,InputReview,PendingInput,PoseMode};
+pub use reload::{Epoch,PoseMode};
 use serde::{Serialize,Deserialize};
 use std::collections::{BTreeMap,VecDeque};
 use serde_json::{json,Value};
@@ -249,9 +249,6 @@ impl Run{
     let observation=self.temp.clock.filter(|_|self.temp.profile.capture).map(|now|{
         (now(),self.active_level().and_then(|v|v.pending.as_ref()).is_some_and(|p|p.at==next))
     });
-    let trace=self.temp.clock.filter(|_|self.temp.profile.metrics.enabled&&
-        self.state.play.as_ref().is_some_and(|v|!v.extensions.is_empty()))
-        .map(|now|crate::sdk::extensions::Recording::begin(now,next));
     let step=match self.step_level(next){
         Ok(step)=>step, Err(e)=>{
             self.rules.invalidate();
@@ -273,7 +270,6 @@ impl Run{
        if self.cache.len()>SNAP_CAP{self.cache.pop_front();}
     }
     self.temp.measure(6);
-    if let Some(guard)=trace{guard.commit(&mut self.temp.profile.metrics)}
     if let Some((start,loading))=observation{
         self.temp.profile.finish_tick(&self.state,start,loading,self.temp.elapsed);
     }
@@ -357,9 +353,6 @@ impl Run{
    summary["digest"]=json!(self.state.digest());
    summary["simulation"]=json!(self.simulation);summary["horizon"]=json!(self.horizon);
    if !self.transitions.is_empty(){summary["epochs"]=json!(self.epochs());summary["epoch"]=json!(self.applied);}
-   if let Some(host)=self.template.game.play.as_ref().filter(|h|!h.plugin_inputs.is_empty()){
-       summary["pluginInputs"]=json!(host.plugin_inputs.iter().map(|(id,input)|(id,&input.digest)).collect::<BTreeMap<_,_>>());
-   }
    summary["script"]=json!({"calls":self.rules.invocations,"requests":self.rules.evaluated,"heap":self.rules.heap_bytes()});
    summary["events"]=json!(self.events.len());summary["error"]=json!(self.paused_error);
    summary

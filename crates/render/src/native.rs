@@ -395,21 +395,6 @@ impl Renderer {
             ),
         )
     }
-    /// Synchronously read back a bounded GPU extension resource rectangle or buffer slice.
-    pub fn extension_data_now(
-        &self,
-        plugin: &str,
-        id: &str,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
-    ) -> JsResult<Vec<u8>> {
-        wait(
-            Some(&self.device),
-            self.extension_data_bytes(plugin, id, x, y, width, height),
-        )
-    }
     /// Synchronously accumulate path-traced reference samples on the last committed frame.
     pub fn reference_frame_now(&self, game: &Game, text: &str) -> JsResult<diagnostics::ReferenceOutput> {
         wait(Some(&self.device), self.reference_frame_data(game, text))
@@ -911,7 +896,6 @@ mod headless_tests {
         assert_eq!(ref_out.reflection.len(), w * h * 4);
         assert_eq!(ref_out.lamps.len(), w * h * 4);
         assert_eq!(ref_out.color.len(), w * h * 4);
-        assert!(renderer.extension_data_now("missing", "buf", 0, 0, 4, 1).is_err());
 
         // Headless resize captures at new size.
         renderer.resize(192, 128, 1.0, None, None);

@@ -1,7 +1,7 @@
 //! Deterministic transport for named decoded sources. Hardware cursors,
 //! decoded device rates and presentation latency never feed the game.
 use super::*;
-use crate::{Project, plugins::simulation::key};
+use crate::{Project, plugin::entity_key as key};
 
 #[cfg(test)]
 mod tests;

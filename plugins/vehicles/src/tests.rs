@@ -372,22 +372,6 @@ fn dormant_activation_and_optional_dependencies() {
         .plugin_configs
         .insert("vehicles".into(), Value::Bool(false));
     assert!(!VehiclesPlugin.is_active(&disabled));
-
-    // Legacy Extensions["vehicles"] activates seamlessly.
-    let mut legacy_components = world::Components::default();
-    legacy_components.body = Some(car_body(1450.0));
-    legacy_components
-        .extensions
-        .insert("vehicles".into(), BTreeMap::from([("Vehicle".into(), json!({}))]));
-    let legacy_entity = Entity {
-        id: "legacy_car".into(),
-        name: "legacy_car".into(),
-        parent: None,
-        tags: Vec::new(),
-        components: legacy_components,
-    };
-    let legacy_proj = make_project(flat_terrain(), vec![legacy_entity], None);
-    assert!(VehiclesPlugin.is_active(&legacy_proj));
 }
 
 #[test]

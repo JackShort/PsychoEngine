@@ -82,10 +82,7 @@ impl Graph{
         }
         for (key,doc) in &p.documents{
             let node=file(&format!("documents/{key}.json"));
-            if let Some(name)=doc["plugin"].as_str() {
-                if p.game.play.as_ref().and_then(|h|h.plugin_inputs.get(name)).is_some_and(|i|i.source.as_ref()==Some(key)){
-                    g.edge("file:game.json",&node,"active compiled plugin input");
-                }
+            if doc["plugin"].is_string() {
                 for input in doc["assets"].as_object().into_iter().flat_map(|m|m.keys()){
                     g.edge(&node,&file(&format!("assets/{input}.asset.json")),"compiler input");
                 }

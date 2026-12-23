@@ -509,8 +509,8 @@ fn bind_rig(p: &mut crate::Project) -> crate::visual::evaluator::Rig {
     let rig = Rig { nodes, ..Default::default() };
     let asset = p.assets.get_mut("rig").unwrap();
     let mesh = blake3::hash(b"doll").to_hex();
-    let binding = crate::plugins::simulation::bones::asset::encode(asset, mesh.as_str(), &rig, &[], None).unwrap();
-    asset.settings[crate::plugins::simulation::bones::asset::FIELD] = binding;
+    let binding = crate::visual::bones::asset::encode(asset, mesh.as_str(), &rig, &[], None).unwrap();
+    asset.settings[crate::visual::bones::asset::FIELD] = binding;
     rig
 }
 

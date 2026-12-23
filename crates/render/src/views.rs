@@ -94,7 +94,6 @@ impl Renderer{
     pub(super) fn arrange(&mut self,project:&world::Project,lenses:&[Lens],scale:f32)->Result<(),String>{
         if lenses.len()>MAX_VIEWS{return Err(format!("at most {MAX_VIEWS} views"))}
         if !lenses.is_empty()&&self.film.is_some(){return Err("views require a live presentation".into())}
-        if lenses.len()>1&&self.extensions.hosted(){return Err("render extension packages draw a single view".into())}
         for lens in lenses{lens.check()?}
         let display=[self.config.width,self.config.height];
         let resolve=resolve_dims(display,self.resolve);
@@ -106,7 +105,6 @@ impl Renderer{
         let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale)}).collect::<Vec<_>>();
         if sizes[0]!=self.targets.dimensions(){
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
-            self.extensions.targets_changed();
             self.resize_native_plugins();
             self.generation=0;
             self.viewmodel_clip=None;

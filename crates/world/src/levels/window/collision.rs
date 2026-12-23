@@ -260,9 +260,6 @@ impl Layout {
     }
 }
 impl Solids {
-    pub(crate) fn physical_ids(&self) -> impl Iterator<Item = &String> {
-        self.nearby.keys()
-    }
     pub(crate) fn install(&self, physics: &mut Physics) -> Result<()> {
         for (id, owner) in &self.local {
             physics.bind_cell(id, owner)?

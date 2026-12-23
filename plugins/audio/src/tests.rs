@@ -220,19 +220,16 @@ fn entity_components_plugin_data_and_legacy_extensions_fallback() {
     let mut proj = blank_project();
     assert!(!AudioPlugin.is_active(&proj));
 
-    // Add entity with native PluginData["audio.Zone"] + legacy Extensions["audio"]["Emitter"].
+    // Add entities with native PluginData["audio.*"] components.
     let mut e1 = make_entity("hall_zone");
     e1.components.plugin_data.insert(
         "audio.Zone".into(),
         json!({"halfExtents": [10.0, 5.0, 10.0], "send": 0.5, "ir": "hall"}),
     );
     let mut e2 = make_entity("bell_ent");
-    e2.components.extensions.insert(
-        "audio".into(),
-        BTreeMap::from([(
-            "Emitter".into(),
-            json!({"cue": "bell_voice", "gain": 0.8, "range": 50.0}),
-        )]),
+    e2.components.plugin_data.insert(
+        "audio.Emitter".into(),
+        json!({"cue": "bell_voice", "gain": 0.8, "range": 50.0}),
     );
     let mut e3 = make_entity("wall_ent");
     e3.components.plugin_data.insert(

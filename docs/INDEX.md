@@ -174,20 +174,13 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [network-mesh.md](network-mesh.md) | Multi-server spatial authority sharding and seamless cross-node entity handoff for large multiplayer worlds. |
 | [network-services.md](network-services.md) | Optional private local identities, lobbies, leaderboards, release channels, and conflict-checked saves (`network.services`). |
 
-## Plugins, GPU extensions & native extensions
+## Plugins & GPU extensions
 
 | Document | Summary |
 | --- | --- |
-| [plugin-packages.md](plugin-packages.md) | Discover, inspect, test, install, update, and roll back versioned Wasm plugin packages (`plugin.package.*`, `registry.*`). |
-| [plugins.md](plugins.md) | Portable WebAssembly plugin installation, permissions, and execution overview. |
-| [plugin-sdk.md](plugin-sdk.md) | Develop and test new plugins independently against a pinned PsychoEngine release SDK. |
-| [simulation-extensions.md](simulation-extensions.md) | `simulation-v2` core Wasm ABI: typed entity components, physics/terrain/atmosphere reads, and deterministic hooks. |
-| [extension-gpu.md](extension-gpu.md) | GPU ABI 1 compute and render passes, declared storage buffers/textures, and permission grants. |
-| [gpu-order.md](gpu-order.md) | Declare deterministic cross-plugin pass execution order across independent GPU extensions. |
-| [gpu-signals.md](gpu-signals.md) | Read opaque scene shading normals, object tags, and material IDs from GPU extensions (`gpu.scene` grant). |
-| [providers.md](providers.md) | Replace built-in engine algorithm slots (water, atmosphere, etc.) with `simulation-v2` provider plugins. |
-| [plugin-budgets.md](plugin-budgets.md) | Cap per-plugin `systemFuel` and `methodFuel` budgets at the project level (`plugin.budget`). |
-| [plugin-lights.md](plugin-lights.md) | Emit dynamic point lights directly from `simulation-v2` guests into the engine lighting clusters. |
-| [plugin-reload.md](plugin-reload.md) | Recook and hot-swap compiled plugin inputs on a live game (`plugin.preflight`, `plugin.swap`). |
-| [authoring-tools.md](authoring-tools.md) | Pure Wasm package authoring cookers (`plugin.tools`, `plugin.cook`, `plugin.apply`, `plugin.bake`). |
-| [native-extensions.md](native-extensions.md) | Operator-approved native CPU authoring extensions (`native.*`), baking, and Wasm fallback verification. |
+| [PLUGINS.md](../PLUGINS.md) | Two-tier plugin architecture: compiled Rust plugin crates (`plugins/*`), core sim/render/author traits, kits (`kits/*`), and zero-leak checks. |
+| [plugins.md](plugins.md) | Historical reference for legacy WebAssembly plugin profiles and budgets. |
+| [gpu-order.md](gpu-order.md) | Declare deterministic cross-plugin pass execution order across independent GPU passes. |
+| [gpu-signals.md](gpu-signals.md) | Read opaque scene shading normals, object tags, and material IDs from custom GPU passes (`gpu.scene`). |
+| [providers.md](providers.md) | Replace built-in engine algorithm slots (water, atmosphere, etc.) with provider plugins. |
+| [authoring-tools.md](authoring-tools.md) | Authoring cookers and compiled plugin input pipelines. |

@@ -1,6 +1,6 @@
 # Opaque scene inputs for GPU extensions
 
-A [GPU ABI 1](extension-gpu.md) pass with a requested and approved `gpu.scene` grant can read the current opaque geometry’s final world-space shading normal, object tag and material kind. Select only the needed inputs. Use the same bindings from compute and fragment shaders, on Standard, Compact and offline color samples.
+A [custom GPU pass](../PLUGINS.md) with access to scene signals can read the current opaque geometry’s final world-space shading normal, object tag and material kind. Select only the needed inputs. Use the same bindings from compute and fragment shaders, on Standard, Compact and offline color samples.
 
 | Resource | Shader view | Stored value | Recommended read |
 |---|---|---|---|

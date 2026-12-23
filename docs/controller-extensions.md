@@ -2,7 +2,7 @@
 
 Portable `simulation-v2` guests can read the active stage's [walk surface](navigation.md), choose their own movement intents, submit them to the engine's kinematic controller and consume the actual solver reports. The host owns collision resolution. The guest owns the algorithm that chooses a destination, velocity or sequence of steps.
 
-Run `plugin.inspect` and inspect `host.simulation.controllers` for supported versions, byte sizes, phases and budgets. Request `sdk:"rust"` or `sdk:"c"` to retrieve [the Rust bindings](../sdk/simulation/mod.rs) or [the generated C header](../sdk/simulation/psy_v2.h) in `host.simulation.files`. These are additive ABI 2 imports. Each requires its own manifest capability and installation grant. Existing extensions need no changes.
+For compiled Rust simulation plugins (`SimPlugin`), see [PLUGINS.md](../PLUGINS.md). The record layouts below describe the additive controller inspection fields.
 
 | Import and arguments | Grant | Availability |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Run `plugin.inspect` and inspect `host.simulation.controllers` for supported ver
 | `psy_v2.move(requests,count,0,0,0)` | `controller.write` | `prePhysics` system only |
 | `psy_v2.movement(keys,rows,count,hits,hitCapacity)` | `controller.read` | `postPhysics` system only |
 
-Arguments are i32 words. Counts and offsets are in records. Each pointer is a byte offset into private guest memory. The records use little-endian fields aligned to four bytes. Entity, profile and link tokens are FNV-1a of their exact UTF-8 IDs. Zero is absent. `GROUND` is the key of `@terrain`. Cell indices, polygon indices and edge offsets start at zero. `NAV_NONE` is an unavailable index. See the [shared record declarations](../sdk/simulation/types.rs) for the exact field order.
+Arguments are i32 words. Counts and offsets are in records. Each pointer is a byte offset into private guest memory. The records use little-endian fields aligned to four bytes. Entity, profile and link tokens are FNV-1a of their exact UTF-8 IDs. Zero is absent. `GROUND` is the key of `@terrain`. Cell indices, polygon indices and edge offsets start at zero. `NAV_NONE` is an unavailable index.
 
 ## Read the baked and live graph
 

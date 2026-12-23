@@ -40,11 +40,6 @@ fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
 fn plan(db:&Db,rev:&str)->Result<Value>{
     let p=store::read(&db.sql,rev)?;
     let budgets=p.budgets();
-    if budgets.is_native() {
-        crate::native_extensions::validate(&p)?;
-    } else {
-        crate::native_extensions::web(&p)?;
-    }
     let web=pack::frontend()?;
     let code=project::compile(&p)?;
     let rights=assets::check_rights(&p).err().map(|e|e.to_string());
@@ -411,7 +406,6 @@ fn export(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let revision=crate::runner::resolve(db,s,a)?;
     if a.get("build").is_none(){
         let p=store::read(&db.sql,&revision)?;
-        crate::native_extensions::web(&p)?;
         ensure!(!p.budgets().is_native(),"project targets native (game.budgets.target = \"native\"); use export.native or set game.budgets.target to \"web\"");
     }
     let build=if let Some(id)=a.opt("build"){id.to_string()}else{

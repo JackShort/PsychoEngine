@@ -1,15 +1,14 @@
-//! Candidate scripts and plugin inputs are compiled against a sealed build.
+//! Candidate scripts and material overrides are compiled against a sealed build.
 //! Nothing enters the project tree or the running game. Only temporary
 //! orders.psbc and world.json bytes are replaced in the private worker.
 use super::*;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, default)]
 #[derive(Default)]
 struct Candidate {
     scripts: BTreeMap<String, String>,
-    bindings: Vec<Value>,
     state: Option<Value>,
     exposure: Option<f32>,
     #[serde(rename = "materialInstances")]
@@ -72,8 +71,8 @@ pub(super) fn prepare_with_materials(
     };
     let c: Candidate = serde_json::from_value(raw.clone()).context("invalid preview candidate")?;
     ensure!(
-        c.scripts.len() <= 16 && c.bindings.len() <= 16,
-        "preview at most 16 script replacements and 16 package inputs"
+        c.scripts.len() <= 16,
+        "preview at most 16 script replacements"
     );
     ensure!(
         c.material_instances.len() <= 64 && c.material_params.len() <= 64,
@@ -81,7 +80,6 @@ pub(super) fn prepare_with_materials(
     );
     ensure!(
         !c.scripts.is_empty()
-            || !c.bindings.is_empty()
             || c.exposure.is_some()
             || c.state.is_some()
             || !c.material_instances.is_empty()
@@ -121,16 +119,6 @@ pub(super) fn prepare_with_materials(
         let (world, _, parent) = jobs::simulation(db, parent_id)?;
         (world, parent)
     };
-    let mut names = BTreeSet::new();
-    let mut records = vec![];
-    for mut binding in c.bindings {
-        ensure!(
-            names.insert(binding.text("id")?.to_string()),
-            "duplicate preview binding"
-        );
-        binding["base"] = json!(revision);
-        records.push(crate::packages::cook::bind(db, &mut author, &binding)?);
-    }
     for (id, code) in &c.scripts {
         *author
             .scripts
@@ -642,11 +630,6 @@ pub(super) fn prepare_with_materials(
         author.game.play.as_ref(),
         sealed.game.play.as_mut(),
     ) {
-        ensure!(
-            a.plugins == p.plugins,
-            "candidate requires the sealed plugin versions and permissions"
-        );
-        p.plugin_inputs = a.plugin_inputs.clone();
         p.state = a.state.clone();
     }
     let code = project::compile(&author)?;
@@ -662,7 +645,6 @@ pub(super) fn prepare_with_materials(
     let mut receipt = json!({
         "id": world::fingerprint(&(&parent, raw)),
         "parent": parent,
-        "bindings": records,
         "world": pack::sha(&data),
         "code": pack::sha(&code),
         "scripts": sources,

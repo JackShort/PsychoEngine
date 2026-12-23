@@ -4,7 +4,7 @@ Use GPU ABI 1 with a version 1 vertex stream to move a model's existing surface.
 
 ## Prepare the geometry
 
-1. Read `plugin.inspect` and check `host.simulation.deformation`. Request and explicitly grant `gpu.frame`, `gpu.storage` and `gpu.deform`. A compute writer also needs `gpu.compute`. Declare any channels or other inputs as described in [the GPU interface](extension-gpu.md).
+1. For compiled Rust render plugins (`RenderPlugin` / `RenderStage::VertexDeform`), see [PLUGINS.md](../PLUGINS.md). Request and explicitly grant `gpu.frame`, `gpu.storage` and `gpu.deform` for legacy GPU pass descriptors. A compute writer also needs `gpu.compute`.
 2. Call [models.mesh](model-mesh.md) for the imported asset. Retain `meshId`. For each intended LOD read `summary.streamVertices`, then page through `table:"vertices"` on each piece. Index the buffer with `row.streamIndex`. Use `row.restPosition` for corrected, posed bind geometry, `row.position` for raw mesh space and `streamIndices` for triangles. Pieces may share vertices. Use the stream length, even when fewer distinct vertices are referenced. Check `stream` and `summary.hasDetail` before binding a fine range.
 3. Declare a storage buffer and output in `manifest.gpu`. The following fragment allocates space for 24 vertices after a three-record prefix. A source must have a compute writer, initial data or a simulation channel. Include space for both host history copies in the GPU byte budget.
 

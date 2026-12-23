@@ -1,15 +1,36 @@
 //! Versioned trilinear climate inputs from a single approved publisher.
 //! A packet is checked before guest effects can reach the tick ledger.
 use super::Weather;
-use crate::{
-    Result,
-    plugins::simulation::{FieldCell, FieldHeader},
-};
+use crate::Result;
 use glam::{Vec3, Vec4};
 use serde::{Deserialize, Serialize};
 
 mod receiver;
 pub use receiver::Receiver;
+
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct FieldHeader {
+    pub version: u32,
+    pub size: [u32; 3],
+    pub min: [f32; 3],
+    pub mask: u32,
+    pub max: [f32; 3],
+    pub fade: f32,
+}
+
+#[derive(Debug, Default, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub struct FieldCell {
+    pub density: f32,
+    pub extinction: f32,
+    pub wind: f32,
+    pub clouds: f32,
+    pub rain: f32,
+    pub snow: f32,
+    pub direct: f32,
+    pub ambient: f32,
+}
 
 pub const VERSION: u32 = 1;
 pub const GRANT: &str = "atmosphere.write";

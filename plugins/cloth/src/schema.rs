@@ -770,32 +770,19 @@ impl ClothConfig {
     }
 }
 
-/// Read a cloth component from `plugin_data["cloth.<Name>"]`, falling back to legacy
-/// `extensions["cloth"]["<Name>"]` so existing scenes migrate seamlessly.
+/// Read a cloth component from `plugin_data["cloth.<Name>"]`.
 pub fn read_entity_component_raw<'a>(entity: &'a Entity, short_name: &str) -> Option<&'a Value> {
     let key = format!("cloth.{short_name}");
-    if let Some(v) = entity.components.plugin_data.get(&key) {
-        return Some(v);
-    }
-    entity
-        .components
-        .extensions
-        .get("cloth")
-        .and_then(|ext| ext.get(short_name))
+    entity.components.plugin_data.get(&key)
 }
 
-/// True when `entity` carries any `cloth.*` plugin_data entry or legacy `extensions["cloth"]`.
+/// True when `entity` carries any `cloth.*` plugin_data entry.
 pub fn entity_has_cloth(entity: &Entity) -> bool {
     entity
         .components
         .plugin_data
         .keys()
         .any(|k| k.starts_with("cloth."))
-        || entity
-            .components
-            .extensions
-            .get("cloth")
-            .is_some_and(|m| !m.is_empty())
 }
 
 // ============================================================================

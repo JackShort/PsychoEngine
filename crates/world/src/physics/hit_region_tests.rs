@@ -132,7 +132,7 @@ fn bound_model_asset(id: &str, rig: &Rig, keys: &[Key]) -> crate::Asset {
         settings: json!({}),
     };
     let mesh = blake3::hash(format!("mesh:{id}").as_bytes()).to_hex();
-    let binding = crate::plugins::simulation::bones::asset::encode(
+    let binding = crate::visual::bones::asset::encode(
         &asset,
         mesh.as_str(),
         rig,
@@ -140,7 +140,7 @@ fn bound_model_asset(id: &str, rig: &Rig, keys: &[Key]) -> crate::Asset {
         None,
     )
     .unwrap();
-    asset.settings[crate::plugins::simulation::bones::asset::FIELD] = binding;
+    asset.settings[crate::visual::bones::asset::FIELD] = binding;
     asset
 }
 

@@ -189,7 +189,7 @@ def sources(pkg, checksum, *, full=False, archive_bytes=False):
         wanted.add("vendor/src/meshoptimizer.h")
     if name == "libsqlite3-sys":
         wanted.add("sqlite3/sqlite3.c")
-    if name.startswith("symphonia") or name == "wasmparser":
+    if name.startswith("symphonia"):
         wanted.add("src/lib.rs")
     license_file = pkg.get("license_file")
     if license_file:
@@ -313,8 +313,6 @@ class Collection:
                     "meshoptimizer-MIT")
         if name.startswith("symphonia"):
             excerpt("src/lib.rs", rb"\A(?://[^\n]*\n)+", "source-notice")
-        if name == "wasmparser":
-            excerpt("src/lib.rs", rb"\A/\* Copyright [\s\S]{1,2000}?\*/", "source-notice")
         if name == "epaint_default_fonts":
             for face, (notice, bundled) in FONTS.items():
                 data = files["fonts/" + face]
