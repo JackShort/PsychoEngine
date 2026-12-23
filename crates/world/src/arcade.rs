@@ -1285,9 +1285,11 @@ impl Arcade{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
         }
         let mut frame=json!({"tick":tick,"seed":seed,"dt":1./60.,"noise":mix(seed^tick)as f64/4294967296.,
-            "contacts":contacts,"hits":self.hits,"state":self.state,"input":held,"pressed":pressed,"released":released});
+            "contacts":contacts,"hits":null,"state":null,"input":held,"pressed":pressed,"released":released});
         if !self.seat_controls.is_empty(){frame["seatInputs"]=crate::network_view::seat_inputs_json(&self.seat_controls)}
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
+        frame["hits"]=self.hits.clone();
+        frame["state"]=self.state.clone();
         frame["actors"]=Value::Object(actors);
         let joints=self.physics.named_joints();
         if !joints.is_empty(){frame["joints"]=json!(joints)}
@@ -1920,14 +1922,17 @@ impl State{
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
-        let data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
+        let mut data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
             crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
         }else{rules.frame_with_scale(&view,vm_scale)?};
         temp.measure(2);
         if locks.has("physics")&&!locks.has("scripts"){
             game.physics.consume_paused_contacts();
         }
+        // Reading a value from a value builds all of it again, so these two move.
+        let [state,ui]=["state","ui"].map(|k|data.get_mut(k).map(Value::take).filter(|v|!v.is_null()));
         let mut changes:Changes=serde_json::from_value(data).map_err(|e|format!("step result: {e}"))?;
+        (changes.state,changes.ui)=(state,ui);
         for (k,v) in std::mem::take(&mut changes.params){
             game.params.set(&stage.param_specs,&k,&v,crate::params::ParamSource::Script,tick)?;
         }

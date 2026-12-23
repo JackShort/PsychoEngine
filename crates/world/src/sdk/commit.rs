@@ -539,20 +539,20 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
             }
         }
     }
-fn update(&mut self,r:&Row,reload:bool)->Result<()>{
+fn update(&mut self,r:&mut Row,reload:bool)->Result<()>{
         if r.streams.len()>32||!r.streams.keys().all(|k|valid_id(k)){return Err("invalid stream name or count".into())}
         if r.owner=="world"{
             if !r.state.is_object(){return Err("world state must be an object".into())}
-            let state=if let Some(schema)=&self.plan.config.state_schema{schema.value("state",&r.state)?}else{r.state.clone()};
+            let state=if let Some(schema)=&self.plan.config.state_schema{schema.value("state",&r.state)?}else{r.state.take()};
             self.out["state"]=state;
-            self.store.streams=r.streams.clone();
+            self.store.streams=std::mem::take(&mut r.streams);
             self.store.version=self.plan.config.version;
         }else{
             let inst=self.store.instance_mut(&r.owner).ok_or("binding vanished")?;
             let spec=&self.plan.config.behaviors[&inst.module];
             inst.state=spec.state.value(&format!("{}.state",r.owner),&r.state)?;
             if inst.state.to_string().len()>16384{return Err("binding state exceeds 16 KiB".into())}
-            inst.streams=r.streams.clone();inst.version=spec.version;
+            inst.streams=std::mem::take(&mut r.streams);inst.version=spec.version;
             if !reload{inst.started=true;inst.active=inst.enabled;}
         }
         Ok(())
@@ -563,10 +563,10 @@ fn update(&mut self,r:&Row,reload:bool)->Result<()>{
         let script=self.module(owner).map_or(self.plan.game_script.as_str(),|b|b.script.as_str());
         profile.reject_proposal(module,script,owner,command);
     }
-    pub fn apply(&mut self,rows:Vec<Row>,reload:bool,profile:&mut Profiler)->Result<()>{
+    pub fn apply(&mut self,mut rows:Vec<Row>,reload:bool,profile:&mut Profiler)->Result<()>{
         // All handler snapshots are from the same barrier. No effect can alter
         // the state seen by a later handler or its activation flags this tick.
-        for row in &rows{
+        for row in &mut rows{
             if let Err(err)=self.update(row,reload){
                 self.rejected(profile,&row.owner,None);
                 return Err(err)
