@@ -83,7 +83,7 @@ pub fn holds_skin(models: &art::visual::Catalog, project: &world::Project) -> bo
 /// Two of four pixels ask for the strongest painted layer.
 const LAND_TILE: &str = "var top=0u;
     for(var k=1u;k<4u;k++){if land_paint[k]>land_paint[top]{top=k;}}
-    if land_slots[top]>0u&&(land_paint[top]>.5||role==1u&&land_paint[top]>.02)&&role<2u{
+    if land_slots[top]>0u&&(land_paint[top]>.5||(role==1u&&land_paint[top]>.02))&&role<2u{
         let turned=select(p,vec2f(p.y,-p.x),(top&1u)!=0u);
         code=virtual_round(land_slots[top]-1u,turned*land_rates[top],footprint*land_rates[top]);
         if code!=0u{return code;}
@@ -366,7 +366,29 @@ mod tests {
         format_cost(formats)
     }
 
+    /// Browsers refuse `a && b || c` without parentheses, which naga takes.
+    fn mixes_and_with_or(code: &str) -> Option<&str> {
+        let mut open = vec![(false, false)];
+        for line in code.lines() {
+            let line = line.split("//").next().unwrap();
+            for (i, c) in line.char_indices() {
+                match c {
+                    '(' | '[' => open.push((false, false)),
+                    ')' | ']' => drop(open.pop()),
+                    ';' | ',' | '{' | '}' => *open.last_mut().unwrap() = (false, false),
+                    '&' if line[i..].starts_with("&&") => open.last_mut().unwrap().0 = true,
+                    '|' if line[i..].starts_with("||") => open.last_mut().unwrap().1 = true,
+                    _ => {}
+                }
+                if open.last() == Some(&(true, true)) {
+                    return Some(line);
+                }
+            }
+        }
+        None
+    }
     fn valid(code: &str) {
+        assert_eq!(mixes_and_with_or(code), None);
         use naga::valid::{Capabilities, ValidationFlags, Validator};
         let module = naga::front::wgsl::parse_str(code).unwrap_or_else(|e| panic!("{}", e.emit_to_string(code)));
         Validator::new(ValidationFlags::all(), Capabilities::CUBE_ARRAY_TEXTURES)
