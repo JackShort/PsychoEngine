@@ -100,7 +100,8 @@ async function seek(sample){
   return true
 }
 export async function send(bytes){
-  const req=await fetch('readback',{method:'POST',body:bytes,mode:'same-origin',redirect:'error'})
+  // As a blob, or the browser copies every stripe to its automation as text.
+  const req=await fetch('readback',{method:'POST',body:new Blob([bytes]),mode:'same-origin',redirect:'error'})
   if(!req.ok)throw Error('readback failed: '+await req.text())
 }
 export async function start(config,onVerified){
@@ -472,9 +473,9 @@ export async function interface_({sample,options}){
   if(history)historyUse(sample,history)
   if(!r.draw(g,JSON.stringify({...sample.camera,clearGi:true,cut:true,scale:1,jitter:false,gi:0,rays,debug:0,audit:false})))
     throw Error('GPU sample lost at tick '+sample.tick)
-  const pixels=Float32Array.from(await host.pixels(sample.camera.alpha??1),v=>v/255)
+  const pixels=await host.pixels(sample.camera.alpha??1)
   for(let row=0;row<height;row+=tileSize)
-    await send(new Uint8Array(pixels.buffer,row*width*16,Math.min(tileSize,height-row)*width*16))
+    await send(pixels.subarray(row*width*4,Math.min(row+tileSize,height)*width*4))
   return {tick:sample.tick}
 }
 export {interface_ as interface}

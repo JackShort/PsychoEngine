@@ -285,11 +285,13 @@ pub(super) fn execute_detailed(
                 "incomplete sample set"
             );
             progress.stage("write")?;
-            let mut pixels = worker.read::<4>((s.width * s.height) as usize)?;
+            let count = (s.width * s.height) as usize;
+            let mut pixels = vec![];
             if name == "interface" {
-                let layer = pixels.iter().map(|p| p.map(|v| (v * 255.).round() as u8));
-                let bytes = engine::interface_layer::png(s.width, s.height, layer)?;
+                let bytes = engine::interface_layer::png(s.width, s.height, worker.layer(count)?.into_iter())?;
                 work.row["files"][&images[0]] = put(&dir, &images[0], &bytes)?;
+            } else {
+                pixels = worker.read::<4>(count)?;
             }
             if name == "motion" && cmd["previous"].is_null() {
                 pixels.fill([0., 0., 0., 1.]);

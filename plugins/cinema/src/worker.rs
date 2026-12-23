@@ -70,8 +70,8 @@ impl Worker {
             &format!(".engine/work/{}", store::token(&db.sql, "cinema")?),
         )?;
         store::private_dir(&work)?;
-        // Playwright retains request bodies in its protocol session, including
-        // every stripe sent to the private readback endpoint. Reopen Chromium
+        // Playwright retains every request of its protocol session, one for
+        // each stripe sent to the private readback endpoint. Reopen Chromium
         // at a bounded byte interval, re-attesting the complete simulation and
         // device. Never reset within a pass, camera exposure or PCM operation.
         let mib = std::env::var("ENGINE_CINEMA_BROWSER_MIB")
@@ -225,6 +225,12 @@ impl Worker {
             ensure!(*x < 0x1000002, "mask tag outside ID range");
         }
         Ok(data)
+    }
+    /// The interface layer, which has 8 bits a channel.
+    pub fn layer(&self, count: usize) -> Result<Vec<[u8; 4]>> {
+        let bytes = fs::read(project::local(&self.work, "readback.bin")?)?;
+        ensure!(bytes.len() == count * 4, "partial interface layer");
+        Ok(bytes.as_chunks().0.to_vec())
     }
     pub fn read<const N: usize>(&self, count: usize) -> Result<Vec<[f32; N]>> {
         let path = project::local(&self.work, "readback.bin")?;

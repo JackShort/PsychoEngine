@@ -56,6 +56,8 @@ function step(){
   emit({step:steps})
 }
 const server=http.createServer(async(req,res)=>{
+  // The browser's proxy for every other address. It passes nothing on.
+  if(!req.url.startsWith('/'))return req.socket.destroy()
   try{
     const fail=()=>{res.writeHead(404);res.end()}
     if(!req.url.startsWith('/'+key+'/'))return fail()
@@ -106,11 +108,16 @@ async function start(opts){
   setup=opts
   await new Promise((resolve,reject)=>{server.on('error',reject);server.listen(0,'127.0.0.1',resolve)})
   origin='http://127.0.0.1:'+server.address().port
-  browser=await openGPU()
+  // Keep the page off the network. A request to any address but this server's,
+  // by the page, a worker or a popup, goes to the proxy. That is this server,
+  // which hangs up. A request filter of the browser automation would copy
+  // every stripe, and does not see popups, worker sockets or WebRTC.
+  const own=new URL(origin).host
+  browser=await openGPU({args:['--proxy-server='+own,'--proxy-bypass-list=<-loopback>;'+own,
+    '--webrtc-ip-handling-policy=disable_non_proxied_udp']})
   page=await browser.newPage({viewport:{width:64,height:64},serviceWorkers:'block'})
   page.on('console',msg=>{if(msg.type()==='error'&&errors.length<4)errors.push(msg.text().slice(0,3000))})
   page.on('pageerror',e=>errors.push(e.message.slice(0,3000)))
-  await page.route('**/*',route=>route.request().url().startsWith(origin+'/'+key+'/')?route.continue():route.abort())
   await page.exposeFunction('filmVerified',(tick,digest)=>{emit({verifiedTick:tick,digest})})
   await page.exposeFunction('filmStep',step)
   await page.goto(origin+'/'+key+'/')
@@ -131,7 +138,8 @@ try{
     if(msg.op==='start')report=await start(msg)
     else{
       if(!setup||!['plane','mix','masks','interface'].includes(msg.op))throw Error('unknown film operation')
-      const limit=msg.op==='masks'?setup.width*setup.height*4*msg.tags.length:msg.op==='plane'||msg.op==='interface'?setup.width*setup.height*16:msg.samples*8
+      const pixels=setup.width*setup.height
+      const limit=msg.op==='masks'?pixels*4*msg.tags.length:msg.op==='interface'?pixels*4:msg.op==='plane'?pixels*16:msg.samples*8
       requireSpace(Math.max(limit*2,setup.width*setup.height*64))
       sink={fd:fs.openSync(output,'w',0o600),limit,offset:0}
       steps=0;told=Date.now()
