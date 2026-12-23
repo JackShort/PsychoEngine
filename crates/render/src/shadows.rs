@@ -978,7 +978,7 @@ impl Plan {
     pub fn report(&self) -> Value {
         let assigned = self.entries.iter().filter(|e| e.tile.is_some()).map(|e| {
             let t = e.tile.unwrap();
-            json!({"source":self.ids[e.key.lamp].0,"index":e.key.lamp,"face":e.key.face,
+            json!({"source":self.ids.get(e.key.lamp).map(|v|&v.0),"index":e.key.lamp,"face":e.key.face,
                 "tile":[t.x,t.y,t.size],"texels":t.size,"wantedTexels":self.budget.largest>>e.want,
                 "direction":e.axis.to_array(),"metresPerTexelAtOneMetre":2.*e.half.tan()/t.size as f32,
                 "range":e.range,"importance":e.importance,"ageFrames":e.age,"actors":e.actors,
@@ -1122,6 +1122,8 @@ mod tests {
         assert!(p.entries.iter().filter(|e| e.valid && e.key.lamp == 2).all(|e| e.state == State::Updated));
         p.follow(1, [].into_iter());
         assert_eq!(p.ids.len(), 1);
+        // Their tiles stay for a while, and the report still counts them.
+        assert_eq!(p.report()["assignments"].as_array().unwrap().iter().filter(|t| t["source"].is_null()).count(), p.entries.iter().filter(|e| e.tile.is_some() && e.key.lamp > 0).count());
     }
     #[test]
     fn retain_depth_for_color_changes_and_discard_moving_casters() {
