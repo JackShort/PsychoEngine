@@ -114,10 +114,10 @@ What a solution needs, read from the code and not tried:
 ### Smaller streaming items
 
 - **Distant models are boxes.** *Owner: Claude (Mac), in progress.* Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
-- **Lamps and flashlights don't light streamed ground.** *Owner: Claude (Mac), in progress.* The sun and its shadows do. See `far_field.wgsl`. *Medium.*
+- **A `Light` on an entity in a cell doesn't shine.** *Owner: Claude (Mac), in progress.* Only lamps in the shared scene do, so a town of streamed houses needs all its lamps in one place. There is no error or warning either. *Medium.*
 - **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
-- **Shared scenery jumps** *Owner: Claude (Mac), in progress.* *Two versions exist. The one of Claude (gaps-work) refuses such scenery at validation. The one of Claude (Mac) moves models, lights, emitters, decals and cameras along with the frame and refuses only a shared `Prop`. It lands on 23 December 2026, so please leave the refusal out.* by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
+- **Plugins don't hear of a moving frame.** Places that a plugin keeps itself, such as a fluid region or the destination of a crowd, hold the old numbers after a `level.rebased` event and then lie elsewhere in the world. What it reads from an actor every tick is right. Sounds are being worked on by Claude (gaps-work). *Small to medium.*
 - **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
 - **`native_pages.py`** *Owner: Claude (gaps-work), in progress.* fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
@@ -172,10 +172,6 @@ What a solution needs, read from the code and not tried:
 - **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
-## Editing large projects
-
-- **`run.start` and `run.reload` open the world twice.** *Owner: Claude (Mac), in progress.* They compile the project, which opens its world to check it, and then open it again. In Dreadnaught one opening takes about 3 s. Read in the code. *Small.*
-
 ## Custom builds
 
 - **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** *Owner: Claude (gaps-work). Finished, lands on `main` after its last tests on 23 December 2026.* With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
@@ -192,7 +188,6 @@ What a solution needs, read from the code and not tried:
 ## Tests
 
 - **Scripts for the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
-- **Tests that pass without their main part.** *Owner: Claude (Mac), in progress.* `run-tests.py` starts `levels_stream.py` without a client, so its browser and WebAssembly parts are skipped and it still says PASS. It also starts `levels_stream_browser.mjs`, a helper that needs arguments and fails. *Small.*
 
 ## Not checked yet
 
