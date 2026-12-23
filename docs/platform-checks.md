@@ -49,7 +49,7 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 **Display off.** Windows then composes the desktop only about 33 times a second. A Vulkan window follows it and shows 31 ms per frame, while Direct3D 12 keeps its own rate, 8.3 ms in the same scene. So check that the display is on before reading frame intervals.
 
-**Small files.** Windows scans each new file, so writing one costs several times what it does on a Mac. A streamed world of 4,096 cells exports 8,300 files. The export and its checks now share them among eight threads.
+**Small files.** Windows scans each new file, so writing one costs several times what it does on a Mac. A streamed world of 4,096 cells exports 8,300 files. The build, the export and its checks share them among eight threads. That took the build of such a world from 124 to 50 s, with every file the same.
 
 ### Not run on Windows
 

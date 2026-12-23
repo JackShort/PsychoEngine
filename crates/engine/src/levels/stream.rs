@@ -163,6 +163,10 @@ pub(super) fn cook_with_threshold(
     for (page, y) in pages(&w) {
         let pname = far::page_name(page, y);
         let pfile = page_file(page, y);
+        // Threads share the cells of a page. The world keeps what each derived
+        // for its neighbours, and the results come back in catalogue order.
+        let cells = page_cells(&w, page, y);
+        crate::pack::each(&cells, |&cell| w.content(cell).map(drop).map_err(anyhow::Error::msg))?;
         let page_data = far::page(&w, page, y).map_err(anyhow::Error::msg)?;
         let page_bytes = serde_json::to_vec(&page_data)?;
         let page_sha = crate::pack::sha(&page_bytes);
@@ -170,8 +174,7 @@ pub(super) fn cook_with_threshold(
 
         let mut manifest_cells = serde_json::Map::new();
         let mut bundle_cells = serde_json::Map::new();
-        let cells = page_cells(&w, page, y);
-        for cell in cells {
+        let made = crate::pack::each(&cells, |&cell| {
             let key = cell_key(cell);
             let data = far::package(&w, cell).map_err(anyhow::Error::msg)?;
             let bytes = serde_json::to_vec(&data)?;
@@ -191,16 +194,22 @@ pub(super) fn cook_with_threshold(
                 "models": models,
                 "assets": assets
             });
-            if paged {
-                bundle_cells.insert(key.clone(), data);
-            } else {
+            if !paged {
                 let cpath = file(cell);
                 meta["path"] = json!(cpath);
                 project::atomic(dir.join(cpath), bytes)?;
             }
+            Ok((key, meta, paged.then_some(data)))
+        })?;
+        for (key, meta, data) in made {
+            if let Some(data) = data {
+                bundle_cells.insert(key.clone(), data);
+            }
             manifest_cells.insert(key, meta);
-            w.trim(cell, 2);
         }
+        // The next page is often beside this one, and shares its border.
+        let middle = [page[0] * far::PAGE + far::PAGE / 2, y, page[1] * far::PAGE + far::PAGE / 2];
+        w.trim(middle, far::PAGE as u32 / 2 + 2);
 
         let mut page_manifest = json!({
             "version": 1,
