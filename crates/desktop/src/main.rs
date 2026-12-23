@@ -182,6 +182,7 @@ struct Live {
     /// gilrs stops an effect when its handle is dropped.
     effects: Vec<(usize, gilrs::ff::Effect, Instant)>,
     mods: Mods,
+    touches: input::Touches<DeviceId>,
     at: [f64; 2],
     held: Vec<i64>,
     dragging_window: bool,
@@ -367,7 +368,7 @@ impl Host {
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
+        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -681,7 +682,9 @@ impl ApplicationHandler for Host {
                     TouchPhase::Ended => "pointerup",
                     TouchPhase::Cancelled => "pointercancel",
                 };
-                live.shell.pointer(kind, touch.location.x / scale, touch.location.y / scale, 0, "touch", 2 + touch.id as i64, mods);
+                let lifted = matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled);
+                let contact = live.touches.contact(touch.device_id, touch.id, lifted);
+                live.shell.pointer(kind, touch.location.x / scale, touch.location.y / scale, 0, "touch", contact, mods);
             }
             WindowEvent::DroppedFile(path) => live.shell.import(&path),
             WindowEvent::Focused(focused) => {

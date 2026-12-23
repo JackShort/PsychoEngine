@@ -93,6 +93,30 @@ pub fn code(key: winit::keyboard::PhysicalKey) -> Option<String> {
     })
 }
 
+/// Numbers for the fingers on every touchscreen. The system numbers them per
+/// screen, so a finger is known by its screen and its number there. Each keeps
+/// the lowest free number while it is down. The mouse is contact 1.
+pub struct Touches<D>(Vec<Option<(D, u64)>>);
+impl<D> Default for Touches<D> {
+    fn default() -> Self {
+        Self(vec![])
+    }
+}
+impl<D: PartialEq> Touches<D> {
+    /// The contact of a finger, which ends here if it was `lifted`.
+    pub fn contact(&mut self, device: D, finger: u64, lifted: bool) -> i64 {
+        let key = Some((device, finger));
+        let slot = self.0.iter().position(|s| *s == key).unwrap_or_else(|| {
+            self.0.iter().position(Option::is_none).unwrap_or_else(|| {
+                self.0.push(None);
+                self.0.len() - 1
+            })
+        });
+        self.0[slot] = key.filter(|_| !lifted);
+        2 + slot as i64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +132,21 @@ mod tests {
         ] {
             assert_eq!(code(physical.into()).as_deref(), Some(expected));
         }
+    }
+
+    #[test]
+    fn equal_fingers_on_two_screens_are_two_contacts() {
+        let mut touches = Touches::default();
+        assert_eq!(touches.contact("left", 0, false), 2);
+        assert_eq!(touches.contact("right", 0, false), 3);
+        assert_eq!(touches.contact("left", 7, false), 4);
+        // A move and the lift belong to the finger that came down.
+        assert_eq!(touches.contact("right", 0, false), 3);
+        assert_eq!(touches.contact("left", 0, true), 2);
+        assert_eq!(touches.contact("right", 0, true), 3);
+        // The next finger takes the free number, and the others keep theirs.
+        assert_eq!(touches.contact("right", 1, false), 2);
+        assert_eq!(touches.contact("left", 7, true), 4);
     }
 
     #[test]

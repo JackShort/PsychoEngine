@@ -211,7 +211,6 @@ What a solution needs, read from the code and not tried:
 
 ## Input and interface
 
-- **Two touchscreens on the desktop.** *Owner: Claude, in progress.* A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
 
 ## Startup and long frames
 
