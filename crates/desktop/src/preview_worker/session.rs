@@ -43,7 +43,7 @@ const PAGE_SETTLE_CALM: u32 = 16;
 /// matching `tests/runtime/harness.mjs`.
 const VIRTUAL_SETTLE_CALM: u32 = 6;
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     Sha256::digest(bytes)
         .iter()
@@ -144,11 +144,23 @@ pub fn classify_reload(prev: Option<&Fingerprints>, next: &Fingerprints) -> Relo
     ReloadPlan { tier, resize }
 }
 
+/// Extract optional `delayPages` detail page IDs to withhold from scene upload.
+fn extract_delay_pages(req: &Value) -> HashSet<u32> {
+    req.get("args")
+        .and_then(|a| a.get("delayPages"))
+        .or_else(|| req.get("delayPages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64().and_then(|id| u32::try_from(id).ok()))
+        .collect()
+}
+
 /// Checked view of a sealed build directory (`app-<build>/` web export or direct
 /// content bundle) plus optional verified `candidate` overrides for `world.json`
 /// and `orders.psbc`.
-struct BuildStore {
-    bundle: Bundle,
+pub(super) struct BuildStore {
+    pub(super) bundle: Bundle,
     candidate: BTreeMap<String, Vec<u8>>,
 }
 
@@ -229,11 +241,11 @@ impl BuildStore {
         })
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(super) fn has(&self, name: &str) -> bool {
         self.bundle.has(name)
     }
 
-    fn read(&self, name: &str) -> Res<Vec<u8>> {
+    pub(super) fn read(&self, name: &str) -> Res<Vec<u8>> {
         if !self.bundle.has(name) {
             return Err(format!("Invalid file {name}"));
         }
@@ -245,7 +257,7 @@ impl BuildStore {
         self.bundle.read(name)
     }
 
-    fn text(&self, name: &str) -> Res<String> {
+    pub(super) fn text(&self, name: &str) -> Res<String> {
         String::from_utf8(self.read(name)?).map_err(|_| format!("Invalid UTF-8 text: {name}"))
     }
 
@@ -604,7 +616,7 @@ fn derive_fingerprints(
 }
 
 /// Bounded compressed LRU cache for virtual texture pages.
-struct VirtualPageCache {
+pub(super) struct VirtualPageCache {
     entries: VecDeque<(String, Vec<u8>)>,
     bytes: usize,
     limit: usize,
@@ -619,7 +631,7 @@ impl VirtualPageCache {
         }
     }
 
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
     }
@@ -652,25 +664,25 @@ impl VirtualPageCache {
     }
 }
 
-enum HeadlessView {
+pub(super) enum HeadlessView {
     Spatial(Box<Renderer>),
     Planar(Box<PlanarRenderer>),
 }
 
 impl HeadlessView {
-    fn spatial_mut(&mut self) -> Option<&mut Renderer> {
+    pub(super) fn spatial_mut(&mut self) -> Option<&mut Renderer> {
         match self {
             Self::Spatial(r) => Some(r),
             Self::Planar(_) => None,
         }
     }
-    fn spatial(&self) -> Option<&Renderer> {
+    pub(super) fn spatial(&self) -> Option<&Renderer> {
         match self {
             Self::Spatial(r) => Some(r),
             Self::Planar(_) => None,
         }
     }
-    fn report(&self) -> Value {
+    pub(super) fn report(&self) -> Value {
         match self {
             Self::Spatial(r) => parse(&r.report()),
             Self::Planar(r) => parse(&r.report()),
@@ -702,24 +714,24 @@ impl HeadlessView {
     }
 }
 
-struct Active {
-    view: HeadlessView,
-    game: Game,
-    opening: String,
-    world: Value,
-    orders: Vec<u8>,
-    nav_tiles: Vec<u8>,
-    scenery: Value,
-    store: BuildStore,
-    fingerprints: Fingerprints,
-    interface_sha: Option<String>,
-    loaded_pages: HashSet<u32>,
-    virtual_cache: VirtualPageCache,
-    levels_index: Option<Value>,
-    opening_level: Option<String>,
-    current_level: Option<String>,
-    level_prefix: String,
-    cells: Option<StreamedCellFeed>,
+pub(super) struct Active {
+    pub(super) view: HeadlessView,
+    pub(super) game: Game,
+    pub(super) opening: String,
+    pub(super) world: Value,
+    pub(super) orders: Vec<u8>,
+    pub(super) nav_tiles: Vec<u8>,
+    pub(super) scenery: Value,
+    pub(super) store: BuildStore,
+    pub(super) fingerprints: Fingerprints,
+    pub(super) interface_sha: Option<String>,
+    pub(super) loaded_pages: HashSet<u32>,
+    pub(super) virtual_cache: VirtualPageCache,
+    pub(super) levels_index: Option<Value>,
+    pub(super) opening_level: Option<String>,
+    pub(super) current_level: Option<String>,
+    pub(super) level_prefix: String,
+    pub(super) cells: Option<StreamedCellFeed>,
 }
 
 impl Active {
@@ -768,12 +780,19 @@ impl PreviewSession {
         Self { active: None }
     }
 
+    pub(super) fn active_mut(&mut self) -> Option<&mut Active> {
+        self.active.as_mut()
+    }
+
     pub fn handle_request(
         &mut self,
         req: &Value,
         cancelled: &AtomicBool,
         progress: &ProgressTracker,
     ) -> Res<Value> {
+        if req["mode"].as_str() == Some("diagnose") {
+            return super::diagnose::handle(self, req, cancelled, progress);
+        }
         let width = req["width"].as_u64().ok_or("Missing width")? as u32;
         let height = req["height"].as_u64().ok_or("Missing height")? as u32;
         let compact = req["compact"] == Value::Bool(true);
@@ -965,7 +984,7 @@ impl PreviewSession {
         Ok(out)
     }
 
-    fn load_scene(
+    pub(super) fn load_scene(
         &mut self,
         req: &Value,
         compact: bool,
@@ -979,6 +998,7 @@ impl PreviewSession {
             return Err("Capture cancelled".into());
         }
         let warm = self.active.is_some();
+        let held = extract_delay_pages(req);
         let store = BuildStore::open(req)?;
         let planar = store.bundle.manifest["renderer"].as_str() == Some("planar");
 
@@ -1017,7 +1037,23 @@ impl PreviewSession {
             width,
             height,
         );
-        let plan = classify_reload(self.active.as_ref().map(|a| &a.fingerprints), &next_fp);
+        let mut plan = classify_reload(self.active.as_ref().map(|a| &a.fingerprints), &next_fp);
+        // A warm renderer cannot unload an already-resident detail page in place.
+        // If `delayPages` withholds a page that is already loaded, reload the scene
+        // fresh while keeping `wgpu::Device` & compiled WGSL `Programs` hot.
+        if !planar
+            && !held.is_empty()
+            && matches!(
+                plan.tier,
+                ReloadTier::None | ReloadTier::Game | ReloadTier::Materials | ReloadTier::Models
+            )
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| held.iter().any(|id| a.loaded_pages.contains(id)))
+        {
+            plan.tier = ReloadTier::Scene;
+        }
 
         // Apply orthogonal resize for warm tiers 1-5 before any hot reload.
         if plan.resize
@@ -1044,6 +1080,18 @@ impl PreviewSession {
                     }
                     active.store = store;
                     active.fingerprints = next_fp;
+                    if !planar && let Some(r) = active.view.spatial_mut() {
+                        upload_mesh_pages(
+                            r,
+                            &active.store,
+                            &active.scenery,
+                            &active.level_prefix,
+                            &mut active.loaded_pages,
+                            &held,
+                            cancelled,
+                            progress,
+                        )?;
+                    }
                 }
                 ReloadTier::None
             }
@@ -1072,6 +1120,18 @@ impl PreviewSession {
                 active.nav_tiles = nav_tiles;
                 active.store = store;
                 active.fingerprints = next_fp;
+                if !planar && let Some(r) = active.view.spatial_mut() {
+                    upload_mesh_pages(
+                        r,
+                        &active.store,
+                        &active.scenery,
+                        &active.level_prefix,
+                        &mut active.loaded_pages,
+                        &held,
+                        cancelled,
+                        progress,
+                    )?;
+                }
                 ReloadTier::Game
             }
             ReloadTier::Materials if !planar => {
@@ -1147,6 +1207,7 @@ impl PreviewSession {
                             width,
                             height,
                             next_fp,
+                            &held,
                             cancelled,
                             progress,
                         )?
@@ -1185,6 +1246,7 @@ impl PreviewSession {
                             &active.scenery,
                             &active.level_prefix,
                             &mut active.loaded_pages,
+                            &held,
                             cancelled,
                             progress,
                         )?;
@@ -1212,6 +1274,7 @@ impl PreviewSession {
                         width,
                         height,
                         next_fp,
+                        &held,
                         cancelled,
                         progress,
                     )?,
@@ -1229,6 +1292,7 @@ impl PreviewSession {
                 width,
                 height,
                 next_fp,
+                &held,
                 cancelled,
                 progress,
             )?,
@@ -1246,6 +1310,7 @@ impl PreviewSession {
                     width,
                     height,
                     next_fp,
+                    &held,
                     cancelled,
                     progress,
                 )?;
@@ -1279,6 +1344,7 @@ impl PreviewSession {
         width: u32,
         height: u32,
         next_fp: Fingerprints,
+        held: &HashSet<u32>,
         cancelled: &AtomicBool,
         progress: &ProgressTracker,
     ) -> Res<ReloadTier> {
@@ -1348,6 +1414,7 @@ impl PreviewSession {
                 &active.level_prefix,
                 compact,
                 &mut active.loaded_pages,
+                held,
                 cancelled,
                 progress,
                 false, // sky already installed by replace_scene_now
@@ -1370,6 +1437,7 @@ impl PreviewSession {
             width,
             height,
             next_fp,
+            held,
             cancelled,
             progress,
         )?;
@@ -1391,6 +1459,7 @@ impl PreviewSession {
         width: u32,
         height: u32,
         next_fp: Fingerprints,
+        held: &HashSet<u32>,
         cancelled: &AtomicBool,
         progress: &ProgressTracker,
     ) -> Res<()> {
@@ -1441,6 +1510,7 @@ impl PreviewSession {
                 "",
                 compact,
                 &mut loaded_pages,
+                held,
                 cancelled,
                 progress,
                 true,
@@ -1519,7 +1589,7 @@ fn build_load_status(
     out
 }
 
-fn read_optional(store: &BuildStore, name: &str) -> Res<Option<Vec<u8>>> {
+pub(super) fn read_optional(store: &BuildStore, name: &str) -> Res<Option<Vec<u8>>> {
     if store.has(name) {
         store.read(name).map(Some)
     } else {
@@ -1546,7 +1616,7 @@ fn load_levels_meta(store: &BuildStore, world_val: &Value) -> Res<(Option<Value>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_scene_streams(
+pub(super) fn upload_scene_streams(
     renderer: &mut Renderer,
     store: &BuildStore,
     world_val: &Value,
@@ -1554,6 +1624,7 @@ fn upload_scene_streams(
     prefix: &str,
     compact: bool,
     loaded_pages: &mut HashSet<u32>,
+    held: &HashSet<u32>,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
     upload_sky: bool,
@@ -1597,6 +1668,7 @@ fn upload_scene_streams(
         scenery_val,
         prefix,
         loaded_pages,
+        held,
         cancelled,
         progress,
     )?;
@@ -1659,12 +1731,14 @@ fn upload_fine_materials(
     Ok(())
 }
 
-fn upload_mesh_pages(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn upload_mesh_pages(
     renderer: &mut Renderer,
     store: &BuildStore,
     scenery_val: &Value,
     prefix: &str,
     loaded_pages: &mut HashSet<u32>,
+    held: &HashSet<u32>,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<()> {
@@ -1684,7 +1758,7 @@ fn upload_mesh_pages(
         let Some(id) = p["id"].as_u64().map(|v| v as u32) else {
             continue;
         };
-        if id == 0 || loaded_pages.contains(&id) {
+        if id == 0 || loaded_pages.contains(&id) || held.contains(&id) {
             continue;
         }
         let Some(name) = p["name"].as_str() else {
@@ -1790,6 +1864,7 @@ fn sync_active_level(
         active.loaded_pages.clear();
         active.loaded_pages.insert(0);
         active.virtual_cache.clear();
+        let no_held = HashSet::new();
         upload_scene_streams(
             r,
             &active.store,
@@ -1798,6 +1873,7 @@ fn sync_active_level(
             &prefix,
             compact,
             &mut active.loaded_pages,
+            &no_held,
             cancelled,
             progress,
             false,
@@ -1809,7 +1885,7 @@ fn sync_active_level(
     Ok(())
 }
 
-fn advance_to(
+pub(super) fn advance_to(
     game: &mut Game,
     tick: u32,
     phase: &str,
@@ -2002,13 +2078,13 @@ fn resolve_lens(world: &Value, game: &Game, spec: &Value, spatial: bool) -> Res<
     Ok(lens)
 }
 
-fn virtual_status(renderer: &Renderer) -> Option<Value> {
+pub(super) fn virtual_status(renderer: &Renderer) -> Option<Value> {
     let report = parse(&renderer.report());
     let vt = &report["virtualTexture"];
     (vt["enabled"] == true && vt["feedback"] == true).then(|| vt.clone())
 }
 
-fn serve_tiles(
+pub(super) fn serve_tiles(
     renderer: &mut Renderer,
     store: &BuildStore,
     prefix: &str,
@@ -3135,6 +3211,19 @@ mod tests {
         assert_eq!(
             st_planar,
             json!({"warm": true, "loaded": false, "reloaded": "game"})
+        );
+    }
+
+    #[test]
+    fn extract_delay_pages_reads_nested_diagnose_args_and_top_level() {
+        assert!(extract_delay_pages(&json!({})).is_empty());
+        assert_eq!(
+            extract_delay_pages(&json!({"args": {"delayPages": [1, 32, 1]}})),
+            HashSet::from([1u32, 32u32])
+        );
+        assert_eq!(
+            extract_delay_pages(&json!({"delayPages": [2, 5]})),
+            HashSet::from([2u32, 5u32])
         );
     }
 }

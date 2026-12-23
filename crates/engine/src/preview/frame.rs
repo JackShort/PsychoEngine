@@ -97,6 +97,7 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         &[
             "revision",
             "build",
+            "backend",
             "run",
             "recording",
             "camera",
@@ -108,7 +109,11 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     };
     for (k, v) in a.as_object().unwrap() {
         if allowed.contains(&k.as_str()) {
-            args[k] = v.clone()
+            if !live && k == "camera" && v.is_string() {
+                args["shot"] = v.clone();
+            } else {
+                args[k] = v.clone();
+            }
         } else if !matches!(
             k.as_str(),
             "session" | "requestKey" | "passes" | "source" | "backend"
@@ -158,7 +163,6 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         let [w, h]: [u32; 2] =
             serde_json::from_value(a.get("resolution").cloned().unwrap_or(json!([960, 540])))?;
         let rev = runner::resolve(db, s, a)?;
-        args["build"] = json!(build(db, s, a, &rev)?);
         args["revision"] = json!(rev);
         args["width"] = json!(w);
         args["height"] = json!(h);
@@ -176,7 +180,22 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             images[public(k)] = json!(r["captures"].text(&format!("context-{k}"))?);
             raw[public(k)] = json!(r["buffers"]["context"].text(k)?);
         }
-        json!({"source":source,"build":r["build"],"revision":rev,"tick":r["tick"],"frameStamp":r["frameStamp"],"camera":r["camera"],"previewStops":a["previewStops"],"depthRange":r["depthRange"],"evidence":r["evidence"],"captures":images,"buffers":raw,"unavailable":[]})
+        let mut out = json!({"source":source,"build":r["build"],"revision":rev,"tick":r["tick"],"frameStamp":r["frameStamp"],"camera":r["camera"],"previewStops":a["previewStops"],"depthRange":r["depthRange"],"evidence":r["evidence"],"captures":images,"buffers":raw,"unavailable":[]});
+        for field in [
+            "backend",
+            "backendFallback",
+            "runner",
+            "warm",
+            "loaded",
+            "reloaded",
+        ] {
+            if let Some(v) = r.get(field)
+                && !v.is_null()
+            {
+                out[field] = v.clone();
+            }
+        }
+        out
     };
     let beauty = result["captures"].text("beauty")?.to_owned();
     result["image"] = evidence::descriptor(db, &beauty)?;

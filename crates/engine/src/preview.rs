@@ -37,12 +37,12 @@ enum BackendRequest {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
+pub(crate) enum Backend {
     Native,
     Browser,
 }
 impl Backend {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
             Self::Browser => "browser",
@@ -51,10 +51,10 @@ impl Backend {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedBackend {
-    backend: Backend,
-    player_bin: Option<PathBuf>,
-    fallback: Option<&'static str>,
+pub(crate) struct ResolvedBackend {
+    pub(crate) backend: Backend,
+    pub(crate) player_bin: Option<PathBuf>,
+    pub(crate) fallback: Option<&'static str>,
 }
 
 fn parse_backend_choice(value: &str) -> Result<BackendRequest> {
@@ -116,10 +116,87 @@ fn resolve_backend_with(
     }
 }
 
-fn resolve_backend(a: &Value) -> Result<ResolvedBackend> {
+pub(crate) fn resolve_backend(a: &Value) -> Result<ResolvedBackend> {
     let env_backend = std::env::var("PSYCHOENGINE_PREVIEW_BACKEND").ok();
     let requested = parse_backend(a, env_backend.as_deref())?;
     resolve_backend_with(requested, crate::desktop::local())
+}
+
+pub(crate) fn is_stage_id(id: &str) -> bool {
+    stage::is_stage_id(id)
+}
+
+pub(crate) struct NativeDiagnoseTarget {
+    pub(crate) build: String,
+    pub(crate) dir: PathBuf,
+    pub(crate) seal: String,
+    pub(crate) fingerprints: Value,
+}
+
+/// Resolve a sealed build, existing native preview stage, or freshly prepared
+/// native preview stage (bypassing `build.create` / Wasm / Brotli) for
+/// `view.diagnose` on the warm native preview worker.
+pub(crate) fn prepare_native_diagnose(
+    db: &Db,
+    s: &Session,
+    rev: &str,
+    a: &Value,
+    profile: &str,
+    width: u32,
+    height: u32,
+) -> Result<NativeDiagnoseTarget> {
+    let (build, dir, seal, hashes, world_sha, orders_sha) = match a.opt("build") {
+        Some(explicit) if stage::is_stage_id(explicit) => {
+            let (_, staged) = stage::locate(db, explicit, Some(rev))?;
+            (
+                staged.id,
+                staged.dir,
+                staged.seal,
+                staged.hashes,
+                staged.world_sha,
+                staged.orders_sha,
+            )
+        }
+        Some(explicit) => {
+            let dir = jobs::locate(db, explicit)?;
+            let seal_doc = pack::verify(&dir)?;
+            let seal = seal_doc["manifestSha256"]
+                .as_str()
+                .context("missing manifestSha256")?
+                .to_owned();
+            let (hashes, world_sha, orders_sha) = stage::fingerprints_for_sealed(db, rev, &dir)?;
+            (explicit.to_owned(), dir, seal, hashes, world_sha, orders_sha)
+        }
+        None => {
+            let staged = stage::prepare(db, s, rev)?;
+            (
+                staged.id,
+                staged.dir,
+                staged.seal,
+                staged.hashes,
+                staged.world_sha,
+                staged.orders_sha,
+            )
+        }
+    };
+    let fingerprints =
+        stage::fingerprints_json(&hashes, profile, &world_sha, &orders_sha, width, height);
+    Ok(NativeDiagnoseTarget {
+        build,
+        dir,
+        seal,
+        fingerprints,
+    })
+}
+
+pub(crate) fn send_diagnose(
+    db: &Db,
+    s: &Session,
+    resolved: &ResolvedBackend,
+    work: Value,
+    watch: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Value> {
+    send(db, s, resolved, work, watch)
 }
 
 fn is_frame_capture(op: &str, a: &Value) -> bool {

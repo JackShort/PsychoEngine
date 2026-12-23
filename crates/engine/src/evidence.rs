@@ -261,6 +261,130 @@ fn compare_profiles(db:&Db,a:&Value)->Result<Value>{
         .filter(|k|l[*k]!=r[*k]).map(|k|(k.to_string(),json!([l[k],r[k]]))).collect::<serde_json::Map<_,_>>();
     Ok(json!({"comparable":mismatch.is_empty(),"mismatches":mismatch,"changes":changes,"differences":diff}))
 }
+fn finalize_report(
+    db: &Db,
+    path: &std::path::Path,
+    build: &str,
+    input: &Value,
+    out: &mut Value,
+    blobs: &mut Vec<Blob>,
+) -> Result<()> {
+    if let Some(rows) = out.get("captures").and_then(Value::as_array).cloned() {
+        ensure!(rows.len() <= 48, "capture count exceeded");
+        let mut refs = json!({});
+        let mut total = 0;
+        for item in rows {
+            let label = error::id(item.text("label")?)?;
+            let source = project::local(path, item.text("file")?)?;
+            let (kind, max) = if item["type"] == "video/webm" {
+                ("video/webm", CAP)
+            } else {
+                ("image/png", 24 * 1024 * 1024)
+            };
+            ensure!(fs::metadata(&source)?.len() <= max as u64, "capture too large");
+            let data = fs::read(source)?;
+            total += data.len();
+            ensure!(total <= 128 * 1024 * 1024, "capture budget exceeded");
+            if kind == "image/png" {
+                Image::decode(&data)?;
+            }
+            let meta = if input["operation"] == "view.diagnose" && out["presentation"].is_object() {
+                diagnostics::metadata(out, input, "context", label)
+            } else {
+                json!({"label":label,"build":build,"camera":out["camera"],"profile":out["profile"],"tick":out["tick"],"debug":item["debug"],"operation":input["operation"]})
+            };
+            let blob = Blob::make(db, kind, &data, meta)?;
+            refs[label] = json!(blob.id);
+            if kind == "image/png" && out.get("image").is_none() {
+                out["image"] = json!(blob.id);
+            }
+            blobs.push(blob);
+        }
+        out["captures"] = refs;
+    }
+    if input["operation"] == "view.diagnose"
+        && matches!(out.opt("verdict"), Some("pass" | "fail"))
+        && out["presentation"].is_object()
+    {
+        diagnostics::process(db, path, input, out, blobs)?;
+    }
+    Ok(())
+}
+
+fn native_diagnose(
+    db: &Db,
+    s: &Session,
+    revision: &str,
+    resolved: &crate::preview::ResolvedBackend,
+    input: &mut Value,
+    blobs: &mut Vec<Blob>,
+) -> Result<Value> {
+    let profile = input["args"].opt("profile").unwrap_or("standard").to_owned();
+    let width = input["args"].int("width", 640)?;
+    let height = input["args"].int("height", 360)?;
+    let target = crate::preview::prepare_native_diagnose(
+        db,
+        s,
+        revision,
+        &input["args"],
+        &profile,
+        width,
+        height,
+    )?;
+    input["args"]["build"] = json!(target.build);
+    let path = project::local(&db.root, &format!(".engine/work/{}", store::token(&db.sql, "probe")?))?;
+    store::private_dir(&path)?;
+    let outcome = (|| -> Result<Value> {
+        let mut req = json!({
+            "mode": "diagnose",
+            "build": target.build,
+            "seal": target.seal,
+            "dir": target.dir,
+            "work": path,
+            "width": width,
+            "height": height,
+            "compact": profile == "compact",
+            "profile": profile,
+            "fingerprints": target.fingerprints,
+            "args": input["args"],
+        });
+        if input["recording"].is_object() {
+            req["recording"] = input["recording"].clone();
+            let text = input
+                .get("recordingText")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| input["recording"].to_string());
+            project::atomic(path.join("recording.json"), text.as_bytes())?;
+            req["recordingFile"] = json!("recording.json");
+        }
+        let reply = crate::preview::send_diagnose(db, s, resolved, req, &mut |_| {
+            store::check_active(&db.sql, s)
+        })?;
+        let report_file = reply.opt("reportFile").unwrap_or("report.json");
+        let mut out: Value = project::json_file(project::local(&path, report_file)?)?;
+        ensure!(
+            out.is_object() && matches!(out.opt("verdict"), Some("pass" | "fail" | "unavailable" | "error")),
+            "invalid native diagnostic report"
+        );
+        out["seal"] = json!(target.seal);
+        out["build"] = json!(target.build);
+        out["runner"] = json!("native");
+        out["backend"] = json!("native");
+        for key in ["warm", "loaded", "reloaded"] {
+            if out.get(key).is_none()
+                && let Some(v) = reply.get(key)
+            {
+                out[key] = v.clone();
+            }
+        }
+        finalize_report(db, &path, &target.build, input, &mut out, blobs)?;
+        Ok(out)
+    })();
+    let _ = fs::remove_dir_all(path);
+    outcome
+}
+
 fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
     let dir=jobs::locate(db,build)?;
     let seal=pack::verify(&dir)?;
@@ -286,30 +410,7 @@ fn browser(db:&Db,build:&str,input:&Value,blobs:&mut Vec<Blob>)->Result<Value>{
         let mut out:Value=project::json_file(project::local(&path,"report.json")?)?;
         ensure!(out.is_object()&&matches!(out.opt("verdict"),Some("pass"|"fail"|"unavailable"|"error")),"invalid browser report");
         out["seal"]=seal["manifestSha256"].clone();
-        if let Some(rows)=out.get("captures").and_then(Value::as_array).cloned(){
-            ensure!(rows.len()<=48,"capture count exceeded");
-            let mut refs=json!({});let mut total=0;
-            for item in rows{
-                let label=error::id(item.text("label")?)?;
-                let source=project::local(&path,item.text("file")?)?;
-                let (kind,max)=if item["type"]=="video/webm"{("video/webm",CAP)}else{("image/png",24*1024*1024)};
-                ensure!(fs::metadata(&source)?.len()<=max as u64,"capture too large");
-                let data=fs::read(source)?;
-                total+=data.len();ensure!(total<=128*1024*1024,"capture budget exceeded");
-                if kind=="image/png"{Image::decode(&data)?;}
-                let meta=if input["operation"]=="view.diagnose"&&out["presentation"].is_object(){
-                    diagnostics::metadata(&out,input,"context",label)
-                }else{json!({"label":label,"build":build,"camera":out["camera"],"profile":out["profile"],"tick":out["tick"],"debug":item["debug"],"operation":input["operation"]})};
-                let blob=Blob::make(db,kind,&data,meta)?;
-                refs[label]=json!(blob.id);
-                if kind=="image/png"&&out.get("image").is_none(){out["image"]=json!(blob.id)}
-                blobs.push(blob)
-            }
-            out["captures"]=refs
-        }
-        if input["operation"]=="view.diagnose"&&matches!(out.opt("verdict"),Some("pass"|"fail"))&&out["presentation"].is_object(){
-            diagnostics::process(db,&path,input,&mut out,blobs)?;
-        }
+        finalize_report(db,&path,build,input,&mut out,blobs)?;
         Ok(out)
     })();
     let _=fs::remove_dir_all(path);
@@ -451,18 +552,45 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             }
             _=>bail!("runner must be native, browser or desktop")
         }
+    }else if op=="view.diagnose"{
+        let resolved=crate::preview::resolve_backend(a)?;
+        match resolved.backend{
+            crate::preview::Backend::Native=>{
+                native_diagnose(db,s,&revision,&resolved,&mut input,&mut blobs)?
+            }
+            crate::preview::Backend::Browser=>{
+                if let Some(explicit)=input["args"].opt("build")
+                    && crate::preview::is_stage_id(explicit)
+                {
+                    bail!("native preview stage {explicit} cannot be rendered by the browser backend; omit build or use backend: \"native\"");
+                }
+                let build_id=if let Some(explicit)=input["args"].opt("build"){
+                    explicit.to_owned()
+                }else{
+                    crate::preview::build(db,s,a,&revision)?
+                };
+                input["args"]["build"]=json!(build_id);
+                let mut out=browser(db,&build_id,&input,&mut blobs)?;
+                out["backend"]=json!("browser");
+                if let Some(reason)=resolved.fallback{
+                    out["backendFallback"]=json!(reason);
+                }
+                out
+            }
+        }
     }else{
         browser(db,a.text("build")?,&input,&mut blobs)?
     };
-    result["operation"]=json!(op);result["revision"]=json!(revision);result["build"]=a["build"].clone();
+    let effective_build=result.get("build").filter(|v|!v.is_null()).cloned().unwrap_or_else(||a["build"].clone());
+    result["operation"]=json!(op);result["revision"]=json!(revision);result["build"]=effective_build.clone();
     result["request"]=input["args"].clone();
     if op=="view.diagnose"{
         result["assets"]=Value::Array(p.assets.iter().map(|(id,v)|json!({"id":id,"digest":v.digest,"format":v.format,"bytes":v.bytes})).collect());
     }
-    let meta=json!({"operation":op,"build":a["build"],"verdict":result["verdict"],"profile":result["profile"],"captures":result["captures"]});
+    let meta=json!({"operation":op,"build":effective_build,"verdict":result["verdict"],"profile":result["profile"],"captures":result["captures"]});
     let doc=Blob::make(db,"application/json",&serde_json::to_vec(&result)?,meta)?;
     let mut summary=json!({"evidence":doc.id});
-    for k in ["verdict","runner","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","pacing","gpuPasses","qualityRelief","breakdown","baseline","counters","explainedGpuMs","residualGpuMs","summary","browser","adapter","viewport","probe","geometry"]{
+    for k in ["verdict","runner","backend","backendFallback","warm","loaded","reloaded","revision","build","profile","tick","route","checks","status","image","captures","cause","reason","error","visibleFraction","occluders","metrics","pacing","gpuPasses","qualityRelief","breakdown","baseline","counters","explainedGpuMs","residualGpuMs","summary","browser","adapter","viewport","probe","geometry"]{
         if let Some(v)=result.get(k){
             if v.to_string().len()<=32768{summary[k]=v.clone()}
         }

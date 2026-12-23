@@ -24,6 +24,11 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
             p["ignore"]["description"]=json!("One subject entity to exclude from all probes.");
         }
         "view.diagnose" => {
+            p["backend"] = json!({"type":"string","enum":["auto","native","browser"],
+                "description":"Diagnostic renderer backend. auto (default) uses the warm native desktop worker when psychoengine-player is available and falls back to browser otherwise."});
+            p["build"]["description"] = json!(
+                "Optional sealed build ID or native preview stage ID. On native backend, omit to auto-stage directly from the revision without build.create."
+            );
             let mut passes = FLOATS.to_vec();
             passes.extend(SIGHT);
             passes.extend(["wireframe", "cost"]);

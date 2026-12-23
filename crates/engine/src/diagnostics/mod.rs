@@ -96,8 +96,11 @@ pub(super) fn metadata(out: &Value, input: &Value, scope: &str, label: &str) -> 
         &result["residency"]
     )));
     if label == "presented" {
-        result["measurement"] =
-            json!("Actual WebGPU presentation captured by the browser without UI");
+        result["measurement"] = json!(if out["runner"] == "native" {
+            "Actual WebGPU presentation captured by the native renderer without UI"
+        } else {
+            "Actual WebGPU presentation captured by the browser without UI"
+        });
     }
     result
 }

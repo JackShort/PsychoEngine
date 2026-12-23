@@ -86,6 +86,17 @@ fn camera(cam: &Value) -> Result<()> {
 }
 
 fn validate(a: &mut Value) -> Result<()> {
+    if let Some(raw) = a.get("backend")
+        && !raw.is_null()
+    {
+        let chosen = raw
+            .as_str()
+            .context("backend must be auto, native or browser")?;
+        ensure!(
+            matches!(chosen, "auto" | "native" | "browser"),
+            "unsupported diagnostic backend {chosen}; choose auto, native or browser"
+        );
+    }
     let subject = a.get("entity").is_some();
     if subject {
         ensure!(
@@ -254,6 +265,9 @@ pub(super) fn prepare(db: &Db, s: &Session, revision: &str, input: &mut Value) -
             saved["revision"] == revision,
             "the run is from a different revision"
         );
+        if a.opt("build").is_none() && saved["build"].is_string() {
+            a["build"] = saved["build"].clone();
+        }
         ensure!(
             saved["build"].is_null() || saved["build"] == a["build"],
             "the run is from a different build"
@@ -359,5 +373,25 @@ mod tests {
         ] {
             assert!(validate(&mut bad).is_err(), "{bad}");
         }
+    }
+    #[test]
+    fn backend_validation_accepts_auto_native_browser_only() {
+        for ok in ["auto", "native", "browser"] {
+            assert!(validate(&mut json!({"backend": ok})).is_ok(), "{ok}");
+        }
+        assert!(validate(&mut json!({"backend": "vulkan"})).is_err());
+        assert!(validate(&mut json!({"backend": 42})).is_err());
+
+        let cmd = crate::registry::get("view.diagnose").unwrap();
+        let schema = cmd.input();
+        let required = schema["required"].as_array().unwrap();
+        assert!(
+            !required.iter().any(|v| v == "build"),
+            "view.diagnose build must be optional for native auto-staging: {required:?}"
+        );
+        assert_eq!(
+            schema["properties"]["backend"]["enum"],
+            json!(["auto", "native", "browser"])
+        );
     }
 }

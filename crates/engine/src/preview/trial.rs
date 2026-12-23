@@ -694,14 +694,11 @@ struct Range {
     bytes: u32,
 }
 pub fn validate(a: &Value, w: u32, h: u32) -> Result<()> {
-    if let Some(draw) = a.get("measureDraw") {
-        ensure!(draw.as_object().is_some_and(|v|v.len()==2)
-            && ["plugin","pass"].iter().all(|key| draw[*key].as_str().is_some_and(world::valid_id)),
-            "measureDraw expects exactly {{plugin,pass}} with the two installed identifiers");
+    if a.get("measureDraw").is_some_and(|v| !v.is_null()) {
+        bail!("measureDraw requires legacy plugin GPU graphs, which have been removed");
     }
-    if let Some(rows)=a.get("extensionQueries"){
-        ensure!(rows.as_array().is_some_and(|r|(1..=32).contains(&r.len()))&&serde_json::to_vec(rows)?.len()<=65536,
-            "extensionQueries expects a bounded array of {{plugin,method,args}}");
+    if a.get("extensionQueries").is_some_and(|v| !v.is_null()) {
+        bail!("extensionQueries requires legacy plugin GPU graphs, which have been removed");
     }
     let series: Vec<Series> = serde_json::from_value(a["series"].clone())
         .context("expected series of {samples:[{tick,camera,label}],commands?,seed?,seat?}")?;
@@ -1305,5 +1302,29 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    #[test]
+    fn sweep_rejects_removed_measure_draw_and_extension_queries() {
+        let base = json!({
+            "series": [{"samples": [{"tick": 0, "label": "t0"}]}]
+        });
+        validate(&base, 320, 180).unwrap();
+
+        let mut with_draw = base.clone();
+        with_draw["measureDraw"] = json!({"plugin": "vfx", "pass": "smoke"});
+        let err = validate(&with_draw, 320, 180).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "measureDraw requires legacy plugin GPU graphs, which have been removed"
+        );
+
+        let mut with_ext = base;
+        with_ext["extensionQueries"] = json!([{"plugin": "vfx", "method": "stats", "args": {}}]);
+        let err = validate(&with_ext, 320, 180).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "extensionQueries requires legacy plugin GPU graphs, which have been removed"
+        );
     }
 }
