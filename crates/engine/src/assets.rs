@@ -4,7 +4,7 @@ use anyhow::{Result,ensure,bail,Context};
 use glam::{Vec2,Vec3};
 use art::{Mesh,mat,IMPORTED};
 use world::{Project,Asset,digest,visual::bones::asset::FIELD as POSE};
-use std::{collections::{BTreeMap,BTreeSet},path::Path,fs};
+use std::{collections::{BTreeMap,BTreeSet},path::Path};
 use serde_json::{Value,json};
 
 const MAX_FILE: u64 = world::budgets::DEFAULT_ASSET_MAX_FILE_BYTES;
@@ -438,6 +438,7 @@ pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
 mod profile_tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     /// A profile that only a stamped prefab's light names is used: sealing
     /// keeps it for the lamps the streamed world places.

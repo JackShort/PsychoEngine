@@ -202,20 +202,16 @@ pub fn read() -> Option<String> {
 
 #[cfg(any(target_os = "linux", test))]
 mod unix_tools {
-    use super::MAX_CLIPBOARD_BYTES;
     #[cfg(target_os = "linux")]
-    use super::SUBPROCESS_TIMEOUT;
+    use super::{MAX_CLIPBOARD_BYTES, SUBPROCESS_TIMEOUT};
     #[cfg(target_os = "linux")]
     use std::ffi::OsString;
+    #[cfg(unix)]
+    pub(crate) use helper::{run_bounded_read, run_bounded_write};
     use std::{
         env,
         ffi::OsStr,
-        io::{Read, Write},
         path::{Path, PathBuf},
-        process::{Child, Command, Stdio},
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,132 +336,140 @@ mod unix_tools {
         None
     }
 
-    /// A clipboard helper with a time limit. It leads a process group, so that
-    /// whatever it starts can be stopped with it.
-    struct Helper {
-        child: Child,
-        deadline: Instant,
-    }
+    /// Runs the helpers, on Unix. Elsewhere this module is only tested, and
+    /// those tests need nothing but the choice of a helper.
+    #[cfg(unix)]
+    mod helper {
+        use super::super::MAX_CLIPBOARD_BYTES;
+        use std::{
+            ffi::OsStr,
+            io::{Read, Write},
+            process::{Child, Command, Stdio},
+            sync::mpsc,
+            thread,
+            time::{Duration, Instant},
+        };
 
-    impl Helper {
-        fn start(command: &mut Command, timeout: Duration) -> Option<Self> {
-            #[cfg(unix)]
-            std::os::unix::process::CommandExt::process_group(command, 0);
-            let deadline = Instant::now() + timeout;
-            Some(Self { child: command.spawn().ok()?, deadline })
+        /// A clipboard helper with a time limit. It leads a process group, so that
+        /// whatever it starts can be stopped with it.
+        struct Helper {
+            child: Child,
+            deadline: Instant,
         }
 
-        fn left(&self) -> Duration {
-            self.deadline.saturating_duration_since(Instant::now())
-        }
-
-        /// Whether the helper has ended, without collecting it. Until then the
-        /// system cannot give its ID, which is also the group's, to another.
-        #[cfg(unix)]
-        fn ended(&mut self) -> std::io::Result<bool> {
-            // SAFETY: a zeroed siginfo_t is valid, and waitid only fills it in.
-            unsafe {
-                let mut info: libc::siginfo_t = std::mem::zeroed();
-                let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-                if libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info, options) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(info.si_pid() != 0)
+        impl Helper {
+            fn start(command: &mut Command, timeout: Duration) -> Option<Self> {
+                std::os::unix::process::CommandExt::process_group(command, 0);
+                let deadline = Instant::now() + timeout;
+                Some(Self { child: command.spawn().ok()?, deadline })
             }
-        }
-        #[cfg(not(unix))]
-        fn ended(&mut self) -> std::io::Result<bool> {
-            Ok(self.child.try_wait()?.is_some())
-        }
 
-        /// Whether the helper ended before its deadline.
-        fn wait(&mut self) -> bool {
-            loop {
-                match self.ended() {
-                    Ok(true) => return true,
-                    Ok(false) if !self.left().is_zero() => thread::sleep(Duration::from_millis(5)),
-                    _ => return false,
+            fn left(&self) -> Duration {
+                self.deadline.saturating_duration_since(Instant::now())
+            }
+
+            /// Whether the helper has ended, without collecting it. Until then the
+            /// system cannot give its ID, which is also the group's, to another.
+            fn ended(&mut self) -> std::io::Result<bool> {
+                // SAFETY: a zeroed siginfo_t is valid, and waitid only fills it in.
+                unsafe {
+                    let mut info: libc::siginfo_t = std::mem::zeroed();
+                    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+                    if libc::waitid(libc::P_PID, self.child.id() as libc::id_t, &mut info, options) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(info.si_pid() != 0)
                 }
             }
-        }
 
-        /// Stop the helper and everything still in its group. A process that
-        /// moved to a session of its own is out of reach.
-        fn stop(mut self) -> bool {
-            #[cfg(unix)]
-            // SAFETY: the helper is not collected yet, so the group is its own.
-            unsafe {
-                libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+            /// Whether the helper ended before its deadline.
+            fn wait(&mut self) -> bool {
+                loop {
+                    match self.ended() {
+                        Ok(true) => return true,
+                        Ok(false) if !self.left().is_zero() => thread::sleep(Duration::from_millis(5)),
+                        _ => return false,
+                    }
+                }
             }
-            let _ = self.child.kill();
-            self.child.wait().is_ok_and(|status| status.success())
-        }
-    }
 
-    /// Run a clipboard write helper with null stdout/stderr (so daemonizing
-    /// helpers like `wl-copy` and `xclip` never keep pipes open) and a strict
-    /// wall-clock deadline. What a successful helper leaves running stays, as
-    /// it serves the copied text.
-    pub(crate) fn run_bounded_write(
-        program: &OsStr,
-        args: &[&str],
-        data: &[u8],
-        timeout: Duration,
-    ) -> bool {
-        let payload = if data.len() > MAX_CLIPBOARD_BYTES {
-            &data[..MAX_CLIPBOARD_BYTES]
-        } else {
-            data
-        };
-        let mut command = Command::new(program);
-        command.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-        let Some(mut helper) = Helper::start(&mut command, timeout) else {
-            return false;
-        };
-        let (tx, written) = mpsc::channel();
-        if let Some(mut stdin) = helper.child.stdin.take() {
-            let owned = payload.to_vec();
-            thread::spawn(move || {
-                let _ = stdin.write_all(&owned);
-                drop(stdin);
-                let _ = tx.send(());
-            });
+            /// Stop the helper and everything still in its group. A process that
+            /// moved to a session of its own is out of reach.
+            fn stop(mut self) -> bool {
+                // SAFETY: the helper is not collected yet, so the group is its own.
+                unsafe {
+                    libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL);
+                }
+                let _ = self.child.kill();
+                self.child.wait().is_ok_and(|status| status.success())
+            }
         }
-        // A child of the helper can hold the input open without reading it.
-        if helper.wait() && written.recv_timeout(helper.left()).is_ok() {
-            return helper.child.wait().is_ok_and(|status| status.success());
-        }
-        helper.stop();
-        false
-    }
 
-    /// Run a clipboard read helper with bounded output size and wall-clock
-    /// timeout. The output ends when every process holding it has closed it,
-    /// so the limit covers those too, and none of them is left running.
-    pub(crate) fn run_bounded_read(
-        program: &OsStr,
-        args: &[&str],
-        max_bytes: usize,
-        timeout: Duration,
-    ) -> Option<String> {
-        let mut command = Command::new(program);
-        command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let mut helper = Helper::start(&mut command, timeout)?;
-        let (tx, output) = mpsc::channel();
-        if let Some(stdout) = helper.child.stdout.take() {
-            thread::spawn(move || {
-                let mut buf = Vec::new();
-                let res = stdout.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf);
-                let _ = tx.send(res.map(|_| buf));
-            });
+        /// Run a clipboard write helper with null stdout/stderr (so daemonizing
+        /// helpers like `wl-copy` and `xclip` never keep pipes open) and a strict
+        /// wall-clock deadline. What a successful helper leaves running stays, as
+        /// it serves the copied text.
+        pub(crate) fn run_bounded_write(
+            program: &OsStr,
+            args: &[&str],
+            data: &[u8],
+            timeout: Duration,
+        ) -> bool {
+            let payload = if data.len() > MAX_CLIPBOARD_BYTES {
+                &data[..MAX_CLIPBOARD_BYTES]
+            } else {
+                data
+            };
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+            let Some(mut helper) = Helper::start(&mut command, timeout) else {
+                return false;
+            };
+            let (tx, written) = mpsc::channel();
+            if let Some(mut stdin) = helper.child.stdin.take() {
+                let owned = payload.to_vec();
+                thread::spawn(move || {
+                    let _ = stdin.write_all(&owned);
+                    drop(stdin);
+                    let _ = tx.send(());
+                });
+            }
+            // A child of the helper can hold the input open without reading it.
+            if helper.wait() && written.recv_timeout(helper.left()).is_ok() {
+                return helper.child.wait().is_ok_and(|status| status.success());
+            }
+            helper.stop();
+            false
         }
-        let bytes = if helper.wait() { output.recv_timeout(helper.left()).ok() } else { None };
-        let ended_well = helper.stop();
-        let bytes = bytes.filter(|_| ended_well)?.ok()?;
-        if bytes.len() > max_bytes {
-            return None;
+
+        /// Run a clipboard read helper with bounded output size and wall-clock
+        /// timeout. The output ends when every process holding it has closed it,
+        /// so the limit covers those too, and none of them is left running.
+        pub(crate) fn run_bounded_read(
+            program: &OsStr,
+            args: &[&str],
+            max_bytes: usize,
+            timeout: Duration,
+        ) -> Option<String> {
+            let mut command = Command::new(program);
+            command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+            let mut helper = Helper::start(&mut command, timeout)?;
+            let (tx, output) = mpsc::channel();
+            if let Some(stdout) = helper.child.stdout.take() {
+                thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let res = stdout.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf);
+                    let _ = tx.send(res.map(|_| buf));
+                });
+            }
+            let bytes = if helper.wait() { output.recv_timeout(helper.left()).ok() } else { None };
+            let ended_well = helper.stop();
+            let bytes = bytes.filter(|_| ended_well)?.ok()?;
+            if bytes.len() > max_bytes {
+                return None;
+            }
+            String::from_utf8(bytes).ok()
         }
-        String::from_utf8(bytes).ok()
     }
 
     #[cfg(target_os = "linux")]
@@ -528,12 +532,14 @@ pub fn read() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::unix_tools::{
-        DisplayEnv, LinuxBackend, candidate_backends, find_in_path, run_bounded_read,
-        run_bounded_write, select_backend,
+    use super::unix_tools::{DisplayEnv, LinuxBackend, candidate_backends, find_in_path, select_backend};
+    #[cfg(unix)]
+    use super::unix_tools::{run_bounded_read, run_bounded_write};
+    #[cfg(unix)]
+    use std::{
+        ffi::OsStr,
+        time::{Duration, Instant},
     };
-    use std::ffi::OsStr;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn utf16_round_trip_handles_ascii_unicode_multiline_and_surrogate_pairs() {
