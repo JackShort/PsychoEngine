@@ -176,7 +176,7 @@ What a solution needs, read from the code and not tried:
 
 - **One large island is solved on one thread.** A pile of 2,048 spheres takes 8.6 ms a tick on 16 threads and 12.5 ms on one, on a Windows laptop at 2.3 GHz. About 4 ms of that, and 7 ms once the pile is complete, is the solver, which must keep the order of its constraints. The order leaves room, though: constraints that share no moving body can swap places without changing a bit. For 2,882 constraints and all 8 iterations, the longest chain that depends on itself is only 124 steps, so about 190 constraints could run at once. Two ways use that. Threads need about 500 meeting points a tick, and one that the system interrupts holds up the rest. Packing independent constraints side by side in vector registers has no such risk, also helps one thread, and would work across the small islands of box stacks. Compiling the present loop for wider registers brought nothing. *Medium.*
 - **What is left of a resting world.** 4,096 sleeping boxes take about 5 ms a tick on 16 threads. Roughly 1 ms each goes to bounds and pairs, contact events, and recording contacts, and half a millisecond each to comparing poses and publishing. A tick could skip islands that sleep and that nothing touches. *Medium.*
-- **Time the new solver on the Mac.** All times since 23 December are from Windows. The thread pool changed as well, and animation, landscapes, behavior and NPC senses use it too. Run `physics_bench` with `PHYSICS_THREADS=1,8,16 PHYSICS_RUNS=4` before and after. *Check only.*
+- **Time the new solver on the Mac.** *Owner: Claude (Mac), in progress.* All times since 23 December are from Windows. The thread pool changed as well, and animation, landscapes, behavior and NPC senses use it too. Run `physics_bench` with `PHYSICS_THREADS=1,8,16 PHYSICS_RUNS=4` before and after. *Check only.*
 
 ## Startup and long frames
 
@@ -191,11 +191,11 @@ What a solution needs, read from the code and not tried:
 
 ## Shipping a desktop game
 
-- **Native faults on macOS and Linux** leave no report of the engine's own. A panic and an error that ends the game do. macOS keeps a crash log for every program in the Console app, Linux depends on the distribution. A signal handler could write the same text as `crates/desktop/src/crash/fault.rs`. *Investigation.*
+- **Native faults on macOS and Linux** *Owner: Claude (Mac), in progress.* leave no report of the engine's own. A panic and an error that ends the game do. macOS keeps a crash log for every program in the Console app, Linux depends on the distribution. A signal handler could write the same text as `crates/desktop/src/crash/fault.rs`. *Investigation.*
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
-- **Crash reports on macOS and Linux.** Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::` on a Mac, then an exported game with `--crash-test panic`.
-- **Version and copyright of a macOS bundle.** They are written to `Info.plist` since `game.release`, and only its text is tested. *Check only:* Get Info on a bundle exported with both.
+- **Crash reports on macOS and Linux.** *Owner: Claude (Mac), in progress.* Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::` on a Mac, then an exported game with `--crash-test panic`.
+- **Version and copyright of a macOS bundle.** *Owner: Claude (Mac), in progress.* They are written to `Info.plist` since `game.release`, and only its text is tested. *Check only:* Get Info on a bundle exported with both.
 
 ## Not checked yet
 
