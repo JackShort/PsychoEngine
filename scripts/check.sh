@@ -69,10 +69,8 @@ run_headless() {
   rm -rf "$sdk_dir"
   trap - EXIT INT TERM
 
-  if [ -d "$ROOT/target/demo" ]; then
-    echo "==> [headless] Native <-> Wasm parity check"
-    ./scripts/with-env node tests/e2e/parity.mjs target/demo
-  fi
+  echo "==> [headless] Native <-> Wasm parity check"
+  ./scripts/with-env node tests/e2e/parity.mjs
 }
 
 run_gpu() {

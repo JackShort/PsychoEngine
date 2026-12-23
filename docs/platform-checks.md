@@ -56,7 +56,6 @@ The card changes its clock with the load, so GPU times differ between launches m
 * `motion_roster.py`, `motion-sweep.mjs`, `browser.mjs`, the banner stage of `clustered_geometry.py`, the crowd plugin's banner check and the cloth plugin's ensemble check play games whose assets are private, such as Four Banners.
 * `distribution.py` needs published release archives, and `grade-film.py` needs FFmpeg.
 * The `tear/` workspace needs its Git dependency, two crates and npm packages that are not in the main lock files.
-* `parity.mjs` reads a file that nothing in the repository writes any more.
 * One GPU and one display were present. So the choice of the discrete GPU on a hybrid laptop, and moving between displays of different scales, were not tried. Nor were real sleep and resume, unplugged sound devices, HDR output, a physical controller, and AMD and Intel GPUs.
 
 **Changed since.** On 2026-12-22 the player became a windowed program on Windows, for MSVC and cross-built players alike: it opens no console, writes to the terminal that started it, and shows a failure to start in a message box. The export now writes the game's icon and name into the `.exe`. All of this has now run on Windows, as the next part says.
