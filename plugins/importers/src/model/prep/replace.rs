@@ -218,6 +218,31 @@ fn apply_surface(root: &DiskPath, target: &mut Package, donor: &Asset, mode: &st
 }
 
 type Planned = Option<(Asset, Option<Vec<u8>>)>;
+
+/// Pin the new record when asked, or report the pin it loses. The bytes of a
+/// complete donor are already in the blob store.
+fn pin(
+    root: &DiskPath,
+    old: &Asset,
+    preview: &mut Project,
+    a: &Value,
+    record: &mut Asset,
+    bytes: Option<&[u8]>,
+) -> Result<Option<Value>> {
+    let rebind = a.flag("rebind");
+    let stored;
+    let bytes = match bytes {
+        None if rebind => {
+            stored = assets::bytes(root, record)?;
+            &stored
+        }
+        _ => bytes.unwrap_or_default(),
+    };
+    let key = a.text("id")?;
+    let row = pose_binding::replaced(preview, key, Some(old), bytes, rebind)?;
+    *record = preview.assets[key].clone();
+    Ok(row)
+}
 fn proposal(root: &DiskPath, p: &Project, a: &Value, review: &mut Review) -> Result<Planned> {
     let key = id(a.text("id")?)?;
     let replacement = id(a.text("replacement")?)?;
@@ -416,7 +441,8 @@ fn plan(root: &DiskPath, p: &Project, a: &Value) -> Result<(Value, Planned, arch
     let mut candidate = proposal(root, p, a, &mut review)?;
     let key = a.text("id")?;
     let current = &p.assets[key];
-    if let Some((record, _)) = &mut candidate {
+    let mut binding = None;
+    if let Some((record, bytes)) = &mut candidate {
         if current.settings.get("character").is_some() && record.settings.get("character").is_none()
         {
             review.warnings.push(json!({"id":key,"code":"character_recipe_removed",
@@ -426,6 +452,13 @@ fn plan(root: &DiskPath, p: &Project, a: &Value) -> Result<(Value, Planned, arch
         if let Err(e) = archive.stage(root, p, &mut preview, a, record) {
             review.issue(key, "invalid_source_chain", &e.to_string());
         } else {
+            match pin(root, current, &mut preview, a, record, bytes.as_deref()) {
+                Ok(row) => binding = row,
+                Err(e) => review.issue(key, "pose_binding", &e.to_string()),
+            }
+            if let Err(e) = world::physics::check_hit_regions(&preview) {
+                review.issue(key, "hit_regions", &e);
+            }
             review.fits(p, &preview, a.flag("keepCollider"));
             if let Err(e) = assets::validate(&preview) {
                 review.issue(key, "asset_budget", &e.to_string());
@@ -449,6 +482,9 @@ fn plan(root: &DiskPath, p: &Project, a: &Value) -> Result<(Value, Planned, arch
         report["distribute"] = json!(record.distribute);
         report["license"] = json!(record.license);
         report["bytes"] = json!(record.bytes);
+    }
+    if let Some(row) = binding {
+        report["binding"] = row;
     }
     report["preservedSources"] = json!(archive.mapping);
     report["staleInactiveInputs"] = json!(archive.inactive);

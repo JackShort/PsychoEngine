@@ -24,6 +24,11 @@ pub fn schema(name: &str, root: &mut Value) {
             "Keep the running collider after reviewing a fit warning. Cannot replace actual collision geometry."
         );
     }
+    if p.get("rebind").is_some() {
+        p["rebind"]["description"] = json!(
+            "Pin the rig of the new model in the same revision, as plugin.animation.bind does. Without it, details.binding.dropped reports a pin that is lost."
+        );
+    }
     if p.get("mode").is_some() {
         p["mode"]["enum"] = json!(["all", "mesh", "materials", "textures", "animations"]);
         p["mode"]["default"] = json!("all");

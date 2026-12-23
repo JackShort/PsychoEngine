@@ -101,7 +101,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         s["audio"]=report;
         ("wav",wav)
     };
-    surfaces::stage(root,p,key,&meta,format,&content,&s,a.flag("dryRun"))
+    surfaces::stage(root,p,key,&meta,format,&content,&s,a)
 }
 
 const W:usize=2048;

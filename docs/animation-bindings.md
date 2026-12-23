@@ -37,6 +37,8 @@ This stores the new model and its pin in one revision, so hit regions, ragdolls 
 
 Without `rebind`, an import removes the pin. It fails if a hit region needs the pin. Otherwise it succeeds and `details.binding.dropped` is `true`.
 
+`fab.import` and `models.replace` put another model under a pinned ID too. They take the same `rebind:true` and report the same `details.binding`. A complete donor (`mode:"all"`) that is pinned itself brings its own pin along. `models.compatibility` accepts `rebind` and previews the result, including a bone that a hit region would miss. `models.prepare` and `models.assemble` only create new IDs, so they never remove a pin. To put their result under a pinned ID, pass it to `models.replace` as the donor with `rebind:true`.
+
 Use `cursor` to retrieve further rows before choosing among duplicate names. The cooker provides `poseKey` in its nodes and joints tables. This is a zero-based rig node index. A skin's palette index, a vertex index and a display label have different meanings. Identify sockets by the `socket.` prefix on a fixed child. Use `models.character` for attachment definitions.
 
 The `plugin.animation.inspect` result includes rows for every matching placement. The `binding` summary is present when querying by asset. Filters include `level`, `entity`, `part` and `asset`. The result also tells whether the project currently has an active reader.

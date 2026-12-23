@@ -1124,7 +1124,7 @@ pub fn bake(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
         "surface",
         &content,
         &asset_settings,
-        a.flag("dryRun"),
+        a,
     )?;
 
     Ok(json!({

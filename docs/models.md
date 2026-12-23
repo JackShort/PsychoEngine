@@ -485,6 +485,8 @@ return {before:ctx.revision,after:edit.revision,details:edit.details}
 
 A donor may itself depend on the model being replaced. The host snapshots the required original records under content-checked IDs before redirecting the new model's source pins. This keeps attribution, distribution grants and the live model ID intact. Inspect `preservedSources` for that mapping. These records consume project asset slots and storage budget. An archived source is immutable while referenced. Remove it only once no pins depend on it.
 
+If the model is pinned for hit regions, ragdolls or bone queries, add `rebind:true` to both calls. Without it the replacement drops the pin and says so in `binding`, or is refused if a hit region needs the pin. See [Bind the model](animation-bindings.md#bind-the-model).
+
 The donor stays unchanged. `staleInactiveInputs` identifies idle models to reprepare before using again. A stale active dependency, cycle, grant mismatch, missing upstream source or conflicting archive record blocks the replacement. Check the compatibility response before committing a replacement.
 
 For a native simulation, apply the compatible revision with `run.reload` and the current `expectedTick`. To reverse a project edit use `revision.revert` with the published revision as both `base` and `revision` when it is still the branch head. Reload that inverse revision if needed.

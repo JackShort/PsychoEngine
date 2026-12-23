@@ -67,6 +67,96 @@ fn partial_replacement_preserves_grants_and_is_idempotent() {
     }
 }
 
+/// Two models with a skeleton, of which `live` is pinned.
+fn rigged() -> (Workspace, Project) {
+    let root = Workspace::new();
+    let mut p = engine::project::template("blank").unwrap();
+    for (name, color) in [("live", "#661122"), ("other", "#12aacc")] {
+        let shape = json!({"kind":"capsule","size":[0.45,2,0.45],"color":color});
+        prepare(&root.0, &mut p, &args(name, shape, json!({"rig":{"type":"chain","segments":4}}))).unwrap();
+    }
+    pin(&root, &mut p, "live");
+    (root, p)
+}
+fn pin(root: &Workspace, p: &mut Project, key: &str) {
+    pose_binding::bind(&root.0, p, &json!({"asset":key})).unwrap();
+}
+fn pinned(p: &Project, key: &str) -> bool {
+    pose_binding::inspect(p, "rev", &json!({"asset":key})).unwrap()["binding"]["bound"] == true
+}
+
+#[test]
+fn replacing_a_pinned_model_pins_the_result_or_reports_the_lost_pin() {
+    let (root, initial) = rigged();
+    for mode in ["all", "materials", "textures", "mesh", "animations"] {
+        let mut a = json!({"id":"live","replacement":"other","mode":mode});
+        let mut p = initial.clone();
+        let report = apply(&root, &mut p, &a);
+        assert_eq!(report["binding"]["dropped"], true, "{mode}: {report}");
+        assert!(!pinned(&p, "live"));
+
+        a["rebind"] = json!(true);
+        let mut p = initial.clone();
+        let report = apply(&root, &mut p, &a);
+        assert_eq!(report["binding"]["stale"], false, "{mode}: {report}");
+        assert_eq!(report["binding"]["lostNodes"], json!([]));
+        assert_eq!(report["binding"]["sourceDigest"], report["nextDigest"]);
+        assert!(pinned(&p, "live") && !pinned(&p, "other"));
+        let once = p.clone();
+        apply(&root, &mut p, &a);
+        assert_eq!(p, once);
+    }
+    // A complete donor hands its own pin on.
+    let mut p = initial.clone();
+    pin(&root, &mut p, "other");
+    let a = json!({"id":"live","replacement":"other"});
+    let report = apply(&root, &mut p, &a);
+    assert_eq!(report["binding"]["bound"], true, "{report}");
+    assert!(pinned(&p, "live"));
+    // Nothing to report where no pin was involved.
+    let (root, mut p) = fixture();
+    assert!(apply(&root, &mut p, &a).get("binding").is_none());
+}
+
+#[test]
+fn a_fab_import_onto_a_pinned_model_pins_the_result_or_reports_the_lost_pin() {
+    let (root, initial) = rigged();
+    use crate::model::pipeline::tests::{animated_panel, glb};
+    let raw = glb(animated_panel(false));
+    let hash = world::digest(&raw);
+    let file = engine::provenance::source(&root.0, &hash).unwrap();
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &raw).unwrap();
+    let meta = json!({"digest":hash,"provider":"Fab","free":true,"bytes":raw.len(),"file":"panel.glb",
+        "uid":"test","license":"CC0","seller":"Test"});
+    fs::write(file.with_file_name("source.json"), meta.to_string()).unwrap();
+    let mut a = json!({"id":"live","digest":hash,"kind":"model"});
+    let mut p = initial.clone();
+    let result = engine::surfaces::import(&root.0, &mut p, &a).unwrap();
+    assert_eq!(result["binding"]["dropped"], true, "{result}");
+    assert!(!pinned(&p, "live"));
+    a["rebind"] = json!(true);
+    let mut p = initial.clone();
+    let result = engine::surfaces::import(&root.0, &mut p, &a).unwrap();
+    assert_eq!(result["binding"]["stale"], false, "{result}");
+    assert!(result["binding"]["lostNodes"].as_array().is_some_and(|names| !names.is_empty()));
+    assert!(result["asset"]["settings"].get("poseBinding").is_none());
+    assert!(pinned(&p, "live"));
+}
+
+#[test]
+fn prepare_and_assemble_never_overwrite_a_pinned_model() {
+    let (root, mut p) = rigged();
+    let before = p.clone();
+    let again = args("live", json!({"kind":"box"}), json!({}));
+    let refused = prepare(&root.0, &mut p, &again).unwrap_err().to_string();
+    assert!(refused.contains("models.replace"), "{refused}");
+    let again = json!({"id":"live","source":"other"});
+    let refused = character::assemble(&root.0, &mut p, &again).unwrap_err().to_string();
+    assert!(refused.contains("models.replace"), "{refused}");
+    assert_eq!(p, before);
+}
+
 #[test]
 fn derivative_adoption_freezes_only_shared_branches_and_retains_donor_records() {
     let (root, mut p) = fixture();

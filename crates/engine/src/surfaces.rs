@@ -336,7 +336,7 @@ pub fn local_source(root:&Path,hash:&str)->Result<(Value,Vec<u8>)>{
     let data=fs::read(fab::source(root,hash)?)?;
     ensure!(world::digest(&data)==hash&&meta["bytes"]==data.len()as u64,"source integrity failure");Ok((meta,data))
 }
-pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,content:&[u8],settings:&Value,preview:bool)->Result<Value>{
+pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,content:&[u8],settings:&Value,a:&Value)->Result<Value>{
     let key=id(key)?;
     let hash=world::digest(content);let mut settings=settings.clone();
     settings["provenance"]=source.clone();
@@ -345,10 +345,14 @@ pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,conten
     };
     let record=Asset{digest:hash.clone(),format:format.into(),source:assets::source_name(&hash,format),license:license.into(),
         author:source.text("seller")?.into(),distribute:true,bytes:content.len(),settings};
-    p.assets.insert(key.to_string(),record.clone());
+    let old=p.assets.insert(key.to_string(),record.clone());
+    // The pin stays out of the reply: it carries the whole rig and its keys.
+    let pin=crate::pose_binding::replaced(p,key,old.as_ref(),content,a.flag("rebind"))?;
     assets::validate(p)?;
-    if !preview{assets::persist(root,&hash,content)?;}
-    Ok(json!({"id":key,"asset":record,"source":source["uid"],"modifications":"Resampled, packed and optimized for real-time rendering"}))
+    if !a.flag("dryRun"){assets::persist(root,&hash,content)?;}
+    let mut out=json!({"id":key,"asset":record,"source":source["uid"],"modifications":"Resampled, packed and optimized for real-time rendering"});
+    if let Some(pin)=pin{out["binding"]=pin}
+    Ok(out)
 }
 pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     if a.opt("kind")==Some("model"){return crate::importers::from_fab(root,p,a)}
@@ -376,7 +380,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
                         "bytes":pages.iter().map(|p|p.bytes.len()).sum::<usize>(),"tile":material::tiled::TILE,"border":material::tiled::BORDER});
                 }
             }
-            stage(root,p,key,&meta,"surface",&content,&report,a.flag("dryRun"))
+            stage(root,p,key,&meta,"surface",&content,&report,a)
         }
         "mesh"=>{
             let bytes=if raw.starts_with(b"PK"){
@@ -384,7 +388,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
                 files.into_iter().find(|(path,_)|path.to_lowercase().ends_with(".glb")).context("a static embedded GLB file is required")?.1
             }else{raw};
             crate::importers::parse_static_gltf(&bytes,&settings)?;
-            stage(root,p,key,&meta,"glb",&bytes,&settings,a.flag("dryRun"))
+            stage(root,p,key,&meta,"glb",&bytes,&settings,a)
         }
         _=>bail!("expected model, surface, prototype or mesh")
     }

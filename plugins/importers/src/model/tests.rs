@@ -76,7 +76,7 @@ impl Document {
         slot
     }
 }
-fn animated_panel(textured: bool) -> (Value, Vec<u8>) {
+pub(super) fn animated_panel(textured: bool) -> (Value, Vec<u8>) {
     let mut f = Document::default();
     let pos = f.add(
         "VEC3",
@@ -135,7 +135,7 @@ fn animated_panel(textured: bool) -> (Value, Vec<u8>) {
     document["accessors"] = json!(f.accessors);
     (document, f.data)
 }
-fn glb((doc, mut bytes): (Value, Vec<u8>)) -> Vec<u8> {
+pub(super) fn glb((doc, mut bytes): (Value, Vec<u8>)) -> Vec<u8> {
     let mut json = serde_json::to_vec(&doc).unwrap();
     while json.len() % 4 != 0 {
         json.push(b' ');

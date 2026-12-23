@@ -18,7 +18,7 @@ pub mod audit;
 pub mod plugin;
 pub mod levels;
 pub mod animation;
-mod pose_binding;
+pub mod pose_binding;
 pub mod audio;
 pub mod registry;
 pub mod toolset;

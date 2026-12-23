@@ -202,7 +202,7 @@ pub fn import(root:&Path,p:&mut world::Project,a:&Value)->Result<Value>{
     let (page,data)=g.encode(0,"model",0);
     settings["page"]=json!(page);
     settings["importer"]=json!(1);
-    let mut result=surfaces::stage(root,p,a.text("id")?,&meta,"prototype",&data,&settings,a.flag("dryRun"))?;
+    let mut result=surfaces::stage(root,p,a.text("id")?,&meta,"prototype",&data,&settings,a)?;
     result["triangles"]=json!(meshes.iter().map(|m|m.indices.len()/3).collect::<Vec<_>>());
     Ok(result)
 }

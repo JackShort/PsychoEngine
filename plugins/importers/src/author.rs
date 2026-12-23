@@ -137,9 +137,9 @@ pub fn command_defs() -> Vec<CommandDef> {
             domain: "fab",
             grant: "stage",
             effect: "edit",
-            signature: "base id digest kind? slot?:integer settings?:object",
+            signature: "base id digest kind? slot?:integer settings?:object rebind?:boolean",
             result: "revision details:object",
-            summary: "Cook a local Fab source as a PBR model with animations, a surface, prototype, HDR sky, audio cue, UI font, image or static mesh. Preserve listing and license on the revision. Omit slot for a visual-only surface or to retain an existing binding. Pass slot explicitly to assign a global role. A surface can select an embedded GLB texture set via settings.material (zero-based), settings.file in a ZIP and settings.textureEdge (512, 1024 or 2048). A sky from a 4096 by 2048 or larger panorama accepts settings.backgroundWidth 4096 for optional Standard and offline background detail. Lighting keeps the base levels. For kind=audio, settings.stream=true lifts the 90-second whole-sound trim cap and accepts settings.codec ('adpcm' or lossless 'flac'); >2ch audio folds deterministically to stereo or mono.",
+            summary: "Cook a local Fab source as a PBR model with animations, a surface, prototype, HDR sky, audio cue, UI font, image or static mesh. Preserve listing and license on the revision. Omit slot for a visual-only surface or to retain an existing binding. Pass slot explicitly to assign a global role. A surface can select an embedded GLB texture set via settings.material (zero-based), settings.file in a ZIP and settings.textureEdge (512, 1024 or 2048). A sky from a 4096 by 2048 or larger panorama accepts settings.backgroundWidth 4096 for optional Standard and offline background detail. Lighting keeps the base levels. For kind=audio, settings.stream=true lifts the 90-second whole-sound trim cap and accepts settings.codec ('adpcm' or lossless 'flac'); >2ch audio folds deterministically to stereo or mono. rebind=true pins the new rig of a model in the same revision, as plugin.animation.bind does.",
             handler: Arc::new(|ctx, args| {
                 let root = ctx.root()?;
                 ctx.edit("fab.import", args, |p| {
@@ -190,7 +190,7 @@ pub fn command_defs() -> Vec<CommandDef> {
             domain: "models",
             grant: "read",
             effect: "read",
-            signature: "revision? id replacement mode? keepCollider?:boolean",
+            signature: "revision? id replacement mode? keepCollider?:boolean rebind?:boolean",
             result: "revision compatible:boolean issues:array models:array",
             summary: "Check a stable model or surface ID against a donor. Modes are all, mesh, materials, textures and animations. Check rigs, timing and collider fit before a change.",
             handler: Arc::new(|ctx, args| {
@@ -204,9 +204,9 @@ pub fn command_defs() -> Vec<CommandDef> {
             domain: "models",
             grant: "stage",
             effect: "edit",
-            signature: "base id replacement mode? keepCollider?:boolean",
+            signature: "base id replacement mode? keepCollider?:boolean rebind?:boolean",
             result: "revision details:object",
-            summary: "Adopt compatible render data under the current ID and keep the donor. Mesh and material subsets map by piece index. Roll back with revision.revert.",
+            summary: "Adopt compatible render data under the current ID and keep the donor. Mesh and material subsets map by piece index. rebind=true pins the rig of the result, as plugin.animation.bind does. Roll back with revision.revert.",
             handler: Arc::new(|ctx, args| {
                 let root = ctx.root()?;
                 ctx.edit("models.replace", args, |p| prep::replace(root, p, args))

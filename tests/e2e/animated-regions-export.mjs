@@ -177,7 +177,18 @@ test('reimported clip keeps its hit regions',async t=>{
     game=(await player(call,project,revision)).game
     game.advance(30)
     assert.equal(game.digest(),now.digest)
-    const undone=edit('revision.revert',{base:revision,revision})
+    // The same clip as a donor. A replacement keeps the pin on the same terms.
+    const spares=tube(revision,'assets/arm.glb',{id:'old'}).revision
+    const swap={id:'tube',replacement:'old'}
+    const check=args=>call('models.compatibility',{revision:spares,...swap,...args})
+    assert.match(JSON.stringify(check().issues),/hitRegions\.arm.*rebind: true/)
+    assert.throws(()=>edit('models.replace',{base:spares,...swap}),/incompatible_replacement/)
+    assert.equal(check({rebind:true}).compatible,true)
+    const replaced=edit('models.replace',{base:spares,...swap,rebind:true})
+    assert.deepEqual([replaced.details.binding.stale,replaced.details.binding.lostNodes],[false,[]])
+    assert.deepEqual(play(replaced.revision).pose,old.pose)
+    const away=edit('revision.revert',{base:replaced.revision,revision:replaced.revision})
+    const undone=edit('revision.revert',{base:away.revision,revision})
     assert.equal(play(undone.revision).digest,old.digest)
 
     // Without a hit region nothing refuses a lost pin, so the import says so.

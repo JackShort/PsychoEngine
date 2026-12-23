@@ -162,7 +162,7 @@ pub fn from_fab(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
         "model",
         &content,
         &settings,
-        a.flag("dryRun"),
+        a,
     )?;
     result["report"] = report;
     result["modifications"] = json!(

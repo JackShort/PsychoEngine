@@ -4,6 +4,7 @@ use super::*;
 use engine::{
     assets,
     error::{fault, id, page},
+    pose_binding,
 };
 use art::material;
 use std::path::Path as DiskPath;

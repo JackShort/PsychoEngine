@@ -145,7 +145,6 @@ What a solution needs, read from the code and not tried:
   - **Measure.** `measure_flocks_beside_stopped_followers` in `navigation/walk/tests/travel.rs` prints these scenes. Eight layouts are too few to judge a door scene, so use 64.
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
-- **Other ways to replace a model drop its rig pin.** *Owner: Claude (gaps-work), in progress.* `asset.import` takes `rebind: true` and says when it drops a pin. `models.prepare`, `models.assemble`, `models.replace` and `fab.import` onto a pinned asset have neither. Read from the code, not tried. *Small, optional.*
 
 ## Sound
 

@@ -1243,6 +1243,14 @@ fn unit(a: [f32; 4]) -> [f32; 4] {
 fn bounded(a: [f32; 3], limit: f32) -> bool {
     a.iter().all(|v| v.abs() <= limit)
 }
+/// Check that every hit region finds its bone in the rig pinned to the model
+/// of its actor. A run refuses to start without it.
+pub fn check_hit_regions(p: &crate::Project) -> Result<()> {
+    if p.game.play.as_ref().is_some_and(|play| !play.physics.hit_regions.is_empty()) {
+        animated::Catalog::prepare(p)?;
+    }
+    Ok(())
+}
 pub fn valid_surface(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_SURFACE_LEN

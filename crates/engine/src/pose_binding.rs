@@ -50,9 +50,49 @@ pub fn bind(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
     pin(name, model, &data)
 }
 
+/// Settle the pin of the asset `name`, which has just taken the place of `old`.
+/// `rebind` pins the new model, and without it a lost pin is reported. Returns
+/// the `binding` of the reply, or nothing if neither asset was pinned.
+pub fn replaced(
+    p: &mut Project,
+    name: &str,
+    old: Option<&Asset>,
+    bytes: &[u8],
+    rebind: bool,
+) -> Result<Option<Value>> {
+    let model = p.assets.get(name).context("unknown model asset")?;
+    let rigged = matches!(model.format.as_str(), "model" | "glb" | "gltf");
+    let old = old.and_then(|a| a.settings.get(FIELD));
+    let mut row = if rebind {
+        ensure!(
+            rigged,
+            "rebind pins the rig of a model. Leave it out for a {} asset",
+            model.format
+        );
+        bind_import(p, name, bytes)?
+    } else if model.settings.get(FIELD).is_some() {
+        // A donor brings its own pin along.
+        summarize(name, model)?
+    } else if old.is_some() {
+        let advice = if rigged {
+            ". Repeat the command with rebind:true to keep hit regions, ragdolls and bone queries on the rig"
+        } else {
+            ""
+        };
+        return Ok(Some(json!({"asset":name,"bound":false,"dropped":true,
+            "message":format!("The previous asset was pinned by plugin.animation.bind and this one is not{advice}")})));
+    } else {
+        return Ok(None);
+    };
+    if let Some(old) = old {
+        row["lostNodes"] = json!(lost_nodes(old, &p.assets[name].settings[FIELD])?);
+    }
+    Ok(Some(row))
+}
+
 /// Pin a model that is being imported, from the bytes in memory: they reach
 /// the blob store after the project validates, and never on a dry run.
-pub fn bind_import(p: &mut Project, name: &str, bytes: &[u8]) -> Result<Value> {
+fn bind_import(p: &mut Project, name: &str, bytes: &[u8]) -> Result<Value> {
     let model = p.assets.get_mut(name).context("unknown model asset")?;
     let data = decode(model, bytes)?;
     pin(name, model, &data)
@@ -60,7 +100,7 @@ pub fn bind_import(p: &mut Project, name: &str, bytes: &[u8]) -> Result<Value> {
 
 /// Rig nodes that `old` pinned and `new` no longer has. Scripts name bones and
 /// sockets at run time, so nothing else notices when one disappears.
-pub fn lost_nodes(old: &Value, new: &Value) -> Result<Vec<String>> {
+fn lost_nodes(old: &Value, new: &Value) -> Result<Vec<String>> {
     let kept = asset::node_names(new).map_err(anyhow::Error::msg)?;
     // An old pin that no longer decodes must not block its replacement.
     let mut lost = asset::node_names(old).unwrap_or_default();

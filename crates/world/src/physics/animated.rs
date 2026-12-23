@@ -447,7 +447,7 @@ impl Catalog {
                 for region in &link.regions {
                     if region.bone != "root" {
                         return Err(fail(format!(
-                            "bone {:?} requires a pose binding (run plugin.animation.bind on the actor's model, or import it again with rebind: true) or use bone \"root\"",
+                            "bone {:?} requires a pose binding (run plugin.animation.bind on the actor's model, or import or replace it with rebind: true) or use bone \"root\"",
                             region.bone
                         )));
                     }
