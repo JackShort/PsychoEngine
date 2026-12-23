@@ -241,6 +241,16 @@ What a solution needs, read from the code and not tried:
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
 
+### Plugins and holes in a landscape
+
+*Small. Read in the code, not yet seen in a game.* These still take the height of the ground that is missing in a hole of [terrain.landscape](terrain.md). `Terrain::ground` gives no height there.
+
+- **Cloth.** `GroundSample::sample` in `plugins/cloth/src/contact.rs` holds a panel up over the hole.
+- **Particles.** `terrain` in `plugins/vfx/src/sim.rs` lets them land on it.
+- **Fluids.** `terrain_height` in `plugins/fluids/src/solve.rs`, and the bed in `sim.rs` and `detail.rs` there.
+- **Crowds.** `is_safe` in `plugins/crowds/src/steer.rs` asks for walkable ground at that height, which can stop a walker in a room below.
+- **The wave ocean.** `plugins/ocean/src/shelf.rs` and the bed in `render.rs` treat a hole as land. Drawing and simulation agree, so change both together. Lakes, rivers and the plain sea are right.
+
 ## Sound
 
 ### ER-105 · Offline mix budget across a long battle
