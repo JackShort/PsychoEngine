@@ -374,6 +374,12 @@ pub mod services {
 
     pub trait NavProvider: Send + Sync {
         fn is_walkable(&self, point: Vec3) -> bool;
+        /// Height of the clear floor that a walker standing at `from` finds at the x and z of
+        /// `to`, `None` if there is none. `to.y` is the height to expect without a map of the
+        /// floors, usually the ground's.
+        fn floor(&self, _from: Vec3, to: Vec3) -> Option<f32> {
+            self.is_walkable(to).then_some(to.y)
+        }
     }
 }
 

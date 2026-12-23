@@ -704,6 +704,10 @@ impl NavProvider for HalfPlaneNavState {
         // Wall off z > 1.0!
         point.z <= 1.0 && self.floor.is_none_or(|y| (point.y - y).abs() < 0.5)
     }
+    fn floor(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let y = self.floor.filter(|y| (from.y - y).abs() < 0.5).unwrap_or(to.y);
+        self.is_walkable(Vec3::new(to.x, y, to.z)).then_some(y)
+    }
 }
 impl SimPlugin for HalfPlaneNav {
     fn id(&self) -> PluginId {
@@ -880,6 +884,27 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
     }
     let at = state.members[1].pos;
     assert!(at[0] < 1.0, "stuck in the room at {at:?}");
+
+    // On a deck 3 m above the ground, and over deep water, the deck is the floor.
+    p.game.terrain.as_mut().unwrap().landscape = None;
+    p.scene.entities.retain(|e| e.id != "walker");
+    add_walker(&mut p, "walker", [4.0, 3.3, 0.0], json!({"id": 1, "group": 1}), false, false);
+    let stage = Stage::from_project(&p);
+    let mut physics = build_physics(&p);
+    let mut poses = build_poses(&p);
+    let mut state = init_state(&p, 73);
+    other.insert("test-nav", Box::new(HalfPlaneNavState { floor: Some(3.0) }));
+    for (method, args) in [
+        ("configure", json!({"group": 1, "limits": [2.0, 8.0, 6.0, 0.08]})),
+        ("move", json!({"group": 1, "destination": [0.0, 3.3, 0.0]})),
+    ] {
+        run_cmd(&mut state, 1, &stage, &mut physics, &mut poses, method, args);
+    }
+    for tick in 1..=20 {
+        step_full(&mut state, tick, &stage, &mut physics, &mut poses, &other, &reg);
+    }
+    assert_eq!(state.members[1].conflicts, 0);
+    assert!(state.members[1].pos[0] < 3.7, "stuck on the deck at {:?}", state.members[1].pos);
 }
 
 // ============================================================================

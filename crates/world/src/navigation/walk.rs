@@ -439,6 +439,9 @@ pub struct Preview {
     pub to: Option<Point>,
     pub budget: Option<usize>,
     pub ceiling: Option<f32>,
+    /// Give every clear point. A picture leaves them all out when there are too many.
+    #[serde(skip)]
+    pub every_point: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

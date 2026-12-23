@@ -213,6 +213,7 @@ impl WalkabilityGrid {
             to: None,
             budget: None,
             ceiling: None,
+            every_point: true,
         };
         let mut clear_points: Vec<[f32; 3]> = Vec::new();
         let report = mesh.overlay(terrain, physics, &preview, |mark, at, _| {
@@ -324,21 +325,52 @@ impl WalkabilityGrid {
         if !self.has_heights {
             return true;
         }
-        let Some(&start) = self.height_offsets.get(idx) else {
-            return false;
-        };
-        let Some(&end) = self.height_offsets.get(idx + 1) else {
-            return false;
-        };
-        let start = start as usize;
-        let end = end as usize;
-        if end > self.heights_mm.len() || start > end {
-            return false;
+        self.column(point.x, point.z)
+            .any(|mm| (point.y - mm as f32 * 0.001).abs() <= height_tolerance)
+    }
+
+    /// Height of the floor at `to` for a walker who stands at `from`. Goes along the floors
+    /// between the two points, so stairs lead up and a floor above or below is another place.
+    /// `None` when no floor on the way is as high as the walker, who is in the air then.
+    fn follow(&self, from: Vec3, to: Vec3, height_tolerance: f32) -> Option<f32> {
+        if !self.has_heights || !from.is_finite() || !to.is_finite() {
+            return None;
         }
-        self.heights_mm[start..end].iter().any(|&y_mm| {
-            let floor_y = y_mm as f32 * 0.001;
-            (point.y - floor_y).abs() <= height_tolerance
-        })
+        let way = to - from;
+        let cell = self.spacing[0].min(self.spacing[1]).max(0.05);
+        let steps = (Vec3::new(way.x, 0.0, way.z).length() / cell).ceil().clamp(1.0, 64.0) as u32;
+        let mut floor = None;
+        for i in 0..=steps {
+            let p = from + way * (i as f32 / steps as f32);
+            let y = floor.unwrap_or(from.y);
+            floor = self
+                .column(p.x, p.z)
+                .map(|mm| mm as f32 * 0.001)
+                .filter(|h| (h - y).abs() <= height_tolerance)
+                .min_by(|a, b| (a - y).abs().total_cmp(&(b - y).abs()))
+                .or(floor);
+        }
+        floor
+    }
+
+    /// Clear floor heights in the column at `x`, `z`, in millimetres.
+    fn column(&self, x: f32, z: f32) -> impl Iterator<Item = i32> + '_ {
+        let [min_x, min_z, max_x, max_z] = self.bounds;
+        let inside = x >= min_x && x <= max_x && z >= min_z && z <= max_z && !self.cells.is_empty();
+        let index = inside.then(|| {
+            let col = (((x - min_x) / self.spacing[0]) as usize).min(self.width as usize - 1);
+            let row = (((z - min_z) / self.spacing[1]) as usize).min(self.height as usize - 1);
+            row * self.width as usize + col
+        });
+        index
+            .and_then(|i| {
+                let start = *self.height_offsets.get(i)? as usize;
+                let end = *self.height_offsets.get(i + 1)? as usize;
+                self.heights_mm.get(start..end)
+            })
+            .unwrap_or(&[])
+            .iter()
+            .copied()
     }
 
     /// Count of clear walkable columns in the grid.
@@ -798,6 +830,17 @@ impl NavProvider for NavPluginState {
             return false;
         }
         true
+    }
+
+    fn floor(&self, from: Vec3, to: Vec3) -> Option<f32> {
+        let y = self
+            .grid
+            .as_ref()
+            .and_then(|grid| grid.follow(from, to, self.height_tolerance))
+            // The caller's own height is exact, a sample of the same floor is not.
+            .filter(|y| (y - to.y).abs() > self.height_tolerance)
+            .unwrap_or(to.y);
+        self.is_walkable(Vec3::new(to.x, y, to.z)).then_some(y)
     }
 }
 
@@ -1450,6 +1493,67 @@ mod tests {
         let service = qctx.nav().expect("QueryCtx::nav() resolves NavigationPlugin");
         assert!(service.is_walkable(Vec3::new(0.0, 0.0, 0.0)));
         assert!(!service.is_walkable(Vec3::new(2.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn walkers_keep_to_their_own_floor_on_grids_of_any_size() {
+        let block = |id: &str, at: [f32; 3], half_extents: [f32; 3]| Entity {
+            id: id.into(),
+            name: id.into(),
+            parent: None,
+            tags: Vec::new(),
+            components: Components {
+                transform: Transform { translation: at, ..Default::default() },
+                body: Some(Body {
+                    kind: BodyKind::Static,
+                    shape: Shape::Box { half_extents },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        // Below and above the 10,000 dots that a picture of the grid shows.
+        for half in [8.0, 14.0] {
+            let mut p = blank_project();
+            p.game.play.as_mut().unwrap().navigation = Some(WalkConfig {
+                bounds: [-half, -half, half, half],
+                cell: 0.25,
+                profiles: BTreeMap::from([("walk".into(), Default::default())]),
+                links: Vec::new(),
+                blockers: Vec::new(),
+                expansions_per_tick: 768,
+                avoidance: Default::default(),
+                rebake_per_tick: 32,
+            });
+            // Stairs along +x up to a deck that has a wall below it.
+            p.scene.entities.push(block("deck", [4.0, 2.85, 0.0], [2.0, 0.15, 3.0]));
+            p.scene.entities.push(block("wall", [4.0, 1.35, 0.0], [0.15, 1.35, 3.0]));
+            for i in 0..15u8 {
+                let i = f32::from(i);
+                let top = 0.2 * (i + 1.0);
+                p.scene.entities.push(block(
+                    &format!("step{i}"),
+                    [-2.35 + 0.3 * i, top * 0.5, 0.0],
+                    [0.15, top * 0.5, 1.5],
+                ));
+            }
+            let cfg = Value::Null;
+            let state = NavigationPlugin
+                .init(&InitCtx { project: &p, config: &cfg, seed: 42 })
+                .unwrap();
+            let nav = NavigationPlugin.nav_provider(state.as_ref()).unwrap();
+            let floor = |from: [f32; 3], x: f32| nav.floor(from.into(), Vec3::new(x, 0.0, 0.0));
+            let near = |y: Option<f32>, want: f32| y.is_some_and(|y| (y - want).abs() < 0.25);
+
+            assert!(!nav.is_walkable(Vec3::new(5.0, 1.5, 0.0)), "between two floors, {half}");
+            assert!(near(floor([3.0, 3.0, 0.0], 4.0), 3.0), "over the wall, {half}");
+            assert_eq!(floor([3.0, 0.0, 0.0], 4.0), None, "into the wall, {half}");
+            assert_eq!(floor([5.0, 3.0, 0.0], 6.5), None, "off the deck, {half}");
+            assert_eq!(floor([5.0, 0.0, 0.0], 6.5), Some(0.0), "below the deck, {half}");
+            assert!(near(floor([-3.0, 0.0, 0.0], -1.5), 1.0), "up the stairs, {half}");
+            assert!(near(floor([1.0, 2.4, 0.0], -0.5), 1.6), "down the stairs, {half}");
+            assert_eq!(floor([-5.0, 1.5, 0.0], -4.0), Some(0.0), "in the air, {half}");
+        }
     }
 
     #[test]

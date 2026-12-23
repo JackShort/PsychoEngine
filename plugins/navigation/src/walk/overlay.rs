@@ -3,6 +3,9 @@
 use super::*;
 use live::View;
 
+/// More dots than this are a solid carpet and take long to draw.
+const MOST_DOTS: usize = 10_000;
+
 impl Mesh {
     pub fn overlay(
         &self,
@@ -99,7 +102,7 @@ impl Mesh {
                         line(Mark::Blocked, at, at);
                     } else {
                         free += 1;
-                        if free <= 10000 {
+                        if q.every_point || free <= MOST_DOTS {
                             clear_points.push(at);
                         }
                         state = '1';
@@ -136,7 +139,7 @@ impl Mesh {
             }
         }
         // Tiny dots preserve the sample pattern on smooth, merged floors.
-        if free <= 10000 {
+        if q.every_point || free <= MOST_DOTS {
             for at in clear_points {
                 line(Mark::Clear, at, at);
             }

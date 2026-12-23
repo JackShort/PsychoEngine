@@ -441,10 +441,13 @@ fn service_avoidance(
     let is_safe = |probe_dir: V| -> bool {
         let p = add(m.pos, mul(probe_dir, probe_dist));
         let ground = if below { None } else { terrain.ground(p[0], p[2]) };
-        let ground_y = ground.unwrap_or(foot_y);
+        let mut ground_y = ground.unwrap_or(foot_y);
         if let Some(n) = nav {
-            if !n.is_walkable(Vec3::new(p[0], ground_y, p[2])) {
-                return false;
+            // A deck or stairs above the ground are floors of their own.
+            let from = Vec3::new(m.pos[0], foot_y, m.pos[2]);
+            match n.floor(from, Vec3::new(p[0], ground_y, p[2])) {
+                Some(y) => ground_y = y,
+                None => return false,
             }
         }
         if let Some(w) = water {

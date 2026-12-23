@@ -12,6 +12,8 @@ Group members use world metres. For passive actors set `Member.footprint` to `[r
 
 A route follows the actual supporting surfaces in the navigation graph. Use `navigation.inspect` to select a cell by the foot position and its support, since stacked cells can share an XZ column. Add one to a core cell index when passing it to `flowField`. [Three walkers](tests/bridges.py) use the same path on separate levels. [Their game script](examples/bridges.game.psy) checks the occupied cell, requested cell, resulting support and signed controller displacement during play. The disconnected variant leaves one walker on its own surface. This package does not create stairs, boarding rules or missing connections.
 
+A ground walker also looks at the floor just ahead when the project has `play.navigation` or `pluginConfigs.navigation`. It follows the floor it stands on, so stairs lead up and down, and a deck above the ground, a bridge over water or the room below a deck are places of their own. It turns away from a wall and stops at the edge of a deck. Without `play.navigation` only the terrain is known as a floor.
+
 ### Lighting
 
 Full figures read the two directional cascades and up to eight local candidates per fragment. Distant figures sample the cascades and first two local candidates per vertex. All receive shadows from scene geometry. This draw pass does not cast into the shadow maps. Local attenuation includes visibility. A proxy query that exhausts its visit budget can overestimate visibility. Only the first eight lights assigned to a tile can reach these passes. The graph reserves 1,200 bytes for lighting metadata once across both draws.
