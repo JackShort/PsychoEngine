@@ -1585,15 +1585,14 @@ impl Mixer {
             self.sync_cursors(&mut e, sound_cursors, t);
         }
         if self.tension != tension {
-            let now = e.frame;
             for &(id, level, rise) in &self.beds {
                 if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
                     let target = (level * (1. + tension * rise)) as f32;
-                    // A film reaches the level of each tick on that tick.
-                    if cut {
+                    // The first tick has no past to swell from.
+                    if self.tension < 0. {
                         v.gain.set(target, sample);
                     } else {
-                        v.gain.line(target, now, sample);
+                        v.gain.approach(target, sample, 0.31);
                     }
                 }
             }

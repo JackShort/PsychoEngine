@@ -82,7 +82,7 @@ Escape or controller Start pauses. Use Controls to rebind keys, set the dead zon
 
 ## Sound
 
-Audio starts on a player gesture. After the first one, `command('audio', {sound: true})` starts it at once while the page is visible. Music presets are `cinematic`, `pulse`, `groove` and `tension`. Music objects accept `bpm`, `transpose` in semitones and `gain`. Ambience accepts one or up to four layers from `rain`, `wind`, `crowd`, `hum`. A layer object accepts `preset`, `gain` and `rise` to vary its level with the script’s `ui.tension` from 0 to 1.
+Audio starts on a player gesture. After the first one, `command('audio', {sound: true})` starts it at once while the page is visible. Music presets are `cinematic`, `pulse`, `groove` and `tension`. Music objects accept `bpm`, `transpose` in semitones and `gain`. Ambience accepts one or up to four layers from `rain`, `wind`, `crowd`, `hum`. A layer object accepts `preset`, `gain` and `rise` to vary its level with the script’s `ui.tension` from 0 to 1. The level swells with a time constant of 0.31 s, so it takes about a second to follow a sudden change. Films, clips and `audio.render` swell the same way.
 
 Use a sound name or `{cue, at, gain, pitch}` in the script’s `sounds` array. Position is in world metres. Gain and pitch are multipliers. The mixer applies distance attenuation, stereo pan, rear filtering and optional room reverb. Define aliases with `audio.cues`. Each definition may set `preset`, `gain`, `pitch`, `range`, `priority`, `caption`, `captionMs`, `duck` and a `bus` from `music`, `ambient`, `effects`, `dialogue`, `ui`. Dialogue ducks music. Captions work when muted.
 

@@ -208,6 +208,30 @@ fn gain_automation_ducking_spatial_cuts_stems_and_pre_roll_match() {
 }
 
 #[test]
+fn a_bed_swells_with_the_tension_as_in_play() {
+    let mut bank = Bank::compile(&json!({"graphs":{
+       "bed":{"duration":0.01,"gain":0.1,"nodes":[constant()],"fade":0}
+    },"music":{"graph":"bed","rise":1}}))
+    .unwrap();
+    let mut level = |listeners: Value| {
+        let mix = render(&mut bank, &request(json!({"samples":48000,"listeners":listeners}))).unwrap();
+        move |i: usize| mix.frames[i].x / 0.1
+    };
+    let calm = level(json!([{}]));
+    let tense = level(json!([{"tension":0.5},{"sample":800,"tension":0.5}]));
+    for i in [0, 700, 900, 47999] {
+        assert_eq!((calm(i), tense(i)), (calm(0), calm(0) * 1.5));
+    }
+    // Nothing changes before the key that brings the new tension.
+    let up = level(json!([{},{"sample":800},{"sample":1600,"tension":1},{"sample":2400,"tension":1,"cut":true}]));
+    assert_eq!(up(1599), calm(0));
+    for i in [1600, 2400, 16480, 47999] {
+        let want = 2. - (-(i as f32 - 1599.) / (0.31 * HZ)).exp();
+        assert!((up(i) / calm(0) - want).abs() < 1e-3, "{i}: {} {want}", up(i) / calm(0));
+    }
+}
+
+#[test]
 fn malformed_graphs_limits_and_unsafe_schedules_are_rejected() {
     for nodes in [
         json!([]),

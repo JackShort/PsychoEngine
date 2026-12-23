@@ -3,6 +3,7 @@ away from it, then put a wall in between. Capture a trip to another level and ba
 film a jump to a cell that no scene names. An ambient bed follows the tension of the game."""
 from argparse import ArgumentParser
 from pathlib import Path
+import math
 import struct
 import sys
 import tempfile
@@ -154,9 +155,10 @@ def wall(client, folder):
 
 
 def tension(client, folder):
-    """The crowd is 2.6 times as loud at full tension. Its texture is the same in both games."""
+    """The crowd swells towards 2.6 times its level as in play, and back, in clips and in a film.
+    A film from the middle starts at the level of its first tick."""
     beds = {}
-    for name, value in ("calm", "0"), ("tense", "f.tick>=10&&f.tick<30?1:0"):
+    for name, value in ("calm", "0"), ("tense", "f.tick>=10&&f.tick<40?1:0"):
         client.session = None
         client("project.create", path=str(folder / name), template="blank", requestKey="create-" + name)
         opened = client("session.open", project=str(folder / name), requestKey="open-" + name)
@@ -168,23 +170,45 @@ def tension(client, folder):
         job = await_build(client, client("build.create", revision=revision, requestKey="build-" + name))
         assert job["state"] == "succeeded", job
         run = client("run.start", revision=revision, requestKey="start-" + name)["run"]
-        client("run.step", run=run, expectedTick=0, ticks=50, requestKey="step-" + name)
+        client("run.step", run=run, expectedTick=0, ticks=70, requestKey="step-" + name)
         recording = client("run.recording", run=run)["recording"]
+        tracks = {}
         for backend in "native", "browser":
             clip = client("render.capture", build=job["build"], recording=recording, camera="$game", profile="compact",
-                          resolution=[160, 90], tick=0, warmup=0, frames=25, fps=30, audio=True, backend=backend,
+                          resolution=[160, 90], tick=0, warmup=0, frames=30, fps=30, audio=True, backend=backend,
                           requestKey=f"{name}-{backend}")
-            with wave.open(clip["audioPath"]) as track:
+            tracks[backend] = clip["audioPath"]
+        for part, start in ("film", 0), ("late film", 20):
+            before = set((folder / name).rglob("mix.wav"))
+            shot = dict(id="a", camera="game", range=[0, 30 - start // 2], startTick=start)
+            sequence = dict(version=1, title=part, sensorMm=36, aspect=[16, 9], fps=[30, 1], shots=[shot])
+            plan = client("film.plan", build=job["build"], recording=recording, sequence=sequence, width=160, height=90,
+                          temporal=1, spatial=1, preset="review", warmup=1, outputs=["png", "wav"], passes=[],
+                          requestKey=f"plan {name} {part}")
+            film = client("film.render", plan=plan["id"], requestKey=f"film {name} {part}")
+            while film["state"] in ("queued", "running"):
+                film = client("job.wait", job=film["id"], timeoutMs=60000)
+            assert film["state"] == "succeeded", film
+            tracks[part], = set((folder / name).rglob("mix.wav")) - before
+        for kind, path in tracks.items():
+            start = 20 if kind == "late film" else 0
+            with wave.open(str(path)) as track:
                 def energy(tick):
-                    track.setpos(tick * 800)
+                    track.setpos((tick - start) * 800)
                     return sum(x[0]**2 for x in struct.iter_unpack("<h", track.readframes(4 * 800)))
-                beds[name, backend] = [energy(tick) for tick in (4, 14, 36)]
+                beds[name, kind] = [energy(tick) for tick in (4, 12, 24, 36, 44, 54) if tick >= start]
         if name == "calm":
             client("session.close", requestKey="close-calm")
-    for backend in "native", "browser":
-        rise = [(a / b)**.5 for a, b in zip(beds["tense", backend], beds["calm", backend])]
-        print(backend, "crowd before, during and after the tension", rise)
-        assert all(abs(got - want) < .02 for got, want in zip(rise, (1, 2.6, 1))), (backend, rise)
+    # Halfway through each window of four ticks, with a time constant of 0.31 s.
+    glide = lambda ticks: 1 - math.exp(-ticks / 60 / .31)
+    top = 1.6 * glide(30)
+    whole = [1, 1 + 1.6 * glide(4), 1 + 1.6 * glide(16), 1 + 1.6 * glide(28), 1 + top * (1 - glide(6)), 1 + top * (1 - glide(16))]
+    late = [2.6, 2.6, 1 + 1.6 * (1 - glide(6)), 1 + 1.6 * (1 - glide(16))]
+    for kind in "native", "browser", "film", "late film":
+        rise = [(a / b)**.5 for a, b in zip(beds["tense", kind], beds["calm", kind])]
+        print(kind, "crowd before, during and after the tension", rise)
+        want = late if kind == "late film" else whole
+        assert all(abs(a - b) < .05 for a, b in zip(rise, want, strict=True)), (kind, rise, want)
 
 
 TRIP = """

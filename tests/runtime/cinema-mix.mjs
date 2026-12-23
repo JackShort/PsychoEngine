@@ -39,6 +39,7 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
   m.master.gain.setValueAtTime(1,0)
   for(const node of [...Object.values(m.bus),...Object.values(m.placed)])node.gain.cancelScheduledValues(0)
   m.startLoops()
+  let tension=listeners[0].tension||0,swelling=false
   for(const key of listeners){
     const time=when(key.sample)
     m.graphs?.listener(key,time)
@@ -53,7 +54,16 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
       // 3D voices from the stream take the same bus level.
       set(m.placed[name],gain)
     }
-    for(const bed of m.beds)set(bed.v.out,bed.level*(1+bed.rise*(key.tension||0)))
+    // Beds follow the game as they do in play, also across a cut. The first
+    // key has no past to swell from, so they start at its level.
+    const next=key.tension||0
+    for(const {v,level,rise} of m.beds){
+      const to=level*(1+rise*next)
+      if(next!==tension)v.out.gain.setTargetAtTime(to,time,.31)
+      else if(!swelling)set(v.out,to)
+    }
+    swelling||=next!==tension
+    tension=next
   }
   // Where the zones tied to an entity stand. The listener's own send into
   // them came with its keys.

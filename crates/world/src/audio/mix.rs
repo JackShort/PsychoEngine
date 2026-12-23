@@ -428,6 +428,9 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
     let (mut next, mut key, mut max_active) = (0, 0, 0);
     let mut first_signal = None;
     let mut duck = 1.;
+    // Beds follow the tension of the latest key as slowly as in play.
+    let mut tension = keys[0].tension;
+    let swell = 1. / (1. + HZ * 0.31);
     let mut i = 0;
     while i < stop {
         let now = u64::from(i);
@@ -474,7 +477,7 @@ pub fn render(bank: &mut Bank, request: &Request) -> Result<Mix> {
             let now = u64::from(i);
             let metered = i >= request.offset;
             let a = now.saturating_sub(left.sample) as f32 * reciprocal;
-            let tension = lerp(left.tension, right.tension, a);
+            tension += (left.tension - tension) * swell;
             // Voices of the 3D renderer bring their own room. They join the
             // buses after the listener's send so they are not sent twice.
             let mut placed = [Vec2::ZERO; 5];
