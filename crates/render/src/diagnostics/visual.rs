@@ -4,7 +4,7 @@ use super::*;
 #[path = "vertex_payload.rs"]
 mod payload;
 pub(crate) use payload::VertexPayload;
-use payload::{Stream, address, descriptors, displaced, shape_span};
+use payload::{Stream, descriptors, displaced, shape_span};
 
 pub(crate) struct MeasuredBatch<'a> {
     pub range: Range<u32>,
@@ -233,6 +233,7 @@ impl Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::payload::address;
     #[test]
     fn deformation_follows_skin_morph_and_instance_translation() {
         // A shape at descriptor 1 and a tick stream at descriptor 3.
