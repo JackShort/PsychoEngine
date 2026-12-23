@@ -174,8 +174,6 @@ What a solution needs, read from the code and not tried:
 
 ## Editing large projects
 
-- **Every saved step keeps the whole project again.** *Owner: Claude (Mac), in progress.* `tree_id` in `crates/engine/src/store.rs` writes the project as one piece of JSON for each revision. In Dreadnaught that is 81 MB, 65 of them entities and 14 assets, and 365 steps fill 3.6 GB in `.engine/journal.sqlite`. Near the end each `scene.patch` was saved 4 to 5 s after the step before it, and `kit.apply` and `ui.set` 21 to 28 s. That includes what the build script did between them. Store only what a step changes, and find out where the seconds go. Old revisions, branches and existing journals must stay readable. *Medium.*
-
 - **`run.start` and `run.reload` open the world twice.** *Owner: Claude (Mac), in progress.* They compile the project, which opens its world to check it, and then open it again. In Dreadnaught one opening takes about 3 s. Read in the code. *Small.*
 
 ## Custom builds
