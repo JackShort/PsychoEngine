@@ -45,7 +45,7 @@ A frame starts with the redraw callback that draws it and ends where the callbac
 | `eventWait` | Inside the system's event loop, waiting for the next event. `eventWaits` counts the waits and `longestEventWaitMs` is the longest. Many short waits are the frame limit at work. One long wait means the system did not wake the player. |
 | `events` | Delivering window and input events after a wake |
 | `update` | Input, simulation and the interface model, before the draw |
-| `acquire` | Getting a surface image. It blocks while earlier frames still hold every image, so a slow GPU or compositor appears here. |
+| `acquire` | Getting a surface image. It blocks while earlier frames still hold every image, so a slow GPU or compositor appears here. It also waits while the GPU has two frames left to draw, so a slow first frame shows up as a wait in the third. |
 | `encode` | The rest of the draw: preparing and encoding the frame |
 | `submit` | Handing the frame's command buffers to the GPU, not running them |
 | `present` | Queueing the image for display, not showing it |

@@ -9,6 +9,8 @@ pub(super) struct Presentation {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) occluded_frames: u32,
     #[cfg(not(target_arch = "wasm32"))]
+    in_flight: InFlight,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) handoff: Handoff,
 }
 
@@ -89,7 +91,10 @@ impl Presentation {
         let Some(output) = output else {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                return self.covered.acquire_headless(device, config);
+                // Without a timeout, so slow software adapters never silently
+                // drop frames.
+                self.in_flight.wait(device, config, None).map_err(err)?;
+                return Ok(Some(self.covered.headless(device, config)));
             }
             #[cfg(target_arch = "wasm32")]
             {
@@ -98,10 +103,21 @@ impl Presentation {
             }
         };
         use w::CurrentSurfaceTexture::*;
+        // The images of a window do not limit the frames in flight while macOS
+        // has not shown it yet. Frames would queue behind a slow first one, and
+        // the first acquire that blocks would wait for all of them.
+        #[cfg(not(target_arch = "wasm32"))]
+        match self.in_flight.wait(device, config, Some(std::time::Duration::from_secs(1))) {
+            Ok(_) => {}
+            Err(w::PollError::Timeout) => return Ok(None),
+            // The surface below says what is wrong with the device.
+            Err(_) if !self.covered.enabled => {}
+            Err(reason) => return Err(err(reason)),
+        }
         let current = output.get_current_texture();
         #[cfg(not(target_arch = "wasm32"))]
         if self.covered.accepts(&current) {
-            return self.covered.acquire(device, config);
+            return Ok(Some(self.covered.window(device, config)));
         }
         match current {
             Success(frame) | Suboptimal(frame) => {
@@ -142,6 +158,12 @@ impl Presentation {
         queue: &Queue,
         _submission: Option<w::SubmissionIndex>,
     ) -> JsResult<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(submission) = _submission {
+            self.in_flight.0.push_back(submission);
+        } else if !matches!(frame, DisplayFrame::Window(_)) {
+            return Err(err("device_lost: offscreen frame submission failed"));
+        }
         match frame {
             DisplayFrame::Window(surface) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -153,18 +175,26 @@ impl Presentation {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            DisplayFrame::Covered(_) => {
-                let submission = _submission
-                    .ok_or_else(|| err("device_lost: occluded frame submission failed"))?;
-                self.covered.in_flight.push_back(submission);
-                self.occluded_frames = self.occluded_frames.saturating_add(1);
-            }
+            DisplayFrame::Covered(_) => self.occluded_frames = self.occluded_frames.saturating_add(1),
             #[cfg(not(target_arch = "wasm32"))]
-            DisplayFrame::Headless(_) => {
-                let submission = _submission
-                    .ok_or_else(|| err("device_lost: headless frame submission failed"))?;
-                self.covered.in_flight.push_back(submission);
-            }
+            DisplayFrame::Headless(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Submissions of the frames that the GPU may still be working on.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct InFlight(std::collections::VecDeque<w::SubmissionIndex>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl InFlight {
+    /// Wait until the next frame is within the swapchain's own limit.
+    fn wait(&mut self, device: &Device, config: &w::SurfaceConfiguration, timeout: Option<std::time::Duration>) -> Result<(), w::PollError> {
+        while self.0.len() >= config.desired_maximum_frame_latency.max(1) as usize {
+            device.poll(w::PollType::Wait { submission_index: self.0.front().cloned(), timeout })?;
+            self.0.pop_front();
         }
         Ok(())
     }
@@ -175,7 +205,6 @@ impl Presentation {
 struct Covered {
     enabled: bool,
     texture: Option<w::Texture>,
-    in_flight: std::collections::VecDeque<w::SubmissionIndex>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -184,63 +213,21 @@ impl Covered {
         self.enabled && matches!(current, w::CurrentSurfaceTexture::Occluded)
     }
 
-    fn acquire(
-        &mut self,
-        device: &Device,
-        config: &w::SurfaceConfiguration,
-    ) -> JsResult<Option<DisplayFrame>> {
-        // With no swapchain to throttle submissions, preserve its limit on
-        // frames in flight. Desktop cadence still determines when to draw.
-        if self.in_flight.len() >= config.desired_maximum_frame_latency.max(1) as usize {
-            match device.poll(w::PollType::Wait {
-                submission_index: self.in_flight.front().cloned(),
-                timeout: Some(std::time::Duration::from_secs(1)),
-            }) {
-                Ok(_) => {
-                    self.in_flight.pop_front();
-                }
-                Err(w::PollError::Timeout) => return Ok(None),
-                Err(reason) => return Err(err(reason)),
-            }
-        }
-        let desc = Self::descriptor(config);
-        if self.texture.as_ref().is_some_and(|tex| {
-            tex.size() != desc.size || tex.format() != desc.format || tex.usage() != desc.usage
-        }) {
-            self.texture = None;
-        }
-        let texture = self
-            .texture
-            .get_or_insert_with(|| device.create_texture(&desc));
-        Ok(Some(DisplayFrame::Covered(texture.clone())))
+    fn window(&mut self, device: &Device, config: &w::SurfaceConfiguration) -> DisplayFrame {
+        DisplayFrame::Covered(self.target(device, Self::descriptor(config)))
     }
 
-    fn acquire_headless(
-        &mut self,
-        device: &Device,
-        config: &w::SurfaceConfiguration,
-    ) -> JsResult<Option<DisplayFrame>> {
-        // Throttle in-flight headless submissions without a timeout so slow
-        // software adapters never silently drop frames.
-        while self.in_flight.len() >= config.desired_maximum_frame_latency.max(1) as usize {
-            device
-                .poll(w::PollType::Wait {
-                    submission_index: self.in_flight.front().cloned(),
-                    timeout: None,
-                })
-                .map_err(err)?;
-            self.in_flight.pop_front();
-        }
-        let desc = Self::descriptor_labeled(config, "headless display");
+    fn headless(&mut self, device: &Device, config: &w::SurfaceConfiguration) -> DisplayFrame {
+        DisplayFrame::Headless(self.target(device, Self::descriptor_labeled(config, "headless display")))
+    }
+
+    fn target(&mut self, device: &Device, desc: w::TextureDescriptor<'_>) -> w::Texture {
         if self.texture.as_ref().is_some_and(|tex| {
             tex.size() != desc.size || tex.format() != desc.format || tex.usage() != desc.usage
         }) {
             self.texture = None;
         }
-        let texture = self
-            .texture
-            .get_or_insert_with(|| device.create_texture(&desc));
-        Ok(Some(DisplayFrame::Headless(texture.clone())))
+        self.texture.get_or_insert_with(|| device.create_texture(&desc)).clone()
     }
 
     fn descriptor(config: &w::SurfaceConfiguration) -> w::TextureDescriptor<'_> {
