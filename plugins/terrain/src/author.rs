@@ -141,6 +141,10 @@ fn sample3d_handler() -> CommandHandler {
             Some(crate::erosion::global_stage_cache()),
             None,
         )?;
+        let compiled_vol = stored
+            .spec
+            .has_volumetric_3d()
+            .then(|| crate::volume::CompiledVolumeModifiers::compile(&stored.spec));
         let mut weights_buf = vec![0.0f32; field.material_count.max(1)];
         let mut samples = Vec::with_capacity(pts.len());
         for pt in pts {
@@ -168,7 +172,7 @@ fn sample3d_handler() -> CommandHandler {
                     layer_map.insert(mat.id.clone(), json!(w));
                 }
             }
-            samples.push(json!({
+            let mut row = json!({
                 "point": [x, y, z],
                 "normal": n,
                 "slopeDeg": slope,
@@ -183,7 +187,37 @@ fn sample3d_handler() -> CommandHandler {
                     "wetness": masks.wetness,
                     "skyOcclusion": masks.sky_occlusion,
                 }
-            }));
+            });
+            if let Some(compiled) = &compiled_vol {
+                let step = (stored.spec.resolution.resolve().voxel_size * 0.5).clamp(0.25, 1.0);
+                let (y_lo, y_hi) = compiled.partition_y_range(
+                    &field,
+                    [x - 1.0, z - 1.0],
+                    [x + 1.0, z + 1.0],
+                    3.0,
+                );
+                let hits = crate::volume::raycast_column(
+                    compiled,
+                    &stored.spec,
+                    &field,
+                    x,
+                    z,
+                    y_lo,
+                    y_hi,
+                    step,
+                );
+                row["hits"] = json!(
+                    hits.iter()
+                        .map(|h| json!({
+                            "y": h.y,
+                            "normal": h.normal.to_array(),
+                            "caveInterior": h.cave_interior,
+                            "overhang": h.overhang_mask,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+            }
+            samples.push(row);
         }
         Ok(json!({
             "revision": rev,

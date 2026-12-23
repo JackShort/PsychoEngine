@@ -3,7 +3,7 @@
 //! `MaterialInstance`s + static `Shape::Mesh` collision entities, and persists
 //! content-addressed blobs cleanly into the project store.
 
-use crate::cache::{PartitionCoord, TerrainPlan};
+use crate::cache::{PartitionCoord, TerrainPlan, volumetric_partitions};
 use crate::erosion::global_stage_cache;
 use crate::field::{EvaluateReport, TerrainField};
 use crate::material::{
@@ -12,6 +12,7 @@ use crate::material::{
 use crate::partition::{CookedPartition, build_partition};
 use crate::schema::TerrainSpec;
 use crate::store::{self, StoredTerrain};
+use crate::volume::{CompiledVolumeModifiers, build_volumetric_partition};
 use anyhow::{Context, Result};
 use art::visual::Imported;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,7 @@ const VMD1_MAGIC: &[u8] = b"VMD1";
 #[serde(rename_all = "camelCase")]
 pub struct PartitionSummary {
     pub coord: PartitionCoord,
+    pub volumetric: bool,
     pub entity_id: String,
     pub asset_id: String,
     pub material_instance: String,
@@ -179,6 +181,8 @@ pub fn cook_terrain_with_field(
     cleanup_cooked(project, &spec.id);
 
     let legacy_terrain = project.game.terrain().clone();
+    let vol_coords = volumetric_partitions(&spec, &grid);
+    let compiled_vol = (!vol_coords.is_empty()).then(|| CompiledVolumeModifiers::compile(&spec));
     let mut partition_entities = Vec::with_capacity(grid.total() as usize);
     let mut partition_assets = Vec::with_capacity(grid.total() as usize);
     let mut summaries = Vec::with_capacity(grid.total() as usize);
@@ -191,14 +195,27 @@ pub fn cook_terrain_with_field(
     let mut total_bytes = 0usize;
 
     for coord in grid.all_coords() {
-        let mut cooked: CookedPartition = build_partition(
-            &spec,
-            &grid,
-            &field,
-            coord,
-            None,
-            encode_splat_vertex_color,
-        )?;
+        let is_volumetric = vol_coords.contains(&coord);
+        let mut cooked: CookedPartition = if let Some(compiled) = compiled_vol.as_ref().filter(|_| is_volumetric) {
+            build_volumetric_partition(
+                &spec,
+                &grid,
+                field,
+                compiled,
+                coord,
+                None,
+                encode_splat_vertex_color,
+            )?
+        } else {
+            build_partition(
+                &spec,
+                &grid,
+                field,
+                coord,
+                None,
+                encode_splat_vertex_color,
+            )?
+        };
         let mat_inst_id =
             ensure_partition_material_instance(project, &spec.id, &spec, cooked.slot_indices)?;
         if let Some(piece) = cooked.imported.model.pieces.first_mut() {
@@ -287,6 +304,7 @@ pub fn cook_terrain_with_field(
         partition_assets.push(asset_id.clone());
         summaries.push(PartitionSummary {
             coord,
+            volumetric: is_volumetric,
             entity_id,
             asset_id,
             material_instance: mat_inst_id,

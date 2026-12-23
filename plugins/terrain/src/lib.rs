@@ -16,6 +16,7 @@ pub mod material;
 pub mod partition;
 pub mod schema;
 pub mod store;
+pub mod volume;
 
 /// Zero-sized plugin descriptor implementing `engine::plugin::AuthorPlugin`.
 #[derive(Clone, Copy, Debug, Default)]

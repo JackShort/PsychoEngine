@@ -529,3 +529,243 @@ fn eroded_alpine_valley_uses_gpu_erosion_and_physical_masks() {
         "eroded terrain capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
     );
 }
+
+#[test]
+fn volumetric_cave_arch_and_overhang_navigates_and_renders_natively() {
+    let tmp = TempDir::new("phase3-volumetric");
+    let project_dir = tmp.0.join("cave_arch_world");
+    let player = player_bin();
+
+    let created = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "project.create",
+        json!({ "path": project_dir, "template": "blank", "requestKey": "create-v1" }),
+    );
+    let rev0 = created["revision"].as_str().unwrap().to_string();
+    let opened = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "session.open",
+        json!({ "project": project_dir, "requestKey": "open-v1" }),
+    );
+    let sid = opened["session"].as_str().unwrap().to_string();
+    let _guard = SessionGuard {
+        state_root: tmp.0.clone(),
+        player_bin: player.clone(),
+        session: sid.clone(),
+    };
+
+    let patched = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "scene.patch",
+        json!({
+            "base": rev0,
+            "requestKey": "setup-v1",
+            "ops": [
+                { "op": "terrain.configure", "value": { "form": "void", "water": "dry" } },
+                { "op": "game.set", "field": "environment.sun", "value": [0.58, 0.65, 0.48] },
+                { "op": "game.set", "field": "environment.sunStrength", "value": 3.6 },
+                { "op": "game.set", "field": "play", "value": {
+                    "physics": { "gravity": [0, -9.81, 0] },
+                    "navigation": { "bounds": [-58, -58, 58, 58], "cell": 1.0 }
+                }},
+                { "op": "create", "id": "cam_vol", "components": {
+                    "Transform": { "translation": [28, 22, 54] },
+                    "Camera": { "fov": 52, "nearMeters": 0.2, "farMeters": 400, "target": [-2, 8, -4] }
+                }}
+            ]
+        }),
+    );
+    let rev1 = patched["revision"].as_str().unwrap().to_string();
+
+    // Build a 128x128 m terrain with:
+    // 1. A raised ridge plateau along Z = -6..10 (height ~16 m)
+    // 2. A walkable 3D cave tunnel bored straight through the ridge from (-28, 4.5, 0) to (28, 4.5, 0)
+    // 3. A natural stone sea arch spanning over the front valley from (-18, 0, 22) to (18, 0, 22)
+    // 4. An overhanging cliff ledge on the north-west flank
+    let built = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.build",
+        json!({
+            "base": rev1,
+            "requestKey": "vol-1",
+            "spec": {
+                "id": "cavern_coast",
+                "seed": 11,
+                "bounds": { "min": [-64, -64], "max": [64, 64], "minY": -16, "maxY": 64 },
+                "partitionSize": 64,
+                "resolution": "author",
+                "materials": [
+                    { "id": "meadow", "color": "#4c7a3b", "roughness": 0.90, "triplanarMeters": 4.0, "walkable": true },
+                    { "id": "cliff_rock", "color": "#6f6960", "roughness": 0.84, "triplanarMeters": 5.0, "walkable": false },
+                    { "id": "cave_stone", "color": "#454240", "roughness": 0.88, "triplanarMeters": 3.5, "walkable": false },
+                    { "id": "cave_floor", "color": "#7b6c58", "roughness": 0.92, "triplanarMeters": 3.0, "walkable": true }
+                ],
+                "regions": [
+                    {
+                        "id": "central_hill",
+                        "shape": { "type": "rect", "min": [-20, -16], "max": [20, 12] },
+                        "falloff": 10
+                    }
+                ],
+                "modifiers": [
+                    { "kind": "landform", "primitive": "flat", "amplitude": 0, "offsetY": 1.5 },
+                    {
+                        "kind": "landform",
+                        "primitive": "flat",
+                        "blend": "add",
+                        "amplitude": 0,
+                        "offsetY": 16,
+                        "region": "central_hill"
+                    },
+                    {
+                        "kind": "landform",
+                        "primitive": "fbm",
+                        "blend": "add",
+                        "amplitude": 3.5,
+                        "wavelength": 36,
+                        "octaves": 3,
+                        "region": "central_hill"
+                    },
+                    {
+                        "kind": "cave",
+                        "id": "smuggler_tunnel",
+                        "points": [[-32, 4.5, -2], [0, 4.5, -2], [32, 4.5, -2]],
+                        "radius": 4.2,
+                        "floorFlatness": 0.9,
+                        "roughnessAmplitude": 0.25,
+                        "roughnessWavelength": 4.5,
+                        "wallMaterial": "cave_stone",
+                        "floorMaterial": "cave_floor"
+                    },
+                    {
+                        "kind": "arch",
+                        "id": "coastal_arch",
+                        "start": [-16, 1.0, 22],
+                        "end": [16, 1.0, 22],
+                        "rise": 11.0,
+                        "thickness": 3.0,
+                        "width": 5.5,
+                        "roughnessAmplitude": 0.25,
+                        "material": "cliff_rock"
+                    },
+                    {
+                        "kind": "overhang",
+                        "id": "west_ledge",
+                        "points": [[-38, -28], [-22, -28]],
+                        "baseY": 2.0,
+                        "crestY": 14.0,
+                        "depth": 4.5,
+                        "lipThickness": 2.8,
+                        "direction": [0, 1],
+                        "roughnessAmplitude": 0.2,
+                        "material": "cliff_rock"
+                    },
+                    {
+                        "kind": "weights",
+                        "rules": [
+                            { "material": "meadow", "strength": 1.0, "maxSlopeDeg": 32 },
+                            { "material": "cliff_rock", "strength": 1.0, "minSlopeDeg": 36 },
+                            { "material": "cave_stone", "strength": 1.0, "caveInterior": true },
+                            { "material": "cave_stone", "strength": 1.0, "ceiling": true }
+                        ]
+                    }
+                ]
+            }
+        }),
+    );
+    let rev2 = built["revision"].as_str().unwrap().to_string();
+    let details = &built["details"];
+    assert_eq!(details["cooked"], json!(true));
+    assert_eq!(details["partitionCount"], json!(4));
+    assert!(
+        details["plan"]["volumetricPartitions"].as_u64().unwrap() >= 2,
+        "expected volumetric SDF partitions for cave/arch/overhang: {details}"
+    );
+
+    // Verify multi-hit vertical columns at both the cave center (0, -2) and arch apex (0, 22)!
+    let sampled = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.sample3d",
+        json!({
+            "revision": rev2,
+            "id": "cavern_coast",
+            "points": [[0, -2], [0, 22]]
+        }),
+    );
+    let cave_hits = sampled["samples"][0]["hits"].as_array().expect("cave hits");
+    let arch_hits = sampled["samples"][1]["hits"].as_array().expect("arch hits");
+    assert!(
+        cave_hits.len() >= 3,
+        "expected >=3 vertical hits at cave center (floor, ceiling, hilltop), got {cave_hits:?}"
+    );
+    assert!(
+        arch_hits.len() >= 3,
+        "expected >=3 vertical hits at arch apex (ground, underside, bridge top), got {arch_hits:?}"
+    );
+    let has_ceiling = cave_hits
+        .iter()
+        .any(|h| h["normal"][1].as_f64().unwrap_or(0.0) < -0.5);
+    assert!(has_ceiling, "expected inverted ceiling normal in cave column: {cave_hits:?}");
+
+    // Verify `pe-navigation` routes a walkable path straight through the 3D cave tunnel
+    // from outside the west portal (-30, 1.5, -2) to outside the east portal (30, 1.5, -2)!
+    let tunnel_route = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "navigation.route",
+        json!({
+            "revision": rev2,
+            "from": [-30, 1.8, -2],
+            "to": [30, 1.8, -2]
+        }),
+    );
+    assert_eq!(
+        tunnel_route["reachable"],
+        json!(true),
+        "3D cave tunnel must be walkable end-to-end via pe-navigation: {tunnel_route}"
+    );
+
+    // Capture the 3D cave + arch + overhang scene natively on Metal GPU!
+    let cap = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "render.capture",
+        json!({
+            "revision": rev2,
+            "camera": "cam_vol",
+            "resolution": [640, 360],
+            "profile": "standard",
+            "backend": "native",
+            "requestKey": "vol-cap-1"
+        }),
+    );
+    assert_eq!(cap["backend"], json!("native"));
+    let img_path = PathBuf::from(cap["previews"][0].as_str().expect("preview path"));
+    if let Ok(copy_to) = std::env::var("PE_TERRAIN_SAVE_VOLUMETRIC_PREVIEW") {
+        let _ = fs::copy(&img_path, copy_to);
+    }
+    let (w, h, mean, stddev) = image_stats(&img_path);
+    eprintln!(
+        "Phase 3 volumetric native capture: {} ({w}x{h}, mean={mean:.3}, stddev={stddev:.3}, caveHits={}, archHits={})",
+        img_path.display(),
+        cave_hits.len(),
+        arch_hits.len()
+    );
+    assert_eq!((w, h), (640, 360));
+    assert!(
+        mean > 0.05 && mean < 0.95 && stddev > 0.04,
+        "volumetric terrain capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
+    );
+}

@@ -754,7 +754,7 @@ impl TerrainField {
             factor *= smoothstep(0.5, 0.85, 1.0 - self.sky_occlusion[idx]);
         }
         if rule.ceiling {
-            factor *= smoothstep(0.0, -0.35, self.normals[idx][1]);
+            factor *= smoothstep(0.0, 0.35, -self.normals[idx][1]);
         }
 
         factor.clamp(0.0, 1.0)
