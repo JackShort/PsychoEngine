@@ -1,6 +1,6 @@
-// Audio 0.1, edit clock 48 kHz. An artist-authorized first frame and
-// period stay fixed unless the caller explicitly permits a range of starts.
-// Default dry run. For a document + immutable bake see docs/audio-loops.md.
+// Cuts a loop of an exact length and picks the crossfade with the smallest dip in level. The edit clock is 48 kHz.
+// The first frame and the period stay fixed unless the caller permits a range of starts. The project does not
+// change. docs/audio-loops.md explains the input and how to import the result.
 const input = ctx.input
 function check(ok, message) { if (!ok) throw new Error(message) }
 function whole(x, lo, hi, name) {
@@ -8,27 +8,14 @@ function whole(x, lo, hi, name) {
         name + " must be an integer in " + lo + ".." + hi)
     return x
 }
-function pin(x) { return typeof x === "string" && /^[a-f0-9]{64}$/.test(x) }
-function word(x) { return typeof x === "string" && x.trim().length > 0 }
-function id(x) { return word(x) && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/.test(x) }
 function keys(obj, allowed) {
     check(obj && typeof obj === "object" && !Array.isArray(obj), "Supply an options object")
     for (const name of Object.keys(obj)) check(allowed.includes(name), "Unknown option " + name)
 }
-keys(input, ["asset","sha256","sourceSha256","frames","bpm","beats","firstFrame","overlapFrames",
-             "searchFrames","bridgeFrames","images","commit"])
-check(pin(input.sha256) && word(input.asset), "Pin the Audio package sha256 and supply the WAV asset ID")
-if (input.sourceSha256 !== undefined) check(pin(input.sourceSha256), "Invalid sourceSha256")
+keys(input, ["asset","sourceSha256","frames","bpm","beats","firstFrame","overlapFrames",
+             "searchFrames","bridgeFrames","images"])
+check(typeof input.asset === "string", "Supply the ID of a WAV asset")
 if (input.images !== undefined) check(typeof input.images === "boolean", "images must be boolean")
-const commit = input.commit
-if (commit !== undefined) {
-    keys(commit, ["asset","cue","document","recipeSha256","resultSha256","author","license","distribute"])
-    check(id(commit.document) && id(commit.asset) && commit.asset !== input.asset &&
-          word(commit.author) && word(commit.license) && typeof commit.distribute === "boolean" &&
-          (commit.cue === undefined || id(commit.cue)), "Specify a new document and asset, rights and distribution choice")
-    check(pin(commit.recipeSha256) && pin(commit.resultSha256) && pin(input.sourceSha256),
-        "Commit requires sourceSha256, recipeSha256 and resultSha256 from a dry run")
-}
 let period = input.frames
 let grid = null
 if (input.beats !== undefined || input.bpm !== undefined) {
@@ -51,16 +38,6 @@ const reach = whole(input.bridgeFrames ?? Math.min(384,lagMax), 0, lagMax, "brid
 const asset = (await call("asset.inspect",{id:input.asset,revision:ctx.revision})).asset
 const native = asset.settings?.pcm
 check(asset.format === "wav" && native?.sampleRate && native.frames, "Import a PCM16 WAV with frame metadata")
-if (commit) {
-    check(!commit.distribute || asset.distribute, "Source asset excludes distribution")
-    let exists = true
-    try { await call("asset.inspect",{id:commit.asset,revision:ctx.revision}) }
-    catch (error) {
-        if (!error.message.includes("unknown asset")) throw error
-        exists = false
-    }
-    check(!exists, "Choose a new asset ID for this bake")
-}
 const length = Math.round(native.frames*48000/native.sampleRate)
 check(start + n <= length, "Source needs " + (start+n-length) + " more edit frames to reach the requested period")
 const lo = Math.max(w,start-spread)
@@ -68,29 +45,26 @@ const hi = Math.min(length-n,start+spread)
 const first = lo-w
 const source = {id:"take",asset:input.asset}
 if (input.sourceSha256) source.sha256 = input.sourceSha256
-async function edit(stage, revision, args, files) {
-    return await call("plugin.cook",{id:"audio",method:"edit",args,files,revision,
-        sha256:input.sha256,requestKey:ctx.task+"/"+stage})
+async function edit(args) {
+    return await call("audio.edit",{args,files:[source],includeBase64:true})
 }
-// Decode only the probed interval through the same installed cooker. The
+// Decode only the probed interval. The
 // analysis wave is 48 kHz PCM16 stereo even for mono, 44.1 kHz recordings.
-const probe = await edit("handles",ctx.revision,{
+const probe = await edit({
     revision:"handles-v1",images:false,referenceAudio:false,output:"range",compare:"range",
     steps:[{id:"range",op:"trim",input:"take",start:first,end:hi+n}]
-},[source])
+})
 const take = probe.report.sources.take
 check(take.editFrames === length && probe.report.after.frames === hi+n-first,
       "PCM metadata disagrees with the cooked recording")
 source.sha256 = take.sha256
-async function samples(file, offset, frames) {
-    const row = await call("artifact.read",{id:file.id,offset:44+4*offset,bytes:4*frames})
-    check(row.encoding === "base64", "Expected WAV bytes")
-    const bytes = Uint8Array.fromBase64(row.data)
+function samples(file, offset, frames) {
+    const bytes = Uint8Array.fromBase64(file.base64).slice(44+4*offset,44+4*(offset+frames))
     check(bytes.length === 4*frames, "Incomplete PCM window")
     return new Int16Array(bytes.buffer)
 }
-const head = await samples(probe.files.result,0,w+hi-lo+2)
-const tail = await samples(probe.files.result,n-reach,w+hi-lo+reach)
+const head = samples(probe.products.result,0,w+hi-lo+2)
+const tail = samples(probe.products.result,n-reach,w+hi-lo+reach)
 const half = Math.floor(w/2)
 const pi = Math.PI
 // Look for a single real intermediate wave from the same tail. It should
@@ -245,45 +219,34 @@ function edits(best) {
 }
 let selected=ranked[0]
 let plan=edits(selected)
-let result=await edit("mix",ctx.revision,plan,[source])
+let result=await edit(plan)
 let fallback=null
 if (result.report.after.clippedSamples>0 && (selected.lagFrames || selected.curve==="equalPower")) {
     fallback={reason:"clip",candidate:selected}
     selected=ranked.find(r=>!r.lagFrames && r.curve!=="equalPower")
     plan=edits(selected)
-    result=await edit("safe",ctx.revision,plan,[source])
+    result=await edit(plan)
 }
 const report=result.report
 check(report.after.frames===n && report.after.loops.length===1 &&
       report.after.loops[0].start===0 && report.after.loops[0].end===n,
       "Unexpected loop bounds")
 check(report.after.clippedSamples===0, "PCM clipping in delivered file, attenuate the source first")
-const before=measure(start,"smooth",0,await samples(result.files.before,n-w,w))
+const before=measure(start,"smooth",0,samples(result.products.before,n-w,w))
 let after=measure(selected.firstFrame,selected.curve,selected.lagFrames,
-                  await samples(result.files.result,n-w,w))
+                  samples(result.products.result,n-w,w))
 if (after.score>before.score+0.01 && !report.before.clippedSamples) {
     fallback={reason:"baseline lower error on full-resolution pass",candidate:selected}
     selected=ranked.find(r=>r.firstFrame===start && r.curve==="smooth")
     plan=edits(selected)
-    result=await edit("baseline",ctx.revision,plan,[source])
+    result=await edit(plan)
     after=before
 }
-const receipt={sourceSha256:take.sha256,recipeSha256:result.report.recipeSha256,
-    resultSha256:result.files.result.metadata.sha256}
-const output={version:1,revision:ctx.revision,asset:input.asset,sha256:input.sha256,
-    ...receipt,grid,frames:n,firstFrame:selected.firstFrame,overlapFrames:w,ranked,selected,fallback,
-    before,after,measurement:result.report.after,recipe:plan,files:result.files,invocation:result.invocation.id}
-if (!commit) return output
-check(commit.recipeSha256===receipt.recipeSha256 && commit.resultSha256===receipt.resultSha256,
-    "Review pin mismatch, repeat the dry run against the current inputs")
-const saved=await call("plugin.apply",{id:"audio",base:ctx.revision,document:commit.document,
-    source:result.files.source.id,invocation:result.invocation.id,requestKey:ctx.task+"/document"})
-const replay=await edit("replay",saved.revision,{},[source,
-    {id:"recipe",document:commit.document,sha256:receipt.recipeSha256}])
-check(replay.files.result.metadata.sha256===receipt.resultSha256,"Recipe replay changed the render")
-const baked=await call("plugin.bake",{id:"audio",base:saved.revision,asset:commit.asset,
-    cue:commit.cue || commit.asset,author:commit.author,license:commit.license,
-    distribute:commit.distribute,product:"result",artifact:replay.files.result.id,
-    invocation:replay.invocation.id,requestKey:ctx.task+"/bake"})
-return {...output,base:ctx.revision,revision:baked.revision,document:commit.document,
-    documentRevision:saved.revision,baked:commit.asset}
+const output={version:1,revision:ctx.revision,asset:input.asset,
+    sourceSha256:take.sha256,recipeSha256:result.report.recipeSha256,grid,frames:n,
+    firstFrame:selected.firstFrame,overlapFrames:w,ranked,selected,fallback,
+    before,after,measurement:result.report.after,recipe:plan,products:{}}
+for (const id of ["before","result",...(input.images===false ? [] : ["waveform","spectrogram"])]) {
+    output.products[id]=result.products[id]
+}
+return output

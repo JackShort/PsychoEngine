@@ -5,7 +5,7 @@ import json
 import math
 import struct
 import wave
-from engine_fixture import fixture, sample
+from engine_fixture import ROOT, fixture, sample
 
 UI = {
     "jsx": """
@@ -139,6 +139,30 @@ def read_wave(call, rendered):
     return bytes(data)
 
 
+def check_loop(project):
+    # A second of 220.5 Hz ends in the opposite phase, so a plain crossfade fades to silence halfway.
+    call = project.call
+    source = project.root/"assets"/"hum.wav"
+    source.parent.mkdir(exist_ok=True)
+    with wave.open(str(source), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(48000)
+        out.writeframes(struct.pack("<72000h", *(int(math.sin(math.tau*220.5*i/48000)*9000) for i in range(72000))))
+    base = call("asset.import", base=call("session.attach")["revision"], id="hum", settings={"cue":"hum"}, path="assets/hum.wav",
+                author="engine audio test", license="local test tone", distribute=True, requestKey="hum")["revision"]
+    program = (ROOT/"examples/programs/audio-loop.psy").read_text()
+    choice = {"asset":"hum", "bpm":120, "beats":2, "firstFrame":8640, "overlapFrames":3840, "images":False}
+    loop = call("script.run", source=program, input=choice, requestKey="loop")["result"]
+    assert loop["before"]["worstDb"] > 10 and loop["after"]["worstDb"] < 1.5, (loop["before"], loop["after"])
+    (project.root/"assets"/"loop.wav").write_bytes(base64.b64decode(loop["products"]["result"]["base64"]))
+    call("asset.import", base=base, id="loop", settings={"cue":"loop"}, path="assets/loop.wav", author="engine audio test",
+         license="local test tone", distribute=True, requestKey="loop-asset")
+    made = call("asset.inspect", id="loop")["asset"]["settings"]["pcm"]
+    assert made["sampleRate"] == made["frames"] == 48000, made
+    print("Beat-length loop passed", loop["before"]["worstDb"], loop["after"]["worstDb"])
+
+
 def check(project, browser):
     call = project.call
     assert call("audio.inspect")["graphs"] == []
@@ -247,3 +271,4 @@ def check(project, browser):
 if __name__ == "__main__":
     with fixture("audio") as args:
         check(*args)
+        check_loop(args[0])

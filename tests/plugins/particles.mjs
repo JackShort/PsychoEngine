@@ -1,5 +1,7 @@
-// Validate actual WebGPU counters associated with a specific dispatch.
+// Validate actual WebGPU counters associated with a specific dispatch in the scene tests/fixtures/particles.psy.
 // No timestamp query is required to run the test.
+//   python3 scripts/author.py tests/fixtures/particles.psy --out target/particles --browser
+//   REPORT=target/particles FRAMES=target/particles-frames node tests/plugins/particles.mjs
 import {exercise} from './device.mjs'
 import {readFile} from 'node:fs/promises'
 import path from 'node:path'

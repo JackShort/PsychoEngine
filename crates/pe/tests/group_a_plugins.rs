@@ -382,3 +382,130 @@ fn multi_plugin_coexecution_and_snapshot_restore_are_deterministic() {
         "recording replay digest must match uninterrupted 16-tick baseline"
     );
 }
+
+// Each `plugins/<id>/tests/cases.json` holds small scenes with the answers that the plugin must give.
+// A game script makes the calls, so a case covers the whole way from a script to the plugin and back.
+// Commands go out at the tick of the call. Queries read the state that the tick before left.
+const CASE_SCRIPT: &str = r#"
+return {
+  step(f) {
+    const plugin = f.plugin(ID)
+    const answers = f.state.answers || {}
+    for (const [key, value] of Object.entries(f.results)) answers[key] = value;
+    CALLS.forEach((c, i) => {
+      if (c.command && c.tick === f.tick) plugin.command("call" + i, c.method, c.args || {})
+      if (!c.command && c.tick === f.tick) answers["call" + i] = plugin.query(c.method, c.args || {})
+    })
+    return { state: { answers } }
+  }
+}
+"#;
+
+fn case_project(id: &str, case: &Value, commands: &HashSet<&str>) -> world::Project {
+    let mut p = engine::project::template("blank").unwrap();
+    let config = case.get("config").cloned().unwrap_or(json!({}));
+    p.game.plugin_configs.insert(id.to_string(), config);
+    if let Some(terrain) = case.get("terrain") {
+        p.game.terrain = Some(serde_json::from_value(terrain.clone()).unwrap());
+    }
+    p.scene.entities.retain(|e| e.components.camera.is_some());
+    for e in case["entities"].as_array().into_iter().flatten() {
+        let mut components = json!({"Transform": {
+            "translation": e.get("at").cloned().unwrap_or(json!([0, 0, 0])),
+            "rotation": e.get("rotation").cloned().unwrap_or(json!([0, 0, 0, 1])),
+        }});
+        if let Some(body) = e.get("body") {
+            components["Body"] = body.clone();
+        }
+        let own = e["components"].as_object().unwrap();
+        components["PluginData"] = own
+            .iter()
+            .map(|(k, v)| (format!("{id}.{k}"), v.clone()))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        p.scene.entities.push(
+            serde_json::from_value(json!({"id": e["id"], "name": e["id"], "components": components}))
+                .unwrap(),
+        );
+    }
+    let calls: Vec<Value> = case["calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let mut c = c.clone();
+            c["command"] = json!(commands.contains(c["method"].as_str().unwrap()));
+            c
+        })
+        .collect();
+    let script = CASE_SCRIPT
+        .replace("ID", &json!(id).to_string())
+        .replace("CALLS", &json!(calls).to_string());
+    p.scripts.insert(p.game.rules.clone(), script);
+    p
+}
+
+/// Every field that `want` names must be in `got`. Numbers may differ by rounding.
+fn agrees(got: &Value, want: &Value) -> bool {
+    match (got, want) {
+        (Value::Object(g), Value::Object(w)) => {
+            w.iter().all(|(k, w)| g.get(k).is_some_and(|g| agrees(g, w)))
+        }
+        (Value::Array(g), Value::Array(w)) => {
+            g.len() == w.len() && g.iter().zip(w).all(|(g, w)| agrees(g, w))
+        }
+        (Value::Number(g), Value::Number(w)) => {
+            (g.as_f64().unwrap() - w.as_f64().unwrap()).abs() <= 1e-4
+        }
+        _ => got == want,
+    }
+}
+
+#[test]
+fn recorded_cases_hold_in_the_compiled_plugins() {
+    register_all_group_a();
+    let reg = world::plugin::global_sim_registry();
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let mut wrong = vec![];
+    for id in ALL_PLUGIN_IDS {
+        let Ok(text) = fs::read_to_string(plugins.join(id).join("tests/cases.json")) else {
+            continue;
+        };
+        let schema = reg.get(id).unwrap().script_schema();
+        let commands: HashSet<&str> = schema
+            .methods
+            .iter()
+            .filter(|m| m.mode == Some(world::plugin::ScriptMethodMode::Command))
+            .map(|m| m.name)
+            .collect();
+        for row in serde_json::from_str::<Vec<Value>>(&text).unwrap() {
+            let name = format!("{id}/{}", row["name"].as_str().unwrap());
+            let case = &row["case"];
+            let ticks = case["ticks"].as_u64().unwrap() as u32;
+            let seed = case["seed"].as_u64().unwrap_or(1) as u32;
+            let project = case_project(id, case, &commands);
+            let module = engine::project::compile(&project).unwrap();
+            let answers = engine::project::run(&project, &module, seed, world::PLAYER_NONE)
+                .map_err(|e| e.to_string())
+                .and_then(|mut run| {
+                    run.advance(ticks + 1).map_err(|e| e.to_string())?;
+                    Ok(run.state.play.as_ref().unwrap().state["answers"].clone())
+                });
+            let answers = match answers {
+                Ok(answers) => answers,
+                Err(e) => {
+                    wrong.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            for (i, want) in row["expect"]["methods"].as_array().into_iter().flatten().enumerate() {
+                let got = &answers[format!("call{i}")];
+                let method = &case["calls"][i]["method"];
+                if want.get("result").is_some_and(|want| !agrees(got, want)) || got.is_null() {
+                    wrong.push(format!("{name}: {method} gave {got}, not {}", want["result"]));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

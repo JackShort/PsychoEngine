@@ -20,30 +20,6 @@ SYSTEM = "/usr/bin:/bin:/usr/sbin:/sbin"
 def write(file, value):
     file.write_text(json.dumps(value,indent=2)+"\n")
 
-def source_registry(root):
-    """Project the retained release index onto the exact local package versions."""
-    raw = (root / "index.json").read_bytes()
-    index = json.loads(raw)
-    assert index["schema"] == 1
-    def canonical(data):
-        return (json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
-    assert canonical(index) == raw, "Noncanonical release index"
-    releases = {(r["id"], r["version"]): r for r in index["packages"]}
-    assert len(releases) == len(index["packages"]), "Duplicate package release"
-    assert list(releases) == sorted(releases), "Unexpected release order"
-    expected = {}
-    for manifest in sorted((root / "plugins").glob("*/plugin.json")):
-        package = json.loads(manifest.read_bytes())
-        name = manifest.parent.name
-        assert package["id"] == name, "Mismatched source package"
-        key = name, package["version"]
-        assert key in releases, f"Unindexed source package {key}"
-        expected[name] = releases[key]
-    assert expected, "Empty source registry"
-    active = canonical({"schema": 1, "packages": [expected[k] for k in sorted(expected)]})
-    return expected, hashlib.sha256(active).hexdigest(), {
-        "count": len(releases), "sha256": hashlib.sha256(raw).hexdigest()}
-
 def run(args, cwd, env, denied=False):
     p = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=210)
     if bool(p.returncode) != denied:
@@ -55,7 +31,7 @@ def mcp(exe, cwd, env):
     with subprocess.Popen([exe,"mcp","--direct"],cwd=cwd,env=env,text=True,
                           stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
         seq = 0
-        observed = dict(changes=0)
+        observed = {}
         def send(method, params=None, notify=False):
             nonlocal seq
             seq += 1
@@ -67,7 +43,6 @@ def mcp(exe, cwd, env):
                 return
             reply = json.loads(proc.stdout.readline())
             while reply.get('method')=='notifications/tools/list_changed' and 'id' not in reply:
-                observed['changes'] += 1
                 reply = json.loads(proc.stdout.readline())
             assert reply["id"] == seq and "result" in reply, reply
             return reply["result"]
@@ -86,50 +61,41 @@ def mcp(exe, cwd, env):
             tools = {t["name"] for t in send("tools/list")["tools"]}
             assert {"session_open","script_run","project_create","build_create","export_web"} <= tools
             observed.update(server=info["serverInfo"],tools=len(tools))
-            yield tool, observed, lambda: {t["name"] for t in send("tools/list")["tools"]}
+            yield tool, observed
             assert send("ping") == {}
         finally:
             proc.stdin.close()
             assert proc.wait(timeout=14) == 0
 
 AUTHOR = """
-const phase = await call("plugin.run",{id:"phase",args:[30],tick:65})
-if(phase.report.result.value!==5) throw Error("phase failed")
-const change = await studio().scene.update([
+const {presets} = await call("ocean.describe",{})
+const sea = {...presets.shore,level:-.14,wind:[-3,2],current:[-.32,.1],seed:11}
+const setup = await call("water.configure",{base:ctx.revision,value:{spectral:sea},requestKey:ctx.task+"/sea"})
+const change = await call("scene.patch",{base:setup.revision,requestKey:ctx.task+"/scene",ops:[
   {op:"game.set",field:"play.controls",value:{move:true}},
   {op:"game.set",field:"play.sdk",value:{version:1}},
   {op:"terrain.configure",value:{form:"flat",water:"dry",elevation:-12}},
   {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,1.8,5]},
   {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,1,0]},
-  {op:"create",id:"seed",at:[0,1,0],components:{
+  {op:"create",id:"seed",at:[0,1,0],components:{Driver:{},
     Body:{kind:"kinematic",shape:{type:"capsule",radius:.59,halfHeight:.41}},Visual:{
     kind:"capsule",size:[1.18,2,1.18],segments:32,color:"#eb6825",roughness:.34}}},
   {op:"create",id:"pedestal",at:[0,-.08,0],components:{Visual:{
     kind:"cylinder",size:[4,.16,4],segments:32,color:"#243b50",bevel:.04}}},
+  {op:"game.set",field:"rules",value:"game"},
   {op:"script.set",id:"game",source:ctx.input.game}
-])
-return {phase:phase.report.result.value,revision:change.revision}
+]})
+return {revision:change.revision}
 """
 GAME = """
-function step(f) {
-  const s=f.state, ocean=f.extension("ocean").methods
-  if(f.tick===1) ocean.configure("sea",{
-    level:-.14,wind:[-3,2],weather:0,fetch:12000,current:[-.32,.1],
-    swellA:[1,0,.11,12],swellB:[0,1,.055,8],seed:11,sources:511,foamLife:1
-  })
-  if(f.results.sea && !f.results.sea.accepted) throw Error("Ocean configuration failed")
-  if(f.tick>=2) {
-    const probe=f.scene({type:"water",point:[0,0,0]})
-    s.wave=probe.height
-    s.sea=probe.id
-  }
+return {step(f) {
+  const s=f.state
+  const {wet,height}=f.plugin("ocean").methods.surface({point:[0,0,0]})
+  s.wet=wet
+  s.wave=height
   s.travel=(s.travel||0)+(f.input.moveY||0)
-  if (f.tick===2) s.phase=f.plugins.clock.value
-  const x=Math.min(1,s.travel*.025)
-  return {state:s,actors:{seed:{translation:[x,1,0]}},
-    plugins:{clock:{plugin:"phase",args:[30]}}}
-}
-return {step}
+  return {state:s,actors:{seed:{translation:[Math.min(1,s.travel*.025),1,0]}}}
+}}
 """
 class Trial:
     def __init__(self, args):
@@ -168,50 +134,25 @@ class Trial:
         assert self.pe("browser","verify")["verified"]
         assert "previous" in self.pe("rollback",denied=True)
         report = dict(version=self.version,inventory=doctor["inventory"],schema=doctor["schema"])
-        with mcp(self.exe,self.out,self.env) as (tool, info, refresh):
+        with mcp(self.exe,self.out,self.env) as (tool, info):
             report["mcp"] = info
             tool("project_create",path=str(self.project),template="blank",id="capsule",requestKey="game")
             opened = tool("session_open",project=str(self.project),branch="main",requestKey="open",
                           capabilities=["read","stage","commit","execute","acquire"])
             self.sid = opened["session"]
-            # Resolve the exact source registry in the product, including its mixed
-            # sources directory. No Rust, Python, Git or external build scripts on PATH.
-            expected, active_digest, report["retainedIndex"] = source_registry(ROOT)
-            registry = self.call("registry.add",id="official",source=str(ROOT),layout="sources",
-                                 requestKey="import-catalog")
-            assert registry["digest"] == active_digest, (registry["digest"], active_digest)
-            assert registry["releases"] == len(expected)
-            report["registry"] = dict(count=registry["releases"],sha256=registry["digest"])
-            base = opened["revision"]
-            reviewed = json.loads((ROOT/"permissions.json").read_bytes())
-            for name in ("phase","ocean"):
-                pin = expected[name]
-                query = self.call("plugin.package.search",query=name,registry="official")
-                assert any(r["id"]==name and r["sha256"]==pin["sha256"] for r in query["rows"])
-                applied = self.call("plugin.package.install",id=name,version=pin["version"],
-                                    registry="official",base=base,sha256=pin["sha256"],
-                                    allow={name:reviewed[name]},requestKey="install-"+name)
-                base = applied["revision"]
-                assert applied["details"]["lock"][name]["sha256"] == pin["sha256"]
-            report["plugins"] = applied["details"]["lock"]
             example = (ROOT/"plugins/ocean/examples/use.psy").read_text()
             wave = tool("script_run",source=example,session=self.sid,requestKey="sample-wave")["result"]
-            assert wave["wet"] and wave["normal"][1] > 0
+            assert wave["wet"] and wave["up"] > 0, wave
             report["ocean"] = wave
-            after = refresh()
-            methods = self.call("plugin.tools",id="ocean")["rows"]
-            assert info["changes"] > 0 and methods and all(m["mcp"] in after for m in methods)
-            info["installedTools"] = len(after)
             result = tool("script_run",source=AUTHOR,input={"game":GAME},session=self.sid,
                           requestKey="compose")["result"]
-            assert result["phase"] == 5
             rev = result["revision"]
             started = self.call("run.start",revision=rev,requestKey="start")["run"]
             advanced = self.call("run.step",run=started,expectedTick=0,ticks=4,requestKey="advance")
             assert advanced["tick"] == 4 and not advanced["error"], advanced.get("error")
             snapshot = self.call("play.inspect",run=started)["state"]
-            assert snapshot["phase"] == 1 and snapshot["travel"] == 0, snapshot
-            assert snapshot["sea"] == "ocean" and abs(snapshot["wave"]) < 1, snapshot
+            assert snapshot["travel"] == 0, snapshot
+            assert snapshot["wet"] and 0 < abs(snapshot["wave"]) < 2, snapshot
             report.update(state=snapshot,revision=rev,session=self.sid)
             self.call("workspace.sync",base=rev,requestKey="sync")
             job = tool("build_create",session=self.sid,revision=rev,requestKey="seal")
@@ -242,7 +183,7 @@ class Trial:
             assert self.pe("versions")["active"]==self.version
             assert (self.home/".zshrc").read_text() == profile
         write(self.out/"prepared.json", report)
-        print("Installed MCP, package, script, simulation and export passed",bid)
+        print("Installed MCP, plugin, script, simulation and export passed",bid)
     def selection_checks(self):
         # The project and the running desktop use different engine versions.
         # Observe the version through actual stdio server greetings.
@@ -402,11 +343,11 @@ class Trial:
             stamp = captured["stamp"]
             state = captured["gameplay"]["state"]
             write(self.out/"capture.json",captured)
-            assert state["sea"]=="ocean" and state["wave"] != prep["state"]["wave"]
+            assert state["wet"] and state["wave"] != prep["state"]["wave"]
             assert stamp["tick"] == captured["gameplay"]["tick"] > 1
             assert stamp["gpuFrame"] == captured["renderer"]["frame"] == captured["passes"]["graph"]["frame"]
             assert captured["artifact"]["kind"]=="image/png" and captured["input"]["held"]["moveY"]==1
-            assert state["phase"] == 1 and state["travel"] > 0, state
+            assert state["travel"] > 0, state
             change("input",attachment=control,actions=[dict(type="up",key="w")])
             change("detach",attachment=control)
             change("detach",attachment=read)
