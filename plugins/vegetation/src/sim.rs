@@ -699,7 +699,7 @@ impl VegetationState {
     }
 
     // ========================================================================
-    // Psychoscript Commands & Queries (100% Parity with api/extensions.d.ts)
+    // Psychoscript Commands & Queries
     // ========================================================================
 
     pub fn execute_command(&mut self, method: &str, args: &Value, ctx: &mut TickCtx<'_>) -> Result<Value> {
@@ -1990,7 +1990,7 @@ impl SimPlugin for VegetationPlugin {
 }
 
 // ============================================================================
-// Psychoscript Schema (Full Parity with api/extensions.d.ts + native bend/trample)
+// Psychoscript Schema
 // ============================================================================
 
 fn build_script_schema() -> PluginScriptSchema {

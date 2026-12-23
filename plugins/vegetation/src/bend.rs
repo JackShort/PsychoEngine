@@ -1,8 +1,7 @@
 //! Deterministic swept-disk trampling/bend solver, wind-sway response,
 //! and procedural GPU foliage instance placement for `pe-vegetation`.
 //!
-//! Matches the exact math of `runtime/fields.psy` (`sweep`, `coating`) and
-//! `crates/art/src/cover.rs` (slope, road clearance, shoreline bank clearance),
+//! Places plants by the rules of `crates/art/src/cover.rs` (slope, road clearance, shoreline bank clearance),
 //! using portable `libm` / `glam` scalar operations for cross-platform bit-exact replay.
 
 use crate::ecology::{SurfaceSample, unit};
@@ -44,8 +43,8 @@ pub struct BendEvaluation {
     pub clipped: bool,
 }
 
-/// Evaluate swept-disk contacts against a plant stem at `point = [x, z]`, matching
-/// `plantFields.sweep` in `runtime/fields.psy`.
+/// Evaluate swept-disk contacts against a plant stem at `point = [x, z]`, with
+/// the distance to the whole path of each contact.
 pub fn sweep_bend(
     point: [f32; 2],
     sources: &[BendContact],

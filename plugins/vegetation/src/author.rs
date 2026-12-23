@@ -578,8 +578,8 @@ pub fn cook_handle(method: &str, args: &Value) -> ResultOf<Value> {
                 "ages": "0..1"
             },
             "source": {
-                "species": "Resolved recipe for vegetation.generate or Workshop.generate",
-                "population": "Configuration for Population.preview, with named biomes from presets/biomes.json"
+                "species": "Resolved recipe for vegetation.generate in examples/lib/plants.psy",
+                "population": "Configuration for vegetation.compile, with named biomes from presets/biomes.json"
             },
             "examples": {
                 "biome": {"preset": "woodland", "patch": {"bounds": [-28, -34, 28, 20], "cellM": 28}, "layer": {"name": "cover", "fields": {"densityHa": 2250}}},
@@ -1086,7 +1086,7 @@ mod species {
             "recommendedGuild": guild(r),
             "budget": r["budget"],
             "readyFor": "vegetation.generate",
-            "scope": "Recipe validity only. Run the project cook to check its site, mesh budget and source permissions."
+            "scope": "Recipe validity only. examples/lib/plants.psy builds the model of a recipe and checks its mesh budget."
         });
         if method == "compile" {
             let command = traits(r, args)?;
@@ -1671,7 +1671,7 @@ mod population {
             "unmatched": unmatched.iter().take(32).collect::<Vec<_>>(),
             "scatterCentres": centres,
             "batches": batches.len(),
-            "readyFor": if unmatched.is_empty() { "Population.preview" } else { "review unmatched overrides" },
+            "readyFor": if unmatched.is_empty() { "vegetation.compile" } else { "review unmatched overrides" },
             "scope": "Counts include landmarks and propagated children. byLayer counts base scatter only. Terrain, competition and exclusions run in the planner."
         });
 
