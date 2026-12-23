@@ -219,7 +219,7 @@ impl TryFrom<Snapshot> for Physics {
             e.impulse = zero(e.impulse);
             e.penetration = zero(e.penetration);
         }
-        let p = Self(data);
+        let p = Self(data.into());
         p.validate()?;
         Ok(p)
     }
