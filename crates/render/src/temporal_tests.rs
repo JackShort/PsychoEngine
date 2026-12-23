@@ -343,3 +343,36 @@ fn a_thin_moving_straw_keeps_its_strength_and_leaves_no_copy() {
         }
     }
 }
+
+#[test]
+fn the_bars_of_a_still_grille_do_not_flash() {
+    let Some(bench) = Bench::new() else { return };
+    // Some jitter phases miss every bar of a dense grille at once. Taken for
+    // something that has left, up to two thirds of the picture flashed.
+    for (bars, shine, limits) in [("plain", 0., [60, 60, 15]), ("metal", 4., [2400, 1500, 45])] {
+        for ((width, period), limit) in [(0.5, 2.3), (0.8, 3.1), (2., 5.1)].into_iter().zip(limits) {
+            let grille = |p: Vec2| {
+                let across = (p.y + 0.03 * p.x).rem_euclid(period);
+                if across >= width {
+                    return (Vec3::splat(0.01), GROUND + 0.1);
+                }
+                let hot = shine > 0. && (across - width * 0.3).abs() < 0.12;
+                (vec3(1., 0.95, 0.85) * if hot { shine } else { 0.25 }, GROUND)
+            };
+            // The renderer leaves a trace of motion on a movable object at rest.
+            let rest = |p: Vec2| vec2((p.x * 7.3).sin(), (p.y * 5.1).cos()) * 0.004;
+            let frames = bench.film(1., 48, |p, _| {
+                let (c, depth) = grille(p);
+                (c, depth, rest(p))
+            }, |n| n >= 40);
+            let flashing = (0..frames[0].len())
+                .filter(|&i| {
+                    let (lo, hi) = frames.iter().fold((f32::MAX, 0f32), |(lo, hi), f| (lo.min(f[i]), hi.max(f[i])));
+                    (hi - lo) * 255. >= 32.
+                })
+                .count();
+            eprintln!("{bars} bars {width} wide every {period}: {flashing} pixels flash");
+            assert!(flashing <= limit, "{bars} bars {width} wide every {period}: {flashing} pixels flash");
+        }
+    }
+}
