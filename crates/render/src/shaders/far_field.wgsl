@@ -18,7 +18,6 @@ struct U {
     direct: vec4f,
     ambient: vec4f,
     aerial: vec4f,
-    horizon: vec4f,
     screen: vec4f,
     origin_cell: vec4i,
     world_phase: vec4f,
@@ -30,7 +29,7 @@ struct U {
     sun_depth: vec4f, // metres spanned by clip depth
     sun_mid: vec4f,   // clip depth of the centre
     sun_more: vec4f,  // cascade count, detail cascade ready, its texel size
-    // How the sky lights a model: 0 by height alone, 1 by `sky_diffuse` turned
+    // How the sky lights a surface: 0 by height alone, 1 by `sky_diffuse` turned
     // by the angle that follows and scaled, 2 by `sky_diffuse` as it is. Then
     // the scale, and what `sky_image` holds as in global.wgsl.
     sky: vec4f,
@@ -41,6 +40,8 @@ struct U {
 @group(0) @binding(1) var far_pair: texture_depth_2d_array;
 @group(0) @binding(2) var far_distant: texture_depth_2d_array;
 @group(0) @binding(3) var sun_filter: sampler_comparison;
+@group(0) @binding(4) var far_sky: texture_2d<f32>;
+@group(0) @binding(5) var far_wrap: sampler;
 
 struct V {
     @builtin(position) pos: vec4f,
@@ -365,6 +366,54 @@ fn far_umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     return sun_walk(p, n, sun);
 }
 
+// Match environment_diffuse in global.wgsl.
+fn far_sky_light(n: vec3f) -> vec3f {
+    if u.sky.x < .5 {
+        return u.ambient.rgb * mix(.22, 1., clamp(.5 + .5 * n.y, 0., 1.));
+    }
+    let turn = select(u.sky.y, 0., u.sky.x > 1.5);
+    let m = vec3f(cos(turn) * n.x - sin(turn) * n.z, n.y, sin(turn) * n.x + cos(turn) * n.z);
+    let a = u.sky_diffuse[0].rgb + u.sky_diffuse[1].rgb * m.x + u.sky_diffuse[2].rgb * m.y + u.sky_diffuse[3].rgb * m.z;
+    let b = u.sky_diffuse[4].rgb * (m.x * m.y) + u.sky_diffuse[5].rgb * (m.y * m.z) + u.sky_diffuse[6].rgb * (m.z * m.x);
+    let c = u.sky_diffuse[7].rgb * (3. * m.y * m.y - 1.) + u.sky_diffuse[8].rgb * (m.x * m.x - m.z * m.z);
+    return max(vec3f(0.), a + b + c) * select(u.ambient.rgb, vec3f(u.sky.z), u.sky.x > 1.5);
+}
+// The sky that distance fades to. Match horizon in global.wgsl.
+fn far_horizon(v: vec3f) -> vec3f {
+    let size = vec2f(textureDimensions(far_sky, 0));
+    let around = .5 + atan2(v.z, v.x + .000001) * .159154943;
+    let down = acos(clamp(v.y, -1., 1.)) * .318309886;
+    if u.sky.w > 1.5 {
+        let edge = 1. / 2048.;
+        let c = textureSampleLevel(far_sky, far_wrap, vec2f(around + u.sky.y / 6.28318531, clamp(down, edge, 1. - edge)), 0.).rgb;
+        return (exp2(c * 15.) - 1.) * (1. / 512.) * u.zenith.rgb;
+    }
+    if u.sky.w > .5 {
+        return u.zenith.rgb;
+    }
+    if u.sky.x > 1.5 {
+        let edge = .5 / max(1., size.y);
+        return textureSampleLevel(far_sky, far_wrap, vec2f(around, clamp(down, edge, 1. - edge)), 0.).rgb;
+    }
+    let t = vec2f((1. - dot(v, u.sun.xyz)) * .5, v.y);
+    let uv = (.5 + sqrt(clamp(t, vec2f(0.), vec2f(1.))) * (size - 1.)) / size;
+    return textureSampleLevel(far_sky, far_wrap, uv, 0.).rgb;
+}
+// Match aerial_transmittance in global.wgsl.
+fn far_air(p: vec3f, d: f32) -> f32 {
+    let h = max(vec2f(0.), vec2f(u.eye.y, p.y) - u.aerial.z) / max(.001, u.aerial.y);
+    let span = abs(h.y - h.x);
+    let density = exp(-min(h.x, h.y)) * select(1. - span * .5, (1. - exp(-span)) / max(.0001, span), span > .001);
+    return exp(-d * (u.aerial.x * density + u.aerial.w));
+}
+// The sky as a surface mirrors it. The part of the lobe is after Karis 2014.
+fn far_mirror(n: vec3f, eye: vec3f, f0: vec3f, rough: f32) -> vec3f {
+    let r = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
+    let nv = max(abs(dot(n, eye)), .02);
+    let ab = vec2f(-1.04, 1.04) * (min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y) + r.zw;
+    return (f0 * ab.x + ab.y) * far_sky_light(reflect(-eye, n));
+}
+
 // Highlight of light from `L`, for a squared lobe width `a2`.
 fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
     let ndl = max(dot(n, L), 0.0);
@@ -526,21 +575,13 @@ fn light(v: V, m: Matter) -> Pixel {
     let direct_spec = spec * u.direct.rgb * (ndl * 0.26 * shadow);
     let backlit = albedo * u.direct.rgb * (pow(max(dot(-Vdir, L), 0.0), 3.0) * translucency * shadow);
 
-    let sky_hemi = u.ambient.rgb * (0.55 + 0.45 * n.y);
-    let refl_y = clamp(reflect(-Vdir, n).y * 0.5 + 0.5, 0.0, 1.0);
-    let env_spec = fresnel * mix(u.ambient.rgb * 0.35, u.horizon.rgb * 0.80, refl_y) * (1.0 - roughness * 0.72);
-    let ambient_term = (albedo * (1.0 - metallic) * sky_hemi + env_spec) * ao;
+    let ambient_term = (albedo * (1.0 - metallic) * far_sky_light(n) + far_mirror(n, Vdir, f0, roughness)) * ao;
     let emissive_term = max(albedo, vec3f(0.15)) * emission;
 
     var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;
     c += far_lamps(v.p, n, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), Vdir, albedo * (1.0 - metallic), f0, a2);
 
-    // Atmospheric aerial perspective with subtle forward sun scattering.
-    let h = max(0., v.p.y - u.aerial.z) / max(0.001, u.aerial.y);
-    let through = exp(-d * (u.aerial.x * exp(-h) + u.aerial.w));
-    let sun_scatter = pow(max(dot(-Vdir, L), 0.0), 6.0) * u.direct.rgb * 0.045;
-    let fog_color = u.horizon.rgb + sun_scatter * (1.0 - through);
-    return pixel(v, mix(fog_color, c, through));
+    return pixel(v, mix(far_horizon(-Vdir), c, far_air(v.p, d)));
 }
 fn pixel(v: V, c: vec3f) -> Pixel {
     var o: Pixel;

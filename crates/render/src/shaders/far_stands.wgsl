@@ -1,8 +1,6 @@
 // Models of cells that are not live. Each is one upright card that shows the
 // pictures of its model from the three nearest directions, moved by their
 // depth so that they agree with each other.
-@group(0) @binding(4) var far_sky: texture_2d<f32>;
-@group(0) @binding(5) var far_wrap: sampler;
 struct Stand {
     @location(0) at: vec3f, // from the centre of its cell
     // Its row in `cells`, and in the top bit whether its model stands too.
@@ -145,46 +143,6 @@ fn seen(eye: vec3f, ray: vec3f, frame: u32, lod: f32) -> Seen {
     o.p = q * o.color.a;
     return o;
 }
-// Match environment_diffuse in global.wgsl.
-fn stand_sky(n: vec3f) -> vec3f {
-    if u.sky.x < .5 {
-        return u.ambient.rgb * mix(.22, 1., clamp(.5 + .5 * n.y, 0., 1.));
-    }
-    let turn = select(u.sky.y, 0., u.sky.x > 1.5);
-    let m = vec3f(cos(turn) * n.x - sin(turn) * n.z, n.y, sin(turn) * n.x + cos(turn) * n.z);
-    let a = u.sky_diffuse[0].rgb + u.sky_diffuse[1].rgb * m.x + u.sky_diffuse[2].rgb * m.y + u.sky_diffuse[3].rgb * m.z;
-    let b = u.sky_diffuse[4].rgb * (m.x * m.y) + u.sky_diffuse[5].rgb * (m.y * m.z) + u.sky_diffuse[6].rgb * (m.z * m.x);
-    let c = u.sky_diffuse[7].rgb * (3. * m.y * m.y - 1.) + u.sky_diffuse[8].rgb * (m.x * m.x - m.z * m.z);
-    return max(vec3f(0.), a + b + c) * select(u.ambient.rgb, vec3f(u.sky.z), u.sky.x > 1.5);
-}
-// The sky that distance fades to. Match horizon in global.wgsl.
-fn stand_horizon_sky(v: vec3f) -> vec3f {
-    let size = vec2f(textureDimensions(far_sky, 0));
-    let around = .5 + atan2(v.z, v.x + .000001) * .159154943;
-    let down = acos(clamp(v.y, -1., 1.)) * .318309886;
-    if u.sky.w > 1.5 {
-        let edge = 1. / 2048.;
-        let c = textureSampleLevel(far_sky, far_wrap, vec2f(around + u.sky.y / 6.28318531, clamp(down, edge, 1. - edge)), 0.).rgb;
-        return (exp2(c * 15.) - 1.) * (1. / 512.) * u.zenith.rgb;
-    }
-    if u.sky.w > .5 {
-        return u.zenith.rgb;
-    }
-    if u.sky.x > 1.5 {
-        let edge = .5 / max(1., size.y);
-        return textureSampleLevel(far_sky, far_wrap, vec2f(around, clamp(down, edge, 1. - edge)), 0.).rgb;
-    }
-    let t = vec2f((1. - dot(v, u.sun.xyz)) * .5, v.y);
-    let uv = (.5 + sqrt(clamp(t, vec2f(0.), vec2f(1.))) * (size - 1.)) / size;
-    return textureSampleLevel(far_sky, far_wrap, uv, 0.).rgb;
-}
-// Match aerial_transmittance in global.wgsl.
-fn stand_air(p: vec3f, d: f32) -> f32 {
-    let h = max(vec2f(0.), vec2f(u.eye.y, p.y) - u.aerial.z) / max(.001, u.aerial.y);
-    let span = abs(h.y - h.x);
-    let density = exp(-min(h.x, h.y)) * select(1. - span * .5, (1. - exp(-span)) / max(.0001, span), span > .001);
-    return exp(-d * (u.aerial.x * density + u.aerial.w));
-}
 // The light that a live model gets in main.wgsl, without what cannot be seen
 // from afar. `leaf` is how much of the surface is foliage, and `roof` what the
 // models around it hold back from above.
@@ -207,17 +165,13 @@ fn light_stand(v: V, albedo: vec3f, rough: f32, leaf: f32, roof: f32) -> Pixel {
     let shade = min(far_umbra(v.p, n * mix(1., clamp(ndl * 5., -1., 1.), leaf), L), exp(-roof / max(L.y, .2)));
     let sun = u.direct.rgb * shade;
     let open = mix(1., exp(-roof), .7);
-    let bounce = stand_sky(n * mix(1., .44 / 1.56, leaf)) * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
+    let bounce = far_sky_light(n * mix(1., .44 / 1.56, leaf)) * (vec3f(1.) + vec3f(.52, .56, .43) * leaf) * open;
     let f0 = vec3f(.04);
     let a = max(rough * rough, .006);
-    // Environment part of the lobe, after Karis 2014.
-    let r = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
-    let nv = max(abs(ndv), .02);
-    let ab = vec2f(-1.04, 1.04) * (min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y) + r.zw;
     var c = albedo * (sun * lambert * .31831 + bounce);
-    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + (f0 * ab.x + ab.y) * stand_sky(reflect(-eye, n)) * open) * mix(1., .244, leaf);
+    c += (far_gloss(n, eye, L, f0, a * a) * sun * max(ndl, 0.) + far_mirror(n, eye, f0, rough) * open) * mix(1., .244, leaf);
     c += far_lamps(v.p, n, n, eye, albedo, f0, a * a);
-    return pixel(v, mix(stand_horizon_sky(-eye), c, stand_air(v.p, d)));
+    return pixel(v, mix(far_horizon(-eye), c, far_air(v.p, d)));
 }
 @fragment fn shade_stand(v: S) -> Pixel {
     if v.scale.w < .999 && bayer4(vec2u(v.pos.xy)) >= v.scale.w {

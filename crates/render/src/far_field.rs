@@ -32,7 +32,6 @@ struct Uniform {
     direct: [f32; 4],
     ambient: [f32; 4],
     aerial: [f32; 4],
-    horizon: [f32; 4],
     screen: [f32; 4],
     origin_cell: [i32; 4],
     world_phase: [f32; 4],
@@ -54,7 +53,7 @@ pub(crate) struct SunMaps<'a> {
     pub pair: &'a w::TextureView,
     pub distant: &'a w::TextureView,
     pub filter: &'a w::Sampler,
-    /// The sky as distant models fade into it, and its sampler.
+    /// The sky that ground and distant models fade into, and its sampler.
     pub sky: &'a w::TextureView,
     pub wrap: &'a w::Sampler,
 }
@@ -621,7 +620,6 @@ impl Field {
             direct: f.direct.to_array(),
             ambient: sky.extend(1.).to_array(),
             aerial: f.aerial.to_array(),
-            horizon: (sky * 1.15 + f.direct.truncate() * 0.04).extend(1.).to_array(),
             screen: Vec4::new(f.screen.x, f.screen.y, self.reach, f.clip_planes.y).to_array(),
             origin_cell: [self.origin[0], self.origin[1], self.origin[2], self.cell_size as i32],
             world_phase: [phase[0], phase[1], phase[2], f.eye.w],
@@ -1408,7 +1406,8 @@ mod tests {
         assert_eq!(names, ["terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
-        assert_eq!(std::mem::size_of::<Uniform>(), 1872);
+        let (_, u) = module.types.iter().find(|(_, t)| t.name.as_deref() == Some("U")).unwrap();
+        assert_eq!(std::mem::size_of::<Uniform>(), u.inner.size(module.to_ctx()) as usize);
         assert_eq!(std::mem::size_of::<Uniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<GpuInstance>() as u64, INSTANCE_BYTES);
         assert_eq!(TERRAIN_BYTES, 24);
