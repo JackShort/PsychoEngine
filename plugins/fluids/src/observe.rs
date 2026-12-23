@@ -1,7 +1,6 @@
 //! Bounded read-only queries over the committed coarse fluid state.
 //!
-//! Preserves 100% Psychoscript method and field-name parity with `fluids.d.ts`
-//! and `METHODS.md`: `validate`, `detailInfo`, `radiation`, `transfer`,
+//! METHODS.md describes them: `validate`, `detailInfo`, `radiation`, `transfer`,
 //! `sample`, `sampleBatch`, `volume`, `inspect`, `profile`, `contact`,
 //! `visibility`, `flux`, `slice`, and `fieldAt`.
 

@@ -4,7 +4,7 @@ A region can opt into a second, much finer simulation that runs on the GPU. It i
 
 | | Committed solver | Detailed layer |
 | --- | --- | --- |
-| Runs in | Wasm guest, every platform | WebGPU, only while something is drawn |
+| Runs in | The plugin on the CPU, every platform | WebGPU, only while something is drawn |
 | Size | Up to 320 cells and 96 parcels | 262,144 cells and 131,072 particles on Standard, 65,536 cells and 32,768 particles on Compact |
 | Used for | Queries, contacts, volume, light, saves, network play | Flames, smoke, shadows on the ground, water, mud, spray |
 | Exactness | Bit-exact on every platform | Repeats on one device. Another GPU can differ in the last bits |
@@ -15,17 +15,16 @@ Use it on `gas3d`, `shallow` and `flip3d` regions in combined or visual mode. Pl
 
 | Preset | What it shows |
 | --- | --- |
-| [campfire](templates/campfire.json) | A 2.2 × 3.2 × 2.2 m fire that lights its surroundings |
-| [blaze](templates/blaze.json) | A burning building with flames from two windows and the roof, and rolling smoke that shades the street |
-| [burst](templates/burst.json) | A ruptured pipe: a jet, spray, foam and a pool around a crate |
-| [mud](templates/mud.json) | A slow mud slide that piles up against two rocks and keeps its shape |
+| [campfire](src/data/presets/campfire.json) | A 2.2 × 3.2 × 2.2 m fire that lights its surroundings |
+| [blaze](src/data/presets/blaze.json) | A burning building with flames from two windows and the roof, and rolling smoke that shades the street |
+| [burst](src/data/presets/burst.json) | A ruptured pipe: a jet, spray, foam and a pool around a crate |
+| [mud](src/data/presets/mud.json) | A slow mud slide that piles up against two rocks and keeps its shape |
 
-Create one with the installed tools, or pass the file to [prepare.psy](templates/prepare.psy).
+Start one with `fluids.create`. It returns the recipe, its cost and any findings.
 
 ```js
-const fluids = (await studio().plugin("fluids")).methods
-const made = await fluids.create({preset: "campfire"})
-return made.report.allocation.detail
+const made = await call("fluids.create", {preset: "campfire"})
+return made.allocation.detail
 ```
 
 In a recipe, add a `detail` object to a region and an optional `nozzle` object to an emitter. `enabled` must be explicit.
@@ -40,7 +39,7 @@ In a recipe, add a `detail` object to a region and an optional `nozzle` object t
 From a running game, call `detail` after `create`. A repeated call replaces all settings. The picture continues unless the grid itself must change.
 
 ```js
-const gas = f.extension("fluids").methods
+const gas = f.plugin("fluids").methods
 if (f.tick === 2) gas.detail("look", {region: 1, enabled: true, turbulence: 5, fuelRatio: 1.5})
 ```
 
@@ -71,7 +70,7 @@ The region's `material` still sets density, viscosity, damping, tint, absorption
 
 `nozzle` moves or narrows the opening of one emitter in the detailed layer. The committed cells are often half a metre wide, so a 7 cm pipe has to be wider there. The committed emitter still decides how much fluid enters. It takes `region`, `source`, the same shape fields as an emitter, and `remove`.
 
-`detailInfo` returns the chosen grid, cell size, particle count and liquid capacity for both profiles. The [authoring tools](cook/README.md) report the same numbers before anything runs, together with warnings.
+`detailInfo` returns the chosen grid, cell size, particle count and liquid capacity for both profiles. `fluids.compile` and `fluids.budget` report the same numbers before anything runs, together with warnings.
 
 ### Choosing the size
 
@@ -87,11 +86,11 @@ The region's `material` still sets density, viscosity, damping, tint, absorption
 - **Skipped ticks.** Gaps of up to 12 ticks keep the simulation and still release the exact amount of liquid. The motion itself advances by at most three ticks per drawn frame.
 - **Seeks, restores and lost devices.** The detailed state is never saved. After a longer jump, a rewind, a restore or a new device, the layer starts again from the committed state. A liquid returns at once with the right volume and shape. Smoke returns in its coarse shape, and flames need about a second to build up again.
 - **Film.** Pass `pluginHistory: "ticks"` to `film.plan`, `film.preview` or `film.direct`. Frames then repeat exactly on one device, in any order. Without it, each frame starts from the committed state and shows no developed flames or splashes.
-- **Split screen.** The engine draws only one view per frame when any render plugin is installed. It refuses a `views` request with two entries. This is not specific to the detailed layer.
+- **Split screen.** The engine draws only one view per frame while a plugin with its own render passes is on. It refuses a `views` request with two entries. This is not specific to the detailed layer.
 
 ## Cost
 
-Whole-frame GPU time on an Apple M2 Max, from timestamp queries. Each value is the middle one of three runs of 100 frames. "Off" is the same scene and camera with `enabled: false`, so it still includes the package's older reconstruction of the fluid.
+Whole-frame GPU time on an Apple M2 Max, from timestamp queries. Each value is the middle one of three runs of 100 frames. "Off" is the same scene and camera with `enabled: false`, so it still includes the reconstruction of the fluid.
 
 | Preset | Standard, 1920 × 1080: off | on | on, 95th percentile | Compact, 1280 × 720: off | on | on, 95th percentile |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -102,15 +101,13 @@ Whole-frame GPU time on an Apple M2 Max, from timestamp queries. Each value is t
 
 The detailed layer therefore added 1.0 to 4.4 ms on Standard and 1.5 to 2.6 ms on Compact. At 1080p on Standard these demo scenes were already slower than 60 frames per second without it. Mud costs most, because its viscosity needs extra solver passes.
 
-**Projects that install the package but do not use `detail` also pay a little.** The engine can skip an unused draw pass, but not a compute pass, so those passes start and stop at once. In the older fire and flood scenes this took about 0.6 ms on Compact, and between 0 and 1.2 ms on Standard, where runs varied by about as much.
+**Projects that use Fluids without `detail` also pay a little.** The engine can skip an unused draw pass, but not a compute pass, so those passes start and stop at once. In the older fire and flood scenes this took about 0.6 ms on Compact, and between 0 and 1.2 ms on Standard, where runs varied by about as much.
 
-The package reserves its GPU memory when it is installed, whether or not a region uses `detail`: 63,842,624 bytes instead of 17,592,896 before. It declares 28,443,658 compute invocations, 793,377 vertices and 52 passes. All of this fits the existing package limits, and no limit was raised. The renderer's own estimate for a whole scene was 304 to 339 MB on Standard and 142 to 155 MB on Compact. The two new channels bring the reserved channel bytes to 38,016.
-
-The package asks for **no new permission**.
+The plugin reserves its GPU memory when it is on, whether or not a region uses `detail`: 63,842,624 bytes, of which 46 MB are for the detailed layer. The renderer's own estimate for a whole scene was 304 to 339 MB on Standard and 142 to 155 MB on Compact.
 
 ## How it works
 
-One pool holds up to 512 bricks of 8 × 8 × 8 cells, or 128 bricks on Compact. The guest picks a brick grid that fits the region's shape and publishes 1,280 bytes per region and tick: material, sources, solids, fields, and running totals of released liquid. Counts are totals, so a renderer that misses ticks still releases the exact volume.
+One pool holds up to 512 bricks of 8 × 8 × 8 cells, or 128 bricks on Compact. The CPU solver picks a brick grid that fits the region's shape and publishes 1,280 bytes per region and tick: material, sources, solids, fields, and running totals of released liquid. Counts are totals, so a renderer that misses ticks still releases the exact volume.
 
 **Gas.** Velocity, smoke, heat, fuel and a short-lived reaction trace move with MacCormack advection [1, 2]. Fuel above the ignition level burns at a constant rate, which releases heat and soot and expands the gas, a simple form of the thin-flame model [3]. Buoyancy, cooling with a fourth-power term for hot soot, vorticity confinement [4] and small moving eddies follow. The grid stores velocity at cell centres, so the pressure step is an approximate projection [5], with a filter for the checkerboard mode that such grids allow.
 

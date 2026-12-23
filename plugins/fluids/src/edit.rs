@@ -1,8 +1,8 @@
 //! Native command handlers for all 15 Psychoscript fluid mutations.
 //!
 //! Validates inputs against exact `fields.json` ranges and returns canonical
-//! `{accepted, code, field, limit}` acknowledgements matching `METHODS.md` and
-//! `fluids.d.ts`.
+//! `{accepted, code, field, limit}` acknowledgements as in
+//! `METHODS.md`.
 
 use crate::detail::{Detail, Nozzle};
 use crate::math::{

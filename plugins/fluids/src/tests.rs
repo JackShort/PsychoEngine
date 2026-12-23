@@ -3,7 +3,7 @@
 //! - Fire, smoke, liquid, mud presets & detailed 3D GPU specification packing
 //! - Thermal blackbody `LightFeed` emission & centroid tracking
 //! - Deterministic binary `snapshot`/`restore` bit-exact replay (`b"PEFL"` v1)
-//! - Full 29-method Psychoscript API parity (`fluids.d.ts` / `METHODS.md`)
+//! - Full 29-method Psychoscript API parity (`METHODS.md`)
 //! - Entity `PluginData["fluids.*"]` + legacy `Extensions["fluids"]` fallback & dormant zero-cost
 //! - Authoring cooker (`feature = "author"`): all 10 `fluids.*` commands, schemas, `patch_op`
 //! - Render (`feature = "render"`): `naga` validation of ALL 30 WGSL shaders + live `wgpu` pipeline & lazy `DetailGpu` verification
@@ -324,6 +324,22 @@ fn all_five_solvers_run_and_satisfy_queries() {
         let prof = run_query(&state, &proj, "profile", json!({"region": 1}));
         assert_eq!(prof["found"], true);
         assert_eq!(prof["steps"], 6);
+
+        // A closed tank keeps its liquid. What went in must still be there after the sloshing.
+        if solver >= SOLVER_SHALLOW {
+            if solver == SOLVER_SHALLOW {
+                run_cmd(&mut state, &proj, "emitter",
+                    json!({"region": 1, "id": 1, "center": [-1.5, 1.0, 1.5], "flowM3s": 0.8, "velocity": [2.0, 0.0, 0.0]}));
+            }
+            step_state(&mut state, &proj, 60);
+            run_cmd(&mut state, &proj, "setFlow", json!({"region": 1, "source": 1, "flowM3s": 0.0}));
+            step_state(&mut state, &proj, 180);
+            let v = run_query(&state, &proj, "volume", json!({"region": 1}));
+            let of = |k: &str| v[k].as_f64().unwrap();
+            assert!(of("admitted") > 0.1, "solver {solver}: {v}");
+            let missing = of("initial") + of("admitted") - of("contained");
+            assert!(missing.abs() < 1e-3 * of("contained"), "solver {solver} lost {missing} m3: {v}");
+        }
     }
 
     // In a hole, and in a room under a landscape that has one, the ground is

@@ -51,7 +51,7 @@ pub const GPU_DETAIL_CHANNEL_BYTES: u32 =
 /// Legacy light channel bytes reported by `validate` / `profile` (2 * 64 B = 128 B).
 pub const GPU_LIGHT_BYTES: u32 = (GPU_SLOTS * 64) as u32;
 
-// Solver codes (matching METHODS.md & fluids.d.ts)
+// Solver codes (see METHODS.md)
 pub const SOLVER_GAS2D: u32 = 1;
 pub const SOLVER_GAS3D: u32 = 2;
 pub const SOLVER_SHALLOW: u32 = 3;
