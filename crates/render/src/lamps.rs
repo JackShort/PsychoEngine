@@ -6,7 +6,7 @@ use art::{
     *,
 };
 use serde_json::{Value, json};
-use world::{Entity, Presentation, Project, State, levels::stream::World};
+use world::{Entity, Presentation, Project, State, levels::{cells::Cell, stream::{Content, World}}};
 
 mod cells;
 mod film;
@@ -103,6 +103,26 @@ impl Lamps {
     pub fn sync(&mut self, run: &world::Run) -> Result<Vec3, String> {
         self.cells.sync(run)
     }
+    /// Whether these lamps already follow a streamed world. If not, they do
+    /// from now on, and every cell in reach has to be named again.
+    pub(crate) fn enter(&mut self, world: &std::sync::Arc<World>) -> bool {
+        self.cells.enter(world)
+    }
+    /// Take up a cell whose lamps count although it is not live.
+    pub(crate) fn learn(&mut self, content: &Content) {
+        self.cells.learn(content);
+    }
+    /// Name the learned cells whose lamps still count. `keep` tells which
+    /// others will not be learned again.
+    pub(crate) fn around(&mut self, ring: impl Iterator<Item = Cell>, keep: impl Fn(Cell) -> bool) {
+        self.cells.around(ring, keep);
+    }
+    /// The distance from the eye up to which every lamp is learned and may
+    /// shine. Live play starts at `start` metres and spreads to it, `whole`
+    /// pictures are there at once. Returns whether it is there.
+    pub(crate) fn reach(&mut self, metres: f32, start: f32, whole: bool) -> bool {
+        self.cells.reach(metres, start, whole)
+    }
     /// ID and shadow of the rows behind the sources.
     pub fn cell_shadows(&self) -> impl Iterator<Item = (&str, world::illumination::Shadow)> {
         self.cells.shadows()
@@ -112,7 +132,8 @@ impl Lamps {
         _manifest: &Manifest,
         state: &State,
         alpha: f32,
-        far: impl Fn(Vec3) -> f32,
+        eyes: &[Vec3],
+        whole: bool,
         overrides: Option<&[Radiance]>,
     ) -> &[Radiance] {
         self.overridden = overrides.is_some();
@@ -145,7 +166,7 @@ impl Lamps {
             };
             self.current.push(lamp);
         }
-        self.cells.sample(state, alpha, far, &mut self.current);
+        self.cells.sample(state, alpha, eyes, whole, &mut self.current);
         &self.current
     }
     pub fn cells_report(&self) -> Value {
@@ -227,7 +248,7 @@ mod tests {
         let mut lamps = Lamps::new(&project, None);
         let mut stale = Manifest::default();
         stale.lights.push(Radiance::point(vec3(1., 2., 3.), 6., Vec3::ONE, 500., 0.));
-        let sampled = lamps.sample(&stale, &state, 0., |_| 0., None);
+        let sampled = lamps.sample(&stale, &state, 0., &[Vec3::ZERO], true, None);
         assert!(sampled.is_empty(), "deleted entity lights must not remain active from scenery.lights");
         assert_eq!(lamps.source_count(), 0);
     }

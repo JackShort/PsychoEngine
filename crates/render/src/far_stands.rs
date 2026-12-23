@@ -99,6 +99,12 @@ pub(super) struct Stands {
     /// Cells in reach, nearest first, and the last ones not yet derived.
     ring: Vec<C3>,
     missing: Vec<C3>,
+    /// Whether any cell can hold a lamp, and where the eye was when the
+    /// lamps were told which cells count.
+    shines: bool,
+    lit: Option<[i32; 3]>,
+    /// Whether the light of those lamps still spreads outwards.
+    spreads: bool,
     known: HashMap<C3, Known>,
     /// By look. `None` for one that no picture can show.
     shapes: HashMap<u64, Option<Shape>>,
@@ -485,7 +491,7 @@ impl Stands {
     /// A number for what is known and drawn of the far cells, and whether that
     /// is all there is to know.
     pub(super) fn progress(&self) -> ((u64, usize), bool) {
-        ((self.version, self.missing.len()), self.missing.is_empty())
+        ((self.version, self.missing.len()), self.missing.is_empty() && !self.spreads)
     }
     /// `group` is the first bind group after those of the field.
     pub(super) fn draw(&self, pass: &mut w::RenderPass<'_>, pipeline: &RenderPipeline, group: u32) {
@@ -507,22 +513,22 @@ impl Renderer {
     /// `whole` leaves nothing for a later frame, as a film or still needs.
     pub(crate) fn far_models(&mut self, game: &Game, views: &[View], alpha: f32, whole: bool) -> Vec<Beyond> {
         let field = &mut self.cells;
-        let (Some(region), Some(live), Some(visuals)) = (
-            game.run.stream_region(),
-            game.run.active_level().and_then(|a| a.stream.as_ref()),
-            self.steady.world.visuals.as_ref(),
-        ) else {
+        let (Some(region), Some(live)) = (game.run.stream_region(), game.run.active_level().and_then(|a| a.stream.as_ref())) else {
             field.stands = Default::default();
             return vec![];
         };
         let world = &region.world;
         let manifest = &self.steady.world.manifest;
+        let lamps = &mut self.steady.lamps;
         let own = &mut field.stands;
-        if own.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
-            *own = stands::Stands { world: Some(world.clone()), baker: own.baker.take(), ..Default::default() };
+        // The lamps of far cells are found together with their models.
+        if !lamps.enter(world) || own.world.as_ref().is_none_or(|w| !Arc::ptr_eq(w, world)) {
+            let shines = !world::levels::stream::cell_lights(world).is_empty();
+            *own = stands::Stands { world: Some(world.clone()), shines, baker: own.baker.take(), ..Default::default() };
         }
         let far = world.stream.far;
-        if far.standins == 0 || manifest.visuals.cells.is_empty() {
+        let visuals = self.steady.world.visuals.as_ref().filter(|_| !manifest.visuals.cells.is_empty());
+        if far.standins == 0 || visuals.is_none() && !own.shines {
             return vec![];
         }
         let size = world.size();
@@ -552,10 +558,11 @@ impl Renderer {
         {
             let mut known = Known { stands: vec![], rest: vec![], shelter: [0.; 2] };
             if let Ok(content) = world.glimpse(c) {
-                known.stands = far::stands(world, &content);
+                lamps.learn(&content);
+                known.stands = visuals.map_or(vec![], |_| far::stands(world, &content));
                 known.stands.retain(|s| {
                     let shape = own.shapes.entry(s.look).or_insert_with(|| {
-                        visuals.view_pieces(&game.project, manifest, &(content.clone(), s.tree)).and_then(Shape::new)
+                        visuals?.view_pieces(&game.project, manifest, &(content.clone(), s.tree)).and_then(Shape::new)
                     });
                     shape.is_some()
                 });
@@ -566,6 +573,22 @@ impl Renderer {
             }
             own.known.insert(c, known);
         }
+        if own.shines {
+            if own.lit != Some(at) {
+                own.lit = Some(at);
+                lamps.around(own.ring.iter().filter(|c| own.known.contains_key(*c)).copied(), |c| own.known.contains_key(&c));
+            }
+            // The ring moves in steps of a cell. Up to one cell before its end
+            // the distance to the first cell that is not known moves with the eye.
+            let ends = own.missing.last().map_or(reach, |&c| away(c).min(reach)) - 1;
+            let own_cell = Vec3::from_array(std::array::from_fn(|i| ((focus[i] - origin[i]) * size as i32) as f32));
+            let side = size as f32 * 0.5 - (eye - own_cell).with_y(0.).abs().max_element();
+            let layout = self.steady.transport.layout;
+            let clusters = (layout.extent() - crate::lighting::clusters::Layout::cell(layout.levels - 1)) * 0.5;
+            let metres = (ends as f32 * size as f32 + side).clamp(0., clusters);
+            own.spreads = !lamps.reach(metres, world.stream.release(size) as f32, whole);
+        }
+        let Some(visuals) = visuals else { return vec![] };
 
         // Cells that turn live or stop being so hand over to their models.
         let now = game.run.state.tick as f32 - 1. + alpha;
