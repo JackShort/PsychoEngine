@@ -22,14 +22,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ## Rendering
 
-### ER-107 · Web player stops at startup with bounded water
-
-*Owner: Codex (Meridian). Blocks the web export from starting.* PsychoEngine 0.2.2 at `2fb0f375` accepts and builds Meridian with a river in `game.pluginConfigs.ocean`. Both `water.sample` and live `water.query` return the pool. Chromium then rejects `pe-ocean.bounded_water` at tick zero with “missing return at end of function” before the menu appears.
-
-- **Reproduce.** Enable bounded water in a project, for instance the river in `invasion/rts/capital.mjs`. Export for web and open with Chromium WebGPU. In Meridian run `../engine/scripts/with-env node web-check.mjs <label> wide` from `invasion/rts/`. Confirmed on Apple M3 Max, build `85f1165dc668044470cf`.
-- **Where.** The last branch of `fs_main` in `plugins/ocean/shaders/bounded_water.wgsl` ends with `discard` without returning a color. The linked WebGPU shader fails at line 2322. The Naga-only test did not catch the Chromium failure.
-- **Fix to verify.** Give every discarded path a return value, preserve the previous image outside water, validate the linked shaders and load the actual web player through the menu into battle. Check the native renderer too. Keep the pool in the project.
-
 ### ER-106 · The grille on a stationary tank flickers in Meridian
 
 *Owner: Codex (Meridian). Investigating.* In PsychoEngine 0.2.2 at `2fb0f375`, a frozen WebGPU view of Floodplain Capital changes along the rear grille of the tank behind the infantry. The game still runs. This fails the still-camera check for the preview upgrade.
