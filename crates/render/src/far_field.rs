@@ -103,6 +103,30 @@ pub(crate) struct Field {
     /// A lamp has shone in this world.
     lamps: bool,
     stands: stands::Stands,
+    /// Pages and packages that the last `cell_wants` asked for.
+    wanting: Option<usize>,
+    pub(crate) arrivals: Arrivals,
+}
+/// What has arrived of the part of a streamed world around the camera.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Arrivals {
+    /// Changes with everything that arrives or is forgotten.
+    pub what: u64,
+    /// Whether more is on its way.
+    pub more: bool,
+    /// When `what` changed last, in milliseconds.
+    pub changed: f64,
+}
+impl Arrivals {
+    /// Milliseconds without a change after which nothing more is expected.
+    const REST: f64 = 250.;
+
+    pub fn note(&mut self, what: u64, wanting: bool, now: f64) {
+        if self.what != what {
+            (self.what, self.changed) = (what, now);
+        }
+        self.more = wanting || now - self.changed < Self::REST;
+    }
 }
 
 
@@ -1172,6 +1196,10 @@ impl Renderer {
             field.asset_ranges.clear();
         }
         field.reach = ((far.cells + 16) * size) as f32;
+        let (stands, whole) = field.stands.progress();
+        let what = hash(&(field.signature, field.asset_cache.len(), stands));
+        field.arrivals.note(what, field.wanting != Some(0) || !whole, crate::timestamp());
+        self.rtt_settle();
     }
 }
 
@@ -1258,6 +1286,7 @@ impl Renderer {
             .into_iter()
             .filter(|c| w.exists(*c) && !self.cells.packs.contains_key(c))
             .collect();
+        self.cells.wanting = Some(page_paths.len() + missing_cells.len());
         let cell_paths = missing_cells
             .iter()
             .map(|&c| format!("stream/cells/{}.json", cell_key(c)))

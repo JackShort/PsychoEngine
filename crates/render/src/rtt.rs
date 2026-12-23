@@ -8,6 +8,7 @@
 //! per-slot render targets lazily on first activation — skipping the 3D
 //! volumetric froxel grid (analytic `integrate_air` runs instead), bloom,
 //! DoF, motion blur, and tile/cluster feedback readbacks.
+use super::far_field::Arrivals;
 use super::*;
 use std::collections::BTreeMap;
 
@@ -322,6 +323,9 @@ pub(super) struct RttSlot {
     pub last_rendered_frame: Option<u32>,
     pub last_refresh_serial: u32,
     pub populated: bool,
+    /// Set while the picture lacks what was still loading when it was drawn:
+    /// what had arrived by then, and the time in milliseconds.
+    pub early: Option<(u64, f64)>,
     pub stamp: BindGroup,
 }
 
@@ -547,6 +551,7 @@ impl RttSlot {
             last_rendered_frame: None,
             last_refresh_serial: 0,
             populated: false,
+            early: None,
             stamp,
         }
     }
@@ -684,6 +689,17 @@ pub(super) fn is_due(
     current_frame.wrapping_sub(last) >= state.every
 }
 
+/// Milliseconds after which a picture drawn on demand takes in what has
+/// arrived, although a streamed world goes on loading.
+const LATEST: f64 = 2000.;
+
+/// Whether a picture that a streamed world drew before it had loaded should be
+/// drawn again: once everything is there, or after `LATEST`. A film or still
+/// has everything before it draws.
+fn is_early(early: Option<(u64, f64)>, arrivals: Arrivals, live: bool, now: f64) -> bool {
+    early.is_some_and(|(what, at)| !live || what != arrivals.what && (!arrivals.more || now - at >= LATEST))
+}
+
 pub(super) fn rtt_optic(
     state: &world::RenderTargetState,
     width: f32,
@@ -758,6 +774,7 @@ impl Renderer {
                     "size": slot.map(|s| s.dims).unwrap_or_else(|| spec.slot_dims(self.steady.rtt.atlas_edge)),
                     "allocated": slot.is_some(),
                     "populated": slot.is_some_and(|s| s.populated),
+                    "loading": slot.is_some_and(|s| s.early.is_some()),
                     "generation": slot.map_or(0, |s| s.generation),
                     "taa": spec.taa,
                     "bytes": slot.map_or(0, |s| s.bytes()),
@@ -773,6 +790,15 @@ impl Renderer {
             "populatedMask": self.rtt_populated_mask(),
             "slots": slots,
         })
+    }
+
+    /// A picture that shows everything that has come to rest is not early any
+    /// more. What arrives later, as the player walks on, leaves it as it is.
+    pub(super) fn rtt_settle(&mut self) {
+        let arrivals = self.cells.arrivals;
+        for slot in self.rtt_slots.iter_mut().flatten() {
+            slot.early = slot.early.filter(|(what, _)| arrivals.more || *what != arrivals.what);
+        }
     }
 
     /// Resolve active RTT cameras that are due to render on this frame.
@@ -793,6 +819,7 @@ impl Renderer {
         let host_targets = game.monitors(alpha);
         let atlas_edge = self.steady.rtt.atlas_edge;
         let mut due = Vec::new();
+        let now = crate::timestamp();
         for spec in &self.steady.rtt.specs {
             let state = camera
                 .render_targets
@@ -804,14 +831,16 @@ impl Renderer {
             let populated = slot.is_some_and(|s| s.populated);
             let last_frame = slot.and_then(|s| s.last_rendered_frame);
             let last_serial = slot.map_or(0, |s| s.last_refresh_serial);
-            if !is_due(
+            let early = slot.and_then(|s| s.early);
+            let wanted = is_due(
                 &state,
                 populated,
                 last_frame,
                 last_serial,
                 self.frames,
                 global_cut,
-            ) {
+            );
+            if !wanted && !(state.active && is_early(early, self.cells.arrivals, camera.live, now)) {
                 continue;
             }
             let dims = spec.slot_dims(atlas_edge);
@@ -1041,6 +1070,9 @@ impl Renderer {
             slot.last_rendered_frame = Some(self.frames);
             slot.last_refresh_serial = plan.state.refresh_serial;
             slot.populated = true;
+            let arrivals = self.cells.arrivals;
+            let streamed = game.run.stream_region().is_some();
+            slot.early = (streamed && camera.live && arrivals.more).then(|| (arrivals.what, crate::timestamp()));
             populated_mask |= 0x11u32 << plan.slot;
             self.rtt_slots[plan.slot] = Some(slot);
             journal.add(Pass::Rtt(plan.slot));
@@ -1426,6 +1458,23 @@ mod tests {
         st.active = false;
         assert!(!is_due(&st, false, None, 0, 0, true));
         assert!(!is_due(&st, true, Some(0), 0, 100, false));
+
+        // One that a streamed world drew too early waits for the rest.
+        let arrivals = |what, more| Arrivals { what, more, ..Default::default() };
+        let early = Some((7, 1000.));
+        assert!(!is_early(early, arrivals(7, true), true, 9000.), "nothing has arrived");
+        assert!(!is_early(early, arrivals(8, true), true, 1500.), "more is on its way");
+        assert!(is_early(early, arrivals(8, false), true, 1500.), "everything is there");
+        assert!(is_early(early, arrivals(8, true), true, 3000.), "a world that keeps loading");
+        assert!(is_early(early, arrivals(7, true), false, 1000.), "a still has everything");
+        let mut seen = Arrivals::default();
+        let mut more = |what, wanting, now| {
+            seen.note(what, wanting, now);
+            seen.more
+        };
+        assert!(more(1, true, 1000.) && more(1, true, 5000.), "files are still wanted");
+        assert!(more(2, false, 6000.) && more(2, false, 6200.) && !more(2, false, 6300.), "the last one has just come");
+        assert!(!is_early(None, arrivals(8, false), true, 9000.), "a picture of the whole world stays");
     }
 
     #[test]

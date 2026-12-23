@@ -482,6 +482,11 @@ impl Stands {
             own.table = table;
         }
     }
+    /// A number for what is known and drawn of the far cells, and whether that
+    /// is all there is to know.
+    pub(super) fn progress(&self) -> ((u64, usize), bool) {
+        ((self.version, self.missing.len()), self.missing.is_empty())
+    }
     /// `group` is the first bind group after those of the field.
     pub(super) fn draw(&self, pass: &mut w::RenderPass<'_>, pipeline: &RenderPipeline, group: u32) {
         let (Some(rows), Some((_, cells))) = (&self.drawn.rows, &self.drawn.cells) else { return };
