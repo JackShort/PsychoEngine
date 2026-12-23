@@ -1234,14 +1234,9 @@ pub fn analyse_document(v: &Value, args: &Value) -> CookResult<Value> {
                 }));
                 patch_ops.push(json!({
                     "op": "create",
-                    "entity": {
-                        "id": name,
-                        "name": name,
-                        "components": {
-                            "Transform": {"translation": xyz},
-                            "PluginData": {"ocean.Rock": rock}
-                        }
-                    }
+                    "id": name,
+                    "at": xyz,
+                    "components": {"PluginData": {"ocean.Rock": rock}}
                 }));
             } else {
                 check_keys(
@@ -1288,15 +1283,9 @@ pub fn analyse_document(v: &Value, args: &Value) -> CookResult<Value> {
                 }));
                 patch_ops.push(json!({
                     "op": "create",
-                    "entity": {
-                        "id": name,
-                        "name": name,
-                        "components": {
-                            "Transform": {"translation": xyz},
-                            "Body": body,
-                            "PluginData": {"ocean.Hull": hull}
-                        }
-                    }
+                    "id": name,
+                    "at": xyz,
+                    "components": {"Body": body, "PluginData": {"ocean.Hull": hull}}
                 }));
             }
         }

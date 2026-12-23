@@ -1205,6 +1205,12 @@ mod author_tests {
         cfg.validate().unwrap();
         assert!(cfg.spectral.is_some());
         assert_eq!(compiled["plan"]["actors"][0]["PluginData"]["ocean.Hull"], json!({}));
+        // scene.patch takes the ID, the place and the components side by side.
+        let hull = &compiled["plan"]["patchOps"][1];
+        assert_eq!(hull["op"], "create");
+        assert_eq!(hull["id"], compiled["plan"]["actors"][0]["id"]);
+        assert_eq!(hull["at"], compiled["plan"]["actors"][0]["center"]);
+        assert_eq!(hull["components"]["PluginData"]["ocean.Hull"], json!({}));
     }
 
     #[test]

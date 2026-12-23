@@ -55,7 +55,7 @@ impl AirState {
             if !self.active {
                 self.applied = [sea[0][2] * sea[1][0], sea[0][2] * sea[1][1]];
             }
-            self.received_tick = tick.saturating_add(1);
+            self.received_tick = tick;
             self.source_tick = source_tick;
             self.active = enabled;
             self.mean = mean;

@@ -1,8 +1,18 @@
-const probe = await call("plugin.run", {
-  id:"ocean",
-  case:{ticks:5,seed:17,terrain:{form:"flat",water:"dry",elevation:-12},
-        calls:[{tick:5,method:"surface",args:{point:[2,0,1]}}]}
-})
-const sample = probe.report.methods[0].result
-if (!sample.wet || !(sample.normal[1] > 0)) throw new Error("Missing ocean surface")
-return sample
+// Open sea over a deep bed. Read the surface where a boat would float. Run it with script.run in a blank project.
+const {presets}=await call("ocean.describe",{})
+const setup=await call("water.configure",{base:ctx.revision,value:{spectral:presets.shore},requestKey:ctx.task+"/sea"})
+const edit=await call("scene.patch",{base:setup.revision,requestKey:ctx.task+"/scene",ops:[
+  {op:"terrain.configure",value:{form:"flat",water:"dry",elevation:-12}},
+  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,4,14]},
+  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,0,0]},
+  {op:"game.set",field:"rules",value:"game"},
+  {op:"script.set",id:"game",source:`return {step(f){
+    const {wet,height,normal}=f.plugin("ocean").methods.surface({point:[2,0,1]})
+    return {state:{wet,height,up:normal[1]}}
+  }}`}
+]})
+const run=(await call("run.start",{revision:edit.revision,requestKey:ctx.task+"/run"})).run
+await call("run.step",{run,expectedTick:0,ticks:60,requestKey:ctx.task+"/step"})
+const {state}=await call("play.inspect",{run})
+if(!state.wet||!(state.up>0))throw Error("Missing ocean surface: "+JSON.stringify(state))
+return {revision:edit.revision,tick:60,...state}
