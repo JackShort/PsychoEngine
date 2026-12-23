@@ -1,4 +1,4 @@
-// cargo build -p world --features compiler --example trace
+// cargo build -p player --example trace
 // node tests/plugins/trace.mjs <sealed app directory> <recording or evidence>
 import fs from 'node:fs'
 import path from 'node:path'

@@ -31,7 +31,7 @@ From the engine directory, build a matching browser client with `scripts/wasm.sh
 
 ```sh
 cargo build --locked -p pe --bin engine
-cargo build --locked -p world --features compiler --example trace
+cargo build --locked -p player --example trace
 cargo test --locked -p world --features compiler --lib
 cargo test --locked -p engine --lib
 CLIENT=target/client

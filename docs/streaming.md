@@ -161,7 +161,7 @@ CHROMIUM=/usr/bin/chromium python3 -B tests/e2e/levels_stream.py --engine target
 ./scripts/with-env cargo test --release --locked -p world --features compiler --lib levels::stream::tests::measure -- --ignored --nocapture
 ```
 
-The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p world --features compiler --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
+The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) and the native trace tool (`cargo build -p player --example trace`). It authors the world through `scene.patch`, inspects it, walks the route headless, exports it and replays the recording natively and under WebAssembly. With `--browser` it plays the export in Chromium, with no scripted transitions, and checks that far ground and stand-ins appear. `STREAM_REPORT` names a folder for the report and screenshots.
 
 `tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
 

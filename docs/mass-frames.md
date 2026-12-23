@@ -115,5 +115,5 @@ From the engine root, choose a matching host and player. The browser option requ
 ```sh
 HOST=target/release/engine
 CLIENT=target/client
-cargo build -p world --features compiler --example trace
+cargo build -p player --example trace
 ```

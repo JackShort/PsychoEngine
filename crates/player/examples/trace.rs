@@ -1,8 +1,10 @@
 //! Print the authoritative state at each tick of an input ledger for native/Wasm comparisons.
+//! It lives here to run with the plugins of the browser player.
 use std::{env,fs,io::{self,BufWriter,Write},path::PathBuf};
 use world::{Run,Project,Recording};
 
 fn main() -> Result<(),Box<dyn std::error::Error>> {
+    player::register_plugins();
     let mut args=env::args().skip(1);
     let root=PathBuf::from(args.next().ok_or("expected app directory")?);
     let path=args.next().ok_or("expected replay or evidence")?;

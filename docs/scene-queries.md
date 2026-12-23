@@ -73,7 +73,7 @@ From the engine directory, use a native host, trace executable and exported clie
 
 ```sh
 cargo build --locked -p pe --bin engine
-cargo build --locked -p world --features compiler --example trace
+cargo build --locked -p player --example trace
 ```
 
 [The authoring program](../tests/fixtures/navigation_sdk.psy) runs through `script.run` on a blank project. It links an irregular collision mesh and a landing with a moving platform. A sensor closes a gate. The bound controller waits until its saved route, ray, sphere sweep and speculative capsule motion agree about the obstruction. The world receives the behavior's verification message, reopens the gate and rechecks the route.

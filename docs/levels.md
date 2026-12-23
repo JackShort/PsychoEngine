@@ -108,7 +108,7 @@ Build the CLI and browser player, then run the public integration check.
 
 ```sh
 cargo build -p pe --bin engine
-cargo build -p world --features compiler --example trace
+cargo build -p player --example trace
 scripts/wasm.sh web
 ```
 
