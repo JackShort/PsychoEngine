@@ -810,12 +810,20 @@ mod tests {
         }
         for backends in [w::Backends::VULKAN, w::Backends::DX12] {
             let instance = w::Instance::new(w::InstanceDescriptor { backends, ..w::InstanceDescriptor::new_without_display_handle() });
-            let Ok(adapter) = block_on(instance.request_adapter(&Default::default())) else { continue };
-            if !adapter.features().contains(RAY_QUERY) {
-                continue;
-            }
+            let adapter = match block_on(instance.request_adapter(&Default::default())) {
+                Ok(adapter) if adapter.features().contains(RAY_QUERY) => adapter,
+                Ok(adapter) => {
+                    // On Direct3D 12 they need `dxcompiler.dll`, which `scripts/with-env` finds in `target/native`.
+                    eprintln!("skipped on {backends:?}: {} has no ray queries", adapter.get_info().name);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("skipped on {backends:?}: {e}");
+                    continue;
+                }
+            };
             let desc = w::DeviceDescriptor { required_features: RAY_QUERY, ..Default::default() };
-            let Ok((d, q)) = block_on(request_device(&adapter, desc)) else { continue };
+            let (d, q) = block_on(request_device(&adapter, desc)).unwrap_or_else(|e| panic!("{backends:?} did not open: {e}"));
             let mesh = |n: u32| {
                 let mut lib = crate::traced::Library::new(1024);
                 for k in 0..n {

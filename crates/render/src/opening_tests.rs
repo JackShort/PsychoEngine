@@ -34,6 +34,11 @@ fn run(case: &str, compiler: bool, env: &[(&str, &str)]) -> bool {
     for (name, _) in std::env::vars().filter(|(name, _)| name.starts_with("WGPU_") || name.starts_with("PSYCHOENGINE_")) {
         command.env_remove(name);
     }
+    // `scripts/with-env` adds the folder with the compiler for other tests.
+    if let Some(path) = std::env::var_os("PATH") {
+        let rest = std::env::split_paths(&path).filter(|dir| !dir.join(DXC[0]).is_file());
+        command.env("PATH", std::env::join_paths(rest).unwrap());
+    }
     let test = format!("{}::the_case", module_path!().split_once("::").unwrap().1);
     let done = command
         .args([&test, "--exact", "--nocapture"])

@@ -4269,8 +4269,8 @@ pub(crate) mod tests {
     /// The graphics card, for each test that needs one. A machine without a fit one skips the test and
     /// says so. A card that is fit and does not open is a fault.
     ///
-    /// Windows takes Vulkan. `WGPU_BACKEND=dx12` with `WGPU_DX12_COMPILER=dxc` and `target/native` in
-    /// PATH tests Direct3D 12 with the compiler of the player. The compiler in Windows refuses
+    /// Windows takes Vulkan. `WGPU_BACKEND=dx12` tests Direct3D 12, with the compiler of the player
+    /// where `scripts/with-env` finds it in `target/native`. The compiler in Windows refuses
     /// `xpbd_small_cloths`.
     pub(crate) fn gpu() -> Option<(Device, Queue)> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
