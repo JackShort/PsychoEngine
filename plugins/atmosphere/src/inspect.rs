@@ -1,4 +1,4 @@
-//! Read-only snapshot queries matching `api/extensions.d.ts` (13 queries).
+//! The 13 read-only snapshot queries.
 //!
 //! Pagination cursors are ordinals in the current committed version, never raw
 //! memory offsets.

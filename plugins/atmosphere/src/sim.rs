@@ -787,7 +787,7 @@ impl SimPlugin for AtmospherePlugin {
 }
 
 // ============================================================================
-// Psychoscript Schema (27 Methods + 4 Entity Components — full parity with extensions.d.ts)
+// Psychoscript Schema (27 Methods + 4 Entity Components)
 // ============================================================================
 
 fn receipt_schema() -> Value {

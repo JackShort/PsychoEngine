@@ -1,14 +1,12 @@
-# Installed Atmosphere methods
+# Atmosphere methods
 
-Generated from the same declarations as `plugin.json`. Read [the package guide](README.md) for units, mask bits, error codes, cross-field validation and examples. The SDK validates bounds per coordinate. A missing control with a selected bit uses the listed wire default. An unselected bit retains the previous value.
+`sdk.types` lists the same methods for a project. Read [the guide](README.md) for units, mask bits and error codes. Bounds are checked per coordinate. A missing control with a selected bit uses the listed wire default. An unselected bit retains the previous value.
 
 Every command returns `accepted: bool`, `code: u32`, `field: u32` and `limit: u32`. Results arrive on the next tick. Queries return the current committed snapshot.
 
 ## configure · command
 
 Reset the domain, clear features, and enable the selected publications.
-
-Fuel reservation per invocation is 16,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -27,21 +25,17 @@ Fuel reservation per invocation is 16,000.
 
 Follow a live entity pose or detach with a null target. Kinds 1, 2 and 3 select a region, cloud or surface.
 
-Fuel reservation per invocation is 16,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | required | 1 to 16777215 |
 | `kind` | `u32` | `1` | 1 to 3 |
-| `target` | `entity` | `null` | SDK type |
+| `target` | `entity` | `null` | type |
 | `offset` | `vec3` | `[0,0,0]` | -100000 to 100000 |
-| `orient` | `bool` | `true` | SDK type |
+| `orient` | `bool` | `true` | type |
 
 ## attachment · query
 
 Read the committed attachment, including whether a pose was available.
-
-Fuel reservation per invocation is 12,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -54,17 +48,13 @@ Returns `tick: u32`, `id: u32`, `kind: u32`, `found: bool`, `attached: bool`, `a
 
 Withdraw or resume publication without replacing project weather.
 
-Fuel reservation per invocation is 12,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
-| `active` | `bool` | `false` | SDK type |
+| `active` | `bool` | `false` | type |
 
 ## effects · command
 
 Replace the presentation flags, flash gain and permitted layer count.
-
-Fuel reservation per invocation is 12,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -76,8 +66,6 @@ Fuel reservation per invocation is 12,000.
 
 Patch selected values and clear individual inherited lanes. ID 0 is global.
 
-Fuel reservation per invocation is 64,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
@@ -85,7 +73,7 @@ Fuel reservation per invocation is 64,000.
 | `clear` | `u32` | `0` | 0 to 8191 |
 | `center` | `vec3` | `[0,0,0]` | -100000 to 100000 |
 | `radii` | `vec3` | `[50,50,50]` | 0 to 100000 |
-| `rotation` | `quat` | `[0,0,0,1]` | SDK type |
+| `rotation` | `quat` | `[0,0,0,1]` | type |
 | `shape` | `u32` | `1` | 1 to 3 |
 | `priority` | `i32` | `0` | -32768 to 32767 |
 | `fade` | `f32` | `0` | 0 to 100000 |
@@ -107,8 +95,6 @@ Fuel reservation per invocation is 64,000.
 
 Remove the named feature and its pending transitions.
 
-Fuel reservation per invocation is 24,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | required | 1 to 16777215 |
@@ -116,8 +102,6 @@ Fuel reservation per invocation is 24,000.
 ## setFlow · command
 
 Replace a local radial and rotational velocity contribution.
-
-Fuel reservation per invocation is 16,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -132,8 +116,6 @@ Fuel reservation per invocation is 16,000.
 
 Replace the entire precipitation profile. Vectors are ordered rain, snow and hail.
 
-Fuel reservation per invocation is 16,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
@@ -146,8 +128,6 @@ Fuel reservation per invocation is 16,000.
 ## setCloud · command
 
 Patch a seeded deck, bank, cumulus or tower by ID.
-
-Fuel reservation per invocation is 48,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -165,14 +145,12 @@ Fuel reservation per invocation is 48,000.
 | `deformation` | `f32` | `0.1` | 0 to 1 |
 | `drift` | `vec3` | `[0,0,0]` | -120 to 120 |
 | `shadow` | `f32` | `0.55` | 0 to 1 |
-| `procedural` | `bool` | `false` | SDK type |
+| `procedural` | `bool` | `false` | type |
 | `layer` | `u32` | `1` | 1 to 2 |
 
 ## removeCloud · command
 
 Remove the named feature and its pending transitions.
-
-Fuel reservation per invocation is 24,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -182,25 +160,21 @@ Fuel reservation per invocation is 24,000.
 
 Patch a world-space receiver or occupied shelter volume by ID.
 
-Fuel reservation per invocation is 32,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | required | 1 to 16777215 |
 | `mask` | `u32` | `0` | 0 to 127 |
 | `center` | `vec3` | `[0,0,0]` | -100000 to 100000 |
 | `radii` | `vec3` | `[50,50,50]` | 0 to 100000 |
-| `rotation` | `quat` | `[0,0,0,1]` | SDK type |
+| `rotation` | `quat` | `[0,0,0,1]` | type |
 | `wetness` | `f32` | `0` | 0 to 1 |
 | `standing` | `f32` | `0` | 0 to 1 |
 | `snowCover` | `f32` | `0` | 0 to 1 |
-| `shelter` | `bool` | `false` | SDK type |
+| `shelter` | `bool` | `false` | type |
 
 ## removeSurface · command
 
 Remove the named feature and its pending transitions.
-
-Fuel reservation per invocation is 24,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -210,13 +184,11 @@ Fuel reservation per invocation is 24,000.
 
 Schedule one masked control. Scalar targets use value.x. Discrete controls switch at an absolute tick.
 
-Fuel reservation per invocation is 40,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
 | `field` | `u32` | required | 1 to 262144 |
-| `cloud` | `bool` | `false` | SDK type |
+| `cloud` | `bool` | `false` | type |
 | `value` | `vec3` | `[0,0,0]` | -16777215 to 16777215 |
 | `duration` | `u32` | `0` | 0 to 16777215 |
 | `easing` | `u32` | `0` | 0 to 1 |
@@ -225,8 +197,6 @@ Fuel reservation per invocation is 40,000.
 ## strike · command
 
 Schedule a flash, an optional scene point light and a listener-relative thunder tick.
-
-Fuel reservation per invocation is 16,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -248,8 +218,6 @@ Fuel reservation per invocation is 16,000.
 
 Evaluate continuous weather and exposed surface values.
 
-Fuel reservation per invocation is 80,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `point` | `vec3` | `[0,0,0]` | -100000 to 100000 |
@@ -260,11 +228,9 @@ Returns `tick: u32`, `active: bool`, `mean: vec3`, `gust: vec3`, `flow: vec3`, `
 
 Evaluate up to four points. Supply four positions and consume the first size results.
 
-Fuel reservation per invocation is 240,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
-| `points` | `vec3[4]` | `[[0,0,0],[0,0,0],[0,0,0],[0,0,0]]` | SDK type |
+| `points` | `vec3[4]` | `[[0,0,0],[0,0,0],[0,0,0],[0,0,0]]` | type |
 | `size` | `u32` | `4` | 1 to 4 |
 
 Returns `tick: u32`, `active: bool`, `size: u32`, `mean: vec3[4]`, `gust: vec3[4]`, `flow: vec3[4]`, `wind: vec3[4]`, `windAvailable: bool[4]`, `rain: f32[4]`, `snow: f32[4]`, `hail: f32[4]`, `coverage: f32[4]`, `density: f32[4]`, `extinction: f32[4]`, `direct: f32[4]`, `ambient: f32[4]`, `cloud: f32[4]`, `shadow: f32[4]`, `wetness: f32[4]`, `standing: f32[4]`, `snowCover: f32[4]`, `surfaceAvailable: bool[4]`, `sheltered: bool[4]`, `clipped: u32[4]`.
@@ -272,8 +238,6 @@ Returns `tick: u32`, `active: bool`, `size: u32`, `mean: vec3[4]`, `gust: vec3[4
 ## field · query
 
 Reconstruct the delivered trilinear field, including the host boundary fade.
-
-Fuel reservation per invocation is 32,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -285,8 +249,6 @@ Returns `tick: u32`, `inside: bool`, `weight: f32`, `mask: u32`, `density: f32`,
 
 Inspect ownership, the actual published domain and the requested resolution.
 
-Fuel reservation per invocation is 12,000.
-
 No arguments.
 
 Returns `tick: u32`, `published: u32`, `active: bool`, `regions: u32`, `clouds: u32`, `surfaces: u32`, `events: u32`, `cells: u32`, `seed: u32`, `version: u32`, `mask: u32`, `effects: u32`, `layers: u32`, `rebuilds: u32`, `windAxis: vec3`, `requested: vec3`, `resolution: vec3`, `center: vec3`, `span: vec3`, `spacing: vec3`, `fade: f32`, `clipped: u32`, `script: vec4`, `flashGain: f32`, `unsupported: u32`, `owner: u32`.
@@ -294,8 +256,6 @@ Returns `tick: u32`, `published: u32`, `active: bool`, `regions: u32`, `clouds: 
 ## budget · query
 
 Read work and storage counters. GPU costs require renderer instrumentation.
-
-Fuel reservation per invocation is 12,000.
 
 No arguments.
 
@@ -305,12 +265,10 @@ Returns `tick: u32`, `steps: u32`, `cells: u32`, `updates: u32`, `work: u32`, `c
 
 Filter lightning history by an inclusive tick interval and cursor.
 
-Fuel reservation per invocation is 16,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
-| `from` | `u32` | `0` | SDK type |
-| `to` | `u32` | `2147483647` | SDK type |
+| `from` | `u32` | `0` | type |
+| `to` | `u32` | `2147483647` | type |
 | `cursor` | `u32` | `0` | 0 to 9 |
 
 Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `point: vec3`, `seed: u32`, `intensity: f32`, `flash: f32`, `thunderTick: u32`, `cue: u32`, `branchId: u32`, `flashId: u32`, `soundId: u32`, `height: f32`, `attack: u32`, `decay: u32`, `lightLumens: f32`, `lightRadius: f32`, `emittedLumens: f32`.
@@ -318,8 +276,6 @@ Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `point
 ## branch · query
 
 Inspect a deterministic event branch key by index.
-
-Fuel reservation per invocation is 12,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -332,8 +288,6 @@ Returns `found: bool`, `id: u32`, `tick: u32`, `seed: u32`, `branchId: u32`.
 
 Find a region by ID or enumerate from the global fallback.
 
-Fuel reservation per invocation is 24,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
@@ -344,8 +298,6 @@ Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `mask:
 ## profile · query
 
 Read the selected or inherited precipitation profile.
-
-Fuel reservation per invocation is 16,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
@@ -358,8 +310,6 @@ Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `autho
 
 Inspect a cloud including evaluated drift and structural revisions.
 
-Fuel reservation per invocation is 20,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
@@ -371,8 +321,6 @@ Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `rebui
 
 Inspect an oriented receiver box and its three independent material inputs.
 
-Fuel reservation per invocation is 16,000.
-
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|
 | `id` | `u32` | `0` | 0 to 16777215 |
@@ -383,8 +331,6 @@ Returns `found: bool`, `tick: u32`, `id: u32`, `next: u32`, `more: bool`, `cente
 ## contribution · query
 
 Enumerate active spatial inputs at one position.
-
-Fuel reservation per invocation is 32,000.
 
 | Parameter | Type | Default | Inclusive range |
 |---|---|---|---|

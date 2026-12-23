@@ -1,16 +1,26 @@
-// A local front and one authored strike. Commands report failure explicitly.
-const probe=await call("plugin.run",{id:"atmosphere",case:{ticks:3,calls:[
-  {tick:1,method:"configure",args:{seed:73}},
-  {tick:1,method:"setRegion",args:{id:7,mask:262164,fade:20,rain:1,wind:[12,0,3]}},
-  {tick:1,method:"strike",args:{id:2,point:[0,0,0],listener:[343,0,0],speed:343}},
-  {tick:2,method:"sample",args:{point:[40,0,0]}},
-  {tick:3,method:"events",args:{}},
-  {tick:3,method:"budget",args:{}}
-]}})
-const [setup,region,strike,edge,event,budget]=probe.report.methods.map(m=>m.result)
-for(const command of [setup,region,strike]){
-  if(!command.accepted) throw new Error(JSON.stringify(command))
-}
-if(Math.abs(edge.rain-.5)>.0001 || !event.found || event.thunderTick-event.tick!==60)
-  throw new Error("Atmosphere blending or strike propagation failed")
-return {edge,event,budget}
+// A local rain front and one lightning strike. Run it with script.run in a blank project.
+const setup=await call("atmosphere.configure",{base:ctx.revision,value:{},requestKey:ctx.task+"/plugin"})
+const edit=await call("scene.patch",{base:setup.revision,requestKey:ctx.task+"/scene",ops:[
+  {op:"terrain.configure",value:{form:"flat",water:"dry"}},
+  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,3,14]},
+  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,3,0]},
+  {op:"game.set",field:"rules",value:"game"},
+  {op:"script.set",id:"game",source:`return {step(f){
+    const weather=f.plugin("atmosphere").methods
+    if(f.tick===1){
+      weather.configure("setup",{seed:73})
+      weather.setRegion("front",{id:7,mask:262164,fade:20,rain:1,wind:[12,0,3]})
+      weather.strike("bolt",{id:2,point:[0,0,0],listener:[343,0,0],speed:343})
+    }
+    if(f.tick===2&&!["setup","front","bolt"].every(k=>f.results[k].accepted))throw Error("Invalid weather command")
+    if(f.tick!==4)return {}
+    const {found,tick,thunderTick}=weather.events({})
+    return {state:{rain:weather.sample({point:[40,0,0]}).rain,found,thunderDelay:thunderTick-tick}}
+  }}`}
+]})
+const run=(await call("run.start",{revision:edit.revision,requestKey:ctx.task+"/run"})).run
+await call("run.step",{run,expectedTick:0,ticks:60,requestKey:ctx.task+"/step"})
+const {state}=await call("play.inspect",{run})
+// Rain is at half strength in the middle of the fade. Sound needs one second for 343 m.
+if(Math.abs(state.rain-.5)>.0001||!state.found||state.thunderDelay!==60)throw Error("Unexpected weather: "+JSON.stringify(state))
+return {revision:edit.revision,tick:60,...state}
