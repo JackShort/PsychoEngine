@@ -113,7 +113,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
+- **Distant models are boxes.** *Owner: Claude (Mac), in progress.* Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
 - **Lamps and flashlights don't light streamed ground.** *Owner: Claude (Mac), in progress.* The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
@@ -176,9 +176,11 @@ What a solution needs, read from the code and not tried:
 
 - **Every saved step keeps the whole project again.** *Owner: Claude (Mac), in progress.* `tree_id` in `crates/engine/src/store.rs` writes the project as one piece of JSON for each revision. In Dreadnaught that is 81 MB, 65 of them entities and 14 assets, and 365 steps fill 3.6 GB in `.engine/journal.sqlite`. Near the end each `scene.patch` was saved 4 to 5 s after the step before it, and `kit.apply` and `ui.set` 21 to 28 s. That includes what the build script did between them. Store only what a step changes, and find out where the seconds go. Old revisions, branches and existing journals must stay readable. *Medium.*
 
+- **`run.start` and `run.reload` open the world twice.** *Owner: Claude (Mac), in progress.* They compile the project, which opens its world to check it, and then open it again. In Dreadnaught one opening takes about 3 s. Read in the code. *Small.*
+
 ## Custom builds
 
-- **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
+- **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** *Owner: Claude (Mac), in progress.* With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
 
 ## Live changes
 
@@ -192,6 +194,7 @@ What a solution needs, read from the code and not tried:
 ## Tests
 
 - **Scripts for the old plugin runtime.** *Owner: Claude (gaps-work), in progress.* 164 test and example scripts, almost all in `plugins/*/tests`, still call commands that left with it, such as `plugin.package.install`, `plugin.run` and `plugin.inspect`. They stop with an unknown command, among them `tests/plugins/film_deformation.py` and `tests/plugins/gpu-deformation.py`. `scripts/run-tests.py` runs few of them, so nobody notices. Decide for each whether the compiled plugin still needs the check: port those, delete the rest. *Medium.* `tests/plugins/particles.mjs` waits for an emitter named `cascade` that no script makes any more.
+- **Tests that pass without their main part.** *Owner: Claude (Mac), in progress.* `run-tests.py` starts `levels_stream.py` without a client, so its browser and WebAssembly parts are skipped and it still says PASS. It also starts `levels_stream_browser.mjs`, a helper that needs arguments and fails. *Small.*
 
 ## Not checked yet
 
