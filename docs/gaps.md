@@ -178,6 +178,10 @@ What a solution needs, read from the code and not tried:
 - **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
+## Editing large projects
+
+- **Every saved step keeps the whole project again.** *Owner: Claude (Mac), in progress.* `tree_id` in `crates/engine/src/store.rs` writes the project as one piece of JSON for each revision. In Dreadnaught that is 81 MB, 65 of them entities and 14 assets, and 365 steps fill 3.6 GB in `.engine/journal.sqlite`. A small `scene.patch` near the end takes 4 to 5 s, `kit.apply` and `ui.set` 21 to 28 s. Store only what a step changes, and find out where the seconds go. Old revisions, branches and existing journals must stay readable. *Medium.*
+
 ## Live changes
 
 - **No command schedules a hot patch.** *Owner: Claude (gaps-work), in progress.* [Network rooms](network-rooms.md) describe `network.hotpatch`, and `Room::apply` in `plugins/network/src/room.rs` handles it with its rollback, but `author.rs` there registers no such command. Only tests reach it. *Small.*
