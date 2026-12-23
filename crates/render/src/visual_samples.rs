@@ -78,6 +78,41 @@ impl Samples {
 /// frame's palette offset. Never put that transient offset into the hash.
 #[derive(Default)]
 pub(super) struct Stamps(Vec<u64>);
+/// Folds what a piece casts its shadow with into one number, a word at a time.
+/// Thousands of pieces do that every frame, and nothing outside chooses the
+/// words, so it needs no protection against made-up collisions.
+#[derive(Default)]
+pub(super) struct Fold(u64);
+impl Hasher for Fold {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut words = bytes.chunks_exact(8);
+        for word in &mut words {
+            self.write_u64(u64::from_le_bytes(word.try_into().unwrap()));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
+            let mut last = [0; 8];
+            last[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(last));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u64(&mut self, v: u64) {
+        let wide = u128::from(self.0 ^ v ^ 0x9e37_79b9_7f4a_7c15) * 0xd6e8_feb8_6659_fd93_u128;
+        self.0 = (wide as u64 ^ (wide >> 64) as u64).rotate_left(23);
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.write_u64(v as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 impl Stamps {
     pub(super) fn clear(&mut self) {
         self.0.clear()
@@ -88,7 +123,7 @@ impl Stamps {
         }
         let stamp = &mut self.0[offset];
         if *stamp == 0 {
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            let mut hash = Fold::default();
             hash.write(bytemuck::cast_slice(joints));
             *stamp = hash.finish();
         }

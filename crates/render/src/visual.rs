@@ -1841,7 +1841,7 @@ impl Planner {
                     true
                 } else if root.controller.is_some() && any_sun {
                     use std::hash::Hasher;
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut h = samples::Fold::default();
                     h.write(bytemuck::bytes_of(&world));
                     h.write_u32(state.opacity.to_bits());
                     h.write_u32(section_mask);
@@ -2588,7 +2588,7 @@ impl Planner {
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
                         use std::hash::Hasher;
-                        let mut hash = std::collections::hash_map::DefaultHasher::new();
+                        let mut hash = samples::Fold::default();
                         hash.write_u32(start);
                         hash.write_u32(count);
                         match self.frame {
