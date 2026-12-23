@@ -7,11 +7,10 @@ import json
 from pathlib import Path
 import struct
 import sys
-import tempfile
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from author import Client, await_build, root
+from author import Client, await_build, root, workplace
 
 # Every primitive kind, in saturated colours no part of the fixture scene uses.
 SCRIPT = """
@@ -94,13 +93,7 @@ BLUE = lambda r, g, b: r < 40 and g < 40 and b > 230
 WHITE = lambda r, g, b: r > 250 and g > 250 and b > 250
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
-    parser.add_argument("--out", type=Path)
-    opt = parser.parse_args()
-    out = opt.out.resolve() if opt.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="debug-draw-"))
-    out.mkdir(parents=True, exist_ok=True)
+def check(opt, out):
     client = Client(opt.engine.resolve(), out / "state")
     client.env.pop("ENGINE_SOCKET", None)
 
@@ -191,6 +184,15 @@ def main():
     (out / "proof.json").write_text(json.dumps(dict(build=build, digest=plain["digest"], clean=before,
                                                     marked=with_marks, cleanAgain=later), indent=2))
     print("Debug draw check passed", out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    opt = parser.parse_args()
+    with workplace(opt.out, "debug-draw-") as out:
+        check(opt, out)
 
 
 if __name__ == "__main__":

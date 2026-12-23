@@ -9,10 +9,10 @@ import json
 from math import cos, sin, sqrt, pi
 from pathlib import Path
 import struct
-import tempfile
 
 import sys as _sys; from pathlib import Path as _Path; _sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "plugins"))
 from visual_diagnostics import Client, binary, reject, root
+from author import workplace
 
 
 def subtract(a, b):
@@ -267,15 +267,7 @@ def capture(client, out, setup):
     return dict(frames=rows, sheet=sheet["image"])
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--native-only", action="store_true")
-    opt = parser.parse_args()
-    out = opt.out.resolve() if opt.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="morph-"))
-    out.mkdir(parents=True, exist_ok=True)
+def check(opt, out):
     client = Client(opt.engine.resolve(), out / "state")
     client.env.pop("ENGINE_SOCKET", None)
     setup_path = out / "setup.json"
@@ -290,6 +282,17 @@ def main():
         result.update(capture(client, out, setup))
     (out / "proof.json").write_text(json.dumps(result, indent=2))
     print(out / "proof.json")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--native-only", action="store_true")
+    opt = parser.parse_args()
+    with workplace(opt.out, "morph-") as out:
+        check(opt, out)
 
 
 if __name__ == "__main__":

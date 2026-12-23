@@ -18,7 +18,7 @@ frame at any time, so the first change and its return are made three times. A
 stall that belongs to the change is there every time.
 
 Needs scripts/native.sh, or DESKTOP_PLAYER, and scripts/build.sh. Look at the
-captures in the output folder too.
+captures too: `--out` keeps them.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -27,11 +27,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from author import Client, root  # noqa: E402
+from author import Client, root, workplace  # noqa: E402
 from dense_geometry import dense  # noqa: E402
 from output_switch import png as read_png  # noqa: E402
 
@@ -157,16 +156,7 @@ def watch(name, steps, frames=60):
     return [s for k in range(steps) for s in (wait(frames), {"inspect": f"{name}-{k:02}.json"})]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--size", default="1280x720")
-    parser.add_argument("--density", type=int, default=124, help="columns of each sheet's halves")
-    parser.add_argument("--prepare", action="store_true", help="author the scene and stop")
-    args = parser.parse_args()
-    out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="geometry-pool-"))
-    out.mkdir(parents=True, exist_ok=True)
+def check(args, out):
     trip = out / "app.json"
     app = json.loads(trip.read_text()) if trip.exists() else author(args.engine.resolve(), out, args.density)
     trip.write_text(json.dumps(app))
@@ -243,6 +233,18 @@ def main():
     # Two of three, for a busy machine can stall any single frame.
     assert all(sorted(s)[1] < max(50, 1.25 * sorted(quiet)[1]) for s in slow.values()), (slow, quiet)
     print("Geometry pool passed:", out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--size", default="1280x720")
+    parser.add_argument("--density", type=int, default=124, help="columns of each sheet's halves")
+    parser.add_argument("--prepare", action="store_true", help="author the scene and stop")
+    args = parser.parse_args()
+    with workplace(args.out, "geometry-pool-", keep=args.prepare) as out:
+        check(args, out)
 
 
 if __name__ == "__main__":

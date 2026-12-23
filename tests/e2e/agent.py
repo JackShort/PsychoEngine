@@ -5,19 +5,20 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
 root = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(root/"scripts"))
+from author import workplace  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--engine", type=Path, default=root/"target/release/engine")
+parser.add_argument("--out", type=Path)
 parser.add_argument("--browser", action="store_true")
 parser.add_argument("--socket", action="store_true")
 flags = parser.parse_args()
-out = Path(tempfile.mkdtemp(dir=root/"target", prefix="agent-"))
-env = {**os.environ, "ENGINE_STATE":str(out/"state")}
 engine = str(flags.engine.resolve())
-project = out/"blank"
 link = []
 evidence = []
 
@@ -172,5 +173,8 @@ def scenario():
     path.write_text(json.dumps({"checks":evidence,"socket":flags.socket,"browser":flags.browser},indent=2)+"\n")
     print("PASS CLI and MCP, script retry, session reconnect, switch capabilities, migration, export and rollback",path)
 if __name__=="__main__":
-    with service():
-        scenario()
+    with workplace(flags.out, "agent-") as out:
+        env = {**os.environ, "ENGINE_STATE":str(out/"state")}
+        project = out/"blank"
+        with service():
+            scenario()

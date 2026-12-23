@@ -39,12 +39,11 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from author import Client, root  # noqa: E402
+from author import Client, root, workplace  # noqa: E402
 
 EDGE = 4096
 # The tick the hall hands over to the vault.
@@ -618,18 +617,7 @@ def desktop(c, state, out):
     assert vt["missingTiles"] <= vt["requestedTiles"] // 10, vt
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--prepare", action="store_true")
-    parser.add_argument("--desktop", action="store_true")
-    parser.add_argument("--levels", action="store_true")
-    parser.add_argument("--swap", action="store_true")
-    parser.add_argument("--film", action="store_true")
-    args = parser.parse_args()
-    out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="virtual-check-"))
-    out.mkdir(parents=True, exist_ok=True)
+def check(args, out):
     c = Client(args.engine.resolve(), out / "state")
     if args.film:
         return film(args.engine.resolve(), out)
@@ -696,6 +684,20 @@ def main():
     if args.prepare:
         return
     subprocess.run(["node", "tests/e2e/virtual-texturing.mjs", str(out)], cwd=root, check=True, timeout=900)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--desktop", action="store_true")
+    parser.add_argument("--levels", action="store_true")
+    parser.add_argument("--swap", action="store_true")
+    parser.add_argument("--film", action="store_true")
+    args = parser.parse_args()
+    with workplace(args.out, "virtual-check-", keep=args.prepare) as out:
+        check(args, out)
 
 
 if __name__ == "__main__":

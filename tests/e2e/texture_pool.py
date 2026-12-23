@@ -15,22 +15,20 @@ lowers the graphics memory while the game plays, as the operating system does
 for another program, and gives it back.
 
 Needs scripts/native.sh, or DESKTOP_PLAYER, and scripts/build.sh. Look at the
-captures too: `--out` keeps them. A folder of its own is removed when it passes.
+captures too: `--out` keeps them.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-import shutil
 import statistics
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from author import Client, root  # noqa: E402
+from author import Client, root, workplace  # noqa: E402
 from output_switch import png as read_png  # noqa: E402
 from virtual_texturing import build, png  # noqa: E402
 
@@ -166,16 +164,7 @@ def summary(row):
                 internal=row["internal"], gpuMs=row["gpuMs"], frameMs=row["frameMs"])
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--size", default="1280x720")
-    parser.add_argument("--prepare", action="store_true", help="author the scenes and stop")
-    parser.add_argument("--serial", action="store_true", help="one run at a time, to compare GPU times")
-    args = parser.parse_args()
-    out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root / "target", prefix="texture-pool-"))
-    out.mkdir(parents=True, exist_ok=True)
+def check(args, out):
     trip = out / "apps.json"
     apps = json.loads(trip.read_text()) if trip.exists() else author(args.engine.resolve(), out)
     trip.write_text(json.dumps(apps))
@@ -231,11 +220,19 @@ def main():
     assert system["restored"]["pool"]["belowWanted"] == 0 and system["restored"]["pool"]["limit"] == system["before"]["pool"]["limit"]
     # The system's budget changed for one reason in each direction.
     assert system["restored"]["all"]["systemCuts"] == 1 and system["restored"]["all"]["systemRaises"] == 1
-    if args.out:
-        print("Texture pool passed:", out)
-    else:
-        shutil.rmtree(out)
-        print("Texture pool passed. --out keeps the captures.")
+    print("Texture pool passed:", out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--size", default="1280x720")
+    parser.add_argument("--prepare", action="store_true", help="author the scenes and stop")
+    parser.add_argument("--serial", action="store_true", help="one run at a time, to compare GPU times")
+    args = parser.parse_args()
+    with workplace(args.out, "texture-pool-", keep=args.prepare) as out:
+        check(args, out)
 
 
 if __name__ == "__main__":

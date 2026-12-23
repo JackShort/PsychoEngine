@@ -1,10 +1,12 @@
 """Assemble a game through the public agent protocol, verify and export it."""
 from pathlib import Path
 import argparse
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -18,6 +20,17 @@ def program_file(path):
     path = Path(path)
     full = path.with_name(path.name + ".exe")
     return full if os.name == "nt" and not path.is_file() and full.is_file() else path
+
+
+@contextlib.contextmanager
+def workplace(out, prefix, keep=False):
+    """The folder a test writes to: `out`, or a new one in `target`, which goes when the test passes."""
+    path = out.resolve() if out else Path(tempfile.mkdtemp(dir=root / "target", prefix=prefix))
+    path.mkdir(parents=True, exist_ok=True)
+    yield path
+    if not out and not keep:
+        shutil.rmtree(path)
+        print("Passed and removed", path.name + ". --out keeps the results.")
 
 
 class Client:

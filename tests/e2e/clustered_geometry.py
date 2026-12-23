@@ -8,13 +8,13 @@ from math import sin, cos, pi
 from pathlib import Path
 import struct
 import subprocess
-import tempfile
 import zlib
 
 import sys as _sys; from pathlib import Path as _Path; _sys.path.insert(0, str(_Path(__file__).resolve().parents[1] / "plugins"))
 from skinned_bend import bend
 from cutout_lattice import lattice
 from visual_diagnostics import Client, binary, root
+from author import workplace
 
 
 def relief(path):
@@ -218,21 +218,7 @@ def observe(c,state,out):
     print("Agent inspection and residency passed",sweep["evidence"])
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--engine",type=Path, default=root/"target/release/engine")
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--prepare", action="store_true")
-    parser.add_argument("--agent",action="store_true")
-    parser.add_argument("--agent-only",action="store_true")
-    parser.add_argument("--compact",action="store_true")
-    parser.add_argument("--crowd",type=int,default=0,
-                        help="add this many driven copies behind the relief; use with --prepare --conventional")
-    parser.add_argument("--conventional",action="store_true",
-                        help="also build the relief with conventional levels for tests/e2e/cluster-measure.mjs")
-    args = parser.parse_args()
-    out = args.out.resolve() if args.out else Path(tempfile.mkdtemp(dir=root/"target",prefix="cluster-check-"))
-    out.mkdir(parents=True,exist_ok=True)
+def check(args, out):
     c = Client(args.engine.resolve(), out/"state")
     state_path = out/"state.json"
     if state_path.exists():
@@ -256,6 +242,23 @@ def main():
                        cwd=root,check=True,timeout=180)
     if args.agent or args.agent_only:
         observe(c,state,out)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--engine",type=Path, default=root/"target/release/engine")
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--agent",action="store_true")
+    parser.add_argument("--agent-only",action="store_true")
+    parser.add_argument("--compact",action="store_true")
+    parser.add_argument("--crowd",type=int,default=0,
+                        help="add this many driven copies behind the relief; use with --prepare --conventional")
+    parser.add_argument("--conventional",action="store_true",
+                        help="also build the relief with conventional levels for tests/e2e/cluster-measure.mjs")
+    args = parser.parse_args()
+    with workplace(args.out, "cluster-check-", keep=args.prepare) as out:
+        check(args, out)
 
 
 if __name__=="__main__":
