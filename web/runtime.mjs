@@ -917,7 +917,7 @@ function configureTarget(data) {
 function completeLater(){
   if(completing===renderer||renderer.frame_number()<3||renderer.laterPipeline?.()===undefined)return
   const owner=completing=renderer
-  compileLater(owner,()=>owner===renderer).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
+  compileLater(owner,()=>owner===renderer,turn).then(()=>{if(completing===owner)completing=null},e=>console.warn('Later pipelines:',e))
 }
 async function render(data) {
   if (!renderer || suspended) { send('skip'); return }
@@ -1238,4 +1238,10 @@ function fatal(reason){
    send('error',{reason,tick:g?.tick()??0})
 }
 let work=Promise.resolve()
+// Run `step` between two messages.
+function turn(step){
+  const done=work.then(step)
+  work=done.catch(()=>{})
+  return done
+}
 self.onmessage=e=>{work=work.then(()=>handle(e.data)).catch(error=>recover(error,e.data))}

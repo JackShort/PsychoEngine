@@ -213,7 +213,10 @@ export class NetworkView{
     if(!this.#completing&&this.#renderer.laterPipeline()!==undefined){
       const owner=this.#renderer
       this.#completing=true
-      compileLater(owner,()=>owner===this.#renderer).then(()=>{this.#completing=false},e=>console.warn('Later pipelines:',e))
+      compileLater(owner,()=>owner===this.#renderer,async step=>{
+        while(this.#loading)await this.#loading
+        return step()
+      }).then(()=>{this.#completing=false},e=>console.warn('Later pipelines:',e))
     }
     if(this.#hasInterface){
       const packet=this.#renderer.interface_feedback()

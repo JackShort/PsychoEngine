@@ -36,16 +36,21 @@ export function pipelineBatch(proto=globalThis.GPUDevice?.prototype){
 }
 
 // Compile what the game draws without so far, one pipeline or group at a time,
-// while it runs. `current` tells whether this renderer is still in use.
-export async function compileLater(renderer,current){
-  for(;;){
-    const kind=renderer.laterPipeline(),batch=pipelineBatch()
-    if(kind===undefined)return
+// while it runs. `current` tells whether this renderer is still in use. `turn`
+// runs a step once no other call holds the renderer. Preparing a level and live
+// edits hold it while they wait, and a step in between would throw.
+export async function compileLater(renderer,current,turn=step=>step()){
+  let kind,batch,compiled
+  const step=()=>{
+    if(!current())return false
+    if(batch)try{batch.replay();renderer.admitPipeline(kind)}finally{batch.finish()}
+    kind=renderer.laterPipeline();batch=pipelineBatch()
+    if(kind===undefined)return false
     // Without asynchronous pipelines the next frame waits for this one.
-    if(!batch)return renderer.admitPipeline(kind)
+    if(!batch){renderer.admitPipeline(kind);return false}
     try{batch.collect();renderer.createPipeline(kind)}finally{batch.finish()}
-    await batch.compile()
-    if(!current())return
-    try{batch.replay();renderer.admitPipeline(kind)}finally{batch.finish()}
+    compiled=batch.compile()
+    return true
   }
+  while(await turn(step))await compiled
 }

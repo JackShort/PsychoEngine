@@ -48,6 +48,26 @@ test('the pipelines a game opened without compile one at a time while it is in u
   assert.deepEqual(made,['later 3','later 5','later 7'])
 })
 
+test('a pipeline that is ready waits until no other call holds the renderer',async t=>{
+  const {Device}=device(),d=new Device()
+  globalThis.GPUDevice=Device
+  t.after(()=>{delete globalThis.GPUDevice})
+  const left=[3,5],taken=[]
+  let held=false,work=Promise.resolve()
+  const free=()=>assert.equal(held,false,'the renderer is in use')
+  const renderer={
+    laterPipeline(){free();return left[0]},
+    createPipeline(kind){free();d.createRenderPipeline({label:kind})},
+    admitPipeline(kind){free();taken.push(kind);left.shift()}
+  }
+  const turn=step=>work=work.then(step)
+  const prepareLevel=async()=>{held=true;for(let i=0;i<20;i++)await null;held=false}
+  const later=compileLater(renderer,()=>true,turn)
+  for(let i=0;i<4;i++)turn(prepareLevel)
+  await later
+  assert.deepEqual(taken,[3,5])
+})
+
 test('without asynchronous pipelines the renderer still gets what it needs, one a call',async()=>{
   const left=[3,5],taken=[]
   const renderer={laterPipeline:()=>left[0],createPipeline:()=>assert.fail('nothing to collect'),admitPipeline:kind=>{taken.push(kind);left.shift()}}
