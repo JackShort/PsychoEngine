@@ -78,7 +78,7 @@ pub(super) struct Peer {
     pub projection: relevancy::SeatProjectionState,
 }
 
-fn copy_current(run: &Run) -> Result<Run> {
+pub(super) fn copy_current(run: &Run) -> Result<Run> {
     copy_current_with_patches(run, None)
 }
 

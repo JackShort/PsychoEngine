@@ -213,7 +213,6 @@ What a solution needs, read from the code and not tried:
 
 - **Two touchscreens on the desktop.** *Owner: Claude, in progress.* A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
 - **ER-39, a full interface atlas.** *Owner: Claude. Finished, being tested before the push.* `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
-- **Hot patches in rooms of SDK games.** *Owner: Claude. Finished, being tested before the push.* `crates/engine/src/network/hotpatch.rs` seems to compile a replacement script without the game's libraries and behaviors. Reproduce it first. *Small.*
 
 ## Startup and long frames
 

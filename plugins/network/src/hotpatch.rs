@@ -384,16 +384,16 @@ impl HotPatchRuntime {
 
         // Compile & preflight Psychoscript upfront so invalid scripts NEVER enter the schedule.
         let cooked_bytecode = if let Some(src) = &patch.script_source {
-            let bytes = sim(world::cook_rules(&world::Program::script(
-                &world::sdk::script_file(&run.template().game.rules),
-                src,
-            )))
-                .with_context(|| format!("hotpatch {:?} script compilation failed", patch.patch_id))?;
             let mut next_project = run.template().clone();
             next_project
                 .scripts
                 .insert(next_project.game.rules.clone(), src.clone());
             sim(next_project.validate())?;
+            // Link it as a build does: the libraries and behaviors of the
+            // game run in the same program and are replaced along with it.
+            ensure_linkable(&next_project)?;
+            let bytes = sim(world::sdk::link(&next_project, src).and_then(|p| world::cook_rules(&p)))
+                .with_context(|| format!("hotpatch {:?} script compilation failed", patch.patch_id))?;
             Some(bytes)
         } else if let Some(b64) = &patch.script_bytecode_b64 {
             let bytes = STANDARD
@@ -412,11 +412,20 @@ impl HotPatchRuntime {
             None
         };
 
-        Ok(PreparedPatch {
+        let prepared = PreparedPatch {
             patch,
             cooked_bytecode,
             script_sha256,
-        })
+        };
+        // Loading a program is not enough: it also has to take over the running
+        // state. Try that on a copy, so that a failure is known now and not
+        // when the match reaches the tick. A patch behind others may need what
+        // they bring, so it cannot be tried yet.
+        if prepared.cooked_bytecode.is_some() && self.scheduled.is_empty() {
+            apply_prepared_to_run(&mut peer::copy_current(run)?, &prepared)
+                .context("the running match cannot take over the hotpatch script")?;
+        }
+        Ok(prepared)
     }
 
     /// Validate upfront and schedule a `HotPatch` for future tick `apply_tick`.
@@ -689,6 +698,23 @@ impl HotPatchRuntime {
         }
         Ok(())
     }
+}
+
+/// A sealed build keeps the compiled program and only the names of its scripts,
+/// so a new game script cannot be linked with the libraries and behaviors of
+/// the build. The program of another build has them inside.
+fn ensure_linkable(project: &world::Project) -> Result<()> {
+    let Some(sdk) = project.game.play.as_ref().and_then(|p| p.sdk.as_ref()) else {
+        return Ok(());
+    };
+    let used = sdk.libraries.values().chain(sdk.behaviors.values().map(|b| &b.script));
+    for name in used {
+        ensure!(
+            project.scripts.get(name).is_some_and(|text| !text.trim().is_empty()),
+            "scriptSource needs the script {name:?} as well, and the build of this room does not contain its source. Send the orders.psbc of a build of the changed game as scriptBytecodeB64"
+        );
+    }
+    Ok(())
 }
 
 fn merge_json_table(dst: &mut Value, src: &Value) {
@@ -1036,5 +1062,75 @@ mod tests {
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0]["patchId"], "tuning-v2");
         assert_eq!(patches[0]["status"], "applied");
+    }
+
+    fn sdk_script(mult: u32) -> String {
+        format!(
+            "return {{step(f){{f.state.score=(f.state.score||0)+useLibrary('scoring').points({mult});return {{}}}}}}"
+        )
+    }
+    /// A game whose script uses a library while a behavior runs beside it.
+    fn sdk_project(mult: u32) -> world::Project {
+        let mut p = project::template("blank").unwrap();
+        p.game.play.as_mut().unwrap().sdk = serde_json::from_value(json!({
+            "version": 1,
+            "libraries": {"scoring": "scoring"},
+            "behaviors": {"count": {"script": "count", "state": {
+                "type": "object", "properties": {"n": {"type": "integer", "default": 0}}}}},
+        }))
+        .unwrap();
+        p.scene.entities.push(
+            serde_json::from_value(json!({"id": "mover", "name": "Mover",
+                "components": {"Transform": {}, "Driver": {"bindings": {"count": {"module": "count"}}}}}))
+            .unwrap(),
+        );
+        p.scripts.insert("scoring".into(), "return {points(mult){return 3*mult}}".into());
+        p.scripts.insert("count".into(), "return {onTick(c){c.state.n=c.state.n+1}}".into());
+        p.scripts.insert(p.game.rules.clone(), sdk_script(mult));
+        p
+    }
+
+    #[test]
+    fn a_new_script_keeps_the_libraries_and_behaviors_of_an_sdk_game() {
+        let project = sdk_project(1);
+        let code = project::compile(&project).unwrap();
+        let bytecode = STANDARD.encode(project::compile(&sdk_project(10)).unwrap());
+        let sealed = project::strip_world(&project, std::path::Path::new(".")).unwrap();
+        let play = |project: &world::Project, patch: Value| {
+            let source = || Source { project: project.clone(), code: code.clone(), seal: "test-seal".into() };
+            let config = scripted_config(&source(), axis_seats(1));
+            let mut host = Network::scripted("net_sdk", config.clone(), source());
+            let mut standby = Replica::new("net_sdk", config, source()).unwrap();
+            let seen = |room: &Room| {
+                let play = room.server.run.state.play.clone().unwrap();
+                let count = play.sdk.unwrap().members["mover"].bindings["count"].state["n"].clone();
+                (play.state["score"].clone(), count)
+            };
+            host.record("network.advance", json!({"ticks": 3, "settle": true})).unwrap();
+            assert_eq!(seen(&host.room), (json!(9), json!(3)));
+            let mut patch = patch;
+            for (key, value) in [("patchId", json!("sdk")), ("version", json!(1)), ("applyTick", json!(5))] {
+                patch[key] = value;
+            }
+            let before = host.room.server.run.state.digest();
+            let scheduled = host.record("network.hotpatch", json!({"patch": patch}));
+            assert_eq!(host.room.server.run.state.digest(), before);
+            scheduled.map_err(|e| format!("{e:#}"))?;
+            host.record("network.advance", json!({"ticks": 3, "settle": true})).unwrap();
+            standby.extend(&host.replicate(0, usize::MAX).unwrap()).unwrap();
+            assert_eq!(seen(&standby.room), seen(&host.room));
+            Ok::<_, String>(seen(&host.room))
+        };
+        // Tick 4 scores 3, the two after it 30 each. The behavior goes on.
+        let patched = Ok((json!(12 + 60), json!(6)));
+        assert_eq!(play(&project, json!({"scriptSource": sdk_script(10)})), patched);
+        // The build of a real room has no sources to link with.
+        let refused = play(&sealed, json!({"scriptSource": sdk_script(10)})).unwrap_err();
+        assert!(refused.contains("needs the script \"scoring\""), "{refused}");
+        assert_eq!(play(&sealed, json!({"scriptBytecodeB64": bytecode})), patched);
+        // A program that was compiled on its own cannot take over the match.
+        let bare = STANDARD.encode(world::cook_rules(&sdk_script(10)).unwrap());
+        let refused = play(&sealed, json!({"scriptBytecodeB64": bare})).unwrap_err();
+        assert!(refused.contains("cannot take over"), "{refused}");
     }
 }

@@ -205,7 +205,7 @@ fn retain_bones(root:&Path,model:&world::Asset)->Result<Option<Value>>{
     );
     Ok(Some(binding.clone()))
 }
-pub(crate) fn strip_world(p:&Project,root:&Path)->Result<Project>{
+pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     let mut c=p.clone();
     crate::plugin::global_author_registry().cook_project(root,&mut c)?;
     // A streamed world stamps its cells from prefabs while it runs.
