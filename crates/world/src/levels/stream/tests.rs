@@ -394,6 +394,16 @@ fn delayed_and_cold_cell_loads_leave_every_tick_digest_unchanged() {
     c.restore(&rec).unwrap();
     assert_eq!(c.state.digest(), *base.last().unwrap());
     assert_eq!(c.stream_region().unwrap().key, live(&a).key());
+    // So does an open run that starts over for another seed and player.
+    let code = cook_rules(&sdk::link(&p, &p.scripts["main"]).unwrap()).unwrap();
+    let mut d = Run::new(&p, &code, 1, crate::PLAYER_NONE).unwrap();
+    d.reset(17, 0).unwrap();
+    let fresh = run(&p);
+    assert_eq!(serde_json::to_value(&d.state).unwrap(), serde_json::to_value(&fresh.state).unwrap());
+    assert_eq!((d.simulation.as_str(), d.inspect()), (fresh.simulation.as_str(), fresh.inspect()));
+    assert_eq!(serde_json::to_value(&d.events).unwrap(), serde_json::to_value(&fresh.events).unwrap());
+    d.restore(&rec).unwrap();
+    assert_eq!(d.state.digest(), *base.last().unwrap());
 }
 
 #[test]

@@ -93,14 +93,16 @@ fn timestamp()->f64{
     static START:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
 }
-fn source(db:&Db,revision:&str,build:Option<&str>)->Result<(Project,Vec<u8>)>{
+/// The program of a revision or sealed build. A revision is checked first, and
+/// the run that did so comes along for `project::begin`.
+fn source(db:&Db,revision:&str,build:Option<&str>)->Result<(Project,Vec<u8>,Option<Run>)>{
     if let Some(id)=build{
         let (p,code,_)=crate::jobs::simulation(db,id)?;
-        Ok((p,code))
+        Ok((p,code,None))
     }else{
         let p=store::read(&db.sql,revision)?;
-        let code=project::compile(&p)?;
-        Ok((p,code))
+        let (code,run)=project::check(&p)?;
+        Ok((p,code,Some(run)))
     }
 }
 /// Starts the program of a revision or sealed build at tick 0. The journal
@@ -108,8 +110,8 @@ fn source(db:&Db,revision:&str,build:Option<&str>)->Result<(Project,Vec<u8>)>{
 type Loader<'a>=dyn Fn(&str,Option<&str>,u32,u8)->Result<Run>+'a;
 fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
     move|rev,build,seed,seat|{
-        let (p,code)=source(db,rev,build)?;
-        project::run(&p,&code,seed,seat)
+        let (p,code,run)=source(db,rev,build)?;
+        project::begin(&p,&code,run,seed,seat)
     }
 }
 /// Sees each committed tick of a verifying replay, from 0 to the recorded tick.
@@ -170,8 +172,8 @@ fn start(db:&Db,s:&Session,a:&Value)->Result<Live>{
     let run=if let Some(r)=recording{
         restore(&stored(db),&rev,build,base,&r,false,vec![],&mut |_|Ok(()))?
     }else{
-        let (p,code)=source(db,&rev,build)?;
-        project::run(&p,&code,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
+        let (p,code,run)=source(db,&rev,build)?;
+        project::begin(&p,&code,run,a.int("seed",p.game.seed)?,a.int("seat",PLAYER_NONE as u32)?.try_into()?)?
     };
     let patches=run.epochs().iter().map(|e|json!(e)).collect();
     Ok(Live{origin:None,build:build.map(str::to_owned),base_build:base.map(str::to_owned),stream:0,revision:rev,run,version:0,patches})
@@ -230,7 +232,8 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         "run.reload"=>{
             let rev=a.text("revision")?;
             let p=store::read(&db.sql,rev)?;
-            let next=project::run(&p,&project::compile(&p)?,live.run.initial.seed,live.run.initial.player)?;
+            let (code,run)=project::check(&p)?;
+            let next=project::begin(&p,&code,Some(run),live.run.initial.seed,live.run.initial.player)?;
             if live.run.simulation!=next.simulation{
                 let from=live.run.revision_at(&live.revision).to_string();
                 match live.run.reload(&next,&from,rev){

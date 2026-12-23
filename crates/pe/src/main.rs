@@ -240,7 +240,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                     None if p.routes.len()==1=>p.routes.keys().next().unwrap().as_str(),
                     None=>bail!("choose --route from {:?}",p.routes.keys().collect::<Vec<_>>())
                 };
-                return Ok(Some(project::play(&p,&project::compile(&p)?,p.routes.get(name).context("unknown route")?)?))
+                return Ok(Some(project::check_and_play(&p,p.routes.get(name).context("unknown route")?)?))
             }
             let output=data.opt("output").unwrap_or(if op=="cook"{"dist/core"}else{"dist/web"});
             let folder=project::local(&root,output)?;

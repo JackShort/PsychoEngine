@@ -356,14 +356,14 @@ impl Prepared {
     fn load(db: &Db, s: &Session, a: &Value) -> Result<Self> {
         let revision = super::resolve(db, s, a)?;
         let build = a.opt("build").map(str::to_owned);
-        let (project, code) = source(db, &revision, build.as_deref())?;
+        let (project, code, checked) = source(db, &revision, build.as_deref())?;
         let active_runs = db.sql.query_row(
             "select count(*) from runs where session=? and stopped is null",
             [&s.id],
             |r| r.get::<_, i64>(0),
         )? as usize;
         let plan = Plan::parse(a, &project, active_runs)?;
-        let probe_run = project::run(&project, &code, plan.seeds[0], plan.seat)?;
+        let probe_run = project::begin(&project, &code, checked, plan.seeds[0], plan.seat)?;
         let simulation = probe_run.simulation.clone();
         let state_bytes = serde_json::to_vec(&probe_run.state)?.len();
         let bytes = state_bytes * STATE_COPIES + code.len();

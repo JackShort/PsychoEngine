@@ -523,7 +523,7 @@ fn run(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         let mut native=if let Some(build)=a.opt("build"){
             let (sealed,code,_)=jobs::simulation(db,build)?;
             project::play(&sealed,&code,&route)?
-        }else{project::play(&p,&project::compile(&p)?,&route)?};
+        }else{project::check_and_play(&p,&route)?};
         match a.opt("runner").unwrap_or("native"){
             "native"=>{native["routeInput"]=route;native}
             other@("browser"|"desktop")=>{

@@ -135,7 +135,10 @@ pub fn write(base:&Path,p:&Project)->Result<()>{
     for (k,v) in crate::source::records(p)?{atomic(local(base,&k)?,v)?;}
     Ok(())
 }
-pub fn compile(p:&Project)->Result<Vec<u8>>{
+pub fn compile(p:&Project)->Result<Vec<u8>>{Ok(check(p)?.0)}
+/// Compile a project and open its world to check it. The run stands at tick 0
+/// with the project's own seed and no player. `begin` takes it on from there.
+pub fn check(p:&Project)->Result<(Vec<u8>,Run)>{
     p.validate().map_err(anyhow::Error::msg)?;
     crate::kit::validate(p)?;
     let module=world::cook_rules(&crate::kit::program(p)?).map_err(anyhow::Error::msg)?;
@@ -144,11 +147,16 @@ pub fn compile(p:&Project)->Result<Vec<u8>>{
     let streamed=world::levels::stream::enabled(p);
     let preflight=||world::levels::preflight(p).map_err(anyhow::Error::msg);
     if !streamed{preflight()?;}
-    if let Err(e)=run(p,&module,p.game.seed,PLAYER_NONE){
-        if streamed{preflight()?;}
-        return Err(e)
+    match run(p,&module,p.game.seed,PLAYER_NONE){
+        Ok(run)=>Ok((module,run)),
+        Err(e)=>{if streamed{preflight()?;}Err(e)}
     }
-    Ok(module)
+}
+/// A run at tick 0. A `checked` one of the same project and code is started
+/// over for another seed or player, which keeps its world open.
+pub fn begin(p:&Project,code:&[u8],checked:Option<Run>,seed:u32,seat:u8)->Result<Run>{
+    if let Some(mut open)=checked&&(seed==p.game.seed&&seat==PLAYER_NONE||open.reset(seed,seat).is_ok()){return Ok(open)}
+    run(p,code,seed,seat)
 }
 pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,seed,seat).map_err(anyhow::Error::msg)}
 pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
@@ -258,10 +266,16 @@ pub fn cook_for(p:&Project,root:&Path,dir:&Path)->Result<Value>{
     atomic(dir.join("orders.psbc"),&bytes)?;
     Ok(json!({"world":world::fingerprint(&c),"module":world::digest(&bytes),"entities":p.scene.entities.len()}))
 }
-pub fn play(p:&Project,code:&[u8],route:&Value)->Result<Value>{
+pub fn play(p:&Project,code:&[u8],route:&Value)->Result<Value>{play_from(p,code,None,route)}
+/// Check a project and play a route in the world that the check opened.
+pub fn check_and_play(p:&Project,route:&Value)->Result<Value>{
+    let (code,run)=check(p)?;
+    play_from(p,&code,Some(run),route)
+}
+fn play_from(p:&Project,code:&[u8],checked:Option<Run>,route:&Value)->Result<Value>{
     let seat=route["seat"].as_u64().unwrap_or(255).try_into()?;
     let seed=route["seed"].as_u64().unwrap_or(p.game.seed as u64).try_into()?;
-    let mut run=run(p,code,seed,seat)?;
+    let mut run=begin(p,code,checked,seed,seat)?;
     if let Some(inputs)=route["commands"].as_array(){
         for v in inputs{
             let command:Command=serde_json::from_value(v.clone())?;

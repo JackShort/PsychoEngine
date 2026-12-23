@@ -173,8 +173,8 @@ impl Programs {
         let seen = RefCell::new((None, BTreeMap::new()));
         let live = from_saved(
             &|rev, build, seed, seat| {
-                let (p, code) = source(db, rev, build)?;
-                let run = project::run(&p, &code, seed, seat)?;
+                let (p, code, run) = source(db, rev, build)?;
+                let run = project::begin(&p, &code, run, seed, seat)?;
                 let key: Key = (rev.to_string(), build.map(str::to_owned));
                 let mut seen = seen.borrow_mut();
                 seen.0.get_or_insert_with(|| key.clone());
