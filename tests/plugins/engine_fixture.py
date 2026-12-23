@@ -129,7 +129,7 @@ class Project:
 @contextmanager
 def fixture(name,template="blank",capabilities=None):
     parser = ArgumentParser()
-    parser.add_argument("--engine", type=Path, default=ROOT/"target/debug/engine")
+    parser.add_argument("--engine", type=Path, default=ROOT/"target/release/engine")
     parser.add_argument("--trace", type=Path, default=ROOT/"target/debug/examples/trace")
     parser.add_argument("--client", type=Path)
     parser.add_argument("--browser", action="store_true")

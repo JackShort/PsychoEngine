@@ -326,7 +326,7 @@ def exercise(binary, temp):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", type=Path, default=ROOT / "target/debug/engine")
+    parser.add_argument("--engine", type=Path, default=ROOT / "target/release/engine")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="npc-ai-") as folder:
         print(json.dumps(exercise(args.engine.resolve(), Path(folder)), indent=2))

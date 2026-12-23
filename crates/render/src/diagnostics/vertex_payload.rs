@@ -1,6 +1,7 @@
 //! Read only submitted morphs and deformation records needed by the requested
 //! instances. Descriptors come from the renderer, never from shader output.
 use super::*;
+use std::ops::RangeInclusive;
 
 /// Absolute GPU word indices translated into a packed, sparse readback.
 pub(crate) struct VertexPayload {
@@ -62,6 +63,56 @@ pub(super) fn address(start: u32, base: u32, stride: u32, vertex: u32) -> Result
         .and_then(|i| i.checked_mul(stride))
         .and_then(|n| start.checked_add(n))
         .ok_or_else(|| "invalid diagnostic vertex address".into())
+}
+
+/// Set on the first word of a shape that stores only the vertices it moves.
+const PACKED: u32 = 1 << 31;
+
+/// Words of one shape that the vertices need. A packed shape tells its size
+/// only in its table, so read as much as a dense one would take. A shape near
+/// the end of the buffer stops there.
+pub(super) fn shape_span(
+    tag: u32,
+    head: &[u32; 4],
+    vertices: RangeInclusive<u32>,
+    words: u32,
+) -> Result<Range<u32>, String> {
+    if tag & PACKED == 0 {
+        let start = address(tag, head[0], 3, *vertices.start())?;
+        let end = address(tag, head[0], 3, *vertices.end())?
+            .checked_add(3)
+            .ok_or("observation morph range overflow")?;
+        return Ok(start..end);
+    }
+    let start = tag & !PACKED;
+    let end = start.saturating_add(head[2].saturating_mul(3)).min(words);
+    if start >= end {
+        return Err("invalid observation morph range".into());
+    }
+    Ok(start..end)
+}
+
+/// Where a shape keeps the displacement of a vertex, or nothing if it leaves
+/// the vertex alone. Match `morph_address` in main.wgsl.
+pub(super) fn displaced(
+    data: &VertexPayload,
+    tag: u32,
+    base: u32,
+    vertex: u32,
+) -> Result<Option<u32>, String> {
+    if tag & PACKED == 0 {
+        return address(tag, base, 3, vertex).map(Some);
+    }
+    let first = tag & !PACKED;
+    let index = vertex.checked_sub(base).ok_or("invalid diagnostic vertex address")?;
+    let [offset, low, high]: [u32; 3] = data.read(address(first, 0, 3, index / 64)?)?;
+    let mask = u64::from(low) | u64::from(high) << 32;
+    let bit = 1u64 << (index % 64);
+    if mask & bit == 0 {
+        return Ok(None);
+    }
+    let rank = (mask & (bit - 1)).count_ones();
+    address(first, 0, 3, offset.saturating_add(rank)).map(Some)
 }
 
 #[derive(Clone, Copy)]

@@ -219,12 +219,13 @@ async fn visual_bounds(
         vertices::<art::visual::ModelVertex>(r, &v.vertices, &v.indices, &ranges, budget).await?;
     // Both tick streams and morphs share the model delta buffer. Gather
     // only the addressed words, even if their backing allocations are far apart.
+    let words = u32::try_from(v.deltas.size() / 4).unwrap_or(u32::MAX);
     let mut spans = Vec::new();
     for (batch, vertices) in batches.iter().zip(&data) {
         if let (Some((first, _)), Some((last, _))) = (vertices.first(), vertices.last()) {
             for placed in &batch.placements {
                 charge(budget, vertices.len())?;
-                placed.spans(*first, *last, &mut spans)?;
+                placed.spans(*first, *last, words, &mut spans)?;
             }
         }
     }

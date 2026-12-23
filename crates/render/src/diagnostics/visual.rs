@@ -4,7 +4,7 @@ use super::*;
 #[path = "vertex_payload.rs"]
 mod payload;
 pub(crate) use payload::VertexPayload;
-use payload::{Stream, address, descriptors};
+use payload::{Stream, address, descriptors, displaced, shape_span};
 
 pub(crate) struct MeasuredBatch<'a> {
     pub range: Range<u32>,
@@ -19,17 +19,20 @@ pub(crate) struct Placement<'a> {
     pub layer: Option<u32>,
 }
 impl Placement<'_> {
-    pub fn spans(&self, first: u32, last: u32, into: &mut Vec<Range<u32>>) -> Result<(), String> {
+    /// Words the vertices `first..=last` need from a delta buffer of `words`.
+    pub fn spans(
+        &self,
+        first: u32,
+        last: u32,
+        words: u32,
+        into: &mut Vec<Range<u32>>,
+    ) -> Result<(), String> {
         if let Some((head, rows)) = self.shapes.split_first() {
             if last.checked_sub(head[0]).is_none_or(|v| v >= head[2]) {
                 return Err("invalid observation morph vertex".into());
             }
             for row in rows {
-                let start = address(row[0], head[0], 3, first)?;
-                let end = address(row[0], head[0], 3, last)?
-                    .checked_add(3)
-                    .ok_or("observation morph range overflow")?;
-                into.push(start..end);
+                into.push(shape_span(row[0], head, first..=last, words)?);
             }
         }
         if let Some(stream) = self.stream {
@@ -50,7 +53,9 @@ impl Placement<'_> {
                 return Err("invalid observation morph vertex".into());
             }
             for row in rows {
-                let at = address(row[0], header[0], 3, index)?;
+                let Some(at) = displaced(payload, row[0], header[0], index)? else {
+                    continue;
+                };
                 let d: MorphDelta = payload.read(at)?;
                 p += d.displacement(f32::from_bits(row[1])) * f32::from_bits(row[2]);
             }
@@ -256,7 +261,7 @@ mod tests {
         vertex.weights = [255, 0, 0, 0];
         let mut spans = Vec::new();
         for _ in 0..2 {
-            instance.spans(41, 41, &mut spans).unwrap();
+            instance.spans(41, 41, 20_000, &mut spans).unwrap();
         }
         VertexPayload::merge(&mut spans);
         assert_eq!(spans, [96..112, 9000..9003]);
@@ -274,6 +279,45 @@ mod tests {
         assert!(solved.abs_diff_eq(vec3(4., 2., 2.75), 1e-5));
         assert!(payload.read::<[f32; 4]>(110).is_err());
         assert!(payload.read::<u32>(4480).is_err());
+    }
+
+    #[test]
+    fn a_packed_shape_moves_only_the_vertices_in_its_masks() {
+        // 65 vertices from 7 on. The shape moves the vertices 1, 33 and 64
+        // of them, after a table of two groups at word 30.
+        let rows = [
+            [7, 1, 65, 0],
+            [0x8000_0000 | 30, 1f32.to_bits(), 0.5f32.to_bits(), 0],
+        ];
+        let instance = Placement {
+            tag: 7,
+            layer: None,
+            matrix: Mat4::IDENTITY,
+            joints: &[],
+            shapes: &rows,
+            stream: None,
+        };
+        let mut words = vec![2u32, 1 << 1, 1 << 1, 4, 1, 0];
+        for step in 1..=3 {
+            let d = MorphDelta::pack(Vec3::Y * step as f32 * 0.25, Vec3::ZERO, 1.);
+            words.extend(bytemuck::cast::<_, [u32; 3]>(d));
+        }
+        // The buffer ends with this shape, well before a dense one would.
+        let end = 30 + words.len() as u32;
+        let mut spans = Vec::new();
+        instance.spans(7, 71, end, &mut spans).unwrap();
+        assert_eq!(spans, [30..end]);
+        let payload = VertexPayload::new(spans, bytemuck::cast_slice(&words).to_vec()).unwrap();
+        let vertex = ModelVertex::new(Vec3::X, Vec3::Y, Vec2::ZERO);
+        for i in 0..65 {
+            let y = [(1, 0.125), (33, 0.25), (64, 0.375)]
+                .into_iter()
+                .find_map(|(moved, y)| (moved == i).then_some(y));
+            let p = instance.apply(&vertex, 7 + i, &payload).unwrap();
+            assert!(p.abs_diff_eq(vec3(1., y.unwrap_or(0.), 0.), 1e-4), "{i} {p}");
+        }
+        assert!(instance.apply(&vertex, 72, &payload).is_err());
+        assert!(instance.spans(7, 71, 29, &mut vec![]).is_err());
     }
 
     #[test]
