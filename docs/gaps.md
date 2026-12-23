@@ -242,19 +242,19 @@ What a solution needs, read from the code and not tried:
 
 ### ER-105 · Offline mix budget across a long battle
 
-*Optional, unassigned. Reproduced in Meridian on `3739de85`.* A 1,687-tick battle fits the documented 30-second limit, yet one `audio.render` rejects it with `mix exceeds 120 million voice units`. Five shorter checks on the same run passed without clipping or dropping voices. This finding concerns offline review.
+*Owner: Claude (Mac), in progress.* *Optional. Reproduced in Meridian on `3739de85`.* A 1,687-tick battle fits the documented 30-second limit, yet one `audio.render` rejects it with `mix exceeds 120 million voice units`. Five shorter checks on the same run passed without clipping or dropping voices. This finding concerns offline review.
 
 - **Reproduce.** Use a spatial sample graph playing a 98,880-frame clip at 48 kHz. In a 1,104,000-frame mix, schedule 60 events at `sample: i * 16000` for i from 0 to 59, each at [2, 1, −20] with pitch 1.01 and gain 0.075. The request fails. Schedule the first 30 in the same mix and it succeeds with seven concurrent voices at peak.
 - **Cause.** `crates/world/src/audio/mix/schedule.rs` sums work over the entire request. Each of these frames costs 23 units for positioning, interpolation and spatial processing. The limit is independent of concurrency.
 - **Today.** Meridian uses six-second windows with three seconds of pre-roll in `rts/audio-check.mjs`. This checks levels but cannot guarantee identical samples for a split voice or a long reverb tail. No engine change.
 - **Check.** Consider a bounded block renderer retaining the listener clock, voice cursors and filter state between blocks. Compare PCM and drop decisions against a short accepted take, then render the 60 events twice, checking for identical samples and no boundary discontinuity. Epic's [deterministic audio mode](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AudioMixer/EAudioDeviceRenderMode) renders a fixed amount per game tick, a useful comparison for replay.
 
-- **ER-69, room reverb in streamed interiors.** `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
+- **ER-69, room reverb in streamed interiors.** *Owner: Claude (Mac), in progress.* `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Undo of a removed parameter.** *Owner: Claude, in progress.* When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
 - **Redo of a live edit.** *Owner: Claude, in progress.* The desktop player can undo one but has no command to apply it again. *Small, low priority.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **Cue aliases** (`{'graph': 'growl', 'pitch': 0.94}`) were compared only in the offline mixer. Check them live and after a restore. *Small.*
+- **Cue aliases.** *Owner: Claude (Mac), in progress.* `{'graph': 'growl', 'pitch': 0.94}` were compared only in the offline mixer. Check them live and after a restore. *Small.*
 
 ## Input and interface
 
