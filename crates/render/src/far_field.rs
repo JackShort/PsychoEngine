@@ -230,6 +230,9 @@ fn grid(
         }
     }
     let id = |i: usize, j: usize| base + (j * w + i) as u32;
+    let last = w - 2;
+    let kept = (0..(w - 1) * (w - 1)).map(|k| keep(k % (w - 1), k / (w - 1))).collect::<Vec<_>>();
+    let keep = |i: usize, j: usize| kept[j * (w - 1) + i];
     for j in 0..w - 1 {
         for i in 0..w - 1 {
             if keep(i, j) {
@@ -244,16 +247,17 @@ fn grid(
             }
         }
     }
-    // Skirts hide T-junctions against a neighbour at another detail.
-    let edge = (0..w - 1)
-        .map(|k| ((k, 0), (k + 1, 0)))
-        .chain((0..w - 1).map(|k| ((w - 1, k), (w - 1, k + 1))))
-        .chain((0..w - 1).map(|k| ((k + 1, w - 1), (k, w - 1))))
-        .chain((0..w - 1).map(|k| ((0, k + 1), (0, k))));
-    for ((ai, aj), (bi, bj)) in edge.collect::<Vec<_>>() {
-        if !keep(ai.min(bi).min(w - 2), aj.min(bj).min(w - 2)) {
-            continue;
-        }
+    // Skirts hide T-junctions against a neighbour at another detail: round the
+    // grid, and round the holes where the cells near the eye bring their own.
+    let edge = (0..=last).flat_map(|j| (0..=last).map(move |i| (i, j))).filter(|&(i, j)| keep(i, j)).flat_map(|(i, j)| {
+        [
+            (j == 0 || !keep(i, j - 1)).then_some(((i, j), (i + 1, j))),
+            (i == last || !keep(i + 1, j)).then_some(((i + 1, j), (i + 1, j + 1))),
+            (j == last || !keep(i, j + 1)).then_some(((i + 1, j + 1), (i, j + 1))),
+            (i == 0 || !keep(i - 1, j)).then_some(((i, j + 1), (i, j))),
+        ]
+    });
+    for ((ai, aj), (bi, bj)) in edge.flatten().collect::<Vec<_>>() {
         let s = (vb.len() / TERRAIN_BYTES as usize) as u32;
         for (i, j) in [(ai, aj), (bi, bj)] {
             let (q, c) = samples[j * w + i];
@@ -1905,6 +1909,22 @@ mod tests {
 
         // Malformed mesh with OOB index is rejected cleanly.
         assert!(cache.insert("bad".into(), "d4".into(), tri_verts, vec![0, 1, 99], None).is_err());
+    }
+
+    #[test]
+    fn skirts_hang_round_a_grid_and_round_the_holes_in_it() {
+        let at = |i: usize, j: usize| (Vec3::new(i as f32, 0., j as f32), [0; 4]);
+        let walls = |keep: &dyn Fn(usize, usize) -> bool| {
+            let (mut vb, mut ib) = (vec![], vec![]);
+            grid(&mut vb, &mut ib, 6, &at, keep);
+            let quads = (0..25).filter(|k| keep(k % 5, k / 5)).count();
+            ib.len() / 6 - quads
+        };
+        assert_eq!(walls(&|_, _| true), 20);
+        // A hole of two quads by one, away from the border, and one at a corner.
+        assert_eq!(walls(&|i, j| !(j == 2 && (1..3).contains(&i))), 26);
+        assert_eq!(walls(&|i, j| i + j > 0), 20);
+        assert_eq!(walls(&|_, _| false), 0);
     }
 
     #[test]
