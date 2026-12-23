@@ -244,14 +244,14 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- **A follower stops at a step behind a lower ceiling**, such as a door lintel with a step up right behind it. The bake checks a slanted way between two cells (`connect` in `navigation/walk/graph.rs`), but the controller has to rise in front of the step (`stair` in `physics/controller.rs`). [Navigation](navigation.md) describes the limit. Let the bake check the same way the controller takes. *Small.*
+- *Owner: Claude (Mac), in progress.* **A follower stops at a step behind a lower ceiling**, such as a door lintel with a step up right behind it. The bake checks a slanted way between two cells (`connect` in `navigation/walk/graph.rs`), but the controller has to rise in front of the step (`stair` in `physics/controller.rs`). [Navigation](navigation.md) describes the limit. Let the bake check the same way the controller takes. *Small.*
 - **Trapped followers wake each other.** *Owner: Claude, in progress.* In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
 
 ### Rooms under a landscape for films and boats
 
-*Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). These places still compare with the height of the missing ground:
+*Owner: Claude (Mac), in progress.* *Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). These places still compare with the height of the missing ground:
 
 - **Film cameras.** `terrain` and `crosses` in `crates/engine/src/cinema/clearance.rs` count a camera in a room under a hole as buried, and a shot with `clearance` lifts it out (`crates/engine/src/cinema/clock.rs`).
 - **Boats.** `waterline` in `crates/world/src/physics/fluid.rs` finds no water where the ground is higher, so nothing floats in a pool under a hole. The `water` query in `crates/world/src/plugin.rs` compares the same way.
