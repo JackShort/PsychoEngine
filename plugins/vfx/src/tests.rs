@@ -71,6 +71,72 @@ fn native_light_effect_doc() -> Value {
     })
 }
 
+#[test]
+fn particles_fall_through_a_hole_and_stay_in_the_room_below() {
+    // Place, start and gravity of a drop, and the height where it ends on ground
+    // at 3 m with a hole. Slow smoke slides along the ground from below.
+    let cases = [
+        (0.0, 5.0, -9.8, None),
+        (0.0, 1.0, -9.8, None),
+        (9.0, 5.0, -9.8, Some(3.0)),
+        (9.0, 1.0, -9.8, None),
+        (9.0, 2.5, 1.0, Some(2.9)),
+    ];
+    let emitters: Vec<Value> = cases
+        .iter()
+        .enumerate()
+        .map(|(i, (x, y, g, _))| {
+            let response = if *g < 0.0 { "stick" } else { "slide" };
+            json!({"id": format!("e{i}"), "capacity": 4, "spawn": {"rate": 0, "bursts": [{"time": 0.0, "count": 1}]},
+                "shape": {"type": "point", "at": [x, y, 0.0]}, "init": {"life": 9.0, "width": 0.1},
+                "update": [{"id": "fall", "type": "gravity", "value": [0, g, 0]},
+                    {"id": "hit", "type": "collide", "surface": "terrain", "response": response, "radius": 0.02}],
+                "render": [{"type": "sprite"}]})
+        })
+        .collect();
+    let mut proj = project_with_vfx(VfxConfig {
+        enabled: true,
+        effect: Some(json!({"schema": 1, "id": "drops", "seed": 4, "emitters": emitters})),
+        instances: vec![VfxInstanceSpec::default()],
+        ..Default::default()
+    });
+    proj.game.terrain = Some(
+        serde_json::from_value(json!({"form": "flat", "elevation": 3,
+            "landscape": {"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]}}))
+        .unwrap(),
+    );
+    let mut state = VfxPlugin
+        .init(&InitCtx { project: &proj, config: &proj.game.plugin_configs["vfx"], seed: 1 })
+        .unwrap();
+    let stage = Stage::from_project(&proj);
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let (mut poses, other_states, registry) = (BTreeMap::new(), BTreeMap::new(), PluginRegistry::new());
+    for tick in 1..=90 {
+        let mut ctx = TickCtx {
+            tick,
+            dt: 1.0 / 60.0,
+            seed: 1,
+            stage: &stage,
+            physics: &mut physics,
+            poses: &mut poses,
+            other_states: &other_states,
+            registry: &registry,
+        };
+        VfxPlugin.pre_physics(state.as_mut(), &mut ctx).unwrap();
+        VfxPlugin.post_physics(state.as_mut(), &mut ctx).unwrap();
+    }
+    let ctx = QueryCtx { tick: 90, seed: 1, stage: &stage, physics: &physics, poses: &poses, states: &other_states, registry: &registry };
+    for (i, (x, y, _, rest)) in cases.into_iter().enumerate() {
+        let key = format!("e{i}").bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+        let p = VfxPlugin.script_query(state.as_ref(), "particle", &json!({"emitter": key, "index": 0}), &ctx).unwrap();
+        let end = p["position"][1].as_f64().unwrap_or_else(|| panic!("{p}"));
+        match rest {
+            Some(h) => assert!((end - h).abs() < 0.05, "{x} {y}: {end}"),
+            None => assert!(end < -4.0, "{x} {y}: {end}"),
+        }
+    }
+}
+
 // ============================================================================
 // 1. Pure-Rust SHA-256 Determinism & Parity
 // ============================================================================

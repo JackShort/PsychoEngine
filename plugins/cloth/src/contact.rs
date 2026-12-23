@@ -223,20 +223,25 @@ impl Obstacle {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GroundSample {
     pub has_ground: bool,
+    /// The cloth hangs in a room under the ground, which is a ceiling there.
+    pub below: bool,
     pub height: f32,
     pub normal: Vec3,
 }
 
 impl GroundSample {
+    /// The ground at a point that was at `from` when the tick began.
     #[inline]
-    pub fn sample(terrain: &Terrain, x: f32, z: f32) -> Self {
-        if !terrain.has_ground() {
+    pub fn sample(terrain: &Terrain, from: Vec3, to: Vec3) -> Self {
+        let Some((height, below)) = terrain.sheet(from, to) else {
             return Self::default();
-        }
+        };
+        let normal = terrain.normal(to.x, to.z);
         Self {
             has_ground: true,
-            height: terrain.height(x, z),
-            normal: terrain.normal(x, z),
+            below,
+            height,
+            normal: if below { -normal } else { normal },
         }
     }
 }
@@ -258,7 +263,7 @@ impl Environment {
         let mut ground = [GroundSample::default(); N];
         if c.terrain && terrain.has_ground() {
             for i in 0..N {
-                ground[i] = GroundSample::sample(terrain, x[i].x, x[i].z);
+                ground[i] = GroundSample::sample(terrain, x[i], x[i]);
             }
         }
         let mut objects = Vec::with_capacity(3 + extra_colliders.len());
@@ -282,13 +287,22 @@ impl Environment {
     pub fn project(&self, q: &mut Vec3, i: usize, c: &PanelFabric) -> Contact {
         let mut hit = Contact::default();
         let floor = self.ground[i];
-        if floor.has_ground && q.y < floor.height + c.clearance {
-            hit = Contact {
-                normal: floor.normal,
-                motion: Vec3::ZERO,
-                depth: floor.height + c.clearance - q.y,
+        if floor.has_ground {
+            let (rest, depth) = if floor.below {
+                let rest = floor.height - c.clearance;
+                (rest, q.y - rest)
+            } else {
+                let rest = floor.height + c.clearance;
+                (rest, rest - q.y)
             };
-            q.y = floor.height + c.clearance;
+            if depth > 0.0 {
+                hit = Contact {
+                    normal: floor.normal,
+                    motion: Vec3::ZERO,
+                    depth,
+                };
+                q.y = rest;
+            }
         }
         for o in &self.objects {
             let next = o.project(*q, c.clearance);

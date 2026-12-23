@@ -449,13 +449,9 @@ impl FluidsState {
         for (i, cell) in cells.iter_mut().enumerate() {
             let x = a.point(i);
             let bed = if a.terrain {
-                if let Some(t) = terrain
-                    && t.has_ground()
-                {
-                    let wp = a.world(x);
-                    t.height(wp[0], wp[2]) - a.base()
-                } else {
-                    return Err(format!("fluid region {id} requires terrain ground"));
+                match terrain.and_then(|t| a.ground_bed(t, x)) {
+                    Some(bed) => bed,
+                    None => return Err(format!("fluid region {id} requires terrain ground")),
                 }
             } else {
                 x[0] * a.slope[0] + x[2] * a.slope[2]

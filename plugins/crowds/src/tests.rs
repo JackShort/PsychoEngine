@@ -677,7 +677,10 @@ fn surface_imports_engine_walk_mesh_and_refuses_manual_link_edit() {
 
 struct HalfPlaneNav;
 #[derive(Clone)]
-struct HalfPlaneNavState;
+struct HalfPlaneNavState {
+    /// Walkable only near this height, like a walk mesh.
+    floor: Option<f32>,
+}
 impl PluginState for HalfPlaneNavState {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -698,7 +701,7 @@ impl PluginState for HalfPlaneNavState {
 impl NavProvider for HalfPlaneNavState {
     fn is_walkable(&self, point: Vec3) -> bool {
         // Wall off z > 1.0!
-        point.z <= 1.0
+        point.z <= 1.0 && self.floor.is_none_or(|y| (point.y - y).abs() < 0.5)
     }
 }
 impl SimPlugin for HalfPlaneNav {
@@ -706,7 +709,7 @@ impl SimPlugin for HalfPlaneNav {
         "test-nav"
     }
     fn init(&self, _: &InitCtx<'_>) -> world::Result<Box<dyn PluginState>> {
-        Ok(Box::new(HalfPlaneNavState))
+        Ok(Box::new(HalfPlaneNavState { floor: None }))
     }
     fn nav_provider<'a>(&self, s: &'a dyn PluginState) -> Option<&'a dyn NavProvider> {
         s.as_any().downcast_ref::<HalfPlaneNavState>().map(|x| x as &dyn NavProvider)
@@ -795,7 +798,7 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
     let mut state = init_state(&p, 73);
 
     let mut other: BTreeMap<PluginId, Box<dyn PluginState>> = BTreeMap::new();
-    other.insert("test-nav", Box::new(HalfPlaneNavState));
+    other.insert("test-nav", Box::new(HalfPlaneNavState { floor: None }));
     other.insert("ocean", Box::new(MockOceanState));
 
     run_cmd(
@@ -851,6 +854,31 @@ fn nav_provider_deflects_walkers_and_water_field_pushes_swimmers() {
         fish_pos[2] > 1.0,
         "expected volumetric fish forward progress, got {fish_pos:?}"
     );
+
+    // A room below a landscape with a hole: its floor is walkable beside the
+    // hole as well, not the ground above it.
+    let mut p = flat_project(Some(json!({})));
+    p.game.terrain.as_mut().unwrap().landscape = Some(
+        serde_json::from_value(json!({"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]})).unwrap(),
+    );
+    add_walker(&mut p, "walker", [9.0, -3.1, 0.0], json!({"id": 1, "group": 1}), false, false);
+    let stage = Stage::from_project(&p);
+    let mut physics = build_physics(&p);
+    let mut poses = build_poses(&p);
+    let mut state = init_state(&p, 73);
+    other.insert("test-nav", Box::new(HalfPlaneNavState { floor: Some(-3.4) }));
+    other.remove("ocean");
+    for (method, args) in [
+        ("configure", json!({"group": 1, "limits": [2.0, 8.0, 6.0, 0.08]})),
+        ("move", json!({"group": 1, "destination": [0.0, -3.1, 0.0]})),
+    ] {
+        run_cmd(&mut state, 1, &stage, &mut physics, &mut poses, method, args);
+    }
+    for tick in 1..=300 {
+        step_full(&mut state, tick, &stage, &mut physics, &mut poses, &other, &reg);
+    }
+    let at = state.members[1].pos;
+    assert!(at[0] < 1.0, "stuck in the room at {at:?}");
 }
 
 // ============================================================================

@@ -228,6 +228,34 @@ impl Terrain{
  /// The height of the ground at a point, where there is any: not in a hole
  /// and not in a level without ground.
  pub fn ground(&self,x:f32,z:f32)->Option<f32>{(self.has_ground()&&!self.hole(x,z)).then(||self.height(x,z))}
+ /// Ground with holes is a thin sheet, and rooms lie below it. Whether a thing
+ /// belongs there because it is more than `sink` metres under the sheet.
+ /// Without holes a thing under the ground has only sunk into it.
+ pub fn under(&self,p:Vec3,sink:f32)->bool{self.has_holes()&&p.y+sink<self.height(p.x,p.z)}
+ /// The ground that can carry or cover a thing at a point: none in a hole and
+ /// none for a thing in the space below.
+ pub fn ground_at(&self,p:Vec3,sink:f32)->Option<f32>{if self.under(p,sink){None}else{self.ground(p.x,p.z)}}
+ /// What a particle or a point of cloth that comes from `from` meets at `to`:
+ /// the height of the ground, or of the ceiling it is to the space below, and
+ /// whether it is that ceiling. The ceiling hangs 0.1 m lower, so what rests on
+ /// either side is well clear of the other.
+ pub fn sheet(&self,from:Vec3,to:Vec3)->Option<(f32,bool)>{
+    let h=self.ground(to.x,to.z)?;
+    Some(if self.under(from,0.05){(h-0.1,true)}else{(h,false)})
+ }
+ /// `under` for a camera or a sound, which can also have sunk into a slope. It
+ /// is in the space below if the straight line to what it sees or hears gets
+ /// there or to a hole without coming up through the ground.
+ pub fn under_facing(&self,p:Vec3,at:Vec3)->bool{
+    if !self.under(p,0.){return false}
+    let steps=(p.distance(at)*8.).ceil().clamp(1.,4096.)as u32;
+    for i in 0..=steps{
+        let q=p.lerp(at,i as f32/steps as f32);
+        if self.hole(q.x,q.z){return true}
+        if q.y>=self.height(q.x,q.z){return false}
+    }
+    true
+ }
  /// The ground's height, or minus infinity in a hole.
  pub fn floor(&self,x:f32,z:f32)->f32{if self.hole(x,z){f32::NEG_INFINITY}else{self.height(x,z)}}
  /// Whether an actor may stand on what is painted here.

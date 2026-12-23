@@ -300,7 +300,7 @@ impl Environment for Scene {
             axes: [[0., 0., -1.], [0., 1., 0.], [1., 0., 0.]],
         })
     }
-    fn terrain(&mut self, v: Vec3) -> Option<Surface> {
+    fn terrain(&mut self, _: Vec3, v: Vec3) -> Option<Surface> {
         Some(Surface {
             point: [v[0], self.ground?, v[2]],
             normal: [0., 1., 0.],

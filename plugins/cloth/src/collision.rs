@@ -471,7 +471,7 @@ pub fn resolve(
     if c.terrain && terrain.has_ground() {
         for i in 0..n {
             w.collisions.ground[i] =
-                GroundSample::sample(terrain, p.origin.x + w.x[i].x, p.origin.z + w.x[i].z);
+                GroundSample::sample(terrain, p.origin + p.x[i], p.origin + w.x[i]);
         }
     } else {
         w.collisions.ground.fill(GroundSample::default());
@@ -542,7 +542,11 @@ pub fn resolve(
         }
         let g = w.collisions.ground[i];
         if g.has_ground {
-            let depth = g.height - p.origin.y + thickness - w.x[i].y;
+            let depth = if g.below {
+                w.x[i].y + thickness - (g.height - p.origin.y)
+            } else {
+                g.height - p.origin.y + thickness - w.x[i].y
+            };
             if record(
                 w,
                 p,
@@ -553,7 +557,7 @@ pub fn resolve(
                     depth,
                 },
             ) {
-                w.x[i].y += depth;
+                w.x[i].y += if g.below { -depth } else { depth };
             }
         }
         if phase + 1 == p.substeps {

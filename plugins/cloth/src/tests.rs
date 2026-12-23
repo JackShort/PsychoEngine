@@ -970,6 +970,42 @@ fn indexed_airflow_and_crease_material_overrides() {
 // ============================================================================
 
 #[test]
+fn ground_with_holes_carries_cloth_from_above_and_covers_it_from_below() {
+    use crate::contact::{Environment, GroundSample};
+    let of = |holes: Value| -> world::Terrain {
+        serde_json::from_value(json!({"form": "flat", "elevation": 3,
+            "landscape": {"cells": 64, "spacing": 1.0, "holes": holes}}))
+        .unwrap()
+    };
+    let land = of(json!([{"center": [0, 0], "size": [8, 8]}]));
+    let physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let fabric = crate::schema::PanelFabric::from(&FabricComponent {
+        terrain: true,
+        ..Default::default()
+    });
+    let clear = fabric.clearance;
+    // Start and end of a point's tick, then where the ground leaves it.
+    for (x, from, to, rest) in [
+        (9.0, 3.2, 2.0, 3.0 + clear),
+        (9.0, 2.95, 2.9, 3.0 + clear),
+        (9.0, 1.0, 0.5, 0.5),
+        (9.0, 1.0, 3.5, 2.9 - clear),
+        (9.0, 2.9 - clear, 2.93, 2.9 - clear),
+        (0.0, 3.2, 2.0, 2.0),
+    ] {
+        let at = [Vec3::new(x, from, 0.0); crate::pattern::N];
+        let env = Environment::load(&fabric, "sheet", &at, &physics, &land, &[]);
+        let mut q = Vec3::new(x, to, 0.0);
+        env.project(&mut q, 0, &fabric);
+        assert_eq!(q.y, rest, "{x} {from} {to}");
+    }
+    // Without holes everything under the ground has sunk into it.
+    let deep = Vec3::new(9.0, -9.0, 0.0);
+    let ground = GroundSample::sample(&of(json!([])), deep, deep);
+    assert!(ground.has_ground && !ground.below);
+}
+
+#[test]
 fn deterministic_snapshot_restore_bit_exact_replay_and_carry() {
     let mut proj = blank_project();
     let mut panel = make_entity("banner", [0.0, 3.0, 0.0], None);

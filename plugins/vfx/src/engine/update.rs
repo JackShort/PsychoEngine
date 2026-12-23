@@ -290,7 +290,7 @@ impl State {
                     Some(s)
                 }
             } else if m.mode & TERRAIN != 0 {
-                env.terrain(a.body.position)
+                env.terrain(a.body.previous,a.body.position)
             } else if m.mode & plan::SCENE != 0 {
                 let before=env.cast_counts();
                 let hit=env.sweep(a.body.previous,a.body.position,m,self.instances[index(a.handle)].owner);

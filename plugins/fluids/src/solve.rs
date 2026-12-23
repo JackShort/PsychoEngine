@@ -134,13 +134,6 @@ impl<'a> WorldAccess<'a> {
             dimensions,
         })
     }
-
-    pub fn terrain_height(&self, x: f32, z: f32) -> Option<f32> {
-        self.stage
-            .terrain
-            .has_ground()
-            .then(|| self.stage.terrain.height(x, z))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -394,6 +387,21 @@ impl Domain {
     #[inline]
     pub fn base(&self) -> f32 {
         self.center[1] - 0.5 * self.size[1]
+    }
+
+    /// The ground as the bed at a local point, above the region's own floor.
+    /// In a hole, and in a room below a landscape with holes, that floor is
+    /// the bed.
+    pub fn ground_bed(&self, t: &world::Terrain, p: V) -> Option<f32> {
+        if !t.has_ground() {
+            return None;
+        }
+        let wp = self.world(p);
+        let bed = t.height(wp[0], wp[2]) - self.base();
+        if t.under(self.center.into(), 0.25 * self.size[1]) {
+            return Some(0.0);
+        }
+        Some(if t.hole(wp[0], wp[2]) { bed.min(0.0) } else { bed })
     }
 
     #[inline]

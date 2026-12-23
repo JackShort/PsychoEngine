@@ -273,6 +273,26 @@ fn all_five_solvers_run_and_satisfy_queries() {
         assert_eq!(prof["found"], true);
         assert_eq!(prof["steps"], 6);
     }
+
+    // In a hole, and in a room under a landscape that has one, the ground is
+    // no bed. The region then stands on its own floor.
+    let mut proj = empty_project();
+    proj.game.terrain = Some(
+        serde_json::from_value(json!({"form": "flat", "elevation": 3,
+            "landscape": {"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]}})).unwrap(),
+    );
+    for (center, open, beside) in [([4.0, 3.0, 0.0], 0.0, 2.0), ([4.0, 6.0, 0.0], -1.0, -1.0), ([4.0, -1.0, 0.0], 0.0, 0.0)] {
+        let mut state = FluidsState::from_project(&proj, FluidsConfig::default(), 99).unwrap();
+        let region = json!({"region": 1, "solver": SOLVER_SHALLOW, "size": [8.0, 4.0, 4.0],
+            "resolution": [8, 1, 4], "initialVolume": 16.0, "center": center, "terrain": true});
+        let ack = run_cmd(&mut state, &proj, "create", region);
+        assert_eq!(ack["accepted"], true, "{center:?}: {ack}");
+        let r = &state.regions[0];
+        let ground = crate::detail::sample_ground(&r.domain, Some(proj.game.terrain()));
+        assert_eq!([r.cells[0].bed, r.cells[7].bed], [open, beside], "{center:?}");
+        assert_eq!([ground[0], ground[31]], [open, beside], "{center:?}");
+        step_state(&mut state, &proj, 60);
+    }
 }
 
 #[test]

@@ -594,6 +594,26 @@ mod tests {
         assert_eq!(t.floor(4., 4.), f32::NEG_INFINITY);
     }
     #[test]
+    fn a_room_below_the_ground_reaches_past_its_hole() {
+        let holes = json!([{"center":[0.,0.],"size":[8.,8.]}]);
+        let of = |holes: &serde_json::Value| -> Terrain {
+            serde_json::from_value(json!({"form":"flat","elevation":3,"landscape":{"cells":64,"spacing":1.,"holes":holes}})).unwrap()
+        };
+        let (t, whole) = (of(&holes), of(&json!([])));
+        let p = |x: f32, y: f32| glam::Vec3::new(x, y, 0.);
+        assert!(t.under(p(10., 2.), 0.5) && !t.under(p(10., 2.8), 0.5) && t.under(p(0., 2.), 0.5));
+        assert_eq!([t.ground_at(p(10., -1.), 0.), t.ground_at(p(0., 5.), 0.), t.ground_at(p(10., 4.), 0.)], [None, None, Some(3.)]);
+        // Without holes a thing under the ground has only sunk into it.
+        assert!(!whole.under(p(10., -1.), 0.) && whole.ground_at(p(10., -1.), 0.) == Some(3.));
+        // What creeps up to the ground from below stays there, what lies on it too.
+        assert_eq!([t.sheet(p(10., 2.9), p(10., 2.94)), t.sheet(p(10., 2.96), p(10., 2.9)), t.sheet(p(0., 1.), p(0., 1.))], [Some((2.9, true)), Some((3., false)), None]);
+        assert_eq!(whole.sheet(p(10., -1.), p(10., -1.)), Some((3., false)));
+        // Beside the hole: into the room, up through the hole, up through the soil.
+        assert!(t.under_facing(p(10., -1.), p(20., -1.)) && t.under_facing(p(6., 0.), p(-6., 9.)));
+        assert!(!t.under_facing(p(10., -1.), p(20., 6.)) && !t.under_facing(p(10., 4.), p(0., -1.)));
+        assert!(!whole.under_facing(p(10., -1.), p(20., -1.)));
+    }
+    #[test]
     fn strokes_cover_earlier_paint_and_the_eraser_uncovers_the_ground() {
         let t = terrain(json!({"cells":64,"spacing":1.,"layers":[
             {"id":"moss","material":"m","meters":2.},{"id":"lava","material":"l","meters":2.,"walkable":false}],

@@ -373,16 +373,14 @@ impl Environment for WorldEnv<'_> {
         Some(self.tick)
     }
 
-    fn terrain(&mut self, position: [f32; 3]) -> Option<Surface> {
-        if self.stage.terrain.form == world::Landform::Void {
-            return None;
-        }
+    fn terrain(&mut self, previous: [f32; 3], position: [f32; 3]) -> Option<Surface> {
         let x = position[0];
         let z = position[2];
-        let h = self.stage.terrain.height(x, z);
-        if !h.is_finite() {
-            return None;
-        }
+        let (h, below) = self
+            .stage
+            .terrain
+            .sheet(previous.into(), position.into())
+            .filter(|(h, _)| h.is_finite())?;
         let eps = 0.25f32;
         let hx = self.stage.terrain.height(x + eps, z) - self.stage.terrain.height(x - eps, z);
         let hz = self.stage.terrain.height(x, z + eps) - self.stage.terrain.height(x, z - eps);
@@ -391,7 +389,9 @@ impl Environment for WorldEnv<'_> {
             tick: self.tick,
             wet: 1,
             point: [x, h, z],
-            normal: if n.length_squared() > 0.5 {
+            normal: if below {
+                (-n).to_array()
+            } else if n.length_squared() > 0.5 {
                 n.to_array()
             } else {
                 [0.0, 1.0, 0.0]

@@ -435,14 +435,13 @@ fn service_avoidance(
     let dir = unit(flat(requested));
     let probe_dist = (m.radius + speed * 0.25).clamp(0.35, 1.5);
     let foot_y = m.pos[1] - m.half;
+    // A walker in a room below a landscape with holes is not on its ground.
+    let below = terrain.under(m.pos.into(), m.half * 0.5);
 
     let is_safe = |probe_dir: V| -> bool {
         let p = add(m.pos, mul(probe_dir, probe_dist));
-        let ground_y = if terrain.has_ground() {
-            terrain.height(p[0], p[2])
-        } else {
-            foot_y
-        };
+        let ground = if below { None } else { terrain.ground(p[0], p[2]) };
+        let ground_y = ground.unwrap_or(foot_y);
         if let Some(n) = nav {
             if !n.is_walkable(Vec3::new(p[0], ground_y, p[2])) {
                 return false;

@@ -299,14 +299,7 @@ pub fn sample_ground(a: &Domain, terrain: Option<&world::Terrain>) -> [f32; GRID
                 a.size[2] * z as f32 / (GRID - 1) as f32,
             ];
             heights[z * GRID + x] = if a.terrain {
-                if let Some(t) = terrain
-                    && t.has_ground()
-                {
-                    let wp = a.world(p);
-                    t.height(wp[0], wp[2]) - a.base()
-                } else {
-                    0.0
-                }
+                terrain.and_then(|t| a.ground_bed(t, p)).unwrap_or(0.0)
             } else {
                 p[0] * a.slope[0] + p[2] * a.slope[2]
                     - a.size[0] * a.slope[0].min(0.0)

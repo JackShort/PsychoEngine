@@ -196,7 +196,8 @@ pub trait Environment {
     fn pose_tick(&self) -> Option<u32> {
         None
     }
-    fn terrain(&mut self, _position: Vec3) -> Option<Surface> {
+    /// The ground at a position, facing the side the particle came from.
+    fn terrain(&mut self, _previous: Vec3, _position: Vec3) -> Option<Surface> {
         None
     }
     /// None means unavailable. A returned sample with wet=0 is a tested miss.

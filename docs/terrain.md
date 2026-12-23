@@ -43,7 +43,13 @@ await call("terrain.sample",{points:[[40,10],[80,-12]]})
 
 A hole has no ground. Bodies fall through it, rays and sweeps pass it, and walking routes go around it. Put your own floor, stairs or cave mesh below: near a hole the ground is a thin sheet that also stops bodies from underneath, and it has no side walls. `terrain.sample` and the `terrain` scene query report `hole:true` there, and `layers` with the painted weights where there are any. The height they report inside a hole is that of the missing ground. An entity’s `y` still counts from there, at its own `x` and `z`: a floor at `y:-4` lies 4 m below the surface. Give a room one pivot, or its parts follow the slope above them.
 
-Water whose surface lies below the ground fills a hole through it: bodies float there, and water queries answer with a `waterDepth` of `null`, because the floor is yours. A [dry box](water.md#surface-definitions) keeps a room below the water level dry. Film cameras may stand in a hole, and a shot’s `clearance` does not lift them there.
+Rooms may reach past their hole. On a landscape with holes everything that lies under the ground belongs to the space below, so the ground above neither carries it nor lifts it out:
+
+- **Cloth and particles** that collide with the terrain fall through a hole. Below the ground they meet it as a ceiling.
+- **Fluid regions** with `terrain:true` stand on their own floor over a hole and in a room.
+- **Crowds** look for walkable ground at the height of their feet there.
+
+Without holes a thing under the ground has always just sunk into it.
 
 A ray that hits painted ground reports the material of the layer that covers more than half of it. Walking routes avoid a layer with `walkable:false` by the same rule. Bodies can still be pushed onto it.
 

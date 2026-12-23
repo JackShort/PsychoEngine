@@ -513,11 +513,10 @@ impl FluidsState {
         for (i, cell) in cells.iter_mut().enumerate() {
             let x = a.point(i);
             let bed = if a.terrain {
-                let p = a.world(x);
-                let Some(gh) = world.and_then(|w| w.terrain_height(p[0], p[2])) else {
+                let Some(bed) = world.and_then(|w| a.ground_bed(&w.stage.terrain, x)) else {
                     return Err(missing("terrain"));
                 };
-                gh - a.base()
+                bed
             } else {
                 x[0] * a.slope[0] + x[2] * a.slope[2]
                     - a.size[0] * a.slope[0].min(0.0)
