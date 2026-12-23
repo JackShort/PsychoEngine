@@ -11,7 +11,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -136,10 +136,18 @@ mod pool {
     use std::any::Any;
     use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
-    /// Short spin count before parking on `Condvar` (~5-15 us), eliminating OS
-    /// syscall wakeup latency across consecutive substeps inside a 60 Hz tick
-    /// while parking cleanly to 0% CPU when idle.
+    /// Short spin count before a thread parks. It spares the system call of a
+    /// wakeup between the passes of one tick, and idle workers still use no
+    /// processor time.
     const SPIN_ITERS: u32 = 1024;
+
+    /// The state word holds `generation << 10 | running << 5 | open`. `open`
+    /// is how many pool workers may still join the job, `running` how many
+    /// have joined and not finished. Both change in one atomic step, so no
+    /// worker can join a job whose caller has stopped waiting for it.
+    const FIELD: u64 = 31;
+    const RUNNING: u64 = 1 << 5;
+    const GENERATION: u32 = 10;
 
     struct Job {
         call: fn(*const (), usize),
@@ -149,24 +157,81 @@ mod pool {
 
     // SAFETY: `Job::data` points to an `F: Sync` closure on the caller's stack
     // that lives strictly longer than the pool dispatch (enforced by waiting
-    // until `shared.pending == 0` before `run_scoped` returns or unwinds).
+    // until no worker runs before `run_scoped` returns or unwinds).
     unsafe impl Sync for Job {}
 
     struct Shared {
-        /// Packed atomic state: `(generation << 5) | active_pool_workers`.
-        /// Low 5 bits are `0` when idle and `1..=15` while a job is live,
-        /// ensuring workers observe `generation` and `active` atomically in
-        /// a single load and can never mix fields across generations.
-        state_word: AtomicU64,
+        state: AtomicU64,
         job: AtomicPtr<Job>,
-        pending: AtomicUsize,
-        /// Bit `id - 1` is set while worker `id` is parked on `wake`.
-        parked_mask: AtomicU32,
-        park_lock: Mutex<()>,
-        wake: Condvar,
+        /// Set while the worker sleeps or is about to. A missed wakeup costs
+        /// speed only, because the caller never waits for a worker that has
+        /// not joined.
+        parked: [AtomicBool; MAX_THREADS],
+        workers: [OnceLock<std::thread::Thread>; MAX_THREADS],
         caller_parked: AtomicBool,
         done_lock: Mutex<()>,
         done: Condvar,
+    }
+
+    impl Shared {
+        fn wake(&self, id: usize) {
+            if self.parked[id].swap(false, Ordering::SeqCst)
+                && let Some(worker) = self.workers[id].get()
+            {
+                worker.unpark();
+            }
+        }
+        /// Every thread wakes at most two others, so no thread pays for all.
+        fn wake_below(&self, id: usize, open: usize) {
+            for next in [2 * id + 1, 2 * id + 2] {
+                if next <= open {
+                    self.wake(next);
+                }
+            }
+        }
+        /// Close the job to new workers and wait for those that joined. The
+        /// caller has found no work left, so late workers are not missed.
+        fn close(&self) {
+            self.state.fetch_and(!FIELD, Ordering::SeqCst);
+            let running = || (self.state.load(Ordering::SeqCst) / RUNNING) & FIELD != 0;
+            for _ in 0..SPIN_ITERS {
+                if !running() {
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            if running() {
+                let mut guard = self.done_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.caller_parked.store(true, Ordering::SeqCst);
+                while running() {
+                    guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                self.caller_parked.store(false, Ordering::SeqCst);
+            }
+            self.job.store(std::ptr::null_mut(), Ordering::Relaxed);
+        }
+        /// Join the current job if worker `id` may and has not seen it yet.
+        fn join(&self, id: usize, seen: &mut u64) -> Option<(*mut Job, usize)> {
+            let mut word = self.state.load(Ordering::SeqCst);
+            loop {
+                let open = (word & FIELD) as usize;
+                if id > open || word >> GENERATION == *seen {
+                    return None;
+                }
+                match self.state.compare_exchange_weak(
+                    word,
+                    word + RUNNING,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => {
+                        *seen = word >> GENERATION;
+                        return Some((self.job.load(Ordering::Relaxed), open));
+                    }
+                    Err(now) => word = now,
+                }
+            }
+        }
     }
 
     pub(super) struct Pool {
@@ -181,12 +246,10 @@ mod pool {
             Self {
                 dispatch: Mutex::new((0, 0)),
                 shared: Arc::new(Shared {
-                    state_word: AtomicU64::new(0),
+                    state: AtomicU64::new(0),
                     job: AtomicPtr::new(std::ptr::null_mut()),
-                    pending: AtomicUsize::new(0),
-                    parked_mask: AtomicU32::new(0),
-                    park_lock: Mutex::new(()),
-                    wake: Condvar::new(),
+                    parked: std::array::from_fn(|_| AtomicBool::new(false)),
+                    workers: std::array::from_fn(|_| OnceLock::new()),
                     caller_parked: AtomicBool::new(false),
                     done_lock: Mutex::new(()),
                     done: Condvar::new(),
@@ -199,17 +262,20 @@ mod pool {
                 let id = *spawned + 1;
                 let shared = Arc::clone(&self.shared);
                 let builder = std::thread::Builder::new().name(format!("pe-world-{id}"));
-                let spawn_res = builder.spawn(move || worker_loop(id, shared));
-                match spawn_res {
-                    Ok(_) => *spawned += 1,
+                match builder.spawn(move || worker_loop(id, &shared)) {
+                    Ok(handle) => {
+                        let _ = self.shared.workers[id].set(handle.thread().clone());
+                        *spawned += 1;
+                    }
                     Err(_) => break,
                 }
             }
         }
 
-        /// Invoke `f(worker_id)` on `total_threads` threads (worker `0` on the
-        /// caller, `1..total_threads` on persistent pool workers) and block
-        /// until every participating worker finishes.
+        /// Run `f(worker_id)` on the caller (worker `0`) and on up to
+        /// `total_threads - 1` pool workers, and block until all that started
+        /// are finished. `f` must hand out its work itself and return only
+        /// when none is left: a worker that starts too late does not run it.
         pub(super) fn run_scoped<F>(&self, total_threads: usize, f: &F)
         where
             F: Fn(usize) + Sync,
@@ -236,11 +302,8 @@ mod pool {
                 f(0);
                 return;
             }
-            state.1 = state.1.wrapping_add(1);
-            if state.1 == 0 {
-                state.1 = 1;
-            }
-            let epoch = state.1;
+            // Generation 0 means that a worker has seen no job yet.
+            state.1 = (state.1 + 1).max(1);
 
             fn trampoline<F: Fn(usize) + Sync>(data: *const (), worker_id: usize) {
                 let f = unsafe { &*(data as *const F) };
@@ -252,48 +315,16 @@ mod pool {
                 data: (f as *const F).cast::<()>(),
                 panic: Mutex::new(None),
             };
-
-            self.shared.pending.store(pool_workers, Ordering::Relaxed);
             self.shared
                 .job
                 .store((&job as *const Job).cast_mut(), Ordering::Relaxed);
-            // Publish `(gen << 5) | pool_workers` with SeqCst so it pairs with
-            // workers' SeqCst `parked_mask` updates (Dekker fence: zero lost wakeups).
-            let word = (epoch << 5) | (pool_workers as u64);
-            self.shared.state_word.store(word, Ordering::SeqCst);
+            let word = (state.1 << GENERATION) | pool_workers as u64;
+            self.shared.state.store(word, Ordering::SeqCst);
+            self.shared.wake_below(0, pool_workers);
 
-            let need_mask = (1u32 << pool_workers) - 1;
-            if (self.shared.parked_mask.load(Ordering::SeqCst) & need_mask) != 0 {
-                let _lock = self
-                    .shared
-                    .park_lock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                self.shared.wake.notify_all();
-            }
-
-            // Guard ensures workers always finish before `job` leaves the stack.
-            struct FinishGuard<'a> {
-                shared: &'a Shared,
-                epoch: u64,
-                finished: bool,
-            }
-            impl Drop for FinishGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.finished {
-                        wait_and_clear(self.shared, self.epoch);
-                    }
-                }
-            }
-            let mut guard = FinishGuard {
-                shared: &self.shared,
-                epoch,
-                finished: false,
-            };
-
+            // The panic is caught, so `job` outlives every worker that joined.
             let caller_res = catch_unwind(AssertUnwindSafe(|| f(0)));
-            wait_and_clear(&self.shared, epoch);
-            guard.finished = true;
+            self.shared.close();
 
             let mut first_panic = job.panic.into_inner().unwrap_or_else(|e| e.into_inner());
             if first_panic.is_none()
@@ -308,66 +339,32 @@ mod pool {
         }
     }
 
-    fn wait_and_clear(shared: &Shared, epoch: u64) {
-        let mut spins = 0u32;
-        while shared.pending.load(Ordering::Acquire) != 0 {
-            if spins < SPIN_ITERS {
-                spins += 1;
-                std::hint::spin_loop();
-                continue;
-            }
-            let mut guard = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-            shared.caller_parked.store(true, Ordering::SeqCst);
-            while shared.pending.load(Ordering::SeqCst) != 0 {
-                guard = shared.done.wait(guard).unwrap_or_else(|e| e.into_inner());
-            }
-            shared.caller_parked.store(false, Ordering::Relaxed);
-            break;
-        }
-        // Mark pool idle (`active = 0`) while keeping `epoch` intact.
-        shared.state_word.store(epoch << 5, Ordering::Release);
-        shared.job.store(std::ptr::null_mut(), Ordering::Relaxed);
-    }
-
-    fn worker_loop(id: usize, shared: Arc<Shared>) {
+    fn worker_loop(id: usize, shared: &Shared) {
         IN_PARALLEL_SCOPE.with(|flag| flag.set(true));
-        let bit = 1u32 << (id - 1);
-        let mut my_gen = 0u64;
+        let mut seen = 0u64;
         loop {
-            let job_ptr = 'wait: {
+            let (job_ptr, open) = 'wait: loop {
                 for _ in 0..SPIN_ITERS {
-                    let w = shared.state_word.load(Ordering::Acquire);
-                    let active = (w & 31) as usize;
-                    let g = w >> 5;
-                    if active > 0 && g != my_gen {
-                        my_gen = g;
-                        if id <= active {
-                            break 'wait shared.job.load(Ordering::Relaxed);
-                        }
+                    if let Some(job) = shared.join(id, &mut seen) {
+                        break 'wait job;
                     }
                     std::hint::spin_loop();
                 }
-                let mut guard = shared.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-                shared.parked_mask.fetch_or(bit, Ordering::SeqCst);
-                loop {
-                    let w = shared.state_word.load(Ordering::SeqCst);
-                    let active = (w & 31) as usize;
-                    let g = w >> 5;
-                    if active > 0 && g != my_gen {
-                        my_gen = g;
-                        if id <= active {
-                            shared.parked_mask.fetch_and(!bit, Ordering::SeqCst);
-                            break 'wait shared.job.load(Ordering::Relaxed);
-                        }
-                    }
-                    guard = shared.wake.wait(guard).unwrap_or_else(|e| e.into_inner());
+                shared.parked[id].store(true, Ordering::SeqCst);
+                // A job published before the flag was set wakes nobody here.
+                let job = shared.join(id, &mut seen);
+                if job.is_none() {
+                    std::thread::park();
+                }
+                shared.parked[id].store(false, Ordering::SeqCst);
+                if let Some(job) = job {
+                    break 'wait job;
                 }
             };
+            shared.wake_below(id, open);
 
-            // SAFETY: Because `id <= active` from the atomic `state_word` load,
-            // this worker is counted in `shared.pending`, so the caller cannot
-            // exit `wait_and_clear` or invalidate `job_ptr` until after our
-            // `pending.fetch_sub(1, SeqCst)` below.
+            // SAFETY: This worker is counted as running, so the caller cannot
+            // leave `close` or drop the job until the `fetch_sub` below.
             {
                 let job = unsafe { &*job_ptr };
                 if let Err(payload) = catch_unwind(AssertUnwindSafe(|| (job.call)(job.data, id))) {
@@ -377,10 +374,9 @@ mod pool {
                     }
                 }
             }
-            // Do NOT touch `job_ptr` after decrementing `shared.pending`.
-            if shared.pending.fetch_sub(1, Ordering::SeqCst) == 1
-                && shared.caller_parked.load(Ordering::SeqCst)
-            {
+            // Do NOT touch `job_ptr` after this worker stops counting as running.
+            let before = shared.state.fetch_sub(RUNNING, Ordering::SeqCst);
+            if (before / RUNNING) & FIELD == 1 && shared.caller_parked.load(Ordering::SeqCst) {
                 let _lock = shared.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                 shared.done.notify_one();
             }
@@ -393,21 +389,63 @@ mod pool {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-struct SyncMutPtr<T>(*mut T);
+/// A pointer that several workers write through, each to elements of its own.
+pub(crate) struct SyncMutPtr<T>(*mut T);
 
-#[cfg(not(target_arch = "wasm32"))]
 impl<T> SyncMutPtr<T> {
+    pub(crate) fn new(slice: &mut [T]) -> Self {
+        Self(slice.as_mut_ptr())
+    }
+    /// # Safety
+    /// `offset` must lie inside the slice, and no two threads may use one
+    /// element at a time unless both only read it.
     #[inline]
-    unsafe fn add(&self, offset: usize) -> *mut T {
+    pub(crate) unsafe fn add(&self, offset: usize) -> *mut T {
         unsafe { self.0.add(offset) }
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-// SAFETY: Used strictly with disjoint index ranges partitioned via atomic
-// counter inside scoped parallel dispatches where `T: Send`.
+// SAFETY: Used strictly with disjoint elements inside scoped parallel
+// dispatches where `T: Send`. Elements that several threads read are `Sync`.
 unsafe impl<T: Send> Sync for SyncMutPtr<T> {}
+
+/// How many pieces a pass hands out for each worker. The cores of one
+/// processor can differ several times in speed, so a slow core must not hold a
+/// large share when the others are done.
+#[cfg(not(target_arch = "wasm32"))]
+const PIECES: usize = 12;
+
+/// Call `f` with ranges that together cover `0..len` exactly once.
+///
+/// Runs `f(0..len)` on the caller under the same conditions as
+/// [`par_for_each_mut_chunks`].
+pub fn par_ranges<F>(len: usize, threshold: usize, min_chunk: usize, f: F)
+where
+    F: Fn(std::ops::Range<usize>) + Sync,
+{
+    if len == 0 {
+        return;
+    }
+    let workers = worker_count(len, threshold);
+    #[cfg(not(target_arch = "wasm32"))]
+    if workers > 1 {
+        let chunk_size = len.div_ceil(workers * PIECES).max(min_chunk.max(1));
+        if chunk_size < len {
+            let next = AtomicUsize::new(0);
+            let task = |_worker_id: usize| loop {
+                let start = next.fetch_add(chunk_size, Ordering::Relaxed);
+                if start >= len {
+                    break;
+                }
+                f(start..(start + chunk_size).min(len));
+            };
+            pool::global().run_scoped(workers.min(len.div_ceil(chunk_size)), &task);
+            return;
+        }
+    }
+    let _ = (workers, min_chunk);
+    f(0..len);
+}
 
 /// Process disjoint mutable chunks of `slice`, passing `(start_index, chunk)`
 /// to `f`.
@@ -423,36 +461,12 @@ where
     F: Fn(usize, &mut [T]) + Sync,
 {
     let len = slice.len();
-    if len == 0 {
-        return;
-    }
-    let workers = worker_count(len, threshold);
-    #[cfg(not(target_arch = "wasm32"))]
-    if workers > 1 {
-        let target_chunks = (workers * 4).min(len);
-        let chunk_size = len.div_ceil(target_chunks).max(min_chunk.max(1));
-        if chunk_size < len {
-            let chunk_count = len.div_ceil(chunk_size);
-            let next_chunk = AtomicUsize::new(0);
-            let base = SyncMutPtr(slice.as_mut_ptr());
-            let task = |_worker_id: usize| loop {
-                let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                if chunk_idx >= chunk_count {
-                    break;
-                }
-                let start = chunk_idx * chunk_size;
-                let count = (len - start).min(chunk_size);
-                // SAFETY: Every `chunk_idx` is claimed at most once, so slices
-                // `[start .. start + count]` are strictly disjoint and in bounds.
-                let chunk = unsafe { std::slice::from_raw_parts_mut(base.add(start), count) };
-                f(start, chunk);
-            };
-            pool::global().run_scoped(workers, &task);
-            return;
-        }
-    }
-    let _ = (workers, min_chunk);
-    f(0, slice);
+    let base = SyncMutPtr::new(slice);
+    par_ranges(len, threshold, min_chunk, |range| {
+        // SAFETY: The ranges are disjoint and in bounds.
+        let chunk = unsafe { std::slice::from_raw_parts_mut(base.add(range.start), range.len()) };
+        f(range.start, chunk);
+    });
 }
 
 /// Mutate every element of `slice` in parallel chunks, passing `(index, &mut item)`.
@@ -486,7 +500,7 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     if workers > 1 {
         let next = AtomicUsize::new(0);
-        let base = SyncMutPtr(slice.as_mut_ptr());
+        let base = SyncMutPtr::new(slice);
         let task = |_worker_id: usize| loop {
             let idx = next.fetch_add(1, Ordering::Relaxed);
             if idx >= len {
@@ -594,7 +608,7 @@ where
             let chunk_count = len.div_ceil(chunk_size);
             let mut chunk_outputs: Vec<Option<Vec<R>>> = (0..chunk_count).map(|_| None).collect();
             let next_chunk = AtomicUsize::new(0);
-            let base = SyncMutPtr(chunk_outputs.as_mut_ptr());
+            let base = SyncMutPtr::new(&mut chunk_outputs);
             let task = |_worker_id: usize| loop {
                 let chunk_idx = next_chunk.fetch_add(1, Ordering::Relaxed);
                 if chunk_idx >= chunk_count {
@@ -690,6 +704,44 @@ mod tests {
                 })
             });
             assert_eq!(res, Err(17), "wrong first error at {threads} threads");
+        }
+    }
+
+    /// Short passes in quick succession start while workers of the pass
+    /// before still wake up, join late or go to sleep.
+    #[test]
+    fn short_passes_run_every_index_exactly_once() {
+        let mut hits = vec![0u32; 97];
+        let mut expected = 0;
+        for round in 0..4000usize {
+            let len = 2 + round % 96;
+            with_threads(2 + round % (MAX_THREADS - 1), || {
+                par_for_each_mut_chunks(&mut hits[..len], 2, 1 + round % 5, |_, chunk| {
+                    chunk.iter_mut().for_each(|h| *h += 1);
+                });
+            });
+            expected += len as u64;
+            if round % 500 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(hits.iter().map(|&h| u64::from(h)).sum::<u64>(), expected, "round {round}");
+        }
+    }
+
+    /// The caller finds no work left while a worker still holds some.
+    #[test]
+    fn a_pass_waits_for_the_workers_that_joined() {
+        for _ in 0..20 {
+            let mut done = vec![false; 8];
+            with_threads(8, || {
+                par_for_each_mut_dynamic(&mut done, 2, |k, slot| {
+                    if k > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    *slot = true;
+                });
+            });
+            assert!(done.iter().all(|&d| d));
         }
     }
 
