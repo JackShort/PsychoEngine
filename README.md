@@ -18,7 +18,7 @@ No visual editor, no cloud service, no arbitrary host code: agents get a confine
 
 Runs on Linux x86_64, macOS (Apple silicon and Intel), and Windows x64.
 
-[Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin registry](PLUGINS.md) ([catalog](CATALOG.md)).
+[Live runtime inspection](docs/live.md): discover running development worlds, attach read-only, stream committed frames and inputs, and sample HDR buffers. Also in this repo: the [plugin guide](PLUGINS.md).
 
 Psycho Engine and its first-party plugins are available under the [MIT license](LICENSE). Copyright (c) 2026 John Osman-Short. Third-party code, fonts and other assets keep their own terms. See the [software notices](licenses/README.md) for what to retain when distributing an engine build, plugin or game.
 
@@ -186,19 +186,18 @@ The OS user account is the local service boundary. Narrow access with `--root DI
 
 ### Plugins and asset provenance
 
-The [plugin registry](PLUGINS.md) and [generated catalog](CATALOG.md) live in this repository alongside eleven first-party Wasm packages (VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, and fluids). Each package ships with its own version, tests, deterministic replay checks, and explicit permission manifest — with no install-time compilation. See [plugin packages](docs/plugin-packages.md).
+First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content and interface. A project that doesn't use a plugin doesn't pay for it. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 
-Use [the Fab export audit](docs/fab.md#static-export-checks) to check the licensed sources used by each local project. An acquisition receipt applies to the named project. It does not travel with a copy of the source tree. No raw Fab catalog or downloadable source packs belong in an export. The five games also use engine-generated geometry, effects, layout, motion and behavior.
+Use [the Fab export audit](docs/fab.md#static-export-checks) to check the licensed sources used by each local project. An acquisition receipt applies to the named project. It does not travel with a copy of the source tree. No raw Fab catalog or downloadable source packs belong in an export. The four games also use engine-generated geometry, effects, layout, motion and behavior.
 
 ## Example games
 
-The five example programs in `examples/programs/` include their Psychoscript, scenes, UI, and asset metadata.
+The four example programs in `examples/programs/` include their Psychoscript, scenes, UI, and asset metadata.
 
 | Game | Controls | Program |
 |---|---|---|
-| Four Banners | Select a side, then a company and a point on the ground. F follows; V returns to the valley. | [four-banners.psy](examples/programs/four-banners.psy) |
 | Periastron | Fly with WASD, track with F, fire with Space, boost with Shift. | [periastron.psy](examples/programs/periastron.psy) |
 | After Hours | Move with WASD. Hold Space or mouse button and release in the green zone. | [after-hours.psy](examples/programs/after-hours.psy) |
 | Witchlight | Walk with WASD, drag to look, run with Shift, hold Space at shrines. | [witchlight.psy](examples/programs/witchlight.psy) |
@@ -252,7 +251,7 @@ Browse the [complete documentation index](docs/INDEX.md) for every guide in `doc
 | Setup | [Docs index](docs/INDEX.md) · [Install & versions](docs/install.md) · [Browser runtime](docs/browser-runtime.md) · [Live inspection, hot-swap & F1 debugger](docs/live.md) · [Distribution](docs/distribution.md) · [Cross-builds](docs/cross-build.md) |
 | Gameplay | [SDK](docs/sdk.md) · [Shared rules](docs/libraries.md) · [Save slots](docs/saves.md) · [Inventory](docs/inventory.md) · [Quests](docs/quests.md) · [Dialogue](docs/dialogue.md) · [NPC perception](docs/npc.md) · [Physics](docs/physics.md) · [Navigation](docs/navigation.md) · [Gameplay queries](docs/scene-queries.md) |
 | Presentation | [Portable JSX UI](docs/portable-ui.md) · [3D diegetic UI](docs/portable-ui.md#perspective-controls) · [Audio](docs/audio.md) · [Spatial audio & occlusion](docs/spatial-audio.md) · [2D rendering](docs/planar.md) · [2D physics](docs/physics-planar.md) · [Gameplay capture](docs/gameplay-recording.md) · [Offline review](docs/presentation-review.md) · [Contact comparisons](docs/locomotion.md#checking-two-movement-policies) |
-| Extensions | [Pinned development SDK](docs/plugin-sdk.md) · [Plugin registry](PLUGINS.md) · [Catalog](CATALOG.md) · [Packages](docs/plugin-packages.md) · [Simulation ABI](docs/simulation-extensions.md) · [GPU graph](docs/extension-gpu.md) · [Provider slots](docs/providers.md) · [Native host](docs/native-extensions.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
+| Extensions | [Plugin guide](PLUGINS.md) · [Provider slots](docs/providers.md) · [Isolated forks](docs/engine-forks.md) · [Zero-plugin proof](docs/base-game.md) |
 | Worlds | [Geometry & splines](docs/geometry.md) · [Districts](docs/district.md) · [Levels](docs/levels.md) · [Cells](docs/cells.md) · [Streamed worlds](docs/streaming.md) · [Water](docs/water.md) · [Atmosphere](docs/atmosphere.md) |
 | Assets | [Fab](docs/fab.md) · [Models](docs/models.md) · [Materials](docs/materials.md) · [Motion](docs/locomotion.md) · [Animation graphs](docs/animation-graph.md) · [Characters](docs/characters.md) · [MetaHuman](docs/metahuman.md) · [Cloth](docs/cloth.md) · [Dependencies](docs/dependencies.md) |
 | Rendering | [WebGPU](docs/graphics.md) · [First-person viewmodels](docs/first-person.md) · [Environment lighting](docs/environment.md) · [Local shadows](docs/local-shadows.md) · [Light profiles](docs/light-profiles.md) · [Lighting depth](docs/lighting-depth.md) · [Projected decals](docs/lighting-depth.md#decals) · [Sun detail](docs/sun-detail.md) · [Binding budget](docs/binding-budget.md) · [Color & focus](docs/grading.md) · [HDR output](docs/hdr-output.md) · [Mobile](docs/mobile.md) · [Spatial diagnostics](docs/visual-diagnostics.md) · [Debug draw](docs/debug-draw.md) · [Geometry streaming](docs/clustered-geometry.md) · [Measurements](docs/profiling.md) |

@@ -178,7 +178,7 @@ A project using a built-in controller can authorize the same pose API without tr
 2. For each distinct ACT1 asset call `plugin.animation.bind` with the selected row's `sourceDigest` as `meshId`. This authenticates the complete actor file. The result pins the motion profile once, shared by all placements. Query by asset to obtain `binding.poseKeys` with the retained node indices, names and parents. Keep the eight `meshWords` on the guest's binding together with the asset key. ACT1 joints have named pivots and a fixed hierarchy. The retained subset does not include imported socket definitions.
 3. Attach per-actor components by patching `passive.bindings` via `scene.patch` and `game.set`. Its shape is `{[entity]:{[plugin]:{[component]:fields}}}`. A whole-map set replaces prior bindings. Preserve other actors and plugins when doing so. Use the SDK's `members` and `get` with those typed components, then read or write against `key("Cast")`. A mounted actor and its mount are independently addressable. Choose authorized nodes and detail rates in the guest.
 
-To change one plugin's bindings while preserving others use `plugin.bind`. This Psychoscript example targets the profile component declared in `tests/plugin_ensemble.py`. It expects the test module to have been installed and the asset already pinned.
+To change one plugin's bindings while preserving others use `plugin.bind`. This Psychoscript example targets the profile component of a plugin that is already installed, with its asset pinned.
 
 ```js
 const selected = await call("plugin.animation.inspect", {
@@ -216,7 +216,7 @@ The weighted-control trial on build 173 matched the same 129 states and thirteen
 
 ### Crowd verification
 
-`tests/plugin_ensemble.py` makes an isolated copy of the reference battle, imports no new assets and builds a Rust Wasm guest from `plugin.inspect`'s SDK. It resolves all 200 people and 40 mounts through `plugin.animation.inspect` and checks identities against `battle.roster`. Every tick the guest proposes a weighted control on all 240 placements, including the mount roots. It reads the positions of all 7,280 retained pivots at tick one. After that, the guest's three sampling rates cover 16, 112 and 112 placements and read 1,384 pivots per tick. The renderer independently changes mesh detail by camera distance.
+A test that has since been removed made an isolated copy of the reference battle and built a Rust Wasm guest from `plugin.inspect`'s SDK. It resolved all 200 people and 40 mounts through `plugin.animation.inspect` and checks identities against `battle.roster`. Every tick the guest proposes a weighted control on all 240 placements, including the mount roots. It reads the positions of all 7,280 retained pivots at tick one. After that, the guest's three sampling rates cover 16, 112 and 112 placements and read 1,384 pivots per tick. The renderer independently changes mesh detail by camera distance.
 
 The test compares the guest's hashes with the actual submitted skinning palettes, then cross-checks root and edit coordinates directly. It also compares consecutive current and previous positions, switches cameras at a single tick, resumes a checkpoint, seeks, and compares 71 complete native and Wasm states. A stale mesh word and a post-physics fuel exhaustion must leave the entire controller at the original digest. Reports and overview and close captures go to `target/ensemble-proof`. Override the location with `ENSEMBLE_PROOF`.
 

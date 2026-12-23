@@ -51,7 +51,7 @@ If two devices start from one save and produce divergent data, the first flush a
 
 ## Replace the local adapter
 
-The [Rust contract](../crates/engine/src/network/services/mod.rs) exposes `engine::network::services::{ServiceAdapter, Change, Query, ServiceResult, dispatch_with}`. Supply a stable provider name to isolate its state and receipts. Implement `apply` to return a new local document and a small summary, and `read` to derive a response. The host owns the durable queue, consent boundary, package validation and session checks. A failed apply rolls back the document and leaves the write pending. Keep these callbacks bounded and free of external I/O. The [reference adapter](../crates/engine/src/network/services/local.rs) has no external credentials.
+The [Rust contract](../plugins/network/src/services/mod.rs) exposes `pe_network::services::{ServiceAdapter, Change, Query, ServiceResult, dispatch_with}`. Supply a stable provider name to isolate its state and receipts. Implement `apply` to return a new local document and a small summary, and `read` to derive a response. The host owns the durable queue, consent boundary, package validation and session checks. A failed apply rolls back the document and leaves the write pending. Keep these callbacks bounded and free of external I/O. The [reference adapter](../plugins/network/src/services/local.rs) has no external credentials.
 
 A change supports up to 64 KiB, a provider document up to 4 MiB, an apply result up to 16 KiB and a namespace up to 64 pending writes and 8,192 operation records. Save data stays local. The implementation does not automatically bind a browser save to a remote account or distribute a recording.
 
@@ -60,7 +60,7 @@ A change supports up to 64 KiB, a provider document up to 4 MiB, an apply result
 The public integration test ran release host 151c against temporary After Hours build `5fa58aa9842fb082eabb`. A write survived session renewal. Read-only access and a duplicate seat were rejected. Concurrent local processes committed two different device proposals based on version 1. One advanced to version 2, the other created a conflict. The test changed the current head, rejected a stale resolution, chose the incoming proposal against the latest head and verified version 4 after a replay. It checked the package before and after publication, fetched the actual manifest over local HTTP, and compared the final CLI and MCP reports. All 18 operation records were settled. Two simulated device IDs and independent local connections exercised conflict semantics. A second run on release host `e50390a2eb6b` reproduced the same delivery hash and all queue, lobby, save and conflict results. Both runs used local storage and loopback HTTP.
 
 ```sh
-cargo test --offline -p engine --lib network::services
+cargo test --offline -p pe-network --lib services
 ```
 
 Set `NETWORK_SERVICE_PROJECT` and `NETWORK_SERVICE_BUILD` to point at an existing After Hours checkout and sealed build. With no overrides, the test creates a build in the example project. It uses a new service namespace and removes its own temporary delivery package when complete.

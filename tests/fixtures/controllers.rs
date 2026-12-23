@@ -1,4 +1,4 @@
-//! Portable black-box guest used by tests/controllers.py.
+//! A portable controller guest, built as docs/controller-extensions.md shows.
 //! Compile with only the Rust guest SDK returned by plugin.inspect.
 #![no_std]
 #[path = "sdk/mod.rs"]

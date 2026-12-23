@@ -72,7 +72,7 @@ The script refuses main and shared branches. It preflights all choices before ed
 
 Edits are individually committed. On an unexpected error, keep the branch isolated and inspect its head before retrying. Up to 15 assets fit the script's 128-call ceiling. Use smaller batches for large reports or expensive meshes, starting the next batch from the previous result's revision.
 
-Run `python3 -B tests/model_lod_advice.py --engine /absolute/path/to/engine` for a synthetic project test of preview, pinned adoption, private grants, fallback, idempotent retries and main-branch isolation.
+A test with a synthetic project, since removed, covered preview, pinned adoption, private grants, fallback, idempotent retries and main-branch isolation.
 
 ## Method and limits
 

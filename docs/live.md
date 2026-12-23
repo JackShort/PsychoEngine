@@ -116,7 +116,7 @@ Use `runtime.query` with the same selector for counts alone. The observer instru
 * A capture can attach a second PNG, accessed by `artifact.read` using `coverage.image`. Black is uncovered, purple denotes surviving zero-weight writes only, cyan denotes one positive write, and orange denotes overlap. A mask larger than 2 MiB leaves the counts available and records `imageUnavailable`.
 * Invalid selectors fail before observation. A host that cannot produce a measurement reports `unavailable`. Treat missing timings and unexecuted passes as unknown. The live observer stays outside a standalone export.
 
-Run `python3 tests/live_coverage.py target/live-layers --engine /absolute/path/to/pe` for both profiles. The test uses a separate input handle to start the game, detaches it, reads from the moving instance, reconnects and checks the tick and GPU frame on each sample.
+The test behind these figures has since been removed. It started the game with a separate input handle, detached it, read from the moving instance, reconnected and checked the tick and GPU frame on each sample.
 
 ## Studio Activity Feed, Diff & One-Click Revert
 

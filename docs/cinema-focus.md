@@ -83,4 +83,4 @@ The following frames use the same gate, eye, 35 mm focal length and f/1 aperture
 
 The test decoded the linear emission EXRs to measure the top edge of the gate independently of sky brightness and tone mapping. At each pixel it compared measured coverage to the fraction of scheduled rays hitting the projected face. The largest absolute coverage error was 0.000228. A finite pupil sample set need not reach the full theoretical diameter.
 
-To reproduce, run tests/film-focus.py with `--engine` and a new `--out` directory, or reuse the output directory of [the clipping test](cinema-clipping.md). Add `--render` to run the two WebGPU frames and EXR checks.
+The script that produced these results has since been removed.

@@ -1,6 +1,5 @@
 //! The benchmark scenes as a library with one entry, so the same simulation
-//! can run natively and as plain WebAssembly. `tests/physics_portable.mjs`
-//! compares the two.
+//! can run natively and as plain WebAssembly, to compare the two.
 //!
 //!   cargo build --release -p world --example physics_portable --target wasm32-unknown-unknown
 use world::Terrain;

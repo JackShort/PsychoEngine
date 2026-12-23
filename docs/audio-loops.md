@@ -67,15 +67,9 @@ Strong negative correlation can cancel all three direct fades. In that case an o
 The search samples up to 48 stratified frames in each of 16 bins. It compares the power in each adjacent pair with the linear interpolation of the two source powers. Power sums the squared left and right samples, which preserves opposite-polarity stereo. A −80 dBFS floor reduces the influence of quiet rounding noise. Lower scores favor small RMS and worst-window dB errors, small local slope residuals and the original start. A phase bridge and predicted overload both carry penalties. The final full-resolution pass checks every overlap sample. A worse result can revert to the baseline. A clipped equal-power result is rerendered with a complementary curve, and remaining clipping stops the operation. Sample peaks do not bound intersample peaks. The search does not guarantee a musically appropriate edit or seamless device playback.
 
 
-## Reproduce
+## How it was checked
 
-Run the independent [kit test](../plugins/audio/tests/kit/loops.py) on a fresh output path. Supply the installed Audio package directory containing `plugin.json` and the same SDK for the launcher, client and browser resources.
-
-```sh
-  --package "$AUDIO_PACKAGE" --out target/audio-loop-check
-```
-
-Use `--stage edit` for the native-only phase or `--stage audition` for the live comparison. A development host can use `--engine` and `--client` instead of `--sdk`. The browser trial is muted. It builds the scene with the conventional smooth repair, attaches to the running game, imports the original recorded instrument, obtains the kit draft, applies the reviewed recipe, bakes a new asset, compiles a score reader, previews the new sound and restores the original. The exact same cue, listener and events are measured on all three takes.
+The [kit test](../plugins/audio/tests/kit/loops.py) was written for the earlier plugin packages, so it does not run against the plugins compiled into the engine today. Its browser trial is muted. It builds the scene with the conventional smooth repair, attaches to the running game, imports the original recorded instrument, obtains the kit draft, applies the reviewed recipe, bakes a new asset, compiles a score reader, previews the new sound and restores the original. The exact same cue, listener and events are measured on all three takes.
 
 The fixtures contain only synthetic signals and the G18 test's [game instrument recording](../plugins/audio/tests/review/host188/source.wav). The independent check compares the maximum and minimum absolute peaks of sixteen consecutive 5 ms windows at the end of the loop. This simple envelope test suits sustained tones. It is separate from the kit's stereo power ranking.
 

@@ -1,4 +1,4 @@
-"""Pair two tests/motion_contacts.py audits on the same fixed-tick route.
+"""Pair two contact audits of the same fixed-tick route.
 The optional presentation input references local frames. Share only the summary.
 """
 import argparse

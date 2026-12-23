@@ -195,7 +195,5 @@ Use `buffers:true` or `slice:{shape:0}` for full collision geometry. `geometry.f
 
 ## Verification
 
-Run `cargo test -p world --features compiler --lib geometry` and `cargo test -p engine --lib geometry` for native coverage. Build the host and run `python3 tests/geometry.py --engine target/debug/engine` for an isolated CLI, Psychoscript and MCP check. It verifies the raised trail against a running simulation, checks UV continuity and unchanged neighbors, restores the previous revision, instances shared scenery and cooks collision from an authored model.
-
-Run `python3 -B tests/navigation_trail.py --client target/client` after building the native trace example and portable player for a [controller route](navigation.md) over the same kind of generated trail. It edits the upstream terrain, verifies the revised surface and unchanged neighboring patch, then disables the layer and checks the previous route ticket again. The crossing requires continuous support from the generated collision mesh with terrain contacts disabled.
+Run `cargo test -p world --features compiler --lib geometry` and `cargo test -p pe-pcg --all-features` for native coverage.
 

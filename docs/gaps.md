@@ -142,7 +142,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- **Low ceilings that a route still misses.** *Owner: Claude (gaps-work), in progress.* A step that only fits in one direction is left out where two tiles of a streamed world meet, because joining tiles opens a border both ways (`crates/world/src/navigation/walk/tiles.rs`). A moving low ceiling over a step can still stop a follower, because `live.rs` there checks moving bodies along a slanted line. Read in the code. *Small, low priority.*
+- **Low ceilings that a route still misses.** *Owner: Claude (gaps-work), in progress.* A step that only fits in one direction is left out where two tiles of a streamed world meet, because joining tiles opens a border both ways (`plugins/navigation/src/walk/tiles.rs`). A moving low ceiling over a step can still stop a follower, because `live.rs` there checks moving bodies along a slanted line. Read in the code. *Small, low priority.*
 - **Trapped followers wake each other.** *Owner: Claude (gaps-work), in progress.* In `travel()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too. In one tick each trapped follower plans twice. When a search takes several ticks (`expansionsPerTick` 64), each plans 180 times in 900 ticks. Two better rules were measured and left out, because dense flocks at a door got stuck more often. *Small, low priority, because `navigate.budget` limits the cost.*
   - **Keep a follower that the world stopped as an obstacle until it has a new route.** Trapped followers plan twice at any budget. With 24 followers going one way through a door that shuts and opens again, 174 of 192 arrive (today 190) after 1174 ticks on average (today 928).
   - **Search again only when something that the failed search met has gone or moved.** Another follower that stops can only close a way. Trapped followers plan once. At the door, 12 or 24 followers going one way search 10,500 to 19,900 cells each today and 1,500 to 1,800 with this rule, and arrive about as often and as fast. With 24 going both ways, 16 of 64 layouts end in a jam (today 9), 1,345 of 1,536 followers arrive (today 1,448), and the mean arrival is tick 1,118 (today 900). For these 64 layouts "today" is the new code with its rule switched off. It isn't quite the old code: over 8 layouts their arrivals differed by 25 of 192, so the scene is noisy.
@@ -176,10 +176,6 @@ What a solution needs, read from the code and not tried:
 ## Custom builds
 
 - **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** *Owner: Claude (gaps-work). Finished, lands on `main` after its last tests on 23 December 2026.* With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
-
-## Documentation
-
-- **Links to files that are gone.** *Owner: Claude (gaps-work), in progress.* 21 links in `README.md` and `docs/` point nowhere: the Four Banners example, which left with the old battle mode, `CATALOG.md`, the guides of the old plugin packages, and sources that moved into plugin crates. *Small.*
 
 ## Tests
 

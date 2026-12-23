@@ -1,36 +1,10 @@
 # Interrupted geometry in Four Banners
 
-This test follows a rider while detail is unavailable, including a delayed page arriving mid-shot. It checks geometry, visibility, temporal history and game state on the same trajectory. Run it on an authorized sealed Four Banners web export with a local WebGPU browser. It does not rebuild the game or change its files.
+This test follows a rider while detail is unavailable, including a delayed page arriving mid-shot. It checks geometry, visibility, temporal history and game state on the same trajectory. It ran on a sealed Four Banners web export with a local WebGPU browser. It did not rebuild the game or change its files.
 
-## Run the checks
+## What was run
 
-Use Node 24, Playwright and the same WebGPU setup as [the original motion sweep](motion-sweep.md). Set `APP` to the exported `app-<build>` directory alongside `index.html`. Use fresh output directories outside the app. The first command checks the mask calculation, two synthetic temporal cases and a moving sentinel on the CPU. The last one reads only the local results.
-
-```sh
-node tests/unit/g10-raster-test.mjs
-for profile in standard compact
-do
-  for take in 1 2
-  do
-      --out="target/g10-$profile-$take"
-  done
-    --out="target/g10-$profile-regions"
-    --jitter=0 --out="target/g10-$profile-control"
-    --sweep="target/g10-$profile-1" --out="target/g10-$profile-motion"
-done
-for profile in standard compact
-do
-  other=compact
-  if test "$profile" = compact; then other=standard; fi
-    --sweep="target/g10-$profile-1" --motion="target/g10-$profile-motion" \
-    --other="target/g10-$other-motion" --out="target/g10-$profile-handoff"
-done
-  target/g10-standard-1 target/g10-standard-2 target/g10-standard-regions target/g10-standard-worker \
-  target/g10-compact-1 target/g10-compact-2 target/g10-compact-regions target/g10-compact-worker \
-  target/g10-standard-control target/g10-standard-motion \
-  target/g10-compact-control target/g10-compact-motion \
-  target/g10-standard-handoff target/g10-compact-handoff > target/g10-report.json
-```
+The browser scripts of this test have since been removed, so this page is a record. `node tests/unit/g10-raster-test.mjs` still checks the mask calculation, two synthetic temporal cases and a moving sentinel on the CPU. For each profile the browser runs were two sweeps, a region test, a control without jitter, the motion and handoff controls and a run of the public worker, on the same WebGPU setup as [the original motion sweep](motion-sweep.md).
 
 The sweep and region tests instantiate the exported `Game` and `Renderer` on an otherwise empty page. The fixture loads the profile's material maps and rigs before drawing. Every file digest in the manifest, including declared compressed variants, is checked before and after the run. The Node reference executes the exported simulation without a renderer. Agreement here compares separate headless and presented runs of the same WebAssembly. Use the worker test below to cover the public entry point and its own streaming schedule.
 
@@ -71,21 +45,21 @@ The screenshots at the three stops show the settled views after the holds. The m
 
 For each mask, the test maps nonnegative HDR channels with `x/(1+x)`, then measures the largest absolute channel difference. An input residual exceeds 0.05 against the current jitter-compensated bilinear sample at all five probe times, 0, 2, 5, 9 and 16. A second test compares holds 16 and 32 with hold 48 at the same jitter phase, after checking the actual offsets. The sustained-trail gate fails if output differs by more than 0.05 where the input is within 0.01. The raw counts including unstable inputs remain available. These are sampled bounds on reconstruction. A retained input difference alone does not establish a persistent trail.
 
-Each run writes `summary.json` with separate `core` and `stress` outcomes. The default command fails if a core invariant fails. Add `--strict=1` to require every stress test too, including pixel-level mask agreement and zero retained input differences. `measurements.json` keeps the raw counts, addresses of representative missed pixels, camera route, contact traces, page checks and every frame's audit. `--jitter=0` and `--force=1` are optional diagnostic controls for a sweep. Keep those controls separate from the default repeated comparison.
+Each run wrote `summary.json` with separate `core` and `stress` outcomes. A run failed if a core invariant failed. The stress tests also asked for pixel-level mask agreement and zero retained input differences. `measurements.json` keeps the raw counts, addresses of representative missed pixels, camera route, contact traces, page checks and every frame's audit.
 
 ## Continuous movement control
 
-`g10-motion.mjs` repeats the camera and page timetable without the three holds. It uses the same simulation and presentation code, with the geometry bytes already fetched and delivered at the recorded ticks. It checks consecutive history buffers and offsets at ticks 45–68, 143–173, 189–210 and 230–268. The windows cross the water, cloth, rejected arcade delivery, imports publication and final arcade publication. The last frame must match the same tick-268 digest.
+The motion control repeats the camera and page timetable without the three holds. It uses the same simulation and presentation code, with the geometry bytes already fetched and delivered at the recorded ticks. It checks consecutive history buffers and offsets at ticks 45–68, 143–173, 189–210 and 230–268. The windows cross the water, cloth, rejected arcade delivery, imports publication and final arcade publication. The last frame must match the same tick-268 digest.
 
 The measurement follows a possible old foreground color both at a fixed display pixel and using the motion vector at the actual jitter-corrected sample. The moving measurement computes the shader's history coordinate and uses its nearest pixel as the prior identity. The real shader interpolates the prior image. The test follows one discrete path at each address.
 
-On a foreground ID change, the initial display color and the new input must differ by more than 0.10 in the same mapped HDR metric. A candidate must stay closer to the old color than to the new input, continue to differ from the input by more than 0.05 and never return to its original ID. The test reports the peak duration and counts at one, two, three and five consecutive frames. Tracks end at window boundaries. A synthetic trail follows a moving address for five frames to verify sensitivity. This is a conservative indicator of stale foreground colors. Similar textures, motion-vector error and genuine translucency can also resemble the old color. Add `--strict=1` to fail on any five-frame candidate.
+On a foreground ID change, the initial display color and the new input must differ by more than 0.10 in the same mapped HDR metric. A candidate must stay closer to the old color than to the new input, continue to differ from the input by more than 0.05 and never return to its original ID. The test reports the peak duration and counts at one, two, three and five consecutive frames. Tracks end at window boundaries. A synthetic trail follows a moving address for five frames to verify sensitivity. This is a conservative indicator of stale foreground colors. Similar textures, motion-vector error and genuine translucency can also resemble the old color.
 
-The `g10-handoff.mjs` control runs two more uninterrupted flights. The first follows the same delivery timeline. The second has all detail available from its opening frame. Both flights use the same simulation digests, projections, reset and lens jitter sequence. At tick 245 the ID buffers must differ. From 246 through 258 every ID must agree. The test records output differences over 0.05 and how long those differences last at each screen address. It separately counts sustained differences with paired inputs within 0.01. Use `--strict=1` to fail on a five-frame streak in that stable-input subset. The test also revisits any five-frame examples near the handoff from either motion run and reports the distance to the history address. The comparison tests a residual caused by late delivery. It cannot rule out an artifact common to both flights.
+The handoff control runs two more uninterrupted flights. The first follows the same delivery timeline. The second has all detail available from its opening frame. Both flights use the same simulation digests, projections, reset and lens jitter sequence. At tick 245 the ID buffers must differ. From 246 through 258 every ID must agree. The test records output differences over 0.05 and how long those differences last at each screen address. It separately counts sustained differences with paired inputs within 0.01. The test also revisits any five-frame examples near the handoff from either motion run and reports the distance to the history address. The comparison tests a residual caused by late delivery. It cannot rule out an artifact common to both flights.
 
 ## Unmodified public worker
 
-`g10-worker.mjs` serves the original launch document and starts Watch through its visible control. It selects the rider group through the actual UI, holds the arcade request until the worker reports fallback substitutions and then allows the request to continue. It checks worker feedback and compares two complete public HUD snapshots to a separate headless run at their observed ticks. The worker samples statistics periodically. Its frame and tick counts vary with machine speed. Only the controlled sweep has per-frame audits and a full digest trace.
+The worker test serves the original launch document and starts Watch through its visible control. It selects the rider group through the actual UI, holds the arcade request until the worker reports fallback substitutions and then allows the request to continue. It checks worker feedback and compares two complete public HUD snapshots to a separate headless run at their observed ticks. The worker samples statistics periodically. Its frame and tick counts vary with machine speed. Only the controlled sweep has per-frame audits and a full digest trace.
 
 No pass is a frame-rate benchmark. The explicit waits, audits, image readbacks, screenshot capture and simulated network interruptions change cadence. Passing on this finite set of views does not guarantee all angles, all foliage or all gameplay inputs.
 

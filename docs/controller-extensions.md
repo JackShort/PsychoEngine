@@ -85,15 +85,9 @@ The stage accepts 256 guest controller requests per tick across all installed mo
 
 A single guest invocation may read up to 65,536 navigation rows in pages of 128, build eight live views and spend 4,096 live checks. The candidate bound sums each check's potential live blockers up to 2,097,152. A diagonal can cost three checks. A moving bridge can cost up to 193. Use baked pages for bulk topology, then inspect live cells or edges where needed. Cost records expose `navRows`, `navViews`, `navChecks`, `navCandidateBound`, `controllerMoves` and `movementRows`. All imports still charge ordinary host calls, transfer bytes and row visits. A stricter project or manifest limit can be reached first.
 
-## Reproduce the public test
+## The public test
 
-From the engine checkout with a matched CLI and browser player, Rust's wasm32 target, the browser harness and a fresh output directory, run the following commands.
-
-```sh
-python3 -B tests/unit/extensions_header.py
-```
-
-The CLI fixture retrieves the public SDK, compiles a [standalone guest](../tests/fixtures/controllers.rs), installs it in a blank project and exports a sealed build. The browser comparison loads the exported player and checks both the committed game digest and the guest's published bytes. No external service is used.
+This test has since been removed, but its guest is still there. The CLI fixture retrieved the public SDK, compiled a [standalone guest](../tests/fixtures/controllers.rs), installed it in a blank project and exported a sealed build. The browser comparison loaded the exported player and checked both the committed game digest and the guest's published bytes. No external service is used.
 
 On release pair 175 the fixture moved 256 kinematic bodies in alternating 32- and 64-member pages. It checked two profiles, two 128-cell live pages, 1,840 directed edges and a moving door. The wider profile could not use that aperture. The guest's static and live revisions matched the public navigation query. The first actor's reported displacement, grounded state, support and hits matched Psychoscript through collision and release. The native test exercised 39 refusals including two plugins attempting a combined 257 moves and a competing scripted route. Chromium matched 16 native digest checks and 13 guest packets, including restoration and rewind.
 

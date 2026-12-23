@@ -162,7 +162,7 @@ The fixture independently inverts the programmed deck transform. Through 32 orig
 
 Each fixture matched eight native checkpoints, restored tick 107, replayed to tick 204 and reproduced its saved state. A separate `view.diagnose` seek reproduced the selected phase and final soles within 0.00001 m at tick 122 on the original and tick 113 on the witch. These are calibrated sole points on two rigs and one platform. Inspect deformed geometry separately for toe tips, long clothing and arbitrary nonuniform scales.
 
-`python3 tests/model_action.py` verifies the sweep above on two solid kinematic actors playing the same 1.1-second action. Both requested 2.4 m. The rotated actor travelled 2.4 m along world +X. A wall stopped the other at 1.04988 m along +Z with 38 blocked steps. Both emitted the two cues once each on ticks 14 and 47 and reported completion on tick 68. Restoring tick 46 reproduced the tick-90 digest and cue history. The WebGPU pose at tick 46 matched both authoritative root positions within 0.0001 m.
+A test that has since been removed ran the sweep above on two solid kinematic actors playing the same 1.1-second action. Both requested 2.4 m. The rotated actor travelled 2.4 m along world +X. A wall stopped the other at 1.04988 m along +Z with 38 blocked steps. Both emitted the two cues once each on ticks 14 and 47 and reported completion on tick 68. Restoring tick 46 reproduced the tick-90 digest and cue history. The WebGPU pose at tick 46 matched both authoritative root positions within 0.0001 m.
 
 A fork at tick 46 restarted the same held action. The open lane reached 4.03636 m cumulative travel. The new interval emitted its two cues on ticks 60 and 93. No backwards movement or duplicate markers occurred at the restart. A fresh browser reproduced the fork's tick-120 digest and final traveller position.
 
@@ -191,14 +191,9 @@ Use the [Psychoscript indexing helper](../examples/programs/lib/locomotion.psy) 
 
 In [the game program](../examples/programs/witchlight.game.psy), ordinary travel uses graph mode and casts and celebrations select explicit clips. This lets the graph match the measured movement of the actor. A manual walk at a constant playback rate produced noticeable ground slip when the actor was moving much faster than the recorded stride.
 
-To compare two already exported projects with replay receipts, run the following commands from a checkout. Use the same player, controls and shot ticks for both versions. Each project directory must contain `author.json` and its original session must remain available. Use empty output directories for each run.
+The script that audited the contacts of an exported project has since been removed. Two of its audits, made with the same player, controls and shot ticks, are compared with:
 
 ```sh
-for version in baseline candidate; do
-  for profile in standard compact; do
-      "target/$version-contact/$profile" --shots 36,65,110,159,201,231,316,411,474,532
-  done
-done
 python3 -B tools/compare_contacts.py target/baseline-contact target/candidate-contact witchlight \
   --presentation target/paired-frames.json >target/paired-audit.json
 python3 -B tools/collect_presentation.py target/paired-frames.json target/paired-review

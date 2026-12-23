@@ -2,7 +2,7 @@
 
 Supply `arm` on a spatial gameplay camera to bring the eye forward when a body, the ground or a piece of scenery gets between the target and the requested eye. Leave it out for an unrestricted camera. The authored eye and target stay in the script, save and replay. Only the presentation worker moves the eye. No new capabilities, scene data or network requests are required.
 
-The [walking helper](../examples/programs/lib/walk.psy) accepts `cameraArm` options for a third-person boom. The helper ignores the player body by default and disables its previous-tick sweep for that camera. [Witchlight](../examples/programs/witchlight.game.psy) uses this option. The [Four Banners interface](../examples/programs/four-banners.ui/game.jsx) arms only low views and includes a subject sphere. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
+The [walking helper](../examples/programs/lib/walk.psy) accepts `cameraArm` options for a third-person boom. The helper ignores the player body by default and disables its previous-tick sweep for that camera. [Witchlight](../examples/programs/witchlight.game.psy) uses this option. Use [the offline path planner](camera-arm.md) to check static obstacles before recording.
 
 ## A chase camera in Psychoscript
 
@@ -82,7 +82,7 @@ The worker's `cpuMs` measures wall time for the controller call, including the J
 
 Run `node --test tests/unit/camera-collision.test.mjs` for the worker lifecycle. Run `cargo test -p render -p world --features world/compiler --lib camera_arm` for contacts, capture limits, validation, projection and replay.
 
-Use `node tests/camera_collision.mjs GAME_ROOT PLAN.json NEW_OUTPUT standard` and repeat with `compact` in a different output directory. The game root contains the export manifest. Supply an optional recording string in `record` and a list of camera requests. The following format uses illustrative tags. Choose the build ID and object IDs from the actual export.
+The script for these runs has since been removed. Its plan held an optional recording string in `record` and a list of camera requests. The following format uses illustrative tags. Choose the build ID and object IDs from the actual export.
 
 ```json
 {

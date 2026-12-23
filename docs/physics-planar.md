@@ -67,4 +67,4 @@ Keep the terrain flat or void for predictable spawn heights. The root transform 
 
 ## Verification
 
-Run `cargo test --locked -p world --lib physics::planar`. With a built host, trace example and browser client, run `python3 -B tests/physics_plane.py --client target/client --browser` for the side and overhead versions. The test uses the public agent tools, reads sprite poses through `ui.test`, checks collisions against the displayed positions and compares restored native and WebAssembly state at every recorded tick.
+Run `cargo test --locked -p world --lib physics::planar`.

@@ -30,14 +30,8 @@ Use `./engine describe sky.inspect` for the CLI or the same operation through MC
 
 ## Compare a build
 
-Use a fresh receipt directory from [the authoring client](../scripts/author.py). The browser check alternates box, GGX, GGX and box on the same WebGPU device. It holds the simulation digest and camera fixed, reads actual linear specular pixels, stores captures and timestamp samples and tries a truncated replacement. The previous map must keep rendering. The host check compares Psychoscript, CLI and MCP responses with the actual packaged image digest.
+The scripts of this comparison have since been removed. The browser check alternates box, GGX, GGX and box on the same WebGPU device. It holds the simulation digest and camera fixed, reads actual linear specular pixels, stores captures and timestamp samples and tries a truncated replacement. The previous map must keep rendering. The host check compares Psychoscript, CLI and MCP responses with the actual packaged image digest.
 
-```sh
-for profile in standard compact
-do
-    target/witchlight09 "target/witchlight09-skycheck-$profile"
-done
-```
 ## Box-projected local reflections
 
 A window or polished surface can reflect an object behind the camera. Add up to four volumes to `environment.reflectionProbes` per level. They can overlap. Use the same project operation from Psychoscript, CLI or MCP. This example updates the existing environment without replacing the other weather and sky fields.

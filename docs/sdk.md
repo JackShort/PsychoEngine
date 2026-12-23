@@ -55,7 +55,7 @@ By default `step(f)` gets the full snapshot for receiving actors. Set `game.play
 
 The optional `ids` list intersects the normal receiving set with up to 512 distinct actor IDs. Omit it for all receivers or use `[]` for none. Order has no effect. An inactive ID appears when it becomes active. A typo in a syntactically valid ID therefore returns no match. Invalid, duplicate or null IDs are rejected.
 
-The world script sees the selected IDs in `f.actors` and `f.query`. For omitted actors, `f.valid` returns false and `f.ref` and `f.read` reject an unknown actor. Return `{actors:{companion:{translation:[1,2,3]}}}` to move a known actor without reading it. Scene queries and installed extension calls by known ID retain their usual scope and validation. With no other behaviors, the engine skips the excluded actor snapshots entirely. See `tests/actor-views.py` for a formation driven by one position read and 240 output commands.
+The world script sees the selected IDs in `f.actors` and `f.query`. For omitted actors, `f.valid` returns false and `f.ref` and `f.read` reject an unknown actor. Return `{actors:{companion:{translation:[1,2,3]}}}` to move a known actor without reading it. Scene queries and installed extension calls by known ID retain their usual scope and validation. With no other behaviors, the engine skips the excluded actor snapshots entirely.
 
 A missing field stays absent. `read` returns null for a component left out of the view. Behaviors retain their own declared reads. The projection changes neither permissions nor the 512 receiving actor limit. It never reduces the authoritative data available to `play.actors`. The ABI still applies its byte budget to each script frame.
 

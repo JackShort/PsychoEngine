@@ -18,4 +18,4 @@ const change = await call("dependencies.impact", {
 return { files: change.rows, estimate: change.preview }
 ```
 
-Static links describe declared inputs. They cannot infer arbitrary string lookups in gameplay programs. Audio links reflect the effective mixture of project and presentation data. Level membership is resolved through the same layout as streaming, including shared entities. For a concrete model replacement run `python3 tests/dependencies.py`. For plane, shader, plugin, behavior and level paths, run `python3 tests/dependency_domains.py`.
+Static links describe declared inputs. They cannot infer arbitrary string lookups in gameplay programs. Audio links reflect the effective mixture of project and presentation data. Level membership is resolved through the same layout as streaming, including shared entities.

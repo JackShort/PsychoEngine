@@ -53,7 +53,7 @@ The card changes its clock with the load, so GPU times differ between launches m
 
 ### Not run on Windows
 
-* `motion_roster.py`, `motion-sweep.mjs`, `browser.mjs`, the banner stage of `clustered_geometry.py`, the crowd plugin's banner check and the cloth plugin's ensemble check play games whose assets are private, such as Four Banners.
+* `browser.mjs`, the banner stage of `clustered_geometry.py`, the crowd plugin's banner check and the cloth plugin's ensemble check play games whose assets are private, such as Four Banners.
 * `distribution.py` needs published release archives.
 * The `tear/` workspace needs its Git dependency, two crates and npm packages that are not in the main lock files.
 * One GPU and one display were present. So the choice of the discrete GPU on a hybrid laptop, and moving between displays of different scales, were not tried. Nor were real sleep and resume, unplugged sound devices, HDR output, a physical controller, and AMD and Intel GPUs.

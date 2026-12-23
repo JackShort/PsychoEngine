@@ -106,7 +106,7 @@ const velvetCar = {
 
 Legacy FBX materials can link an opacity image through `TransparentColor` and roughness through `ShininessExponent`. These auxiliary paths require a matching image name. A named override can supply a file or disable the link with `alpha:null`. The cutout test is distinct from blended transparency. All alpha layers weight colour and response by opacity when downsampling. No separate shadow texture is required.
 
-A cutout keeps its covered area at every mip, at the cutoff its material names. The cooker measures the share of the first level that passes the cutoff, as a bilinear sample would see it, and shifts each smaller level's alpha until the same share passes. The tile records the cutoff as a test level, and the colour, depth, motion, shadow and ID passes all test against that one level. A cutoff of 0.5 cooks as it always did, and tiles cooked earlier read as 0.5. Two more steps keep thin cards whole. Texels outside the triangles of a card are filled from its border for 1/32 of the map's edge before the mips are made, so clear ground does not thin the border. A card seen edge on takes up to four alpha samples along the stretched axis instead of one blurred sample. The alpha test is fixed, so a strand thinner than a pixel is either drawn or not: lashes at 0.055 lose about a quarter of their covered pixels between 1× and 8× reduction, where hair at 0.27 stays within 1%. `tests/character_coverage.py` measures this for any model.
+A cutout keeps its covered area at every mip, at the cutoff its material names. The cooker measures the share of the first level that passes the cutoff, as a bilinear sample would see it, and shifts each smaller level's alpha until the same share passes. The tile records the cutoff as a test level, and the colour, depth, motion, shadow and ID passes all test against that one level. A cutoff of 0.5 cooks as it always did, and tiles cooked earlier read as 0.5. Two more steps keep thin cards whole. Texels outside the triangles of a card are filled from its border for 1/32 of the map's edge before the mips are made, so clear ground does not thin the border. A card seen edge on takes up to four alpha samples along the stretched axis instead of one blurred sample. The alpha test is fixed, so a strand thinner than a pixel is either drawn or not: lashes at 0.055 lose about a quarter of their covered pixels between 1× and 8× reduction, where hair at 0.27 stays within 1%.
 
 A test against a level that differs at every pixel would keep such a strand as a share of its pixels. It was weighed for cards and left out. It needs each mip to hold the share of texels that pass, which the fixed test cannot read, and a tile has one alpha plane. Its noise is about ±50% of a pixel at half coverage in any one frame and only settles across frames, in the colour, depth, shadow and ID passes alike, and a shadow map keeps no history to settle it in. Cards keep the fixed test. [Strands](#strands) use the changing test up close, where the temporal resolve settles it.
 
@@ -472,11 +472,11 @@ The import report lists `groom` with `strands`, `cards` that grew some, `bare` s
 
 The cards always draw and always cast the hair's shadow. Once the hair is `pixels` wide and its detailed level has loaded, strands fade in over the cards across eight frames. They go again below 0.82 of that width. Each strand is a ribbon turned to face the camera, never drawn thinner than a pixel. It is lit as part of its lock: its card's normal says which side the light is on, from any view. A thinner strand covers that share of its pixels by a pattern that changes every frame and settles in the temporal resolve. Nothing of hair changes at play distance.
 
-`shading.strands:false` on a draw leaves strands out. The compact profile never draws them. `shading.strands` in the renderer's report gives `enabled`, `drawn`, `parts`, `triangles` and `widestPx`. `tests/character-skin.mjs --feature strands` draws an exported stage with and without them and checks these rules.
+`shading.strands:false` on a draw leaves strands out. The compact profile never draws them. `shading.strands` in the renderer's report gives `enabled`, `drawn`, `parts`, `triangles` and `widestPx`.
 
-`tests/character_stage.py` lights any character GLB with fixed cameras under snow daylight, firelight, a low sun from behind and a torch carried round the head, and writes matched frames per engine build. With `--export` it also seals a web build that `tests/character-skin.mjs` draws with the skin pass on and off. `--export-view portrait play21` seals one more build per named view with the camera held there, for the desktop player, which takes no camera from a script.
+The figures below come from a stage that lit a character with fixed cameras under snow daylight, firelight, a low sun from behind and a torch carried round the head. Its scripts have since been removed.
 
-`tests/character-timing.mjs` draws that build from a portrait of each character, the dialogue view, three play distances and an empty view, and writes GPU time per frame, frame intervals and memory for each. The desktop player reports the same two close-up states under `metrics.graphics.closeUps`.
+They were timed from a portrait of each character, the dialogue view, three play distances and an empty view. The desktop player reports the same two close-up states under `metrics.graphics.closeUps`.
 
 **Cost.** Opaque skin and hair draw with a forward program of their own. Their lighting is a large share of the surface shader, and one program holding all of it shaded every other surface more slowly, 0.7 ms a frame at 2560 by 1440 on the adapter measured. The program for everything else is compiled without it.
 
@@ -493,7 +493,7 @@ The 95th percentile sits 0.1 to 0.9 ms above the median with a character in view
 
 Memory for the same four characters goes from 307 to 368 MiB at 2560 by 1440, from 140 to 180 MiB at 1280 by 720, and from 88 to 121 MiB on the compact profile. Strand geometry is 33 MiB of that on every profile, because it is part of the detailed level, whose buffers are sized when the world loads. The skin target is the rest: 28 MiB at 2560 by 1440, 7 MiB at 1280 by 720 and none on compact.
 
-`tests/character_desktop.py` plays the held views in the desktop player and records what it reports. The player presents with the display and chooses 120 or 60 Hz from the GPU time it measures, and the GPU clocks to the load, so a reading there says which rate a run held and little about cost: 4 to 6.6 ms at 120 Hz and 10 to 12 ms at 60 Hz for the same work. On the same machine at 1920 by 1080 with the resolution held, twelve runs of each view on each build:
+The desktop player held the same views. It presents with the display and chooses 120 or 60 Hz from the GPU time it measures, and the GPU clocks to the load, so a reading there says which rate a run held and little about cost: 4 to 6.6 ms at 120 Hz and 10 to 12 ms at 60 Hz for the same work. On the same machine at 1920 by 1080 with the resolution held, twelve runs of each view on each build:
 
 | View | Before | After |
 | --- | --- | --- |
@@ -504,7 +504,7 @@ Memory for the same four characters goes from 307 to 368 MiB at 2560 by 1440, fr
 
 Twelve runs do not separate nine from six, and the portrait is the view to watch. The player also sizes its frame to the time it measures, and that was held here so the builds drew the same pixels. Memory there goes from 228 to 276 MiB.
 
-Run `tests/character-timing.mjs` on a stage before and after a change to these shaders to see whether the figures still hold.
+Time such a stage again before and after a change to these shaders to see whether the figures still hold.
 
 ## Character exports
 
@@ -535,8 +535,6 @@ A material can carry its own settings, so a character keeps its skin and hair wh
 ```
 
 `shading`, `groom`, `wind`, `wetness`, `loadEarly`, `relief` and `heightMm` take the forms that `settings.materials.<name>` takes. Each is used unless the import names the same key for that material, so `"groom":false` in the import settings leaves a carried groom out and keeps the carried shading. Carried settings come before a `shading` set for the whole model. A file of another version, or one with a key this version does not know, is refused by name, so nothing is read by half. The import report lists `carried` with the `version` and the `materials` that supplied something.
-
-`tests/character_payload.py` writes such a file, with a head, hair cards and both attributes, imports it and checks the report. Use it as the pattern for an exporter:
 
 [Scattering and cavity maps](#skin) and the regions of [wrinkle maps](#wrinkle-maps) have a place in skin's relief map, the wrinkle maps have slots of their own, and a file carries them all as it carries the rest. The cavity map takes the place of a pore map's occlusion; the fine relief of pores still comes from the tiling noise. A mask over skin for a second layer such as makeup has none: the [two-layer blend](#two-layer-blend) puts its mask in the relief map's green, which skin's wrinkle regions now hold, and the program for skin does not draw a second layer. Paint freckles, lips, scars and cosmetics into the base colour and roughness.
 

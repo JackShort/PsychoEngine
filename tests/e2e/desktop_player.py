@@ -46,7 +46,7 @@ SPATIAL_SCRIPT = """return {step(f){
     if(f.tick===2) f.sound("hum", {instance:"h", at:[0,2,0]})
     return {state:{}}
 }}"""
-# Live occlusion, as tests/spatial-live.py checks it in the browser: one clip
+# Live occlusion: one clip
 # inside a shell of six static slabs, one mirrored across the view in the
 # open, one to the listener's right, a game event that play.audio.events maps
 # to a clip in the shell, then a sustained voice in the shell.

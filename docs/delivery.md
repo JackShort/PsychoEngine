@@ -121,7 +121,7 @@ The delivery test launches the actual CLI server, measures overflow at three vie
 
 ## Test a change without editing the working checkout
 
-`tests/variant.py` creates a private project branch at the supplied receipt, applies a Psychoscript patch and exports a new build. It checks that the original revision remains current, tracks matching files and closes its own session. The following example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
+The script for this example has since been removed. It created a private project branch at the supplied receipt, applied a Psychoscript patch, exported a new build and checked that the original revision stayed current. The example makes a very short match where all four rosters are still equal when time expires. Its result describes the fixture only. It never changes the normal time limit.
 
 ```sh
   '[{"op":"game.set","field":"tickLimit","value":90}]'

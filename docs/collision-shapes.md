@@ -68,7 +68,6 @@ The track's tests are in the `world` crate:
 ./scripts/with-env cargo test --locked -p world --features compiler --lib physics::curved
 ./scripts/with-env cargo test --locked -p world --features compiler --lib physics::mesh
 ./scripts/with-env cargo test --locked -p world --features compiler --lib plugins::simulation::scene::shape_tests
-python3 -B tests/unit/extensions_header.py
 ```
 
 Run the full workspace:

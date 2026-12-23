@@ -27,6 +27,8 @@ For a paused project, [gameplay instrumentation](instrumentation.md#inspect-a-pa
 
 ## Cross-target gates G2 and G3
 
+This is the record of a measurement from 16 December 2026. Its reference game, native reference and timed workload left the engine with the old battle mode, so the commands below no longer run.
+
 Run from the engine directory. Use a matching ordinary player, host and verification build. `APP` points to the directory containing the sealed reference game's `world.json` and `orders.psbc`. Set a new `QUALIFICATION_DIR` under `target` to retain earlier results.
 
 ```sh
@@ -39,7 +41,7 @@ cargo run --locked --release -p world --features compiler,verification --example
 
 The browser harness uses the local Chromium and Playwright environment. Set `CLIENT` and `VERIFICATION` to alternate subdirectories of `target` and `ENGINE` to a different matching host if needed. The normal run prepares the blank project afresh. For a deliberate replay of previously prepared inputs, `QUALIFICATION_PREPARED=1` reuses that project's three test files and verifies the recorded hashes. No verification-only API is present in the ordinary player.
 
-* [Native reference](../crates/world/examples/qualify.rs) compares the independent Rust order policy with native Rust-hosted Psychoscript. Both see the same game, inputs and state checks. The fixture runs for 10,000 ticks with point cost 120 and contact stress interval 1,200 to keep all sides active. The player content remains unchanged.
+* The native reference (`qualify.rs`) compares the independent Rust order policy with native Rust-hosted Psychoscript. Both see the same game, inputs and state checks. The fixture runs for 10,000 ticks with point cost 120 and contact stress interval 1,200 to keep all sides active. The player content remains unchanged.
 * Browser test checks each digest, the event log, order receipts, full terminal state and recording using the normal Wasm player. Both harnesses repeat the full route and replay every state from ticks 241, 3,003 and 7,465. Retrying the held input reproduces tick 776. Changing that order leaves all earlier digests intact and changes tick 776.
 * Both runtime targets compile or load fault fixtures with the same policy as the reference through tick 775. The script mutates its detached argument and proposed verdict, then throws or exceeds the actual 100,000-step limit on tick 776. Retrying, seeking and restoring must preserve orders, morale, the input suffix, state and effects. Direct Rust separately checks a rejected policy call.
 * A browser worker publishes only the prefix through tick 775. After receiving the suffix, a test progress message proves it executed tick 776 privately. The harness terminates it and gives another worker the last published save plus 38 inputs. The replacement must reproduce the entire terminal ledger. This deliberately tests interrupted publication and recovery. It does not measure a production watchdog timeout.
@@ -51,7 +53,7 @@ The browser harness uses the local Chromium and Playwright environment. Set `CLI
 
 On 2026-12-16, Chromium 147.0.7727.15 on an Apple M2 Max, arm64 Darwin 27.2, passed the route with seed 41, 200 roster members, 594 events and 42 order receipts. Native Rust, hosted Psychoscript and browser Wasm agreed on all 10,001 baseline states and the 29,295 additional replay states. The final digest was `c029ad40ba0504f944430f475c8a94742a49862fdc18693c97615968b3f991db`. The tested player SHA-256 was `9cebe6f8cbbd97ec147713d7ff6761c13b14700ca31a80b0bb5982ea900a5a55`. The SDK test recovered `5673eb0cc7f9e38ed8111fe9fc5f47f658555628b73b6e9c399b2a8d499c5b75`.
 
-The table gives **p95 milliseconds per complete workload**, with individual calls followed by a single batched call. [The timed workload](../crates/world/src/verification.rs) uses one deterministic order intent per actor and validates every verdict against the independent Rust contract. It measures the policy boundary including marshalling and collection. It excludes world simulation, rendering, actor queries and VM startup.
+The table gives **p95 milliseconds per complete workload**, with individual calls followed by a single batched call. The timed workload used one deterministic order intent per actor and validates every verdict against the independent Rust contract. It measures the policy boundary including marshalling and collection. It excludes world simulation, rendering, actor queries and VM startup.
 
 | Actors | Direct Rust | Hosted Psychoscript | Browser Wasm Psychoscript |
 | ---: | ---: | ---: | ---: |

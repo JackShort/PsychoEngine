@@ -88,8 +88,6 @@ target/release/engine --session "$SESSION" script.run examples/programs/network-
 
 The example assigns movement to a pilot and the other controls to a systems operator. Each client runs the entire game. The two players share the existing ship. It checks a delayed input, correction to the server history and convergence before any intervention. Next it offsets one replica's `flight` presentation pose by 0.125 m at tick 18. The engine compares committed state before repair, locates the differing field and rebuilds that replica. The example verifies replay and event digests after repair. The server and original project never receive the transform change.
 
-Run `node tests/network.mjs --browser --armies` for CLI, Psychoscript, MCP, two browser contexts and four independent army seats. Set `ENGINE_BIN`, `NETWORK_BUILD` and `NETWORK_BATTLE_BUILD` to reuse local binaries and builds. Otherwise the test uses the release CLI and creates builds from the example projects. `NETWORK_REPORT` selects an optional local result file. Use `--render` in place of `--browser` to also draw each peer through the game renderer, check that rendering leaves the world digest unchanged and save the predicted and corrected screenshots alongside `NETWORK_REPORT`. Add `--realtime` to run a local clock, submit browser inputs while it advances, pause in flight and resume. To test four independent browser armies, add `--battle-peers` and select a Four Banners build with multiplayer support. It checks ownership, simultaneous input, reconnection using a fresh baseline and identical replay integrity across all four peers. Browser tests use the same Playwright setup as the game harness.
-
 Add `--traffic` for a longer transport check. Two independent browser clients submit controls during 600 host ticks with seeded latency, jitter and 15% simulated loss in both directions. It checks per-peer event uniqueness, corrections from local checkpoints, acknowledged sequences, clock completion, identical recorded inputs and final convergence. Timings include the browser's sync, optional submission and prediction. They exclude the wait between polls. The actual wall clock determines which tick receives a live action. Repeatability is checked against the resulting recording.
 
 ## Author through the registry
@@ -164,9 +162,9 @@ A proposal can include `condition:{tick:52,observer:"pilot",target:"beacon",mete
 
 ### Replace the host transport
 
-The [public Rust host contract](../crates/engine/src/network/host.rs) exposes `engine::network::{HostTransport, HostRequest, HostReply, run_local_host}`. An adapter declares an opaque `Ticket`, `name()` and local `address()`. Its `receive(wait)` returns an optional ticket and request within the time budget. Its `respond(ticket,reply)` queues the reply without blocking the clock. Keep both queues bounded. The request variants represent an invited JSON message, a request for a cooked file, or invalid framing. A reply has status, media type and immutable bytes. The adapter receives no session object.
+The [public Rust host contract](../plugins/network/src/host.rs) exposes `pe_network::{HostTransport, HostRequest, HostReply, run_local_host}`. An adapter declares an opaque `Ticket`, `name()` and local `address()`. Its `receive(wait)` returns an optional ticket and request within the time budget. Its `respond(ticket,reply)` queues the reply without blocking the clock. Keep both queues bounded. The request variants represent an invited JSON message, a request for a cooked file, or invalid framing. A reply has status, media type and immutable bytes. The adapter receives no session object.
 
-A Rust host calls `run_local_host(db, session, args, adapter, ready)` with the same arguments as `network.listen`. The ready callback receives private listener information once. The runtime retains invitation checks, seat generations, the 32 KiB message bound, game logic, replay, pacing, package checks and expiry. The [HTTP adapter](../crates/engine/src/network/http.rs) and [TCP adapter](../crates/engine/src/network/tcp.rs) both use this contract.
+A Rust host calls `run_local_host(db, session, args, adapter, ready)` with the same arguments as `network.listen`. The ready callback receives private listener information once. The runtime retains invitation checks, seat generations, the 32 KiB message bound, game logic, replay, pacing, package checks and expiry. The [HTTP adapter](../plugins/network/src/http.rs) and [TCP adapter](../plugins/network/src/tcp.rs) both use this contract.
 
 With `transport:"tcp-json"`, each native connection sends one line of UTF-8 JSON, such as `{"invitation":"<private>","message":{"op":"sync","handshake":{...}}}`, followed by a newline. The response contains `status` and `body`, followed by a newline and connection close. TCP mode serves messages only. For a reconnect send `disconnect`, then `rejoin` with the handshake and a new random `attempt` string. If that reply is lost, repeat the exact request with the original attempt ID to recover the rotated invitation.
 
@@ -190,8 +188,6 @@ pe --session "$SESSION" network.listen \
   --package dist/local-flight --ttl-seconds 600 --key flight/listen
 ```
 
-Run `node tests/network-ws.mjs` to exercise direct WebSocket (`transport: "ws"`), server-pushed ticks, key-rotated reconnects, standalone `pe relay`, token enforcement, and cross-origin SecureContext binary media streaming in headless WebGPU Chromium.
-
 ### Room lobby, join codes, spectators and live player roster
 
 Pass `lobby: true` to `network.listen` (on `http`, `ws`, or `relay`) to open a shareable room without pre-minting per-player CLI invitations:
@@ -208,8 +204,6 @@ pe --session "$SESSION" network.listen \
   --relay-token "$RELAY_SECRET" --package dist/local-flight \
   --lobby true --max-spectators 4 --auto-start-ticks 1800 --ttl-seconds 600 --key flight/lobby
 ```
-
-Run `node tests/network-lobby.mjs` to verify join-code auth, live lobby roster pushes, ready-up auto-start, read-only spectator rendering and camera switching, cross-origin relay share links, mid-match spectator-to-player promotion, and clean spectator exit in headless WebGPU Chromium.
 
 ## Browser transport
 
@@ -313,7 +307,7 @@ A separate native transport trial confirmed two inputs through tick 25. Repeated
 
 The game tests also exposed a pre-existing single-player HUD defect. An absolutely positioned text sibling of a top-level screen occupied the viewport. The interface now measures that text at its intrinsic size. The single-player regression loaded a fresh, separate After Hours build `5fa58aa9842fb082eabb` using Web150. It delivered the same synthetic audio event twice through the ordinary mixer. One caption appeared in a 136 × 33 box inside the game's 800 × 454 viewport. Earlier sealed games retain their earlier UI runtime until rebuilt. The opt-in network player renders its own accessible caption region.
 
-Run the following from the engine root. The first check needs Node only. Pass `--source` to additionally compare the network shell with the captured revision. The live test accepts `NETWORK_BUILD`, `NETWORK_SECOND_BUILD`, `NETWORK_BATTLE_BUILD`, `NETWORK_QUEST_BUILD` and `NETWORK_HORROR_BUILD` to pin the five builds in table order. With no overrides, it builds current projects. The test removes only its own temporary packages.
+The scripts of these runs have since been removed.
 
 ### Broader scope and remaining work
 
@@ -325,13 +319,9 @@ Run the following from the engine root. The first check needs Node only. Pass `-
 | Prediction, reconciliation and rollback | Verified locally | Scripted browsers rewind to a local checkpoint and reapply confirmed commands and pending input. Army and walker recovery uses the verified recording. A stalled client retains its last acknowledgment, stops at the configured prediction bound and reports `degraded`. The packaged player displays **Catching up**. The server never rewrites committed history. |
 | Event delivery | Verified locally in five games | The client deduplicates by committed event ID. A resync can recover up to 4,096 missed IDs and reports a gap beyond that limit. The package tests checked Web Audio scheduling, basketball goals, army morale and the absence of repeat events after corrections. |
 | Lag compensation | Verified for historical queries and range checks | The authority reconstructs a tick in its configured window. It accepted a valid historical check and rejected a stale observation, an out-of-range target and an unowned observer. A caller can add a range condition. The game must define its own mandatory resource costs, distance limits and legal actions on the server. |
-| Replaceable transport & room lobby | Verified locally and cross-machine | The host contract runs HTTP, TCP, direct WebSocket (`ws`), and outbound room relay (`relay` + `pe relay`) adapters, plus opt-in join-code lobbies, live WS roster pushes, ready-up auto-start, read-only spectators, and mid-match spectator-to-player promotion. Verified in `tests/network.mjs`, `tests/network-ws.mjs`, `tests/network-lobby.mjs`, and live Mac (Apple M2 Max Metal 3) ↔ Linux (`omarchy` AMD RDNA 3 Vulkan) Tailscale matches with byte-identical digests across authority, players, and spectators. |
+| Replaceable transport & room lobby | Verified locally and cross-machine | The host contract runs HTTP, TCP, direct WebSocket (`ws`), and outbound room relay (`relay` + `pe relay`) adapters, plus opt-in join-code lobbies, live WS roster pushes, ready-up auto-start, read-only spectators, and mid-match spectator-to-player promotion. Verified in browser tests, since removed, and in live Mac (Apple M2 Max Metal 3) ↔ Linux (`omarchy` AMD RDNA 3 Vulkan) Tailscale matches with byte-identical digests across authority, players, and spectators. |
 | Diagnostic scope | Verified locally | `network.inspect`, `network.history`, `network.compare` and `network.recording` expose each world, errors, bytes, corrections and authority history. Fault injection runs in a private native replica. The browser independently checks each digest and stops on an unexpected committed mismatch. It does not upload field-level browser state. Historical comparison retains up to 512 divergences. The general history retains 8,192 rows. |
 | Independent single-player and network exports | Verified locally | Five standalone games omit the network runtime. The optional browser packages reuse their cooked assets, interface and audio. Local multiplayer requires a separate active host. No public service or host credential ships in a game. |
 | Optional services | Verified with [local adapters](network-services.md) | Identity labels, occupied lobby seats, scores, verified content delivery, a persistent queue and divergent saves from two local device IDs are covered. Public identity, cloud infrastructure, distributed trust and external recording delivery remain unavailable. |
 
-Use `node tests/network-record.mjs` to check the recorded results using Node alone. The public integration suite covers the CLI, Psychoscript, MCP and browser peer protocol. Run the CPU subset with no flags. For the full local test, use a compatible game build and browser player.
-
-```sh
-NETWORK_REPORT=target/network-check.json \
-```
+Run `./scripts/with-env cargo test --locked -p pe-network` for the rooms, transports, relay, lobby and standby, and `./scripts/with-env node tests/e2e/network-projected.mjs` for real engine processes with browser peers.

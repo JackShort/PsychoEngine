@@ -287,7 +287,7 @@ With an explicit seed the rotation depends on the seed, shot ID and absolute des
 
 The plan, preflight, schedule, manifest and verification expose `samplingSeed` and `sampling.mode`. In a signed explicit frame, `sample.sampling.views` lists each shot and resolved rotation. The numeric `seed` on a shutter sample is this derived value. Take integrity, replay hashes, build and command receipts stay attached to their respective plans. Two different takes may have identical sampled cameras and pixels while `film.compare.sameTake` and its strict top-level `match` remain false. Use `rows[].channels.png.sameSchedule` and `equalPixels` to inspect the camera and image comparisons separately.
 
-The 189 sampling check used a static striped scene with a future command renamed from `shotA` to `shotB`. With seed zero, all three subframe cameras and all 122,880 decoded RGB values matched across a queued render and a separate preview. Extending the recording by one idle tick also retained the same schedule. Changing only the seed moved image edges by subpixel amounts. The largest RGB8 difference was 124 levels and depth stayed identical. The two takes retained distinct provenance. CLI, MCP and Psychoscript all exercised the lock. Run `python3 -B tests/film-sampling.py --engine target/release/engine` to generate a fresh fixture, or add `--headless` for schedules alone.
+The 189 sampling check used a static striped scene with a future command renamed from `shotA` to `shotB`. With seed zero, all three subframe cameras and all 122,880 decoded RGB values matched across a queued render and a separate preview. Extending the recording by one idle tick also retained the same schedule. Changing only the seed moved image edges by subpixel amounts. The largest RGB8 difference was 124 levels and depth stayed identical. The two takes retained distinct provenance. CLI, MCP and Psychoscript all exercised the lock.
 
 The backward-compatibility check used the 189 host on five plans created by host 187 without `samplingSeed`. All 203 checked files and 18 sampled channel schedules matched their receipts. Recreating a 13-frame plan with the original player and inputs yielded the same plan ID byte for byte.
 
@@ -319,9 +319,9 @@ Use **Framing guides** to see the chosen subject's projected bounds and anchor i
 
 A preview with masks adds a subject selector, a chart of visible area and a jump to the minimum measured fraction. On the source image, teal marks the visible part of the selected silhouette and red marks the hidden part. Clear **Overlay** for the unmodified image. **Mask** opens the original two-channel mask image. During a dissolve the overlay follows the contributing view with the greater weight.
 
-Pass a third argument for an explicit HTML output path. A fourth argument can supply the complete acceptance report from `tests/cinema-arch.mjs`. Its comparison sheets and isolated frames appear beside the contact sheet. The report also links separate local pages for the two-subject rail and deliberate obstruction when it includes those preview plans. Regenerate the page after rendering or adding a viewing copy.
+Pass a third argument for an explicit HTML output path. A fourth argument can supply a complete acceptance report. Its comparison sheets and isolated frames appear beside the contact sheet. The report also links separate local pages for the two-subject rail and deliberate obstruction when it includes those preview plans. Regenerate the page after rendering or adding a viewing copy.
 
-Run `node tests/cinema-review-check.mjs REVIEW.html [SCREENSHOT_PREFIX]` for a browser check of the resulting page. It tests each playable movie with sound muted, frame navigation, exact WAV cue positions, available mask overlays, local links and both desktop and phone layouts. The optional path prefix saves one screenshot per layout.
+Look at the resulting page in a browser: each movie, frame navigation, the WAV cue positions, the mask overlays, the links, and both desktop and phone layouts.
 
 ## Worker operation and tests
 
@@ -333,9 +333,9 @@ Set a local free-space reserve in whole GiB with `ENGINE_CINEMA_RESERVE_GIB`, de
 
 These checks use a private Periastron workspace. Set `CINEMA_BUILD` to reuse a particular local build, `ENGINE_BIN` for a different worker executable, and `CINEMA_REPORT` to retain the result. The CPU check drives the public CLI, `examples/programs/cinema-check.psy` and MCP with `--tools sequence,film`. The browser check also renders a scripted actor override, checks a rational frame clock and all pass formats, verifies local sound and a separate stem, compares a one-frame stereo extract across a gain ramp with the same samples in the full mix, temporarily withholds one test pass, resumes, compares an isolated frame and exercises an unavailable encoder. Its generated private timeline makes the repair test independent of a user's masters. For a short delivery preflight, `--uhd-codec` renders four 3840 × 2160 frames with one sample each, delivers an MP4 at full size and a 1280 × 720 WebM, then checks both decoded copies against the original audio clock.
 
-Run the interruption test with `node tests/cinema-recovery.mjs`. It cancels a private four-frame job during the third pass, checks its first two staged passes through MCP and damages one staged image without changing its size. It checks that resume preserves the intact beauty files and PCM without rewriting them, then identifies a changed renderer before launch. Add `--archive` to also scan selected frames of the saved Four Banners master without writing to the film directory. Set `CINEMA_RECOVERY_REPORT` for a report file.
+An interruption test, since removed, cancelled a private four-frame job during the third pass, checked its first two staged passes through MCP and damaged one staged image without changing its size. Resume kept the intact beauty files and PCM without rewriting them, and a changed renderer was identified before launch.
 
-For the Four Banners acceptance film, run `examples/programs/cinema-arch.psy` with `input.build` in a private workspace. Preserve the returned `source`. Run `cinema-sheet.psy` with `input.source`, then `cinema-review.psy` with the same source, `input.masks: true` and `input.renderRail: true` for the ordered cut samples, separate camera revisions, visibility, collision and fit tests. `tests/cinema-check.mjs` independently reads the paired masks. Return to the original source for `cinema-render.psy`. Without `input.queue: true` that program only creates the full 24-second UHD plan.
+For the Four Banners acceptance film, run `examples/programs/cinema-arch.psy` with `input.build` in a private workspace. Preserve the returned `source`. Run `cinema-sheet.psy` with `input.source`, then `cinema-review.psy` with the same source, `input.masks: true` and `input.renderRail: true` for the ordered cut samples, separate camera revisions, visibility, collision and fit tests. Return to the original source for `cinema-render.psy`. Without `input.queue: true` that program only creates the full 24-second UHD plan.
 
 The fixture runner drives those same programs from a private session. Start with planning or inspection. The last command launches a complete offline job.
 
@@ -369,15 +369,15 @@ All paths below start in the engine directory.
 * The film directory is `examples/four-banners/.engine/films/film_0ebeb2a98d03d379895faaef35c1ac2a489896ddff298f4153c25bb1d34c8669/`. It contains `manifest.json`, `plan.json`, `contact.png`, `delivery.mp4`, `delivery-1280x720.webm`, `mix.wav`, `mix.json`, `states.json`, `frames/`, `png/`, `exr/`, `passes/` and `inspections/`.
 * Keep the associated preview and comparison directories under the project's `.engine/films/` when moving the full archive. The 44.85 GiB master and both movies remain in the local project.
 
-Run `node tests/cinema-record.mjs` to check the recorded results under `tests/records/` using Node alone. Add `--project` to check the original manifest, linked movies, diagnostic images, receipts, mix and all 2,304 frame-file sizes. Add `--recovery` to hash the separate Periastron interruption fixture. The complete media hash check is `film.verify`.
+The recorded results and their checks have since left the repository. The complete media hash check is `film.verify`.
 
 To rebuild the local page after moving the project or clearing the build cache, run the following from the engine directory. This reads the archived project without a simulation worker or an encoder.
 
 ```sh
-node tests/plugins/cinema-review.mjs examples/four-banners "$PLAN" \
+node tests/plugins/cinema-review.mjs examples/four-banners "$PLAN"
 ```
 
-Use the [fixture runner for a new production from source. A new engine, player, camera or build changes the plan fingerprint. Compare the resulting metrics under the declared rendering and timing conditions.
+A new engine, player, camera or build changes the plan fingerprint. Compare the resulting metrics under the declared rendering and timing conditions.
 
 ### Reopen an existing production
 
@@ -385,7 +385,7 @@ Repeat audits used three subsequent CLI builds against the original production. 
 
 The original private job records show interruptions after 91, 111 and 352 complete frames. The last resume retained 351 frames and the existing audio. It generated 225 frames and 673 passes including the single withheld indirect pass. A separate four-frame Periastron test exercised current queue, repair, CLI, MCP, Psychoscript, MP4 and WebM delivery without changing the original UHD frames. Each movie decoded to four frames and 8,008 stereo sample frames.
 
-Run `node tests/cinema-reaudit.mjs` on the original project journal to check the camera artifact references, masks, timings and plan replays. Add `--full` to hash all four sets of media. The test opens an independent session unless the original production owner supplies `CINEMA_ARCHIVE_SESSION` privately. Only that session can inspect the old job records. Set `CINEMA_AUDIT_REPORT` for a separate report file. No invocation of this audit queues a render or changes a frame. A verified archive remains readable when its original worker is unavailable. Repairing missing media still requires the matching renderer and mixer fingerprints.
+The audit script has since been removed. A verified archive remains readable when its original worker is unavailable. Repairing missing media still requires the matching renderer and mixer fingerprints.
 
 ### Pass-level repair on a later worker
 

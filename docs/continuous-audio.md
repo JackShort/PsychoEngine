@@ -102,7 +102,7 @@ The `device` fields count processing quanta, discontinuities, missing frames and
 
 A worklet anchors to its first connected quantum. After a short gap it advances queued controls, oscillators, filters and delays through up to 1,024 missing source frames and discards those unavailable samples. It accounts for the resampler's carried frames exactly once. `device.catchUpSamples` counts the source frames synthesized during recovery. Longer gaps and repeated device frames re-anchor subsequent command offsets in constant time. Sound already queued inside the mixer continues relative to the preserved voice state in that case. `device.reanchors` and `device.lastAnchorShiftSamples` expose that fallback.
 
-The controlled interruption test ran the actual Wasm bank and worklet at 44.1, 48 and 96 kHz with an injected processing clock. After 128 or 384 missing device frames, all output samples matched the corresponding uninterrupted reference. A two-second clock jump and a repeated block separately verified bounded re-anchoring of new starts. Reproduce the test with `node tests/worklet-clock.mjs target/client`. The fixture controls the audio timer and exercises DSP state. It does not induce a hardware underrun.
+The controlled interruption test ran the actual Wasm bank and worklet at 44.1, 48 and 96 kHz with an injected processing clock. After 128 or 384 missing device frames, all output samples matched the corresponding uninterrupted reference. A two-second clock jump and a repeated block separately verified bounded re-anchoring of new starts. The fixture, since removed, controlled the audio timer and exercised DSP state. It did not induce a hardware underrun.
 
 ## Pause and muted sound
 

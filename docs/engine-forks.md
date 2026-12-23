@@ -66,7 +66,3 @@ The test client changed only the bloom filter in the isolated renderer. The upst
 | Estimated GPU memory | 88,477,756 bytes | 88,477,756 bytes |
 
 This short ABBA run checks comparison mechanics. It does not establish a sustained speedup. Both builds used a fixed view of the same recording. The final tick remains on screen for the samples beyond the short route.
-
-```sh
-  --project "$PROJECT" --engine ./engine
-```

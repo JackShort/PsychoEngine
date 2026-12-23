@@ -132,7 +132,7 @@ Alembic (`.abc`) strand grooms are not rendered directly as curves yet, but the 
 - **Ogawa `.abc` containers** are inspected in pure Rust within strict memory/recursion bounds to extract curve count, control point count, guide curve count, representative guide roots, width range (assuming UE5 centimetre units unless metre metadata is present), and UE5 groom attributes (`groom_width`/`widths`, `groom_root_uv`, `groom_guide`, `groom_group_id`, `groom_flow`, `groom_color`).
 - **HDF5 `.abc` containers** and non-Alembic placeholders are identified honestly without claiming curve decoding.
 - **Fallback card linkage**: each `.abc` groom is paired deterministically with matching hair card meshes (`Hair_S_Bob.abc` -> `Hair_S_Bob_CardsMesh`), and hair card pieces are inspected via `art::visual::groom::inspect_cards` for card count, estimated strand curve count, guide roots, width bounds and flow coverage.
-- **Presentation guide-strand simulation**: `crates/engine/src/model/strands.rs` extracts simulatable guide-strand polyline chains (`extract_alembic_guides` / `guides_from_card_metadata`) and 4-guide vertex skinning weights (`bind_card_vertices_to_guides`) for the presentation-only Verlet/XPBD hair solver (`HairStrandGroomSim` and `sim_xpbd.wgsl` in `crates/render/src/gpu_sim.rs`; see [cloth.md](cloth.md#interactive-presentation-gpu-simulation)).
+- **Presentation guide-strand simulation**: `plugins/importers/src/model/strands.rs` extracts simulatable guide-strand polyline chains (`extract_alembic_guides` / `guides_from_card_metadata`) and 4-guide vertex skinning weights (`bind_card_vertices_to_guides`) for the presentation-only Verlet/XPBD hair solver (`HairStrandGroomSim` and `sim_xpbd.wgsl` in `plugins/cloth/src/xpbd/mod.rs`; see [cloth.md](cloth.md#interactive-presentation-gpu-simulation)).
 - Structured readiness (`ready-strands`, `ready-fallback-cards`, `metadata-only`, `cards-only`, `missing-coverage`, `unsupported`) is reported under `report.metahuman.grooms`.
 
 ## Budget
@@ -199,7 +199,7 @@ The engine does not acquire MetaHumans, so there is no acceptance step like [Fab
 
 All automated tests run strictly against **synthetic UE5-layout fixtures** — no real proprietary Epic MetaHuman export exists in this repository:
 
-- `crates/engine/src/model/metahuman/tests.rs` and `fixture.rs` verify:
+- `plugins/importers/src/model/metahuman/tests.rs` and `fixture.rs` verify:
   - separate body + face FBX exports (713 `FACIAL_` joints, 8 face LODs, 4 body LODs, 669 correctives, skeleton merge, rest-pose preservation, face joint folding, pose-clip baking, standard shapes, jaw clip, LOD selection, material overrides, budget reduction, glTF import, and the full `asset.import` -> `models.prepare` -> `models.assemble` -> `models.character` route);
   - combined full-body FBX exports (both single-mesh-per-LOD combined full-body FBX and single-FBX multi-mesh exports, unified skeleton, consistent LOD selection, morph preservation);
   - teeth-on-face section splitting (teeth triangles embedded in head sections, UE5 `MI_Teeth_Baked` misassigned onto mixed head+teeth face sections, and multi-section DNA `head_lod0_mesh` classification);
@@ -208,7 +208,7 @@ All automated tests run strictly against **synthetic UE5-layout fixtures** — n
   - pure-Rust binary `.dna` v2.1 and v2.2 expression AND `AnimatedMaps` wrinkle-driver compilation, `MorphTarget::wrinkle` persistence across binary `Package` round-trips, wrinkle normal map binding, and malformed `.dna`/`anmp` rejection;
   - 8-influence skinning preservation (`SKN8` sidecar validation, weight-loss metrics, and 4-influence fallback accuracy) and Ogawa `.abc` hair groom metadata cooking + fallback card linkage.
 - `crates/art/src/visual/skin.rs` unit tests verify 8-influence packing, duplicate joint merging, top-4 renormalized fallback, joint remapping, CPU LBS evaluation, and `SKN8` binary round-trip/rejection.
-- `crates/art/src/visual/groom.rs` and `crates/engine/src/model/strands.rs` unit tests verify hair-card & grown-ribbon metadata inspection, Ogawa/HDF5/placeholder `.abc` parsing, cyclic-header safety, fallback card linkage, and readiness states.
+- `crates/art/src/visual/groom.rs` and `plugins/importers/src/model/strands.rs` unit tests verify hair-card & grown-ribbon metadata inspection, Ogawa/HDF5/placeholder `.abc` parsing, cyclic-header safety, fallback card linkage, and readiness states.
 
 A real proprietary Epic MetaHuman export is still needed to confirm:
 

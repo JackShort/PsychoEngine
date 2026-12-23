@@ -35,7 +35,7 @@ The encoders are pure Rust in `crates/art/src/material/`, next to the existing B
 
 ### Quality on a GPU
 
-`tests/texture-compression.mjs` encodes images in the shipping Wasm, uploads the blocks, and reads back the GPU's own decode. The GPU decoder is independent of this repository, so a wrong bit layout shows up as a collapsed PSNR. With `--dump=1` the script also saves the source, the blocks and the GPU's decode. The ignored Rust test `hardware_dump_matches_reference_decoders` then checks that the dumped blocks are the ones the native encoder produces, and that the reference decoders kept in the tests agree with the GPU texel for texel. BC7 and ETC2 matched exactly. ASTC matched within 1, because ASTC hardware may round its 16-bit intermediate either way.
+The figures below come from a script, since removed, that encoded images in the shipping Wasm, uploaded the blocks and read back the GPU's own decode. The GPU decoder is independent of this repository, so a wrong bit layout shows up as a collapsed PSNR. The reference decoders kept in the tests were compared with the GPU texel for texel. BC7 and ETC2 matched exactly. ASTC matched within 1, because ASTC hardware may round its 16-bit intermediate either way.
 
 PSNR against the source, decoded by the Apple GPU (Metal 3) in Chromium 147:
 
@@ -47,7 +47,7 @@ PSNR against the source, decoded by the Apple GPU (Metal 3) in Chromium 147:
 | Demo colour tiles, mean of 58 | 45.4 dB | 45.7 dB | 40.3 dB |
 | Demo response tiles, mean of 58 | 36.4 dB | 36.3 dB | 33.6 dB |
 
-`tests/texture-formats.mjs` renders the same demo frame five times: once with the automatic choice and once with each format forced. It compares every image with the RGBA8 image, using `Y/(0.18+Y)` tone mapping:
+The same demo frame was rendered five times: once with the automatic choice and once with each format forced. Every image was compared with the RGBA8 image, using `Y/(0.18+Y)` tone mapping:
 
 | Profile | Format | Material bytes | Mean difference | Texels over 0.1 |
 |---|---|---:|---:|---:|
@@ -74,7 +74,7 @@ These figures include the small `encode_blocks` export that the measurements use
 
 ### Cost: encode time per texture
 
-Encoding happened on the render worker, as a tile was uploaded, when these times were measured. It now happens on the decoding worker, with the same encoders. One texture here is one material tile: its colour map and its response map, each with a full mip chain. The demo has 29 layers. Standard uploads them at 512 and Compact at 256. Times are from one run of `tests/texture-compression.mjs` on a 12-core Apple silicon Mac in Chromium 147. CPU throttling used `Emulation.setCPUThrottlingRate`. Rates of ×4 to ×6 are the usual stand-in for a mid-range phone, and ×20 for a low-end one.
+Encoding happened on the render worker, as a tile was uploaded, when these times were measured. It now happens on the decoding worker, with the same encoders. One texture here is one material tile: its colour map and its response map, each with a full mip chain. The demo has 29 layers. Standard uploads them at 512 and Compact at 256. Times are from one run of that script on a 12-core Apple silicon Mac in Chromium 147. CPU throttling used `Emulation.setCPUThrottlingRate`. Rates of ×4 to ×6 are the usual stand-in for a mid-range phone, and ×20 for a low-end one.
 
 Demo tiles: median and slowest single tile, and the total for all 29 layers.
 
@@ -132,7 +132,7 @@ Each page picks the tier when it starts, and players can change it.
 
 ### Desktop unchanged
 
-`tests/quality-tier.mjs` renders one deterministic shot in two players and compares them. The shot is the demo at 1366 × 632 with a moving camera, temporal jitter, the scene's grade, and a lens that turns on bokeh depth of field and motion blur. The reference player was built from `a8d651e`, before this track. The candidate has the texture formats and the Mobile tier. In both Standard and Compact the two players produced byte-identical results:
+A script that has since been removed rendered one deterministic shot in two players and compared them. The shot is the demo at 1366 × 632 with a moving camera, temporal jitter, the scene's grade, and a lens that turns on bokeh depth of field and motion blur. The reference player was built from `a8d651e`, before this track. The candidate has the texture formats and the Mobile tier. In both Standard and Compact the two players produced byte-identical results:
 
 - the pre-temporal linear image
 - the resolved HDR image
@@ -199,7 +199,7 @@ Two fingers zoom by the ratio of their spread, within the 3 to 24 range the mous
 
 ### How it was checked
 
-`tests/touch-portable.mjs` and `tests/touch-journey.mjs` send three-finger and two-finger gestures through Chromium's touch emulation (`Input.dispatchTouchEvent`). Both rotate the page and remove `navigator.gpu`. The journey test also emulates a 47-pixel notch with `Emulation.setSafeAreaInsetsOverride`. `tests/arcade.mjs` now checks that rotation resizes the game and that the WebGPU and OffscreenCanvas messages appear.
+This was checked with three-finger and two-finger gestures through Chromium's touch emulation (`Input.dispatchTouchEvent`), a rotated page, no `navigator.gpu`, and a 47-pixel notch emulated with `Emulation.setSafeAreaInsetsOverride`. The scripts have since been removed.
 
 No journey or portable game has been exported from this tree, because exporting needs a release engine build. The two touch tests therefore ran on copies of earlier exports, Periastron and Lantern Road, with this tree's page host copied over the exported one. For Periastron that is `platform.html`, `platform.mjs`, `input.mjs` and `support.mjs`. For Lantern Road it is `journey.html`, `journey.mjs`, `journey.css` and `support.mjs`. Their Wasm players and workers are older. Before the copy, the exported host script differed from this track's starting point by 39 changed lines for Periastron and 3 for Lantern Road. An army battle export whose host was identical to the starting point got the same treatment by hand: with this tree's `main.mjs` and `support.mjs` it loaded on a desktop and a phone, rotated, and showed the WebGPU message, with no console errors.
 
@@ -218,9 +218,6 @@ No journey or portable game has been exported from this tree, because exporting 
 ```sh
 cargo test -p art --lib material::
 scripts/with-env scripts/wasm.sh web
-TEXTURE_DUMP=$PWD/target/texture-compression cargo test -p art --lib hardware_dump -- --ignored --nocapture
 cargo test -p render --lib tier::
 scripts/with-env node --test tests/unit/resolution.mjs tests/unit/embed.test.mjs tests/unit/support.test.mjs
 ```
-
-The browser scripts need a built client in `target/client` and a built game in `target/demo`. `--materials` adds a folder of real `N-EDGE.mat` tiles to the synthetic set. For `quality-tier.mjs`, build the reference player from an earlier commit and copy its `player.js` and `player_bg.wasm` into `target/reference`. The two touch tests take an exported game: Periastron for the portable test, because it has Hold buttons for `fire` and `moveY`, and any journey game, such as Lantern Road, for the journey test.

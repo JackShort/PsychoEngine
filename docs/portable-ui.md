@@ -229,7 +229,7 @@ command("cursor", {mode:"default", persist:true})   // forget the preference
 
 The single-player controls sheet cycles through the available modes. Pause, a modal interface, text editing, lost focus and the result screen restore the cursor. Escape or loss of an acquired lock pauses play. Resume from a player gesture to capture it again. A denied or unavailable request falls back to `hidden` for that play interval. Only the browser can grant pointer lock. Touch alone never requests a lock. Instead, a touch drag on the game surface supplies the look levels, measured per finger. A finger that comes down on an interactive node, such as a game's own `Hold` button, operates that node and never turns the view. The multiplayer player keeps this choice local to the seat, releases for its session dialog and never pauses the host. A seat without the look axes of a shared look map defaults to a visible pointer. Seat overrides end on disconnect.
 
-Read `ui.game.cursor` in a view or `input.cursor` in an attached runtime. `mode` is the requested policy. `actual`, `locked`, `supported`, `pending`, `attempts` and `error` describe the platform. A captured mouse supplies relative look displacements on committed steps. Recordings preserve the gameplay inputs and leave platform cursor ownership local. The browser check in tests/cursor.mjs uses a real exported Periastron build (`REPORT=target/<report> node tests/cursor.mjs`).
+Read `ui.game.cursor` in a view or `input.cursor` in an attached runtime. `mode` is the requested policy. `actual`, `locked`, `supported`, `pending`, `attempts` and `error` describe the platform. A captured mouse supplies relative look displacements on committed steps. Recordings preserve the gameplay inputs and leave platform cursor ownership local.
 
 ## Controls for menus, inventories and chat
 
@@ -389,7 +389,7 @@ A span takes part in the cascade by tag, class, id and ancestors, and inherits f
 
 [Camp](../tests/fixtures/toolkit.ui/game.jsx) is one screen that uses all of the above, with [its stylesheet](../tests/fixtures/toolkit.ui/game.css) and [configuration](../tests/fixtures/toolkit.ui/config.json). Tabs switch between a pack, a journal and options. The pack is two `spatial` grids of draggable slots. The journal is a `textarea`. The options are two selects that raise platform settings for text size and theme. Labels use spans and an inline icon, and emptying the pack asks first in a dialog with a backdrop. Its stylesheet restyles for more contrast, reduced motion and narrow screens. Import one image as the `coin` icon, then stage the three files with `ui.set`.
 
-[A Rust test](../crates/interface/src/tests/example.rs) drives that source with pointer, touch, keyboard and controller events. tests/ui_toolkit.py authors it in a blank project, replays the same work through `ui.test`, and with `--client` and `--browser` exports it and runs the browser pass.
+[A Rust test](../crates/interface/src/tests/example.rs) drives that source with pointer, touch, keyboard and controller events.
 
 ## Verification and updates
 

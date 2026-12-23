@@ -240,7 +240,7 @@ The browser pings the datagram path once a second. After 3.5 s without any datag
 - The relay forwards WebSocket frames only. `datagram: true` needs `transport: "ws"`.
 - The datagram port is reached directly. Behind a reverse proxy the address is the host name of `publicUrl` with this machine's UDP port, and that port must be open.
 - A standby opened with `datagram: true` advertises its validated `datagram` endpoint inside `roster.successor` and `{kind: "migrate"}` pushes, and browsers rebind UDP WebTransport datagrams automatically on failover (`peer.traffic.datagramRebinds`).
-- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour, and a [dedicated server](#dedicated-server) at most a day.
+- The certificate is made when the listener starts, lives only in that process and is valid for 14 days. A listener lives at most one hour, and a [dedicated server](#dedicated-server-single-room-and-multi-room-pe-host) at most a day.
 
 ### Compatibility
 

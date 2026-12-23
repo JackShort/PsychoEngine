@@ -74,13 +74,9 @@ The source record includes the seed, bounds, inputs, dependency digests, layer I
 * The plan draws surveyed development and approximate river and lake footprints in XZ. Use an exported frame to review the actual result. Road checks sample a finite set of positions and the gate headroom is measured above the surveyed grade. Confirm gameplay clearance with `navigation.prove` for the relevant character.
 * Each 3D authoring tile supports up to 16 lots, 68 active or retained native outputs and `maxTrees` up to 60, default 48. The host’s call, step and data budgets also apply. Split large or highly detailed plans into separately named sites. For dense woodland, use native batched scatter instances. Create a district before configuring multi-level play.
 
-## Reproduce the acceptance check
+## The acceptance check
 
-The test uses the [recipe](../tests/fixtures/district.json) with an authored channel, height brush, local test surface and two deliberately off-centre models in an isolated blank project. It compares seasons and seeds, stages and commits one reviewed plan, measures mesh seams and real colliders, changes the grade, preserves a hand-moved and a deleted tree, retires a biome and restores it. It tests the exported player with ordinary controls in headless Chromium.
+The script of this check has since been removed. The test uses the [recipe](../tests/fixtures/district.json) with an authored channel, height brush, local test surface and two deliberately off-centre models in an isolated blank project. It compares seasons and seeds, stages and commits one reviewed plan, measures mesh seams and real colliders, changes the grade, preserves a hand-moved and a deleted tree, retires a biome and restores it. It tests the exported player with ordinary controls in headless Chromium.
 
-```sh
-  --engine target/release/engine --client target/client --browser
-```
-
-Omit `--client target/client --browser` for native checks only. The report directory contains `map.svg`, `winter.svg`, `report.json` and the exported player capture `district.png` after browser verification. The reference plan places five homes across six clipped parcels, three roads, one junction, a gated wall, a bridge and 25 trees. A 1.8 m capsule traverses 35 m across five connected supports with no unsupported tick. Separate trips reach the interior of all five houses from outside the gate.
+The reference plan places five homes across six clipped parcels, three roads, one junction, a gated wall, a bridge and 25 trees. A 1.8 m capsule traverses 35 m across five connected supports with no unsupported tick. Separate trips reach the interior of all five houses from outside the gate.
 

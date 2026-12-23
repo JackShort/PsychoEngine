@@ -10,13 +10,11 @@ The cooker groups triangles on shared position and UV edges within each leaf mat
 
 The initial selection has a 52 KiB raw allowance per scenery package, charged in KiB units, with at most 32 KiB per prototype and six candidate evaluations. Dense crowns may use [one additional 20 KiB reserve](#extra-source-leaves-on-dense-crowns), for a 72 KiB raw maximum. Raster work, candidate sizes and projection records have hard limits. The parent remains usable if a limit precludes support. No new data ships for projects without eligible assets.
 
-## Measure the same wait
+## How the wait was measured
 
-Use `tests/foliage.mjs` on a private Four Banners build. The arguments below assume `build` holds its build ID and `root` points to the folder containing the `app-` directory.
+The probes behind the figures below ran on a private Four Banners build and have since been removed. The first one reproduced the [motion sweep](motion-sweep.md#streaming-coverage). Four rotations, another time at wind 1.55 and a still-air control give 15 observations per subject. The test holds simulation at tick zero and reads GPU object and material IDs at 512 × 320. It loads imports first on one fresh player and canopy first on another. Both orders must converge. A pixel qualifies for the main count if its distance from the resident silhouette edge is greater than five pixels in the Chebyshev metric. The report includes two- and nine-pixel checks as well as the full silhouette, exterior pixels and submitted instance triangles.
 
-The first probe reproduces the [motion sweep](motion-sweep.md#streaming-coverage). Four rotations, another time at wind 1.55 and a still-air control give 15 observations per subject. The test holds simulation at tick zero and reads GPU object and material IDs at 512 × 320. It loads imports first on one fresh player and canopy first on another. Both orders must converge. A pixel qualifies for the main count if its distance from the resident silhouette edge is greater than five pixels in the Chebyshev metric. The report includes two- and nine-pixel checks as well as the full silhouette, exterior pixels and submitted instance triangles.
-
-For a paired comparison add `--reference=target/foliage-before` using the same web player, scene, gameplay bytecode and detail pages. The comparison requires identical fully loaded masks and triangle counts. Every view must have no increase at any interior threshold, in uncovered area or in excess pixels. At least one interior count must improve.
+A paired comparison used the same web player, scene, gameplay bytecode and detail pages. It required identical fully loaded masks and triangle counts. Every view must have no increase at any interior threshold, in uncovered area or in excess pixels. At least one interior count must improve.
 
 ## Paired WebGPU measurements
 
@@ -118,19 +116,9 @@ I(n) + t I(−n) = (1 + t) I(n (1 − t) / (1 + t))
 
 The approximation uses a shared weight of 0.56 for direction and a per-channel gain. This also broadens visibility weighting and reduces the position bias. Visibility, clamping and higher-order sky data prevent exact equivalence to two independent lookups. The model assumes a thin sheet and does not trace thickness or internal multiple scattering. Near local lights still use the ordinary reflected lobe.
 
-### Repeat the camera comparison
+### How the cameras were compared
 
-Save the report from `tests/foliage.mjs`. The lighting probe uses its camera positions with every surrounding occluder visible. For a paired run, hold the scenery and camera file fixed, then specify the first result directory with `--baseline` on the second run.
-
-If you have the two clients and scenery under the same test root, use the following from `engine/`.
-
-```sh
-  --cameras=target/foliage-report/standard.json --out=target/leaf-before
-  --cameras=target/foliage-report/standard.json --out=target/leaf-after \
-  --baseline=target/leaf-before
-```
-
-Use `--compact=1` in both runs and separate output paths for Compact. To select different shots pass `--ids=2,16,30`. An array in `--cameras` can also supply explicit `{name, tag, eye, target, fov, seconds, wind}` rows with unique names. `--zoom=0` keeps just those positions. The default adds a second pass 32% closer with the target raised 1.15 m. The probe records RGB means, sample counts and the standard deviation of display luma over visible material pixels. It checks matching lens, digest, IDs, visible material masks, direct triangle counts and resident geometry. The input scene and code must remain unchanged.
+The lighting probe, since removed, used the camera positions of the first probe with every surrounding occluder visible, and a second pass 32% closer with the target raised 1.15 m. It recorded RGB means, sample counts and the standard deviation of display luma over visible material pixels. Lens, digest, IDs, visible material masks, direct triangle counts and resident geometry had to match between the two runs, with the scene and code unchanged.
 
 ### Matched WebGPU measurements
 
@@ -177,8 +165,6 @@ For example, this local material recipe maps uneven columns in a two-row sheet.
   ]
 }
 ```
-
-Run `python3 -B tests/foliage-atlas.py --engine target/release/engine --client target/client` to generate synthetic sheets, import them into a fresh project, build and verify seven web exports, compare all card UVs, and reject three invalid or ambiguous author choices. The test varies settings on identical image bytes and verifies that every other byte of the two geometry pages stays fixed.
 
 ### Atlas study
 
@@ -248,27 +234,7 @@ Interleaved GPU timestamps covered three lenses and 288 measured frames per side
 
 Run `cargo test -j1 -p engine surfaces::leaf_clusters::` to exercise eligibility, digest stability under slot remapping, independent alpha tiers and standalone packaging. The export test supplies synthetic frontend files. It checks source tampering and denied distribution for both the mesh and its surface.
 
-For a browser comparison, cook the same project with the original part marked `leafClusters: false` and with automatic selection. Use both builds under one local test root with the same web player. The following commands assume `before`, `after` and `client` are relative to `root`. Run again with `profile=compact` and `small=1`.
+For a browser comparison, cook the same project with the original part marked `leafClusters: false` and with automatic selection, and show both builds in the same web player. The scripts that compared them have since been removed.
 
-```sh
-profile=standard
-small=0
-d=target/crown-$profile
-for side in before after
-do
-  content=$before
-  if test "$side" = after
-  then
-    content=$after
-  fi
-    --compact="$small" --sectors=17 --out="$d/$side"
-done
-
-  --compact="$small" --out="$d/cameras"
-  --compact="$small" --cameras="$d/cameras/$profile.json" --ids=15,16,17,18 --zoom=.32,0 --out="$d/lit-before"
-  --compact="$small" --cameras="$d/cameras/$profile.json" --ids=15,16,17,18 --zoom=.32,0 \
-  --baseline="$d/lit-before" --out="$d/lit-after"
-```
-
-The coverage comparator requires every recorded row to match, including both page orders and every interior threshold. Use `--sectors=23 --reverse=0 --material=0` on both capture commands for the older one-order stress case. The light comparator checks camera, game digest, object and material mask, geometry counts and image hashes before computing display-referred luma statistics. The optional last argument selects the material ID for a separate mean and standard deviation. The other statistics include the entire frame, including buildings and sky.
+The coverage comparator requires every recorded row to match, including both page orders and every interior threshold. The light comparator checks camera, game digest, object and material mask, geometry counts and image hashes before computing display-referred luma statistics. The other statistics include the entire frame, including buildings and sky.
 

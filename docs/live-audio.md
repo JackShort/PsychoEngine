@@ -177,7 +177,3 @@ A continuous reader looped the [smooth version](../plugins/audio/tests/review/gr
 
 A finite graph used two readers. Replacing one with a mono 44.1 kHz recording brought in 440 Hz while the unmodified 48 kHz reader retained its 660 Hz tone. Replacing both moved the second tone to 880 Hz. A separate sibling cue sharing the original file remained byte-identical during the continuous audition. The test also verifies the packet pin, wrong-owner refusal, cleanup on detach, previewing a graph with a previously unshipped logical file ID and an unchanged static manifest.
 
-```sh
-  --package "$AUDIO_PACKAGE" --out target/audio-graph-check
-```
-

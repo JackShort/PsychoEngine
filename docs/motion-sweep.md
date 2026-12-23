@@ -2,19 +2,9 @@
 
 The G10 fixture tests the real-time renderer against a sealed Four Banners build. It measures residency, submitted palettes, visible pixels, contact motion and temporal reconstruction separately. A model can be present in the renderer and fully hidden by another surface.
 
-## Reproduce
+The scripts of this sweep have since been removed, so the tables below are a record. They copied source records and prepared data into a private project, built it with `build.create` and swept the sealed client and content. Standard and Compact used the same binary.
 
-With a release host, current web client, local WebGPU dependencies and an authorized Four Banners project available, run the following from the engine directory. Choose an unused output folder.
-
-```sh
-python3 tests/plugins/motion_roster.py --both --out target/motion-ledger
-```
-
-The script copies source records and prepared data into a private project, opens a session, runs `build.create`, then runs `tests/motion-sweep.mjs` on that sealed client and content. Standard and Compact use the same binary. It checks the source hashes and uses `view.diagnose` and `view.records` on the same build to inspect a mounted pair. The test does not need the original project's sessions, marketplace downloads or changes to the battle script.
-
-Each profile writes `result.json`, the opening ledger, delayed and refined region masks as counts, occlusion measurements, camera choices and browser captures. The four `standard-0.png` through `standard-3.png` images in each folder are the four armies' cloth standards. `public.json` holds the agent-facing records. `pair.png` compares the presented frame, projected pivots, isolated rider, scene IDs, motion vectors and raster work. The private output also contains local build data. Apply the source asset licences before any redistribution.
-
-### Read a single presentation
+## Read a single presentation
 
 Use a `view.diagnose` evidence ID to page the tables below. A return value of zero visible pixels can be investigated with a matched isolated capture and `table:"occluders"`. The top-level `rosterSummary` reports expected and submitted IDs, duplicates, missing and unexpected entries.
 

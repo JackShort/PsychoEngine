@@ -158,10 +158,11 @@ pub(super) mod tests {
     }
 
     /// Compare the reference decoders with a GPU's own decode, texel for
-    /// texel. `node tests/texture-compression.mjs --dump=1` writes the
-    /// folder. ASTC hardware may round its 16-bit result either way.
+    /// texel. The folder holds KEY-NAME.source, .blocks and .hardware files of
+    /// 256 x 256 images, written by a page that reads its GPU back. ASTC
+    /// hardware may round its 16-bit result either way.
     #[test]
-    #[ignore = "needs TEXTURE_DUMP from tests/texture-compression.mjs --dump=1"]
+    #[ignore = "needs TEXTURE_DUMP, a folder with a GPU's own decode"]
     fn hardware_dump_matches_reference_decoders() {
         let dir = std::path::PathBuf::from(std::env::var("TEXTURE_DUMP").expect("TEXTURE_DUMP"));
         let mut seen = 0;

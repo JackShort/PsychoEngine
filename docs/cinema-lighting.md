@@ -82,11 +82,7 @@ The first render uses the game lights. The second adds a 62 lm warm key and a 16
 
 These values come from full-character ID masks in scene-linear OpenEXRs. `face` identifies the tracking point on the head. The mask isolates the entire character. Direct and indirect rows use their own diffuse passes. The beauty also includes specular, atmosphere and effects. Neither setting overflowed the light grid.
 
-The game and its rendered frames remain in a private project copy. Reproduce with a separate project copy at `OUT/project` and a compatible offline player.
-
-```sh
-  --engine target/release/engine --out OUT --witchlight 864141c44e881b38530e
-```
+The game and its rendered frames remain in a private project copy. The script that rendered them has since been removed.
 
 ## Testing the renderer
 

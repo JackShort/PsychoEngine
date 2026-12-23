@@ -93,7 +93,7 @@ Without `views`, `draw` takes the original single-view path. A frame with views 
 
 ### Cost
 
-Measured by `tests/views.mjs` on `bench-courtyard` and the battle demo at 1280 by 720 on this Mac (Apple GPU, Chromium WebGPU), with bloom, depth of field, motion blur and eye adaptation on. The figures are frame throughput, not paced frame time.
+Measured on `bench-courtyard` and the battle demo at 1280 by 720 on this Mac (Apple GPU, Chromium WebGPU), with bloom, depth of field, motion blur and eye adaptation on. The figures are frame throughput, not paced frame time.
 
 | Scene | Without `views` | One view in `views` | Two half views | Four quarter views |
 |---|---|---|---|---|
@@ -104,7 +104,7 @@ Views share the extraction, shadows and probes, so two half-size views cost abou
 
 Each additional view at a quarter of the display adds about 24 MB of targets and history.
 
-Single-view output is unchanged. `tests/view-baseline.mjs` replays the same ticks, clocks and cameras on the build before this work and on this build, for 21 shots across the battle demo and both bench scenes. Every final canvas, resolved HDR image and opaque HDR image is bit for bit identical.
+Single-view output is unchanged. The same ticks, clocks and cameras were replayed on the build before this work and on this one, for 21 shots across the battle demo and both bench scenes. Every final canvas, resolved HDR image and opaque HDR image was bit for bit identical.
 
 | Scene | Shots | GPU p50, before | GPU p50, after | CPU p50, before | CPU p50, after |
 |---|---|---|---|---|---|
@@ -262,7 +262,7 @@ Run these from the repository root. `./scripts/with-env` finds the local Node, P
 ./scripts/with-env node --test tests/unit/pads.test.mjs tests/unit/xr.test.mjs
 ```
 
-The browser tests need the player built into `target/client` and three web exports under `target/`: the Four Banners battle demo as `demo`, and exports of `tests/fixtures/bench-courtyard.psy` and `tests/fixtures/bench-canopy.psy` as `bench-courtyard` and `bench-canopy`.
+The browser test needs the player built into `target/client` and a web export of `tests/fixtures/bench-courtyard.psy` as `target/bench-courtyard`.
 
 ```bash
 ./scripts/with-env scripts/wasm.sh web
@@ -270,15 +270,13 @@ The browser tests need the player built into `target/client` and three web expor
 
 `tests/e2e/stereo.mjs` draws a headset-like pair of eyes on `bench-courtyard`, compares each eye with the same eye drawn alone, verifies `local-floor` standing alignment vs crouch displacement, checks eye/floorOffset validation, and exercises deterministic 6DoF XR controller/hand input on `Game.controls`.
 
-`tests/view-baseline.mjs` compares single-view images and timing with an earlier build. Build that build's player into `target/client-baseline` first, then save its images and compare.
-
-`tests/couch.mjs` drives two virtual controllers through a sealed export of `tests/fixtures/couch.psy`. Write the export with `scripts/author.py` and pass its folder as `REPORT`.
+`tests/fixtures/couch.psy` is a couch game for two controllers. Export it and play it by hand:
 
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/couch.psy --engine target/release/engine --out target/couch
 ```
 
-`tests/split.mjs` plays the two-player fixture `tests/fixtures/split.psy` with the keyboard and one virtual controller.
+`tests/fixtures/split.psy` is a split-screen game for the keyboard and one controller. Export it to play it in a browser:
 
 ```bash
 ./scripts/with-env python3 -B scripts/author.py tests/fixtures/split.psy --engine target/release/engine --out target/split

@@ -1,4 +1,4 @@
-"""Two local players in the desktop player, as tests/split.mjs checks the page.
+"""Two local players in the desktop player.
 
 Authors tests/fixtures/split.psy with scripts/author.py, exports it with
 export.native and plays it in a window. The keyboard is player one and a

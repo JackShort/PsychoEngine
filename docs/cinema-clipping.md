@@ -71,4 +71,4 @@ Native inspection on host 200 reused the same sealed build and player. With a 0.
 
 Three shots omitted both controls and used the same sealed game as build 198. All three schedules, object ID, motion and depth files were identical. Each decoded channel passed `film.compare`. The PNGs differed by at most one 8-bit code value, and the largest linear beauty difference was 0.000244. The overall comparison reports `sameRenderer:false` and `match:false` because the binaries changed.
 
-Reproduce with tests/film-clipping.py. Give the script a new output directory and a matching host and player. Add `--headless` for the CPU checks only. For a version comparison, run the older pair first with `--baseline-only`, then use the new pair against the same directory. The optional `--legacy-player` points to the previous client directory for the incompatible-player rejection. The test uses `ENGINE_HOME` and `ENGINE_CINEMA_CLIENT` when set. It never opens an existing game project outside the output directory.
+The script that produced these results has since been removed.
