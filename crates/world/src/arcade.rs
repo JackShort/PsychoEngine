@@ -784,15 +784,18 @@ impl Change {
 impl Presentation{
     pub fn sample(&self,old:&Self,t:f32)->Self{
         if t>=1.||self.visible!=old.visible{return self.clone()}
-        let mix=|a,b|Vec3::from_array(a).lerp(Vec3::from_array(b),t).to_array();
+        // Blending two equal values may still change their last bit, a different
+        // one for every t. What rests keeps its exact pose, so its shadow can
+        // be told to be the same.
+        let mix=|a:[f32;3],b:[f32;3]|if a==b{b}else{Vec3::from_array(a).lerp(Vec3::from_array(b),t).to_array()};
         let opt_lerp=|a:Option<f32>,b:Option<f32>|match (a,b){
             (Some(a),Some(b))=>Some(a+(b-a)*t),
             (_,b)=>b,
         };
-        let q=Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t);
+        let rotation=if old.rotation==self.rotation{self.rotation}else{Quat::from_array(old.rotation).slerp(Quat::from_array(self.rotation),t).to_array()};
         let jumped=self.animation.as_ref().and_then(|a|a.locomotion.as_ref()).is_some_and(|g|g.jumped);
         let sec=if !jumped&&self.clip==old.clip&&self.seconds>=old.seconds{old.seconds+(self.seconds-old.seconds)*t}else{self.seconds};
-        Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation:q.to_array(),scale:mix(old.scale,self.scale),
+        Self{light:self.light.as_ref().map(|v|v.interpolate(old.light.as_ref().unwrap_or(v),t)),animation:crate::visual::interpolate(self,old,t),translation:mix(old.translation,self.translation),rotation,scale:mix(old.scale,self.scale),
             seconds:sec,tint:mix(old.tint,self.tint),emission:old.emission+(self.emission-old.emission)*t,
             opacity:old.opacity+(self.opacity-old.opacity)*t,
             roughness:opt_lerp(old.roughness,self.roughness),
@@ -2154,6 +2157,20 @@ mod tests{
     Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
  }
  fn input(tick:u32,id:&str,x:f32)->Command{Command{id:id.into(),tick,action:Action::Input,input:json!({"right":x}),..Default::default()}}
+ #[test]fn what_rests_keeps_its_exact_pose_between_ticks(){
+    // Blending these with themselves changes the last bit for some alphas.
+    let q=Quat::from_euler(glam::EulerRot::YXZ,0.7,0.31,-1.9).to_array();
+    let rest=Presentation{translation:[12.7,-0.3,88.1],rotation:q,scale:[1.1,0.7,1.3],..Default::default()};
+    let moved=Presentation{translation:[13.7,-0.3,88.1],..rest.clone()};
+    for k in 0..200{
+        let t=k as f32/200.;
+        let at=rest.sample(&rest,t);
+        assert_eq!((at.translation,at.rotation,at.scale),(rest.translation,rest.rotation,rest.scale));
+    }
+    let half=moved.sample(&rest,0.5);
+    assert!((half.translation[0]-13.2).abs()<1e-5);
+    assert_eq!(half.rotation,q);
+ }
  #[test]fn scripted_movement_and_replay(){
     let mut r=start(r#"
       function step(f) {
