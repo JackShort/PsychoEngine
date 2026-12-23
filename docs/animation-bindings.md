@@ -23,6 +23,20 @@ const parts = await call("plugin.animation.inspect", {
 return {revision:pin.revision,node:matches[0].poseKey,parts}
 ```
 
+A pin belongs to one exact model file. To change a clip on a model that is already pinned, import it again with `rebind:true`:
+
+```js
+return await call("asset.import", {
+  base:ctx.revision, id:"guide", path:"assets/source/guide.glb", rebind:true,
+  settings:{visual:true}, author:ctx.input.author, license:ctx.input.license,
+  distribute:ctx.input.distribute, requestKey:ctx.task+"/clip"
+})
+```
+
+This stores the new model and its pin in one revision, so hit regions, ragdolls and bone queries never see an unpinned rig. If a hit region names a bone that the new rig does not have, the import fails and names the bone, and the project stays as it was. With `dryRun:true` the same checks run and nothing is stored. `details.binding` has the new `meshId`, `rigId` and node counts. Its `lostNodes` lists the bones and sockets of the old rig that are gone. Scripts look those up by name while the game runs, so check the list for names your scripts use. An installed guest that holds the old `meshId` needs the new one.
+
+Without `rebind`, an import removes the pin. It fails if a hit region needs the pin. Otherwise it succeeds and `details.binding.dropped` is `true`.
+
 Use `cursor` to retrieve further rows before choosing among duplicate names. The cooker provides `poseKey` in its nodes and joints tables. This is a zero-based rig node index. A skin's palette index, a vertex index and a display label have different meanings. Identify sockets by the `socket.` prefix on a fixed child. Use `models.character` for attachment definitions.
 
 The `plugin.animation.inspect` result includes rows for every matching placement. The `binding` summary is present when querying by asset. Filters include `level`, `entity`, `part` and `asset`. The result also tells whether the project currently has an active reader.

@@ -11,6 +11,11 @@ pub fn imported(root: &DiskPath, asset: &Asset) -> Result<Imported> {
     Ok(load(root, asset)?.imported)
 }
 
+/// The same geometry from bytes that are not in the blob store yet.
+pub fn decode(asset: &Asset, bytes: &[u8]) -> Result<Imported> {
+    Ok(super::decode(asset, bytes)?.imported)
+}
+
 const VERSION: u32 = 1;
 const ROW_LIMIT: u32 = 4096;
 const PAGE_BYTES: usize = 512 * 1024;

@@ -4,7 +4,8 @@ The tube stands on its first joint. The second joint, a third of the way
 up, turns the upper part toward +Z over the first half second of the clip
 and holds it there. Weights blend over a band
 around that joint, so the bend is smooth and the dominant joint changes
-along one ring. Written for tests/e2e/clustered_geometry.py.
+along one ring. A negative turn bends it toward -Z, and the second joint
+can have another name. Written for tests/e2e/clustered_geometry.py.
 """
 from math import sin, cos, pi
 import json
@@ -16,7 +17,7 @@ def smooth(t):
     return t*t*(3-2*t)
 
 
-def bend(path, height=3.2, radius=.32, around=64, along=120, lift=1.1):
+def bend(path, height=3.2, radius=.32, around=64, along=120, lift=1.1, turn=1, joint="elbow"):
     data = bytearray()
     views, accessors = [], []
 
@@ -67,12 +68,13 @@ def bend(path, height=3.2, radius=.32, around=64, along=120, lift=1.1):
     # Bent a right angle toward +Z after half a second, then held there
     # for ten minutes.
     times = [0., .5, 600.]
-    turn = [(0., 0., 0., 1.), (sin(pi/4), 0., 0., cos(pi/4)), (sin(pi/4), 0., 0., cos(pi/4))]
+    bent = (sin(turn*pi/4), 0., 0., cos(turn*pi/4))
+    turns = [(0., 0., 0., 1.), bent, bent]
     accessors_time = accessor([(t,) for t in times], "f", 5126, "SCALAR", True)
-    accessors_turn = accessor(turn, "f", 5126, "VEC4")
+    accessors_turn = accessor(turns, "f", 5126, "VEC4")
     model = dict(
         asset=dict(version="2.0"), scene=0, scenes=[dict(nodes=[0, 1])],
-        nodes=[dict(mesh=0, skin=0), dict(name="base", children=[2]), dict(name="elbow", translation=[0, lift, 0])],
+        nodes=[dict(mesh=0, skin=0), dict(name="base", children=[2]), dict(name=joint, translation=[0, lift, 0])],
         meshes=[dict(primitives=[primitive])], skins=[dict(joints=[1, 2], inverseBindMatrices=binds)],
         animations=[dict(name="bend", samplers=[dict(input=accessors_time, output=accessors_turn, interpolation="LINEAR")],
                          channels=[dict(sampler=0, target=dict(node=2, path="rotation"))])],

@@ -71,6 +71,14 @@ pub fn encode(
     }))
 }
 
+/// Names of the rig nodes in a binding. Unnamed nodes are left out.
+#[cfg(any(feature = "compiler", test))]
+pub fn node_names(binding: &Value) -> Result<std::collections::BTreeSet<String>> {
+    let rig: Rig = crate::parse_json_slice(&blob(binding, "rig", MAX_RIG_BYTES, &mut 0)?)
+        .map_err(|e| format!("invalid pose rig: {e}"))?;
+    Ok(rig.nodes.into_iter().map(|n| n.name).filter(|n| !n.is_empty()).collect())
+}
+
 fn blob(v: &Value, name: &str, max: usize, total: &mut usize) -> Result<Vec<u8>> {
     let text = v[name]
         .as_str()

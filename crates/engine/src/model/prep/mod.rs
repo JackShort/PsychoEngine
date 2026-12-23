@@ -29,8 +29,11 @@ fn load(root: &DiskPath, asset: &Asset) -> Result<Package> {
         matches!(asset.format.as_str(), "model" | "glb" | "gltf"),
         "select a model, GLB or glTF asset"
     );
-    let bytes = assets::bytes(root, asset)?;
-    let package = Package::for_asset(asset, &bytes)?;
+    decode(asset, &assets::bytes(root, asset)?)
+}
+
+fn decode(asset: &Asset, bytes: &[u8]) -> Result<Package> {
+    let package = Package::for_asset(asset, bytes)?;
     for p in &package.imported.model.pieces {
         for slot in [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map, p.material.stretched_map, p.material.compressed_map]
             .into_iter()

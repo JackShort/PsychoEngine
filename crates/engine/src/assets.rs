@@ -3,7 +3,7 @@ use crate::{project,model,image::Image,error::{Args,id,page}};
 use anyhow::{Result,ensure,bail,Context};
 use glam::{Vec2,Vec3};
 use art::{Mesh,mat,IMPORTED};
-use world::{Project,Asset,digest};
+use world::{Project,Asset,digest,visual::bones::asset::FIELD as POSE};
 use std::{collections::{BTreeMap,BTreeSet},path::Path,fs};
 use serde_json::{Value,json};
 
@@ -395,10 +395,21 @@ fn finish(root:&Path,p:&mut Project,a:&Value,key:&str,format:String,raw:Vec<u8>,
     let hash=digest(&raw);
     let asset=Asset{source:source_name(&hash,&format),digest:hash.clone(),format,license:a.text("license")?.into(),
         author:a.text("author")?.into(),distribute:a.flag("distribute"),bytes:raw.len(),settings};
-    p.assets.insert(key.into(),asset.clone());
+    let old=p.assets.insert(key.into(),asset.clone()).and_then(|mut v|v.settings.as_object_mut()?.remove(POSE));
+    // The pin stays out of the reply: it carries the whole rig and its keys.
+    let mut out=json!({"id":key,"asset":asset,"sha256":crate::pack::sha(&raw),"report":report,"importer":report["importer"].as_u64().unwrap_or(1)});
+    if a.flag("rebind"){
+        ensure!(matches!(asset.format.as_str(),"model"|"glb"|"gltf"),"rebind pins the rig of a model. Leave it out for a {} asset",asset.format);
+        let mut pin=crate::pose_binding::bind_import(p,key,&raw)?;
+        if let Some(old)=&old{pin["lostNodes"]=json!(crate::pose_binding::lost_nodes(old,&p.assets[key].settings[POSE])?)}
+        out["binding"]=pin;
+    }else if old.is_some(){
+        out["binding"]=json!({"asset":key,"bound":false,"dropped":true,
+            "message":"The previous import was pinned by plugin.animation.bind and this one is not. Import with rebind:true to keep hit regions, ragdolls and bone queries on the rig"});
+    }
     validate(p)?;
     if !a.flag("dryRun"){store(&blob(root,&hash)?,&raw)?}
-    Ok(json!({"id":key,"asset":asset,"sha256":crate::pack::sha(&raw),"report":report,"importer":report["importer"].as_u64().unwrap_or(1)}))
+    Ok(out)
 }
 pub fn inspect(root:&Path,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
     if op=="asset.inspect"{

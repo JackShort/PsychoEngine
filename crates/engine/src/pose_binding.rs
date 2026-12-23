@@ -1,8 +1,9 @@
 //! Pin a model's rig and animation keys for the fixed-step simulation, so
 //! that hit regions, ragdolls and bone reads see the pose the player draws.
 use crate::error::{Args, id, page};
-use crate::model::pipeline::prep::mesh::imported;
+use crate::model::pipeline::prep::mesh::{decode, imported};
 use anyhow::{Context, Result, ensure};
+use art::visual::Imported;
 use serde_json::{Value, json};
 use std::path::Path;
 use world::plugin::entity_key as key;
@@ -40,13 +41,35 @@ pub fn bind(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
         return summarize(name, model);
     }
     let data = imported(root, model)?;
-    let (mesh_id, rig_id) = data.mesh_ids();
     if let Some(expected) = a.opt("meshId") {
         ensure!(
-            expected == mesh_id,
+            expected == data.mesh_ids().0,
             "meshId changed. Inspect models.mesh again"
         );
     }
+    pin(name, model, &data)
+}
+
+/// Pin a model that is being imported, from the bytes in memory: they reach
+/// the blob store after the project validates, and never on a dry run.
+pub fn bind_import(p: &mut Project, name: &str, bytes: &[u8]) -> Result<Value> {
+    let model = p.assets.get_mut(name).context("unknown model asset")?;
+    let data = decode(model, bytes)?;
+    pin(name, model, &data)
+}
+
+/// Rig nodes that `old` pinned and `new` no longer has. Scripts name bones and
+/// sockets at run time, so nothing else notices when one disappears.
+pub fn lost_nodes(old: &Value, new: &Value) -> Result<Vec<String>> {
+    let kept = asset::node_names(new).map_err(anyhow::Error::msg)?;
+    // An old pin that no longer decodes must not block its replacement.
+    let mut lost = asset::node_names(old).unwrap_or_default();
+    lost.retain(|name| !kept.contains(name));
+    Ok(lost.into_iter().collect())
+}
+
+fn pin(name: &str, model: &mut Asset, data: &Imported) -> Result<Value> {
+    let (mesh_id, rig_id) = data.mesh_ids();
     let binding = asset::encode(
         model,
         &mesh_id,

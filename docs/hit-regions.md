@@ -95,6 +95,7 @@ Skeletal bone evaluation requires the actor's model asset to carry a determinist
 
 - **Bound models**: Every `region.bone` is resolved against the bound rig when the stage is built. A missing bone name or missing `Visual.clip` fails loudly at run startup with the actor, model, and bone name.
 - **Unbound actors**: Actors without a pose binding (primitives, unbound models, or body-only props) can still attach multi-part hit regions using `"bone": "root"`, which places each region relative to the actor's world transform. Naming any non-`"root"` bone on an unbound actor fails with an actionable error prompting you to run `plugin.animation.bind`.
+- **Changed models**: Import a changed clip or rig with `rebind: true` on `asset.import`. The new model and its pin arrive in one revision, so the regions can stay. See [Bind the model](animation-bindings.md#bind-the-model).
 
 ## Opt-in queries (`filter.hitRegions`) and `replaceBody`
 

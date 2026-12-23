@@ -15,7 +15,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 1. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
 2. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
 3. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
-4. Characters: ER-92, then the smaller ones.
+4. The [smaller character items](#smaller-character-items).
 5. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
@@ -171,15 +171,6 @@ What a solution needs, read from the code and not tried:
 
 ## Characters, navigation and physics
 
-### ER-92 · Reimport a character that has hit regions
-
-*Owner: Claude. Finished, being tested before the push.* *Medium, optional.* Importing a changed clip for a character whose actor has `hitRegions` fails with "needs a pose binding". The workaround is to detach the regions, bind and restore them.
-
-- **Cause.** `finish()` in `crates/engine/src/assets.rs` replaces the asset's settings, including the rig pin, and then validates. `plugin.animation.bind` never gets its turn.
-- **Plan.** An explicit `rebind: true` for `asset.import` that makes the new pin before `validate(p)`. `Db::edit` already works on a copy and publishes one revision, so a failure or a dry run leaves the old one alone.
-- **Trap.** `bind()` reads the model from the blob store, but `finish()` writes it there only after validation, and never on a dry run. `bind()` must take the bytes from memory.
-- **Check.** The changed clip moves both the drawn head and its hit volume, through a level change, replay, export and undo. A removed or renamed bone is refused by name. A native preview shows the new clip, since `preview/stage.rs` keeps results by hash.
-- **Look into.** An import may silently drop a pin that nothing needs at the moment. It isn't known whether anything checks sockets by name.
 
 ### Smaller character items
 
