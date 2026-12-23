@@ -175,7 +175,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller character items
 
-- *Owner: Claude (Mac), in progress.* **A follower stops at a step behind a lower ceiling**, such as a door lintel with a step up right behind it. The bake checks a slanted way between two cells (`connect` in `navigation/walk/graph.rs`), but the controller has to rise in front of the step (`stair` in `physics/controller.rs`). [Navigation](navigation.md) describes the limit. Let the bake check the same way the controller takes. *Small.*
+- **Low ceilings that a route still misses.** A step that only fits in one direction is left out where two tiles of a streamed world meet, because joining tiles opens a border both ways (`crates/world/src/navigation/walk/tiles.rs`). A moving low ceiling over a step can still stop a follower, because `live.rs` there checks moving bodies along a slanted line. Read in the code. *Small, low priority.*
 - **Trapped followers wake each other.** In `travel()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too. In one tick each trapped follower plans twice. When a search takes several ticks (`expansionsPerTick` 64), each plans 180 times in 900 ticks. Two better rules were measured and left out, because dense flocks at a door got stuck more often. *Small, low priority, because `navigate.budget` limits the cost.*
   - **Keep a follower that the world stopped as an obstacle until it has a new route.** Trapped followers plan twice at any budget. With 24 followers going one way through a door that shuts and opens again, 174 of 192 arrive (today 190) after 1174 ticks on average (today 928).
   - **Search again only when something that the failed search met has gone or moved.** Another follower that stops can only close a way. Trapped followers plan once. At the door, 12 or 24 followers going one way search 10,500 to 19,900 cells each today and 1,500 to 1,800 with this rule, and arrive about as often and as fast. With 24 going both ways, 16 of 64 layouts end in a jam (today 9), 1,345 of 1,536 followers arrive (today 1,448), and the mean arrival is tick 1,118 (today 900). For these 64 layouts "today" is the new code with its rule switched off. It isn't quite the old code: over 8 layouts their arrivals differed by 25 of 192, so the scene is noisy.
@@ -194,6 +194,9 @@ What a solution needs, read from the code and not tried:
 - **Fluids.** `terrain_height` in `plugins/fluids/src/solve.rs`, and the bed in `sim.rs` and `detail.rs` there.
 - **Crowds.** `is_safe` in `plugins/crowds/src/steer.rs` asks for walkable ground at that height, which can stop a walker in a room below.
 - **The wave ocean.** `plugins/ocean/src/shelf.rs` and the bed in `render.rs` treat a hole as land. Drawing and simulation agree, so change both together. Lakes, rivers and the plain sea are right.
+- **Rooms wider than their hole.** Film cameras (`plugins/cinema/src/clearance.rs`) and boats (`crates/world/src/physics/fluid.rs`) ask only whether they are below the hole itself. Beside it, but still in the room, a camera is lifted out and a boat finds no water. Bodies handle this in `under` in `crates/world/src/physics/surface.rs`.
+- **Sound.** `crates/world/src/audio/acoustics/probe.rs` lifts a sound or listener just below the rim of a hole up to the missing ground.
+- **Scattered objects.** Scattering and generated content place things at the height of the missing ground.
 
 ## Sound
 
