@@ -145,6 +145,12 @@ mod pool {
     /// is how many pool workers may still join the job, `running` how many
     /// have joined and not finished. Both change in one atomic step, so no
     /// worker can join a job whose caller has stopped waiting for it.
+    ///
+    /// A worker that wakes late never sees the data of a finished job. It reads
+    /// the job only after it has joined, and it joins by exchanging the word it
+    /// read. `close` clears `open`, and the next job brings a new generation, so
+    /// that exchange fails and the worker looks at the present word instead. A
+    /// worker that did join counts as running, and the caller waits for it.
     const FIELD: u64 = 31;
     const RUNNING: u64 = 1 << 5;
     const GENERATION: u32 = 10;
@@ -171,6 +177,8 @@ mod pool {
         caller_parked: AtomicBool,
         done_lock: Mutex<()>,
         done: Condvar,
+        #[cfg(test)]
+        hold: tests::Hold,
     }
 
     impl Shared {
@@ -218,6 +226,8 @@ mod pool {
                 if id > open || word >> GENERATION == *seen {
                     return None;
                 }
+                #[cfg(test)]
+                self.hold.here(tests::BEFORE_JOINING);
                 match self.state.compare_exchange_weak(
                     word,
                     word + RUNNING,
@@ -253,6 +263,8 @@ mod pool {
                     caller_parked: AtomicBool::new(false),
                     done_lock: Mutex::new(()),
                     done: Condvar::new(),
+                    #[cfg(test)]
+                    hold: tests::Hold::default(),
                 }),
             }
         }
@@ -362,6 +374,8 @@ mod pool {
                 }
             };
             shared.wake_below(id, open);
+            #[cfg(test)]
+            shared.hold.here(tests::BEFORE_RUNNING);
 
             // SAFETY: This worker is counted as running, so the caller cannot
             // leave `close` or drop the job until the `fetch_sub` below.
@@ -386,6 +400,179 @@ mod pool {
     pub(super) fn global() -> &'static Pool {
         static POOL: OnceLock<Pool> = OnceLock::new();
         POOL.get_or_init(Pool::new)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        /// The caller wakes the first two workers itself, so each can be held.
+        const WORKERS: usize = 2;
+        pub(super) const BEFORE_JOINING: usize = 1;
+        pub(super) const BEFORE_RUNNING: usize = 2;
+
+        /// Holds the workers of one pool at a chosen place until the test lets
+        /// them go.
+        #[derive(Default)]
+        pub(super) struct Hold {
+            place: AtomicUsize,
+            held: AtomicUsize,
+        }
+        impl Hold {
+            pub(super) fn here(&self, place: usize) {
+                if self.place.load(Ordering::SeqCst) == place {
+                    self.held.fetch_add(1, Ordering::SeqCst);
+                    until(|| self.place.load(Ordering::SeqCst) != place);
+                    self.held.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            fn set(&self, place: usize) {
+                self.place.store(place, Ordering::SeqCst);
+            }
+            fn release(&self) {
+                self.set(0);
+                until(|| self.held.load(Ordering::SeqCst) == 0);
+            }
+            fn caught(&self) {
+                until(|| self.held.load(Ordering::SeqCst) == WORKERS);
+            }
+        }
+        fn until(done: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(60), "waited too long");
+                std::thread::yield_now();
+            }
+        }
+        /// Wait until every worker has given up on the present job and sleeps.
+        fn asleep(pool: &Pool) {
+            until(|| (1..=WORKERS).all(|id| pool.shared.parked[id].load(Ordering::SeqCst)));
+        }
+
+        /// Both workers read that a job is open, and are held before they can
+        /// join it. The pass ends without them.
+        #[test]
+        fn a_late_worker_never_runs_a_finished_pass() {
+            let pool = Pool::new();
+            let hold = &pool.shared.hold;
+            for round in 0..50 {
+                let ran = AtomicUsize::new(0);
+                hold.set(BEFORE_JOINING);
+                {
+                    let data = vec![round; 1000];
+                    pool.run_scoped(WORKERS + 1, &|_| {
+                        assert!(data.iter().all(|&x| x == round));
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        hold.caught();
+                    });
+                }
+                // The data of the pass is gone, and both workers still believe
+                // that its job is open.
+                assert_eq!(ran.load(Ordering::SeqCst), 1, "the caller ran it alone");
+                hold.release();
+                asleep(&pool);
+                assert_eq!(ran.load(Ordering::SeqCst), 1, "a late worker ran it");
+                assert_eq!(pool.shared.state.load(Ordering::SeqCst) & (FIELD | FIELD * RUNNING), 0);
+            }
+        }
+
+        /// The same workers wake up while the next pass runs. They must take
+        /// part in that one, and only once.
+        #[test]
+        fn a_late_worker_joins_the_pass_that_runs_now() {
+            let pool = Pool::new();
+            let hold = &pool.shared.hold;
+            for _ in 0..50 {
+                let ran: [AtomicUsize; 2] = Default::default();
+                hold.set(BEFORE_JOINING);
+                pool.run_scoped(WORKERS + 1, &|_| {
+                    ran[0].fetch_add(1, Ordering::SeqCst);
+                    hold.caught();
+                });
+                pool.run_scoped(WORKERS + 1, &|id| {
+                    ran[1].fetch_add(1, Ordering::SeqCst);
+                    if id == 0 {
+                        hold.release();
+                        until(|| ran[1].load(Ordering::SeqCst) == 1 + WORKERS);
+                    }
+                });
+                asleep(&pool);
+                assert_eq!(ran.map(AtomicUsize::into_inner), [1, 1 + WORKERS]);
+            }
+        }
+
+        /// A worker that has joined but not begun holds the caller back.
+        #[test]
+        fn the_caller_waits_for_a_worker_that_joined_but_is_slow() {
+            let pool = Pool::new();
+            let hold = &pool.shared.hold;
+            hold.set(BEFORE_RUNNING);
+            let (ran, returned) = (AtomicUsize::new(0), AtomicBool::new(false));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    pool.run_scoped(WORKERS + 1, &|id| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        if id == 0 {
+                            hold.caught();
+                        }
+                    });
+                    returned.store(true, Ordering::SeqCst);
+                });
+                hold.caught();
+                until(|| pool.shared.caller_parked.load(Ordering::SeqCst));
+                std::thread::sleep(Duration::from_millis(20));
+                assert!(!returned.load(Ordering::SeqCst), "the caller left a running worker");
+                assert_eq!(ran.load(Ordering::SeqCst), 1);
+                hold.release();
+            });
+            assert_eq!(ran.load(Ordering::SeqCst), 1 + WORKERS);
+        }
+
+        fn message(result: std::thread::Result<()>) -> String {
+            *result.expect_err("the pass must panic").downcast::<String>().unwrap()
+        }
+
+        /// A panic of a worker reaches the caller after all others have
+        /// finished, and one of the caller does not wait for late workers. The
+        /// pool works on after both.
+        #[test]
+        fn a_panic_in_a_worker_or_beside_a_late_one_leaves_the_pool_sound() {
+            let pool = Pool::new();
+            let hold = &pool.shared.hold;
+            for round in 0..20 {
+                let (began, ended) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let caught = catch_unwind(AssertUnwindSafe(|| {
+                    pool.run_scoped(WORKERS + 1, &|id| {
+                        began.fetch_add(1, Ordering::SeqCst);
+                        until(|| began.load(Ordering::SeqCst) == 1 + WORKERS);
+                        if id == 2 {
+                            resume_unwind(Box::new(format!("worker {round}")));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        ended.fetch_add(1, Ordering::SeqCst);
+                    });
+                }));
+                assert_eq!(ended.load(Ordering::SeqCst), WORKERS, "the panic overtook a worker");
+                assert_eq!(message(caught), format!("worker {round}"));
+
+                asleep(&pool);
+                let ran = AtomicUsize::new(0);
+                hold.set(BEFORE_JOINING);
+                let caught = catch_unwind(AssertUnwindSafe(|| {
+                    pool.run_scoped(WORKERS + 1, &|_| {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        hold.caught();
+                        resume_unwind(Box::new(format!("caller {round}")));
+                    });
+                }));
+                assert_eq!(message(caught), format!("caller {round}"));
+                hold.release();
+                asleep(&pool);
+                assert_eq!(ran.load(Ordering::SeqCst), 1, "a late worker ran a failed pass");
+            }
+        }
     }
 }
 
