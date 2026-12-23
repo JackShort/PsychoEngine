@@ -728,6 +728,10 @@ impl Probe {
             (false, Some(voice)) => voice,
             (false, None) => return false,
         };
+        if self.sources.len() >= 256 {
+            // After a load, a whole run's sounds come before the next `drain`.
+            self.sources.retain(|s| s.end > sample)
+        }
         self.follow(bank, name, voice.unwrap_or(name), e, sample)
     }
     /// A followed voice is at `at`, or where it had got to, from `sample` on.

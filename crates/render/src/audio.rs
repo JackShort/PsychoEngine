@@ -134,6 +134,13 @@ impl SoundProbe {
         let (probe, rooms) = (audio::Probe::live(&bank), audio::RoomTracker::new(bank.zones()));
         Ok((probe.is_some() || rooms.is_some()).then_some(Self { bank, probe, rooms, tick: 0 }))
     }
+    /// The game went to another time by a load, a seek or a new run. The next
+    /// `measure` then brings every sound of this run so far, so nothing that
+    /// was followed before goes on.
+    pub fn jump(&mut self) {
+        self.probe = audio::Probe::live(&self.bank);
+        self.rooms = audio::RoomTracker::new(self.bank.zones());
+    }
     /// `sounds` is a JSON array of `{tick, voice?, packet}`: the sound packets
     /// since the last call, with the name the host gave each one-shot voice.
     /// Returns `[{voice, obstruction:[transmission, lowpass, portal
@@ -149,7 +156,7 @@ impl SoundProbe {
         let state = &game.run.state;
         let tick = clock.unwrap_or(state.tick);
         if tick < self.tick {
-            // A restart, restore or seek. Voices from the old timeline are gone.
+            // A clock that ran back. Voices from the old timeline are gone.
             self.probe = audio::Probe::live(&self.bank)
         }
         self.tick = tick;
@@ -185,5 +192,43 @@ impl SoundProbe {
             serde_json::json!({"voice":r.voice,"obstruction":[r.transmission,r.lowpass,r.portal_transmission,r.portal_lowpass]})
         }));
         Ok(serde_json::Value::Array(out).to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_jump_to_a_later_tick_forgets_the_sounds_of_the_run_it_left() {
+        let source = "return {step(f){return {state:{}}}}";
+        let project = json!({
+            "game":{"schema":1,"id":"hall","name":"Hall","scene":"hall","seed":1,"tickLimit":4000,"rules":"main",
+                "terrain":{"form":"flat","water":"dry"},"environment":{},"play":{"state":{},"physics":{}}},
+            "scene":{"schema":1,"scene":"hall","entities":[
+                {"id":"camera","name":"Eye","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,1,0],"fov":50}}}]},
+            "scripts":{"main":source}
+        });
+        let mut game = crate::Game::new(&project.to_string(), &world::cook_rules(source).unwrap()).unwrap();
+        let tone = json!([{"id":"n","type":"oscillator","hz":330}]);
+        let config = json!({"graphs":{"hum":{"continuous":true,"nodes":tone},"tick":{"duration":0.1,"nodes":tone}},
+            "graphMix":{"spatial":{"occlusion":{"default":{"transmission":0.2,"lowpass":800}}}}});
+        let mut probe = SoundProbe::open(&config.to_string()).unwrap().unwrap();
+        let hum = |tick: u32, name: &str| json!({"tick":tick,"packet":{"cue":"hum","instance":name,"at":[3,1,0]}});
+        let mut heard = |probe: &mut SoundProbe, ticks: u32, sounds: Value| {
+            game.advance(ticks).unwrap();
+            let rows = probe.measure(&game, 0., 1., 0., &sounds.to_string(), None).unwrap();
+            let rows: Vec<Value> = serde_json::from_str(&rows).unwrap();
+            rows.iter().map(|r| r["voice"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(heard(&mut probe, 4, json!([hum(3, "left")])), ["left"]);
+        // The save holds far more short sounds than are followed at once.
+        let mut past: Vec<Value> = (0..900)
+            .map(|i| json!({"tick":10 + i,"voice":format!("v{i}"),"packet":{"cue":"tick","at":[3,1,0]}}))
+            .collect();
+        past.push(hum(990, "loaded"));
+        probe.jump();
+        assert_eq!(heard(&mut probe, 1000, Value::Array(past)), ["loaded"]);
     }
 }

@@ -167,6 +167,12 @@ export class Occlusion{
       this.free()
     }
   }
+  // The game went to another time, and the next batch holds every event of
+  // this run so far. See `Mixer.jump`.
+  jump(){
+    this.lastCue.clear()
+    this.probe?.jump()
+  }
   free(){
     this.probe?.free()
     this.probe=null

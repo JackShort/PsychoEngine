@@ -28,6 +28,14 @@ impl Occlusion {
         let mapped = serde_json::from_str::<Value>(config).ok().and_then(|c| c["events"].as_object().cloned()).unwrap_or_default();
         Some(Self { probe: Some(probe), voices: 0, mapped, last_cue: HashMap::new(), error: None })
     }
+    /// The game went to another time, and the next batch holds every event of
+    /// this run so far. See `Mixer::jump`.
+    pub fn jump(&mut self) {
+        self.last_cue.clear();
+        if let Some(probe) = &mut self.probe {
+            probe.jump()
+        }
+    }
     /// Name each positional sound in this batch of game events (`voice`,
     /// which the mixer passes on to the stream), so a sound that restarts is
     /// told apart from its own release. Then measure the voices still playing from the listener's eye. Returns the rows for
