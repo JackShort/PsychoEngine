@@ -1194,6 +1194,16 @@ fn kinematic_controller_and_passive_observer() {
     // Passive observer sees kin1 as nearest neighbour!
     assert_eq!(state.members[2].social_out[0] as u32, 1);
     assert_eq!(state.members[2].social_out[1] as u32, 1);
+
+    // Members start on their ground, so an observer on a hill has not moved in the first tick.
+    p.game.terrain.as_mut().unwrap().elevation = 5.0;
+    let mut high = init_state(&p, 73);
+    assert_eq!([high.members[1].pos[1], high.members[2].pos[1]], [5.9; 2]);
+    let (stage, mut physics) = (Stage::from_project(&p), Physics::new(PhysicsConfig::default()).unwrap());
+    let mut poses = build_poses(&p);
+    poses.get_mut("obs1").unwrap().translation[1] = 5.9;
+    step_full(&mut high, 1, &stage, &mut physics, &mut poses, &other, &reg);
+    assert_eq!(high.members[2].velocity, [0.0; 3]);
 }
 
 // ============================================================================

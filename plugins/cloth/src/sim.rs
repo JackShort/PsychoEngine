@@ -62,7 +62,7 @@ impl ClothState {
         let mut sheets = BTreeMap::new();
 
         for entity in &project.scene.entities {
-            let pos = project.position(entity);
+            let pos = project.position_on_ground(entity);
             let rot = entity.components.transform.rotation;
             entity_poses.insert(
                 entity.id.clone(),

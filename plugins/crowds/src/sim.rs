@@ -328,7 +328,7 @@ impl CrowdsState {
                 if members[id].actor_key != 0 {
                     return Err(format!("duplicate crowds.Member id {id}"));
                 }
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rot = entity.components.transform.rotation;
                 let actor_key = fnv1a_key(&entity.id);
 

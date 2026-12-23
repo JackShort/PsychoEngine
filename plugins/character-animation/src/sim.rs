@@ -151,7 +151,7 @@ impl AnimationState {
     fn seed_bind_poses(&mut self, project: &Project) {
         let mut authored_poses: BTreeMap<&str, ActorPose> = BTreeMap::new();
         for entity in &project.scene.entities {
-            let pos = project.position(entity);
+            let pos = project.position_on_ground(entity);
             let rot = entity.components.transform.rotation;
             let scl = entity.components.transform.scale;
             authored_poses.insert(&entity.id, ActorPose::from_arrays(pos, rot, scl));

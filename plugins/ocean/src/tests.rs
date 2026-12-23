@@ -714,6 +714,10 @@ fn deterministic_snapshot_restore_and_negative_zero_canonicalization() {
     assert_eq!(state_b.impulses.len(), 1);
     assert_eq!(state_b.impulses[0].point[0].to_bits(), 0.0f32.to_bits());
     assert_eq!(state_b.rocks.len(), 1);
+    // A rock's height counts from the ground below it, before the first tick as well.
+    proj.game.terrain = Some(Terrain { form: Landform::Flat, elevation: 3.0, ..void_terrain() });
+    let high = OceanState::from_project(&proj, state_b.config.clone(), 42, None).unwrap();
+    assert_eq!(high.sea_packet[30], [-8.0, 2.0, 2.0, 4.5]);
 
     // Derived wave evaluation must match bit-for-bit after restore.
     let s_a = state_a.sample(Vec3::new(3.0, 0.0, -4.0), 17.0 / 60.0).unwrap();

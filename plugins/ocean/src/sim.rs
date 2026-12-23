@@ -191,7 +191,7 @@ impl OceanState {
                     entity.id.clone(),
                     RockEntry {
                         config: comp,
-                        position: project.position(entity),
+                        position: project.position_on_ground(entity),
                     },
                 );
             }

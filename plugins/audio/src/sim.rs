@@ -158,7 +158,7 @@ impl AudioState {
 
         // Scan entities for native PluginData["audio.*"] (with legacy Extensions["audio"] fallback).
         for entity in &project.scene.entities {
-            let pos = project.position(entity);
+            let pos = project.position_on_ground(entity);
             if let Some(raw) = read_entity_component_raw(entity, "Zone") {
                 if zones.len() >= MAX_ZONES {
                     return Err(format!("audio supports at most {MAX_ZONES} Zone volumes"));
@@ -264,7 +264,7 @@ impl AudioState {
                 let comp: EmitterComponent = world::parse_json_value(raw)
                     .map_err(|e| format!("entity {} audio.Emitter: {e}", entity.id))?;
                 comp.validate()?;
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let room = comp
                     .room
                     .clone()

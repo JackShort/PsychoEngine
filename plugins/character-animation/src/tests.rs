@@ -537,6 +537,12 @@ fn rig_posture_ik_foot_planting_digits_and_pose_provider() {
     assert!((hip_m0.w_axis.x - 2.0).abs() < 1e-4);
     assert!((hip_m0.w_axis.y - 0.90).abs() < 1e-4);
     assert!((hip_m0.w_axis.z - 3.0).abs() < 1e-4);
+    // An actor's height counts from the ground below it.
+    let mut high = proj.clone();
+    high.game.terrain.as_mut().unwrap().elevation = 4.0;
+    let high = SimHarness::new(&high);
+    let hip = high.anim().joint_world_matrix("hero", 0).unwrap();
+    assert!((hip.w_axis.y - 4.90).abs() < 1e-4);
 
     // Issue palm reach (slot 1) + finger grip
     let reach = h.command(

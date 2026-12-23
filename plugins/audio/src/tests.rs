@@ -256,6 +256,21 @@ fn entity_components_plugin_data_and_legacy_extensions_fallback() {
     assert!(state.barriers.contains_key("wall_ent"));
     assert_eq!(state.listener.entity.as_deref(), Some("player_ear"));
     assert_eq!(state.ir_presets, vec!["hall"]);
+
+    // An emitter's room is the one around it where it stands, on high ground too.
+    proj.game.terrain = Some(Terrain {
+        form: Landform::Flat,
+        elevation: 20.0,
+        ..Default::default()
+    });
+    let rooms = json!({"acoustics": {"rooms": {
+        "cellar": {"size": 0.5, "center": [0.0, 0.0, 0.0], "halfExtents": [10.0, 5.0, 10.0]},
+        "tower": {"size": 0.5, "center": [0.0, 20.0, 0.0], "halfExtents": [10.0, 5.0, 10.0]}
+    }}});
+    proj.scene.entities.retain(|e| e.id != "hall_zone");
+    let state = AudioState::from_project(&proj, serde_json::from_value(rooms).unwrap(), 42).unwrap();
+    assert_eq!(state.emitters["bell_ent"].room, "tower");
+    assert_eq!((state.listener.room.as_str(), state.listener.at[1]), ("tower", 21.7));
 }
 
 // ============================================================================

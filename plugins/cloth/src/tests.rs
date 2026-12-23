@@ -1013,6 +1013,12 @@ fn ground_with_holes_carries_cloth_from_above_and_covers_it_from_below() {
         env.project(&mut q, 0, &fabric);
         assert_eq!(q.y, rest, "{x} {from} {to}");
     }
+    // Cloth can hang on an entity that never moves. Its height counts from the ground too.
+    let mut proj = blank_project();
+    proj.game.terrain = Some(land);
+    proj.scene.entities.push(make_entity("post", [9.0, 2.0, 0.0], None));
+    let state = ClothState::from_project(&proj, ClothConfig::default(), 1).unwrap();
+    assert_eq!(state.entity_poses["post"].translation, Vec3::new(9.0, 5.0, 0.0));
     // Without holes everything under the ground has sunk into it.
     let deep = Vec3::new(9.0, -9.0, 0.0);
     let ground = GroundSample::sample(&of(json!([])), deep, deep);
