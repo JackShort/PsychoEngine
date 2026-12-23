@@ -12,6 +12,8 @@ mod host {
     const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
     const MB_ICONERROR: u32 = 0x10;
     const MB_SETFOREGROUND: u32 = 0x1_0000;
+    /// Above a fullscreen game that no longer answers.
+    const MB_TOPMOST: u32 = 0x4_0000;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn AttachConsole(process: u32) -> i32;
@@ -58,12 +60,6 @@ mod host {
             AttachConsole(ATTACH_PARENT_PROCESS);
             given.iter().filter(|(_, handle)| !handle.is_null()).for_each(|&(which, handle)| _ = SetStdHandle(which, handle));
         }
-        // A fault ends the process at once, so it is shown from the hook.
-        let report = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |fault| {
-            report(fault);
-            show(&fault.to_string());
-        }));
     }
     pub fn show(reason: &str) {
         // No standard error is null, or -1 from GetStdHandle. An automated run
@@ -77,7 +73,7 @@ mod host {
         let name = std::env::current_exe().ok().and_then(|p| Some(p.file_stem()?.to_string_lossy().into_owned()));
         let (text, caption) = (wide(reason), wide(name.as_deref().unwrap_or("PsychoEngine")));
         // SAFETY: both strings end in NUL and outlive the call.
-        unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR | MB_SETFOREGROUND) };
+        unsafe { MessageBoxW(ptr::null_mut(), text.as_ptr(), caption.as_ptr(), MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST) };
     }
 }
 #[cfg(windows)]

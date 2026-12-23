@@ -2001,7 +2001,7 @@ impl Runtime {
             output: output.to_string(),
             size,
             render_when_occluded,
-            brand: render::Brand { icon, name: source["game"]["name"].as_str().unwrap_or_default().into() },
+            brand: render::Brand { icon, name: source["game"]["name"].as_str().inspect(|name| crate::crash::name(name)).unwrap_or_default().into() },
             scripted: !source["game"]["play"].is_null(),
             source,
             game,

@@ -118,7 +118,7 @@ impl<T: Send + 'static> Connecting<T> {
         let age = crate::timestamp() - self.begun;
         if self.begun + age >= self.report {
             self.report = self.begun + age * 2.;
-            eprintln!("Still opening the graphics device after {:.0} s.", age / 1e3);
+            crate::journal::say(&format!("Still opening the graphics device after {:.0} s.", age / 1e3));
         }
         age >= SLOW
     }

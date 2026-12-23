@@ -113,6 +113,10 @@ def native(binary, jobs):
     fresh = binary.with_name(binary.name + ".new")
     shutil.copy2(built, fresh)
     os.replace(fresh, binary)
+    # What scripts/crash_symbols.py and debuggers need to read a crash report.
+    symbols = built.with_name(built.stem.replace("-", "_") + ".pdb")
+    if symbols.is_file():
+        shutil.copy2(symbols, binary.with_name(symbols.name))
 
 
 def build(target, jobs):

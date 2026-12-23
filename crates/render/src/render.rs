@@ -1230,7 +1230,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let adapter=instance.request_adapter(&w::RequestAdapterOptions{power_preference,compatible_surface:output.as_ref(),force_fallback_adapter:software_fallback,..Default::default()}).await.map_err(err)?;
       let info=adapter.get_info();
       #[cfg(not(target_arch="wasm32"))]
-      attempt.chose(info.backend);
+      {attempt.chose(info.backend);crate::journal::card(&info);}
       let features=adapter.features();
       let blocks=texture_feature(features,options.textures.as_deref())?;
       let requested=features&(w::Features::TIMESTAMP_QUERY|w::Features::SHADER_F16)|blocks;
@@ -1287,7 +1287,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          #[cfg(target_arch="wasm32")]
          web_sys::console::error_1(&text.clone().into());
          #[cfg(not(target_arch="wasm32"))]
-         eprintln!("{text}");
+         crate::journal::say(&text);
          // The driver could not do what wgpu had accepted.
          #[cfg(not(target_arch="wasm32"))]
          let text=if matches!(e,w::Error::Internal{..}){crate::backend::gave_out(backend,software_fallback,text)}else{text};

@@ -86,7 +86,7 @@ In a checkout, `warnings` also says when the player's source has changed since i
 
 - **Icon and details.** The export writes the game's icon and name into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
-- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt`, as on other systems.
+- **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
 - **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
 - **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
 
@@ -262,6 +262,51 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 
 An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing.
 
+## Crash reports
+
+A game that stops on an error writes a report to `crash-reports/` in the folder above. The player's message box names the file. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
+
+```text
+Bell Yard stopped because of an error.
+This file was written on this computer and has not been sent to anyone.
+
+What happened: access violation writing address 0x8 (code 0xc0000005) in bell-yard.exe+0x29f9a7
+Time:          2026-12-23 14:15:30 UTC, 12.3 s after the start
+Game:          bell-yard, build 3f0c...
+Engine:        PsychoEngine 0.2.2
+System:        Windows 10.0.26300, x86_64
+Symbols:       5B0E...1
+Graphics card: NVIDIA GeForce RTX 4090 Laptop GPU, Vulkan, driver NVIDIA 621.47
+
+Last messages, in seconds after the start
+  1.204  Direct3D 12 could not start: ...
+
+Stack of the main thread, innermost call first
+    0  bell-yard.exe+0x29f9a7
+```
+
+| What fails | macOS and Linux | Windows |
+| --- | --- | --- |
+| A panic in the engine or a plugin | Report | Report |
+| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack |
+| A native fault: an access violation, a stack overflow, an exception in a driver | Only what the system itself keeps | Report and a memory dump, `.dmp` |
+
+**What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
+
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. On Windows `scripts/native.sh` puts `psychoengine_player.pdb` beside the player, and it is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses a PDB of another build:
+
+```sh
+./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --pdb psychoengine_player.pdb
+```
+
+The dump opens in Visual Studio or WinDbg with the same PDB.
+
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game, and with `CRASH_WINDOW=1` also in a window on a desktop nobody sees, where it reads the message box.
+
+**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case: 101 after a panic, 1 after an error that ends the game in order, and the code of the exception after a native fault. With a console, standard error has the message too.
+
+**Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some faults end a program before it can react, and leave no report: a heap that Windows itself finds damaged, a call to `abort` in a library, and an allocation the system refuses. A fault while the heap is locked leaves the text but no dump.
+
 ## Command line
 
 ```text
@@ -280,6 +325,8 @@ psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
+  --crash-test KIND    Fail on purpose once the game runs: panic, fault or
+                       overflow. See Crash reports.
   --version            Print the engine version.
 ```
 

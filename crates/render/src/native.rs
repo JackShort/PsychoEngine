@@ -595,11 +595,11 @@ impl Opening {
             let (done, all) = self.progress();
             let seconds = age / 1e3;
             if all == 0 {
-                eprintln!("Still preparing the shaders after {seconds:.0} s.");
+                crate::journal::say(&format!("Still preparing the shaders after {seconds:.0} s."));
             } else if self.programs.thread.is_finished() {
-                eprintln!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not.");
+                crate::journal::say(&format!("Still loading after {seconds:.0} s: the shaders are ready, the level's contents are not."));
             } else {
-                eprintln!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting());
+                crate::journal::say(&format!("Still compiling shaders after {seconds:.0} s: {done} of {all} pipelines are ready. The graphics driver has not returned {}.", self.progress.waiting()));
             }
         }
         age >= SLOW

@@ -8,6 +8,7 @@ mod backdrop;
 mod bundle;
 mod clipboard;
 mod console;
+mod crash;
 mod display;
 mod frame_time;
 // The icon grid is for the macOS Dock.
@@ -62,6 +63,8 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
+  --crash-test KIND    Fail on purpose once the game runs, to see the report:
+                       panic, fault or overflow.
   --preview-worker DIR No window. Run a warm headless preview worker in DIR.
   --version            Print the engine version.";
 
@@ -77,10 +80,11 @@ struct Cli {
     script: Option<PathBuf>,
     route: Option<PathBuf>,
     report: Option<PathBuf>,
+    crash_test: Option<crash::Trial>,
     preview_worker: Option<PathBuf>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None, preview_worker: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: (1280., 720.), audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -120,6 +124,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
+            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault or overflow")?),
             "--preview-worker" => cli.preview_worker = Some(value()?.into()),
             other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
@@ -143,7 +148,7 @@ fn open_shell(bundle: Bundle, window: Arc<Window>, options: Options) -> Res<Box<
 fn finish_shell(shell: &mut Platform) {
     shell.cursor.release();
     if let Err(e) = shell.output.finish() {
-        eprintln!("{e}");
+        render::journal::say(&e.to_string());
     }
 }
 
@@ -307,7 +312,7 @@ fn rumble(
                 effect,
                 now + std::time::Duration::from_millis(pulse.ms as u64 + 50),
             )),
-            Err(e) => eprintln!("rumble: {e}"),
+            Err(e) => render::journal::say(&format!("rumble: {e}")),
         }
     }
 }
@@ -372,6 +377,7 @@ impl Host {
         };
         let data = storage::data_dir(bundle.manifest["project"].as_str().unwrap_or("game"), self.cli.data.as_deref());
         let build = bundle.build().to_string();
+        crash::game(&folder, &data, &bundle.manifest);
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
@@ -628,6 +634,7 @@ impl ApplicationHandler for Host {
                 // A driver can hold the process while it finishes compiling
                 // shaders in the background. The window should not stay.
                 live.window.set_visible(false);
+                crash::closing();
                 live.effects.clear();
                 finish_shell(&mut live.shell);
                 event_loop.exit();
@@ -740,6 +747,9 @@ impl ApplicationHandler for Host {
                     Ok(presented) => presented,
                     Err(reason) => return self.fail(event_loop, reason),
                 };
+                if let Some(trial) = self.cli.crash_test.filter(|_| presented && !live.shell.runtime.loading()) {
+                    trial.run();
+                }
                 let batch = live.shell.input.hub.take_rumble();
                 if let Some(gilrs) = &mut live.pads {
                     rumble(gilrs, &mut live.effects, batch);
@@ -814,7 +824,7 @@ fn run() -> Res<()> {
     }
     if let Some(route) = &cli.route {
         let report = cli.report.as_deref().ok_or("--route needs --report")?;
-        return route::play(cli.content.as_deref(), route, report);
+        return route::play(cli.content.as_deref(), route, report, cli.data.as_deref(), cli.crash_test);
     }
     let script = cli.script.as_deref().map(Script::load).transpose()?;
     let mut builder = EventLoop::builder();
@@ -862,13 +872,15 @@ fn main() -> ExitCode {
     let preview_worker = std::env::args_os().any(|a| a == "--preview-worker");
     if !preview_worker {
         console::open();
+        crash::open();
     }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
-            console::say(std::io::stderr(), &reason);
+            let said = crash::ended(&reason);
+            console::say(std::io::stderr(), &said);
             if !preview_worker {
-                console::show(&reason);
+                console::show(&said);
             }
             ExitCode::FAILURE
         }

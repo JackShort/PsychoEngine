@@ -99,6 +99,7 @@ mod traced;
 #[doc(hidden)]
 pub mod pipeline_batch;
 #[cfg(not(target_arch="wasm32"))]mod backend;
+#[cfg(not(target_arch="wasm32"))]pub mod journal;
 #[cfg(not(target_arch="wasm32"))]pub use backend::GAVE_OUT;
 #[cfg(windows)]mod dxil_cache;
 mod debug_draw;

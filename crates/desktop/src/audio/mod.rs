@@ -97,7 +97,7 @@ fn device(reverb: f32, mixer: Option<&Arc<Mutex<Engine>>>, stale: &Arc<AtomicBoo
     let mut mix = Vec::<f32>::new();
     let stale = stale.clone();
     let failed = move |e: cpal::StreamError| {
-        eprintln!("audio: {e}");
+        render::journal::say(&format!("audio: {e}"));
         // WASAPI ends its stream on any error, such as one after sleep.
         if cfg!(windows) || matches!(e, cpal::StreamError::DeviceNotAvailable) {
             stale.store(true, Ordering::Relaxed);

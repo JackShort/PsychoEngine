@@ -173,6 +173,13 @@ What a solution needs, read from the code and not tried:
 
 - **Commands of a plugin that was left out.** *Owner: Claude (gaps-work), in progress.* In a `--target pe` build without `pe-pcg`, `geometry.convex` and the other `geometry` commands only answer `unknown_operation`, "Use search to find an available operation". `get` in `crates/engine/src/registry.rs` knows no command of a plugin that isn't linked. A game that needs `pe-navigation` or `pe-npc` does name the plugin. Check with `pe build --custom --target pe --plugins ocean --compile` and one `geometry` command. *Small.*
 
+## Shipping a desktop game
+
+- **Native faults on macOS and Linux** leave no report of the engine's own. A panic and an error that ends the game do. macOS keeps a crash log for every program in the Console app, Linux depends on the distribution. A signal handler could write the same text as `crates/desktop/src/crash/fault.rs`. *Investigation.*
+- **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
+- **The message box after a crash is in English,** whatever language the game has. *Decision.*
+- **A crash in a game with a window.** `CRASH_WINDOW=1` with `tests/e2e/desktop_crash.py` starts one on a desktop nobody sees and reads its message box and the graphics card in the report. It has not run yet. The same test without a window has. On macOS and Linux nothing of the crash report has been compiled or run. *Check only.*
+
 ## Not checked yet
 
 **Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
