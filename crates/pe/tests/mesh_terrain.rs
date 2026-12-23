@@ -340,3 +340,192 @@ fn mesh_terrain_cooks_navigates_and_renders_natively_on_standard_and_compact() {
         );
     }
 }
+
+#[test]
+fn eroded_alpine_valley_uses_gpu_erosion_and_physical_masks() {
+    let tmp = TempDir::new("phase2-erosion");
+    let project_dir = tmp.0.join("eroded_valley");
+    let player = player_bin();
+
+    let created = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "project.create",
+        json!({ "path": project_dir, "template": "blank", "requestKey": "create-e1" }),
+    );
+    let rev0 = created["revision"].as_str().unwrap().to_string();
+    let opened = call_ok(
+        &tmp.0,
+        &player,
+        None,
+        "session.open",
+        json!({ "project": project_dir, "requestKey": "open-e1" }),
+    );
+    let sid = opened["session"].as_str().unwrap().to_string();
+    let _guard = SessionGuard {
+        state_root: tmp.0.clone(),
+        player_bin: player.clone(),
+        session: sid.clone(),
+    };
+
+    let patched = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "scene.patch",
+        json!({
+            "base": rev0,
+            "requestKey": "setup-e1",
+            "ops": [
+                { "op": "terrain.configure", "value": { "form": "void", "water": "dry" } },
+                { "op": "game.set", "field": "environment.sun", "value": [0.62, 0.58, 0.52] },
+                { "op": "game.set", "field": "environment.sunStrength", "value": 3.8 },
+                { "op": "create", "id": "cam_valley", "components": {
+                    "Transform": { "translation": [0, 56, 108] },
+                    "Camera": { "fov": 50, "nearMeters": 0.2, "farMeters": 500, "target": [0, 14, 0] }
+                }}
+            ]
+        }),
+    );
+    let rev1 = patched["revision"].as_str().unwrap().to_string();
+
+    let built = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.build",
+        json!({
+            "base": rev1,
+            "requestKey": "erode-1",
+            "spec": {
+                "id": "eroded_peaks",
+                "seed": 31,
+                "bounds": { "min": [-96, -96], "max": [96, 96], "minY": -24, "maxY": 120 },
+                "partitionSize": 64,
+                "resolution": "author",
+                "materials": [
+                    { "id": "alpine_grass", "color": "#4c743a", "roughness": 0.90, "triplanarMeters": 4.0, "walkable": true },
+                    { "id": "bedrock", "color": "#615c56", "roughness": 0.82, "triplanarMeters": 6.0, "walkable": false },
+                    { "id": "talus_scree", "color": "#877e71", "roughness": 0.92, "triplanarMeters": 3.5, "walkable": true },
+                    { "id": "alluvium", "color": "#7b6549", "roughness": 0.88, "triplanarMeters": 4.0, "walkable": true }
+                ],
+                "modifiers": [
+                    { "kind": "landform", "primitive": "ridged", "amplitude": 46, "wavelength": 110, "octaves": 5, "offsetY": 10 },
+                    { "kind": "landform", "primitive": "valley", "blend": "add", "amplitude": 18, "wavelength": 96, "octaves": 4 },
+                    {
+                        "kind": "erosion",
+                        "iterations": 80,
+                        "hydraulic": {
+                            "enabled": true,
+                            "rainRate": 0.025,
+                            "evaporation": 0.02,
+                            "sedimentCapacity": 1.6,
+                            "erosionRate": 0.35,
+                            "depositionRate": 0.3,
+                            "bedrockDepth": 10.0,
+                            "strataStrength": 0.35
+                        },
+                        "thermal": {
+                            "enabled": true,
+                            "talusAngleDeg": 36.0,
+                            "rate": 0.3,
+                            "crumble": 0.15
+                        }
+                    },
+                    {
+                        "kind": "weights",
+                        "rules": [
+                            { "material": "alpine_grass", "strength": 1.0, "maxSlopeDeg": 30 },
+                            { "material": "bedrock", "strength": 1.0, "minSlopeDeg": 34 },
+                            { "material": "bedrock", "strength": 0.95, "minWear": 0.35 },
+                            { "material": "talus_scree", "strength": 0.9, "minTalus": 0.25 },
+                            { "material": "alluvium", "strength": 0.95, "minSediment": 0.25 },
+                            { "material": "alluvium", "strength": 0.85, "minFlow": 0.45 }
+                        ]
+                    }
+                ]
+            }
+        }),
+    );
+    let rev2 = built["revision"].as_str().unwrap().to_string();
+    let details = &built["details"];
+    assert_eq!(details["cooked"], json!(true));
+    assert_eq!(details["partitionCount"], json!(9));
+    assert_eq!(
+        details["erosionBackend"],
+        json!("gpu"),
+        "expected GPU WGSL erosion on warm native preview worker: {details}"
+    );
+    let pass = &details["erosionPasses"][0];
+    assert!(pass["maxWear"].as_f64().unwrap() > 0.01, "expected hydraulic wear: {pass}");
+    assert!(pass["maxSediment"].as_f64().unwrap() > 0.001, "expected sediment deposition: {pass}");
+    assert!(pass["maxTalus"].as_f64().unwrap() > 0.01, "expected thermal talus: {pass}");
+
+    // Sample a grid of points via `terrain.sample3d` and verify derived physical masks
+    // (`flow`, `wear`, `sediment`, `talus`, `wetness`, `skyOcclusion`) are populated!
+    let mut query_pts = Vec::new();
+    for iz in -3..=3 {
+        for ix in -3..=3 {
+            query_pts.push(json!([ix * 24, iz * 24]));
+        }
+    }
+    let sampled = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "terrain.sample3d",
+        json!({
+            "revision": rev2,
+            "id": "eroded_peaks",
+            "points": query_pts
+        }),
+    );
+    let rows = sampled["samples"].as_array().unwrap();
+    let max_mask = |key: &str| -> f64 {
+        rows.iter()
+            .map(|r| r["masks"][key].as_f64().unwrap_or(0.0))
+            .fold(0.0, f64::max)
+    };
+    assert!(max_mask("flow") > 0.2, "expected non-trivial flow mask");
+    assert!(max_mask("wear") > 0.1, "expected non-trivial wear mask");
+    assert!(max_mask("sediment") > 0.1, "expected non-trivial sediment mask");
+    assert!(max_mask("talus") > 0.1, "expected non-trivial talus mask");
+    assert!(max_mask("wetness") > 0.2, "expected non-trivial wetness mask");
+    assert!(max_mask("skyOcclusion") > 0.5, "expected open ridge sky visibility");
+
+    // Capture the eroded valley natively on the same warm GPU worker!
+    let cap = call_ok(
+        &tmp.0,
+        &player,
+        Some(&sid),
+        "render.capture",
+        json!({
+            "revision": rev2,
+            "camera": "cam_valley",
+            "resolution": [640, 360],
+            "profile": "standard",
+            "backend": "native",
+            "requestKey": "erode-cap-1"
+        }),
+    );
+    assert_eq!(cap["backend"], json!("native"));
+    let img_path = PathBuf::from(cap["previews"][0].as_str().expect("preview path"));
+    if let Ok(copy_to) = std::env::var("PE_TERRAIN_SAVE_ERODED_PREVIEW") {
+        let _ = fs::copy(&img_path, copy_to);
+    }
+    let (w, h, mean, stddev) = image_stats(&img_path);
+    eprintln!(
+        "Phase 2 eroded native capture: {} ({w}x{h}, mean={mean:.3}, stddev={stddev:.3}, backend={}, wear={:.2}, sed={:.2}, talus={:.2})",
+        img_path.display(),
+        details["erosionBackend"],
+        pass["maxWear"].as_f64().unwrap(),
+        pass["maxSediment"].as_f64().unwrap(),
+        pass["maxTalus"].as_f64().unwrap(),
+    );
+    assert_eq!((w, h), (640, 360));
+    assert!(
+        mean > 0.05 && mean < 0.95 && stddev > 0.04,
+        "eroded terrain capture looks blank/flat (mean={mean:.4}, stddev={stddev:.4})"
+    );
+}

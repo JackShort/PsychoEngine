@@ -52,9 +52,22 @@ fn plan_handler() -> CommandHandler {
 fn build_handler() -> CommandHandler {
     Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
         let spec = parse_spec(args)?;
-        let root = ctx.root()?.to_path_buf();
+        let (db, session) = ctx.active_session()?;
+        let root = db.root.clone();
+        // Run landform + GPU/CPU erosion BEFORE acquiring the SQLite write transaction
+        // so the warm preview worker IPC never nests a DB transaction.
+        let mut gpu_cb = |field: &mut crate::field::TerrainField,
+                          er: &crate::schema::ErosionModifier| {
+            crate::erosion::gpu_client::try_apply_erosion_gpu(db, session, field, &spec, er)
+        };
+        let (field, eval) = crate::field::TerrainField::evaluate_stack(
+            &spec,
+            Some(crate::erosion::global_stage_cache()),
+            Some(&mut gpu_cb),
+        )?;
         ctx.edit("terrain.build", args, |project| {
-            let receipt = cook::cook_terrain(Some(&root), project, spec)?;
+            let receipt =
+                cook::cook_terrain_with_field(Some(&root), project, spec, Some(&field), eval)?;
             Ok(cook::receipt_json(&receipt))
         })
     })
@@ -123,7 +136,11 @@ fn sample3d_handler() -> CommandHandler {
             !pts.is_empty() && pts.len() <= 256,
             "terrain.sample3d accepts 1..=256 [x, z] points"
         );
-        let field = crate::field::TerrainField::evaluate_base(&stored.spec)?;
+        let (field, _) = crate::field::TerrainField::evaluate_stack(
+            &stored.spec,
+            Some(crate::erosion::global_stage_cache()),
+            None,
+        )?;
         let mut weights_buf = vec![0.0f32; field.material_count.max(1)];
         let mut samples = Vec::with_capacity(pts.len());
         for pt in pts {

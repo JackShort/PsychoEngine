@@ -767,6 +767,7 @@ impl Active {
 /// Persistent warm GPU session owned by the dedicated GPU worker thread.
 pub struct PreviewSession {
     active: Option<Active>,
+    terrain_erode: Option<super::terrain_erode::TerrainErodeContext>,
 }
 
 impl Default for PreviewSession {
@@ -777,11 +778,30 @@ impl Default for PreviewSession {
 
 impl PreviewSession {
     pub fn new() -> Self {
-        Self { active: None }
+        Self {
+            active: None,
+            terrain_erode: None,
+        }
     }
 
     pub(super) fn active_mut(&mut self) -> Option<&mut Active> {
         self.active.as_mut()
+    }
+
+    fn handle_terrain_erode(
+        &mut self,
+        req: &Value,
+        cancelled: &AtomicBool,
+        progress: &ProgressTracker,
+    ) -> Res<Value> {
+        if self.terrain_erode.is_none() {
+            self.terrain_erode = Some(super::terrain_erode::TerrainErodeContext::new_headless()?);
+        }
+        let ctx = self
+            .terrain_erode
+            .as_ref()
+            .expect("terrain erode context initialized");
+        ctx.handle_request(req, cancelled, progress)
     }
 
     pub fn handle_request(
@@ -792,6 +812,9 @@ impl PreviewSession {
     ) -> Res<Value> {
         if req["mode"].as_str() == Some("diagnose") {
             return super::diagnose::handle(self, req, cancelled, progress);
+        }
+        if req["mode"].as_str() == Some("terrain_erode") {
+            return self.handle_terrain_erode(req, cancelled, progress);
         }
         let width = req["width"].as_u64().ok_or("Missing width")? as u32;
         let height = req["height"].as_u64().ok_or("Missing height")? as u32;

@@ -13,6 +13,7 @@ pub mod image_io;
 pub mod interface_host;
 pub mod ipc;
 pub mod session;
+pub mod terrain_erode;
 
 use crate::bundle::Res;
 use serde_json::{Value, json};

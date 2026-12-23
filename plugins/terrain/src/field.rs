@@ -64,6 +64,15 @@ pub struct TerrainField {
     pub weights: Vec<f32>,
 }
 
+/// Summary of modifier-stack evaluation (cache hits and erosion pass telemetry).
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvaluateReport {
+    pub cache_hit_prefix: usize,
+    pub erosion_backend: String,
+    pub erosion_passes: Vec<crate::erosion::ErosionStats>,
+}
+
 impl TerrainField {
     /// Allocate an empty, zero-initialized field sized deterministically from `spec`.
     pub fn allocate(spec: &TerrainSpec) -> Result<Self> {
@@ -105,25 +114,105 @@ impl TerrainField {
         })
     }
 
-    /// Evaluate the base landform stack, surface derivatives, and material weights/paint.
-    pub fn evaluate_base(spec: &TerrainSpec) -> Result<Self> {
-        let mut field = Self::allocate(spec)?;
-        let bounds = field.bounds;
+    /// Evaluate the landform, erosion, physical mask, weight, and paint stages of
+    /// `spec` in exact stack order, optionally leveraging `cache` (BLAKE3 prefix reuse)
+    /// and a headless GPU erosion callback.
+    pub fn evaluate_stack(
+        spec: &TerrainSpec,
+        cache: Option<&crate::erosion::ErosionStageCache>,
+        mut gpu_erode: Option<
+            &mut dyn FnMut(
+                &mut TerrainField,
+                &crate::schema::ErosionModifier,
+            ) -> Result<Option<crate::erosion::ErosionStats>>,
+        >,
+    ) -> Result<(Self, EvaluateReport)> {
+        let digests = crate::cache::PrefixDigests::compute(spec);
+        let mut report = EvaluateReport {
+            cache_hit_prefix: 0,
+            erosion_backend: "none".to_string(),
+            erosion_passes: Vec::new(),
+        };
 
-        for modifier in &spec.modifiers {
-            if let TerrainModifier::Landform(lf) = modifier {
-                field.apply_landform(spec, lf)?;
+        let mut field = if let Some(c) = cache
+            && let Some((prefix_len, snap)) = c.lookup_longest_prefix(&digests)
+        {
+            report.cache_hit_prefix = prefix_len;
+            if spec.modifiers[..prefix_len]
+                .iter()
+                .any(|m| matches!(m, TerrainModifier::Erosion(_)))
+            {
+                report.erosion_backend = "cached".to_string();
+            }
+            snap
+        } else {
+            Self::allocate(spec)?
+        };
+
+        let bounds = field.bounds;
+        let mut derived_masks = report.cache_hit_prefix > 0;
+        let mut height_dirty = false;
+
+        for (idx, modifier) in spec
+            .modifiers
+            .iter()
+            .enumerate()
+            .skip(report.cache_hit_prefix)
+        {
+            match modifier {
+                TerrainModifier::Landform(lf) => {
+                    field.apply_landform(spec, lf)?;
+                    for h in &mut field.heights {
+                        *h = h.clamp(bounds.min_y, bounds.max_y);
+                    }
+                    height_dirty = true;
+                    derived_masks = false;
+                    if let Some(c) = cache {
+                        field.recompute_derivatives();
+                        height_dirty = false;
+                        c.insert_field(&digests.stages[idx], &field);
+                    }
+                }
+                TerrainModifier::Erosion(er) => {
+                    if height_dirty {
+                        field.recompute_derivatives();
+                        height_dirty = false;
+                    }
+                    let stats = if let Some(cb) = gpu_erode.as_deref_mut()
+                        && let Some(gpu_stats) = cb(&mut field, er)?
+                    {
+                        gpu_stats
+                    } else {
+                        crate::erosion::apply_erosion_cpu(&mut field, spec, er)
+                    };
+                    report.erosion_backend = stats.backend.to_string();
+                    report.erosion_passes.push(stats);
+                    derived_masks = true;
+                    if let Some(c) = cache {
+                        c.insert_field(&digests.stages[idx], &field);
+                    }
+                }
+                _ => {}
             }
         }
 
-        // Clamp final elevations to the declared vertical bounds.
         for h in &mut field.heights {
             *h = h.clamp(bounds.min_y, bounds.max_y);
         }
-
-        field.recompute_derivatives();
+        if height_dirty || report.cache_hit_prefix == 0 {
+            field.recompute_derivatives();
+        }
+        if !derived_masks {
+            crate::erosion::derive_physical_masks(&mut field, None);
+        }
         field.evaluate_weights(spec);
-        Ok(field)
+        Ok((field, report))
+    }
+
+    /// Evaluate the base landform stack, erosion (CPU), physical masks, surface
+    /// derivatives, and material weights/paint.
+    pub fn evaluate_base(spec: &TerrainSpec) -> Result<Self> {
+        Ok(Self::evaluate_stack(spec, None, None)?.0)
     }
 
     /// Number of grid samples (`cols * rows`).
@@ -661,7 +750,8 @@ impl TerrainField {
             factor *= mask_gate(self.wetness[idx], min_wet);
         }
         if rule.cave_interior {
-            factor *= smoothstep(0.5, 0.85, self.sky_occlusion[idx]);
+            // `sky_occlusion` stores sky visibility (1.0 open ridge, lower in gullies/caves).
+            factor *= smoothstep(0.5, 0.85, 1.0 - self.sky_occlusion[idx]);
         }
         if rule.ceiling {
             factor *= smoothstep(0.0, -0.35, self.normals[idx][1]);

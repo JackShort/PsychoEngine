@@ -4,7 +4,8 @@
 //! content-addressed blobs cleanly into the project store.
 
 use crate::cache::{PartitionCoord, TerrainPlan};
-use crate::field::TerrainField;
+use crate::erosion::global_stage_cache;
+use crate::field::{EvaluateReport, TerrainField};
 use crate::material::{
     encode_splat_vertex_color, ensure_partition_material_instance, remove_terrain_materials,
 };
@@ -38,7 +39,7 @@ pub struct PartitionSummary {
 }
 
 /// Receipt returned by `cook_terrain`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CookReceipt {
     pub id: String,
@@ -51,6 +52,7 @@ pub struct CookReceipt {
     pub total_collision_triangles: usize,
     pub total_bytes: usize,
     pub material_instances: Vec<String>,
+    pub evaluation: EvaluateReport,
 }
 
 /// Encode an `art::visual::Imported` into PsychoEngine's canonical `VMD1`
@@ -118,6 +120,22 @@ pub fn cook_terrain(
     project: &mut Project,
     spec: TerrainSpec,
 ) -> Result<CookReceipt> {
+    if root.is_none() {
+        return cook_terrain_with_field(None, project, spec, None, EvaluateReport::default());
+    }
+    let (field, eval) = TerrainField::evaluate_stack(&spec, Some(global_stage_cache()), None)?;
+    cook_terrain_with_field(root, project, spec, Some(&field), eval)
+}
+
+/// Cook `spec` using a pre-evaluated [`TerrainField`] (allowing GPU erosion to
+/// execute outside the SQLite edit transaction before committing cooked partitions).
+pub fn cook_terrain_with_field(
+    root: Option<&Path>,
+    project: &mut Project,
+    spec: TerrainSpec,
+    pre_evaluated: Option<&TerrainField>,
+    evaluation: EvaluateReport,
+) -> Result<CookReceipt> {
     spec.validate()?;
     let prev = store::read(project, &spec.id)?;
     let plan = TerrainPlan::build(&spec, prev.as_ref().map(|s| &s.digests));
@@ -144,10 +162,18 @@ pub fn cook_terrain(
             total_collision_triangles: 0,
             total_bytes: 0,
             material_instances: Vec::new(),
+            evaluation,
         });
     };
 
-    let field = TerrainField::evaluate_base(&spec)?;
+    let owned_field;
+    let field = match pre_evaluated {
+        Some(f) => f,
+        None => {
+            owned_field = TerrainField::evaluate_base(&spec)?;
+            &owned_field
+        }
+    };
     let grid = plan.grid;
 
     cleanup_cooked(project, &spec.id);
@@ -294,6 +320,7 @@ pub fn cook_terrain(
         total_collision_triangles,
         total_bytes,
         material_instances: material_instances.into_iter().collect(),
+        evaluation,
     })
 }
 
@@ -324,6 +351,9 @@ pub fn receipt_json(receipt: &CookReceipt) -> Value {
         "totalCollisionTriangles": receipt.total_collision_triangles,
         "totalBytes": receipt.total_bytes,
         "materialInstances": receipt.material_instances,
+        "erosionBackend": receipt.evaluation.erosion_backend,
+        "cacheHitPrefix": receipt.evaluation.cache_hit_prefix,
+        "erosionPasses": receipt.evaluation.erosion_passes,
         "partitions": receipt.partitions,
     })
 }
