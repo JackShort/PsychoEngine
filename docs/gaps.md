@@ -31,13 +31,13 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Shadow specks and trails behind moving things
 
-*Medium. Only the specks are taken, the other three are free. Four related remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
+*Medium. Remainders of the temporal filter, `fn temporal` in `crates/render/src/shaders/screen.wgsl`.*
 
-- **Specks.** *Owner: Claude. Finished, being tested before the push.* A character's moving shadow leaves bright specks and thin streaks on a still, light floor. Seen in `render.capture` clips at 30 fps with a walking character. Not yet checked in the live player. The probable cause is history kept where only the shadow changed.
-- **Lagging soft shadow.** When the pack in Dreadnaught lands, its soft shadow trails on the ground beside it: about 324 pixels a frame in clusters, with 153 false hits in the measure.
-- **Buckle and strap.** On the desktop at low frame rates they leave a faint second copy while the pack swings open, at full and automatic scale.
-- **ER-89, dark bar.** After a dark bar moves in front of wood in grazing light, up to 2.8 of 255 per 8×8 tile remains for a few frames, and nothing with anti-aliasing off. Rendered films show clearer trails than the live player. Find out why.
-- **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 50% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` still lacks a thin moving straw.
+- **Specks of thin, sharp shadows.** The filter now tells the rim of a shadow that has left from a detail that one jitter phase missed: history falls back on both sides of a detail, but on one side of a rim. Specks beside soft shadows are gone. Beside limbs of 3 to 4 pixels with a sharp rim, 14 to 22 pixels a frame remain at full scale, about 50 at 66% and 30 at 50%, because a limb that thin has the shape of a detail. A stricter rule makes still lines flicker. A longer memory of whether a pixel was replaced would settle it, but the depth has only one spare bit.
+- **Lagging soft shadow.** When the pack in Dreadnaught lands, its soft shadow trails on the ground beside it: about 324 pixels a frame in clusters, with 153 false hits in the measure. Measured before the change above, so look again first.
+- **Buckle and strap.** On the desktop at low frame rates they leave a faint second copy while the pack swings open, at full and automatic scale. A thin moving straw in the test leaves at most 3 of 255, at 50% as well, where a fast one also loses a third of its strength.
+- **ER-89, dark bar.** After a dark bar moves in front of wood in grazing light, up to 2.8 of 255 per 8×8 tile remains for a few frames, and nothing with anti-aliasing off. A drawn scene of the same kind keeps 1.2 of 255 at 66% and 0.7 at full scale after 2 frames, and a third of that after 31. Uncovered ground starts from a single sample that then counts for 95% of every later frame, so its grain takes long to settle. Averaging the first frames, as after a cut, needs a count per pixel. Rendered films show clearer trails than the live player. Find out why.
+- **Check.** Compare with a fresh frame after a camera cut at the same pose, 2, 9 and 31 ticks after the movement, at 66% and full scale. Keep the edge of the moving object steady. `crates/render/src/temporal_tests.rs` has still lines, a ball, a walking figure's shadow and a thin straw.
 
 ### ER-71 · Cost of distant sun shadows
 

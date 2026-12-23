@@ -1193,6 +1193,22 @@ fn marked(d:vec4f)->bool{
                 ||marked(textureGather(3,history,interpolate_color,old+o))
                 ||marked(textureGather(3,history,interpolate_color,old+vec2f(o.x,-o.y)))
                 ||marked(textureGather(3,history,interpolate_color,old+vec2f(-o.x,o.y))){hold=0.;}
+            else{
+                // A shadow with thin limbs never replaces a whole neighbourhood, so
+                // nothing marks its rim. But a missed detail falls back to what is
+                // there now on both sides, and a rim on one side only.
+                let side=inv*(1.+1./scale);
+                let out=hist_y-clamp(hist_y,lo_y,hi_y);
+                let per=1./max(1e-9,dot(out,out));
+                var both=0.;
+                for(var i=0;i<4;i++){
+                    let to=side*array(vec2f(1.,0.),vec2f(0.,1.),vec2f(.71,.71),vec2f(.71,-.71))[i];
+                    let one=rgb_to_ycocg(taa_tonemap(textureSampleLevel(history,interpolate_color,old+to,0.).rgb));
+                    let two=rgb_to_ycocg(taa_tonemap(textureSampleLevel(history,interpolate_color,old-to,0.).rgb));
+                    both=max(both,min(dot(hist_y-one,out),dot(hist_y-two,out))*per);
+                }
+                hold*=smoothstep(.6,.9,both);
+            }
         }
     }
     var k=mix(weight,max(weight,hold_target),hold)*(1.-var_disocc*.85);

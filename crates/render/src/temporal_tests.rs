@@ -1,5 +1,5 @@
-//! What the temporal resolve leaves behind a moving object, and how steady it
-//! keeps still details. A drawn scene goes through the production pipeline
+//! What the temporal resolve leaves behind moving objects and shadows, and how
+//! steady it keeps still details. A drawn scene goes through the production pipeline
 //! with jitter, motion and depth as the renderer would write them.
 use crate::{
     gpu::{self, HDR, Image},
@@ -122,6 +122,14 @@ impl Bench {
     /// Resolve `frames` pictures with the ball `at` a place in each, and return
     /// the asked ones.
     fn play(&self, scale: f32, frames: u32, at: impl Fn(u32) -> f32, keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+        self.film(scale, frames, |p, n| {
+            let (c, depth, own) = scene(p, at(n), at(n) - at(n.max(1) - 1));
+            (c, depth, vec2(own, 0.))
+        }, keep)
+    }
+    /// Resolve `frames` pictures of a scene, which gives the colour, the depth
+    /// in front of the camera and the own motion at a point in a frame.
+    fn film(&self, scale: f32, frames: u32, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
         let out = vec2(OUT[0] as f32, OUT[1] as f32);
         let size = [(out.x * scale).round() as u32, (out.y * scale).round() as u32];
         let input = vec2(size[0] as f32, size[1] as f32);
@@ -141,27 +149,26 @@ impl Bench {
         let proj = crate::lens::perspective_reverse_z(0.7, out.x / out.y, near, far);
         let spread = vec2(0.35f32.tan() * out.x / out.y, 0.35f32.tan());
         let phases = tsr_jitter_phases(scale);
-        let mut last = (Vec2::ZERO, Mat4::IDENTITY, at(0));
+        let mut last = (Vec2::ZERO, Mat4::IDENTITY);
         let mut kept = vec![];
         for n in 0..frames {
             let jitter = halton(n % phases + 1) * 2. / input;
             let clip = Mat4::from_translation(jitter.extend(0.)) * proj;
             let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(Mat4::IDENTITY, proj, jitter, Vec3::ZERO, near, far);
             if n == 0 {
-                last = (jitter, clip, at(0));
+                last = (jitter, clip);
             }
             let flip = vec2(0.5, -0.5);
-            let (ball, speed) = (at(n), at(n) - last.2);
             let mut pixels = Vec::with_capacity((size[0] * size[1]) as usize);
             let mut vectors = Vec::with_capacity(pixels.capacity());
             for y in 0..size[1] {
                 for x in 0..size[0] {
                     let uv = (vec2(x as f32, y as f32) + 0.5) / input - jitter * flip;
-                    let (c, depth, own) = scene(uv * out, ball, speed);
+                    let (c, depth, own) = scene(uv * out, n);
                     let ndc = (uv - 0.5) * vec2(2., -2.);
                     let distance = depth * (ndc * spread).extend(1.).length();
                     pixels.push([c.x, c.y, c.z, distance]);
-                    let mv = (jitter - last.0) * flip + vec2(own / out.x, 0.);
+                    let mv = (jitter - last.0) * flip + own / out;
                     vectors.push([mv.x, mv.y, 0., 0.]);
                 }
             }
@@ -178,7 +185,7 @@ impl Bench {
                 motion_ctrl: vec4(0., 0., 0., if n < phases { 1. / (n + 1) as f32 } else { 0. }),
                 ..Default::default()
             };
-            last = (jitter, clip, ball);
+            last = (jitter, clip);
             self.q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&frame));
             self.write(&color, &pixels);
             self.write(&motion, &vectors);
@@ -213,7 +220,7 @@ fn a_moving_object_leaves_no_outlines_and_still_details_stay_steady() {
     // Holding history on still pixels hides the jitter on lines thinner than a
     // pixel. Without it about 600, 300 and 340 pixels change visibly. Holding it
     // everywhere kept 700 to 1500 pixels of the ball's and the shadow's outlines.
-    for (scale, limit) in [(1., 20), (0.88, 100), (0.6, 330)] {
+    for (scale, limit) in [(1., 20), (0.88, 100), (0.6, 330), (0.5, 480)] {
         let still = bench.play(scale, 96, |_| START, |n| n >= 64);
         let unsteady = (0..(OUT[0] * 34) as usize)
             .filter(|&i| {
@@ -230,6 +237,100 @@ fn a_moving_object_leaves_no_outlines_and_still_details_stay_steady() {
             let left = residue(&frames[0], &frames[1], at(end));
             eprintln!("scale {scale}: {unsteady} unsteady pixels at rest, {left} left behind at {speed} pixels a frame");
             assert!(left <= 40, "scale {scale}: {left} pixels left behind a ball moving {speed} pixels a frame");
+        }
+    }
+}
+
+/// Distance from `p` to the segment from `a` to `b`.
+fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let (d, e) = (p - a, b - a);
+    d.distance(e * (d.dot(e) / e.dot(e)).clamp(0., 1.))
+}
+/// How far `p` is outside the shadow of a walking figure in frame `n`.
+fn walker(p: Vec2, n: u32, speed: f32) -> f32 {
+    let x = 30. + speed * n as f32;
+    if (p.x - x).abs() > 45. {
+        return 45.;
+    }
+    let swing = (x * 0.11).sin();
+    let hip = vec2(x, 44.);
+    let mut d = to_segment(p, vec2(x, 20.), hip) - 5.;
+    for side in [1f32, -1.] {
+        let knee = hip + vec2(13. * swing * side, 17.);
+        let foot = knee + vec2(9. * swing * side - 5. * (1. - swing * side).max(0.), 17.);
+        d = d.min(to_segment(p, hip, knee) - 2.2).min(to_segment(p, knee, foot) - 1.5);
+        let hand = vec2(x - 15. * swing * side, 42.);
+        d = d.min(to_segment(p, vec2(x, 22.), hand) - 1.3);
+    }
+    d
+}
+fn shown(c: Vec3) -> f32 {
+    let y = 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z;
+    (y / (1. + y)).sqrt()
+}
+/// Index and centre of each output pixel.
+fn pixels() -> impl Iterator<Item = (usize, Vec2)> {
+    (0..OUT[0] * OUT[1]).map(|i| (i as usize, vec2((i % OUT[0]) as f32, (i / OUT[0]) as f32) + 0.5))
+}
+
+#[test]
+fn a_walking_figure_leaves_no_specks_of_its_shadow() {
+    let Some(bench) = Bench::new() else { return };
+    let floor = vec3(0.62, 0.58, 0.5);
+    // Only the light on a still floor changes. Before the resolve told the rim of
+    // a shadow from a missed detail, 85 to 160 pixels a frame kept old shade.
+    for (scale, soft, limit) in [(1., 3., 3.), (1., 0.6, 35.), (0.66, 3., 20.), (0.66, 0.6, 75.), (0.5, 3., 40.), (0.5, 0.6, 50.)] {
+        let speed = 4.;
+        let lit = |p, n| 0.3 + 0.7 * (walker(p, n, speed) / soft * 0.5 + 0.5).clamp(0., 1.);
+        let kept = |n| n > 12 && n % 3 == 0;
+        let frames = bench.film(scale, 30, |p, n| (floor * lit(p, n), GROUND, Vec2::ZERO), kept);
+        let specks: usize = (0..30)
+            .filter(|&n| kept(n))
+            .zip(&frames)
+            .map(|(n, f)| {
+                let even = |p| walker(p, n, speed).abs() > soft + 3.;
+                pixels().filter(|&(i, p)| even(p) && (f[i] - shown(floor * lit(p, n))).abs() > 0.03).count()
+            })
+            .sum();
+        let specks = specks as f32 / frames.len() as f32;
+        eprintln!("scale {scale}: {specks} specks a frame beside a shadow with a rim of {soft} pixels");
+        assert!(specks <= limit, "scale {scale}, rim {soft}: {specks} specks a frame");
+    }
+}
+
+#[test]
+fn a_thin_moving_straw_keeps_its_strength_and_leaves_no_copy() {
+    let Some(bench) = Bench::new() else { return };
+    // A tilted straw 1.6 pixels wide in front of patterned ground.
+    let ground = |p: Vec2| vec3(0.2, 0.24, 0.16) * (1. + 0.35 * (p.x * 0.9).sin() * (p.y * 0.7).cos());
+    for scale in [1., 0.66] {
+        let still = bench.film(scale, 64, |p, _| (ground(p), GROUND, Vec2::ZERO), |n| n >= 56);
+        for speed in [1.5f32, 9.] {
+            let place = |p: Vec2, n: u32| (p.x - 0.4 * (p.y - 48.) - 40. - speed * n as f32) / 1.077;
+            let straw = |p: Vec2, n| place(p, n).abs() < 0.8 && (p.y - 48.).abs() < 34.;
+            let steps = (150. / speed) as u32;
+            let frames = bench.film(scale, steps, |p, n| if straw(p, n) { (vec3(0.9, 0.75, 0.3), GROUND - 0.5, vec2(speed, 0.)) } else { (ground(p), GROUND, Vec2::ZERO) }, |n| n > 12);
+            // A copy is a line beside the straw, so average the error along such lines.
+            let (mut copy, mut strength) = (0f32, vec![]);
+            for (n, f) in (13..).zip(&frames) {
+                let (mut lines, mut sum) = ([(0f32, 0f32); 40], 0.);
+                for (i, p) in pixels().filter(|(_, p)| (p.y - 48.).abs() < 30.) {
+                    let (d, e) = (place(p, n), f[i] - still.iter().map(|f| f[i]).sum::<f32>() / still.len() as f32);
+                    if d.abs() < 1.5 {
+                        sum += e.max(0.);
+                    } else if (-43. ..-3.).contains(&d) {
+                        let line = &mut lines[(-d - 3.) as usize];
+                        *line = (line.0 + e, line.1 + 1.);
+                    }
+                }
+                copy = lines.iter().filter(|l| l.1 > 20.).fold(copy, |most, l| most.max((l.0 / l.1).abs()));
+                strength.push(sum);
+            }
+            let mean = strength.iter().sum::<f32>() / strength.len() as f32;
+            let uneven = strength.iter().map(|v| (v - mean).abs()).fold(0., f32::max) / mean;
+            eprintln!("scale {scale}: at {speed} pixels a frame the straw shows {mean:.1} give or take {uneven:.2}, its copies {:.1} of 255", copy * 255.);
+            assert!(copy * 255. < 4., "scale {scale}, speed {speed}: a copy of {} of 255", copy * 255.);
+            assert!(mean > 17. && uneven < 0.2, "scale {scale}, speed {speed}: strength {mean} give or take {uneven}");
         }
     }
 }
