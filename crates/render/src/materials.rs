@@ -130,7 +130,7 @@ fn shares(layers:&[Layer],layout:&material::detail::Layout,format:Format,budgets
     [tiles.min(pool-arrays),arrays]
 }
 impl Materials{
-    pub fn new(device:&w::Device,layers:&[Layer],compact:bool,budgets:&RenderBudgets)->Result<Self,String>{
+    pub fn new(device:&w::Device,layers:&[Layer],compact:bool,budgets:&RenderBudgets)->Result<Box<Self>,String>{
         let count=layers.iter().map(|f|f.slot.saturating_add(1)).max().unwrap_or(1);
         if count>MAX_LAYERS as u32{return Err("material layer capacity exceeded".into())}
         let dim:u32=if layers.is_empty(){1}else if compact{256}else{512};
@@ -163,7 +163,7 @@ impl Materials{
             let layer=&material::Layer{layer:loaded(layer.layer),stretched:loaded(layer.stretched),compressed:loaded(layer.compressed),..layer.clone()};
             if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
         }
-        Ok(Self{maps,settings,parameters,textures,format,dim,count,bytes,fixed:bytes,detail_limit,changed:false,names,detail,tiles,inherited:Vec::new(),links})
+        Ok(Box::new(Self{maps,settings,parameters,textures,format,dim,count,bytes,fixed:bytes,detail_limit,changed:false,names,detail,tiles,inherited:Vec::new(),links}))
     }
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}

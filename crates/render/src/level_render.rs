@@ -8,7 +8,7 @@ pub struct PreparedLevel {
     id: String,
     catalog: bool,
     dimensions: [u32; 4],
-    steady: Persistent,
+    steady: Box<Persistent>,
     native_plugins: Vec<Box<dyn crate::plugin::RenderPluginInstance>>,
     bind: SteadyBindings,
     detail_program: bool,
@@ -71,7 +71,7 @@ impl Renderer {
         let fx = crate::effects::Effects::new(d, project, self.compact);
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
-        let steady = Persistent {
+        let steady = Box::new(Persistent {
             local:local_shadow::Atlas::new_with_edge(d,project,self.tier,self.render_budgets.local_shadow_atlas,&p.blits),
             // A new world has new casters, so its distant cascades start empty.
             distant:distant_shadow::Distant::new(d,self.steady.distant.image.width),
@@ -90,7 +90,7 @@ impl Renderer {
             uniform: self.steady.uniform.clone(),
             exposure: self.steady.exposure.clone(),
             noise: self.steady.noise.clone(),
-        };
+        });
         let gpu_ctx = crate::plugin::GpuCtx {
             device: d,
             queue: q,
@@ -280,7 +280,7 @@ impl Renderer {
             self.admit_tiles();
             self.admit_rtt();
         }
-        self.frame = Frame::default();
+        *self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;
         self.box_signature.clear();

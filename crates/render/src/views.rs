@@ -13,7 +13,7 @@ use crate::lens::{Lens,MAX_VIEWS,place};
 
 /// Everything a view after the first owns.
 pub(super) struct Sub{
-    targets:Targets,frame:Frame,generation:u32,
+    targets:Box<Targets>,frame:Box<Frame>,generation:u32,
     viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
     exposure:Buffer,medium:medium::Grid,inject:[BindGroup;2],integrate:[BindGroup;2],
     /// Identifies the steady bindings these groups were built against.
@@ -71,7 +71,7 @@ impl Renderer{
         let integrate=r.medium.bind_integrate(d,&p.medium_integrate,&r.uniform);
         std::mem::swap(&mut self.steady.exposure,&mut exposure);
         std::mem::swap(&mut self.steady.medium,&mut medium);
-        Sub{targets,frame:Frame::default(),generation:0,viewmodel_clip:None,viewmodel_active:false,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
+        Sub{targets,frame:Default::default(),generation:0,viewmodel_clip:None,viewmodel_active:false,exposure,medium,inject,integrate,stamp:self.bind.gi[0].clone()}
     }
     pub(super) fn rebind_subs(&mut self){
         if self.subs.is_empty(){return}
@@ -172,7 +172,7 @@ impl Renderer{
             self.presentation.submit(&self.queue,commands.finish());
             commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame view")});
             let size=sub.targets.dimensions();let (width,height)=(size[0]as f32,size[1]as f32);
-            let last=sub.frame;
+            let last=*sub.frame;
             let eye=Vec3::from_array(lens.eye);let focus=Vec3::from_array(lens.target);
             let delta=last.eye.truncate().distance(eye);
             let reset=shared.cut||lens.cut||sub.generation==0||delta>8.;
@@ -230,7 +230,7 @@ impl Renderer{
             self.prepare_native_plugins(game,camera.seconds,0.,game.run.state.tick,alpha,reset,shared.cut,false);
             self.record(&mut commands,shared.history,Some(display),shared.cluster_depth,&mut journal,n+1);
             self.enter(sub,&mut f);
-            sub.frame=f;sub.generation+=1;
+            *sub.frame=f;sub.generation+=1;
         }
         self.subs=subs;
         outcome.map(|()|commands)
@@ -238,7 +238,7 @@ impl Renderer{
     /// Exchange the active view state with a later view's. Calling it twice restores the first view.
     fn enter(&mut self,sub:&mut Sub,frame:&mut Frame){
         std::mem::swap(&mut self.targets,&mut sub.targets);
-        std::mem::swap(&mut self.frame,frame);
+        std::mem::swap(&mut *self.frame,frame);
         std::mem::swap(&mut self.bind.medium,&mut sub.inject);
         std::mem::swap(&mut self.bind.medium_integrate,&mut sub.integrate);
         std::mem::swap(&mut self.steady.medium,&mut sub.medium);
@@ -246,7 +246,7 @@ impl Renderer{
         std::mem::swap(&mut self.viewmodel_active,&mut sub.viewmodel_active);
     }
     pub(super) fn view_targets(&self,k:usize)->JsResult<&Targets>{
-        if k==0{Ok(&self.targets)}else{self.subs.get(k-1).map(|s|&s.targets).ok_or_else(||err("no such view"))}
+        if k==0{Ok(&self.targets)}else{self.subs.get(k-1).map(|s|&*s.targets).ok_or_else(||err("no such view"))}
     }
 }
 #[wasm_bindgen]

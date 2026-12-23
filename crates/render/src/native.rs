@@ -469,11 +469,11 @@ pub struct Opening {
     screen: Screen,
     device_ready: f64,
     /// The pipelines and when they were ready.
-    programs: Job<(Programs, f64)>,
+    programs: Job<(Box<Programs>, f64)>,
     progress: Arc<crate::pipeline_batch::Progress>,
     /// When to say next that the wait is long, by `timestamp`.
     report: f64,
-    contents: Job<Contents>,
+    contents: Job<Box<Contents>>,
 }
 
 impl Opening {

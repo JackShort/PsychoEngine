@@ -58,7 +58,7 @@ impl Reference {
         // The reference traces the level's triangles whether or not the last
         // draw did: the truth does not change with the switch.
         let t = &r.steady.transport;
-        let mut f = r.frame;
+        let mut f = *r.frame;
         f.mesh = [crate::lighting::TRACE_BASE, t.traced.tree, crate::lighting::TRACE_PROBES, 0];
         let uniform = upload(d, "reference frame", Usage::UNIFORM, std::slice::from_ref(&f));
         let pass = empty(d, "reference pass", Usage::UNIFORM | Usage::COPY_DST | Usage::COPY_SRC, 16);

@@ -162,7 +162,7 @@ impl Connecting<planar::Flat> {
 /// game's own loading interface or the picture.
 pub struct Screen {
     pub(super) plan: Plan,
-    pub(super) overlay: Option<crate::ui::Overlay>,
+    pub(super) overlay: Option<Box<crate::ui::Overlay>>,
     /// For a game without a loading screen of its own.
     pub(super) picture: Option<crate::loading::Picture>,
     /// The interface tests scene depth. There is no scene yet.

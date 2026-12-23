@@ -146,7 +146,7 @@ impl Sketch {
             &[TextureFormat::Rgba8Unorm],
             false,
         );
-        let mut f = r.frame;
+        let mut f = *r.frame;
         f.mask[3] = xray as u32;
         let uniform = upload(
             d,

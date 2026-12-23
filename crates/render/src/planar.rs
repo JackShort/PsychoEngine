@@ -12,7 +12,7 @@ pub struct PlanarRenderer {
     output: Option<w::Surface<'static>>,
     pub(super) presentation: presentation::Presentation,
     pub(crate) config: w::SurfaceConfiguration,
-    pub(crate) overlay: Option<Overlay>,
+    pub(crate) overlay: Option<Box<Overlay>>,
     device_info: Value,
     clock: Option<Timer>,
     fault: Arc<Mutex<Option<String>>>,
@@ -199,7 +199,7 @@ impl PlanarRenderer {
         Ok(true)
     }
     pub fn report(&self) -> String {
-        let interface_bytes = self.overlay.as_ref().map_or(0, Overlay::memory);
+        let interface_bytes = self.overlay.as_ref().map_or(0, |ui| ui.memory());
         let timestamps = if self.clock.is_some() { 32768 } else { 0 };
         let mut ui = self.overlay.as_ref().map(|r| r.report());
         if let Some(info) = &mut ui {

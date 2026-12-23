@@ -526,7 +526,7 @@ pub(super) fn shade_images(r: &Renderer, lists: &Lists, channels: &[u32]) -> (Ve
         r.steady.custom_materials.terrain_master_id,
         Step::Shade,
     );
-    let mut f = r.frame;
+    let mut f = *r.frame;
     f.mask = [0; 4];
     let images = channels
         .iter()
@@ -554,7 +554,7 @@ pub(super) async fn capture(
     let modules = observation(r, lists);
     let terrain_master = r.steady.custom_materials.terrain_master_id;
     let depth = image("diagnostic depth", DEPTH);
-    let mut f = r.frame;
+    let mut f = *r.frame;
     f.mask = if options.isolate {
         [
             options.low,

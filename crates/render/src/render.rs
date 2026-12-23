@@ -224,8 +224,9 @@ impl Programs{
         graphics::graph_materials_digest(self.graph.spec.as_ref()),
     )
  }
+ #[inline(never)]
  #[allow(clippy::too_many_arguments)]
- fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Self{
+ fn new(d:&Device,format:TextureFormat,models:bool,spec:Option<&world::graphics::Graph>,custom_plan:custom_pipelines::CustomProjectPlan,signals:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds)->Box<Self>{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
@@ -238,7 +239,7 @@ impl Programs{
     let surface=SurfacePrograms::new(d,models,spec,signals,forward,detail,rtt,wanted,custom_plan.has_deferred());
     let env=custom_pipelines::ForwardEnvKey::new(signals,forward,detail,rtt,surface.ray_queries,graphics::graph_materials_digest(spec));
     let custom=custom_pipelines::CustomPipelineCache::new(d,spec,env,custom_plan);
-    Self{
+    Box::new(Self{
        surface,custom,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
        simulate:cs(d,&emission_mod,"emit_particles"),simulate_stateful:crate::emission::StatefulPipelines::new(d,&emission_mod),
@@ -254,7 +255,7 @@ impl Programs{
        present:screen(d,&post,"present",format),
        plugin_frame_layout:crate::plugin::create_plugin_frame_bind_group_layout(d),
        sampler,shadow_filter,tile,
-    }
+    })
  }
 }
 
@@ -329,7 +330,7 @@ impl ParticleLayer{
 /// Everything `Programs::new` reads, owned so that another thread can compile it.
 struct Recipe{#[cfg(not(target_arch="wasm32"))]broken:bool,format:TextureFormat,models:bool,graph:Option<world::graphics::Graph>,custom:custom_pipelines::CustomProjectPlan,demand:opaque::Demand,forward:ForwardFeatures,detail:bool,rtt:bool,wanted:Kinds}
 impl Recipe{
-    fn build(&self,d:&Device)->Programs{
+    fn build(&self,d:&Device)->Box<Programs>{
         #[cfg(not(target_arch="wasm32"))]
         if self.broken{cs(d,&module(d,"broken on purpose","@compute @workgroup_size(1) fn broken(){let x:u32=1.5;}".into()),"broken");}
         Programs::new(d,self.format,self.models,self.graph.as_ref(),self.custom.clone(),self.demand,self.forward,self.detail,self.rtt,self.wanted)
@@ -340,7 +341,7 @@ struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,exposure:Buffer,
-    fx:super::effects::Effects,materials:super::materials::Materials,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
+    fx:super::effects::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
 }
 struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
@@ -916,7 +917,8 @@ impl Targets{
         self.particles=Some(ParticleLayer::new(d,p,u,&self.motion,&self.history));
     }
  }
- fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4],lens:bool)->Self{
+ #[inline(never)]
+ fn new(d:&Device,p:&Programs,r:&Persistent,dim:[u32;4],lens:bool)->Box<Self>{
     let [w,h,full_w,full_h]=dim;
     let color=Image::new(d,"opaque",w,h,HDR);
     let motion=Image::new(d,"motion",w,h,HDR);
@@ -970,7 +972,7 @@ impl Targets{
     let taa=std::array::from_fn(|i|group(d,&p.temporal,&[buf(0,u),tex(1,&custom.result(&water).view),tex(2,&motion.view),sample(4,&p.sampler),tex(5,&history[1-i].view)]));
     let post=PostTargets::new(d,p,u,&r.exposure,&color,&motion,&history,&bloom,&bloom_up1,&bloom_m1,lens);
     let _bloom_mips=[bloom_m1,bloom_m2,bloom_m3,bloom_m4];
-    Self{signals,skin,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial}
+    Box::new(Self{signals,skin,vis:None,custom_gbuf:None,custom,clouds,scene,refract,viewmodel_refract,custom_refract,custom_viewmodel_refract,custom_generation,viewmodel_depth,scene_levels,color,motion,depth,hiz,wide,reduce,contact,contact_trace,indirect_fallback,ssgi_trace,ssgi,water,history,post,bloom,bloom_up1,_bloom_mips,bloom_down,bloom_up,select,pyramid,contact_pass,contact_filter,ssgi_pass,ssgi_filter,compose,compose_indirect,dust,particles:None,shown:Default::default(),taa,spatial})
  }
  fn resolved(&self)->&Image{self.custom.result(&self.water)}
  fn dimensions(&self)->[u32;4]{[self.color.width,self.color.height,self.history[0].width,self.history[0].height]}
@@ -991,12 +993,12 @@ impl Targets{
 pub struct Renderer{
    pub(crate) device:Device,pub(crate) queue:Queue,output:Option<w::Surface<'static>>,pub(crate) config:w::SurfaceConfiguration,
    presentation:presentation::Presentation,
-   pub(crate) overlay:Option<crate::ui::Overlay>,
+   pub(crate) overlay:Option<Box<crate::ui::Overlay>>,
    pub(crate) debug_draw:crate::debug_draw::Pass,
-   device_info:Value,program:Programs,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Persistent,bind:SteadyBindings,targets:Targets,
+   device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
-   journal:Journal,frame:Frame,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
+   journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
@@ -1005,7 +1007,7 @@ pub struct Renderer{
    rtt_slots:[Option<Box<rtt::RttSlot>>;world::MAX_RENDER_TARGETS],
    /// Previous viewmodel clip matrix for view 0 motion vectors, and whether the active view draws viewmodels.
    viewmodel_clip:Option<Mat4>,viewmodel_active:bool,
-   #[cfg(target_arch="wasm32")]live:Option<diagnostics::LiveInspector>,
+   #[cfg(target_arch="wasm32")]live:Option<Box<diagnostics::LiveInspector>>,
    /// Compiles later pipelines off the frame, where the host can.
    #[cfg(target_arch="wasm32")]pub(crate) pipelines:Option<PipelineBatch>,
    reference:std::cell::RefCell<Option<diagnostics::Reference>>,
@@ -1023,10 +1025,10 @@ pub struct Renderer{
    /// SDR or extended-range presentation, and the display's headroom.
    pub(crate) output_mode:crate::output::Output,
 }
-/// While a new renderer is handed to the page, three copies of it are on the stack, next to
-/// about 600 KB that `connect` itself uses. A browser build has 1 MiB of stack in all. Put
-/// large parts behind a `Box` to stay below this.
-#[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=96*1024);
+/// A browser build has 1 MiB of stack in all, and every hand-over of a renderer copies it there
+/// up to three times. Put large parts behind a `Box`, and create them in a function of their
+/// own, so that they leave the stack before the next one starts.
+#[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=8*1024);
 fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
     match resolve{
@@ -1400,7 +1402,9 @@ impl Renderer{
       let source=Source{manifest,base,coarse:None};
       let contents=Contents::new(device,&plan.context.queue,&game.project,source,&plan.choice.render_budgets).map_err(err)?;
       if let Some(failure)=scope.pop().await{return Err(err(failure))}
-      Ok(Renderer{pipelines,..plan.finish(game,program,contents).await?})
+      let mut renderer=plan.finish(game,program,contents).await?;
+      renderer.pipelines=pipelines;
+      Ok(renderer)
    }
 }
 /// The quality tier and the memory pools that suit the game and the card.
@@ -1412,9 +1416,10 @@ struct Source{manifest:Manifest,base:Vec<u8>,
 /// The level's geometry, materials and traced scene. They take longest to
 /// create after the pipelines and need none of them, so the desktop player
 /// creates them while the pipelines compile.
-struct Contents{materials:super::materials::Materials,world:Resources,transport:Transport}
+struct Contents{materials:Box<super::materials::Materials>,world:Resources,transport:Transport}
 impl Contents{
-   fn new(device:&Device,queue:&Queue,project:&world::Project,source:Source,budgets:&crate::tier::RenderBudgets)->Result<Self,String>{
+   #[inline(never)]
+   fn new(device:&Device,queue:&Queue,project:&world::Project,source:Source,budgets:&crate::tier::RenderBudgets)->Result<Box<Self>,String>{
       let Source{manifest,base,coarse}=source;
       let compact=budgets.tier.compact();
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
@@ -1424,7 +1429,7 @@ impl Contents{
          materials.stream(device,queue,&coarse)?;
          transport.ingest_material_albedo(queue,&coarse);
       }
-      Ok(Self{materials,world,transport})
+      Ok(Box::new(Self{materials,world,transport}))
    }
 }
 /// A renderer before its pipelines: the device, the configured surface and the
@@ -1494,35 +1499,12 @@ impl Plan{
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
-   async fn finish(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Programs,contents:Contents,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
-      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
-      let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
-         #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
-      let compact=tier.compact();
-      let switching=game.run.active_level().is_some();
-      let [rw,rh]=resolve_dims([config.width,config.height],resolve);
-      let dim=tier_dims(rw,rh,scale,tier);
+   async fn finish(self,game:&Game,program:Box<Programs>,contents:Box<Contents>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<Renderer>{
+      let device=self.context.device.clone();
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       #[cfg(not(target_arch="wasm32"))]
       let internal=device.push_error_scope(w::ErrorFilter::Internal);
-      let shadow_size=render_budgets.sun_shadow;
-      let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
-      let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
-      let noise=grain_map(&device,&queue);
-      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
-      let Contents{materials,world,mut transport}=contents;
-      #[cfg(not(target_arch="wasm32"))]
-      settle_ray_queries(&device,&mut program,&mut transport);
-      let fx=super::effects::Effects::new(&device,&game.project,compact);
-      let dome=super::dome::Dome::new(&device,&game.project.game,compact);
-      let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
-      let exposure=views::exposure_buffer(&device);
-      let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
-      let steady=Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world};
-      let targets=Targets::new(&device,&program,&steady,dim,false);
-      let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
-      let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
-      let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
+      let renderer=self.join(game,program,contents)?;
       #[cfg(not(target_arch="wasm32"))]
       if let Some(failure)=internal.pop().await{return Err(attempt.blame(failure))}
       if let Some(failure)=scope.pop().await{
@@ -1530,7 +1512,38 @@ impl Plan{
          attempt.blame(&failure);
          return Err(err(failure))
       }
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Frame::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(renderer)
+   }
+   /// Not a part of `finish`, so that its locals leave the stack before the
+   /// renderer is handed on.
+   #[inline(never)]
+   fn join(self,game:&Game,#[cfg_attr(target_arch="wasm32",allow(unused_mut))]mut program:Box<Programs>,contents:Box<Contents>)->JsResult<Renderer>{
+      let Self{context:Context{device,queue,output,config,device_info,clock,fault,output_mode,#[cfg(not(target_arch="wasm32"))]software:_,#[cfg(not(target_arch="wasm32"))]probe},choice:Choice{tier,render_budgets,asked,card,source,reason},resolve,scale,rtt}=self;
+      let pools=crate::pools::Pools{asked,card,source,reason,watch:Default::default(),
+         #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
+      let compact=tier.compact();
+      let switching=game.run.active_level().is_some();
+      let [rw,rh]=resolve_dims([config.width,config.height],resolve);
+      let dim=tier_dims(rw,rh,scale,tier);
+      let shadow_size=render_budgets.sun_shadow;
+      let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
+      let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
+      let noise=grain_map(&device,&queue);
+      #[cfg_attr(target_arch="wasm32",allow(unused_mut))]
+      let Contents{materials,world,mut transport}=*contents;
+      #[cfg(not(target_arch="wasm32"))]
+      settle_ray_queries(&device,&mut program,&mut transport);
+      let fx=super::effects::Effects::new(&device,&game.project,compact);
+      let dome=super::dome::Dome::new(&device,&game.project.game,compact);
+      let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
+      let exposure=views::exposure_buffer(&device);
+      let custom_materials=super::materials::CustomMaterials::new(&device,&game.project);
+      let steady=Box::new(Persistent{decals:crate::decals::Decals::new(&game.project,compact),bends:crate::bends::authored(&game.project),rtt:rtt::RttAtlas::new(&device,&program,&game.project,compact,rtt),local:local_shadow::Atlas::new_with_edge(&device,&game.project,tier,render_budgets.local_shadow_atlas,&program.blits),distant:distant_shadow::Distant::new(&device,shadow_size),medium:medium::Grid::new(&device,&game.project,tier.froxels()),clouds:crate::clouds::CloudSystem::new(&device,&queue,tier),lamps:crate::lamps::Lamps::new(&game.project),dome,exposure,fx,uniform,materials,custom_materials,shadow,transport,noise,world});
+      let targets=Targets::new(&device,&program,&steady,dim,false);
+      let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
+      let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
+      let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -1769,7 +1782,7 @@ impl Renderer{
    pub fn timings(&self)->Vec<f32>{self.clock.as_ref().map(|c|c.drain()).unwrap_or_default()}
    pub fn requests(&self)->Vec<u32>{self.steady.world.pending_pages()}
    pub fn report(&self)->String{
-       let r=&self.steady;let f=self.frame;
+       let r=&self.steady;let f=*self.frame;
        let mut allocations=Vec::new();
        let cache=r.distant.static_bytes();
        let bytes=self.non_cache_bytes(Some(&mut allocations))+cache;
@@ -1944,7 +1957,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           None=>(view,proj,px),
       };
       let ticks=game.run.state.tick;
-      let last=self.frame;
+      let last=*self.frame;
       let delta=last.eye.truncate().distance(eye);
       let env=&game.project.game.environment;
       let mut weather_state=game.run.state.play.as_ref().and_then(|g|g.weather.clone()).unwrap_or_else(||env.into());
@@ -2270,7 +2283,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
       if let Some(l)=&mut r.world.land{l.view(&self.queue,&f)}
-      self.frame=f;
+      *self.frame=f;
       self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,offline);
       self.prepare_cells(game,alpha);
       self.grade=grade;self.optics=lens;self.quality=quality;
@@ -2298,7 +2311,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let mut encoded=self.record_shared(&mut commands,i,tiles_only,&mut journal);
       if !due_rtt.is_empty(){
          self.presentation.submit(&self.queue,commands.finish());
-         let base_frame=self.frame;
+         let base_frame=*self.frame;
          let posed=layered.as_ref().unwrap_or(&game.run.state);
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
          self.frame.rtt=[0,populated_mask,0,0];
@@ -2306,7 +2319,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
          r.fx.simulation.prepare_with_depth_flag(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
          r.world.rewind(&self.queue);
-         self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&self.frame));
+         self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
          if let Some(l)=&mut r.world.land{l.view(&self.queue,&self.frame)}
          if !self.native_plugins.is_empty(){
              self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,offline);
@@ -2334,7 +2347,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           encoded|=self.record(&mut commands,i,display.as_ref(),camera.cluster_depth&&!offline,&mut journal,0);
       }
       if lenses.len()>1&&let Some(display)=&display{
-          let shared=views::Shared{base:self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
+          let shared=views::Shared{base:*self.frame,cut:display_cut,effects:camera.debug==0&&camera.effects,cluster_depth:camera.cluster_depth,history:i,weather,stereo};
           commands=self.follow(game,&camera,&lenses,shared,display,commands)?;
       }
       if !offline&&let Some(destination)=&display{self.debug_draw.record(game.run.state.play.as_ref().and_then(|p|p.debug.shared()),&self.device,&self.queue,&mut commands,destination,&self.targets.depth.view,self.config.format,self.surface_white(),interface_clip.to_cols_array(),[self.config.width as f32,self.config.height as f32],[jitter.x*0.5,-jitter.y*0.5]);}
@@ -2932,7 +2945,7 @@ impl Renderer{
   #[allow(clippy::too_many_arguments)]
   pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,offline:bool){
         let extent=[self.targets.color.width,self.targets.color.height];
-        let frame=self.frame;
+        let frame=*self.frame;
         self.prepare_native_plugins_for_frame(game,&frame,extent,time_seconds,dt,tick,alpha,reset,camera_cut,offline);
   }
   #[allow(clippy::too_many_arguments)]

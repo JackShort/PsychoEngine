@@ -2966,7 +2966,7 @@ pub struct Visuals {
     /// Advice on each model's clusters, for the report.
     advice: Value,
     device: Device,
-    planner: Planner,
+    planner: Box<Planner>,
     pub(crate) vertices: Buffer,
     pub(crate) indices: Buffer,
     pub(crate) instances: Buffer,
@@ -3076,7 +3076,7 @@ impl Visuals {
         let reserved: usize = manifest.visuals.copies()?.iter().zip(&manifest.visuals.models).map(|(c, m)| c[1] as usize * m.pieces.len()).sum();
         let shared_pieces = pieces - reserved;
         let instance_cap = instance_capacity(shared_pieces, local_maps, storage_limit)?;
-        let mut planner = Planner::new(p, manifest, &mut stream)?;
+        let mut planner = Box::new(Planner::new(p, manifest, &mut stream)?);
         let most = storage_limit as usize / size_of::<Object>() / (1 + crate::cascades::CASCADES + usize::from(local_maps));
         // The buffer grows in powers of two, so the next one down must hold it.
         planner.cells.limit_pieces((most / 2).saturating_sub(shared_pieces));

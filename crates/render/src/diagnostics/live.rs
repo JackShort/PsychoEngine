@@ -910,7 +910,7 @@ impl Renderer {
                 || l.has_models != self.program.visuals.is_some()
         });
         if rebuild {
-            self.live = Some(LiveInspector::new(self, w, h));
+            self.live = Some(Box::new(LiveInspector::new(self, w, h)));
         }
 
         // Take ownership temporarily so we can pass `&*self` into helper methods cleanly.
@@ -982,7 +982,7 @@ impl Renderer {
         let effective_channel = effective_channel.filter(|_| ready);
         let present_mode = if ready { present_mode } else { 0 };
 
-        let mut f = self.frame;
+        let mut f = *self.frame;
         f.mask = [0, 0, 0, view.xray as u32];
         f.settings[2] = effective_channel.unwrap_or(0);
         self.queue

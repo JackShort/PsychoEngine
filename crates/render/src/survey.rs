@@ -31,7 +31,7 @@ impl Renderer{
             self.survey=Some(Survey::new(d,width,height));
         }
         let v=self.survey.as_ref().unwrap();
-        let frame=self.frames;let f=self.frame;
+        let frame=self.frames;let f=*self.frame;
         let mut requests=vec![];let mut metrics=vec![];
         let size=vec2(width as f32,height as f32);
         for (tag,p) in probes{

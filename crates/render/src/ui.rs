@@ -122,7 +122,7 @@ impl Overlay {
             view_formats: &[],
         }))
     }
-    pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Self> {
+    pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Box<Self>> {
         let surface = Surface::load(packed).map_err(err)?;
         let atlas = Atlas::from_package(&surface.package).map_err(err)?;
         let texture = Self::atlas_texture(d, atlas.edge())?;
@@ -140,7 +140,7 @@ impl Overlay {
             MAX_QUADS * std::mem::size_of::<Quad>(),
         );
         let screen = empty(d, "UI display", B::COPY_DST | B::UNIFORM, DISPLAY_BYTES);
-        Ok(Self {
+        Ok(Box::new(Self {
             plane: surface.package.config.plane.clone(),
             projection: [0.; 16],
             depth_offset: [0.; 2],
@@ -174,7 +174,7 @@ impl Overlay {
             result: String::new(),
             srgb: white,
             elapsed: 0.,
-        })
+        }))
     }
     /// Whether this interface draws a planar world rather than over a scene.
     #[cfg(not(target_arch = "wasm32"))]

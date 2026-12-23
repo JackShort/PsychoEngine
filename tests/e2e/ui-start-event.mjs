@@ -123,6 +123,18 @@ try{
   }
   await click('start')
   await check([['start',1]])
+  // A browser build has 1 MiB of stack below its data, and running out of it
+  // stops the game while it loads. The memory starts as zeros, so the lowest
+  // byte that is not zero shows how deep the start went.
+  const depths=await Promise.all(page.workers().map(w=>w.evaluate(async()=>{
+    if(!location.pathname.endsWith('/runtime.mjs'))return null
+    const {memory}=(await (await import(new URL('./player.js',location.href))).default())
+    const stack=new Uint8Array(memory.buffer,0,1<<20)
+    return stack.length-stack.findIndex(b=>b)
+  })))
+  const depth=depths.find(d=>d)
+  console.log('Stack used by the start',Math.round(depth/1024),'KiB')
+  assert(depth>0&&depth<=512*1024,`the start used ${depth} bytes of the 1 MiB stack`)
   // Pause with the movement key still down. The level and the uncommitted
   // fire pulse should be cleared even though the settings must survive.
   await page.keyboard.down('KeyD')
