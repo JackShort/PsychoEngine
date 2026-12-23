@@ -201,7 +201,6 @@ What a solution needs, read from the code and not tried:
 ## Sound
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
-- **Undo of a removed parameter.** *Owner: Claude, in progress.* When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
 - **Redo of a live edit.** *Owner: Claude, in progress.* The desktop player can undo one but has no command to apply it again. *Small, low priority.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 - **One-shots after a seek or load.** *Owner: Claude (Mac), in progress.* Seek back to just before a sound, and it stays silent: both players count it as a repeat (`duplicates` in the audio report). To see it, play a clap at tick 130 and `seek` to 126. `seen` in `web/audio.mjs` and `crates/desktop/src/audio/mixer.rs` survives the restore. The opposite happens too: after a load, a clap from about 11 ticks before the save sounds again. That cause isn't traced. *Small, worth doing.*

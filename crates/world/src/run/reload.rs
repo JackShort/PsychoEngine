@@ -38,6 +38,9 @@ pub(super) struct Edition{
 pub(super) struct Transition{
     pub(super) epoch:Epoch,previous:Edition,next:Edition,
 }
+/// A parameter value that a scene swap at `tick` could not carry over.
+#[derive(Clone)]
+pub(super) struct Parted{tick:u32,value:Value}
 fn topology(p:&Project)->String{
     let actors:Vec<_>=p.scene.entities.iter().filter_map(|e|{
         let c=&e.components;
@@ -54,6 +57,7 @@ impl Run{
         self.loading=None;self.template=e.template.clone();self.nav=e.nav.clone();self.code=(*e.code).clone();self.simulation=e.simulation.clone();self.rules=rules;
     }
     pub(super) fn rewind_rules(&mut self,tick:Option<u32>)->Result<()>{
+        self.parted.retain(|_,p|tick.is_some_and(|t|p.tick<=t));
         if self.transitions.is_empty(){self.rules=Rules::new(&self.code)?;return Ok(())}
         self.applied=self.transitions.partition_point(|e|tick.is_some_and(|t|e.epoch.tick<=t));
         let e=if self.applied==0{&self.transitions[0].previous}else{&self.transitions[self.applied-1].next};
@@ -411,6 +415,7 @@ impl Run{
         self.transitions.push(tr);
         self.cache.retain(|s|s.state.tick<epoch.tick);
         self.horizon=self.state.tick;
+        self.bring_back();
         Ok((epoch,baked_ops))
     }
 
@@ -420,9 +425,14 @@ impl Run{
     fn drop_undeclared(&mut self){
         let Some(stage)=self.nav.stage.as_deref() else{return};
         let host=crate::params::ParamSource::Host;
-        for command in self.inputs.range_mut(self.state.tick+1..).flat_map(|(_,v)|v){
+        let (tick,parted)=(self.state.tick,&mut self.parted);
+        for command in self.inputs.range_mut(tick+1..).flat_map(|(_,v)|v){
             if let Some(map)=command.input.get_mut("params").and_then(Value::as_object_mut){
-                map.retain(|k,v|stage.param_specs.get(k).is_some_and(|s|s.allows(host)&&s.parse_value(k,v).is_ok()));
+                map.retain(|k,v|{
+                    let fits=stage.param_specs.get(k).is_some_and(|s|s.allows(host)&&s.parse_value(k,v).is_ok());
+                    if !fits{parted.insert(k.clone(),Parted{tick,value:v.clone()});}
+                    fits
+                });
             }
             if let Some(list)=command.input.get_mut("triggers").and_then(Value::as_array_mut){
                 list.retain(|item|crate::params::parse_trigger_item(item).is_ok_and(|(name,_)|
@@ -431,7 +441,32 @@ impl Run{
         }
     }
 
+    /// Remember the parameter values that `next` has no place for.
+    fn part(&mut self,next:&State){
+        let default=crate::params::ParamSource::Default;
+        let (Some(old),Some(new))=(&self.state.play,&next.play) else{return};
+        for (name,entry) in old.params.values.iter().filter(|(_,e)|e.source!=default){
+            if new.params.values.get(name).is_none_or(|e|e.source==default){
+                self.parted.insert(name.clone(),Parted{tick:next.tick,value:entry.value.to_json()});
+            }
+        }
+    }
+    /// Set parameters again that an earlier swap took away and this build
+    /// declares, unless they have been set since. These are ordinary host
+    /// writes for the next tick, so a recording holds them and replays alike.
+    fn bring_back(&mut self){
+        let default=crate::params::ParamSource::Default;
+        for (name,parted) in self.parted.clone(){
+            let row=&self.describe_params(None)["params"][&name];
+            if row["source"]==json!(default)&&row.get("pending").is_none(){
+                // A value that this build refuses as well keeps waiting.
+                let _=self.set_param(&name,parted.value);
+            }
+        }
+    }
+
     fn accept(&mut self,t:&Transition,state:State,rules:Rules){
+        self.part(&state);
         self.use_edition(&t.next,rules);
         let kind=if t.epoch.kind.as_deref()==Some("scene"){"scene.swapped"}
             else{"module.reloaded"};
@@ -582,6 +617,29 @@ mod live_swap_tests {
         run.swap_scene(&tight, "r1", "r3", PoseMode::Preserve).unwrap();
         run.advance(2).unwrap();
         assert_eq!(state(&run, "size"), Some(1.0));
+
+        // An edit that takes a value away keeps it for the edit back, whether
+        // the parameter goes, its range shrinks or the write still waits.
+        run.swap_scene(&new, "r3", "r2", PoseMode::Preserve).unwrap();
+        run.advance(1).unwrap();
+        assert_eq!((state(&run, "glow"), state(&run, "size")), (Some(2.5), Some(6.0)));
+        run.set_param("glow", json!(7.5)).unwrap();
+        run.swap_scene(&old, "r2", "r1", PoseMode::Preserve).unwrap();
+        run.advance(3).unwrap();
+        assert_eq!(state(&run, "glow"), None);
+        run.swap_scene(&new, "r1", "r2", PoseMode::Preserve).unwrap();
+        assert_eq!(run.describe_params(None)["params"]["glow"]["pending"], json!(7.5));
+        run.advance(1).unwrap();
+        assert_eq!(state(&run, "glow"), Some(7.5));
+        // One set again in the narrower build is the newer of the two.
+        run.set_param("size", json!(6.0)).unwrap();
+        run.advance(1).unwrap();
+        run.swap_scene(&tight, "r2", "r3", PoseMode::Preserve).unwrap();
+        run.set_param("size", json!(2.0)).unwrap();
+        run.advance(1).unwrap();
+        run.swap_scene(&new, "r3", "r2", PoseMode::Preserve).unwrap();
+        run.advance(1).unwrap();
+        assert_eq!(state(&run, "size"), Some(2.0));
 
         // The recording leads to the same state.
         let recording = run.recording();

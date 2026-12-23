@@ -590,6 +590,17 @@ test('live Play -> F1 Pause -> Free-Fly -> Buffers/Overlays -> Shift-Click 3 Ite
     assert.ok(resumed.stamp.tick > frozenTick, `expected tick to advance past ${frozenTick}, got ${resumed.stamp.tick}`)
     assert.equal(resumed.gameplay.state.version, 2, 'resumed tick T+1 must run the live-swapped script')
     assert.equal(resumed.gameplay.state.glow, 2.5, 'the redone parameter must reach the script')
+    // An edit that only takes the parameter away names no value to restore. The edit back finds it anyway.
+    const removed = await pe(['runtime.apply', JSON.stringify({
+      attachment: att, fromBuild: b4, build: b3, requestKey: 'k-remove-param',
+    })], sid)
+    const without = await pe(['runtime.query', JSON.stringify({ attachment: att, parts: ['gameplay'] })], sid)
+    assert.equal(without.gameplay.state.glow, null)
+    assert.equal(removed.rollback.params, undefined, JSON.stringify(removed.rollback))
+    await pe(['runtime.apply', JSON.stringify({ ...removed.rollback, requestKey: 'k-return-param' })], sid)
+    await delay(300)
+    const returned = await pe(['runtime.query', JSON.stringify({ attachment: att, parts: ['gameplay'] })], sid)
+    assert.equal(returned.gameplay.state.glow, 2.5, 'the removed parameter must come back with its value')
     const resumedSel = await pe(['runtime.selection', JSON.stringify({ attachment: att })], sid)
     assert.equal(resumedSel.paused, false)
 

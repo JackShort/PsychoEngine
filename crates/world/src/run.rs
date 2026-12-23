@@ -28,6 +28,8 @@ pub struct Run{
  loading:Option<crate::levels::loader::Loader>,
  edits:Vec<Intervention>,
  transitions:Vec<reload::Transition>,applied:usize,
+ /// Parameter values that a live edit took away, for the edit that undoes it.
+ parted:BTreeMap<String,reload::Parted>,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub nav:Navigation,pub simulation:String,
  template:std::sync::Arc<Project>,pub initial:State,pub inputs:BTreeMap<u32,Vec<Command>>,
@@ -79,7 +81,7 @@ impl Run{
      let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -321,7 +323,7 @@ impl Run{
     *self=fresh; Ok(())
  }
  fn fork_empty(&self)->Result<Self>{
-    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
+    Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
         rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
