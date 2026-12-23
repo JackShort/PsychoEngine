@@ -220,6 +220,7 @@ What a solution needs, read from the code and not tried:
 - **Plugin history together with virtual textures** in one film hasn't been tested. *Small.*
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
 - **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine, after the item above on sending pixels. *Small.*
+- **Level change into an unnamed streamed cell.** *Owner: Claude (Mac), in progress.* A film across `to: "c20_0_0"` stops with "native / WebAssembly level mismatch". The check is in `tests/runtime/cinema-runtime.mjs`, and `named(level)` is the likely cause. *Small.*
 - **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
 
 ## Characters, navigation and physics
@@ -253,21 +254,14 @@ What a solution needs, read from the code and not tried:
 
 ## Sound
 
-### ER-105 · Offline mix budget across a long battle
-
-*Owner: Claude (Mac), in progress.* *Optional. Reproduced in Meridian on `3739de85`.* A 1,687-tick battle fits the documented 30-second limit, yet one `audio.render` rejects it with `mix exceeds 120 million voice units`. Five shorter checks on the same run passed without clipping or dropping voices. This finding concerns offline review.
-
-- **Reproduce.** Use a spatial sample graph playing a 98,880-frame clip at 48 kHz. In a 1,104,000-frame mix, schedule 60 events at `sample: i * 16000` for i from 0 to 59, each at [2, 1, −20] with pitch 1.01 and gain 0.075. The request fails. Schedule the first 30 in the same mix and it succeeds with seven concurrent voices at peak.
-- **Cause.** `crates/world/src/audio/mix/schedule.rs` sums work over the entire request. Each of these frames costs 23 units for positioning, interpolation and spatial processing. The limit is independent of concurrency.
-- **Today.** Meridian uses six-second windows with three seconds of pre-roll in `rts/audio-check.mjs`. This checks levels but cannot guarantee identical samples for a split voice or a long reverb tail. No engine change.
-- **Check.** Consider a bounded block renderer retaining the listener clock, voice cursors and filter state between blocks. Compare PCM and drop decisions against a short accepted take, then render the 60 events twice, checking for identical samples and no boundary discontinuity. Epic's [deterministic audio mode](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/AudioMixer/EAudioDeviceRenderMode) renders a fixed amount per game tick, a useful comparison for replay.
-
-- **ER-69, room reverb in streamed interiors.** *Owner: Claude (Mac), in progress.* `graphMix.zones` describes up to 16 fixed zones. Tie a zone to a room entity while its cell is resident, with a short fade when it leaves. Check a clap inside, outside and in the doorway, after travel both ways and after a floating-origin shift. *Medium, optional.*
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
 - **Undo of a removed parameter.** *Owner: Claude, in progress.* When an edit only removes a graph parameter, keep its value so that undo brings it back. *Small.*
 - **Redo of a live edit.** *Owner: Claude, in progress.* The desktop player can undo one but has no command to apply it again. *Small, low priority.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
-- **Cue aliases.** *Owner: Claude (Mac), in progress.* `{'graph': 'growl', 'pitch': 0.94}` were compared only in the offline mixer. Check them live and after a restore. *Small.*
+- **One-shots after a seek or load.** *Owner: Claude (Mac), in progress.* Seek back to just before a sound, and it stays silent: both players count it as a repeat (`duplicates` in the audio report). To see it, play a clap at tick 130 and `seek` to 126. `seen` in `web/audio.mjs` and `crates/desktop/src/audio/mixer.rs` survives the restore. The opposite happens too: after a load, a clap from about 11 ticks before the save sounds again. That cause isn't traced. *Small, worth doing.*
+- **3D sound in a streamed world with 256 m cells.** *Owner: Claude (Mac), in progress.* `audio.render` with a `run` stops with "Invalid terrain sampling dimensions" after about 420 ticks of fast travel. Cells of 128 m work. The occlusion rays call `check` in `crates/world/src/physics/surface.rs`, which allows a terrain center up to 512 m from the origin. That is probably the limit it meets, but it isn't confirmed. *Small to medium.*
+- **Sound in the two preview workers.** *Owner: Claude (Mac), in progress.* The browser one doesn't measure occlusion (`tools/preview.mjs`), the native one does. The native one fades its room send in over the first 0.1 s, so a clap at tick 2 has about half the tail. *Small.*
+- **Frame shifts of a streamed world.** Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
 
 ## Input and interface
 
