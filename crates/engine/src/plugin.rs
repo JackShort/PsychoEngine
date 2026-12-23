@@ -363,6 +363,30 @@ impl SchemaRegistry {
     }
 }
 
+/// The plugins of this repository and the families that their commands and
+/// patch operations begin with. An engine built without one of them can still
+/// name it.
+const FAMILIES: &[(PluginId, &[&str])] = &[
+    ("atmosphere", &["atmosphere"]),
+    ("audio", &["audio"]),
+    ("character-animation", &["animation"]),
+    ("cinema", &["film", "sequence", "view"]),
+    ("cloth", &["cloth"]),
+    ("crowds", &["crowds"]),
+    ("destruction", &["destruction"]),
+    ("fluids", &["fluids"]),
+    ("importers", &["fab", "models"]),
+    ("navigation", &["navigation"]),
+    ("network", &["network"]),
+    ("npc", &["npc"]),
+    ("ocean", &["ocean", "water"]),
+    ("pcg", &["geometry"]),
+    ("ui", &["ui"]),
+    ("vegetation", &["vegetation"]),
+    ("vehicles", &["vehicles"]),
+    ("vfx", &["vfx"]),
+];
+
 /// Authoring-side trait implemented by Tier 1 compiled plugin crates.
 pub trait AuthorPlugin: Send + Sync + 'static {
     fn id(&self) -> PluginId;
@@ -531,6 +555,22 @@ impl AuthorPluginRegistry {
 
     pub fn schema(&self, name: &str) -> Option<&SchemaDef> {
         self.schemas.get(name)
+    }
+
+    /// The plugin that an operation nobody here knows may belong to, if this
+    /// engine was built without it.
+    pub fn left_out(&self, operation: &str) -> Option<PluginId> {
+        let family = operation.split('.').next().unwrap_or_default();
+        let (plugin, _) = FAMILIES.iter().find(|(_, families)| families.contains(&family))?;
+        (!self.contains(plugin)).then_some(*plugin)
+    }
+
+    /// The same as a sentence for the author.
+    pub fn left_out_note(&self, operation: &str) -> Option<String> {
+        self.left_out(operation).map(|plugin| {
+            let family = operation.split('.').next().unwrap_or_default();
+            format!("This engine was built without the {plugin} plugin, which has more {family} operations")
+        })
     }
 
     /// Invoke [`AuthorPlugin::validate_project`] for every registered plugin active in

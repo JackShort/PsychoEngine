@@ -240,10 +240,6 @@ What a solution needs, read from the code and not tried:
 - **Calls between the engine and scripts.** *Owner: Claude (Windows), in progress.* Each call of a script module builds its rows as JSON, the script engine turns them into its own values, and the answer comes back the same way (`crates/world/src/sdk/dispatch.rs`). With 1,000 active behaviours that should cost a third of what it does now, with the same digests, saves and error texts. *Large, measured first.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
-## Custom builds
-
-- **Commands of a plugin that was left out.** *Owner: Claude (gaps-work), in progress.* In a `--target pe` build without `pe-pcg`, `geometry.convex` and the other `geometry` commands only answer `unknown_operation`, "Use search to find an available operation". `get` in `crates/engine/src/registry.rs` knows no command of a plugin that isn't linked. A game that needs `pe-navigation` or `pe-npc` does name the plugin. Check with `pe build --custom --target pe --plugins ocean --compile` and one `geometry` command. *Small.*
-
 ## Shipping a desktop game
 
 - **New lines for Linux that nobody has compiled.** They were written on a Windows PC, which only has the targets for Windows and the browser. A mistake there stops the build of the player. On a Mac they compile, and `tests/e2e/desktop_lifecycle.py` passes its parts on sleep, controllers, recovery, a second copy and the window. `Sleep` in `crates/desktop/src/system.rs` notices sleep from two clocks. `front` in the same file and `crates/desktop/src/instance.rs` bring the first copy to the front. *Check only:* `cargo test -p desktop`, then `python3 tests/e2e/desktop_lifecycle.py`, then start a game twice by hand.

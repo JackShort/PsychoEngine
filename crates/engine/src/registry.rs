@@ -218,6 +218,11 @@ pub fn all_commands()->Vec<Command>{
 pub fn get(name:&str)->Result<Command>{
     if let Some(cmd)=COMMANDS.iter().find(|c|c.name==name){return Ok(*cmd)}
     if let Some(def)=crate::plugin::global_author_registry().command(name){return Ok(def.as_command())}
+    let plugins=crate::plugin::global_author_registry();
+    if let Some(note)=plugins.left_out_note(name){
+        return fault("unknown_operation",&format!("{note}. Build it with that plugin, or use search to find an available operation"),
+            json!({"name":name,"plugin":plugins.left_out(name)}))
+    }
     fault("unknown_operation","Use search to find an available operation",json!({"name":name}))
 }
 fn schema(fields:&str,extra:bool)->Value{

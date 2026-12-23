@@ -95,6 +95,20 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         );
     }
 
+    // An engine without a plugin can still say whose command it doesn't know.
+    register_all_18_plugins();
+    let (all, none) = (engine::plugin::global_author_registry(), engine::plugin::AuthorPluginRegistry::new());
+    for plugin in all.iter() {
+        let mut own = engine::plugin::CommandRegistry::new();
+        plugin.register_commands(&mut own).unwrap();
+        for cmd in own.iter() {
+            assert_eq!((none.left_out(cmd.name), all.left_out(cmd.name)), (Some(plugin.id()), None), "{}", cmd.name);
+        }
+    }
+    let note = none.left_out_note("geometry.convex").unwrap();
+    assert!(note.contains("without the pcg plugin"), "{note}");
+    assert_eq!(none.left_out_note("scene.rename"), None);
+
     // Spot-check all 7 Group B plugin command families (109 commands total across Wave 5A+5B).
     for op in [
         // pe-network (25)

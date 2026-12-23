@@ -688,7 +688,8 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             if let Some(res)=crate::plugin::global_author_registry().apply_patch_op_value(key,op,p){
                 return res;
             }else{
-                bail!("unknown operation {key}")
+                let note=crate::plugin::global_author_registry().left_out_note(key).map_or(String::new(),|n|format!(". {n}"));
+                bail!("unknown operation {key}{note}")
             }
         }
     }
