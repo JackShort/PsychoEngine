@@ -14,16 +14,12 @@ Ubuntu Light and Hack Regular are the built-in interface fonts. Their notices ar
 
 Oxc credits [Joshua Barretto’s ariadne](https://github.com/zesterer/ariadne/blob/e3cb394cb56ecda116a0a1caecd385a49e7f6662/src/draw.rs) for display characters, Rolldown and Rollup for global identifier lists, and Babel and TypeScript for parser behavior.
 
-Taffy credits num-traits for its no_std float helpers. Wasmi credits dtolnay’s typeid for a TypeId technique. The WebAssembly parser cites the validation algorithm in the WebAssembly specification.
+Taffy credits num-traits for its no_std float helpers.
 
 ## License texts and attribution
 
 - [John Slegers emoji icon font, MIT](font-emoji-icon-mit.txt) — epaint_default_fonts-0.32.3
 - [SIL Open Font License 1.1 for Noto Emoji Regular](font-noto-emoji-ofl.txt) — epaint_default_fonts-0.32.3
-- [Mozilla Foundation 2018, Apache 2.0](mozilla-2018.txt) — wasmparser-0.228.0
-- [Mozilla Foundation 2019, Apache 2.0](mozilla-2019.txt) — wasmparser-0.228.0
-- [Mozilla Foundation 2020, Apache 2.0](mozilla-2020.txt) — wasmparser-0.228.0
-- [Mozilla Foundation 2024, Apache 2.0](mozilla-2024.txt) — wasmparser-0.228.0
 - [Rust Project Developers, arena allocation](oxc-arena-rust.txt) — oxc_allocator-0.159.0
 - [Boa, MIT](oxc-boa.txt) — oxc_ecmascript-0.159.0
 - [Bumpalo, MIT](oxc-bumpalo-arena.txt) — oxc_allocator-0.159.0
