@@ -177,8 +177,8 @@ function handle(e){if(e.action==="begin")command("start")}""")),
     assert change["single"][0] < .5 and change["single"][1] < .001, change
     assert change["single"][0] < change["tight"][0] and change["tight"][1] < .02, change
 
-    rows = play(second["executable"], [s for name, lens in WALLS.items() for s in look(name, lens, 300)]
-                + look("front-again", FRONT, 300), out / "played", args.size)
+    rows = play(second["executable"], [s for name, lens in WALLS.items() for s in look(name, lens, 300, streamed=True)]
+                + look("front-again", FRONT, 300, streamed=True), out / "played", args.size)
     for name, g in rows.items():
         pool, cut = g["memoryPools"]["geometry"], g["geometry"]["visuals"]["refinement"]["latest"]
         print(name, json.dumps(dict(limit=round(pool["limit"] / MIB), used=round(pool["used"] / MIB, 1), evictions=pool["evictions"],

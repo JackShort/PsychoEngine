@@ -1455,12 +1455,7 @@ impl Platform {
                             self.view.size.scale = self.resolution.scale;
                         }
                     }
-                    self.telemetry = json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
-                        // The pass timings since the last report, what geometry drew and CPU times, for measurement scripts.
-                        "gpu":gpu,"geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
-                        "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":frame,"tick":tick,
-                        "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-                        "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"gpu":gpu,"output":report["output"]});
+                    self.telemetry = self.describe_graphics(&report, level, gpu, tick);
                 }
             }
         }
@@ -1693,7 +1688,21 @@ impl Platform {
             self.title = title;
         }
     }
+    /// The renderer's figures for measurement scripts: what geometry drew, CPU
+    /// times, and the pass timings since the last [`Event::Statistics`].
+    fn describe_graphics(&self, report: &Value, level: impl serde::Serialize, gpu: impl serde::Serialize, tick: u32) -> Value {
+        json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
+            "geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
+            "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
+            "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
+            "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"gpu":gpu,"output":report["output"]})
+    }
     pub fn inspect(&mut self) -> Value {
+        // Whoever asks wants the picture on screen, not that of up to 31 frames ago.
+        if self.telemetry["frame"].is_u64() && let Some(report) = self.runtime.graphics() {
+            let tick = self.runtime.game.tick();
+            self.telemetry = self.describe_graphics(&report, &self.telemetry["level"], &self.telemetry["gpu"], tick);
+        }
         let mut frames: Vec<f64> = self.intervals.iter().copied().collect();
         frames.sort_by(f64::total_cmp);
         let pct = |p: f64| frames.get((p * frames.len() as f64) as usize).copied().unwrap_or(0.);

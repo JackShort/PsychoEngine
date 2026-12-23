@@ -99,8 +99,8 @@ def wait(frames):
     return {"wait": {"frames": frames}}
 
 
-def look(name, lens, frames=240):
-    return [platform("camera", lens=lens, cut=True), wait(frames), {"inspect": name + ".json"}, {"capture": name + ".png"}]
+def look(name, lens, frames=240, **until):
+    return [platform("camera", lens=lens, cut=True), {"wait": dict(frames=frames, **until)}, {"inspect": name + ".json"}, {"capture": name + ".png"}]
 
 
 def play(name, app, steps, out, size):

@@ -147,6 +147,11 @@ fn finish_shell(shell: &mut Platform) {
     }
 }
 
+/// How many frames in a row a view must miss nothing to count as streamed in.
+/// Requests come back from the graphics card a few frames late, and streamed
+/// cells are asked for on every eighth frame.
+const STREAMED_FRAMES: u32 = 16;
+
 /// Scripted input for tests. Each step waits, then acts through the same
 /// entry points the window's own events use.
 struct Script {
@@ -155,6 +160,8 @@ struct Script {
     base: PathBuf,
     since: Instant,
     frames: u64,
+    /// Frames in a row for which nothing streamed was missing.
+    streamed: u32,
     release: Vec<String>,
     modifiers: render::input::Modifiers,
     capture: Option<PathBuf>,
@@ -168,7 +175,7 @@ impl Script {
             _ => return Err("A script is a JSON array of steps".into()),
         };
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        Ok(Self { steps, next: 0, base, since: Instant::now(), frames: 0, release: vec![], modifiers: Default::default(), capture: None, deadline: Instant::now() + std::time::Duration::from_secs(180) })
+        Ok(Self { steps, next: 0, base, since: Instant::now(), frames: 0, streamed: 0, release: vec![], modifiers: Default::default(), capture: None, deadline: Instant::now() + std::time::Duration::from_secs(180) })
     }
 }
 
@@ -377,6 +384,9 @@ impl Host {
         };
         if presented {
             script.frames += 1;
+            if script.steps.get(script.next).is_some_and(|step| step["wait"]["streamed"] == true) {
+                script.streamed = if live.shell.runtime.streaming() { 0 } else { script.streamed + 1 };
+            }
             if let Some(path) = script.capture.take() {
                 let view = live.shell.runtime.view.as_mut().ok_or("no renderer")?;
                 view.pump();
@@ -421,6 +431,7 @@ impl Host {
                 && wait["windowMode"].as_str().is_none_or(|wanted| live.shell.display.settled_at(wanted))
                 && wait["node"].as_str().is_none_or(|id| node(live, id).is_some())
                 && wait["ms"].as_f64().is_none_or(|ms| script.since.elapsed().as_secs_f64() * 1000. >= ms)
+                && (wait["streamed"] != true || script.streamed >= STREAMED_FRAMES)
                 && wait["phase"].as_str().is_none_or(|p| p == phase)
                 && wait["tick"].as_u64().is_none_or(|t| tick as u64 >= t);
             if !ready {
@@ -431,6 +442,7 @@ impl Host {
             script.since = Instant::now();
             script.deadline = script.since + std::time::Duration::from_secs(120);
             script.frames = 0;
+            script.streamed = 0;
             let file = |v: &Value| v.as_str().map(|name| script.base.join(name));
             // A held physical modifier affects later steps, just as it
             // does in the window. Explicit flags still work for one step.

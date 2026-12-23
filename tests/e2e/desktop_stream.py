@@ -80,13 +80,17 @@ def band(path):
 
 
 def window(p, binary, work, until, shots):
-    """Play the export in a window with no level request, then replay its inputs headless."""
+    """Play the export in a window with no level request, then replay its inputs headless.
+
+    A busy computer reads and installs more slowly than the hero walks, so the
+    pictures and the report wait for the view's packages as well as for a tick.
+    """
     work.mkdir(parents=True, exist_ok=True)
     steps = [{"wait": {"phase": "menu"}}, {"wait": {"frames": 10}}, {"tap": "Enter"},
              {"wait": {"phase": "playing"}}]
     for tick, name in shots:
-        steps += [{"wait": {"tick": tick}}, {"capture": name + ".png"}]
-    steps += [{"wait": {"tick": until}}, {"inspect": "play.json"}, {"record": "played.json"}, {"exit": True}]
+        steps += [{"wait": {"tick": tick, "streamed": True}}, {"capture": name + ".png"}]
+    steps += [{"wait": {"tick": until, "streamed": True}}, {"inspect": "play.json"}, {"record": "played.json"}, {"exit": True}]
     (work/"script.json").write_text(json.dumps(steps))
     proc = subprocess.run([str(binary), "--size", "960x600", "--audio", "null", "--data", str(work/"data"),
                            "--script", str(work/"script.json")], capture_output=True, text=True, timeout=600, cwd=work)

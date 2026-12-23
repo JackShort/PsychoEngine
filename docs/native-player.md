@@ -373,7 +373,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 | Step | Effect |
 | --- | --- |
-| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change. |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. |
 | `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers for one step. To hold a side across steps, press `AltRight`, for example, then release it with `{"key":"AltRight","down":false}`. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |

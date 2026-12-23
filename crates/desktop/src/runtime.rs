@@ -382,6 +382,16 @@ impl Launch {
 fn prepared(packet: &[u8]) -> bool {
     packet.starts_with(b"MLV1") || encoded(packet)
 }
+fn graphics_report(view: &mut View, pages: &VirtualPageStream) -> Value {
+    let mut report = view.report();
+    if report["virtualTexture"]["enabled"] == true
+        && let Some(vt) = report["virtualTexture"].as_object_mut()
+    {
+        vt.insert("transfer".into(), pages.report());
+    }
+    report
+}
+
 fn encoded(packet: &[u8]) -> bool {
     packet.starts_with(b"MLB1")
 }
@@ -1282,6 +1292,15 @@ impl StreamedCellFeed {
                 self.collect(job);
             }
         }
+    }
+
+    /// Whether packages that the view asks for are still to come. One that has
+    /// failed for good is not.
+    fn waiting(&self) -> bool {
+        let Some(want) = &self.stats else { return true };
+        let lost = |key: &str| self.failed.get(key).is_some_and(|n| *n >= 3);
+        let names = |field: &str| want[field].as_array().into_iter().flatten().filter_map(Value::as_str);
+        !self.flight.is_empty() || !self.ready.is_empty() || names("cells").chain(names("pages")).any(|key| !lost(key))
     }
 
     pub fn report(&self) -> Value {
@@ -3058,6 +3077,23 @@ impl Runtime {
             self.load(name, Loaded::Page(id));
         }
     }
+    /// What the renderer holds and drew last. [`Event::Statistics`] brings it
+    /// on every 32nd frame only.
+    pub fn graphics(&mut self) -> Option<Value> {
+        self.view.as_mut().map(|view| graphics_report(view, &self.virtual_pages))
+    }
+    /// Whether the view still waits for streamed content: packages of cells,
+    /// geometry pages or texture tiles. The renderer learns what a view needs
+    /// a few frames after it was drawn, so ask over several frames.
+    pub fn streaming(&mut self) -> bool {
+        if self.cells.as_ref().is_some_and(StreamedCellFeed::waiting) || self.awaiting_visible_base() {
+            return true;
+        }
+        let Some(View::Spatial(r)) = &mut self.view else {
+            return false;
+        };
+        r.requests().iter().any(|&id| !self.failed.contains(&(id as i64))) || !r.virtual_requests().is_empty()
+    }
     /// Hand the renderer the prepared virtual pages that its next upload has
     /// room for and start those its tile feedback wants most.
     fn stream_virtual(&mut self) {
@@ -3452,12 +3488,7 @@ impl Runtime {
                 .then(|| self.source["game"]["scene"].as_str().unwrap_or_default().to_string());
             // The report reads the latest timestamp row without taking it,
             // so it goes before the rows are drained.
-            let mut report = view.report();
-            if report["virtualTexture"]["enabled"] == true
-                && let Some(vt) = report["virtualTexture"].as_object_mut()
-            {
-                vt.insert("transfer".into(), self.virtual_pages.report());
-            }
+            let report = graphics_report(view, &self.virtual_pages);
             let gpu = view.timings();
             self.times.gpu(&gpu, report["device"]["timestampsAvailable"] != false);
             self.events.push(Event::Statistics {
