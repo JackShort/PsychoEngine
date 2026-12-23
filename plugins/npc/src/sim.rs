@@ -423,6 +423,12 @@ impl PluginState for NpcPluginState {
     }
 }
 
+/// Where an actor at `pos` stands. The lowest point of its body, or `pos` without one.
+fn feet(physics: &world::Physics, id: &str, pos: [f32; 3]) -> Vec3 {
+    let y = physics.bounds(id).map_or(pos[1], |(min, _)| min[1]);
+    Vec3::new(pos[0], y, pos[2])
+}
+
 fn record_probe(
     state: &mut NpcPluginState,
     actor_id: &str,
@@ -540,7 +546,7 @@ impl SimPlugin for NpcPlugin {
                     continue;
                 }
                 let pos = canon_vec3(pose.translation);
-                let walkable = nav.is_walkable(Vec3::from_array(pos));
+                let walkable = nav.is_walkable(feet(ctx.physics, id, pos));
                 record_probe(
                     s,
                     id,
@@ -557,7 +563,7 @@ impl SimPlugin for NpcPlugin {
                     continue;
                 }
                 let pos = canon_vec3(pose.translation);
-                let walkable = nav.is_walkable(Vec3::from_array(pos));
+                let walkable = nav.is_walkable(feet(ctx.physics, id, pos));
                 record_probe(
                     s,
                     id,
@@ -672,7 +678,7 @@ mod tests {
 
     impl NavProvider for MockNavState {
         fn is_walkable(&self, point: Vec3) -> bool {
-            point.z <= self.max_z
+            point.z <= self.max_z && point.y.abs() < 0.75
         }
     }
 
@@ -809,7 +815,14 @@ mod tests {
         reg.register(MockNavPlugin).unwrap();
 
         let stage = Stage::from_project(&p);
+        // The floor counts at the feet of a body and not at its centre, 0.9 m higher.
         let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+        for e in &p.scene.entities {
+            let t = &e.components.transform;
+            if let Some(body) = &e.components.body {
+                physics.insert(&e.id, body, t.translation, t.rotation).unwrap();
+            }
+        }
         let mut poses = BTreeMap::new();
         poses.insert(
             "guard".into(),
