@@ -354,7 +354,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller, as `tests/split.mjs` does in the browser. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
-`tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays.
+`tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays. Both preview workers also draw the walk, complete from their first picture on.
 
 ```sh
 ./scripts/with-env python3 -B tests/e2e/desktop_stream.py --engine target/release/engine --client target/client

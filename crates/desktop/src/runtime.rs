@@ -14,7 +14,7 @@ use std::{
         Arc,
         mpsc::{Receiver, Sender, channel},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use winit::window::Window;
 
@@ -867,10 +867,15 @@ trait CellSink {
 struct RendererCellSink<'a> {
     renderer: &'a mut Renderer,
     game: &'a Game,
+    /// Where the next picture is taken from, instead of the last one.
+    eye: Option<[f32; 3]>,
 }
 impl CellSink for RendererCellSink<'_> {
     fn cell_wants(&mut self) -> Value {
-        parse(&self.renderer.cell_wants(self.game))
+        parse(&match self.eye {
+            Some([x, y, z]) => self.renderer.cell_wants_at(self.game, x, y, z),
+            None => self.renderer.cell_wants(self.game),
+        })
     }
     fn cell_data(&mut self, text: &str) -> Res<()> {
         self.renderer.cell_data(text)
@@ -1092,54 +1097,50 @@ impl StreamedCellFeed {
         self.enqueue(key.to_string(), envelope, true);
     }
 
-    fn collect(&mut self) {
-        while let Ok((key, kind, result)) = self.rx.try_recv() {
-            self.flight.remove(&key);
-            let bytes = match result {
-                Ok(b) => {
-                    self.bytes += b.len() as u64;
-                    b
-                }
-                Err(_) => {
+    fn collect(&mut self, (key, kind, result): (String, StreamJobKind, Res<Vec<u8>>)) {
+        self.flight.remove(&key);
+        let bytes = match result {
+            Ok(b) => {
+                self.bytes += b.len() as u64;
+                b
+            }
+            Err(_) => return self.record_failure(key),
+        };
+        match kind {
+            StreamJobKind::Manifest(page_name) => {
+                if self.handle_manifest_bytes(&key, &page_name, &bytes).is_err() {
                     self.record_failure(key);
-                    continue;
                 }
-            };
-            match kind {
-                StreamJobKind::Manifest(page_name) => {
-                    if self.handle_manifest_bytes(&key, &page_name, &bytes).is_err() {
-                        self.record_failure(key);
-                    }
+            }
+            StreamJobKind::Bundle(page_name) => {
+                if self.handle_bundle_bytes(&page_name, &bytes).is_err() {
+                    self.record_failure(key);
                 }
-                StreamJobKind::Bundle(page_name) => {
-                    if self.handle_bundle_bytes(&page_name, &bytes).is_err() {
-                        self.record_failure(key);
-                    }
+            }
+            StreamJobKind::Page => {
+                if let Some(pname) = parse_stream_page_key(&key)
+                    && let Some(m) = self.manifests.get(&pname)
+                    && (bytes.len() as u64 != m.page_bytes
+                        || sha256_hex_bytes(&bytes) != m.page_sha256)
+                {
+                    return self.record_failure(key);
                 }
-                StreamJobKind::Page => {
-                    if let Some(pname) = parse_stream_page_key(&key)
-                        && let Some(m) = self.manifests.get(&pname)
-                        && (bytes.len() as u64 != m.page_bytes
-                            || sha256_hex_bytes(&bytes) != m.page_sha256)
-                    {
-                        self.record_failure(key);
-                        continue;
-                    }
-                    match String::from_utf8(bytes) {
-                        Ok(text) => self.enqueue(key, text, true),
-                        Err(_) => self.record_failure(key),
-                    }
-                }
-                StreamJobKind::InlineCell => match String::from_utf8(bytes) {
+                match String::from_utf8(bytes) {
                     Ok(text) => self.enqueue(key, text, true),
                     Err(_) => self.record_failure(key),
-                },
+                }
             }
+            StreamJobKind::InlineCell => match String::from_utf8(bytes) {
+                Ok(text) => self.enqueue(key, text, true),
+                Err(_) => self.record_failure(key),
+            },
         }
     }
 
-    fn tick_sink(&mut self, bundle: &Bundle, sink: &mut dyn CellSink) {
-        self.collect();
+    fn install(&mut self, sink: &mut dyn CellSink) {
+        while let Ok(job) = self.rx.try_recv() {
+            self.collect(job);
+        }
         while let Some((key, payload, count_install)) = self.ready.pop_front() {
             self.queued.remove(&key);
             match sink.cell_data(&payload) {
@@ -1151,14 +1152,23 @@ impl StreamedCellFeed {
                 Err(_) => self.record_failure(key),
             }
         }
+    }
+
+    fn tick_sink(&mut self, bundle: &Bundle, sink: &mut dyn CellSink) {
+        self.install(sink);
         let frame = self.frame;
         self.frame += 1;
-        if frame % self.every != 0 {
-            return;
+        if frame % self.every == 0 {
+            let want = sink.cell_wants();
+            self.request(bundle, want);
         }
-        let want = sink.cell_wants();
+    }
+
+    /// Ask for what is missing, a few files at a time. Returns how many cells
+    /// and pages that is.
+    fn request(&mut self, bundle: &Bundle, want: Value) -> usize {
         if want.is_null() {
-            return;
+            return 0;
         }
         let names = |field: &str| -> Vec<String> {
             want[field]
@@ -1170,6 +1180,7 @@ impl StreamedCellFeed {
         };
         let want_cells = names("cells");
         let want_pages = names("pages");
+        let missing = want_cells.len() + want_pages.len();
         self.stats = Some(want.clone());
 
         for key in want_cells {
@@ -1223,13 +1234,54 @@ impl StreamedCellFeed {
             }
             self.spawn_job(bundle, key, StreamJobKind::Page);
         }
+        missing
     }
 
     /// Install what arrived, then every few frames request missing pages,
     /// manifests, bundles or cells.
     pub fn tick(&mut self, bundle: &Bundle, renderer: &mut Renderer, game: &Game) {
-        let mut sink = RendererCellSink { renderer, game };
+        let mut sink = RendererCellSink { renderer, game, eye: None };
         self.tick_sink(bundle, &mut sink);
+    }
+
+    /// Load everything a picture from `eye` shows before it is drawn. Returns
+    /// how many cells and pages are missing after `limit`, or because their
+    /// files can't be used. `step` runs between files and can end the wait.
+    pub fn finish(
+        &mut self,
+        bundle: &Bundle,
+        renderer: &mut Renderer,
+        game: &Game,
+        eye: [f32; 3],
+        limit: Duration,
+        step: impl FnMut() -> Res<()>,
+    ) -> Res<usize> {
+        self.finish_sink(bundle, &mut RendererCellSink { renderer, game, eye: Some(eye) }, limit, step)
+    }
+
+    fn finish_sink(
+        &mut self,
+        bundle: &Bundle,
+        sink: &mut dyn CellSink,
+        limit: Duration,
+        mut step: impl FnMut() -> Res<()>,
+    ) -> Res<usize> {
+        let start = Instant::now();
+        loop {
+            step()?;
+            self.install(sink);
+            let want = sink.cell_wants();
+            let missing = self.request(bundle, want);
+            let idle = self.flight.is_empty() && self.ready.is_empty();
+            if missing == 0 || idle || start.elapsed() >= limit {
+                return Ok(missing);
+            }
+            if self.ready.is_empty()
+                && let Ok(job) = self.rx.recv_timeout(Duration::from_millis(20))
+            {
+                self.collect(job);
+            }
+        }
     }
 
     pub fn report(&self) -> Value {
@@ -4715,6 +4767,15 @@ mod tests {
         assert_eq!(sink.installed_cells.len(), 2);
         assert_eq!(sink.installed_pages.len(), 1);
         assert_eq!(sink.manifests_seen, 1);
+        // A capture loads the same without drawing a frame.
+        let mut whole = StreamedCellFeed::new(&json!({"stream": {"manifest": {"mode": "paged"}}}));
+        let (cells, pages) = (std::mem::take(&mut sink.installed_cells), std::mem::take(&mut sink.installed_pages));
+        let minute = Duration::from_secs(60);
+        assert_eq!(whole.finish_sink(&bundle_ok, &mut sink, minute, || Ok(())), Ok(0));
+        assert_eq!((&sink.installed_cells, &sink.installed_pages), (&cells, &pages));
+        sink.installed_cells.clear();
+        let none = Duration::ZERO;
+        assert_eq!(StreamedCellFeed::new(&Value::Null).finish_sink(&bundle_ok, &mut sink, none, || Ok(())), Ok(2));
         let rep = feed.report();
         assert_eq!(rep["failed"], 0);
         assert_eq!(rep["manifestsLoaded"], 1);
@@ -4763,6 +4824,11 @@ mod tests {
         assert!(!sink_bad.installed_cells.contains("stream/cells/c1_0_0.json"));
         assert_eq!(feed_bad.failed.get("stream/cells/c1_0_0.json"), Some(&3));
         assert!(feed_bad.report()["failed"].as_u64().unwrap() >= 1);
+        // A capture ends its wait too, and counts what is missing.
+        sink_bad.installed_cells.clear();
+        let mut whole = StreamedCellFeed::new(&json!({"stream": {"manifest": {"mode": "paged"}}}));
+        assert_eq!(whole.finish_sink(&bundle_bad, &mut sink_bad, minute, || Ok(())), Ok(1));
+        assert!(sink_bad.installed_cells.contains("stream/cells/c0_0_0.json"));
 
         // 3. Inline mode preserves full backward compatibility.
         let (dir_inline, bundle_inline) = write_bundle(

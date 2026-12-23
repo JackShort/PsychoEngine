@@ -163,6 +163,10 @@ The agent test needs the release engine, the Wasm client (`./scripts/build.sh`) 
 
 `tests/e2e/desktop_stream.py` plays the same world in the desktop player. It needs the player from `scripts/native.sh`. See [checking parity](native-player.md#checking-parity).
 
+### Previews
+
+`render.capture` and `render.sweep` load every page and cell a view needs before they draw it, and do the same for each frame of a clip. The first picture is therefore as complete as the next, with either backend. The result's `streamedCells` has one entry per view with `missing` and `settled`, and a sweep has it on each tile. `settled:false` means that ground or objects are missing from the picture, because a file can't be used or because loading took longer than a minute.
+
 ### Offline film capture
 
 A streamed film resolves every region against the shared scenery graph. Its

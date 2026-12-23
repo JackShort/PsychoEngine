@@ -122,11 +122,12 @@ async function loadScene(q){
     await page.evaluate(installReplay)
     const app='app-'+build
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
-    await page.evaluate(async()=>{
+    await page.evaluate(async app=>{
+      if(world.game.play?.levels?.cells?.stream)window.finishCells=(await import('./'+app+'/levels.mjs')).finishCellFrame
       for(const p of meta.pages.slice(1))await load(p.id)
       window.opening=g.save()
       window.openingLevel=g.levelStatus?JSON.parse(g.levelStatus())?.id:null
-    })
+    },app)
     await active?.page.close()
     active={page,key,signature,width,height,code:read("orders.psbc"),build}
     return {warm,loaded:true}
@@ -213,6 +214,21 @@ async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measure
     if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
     await previewStep()
   }
+  // Every frame shows all of a streamed world that its camera can see. A
+  // file that can't be used, or a minute of loading, leaves the rest out.
+  let cells
+  if(window.finishCells){
+    const end=performance.now()+60000
+    let missing=0
+    await finishCells(r,g,eye,path=>{
+      if(performance.now()>end)throw Error('Streamed cells took too long')
+      return fetchItem(path)
+    }).catch(()=>{
+      const want=JSON.parse(r.cellWantsAt(g,...eye))
+      missing=want.cells.length+want.pages.length
+    })
+    cells={missing,settled:!missing}
+  }
   const observed={measureDraw:measureDraw??undefined,...(debug?{debug}:{})}
   // A held view loads all its tiles before the warmup, which starts afresh.
   // These draws are always beauty, since only that pass asks for tiles.
@@ -229,7 +245,7 @@ async function drawView({spec,tick,interfaceMode,count,first,jitter=true,measure
     for(let i=0;i<bytes.length;i+=32768)layer+=String.fromCharCode(...bytes.subarray(i,i+32768))
     layer=btoa(layer)
   }
-  return {lens,tiles,layer}
+  return {lens,tiles,layer,cells}
 }
 function wavHeader(samples){
   const len=samples*4
@@ -485,7 +501,7 @@ async function sweep(q,status,page){
     const commandDigest=hash(JSON.stringify([row.state,row.commands??[]]))
     for(const sample of row.samples){
       const {camera:spec,tick,label}=sample
-      const {lens,tiles:virtualTiles}=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter,measureDraw:q.measureDraw})
+      const {lens,tiles:virtualTiles,cells:streamedCells}=await page.evaluate(drawView,{spec,tick,count:warmup+1,first:true,jitter,measureDraw:q.measureDraw})
       const stamp=await page.evaluate(inspectTile,{ranges:q.ranges??[],queries:q.extensionQueries,measureDraw:q.measureDraw})
       if(q.measureDraw){
         const mask=Buffer.from(stamp.coverage.png,'base64')
@@ -498,7 +514,7 @@ async function sweep(q,status,page){
       fs.writeFileSync(path.join(work,'tile-'+tiles.length+'.png'),png)
       images.push(png.toString('base64'))
       step('frames',tiles.length+1,total)
-      tiles.push({series:index,seed,seat,label,commandDigest,lens,sha256:hash(png),...(virtualTiles&&{virtualTiles}),...stamp})
+      tiles.push({series:index,seed,seat,label,commandDigest,lens,sha256:hash(png),...(virtualTiles&&{virtualTiles}),...(streamedCells&&{streamedCells}),...stamp})
     }
   }
   } finally {
@@ -548,16 +564,17 @@ async function capture(q){
   if(q.series)return sweep(q,status,page)
   const digest=await page.evaluate(pose,{tick,recording:q.recording})
   if(q.interface)await page.evaluate(openInterface,{options:q.interface,size:[width,height],app:'app-'+active.build,tick,profile:q.compact?'compact':'standard'})
-  const lenses=[],images=[],virtualTiles=[]
+  const lenses=[],images=[],virtualTiles=[],streamedCells=[]
   let done=0
   step('frames',0,views.length*frames)
   if(frames>1)fs.mkdirSync(path.join(work,'png'))
   for(const spec of views){
     for(let i=0;i<frames;i++){
       const t=tick+Math.round(i*60/fps)
-      const {lens,tiles,layer}=await page.evaluate(drawView,{spec,tick:t,interfaceMode:q.interface?.mode,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
+      const {lens,tiles,layer,cells}=await page.evaluate(drawView,{spec,tick:t,interfaceMode:q.interface?.mode,count:i===0?warmup+1:1,first:i===0,jitter:q.jitter,debug:q.debug||0})
       const image=await page.screenshot({type:'png',timeout:15000})
       if(i===0){images.push(image.toString('base64'));lenses.push(lens);if(tiles)virtualTiles.push(tiles)}
+      if(cells&&(i===0||!cells.settled))streamedCells[images.length-1]=cells
       if(layer)fs.writeFileSync(path.join(work,'interface-'+(images.length-1)+'.rgba'),layer,'base64')
       if(frames>1)fs.writeFileSync(path.join(work,'png',String(i).padStart(6,'0')+'.png'),image)
       step('frames',++done,views.length*frames)
@@ -599,7 +616,7 @@ async function capture(q){
   },{images,width,height})
   fs.writeFileSync(path.join(work,'image.png'),sheet??images[0],'base64')
   fs.writeFileSync(path.join(work,'thumb.jpg'),thumb,'base64')
-  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(audioReport?{audioReport}:{})}
+  return {...status,frames,fps,tick,digest,warmup,lenses,resolution:[width,height],...(virtualTiles.length&&{virtualTiles}),...(streamedCells.length&&{streamedCells}),...(audioReport?{audioReport}:{})}
 }
 async function shutdown(){
   if(closing)return

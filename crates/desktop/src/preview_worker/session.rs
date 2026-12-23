@@ -31,6 +31,9 @@ const VIRTUAL_SETTLE_LIMIT: u32 = 256;
 /// Most draws that load mesh pages for a view.
 const PAGE_SETTLE_LIMIT: u32 = 512;
 
+/// Longest wait for the cells of a streamed world in one view.
+const CELL_SETTLE_LIMIT: Duration = Duration::from_secs(60);
+
 /// Draws without a new page or another error scale after which a view has what
 /// it can get. The renderer keeps a page for 8 frames after its last use and
 /// learns what a frame needed up to 3 frames later.
@@ -843,6 +846,7 @@ impl PreviewSession {
         let mut first_images: Vec<Vec<u8>> = Vec::with_capacity(views.len());
         let mut virtual_tiles: Vec<Value> = Vec::new();
         let mut geometry_pages = Vec::new();
+        let mut streamed_cells: Vec<Value> = Vec::new();
         let mut done = 0u64;
 
         for spec in views {
@@ -880,6 +884,10 @@ impl PreviewSession {
                     lenses.push(lens);
                     virtual_tiles.extend(settled.tiles);
                     geometry_pages.extend(settled.pages);
+                    streamed_cells.extend(settled.cells);
+                } else if let Some(cells) = settled.cells && cells["settled"] == false {
+                    streamed_cells.pop();
+                    streamed_cells.push(cells);
                 }
                 if frames > 1 {
                     let png_bytes = encode_png(image8.width, image8.height, &image8.rgba)?;
@@ -947,6 +955,9 @@ impl PreviewSession {
         }
         if !geometry_pages.is_empty() {
             out["geometryPages"] = Value::Array(geometry_pages);
+        }
+        if !streamed_cells.is_empty() {
+            out["streamedCells"] = Value::Array(streamed_cells);
         }
         if let Some(report) = audio_report {
             out["audioReport"] = report;
@@ -2035,6 +2046,7 @@ fn serve_tiles(
 struct Settled {
     tiles: Option<Value>,
     pages: Option<Value>,
+    cells: Option<Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2066,7 +2078,6 @@ fn draw_view_with_game(
 
     let present_spatial = |r: &mut Renderer,
                            g: &Game,
-                           cells: &mut Option<StreamedCellFeed>,
                            reset: bool,
                            capture: bool,
                            dbg: u32|
@@ -2087,38 +2098,24 @@ fn draw_view_with_game(
         if !r.draw(g, &Value::Object(opts).to_string())? {
             return Err("No frame presented".into());
         }
-        if let Some(feed) = cells.as_mut() {
-            feed.tick(&store.bundle, r, g);
-        }
         r.pump();
         progress.step_tick();
         Ok(())
     };
 
-    // Settle streamed cells if this is a streamed world.
-    if first
-        && cells.is_some()
-        && let Some(r) = view.spatial_mut()
-    {
-        for step in 0..16u32 {
-            if cancelled.load(Ordering::Acquire) {
-                return Err("Capture cancelled".into());
-            }
-            present_spatial(r, game, cells, step == 0, false, 0)?;
-            let in_flight = cells
-                .as_ref()
-                .and_then(|c| c.report()["inFlight"].as_u64())
-                .unwrap_or(0);
-            if step >= 8 && in_flight == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
+    let mut settled = Settled::default();
+    // Every frame shows all of a streamed world that its camera can see.
+    if let Some(feed) = cells && let Some(r) = view.spatial_mut() {
+        let eye = std::array::from_fn(|i| lens["eye"][i].as_f64().unwrap_or(0.) as f32);
+        let missing = feed.finish(&store.bundle, r, game, eye, CELL_SETTLE_LIMIT, || {
+            if cancelled.load(Ordering::Acquire) { Err("Capture cancelled".into()) } else { Ok(()) }
+        })?;
+        progress.step_tick();
+        settled.cells = Some(json!({"missing": missing, "settled": missing == 0}));
     }
 
     // A scene larger than its pool loads what each view needs.
     let paged = scenery["pages"].as_array().is_some_and(|p| loaded_pages.len() < p.len());
-    let mut settled = Settled::default();
     if first && paged && let Some(r) = view.spatial_mut() {
         r.fresh_view();
         let (mut frames_drawn, mut pages, mut quiet, mut scale) = (0u32, 0, 0u32, 1.);
@@ -2126,7 +2123,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, cells, frames_drawn == 0, false, 0)?;
+            present_spatial(r, game, frames_drawn == 0, false, 0)?;
             frames_drawn += 1;
             let served = serve_pages(r, store, scenery, prefix, loaded_pages)?;
             pages += served;
@@ -2154,7 +2151,7 @@ fn draw_view_with_game(
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
             }
-            present_spatial(r, game, cells, frames_drawn == 0, false, 0)?;
+            present_spatial(r, game, frames_drawn == 0, false, 0)?;
             frames_drawn += 1;
             let names = serve_tiles(r, store, prefix, virtual_cache)?.unwrap_or_default();
             let had_new = !names.is_empty();
@@ -2190,7 +2187,7 @@ fn draw_view_with_game(
         let reset = first && i == 0;
         match view {
             HeadlessView::Spatial(r) => {
-                present_spatial(r, game, cells, reset, is_last, debug)?;
+                present_spatial(r, game, reset, is_last, debug)?;
             }
             HeadlessView::Planar(r) => {
                 if is_last {
@@ -2424,7 +2421,7 @@ fn run_sweep(
             tile_entry.insert("commandDigest".into(), json!(command_digest));
             tile_entry.insert("lens".into(), lens);
             tile_entry.insert("sha256".into(), json!(tile_sha));
-            for (key, value) in [("virtualTiles", settled.tiles), ("geometryPages", settled.pages)] {
+            for (key, value) in [("virtualTiles", settled.tiles), ("geometryPages", settled.pages), ("streamedCells", settled.cells)] {
                 if let Some(value) = value {
                     tile_entry.insert(key.into(), value);
                 }

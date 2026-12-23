@@ -4,7 +4,8 @@ The world is exported natively. A route reaches the same digest headless and
 in the exported player. A window run plays it with no level request and checks
 that catalogue pages and cell packages were read and installed, that far ground
 covers the band above the near patch and that its inputs replay headless. A
-second run with one tampered cell package still plays and still replays.
+second run with one tampered cell package still plays and still replays. Both
+preview workers then draw the travel, complete from the first picture on.
 
 Needs the client (--client), a player built by scripts/native.sh and, for a
 reasonable run time, the release engine (--engine target/release/engine).
@@ -107,6 +108,28 @@ def window(p, binary, work, until, shots):
     return play, played, feed[-1]
 
 
+def previews(p, recording, work, shot):
+    """The travel at tick 600 from new workers. The first picture misses nothing, and both backends agree."""
+    work.mkdir()
+    pictures, report = {}, {}
+    for backend in "native", "browser":
+        for turn in "first", "second":
+            result = p.call("render.capture", build=p.build, recording=recording, camera="$game", tick=600, profile="standard",
+                            resolution=[960, 600], backend=backend, requestKey=f"preview-{backend}-{turn}")
+            assert result["streamedCells"] == [dict(missing=0, settled=True)], (backend, turn, result.get("streamedCells"))
+            file = work/f"{backend}-{turn}.png"
+            shutil.copy(result["previews"][0], file)
+            pictures[backend, turn] = [pixel for row in decode(file) for pixel in row[::3]]
+            seen = band(file)
+            assert abs(seen["ground"] / seen["pixels"] - shot["ground"] / shot["pixels"]) < .05, (backend, turn, seen, shot)
+    base = pictures["native", "first"]
+    for key, other in pictures.items():
+        far = sum(max(abs(a - b) for a, b in zip(m, n)) > 48 for m, n in zip(base, other)) / len(base)
+        report["-".join(key)] = far
+        assert far < .002, (key, far)
+    return report
+
+
 def tamper(folder, name):
     """A copy of the export with one cell package changed after sealing."""
     copy = folder.parent/(folder.name + "-tampered")
@@ -148,6 +171,8 @@ if __name__ == "__main__":
         report["window"] = dict(tick=played["tick"], digest=played["digest"], state=state, shots=shots,
                                 feed={k: feed[k] for k in ("installed", "bytes", "failed", "inFlight", "stats", "instances")},
                                 frameMs=play["metrics"]["frameMs"])
+
+        report["previews"] = previews(p, played["recording"], p.temp/"previews", shots["travel"])
 
         # A changed package fails its digest check. The cell draws empty, the
         # game plays on and its inputs still replay.
