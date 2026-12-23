@@ -17,7 +17,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 3. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
 4. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore), then [ER-88 tree crowns](#er-88--simplified-trees-lose-their-crown).
 5. [Films start cloth, hair and ribbons from rest](#films-start-cloth-hair-and-ribbons-from-rest).
-6. Characters: ER-92, ER-94, then the smaller ones.
+6. Characters: ER-92, then the smaller ones.
 7. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
@@ -223,17 +223,9 @@ What a solution needs, read from the code and not tried:
 - **Check.** The changed clip moves both the drawn head and its hit volume, through a level change, replay, export and undo. A removed or renamed bone is refused by name. A native preview shows the new clip, since `preview/stage.rs` keeps results by hash.
 - **Look into.** An import may silently drop a pin that nothing needs at the moment. It isn't known whether anything checks sockets by name.
 
-### ER-94 · Contacts that follow the animated elbow or knee
-
-*Owner: Claude (Mac), in progress.* *Small, optional.* A planted hand or foot aims its middle joint along the rig's fixed `forward`. In a narrow gallop this pushed a creature's elbow 305 mm outward, through a doorpost, while the wrist moved 2 mm.
-
-- **Cause.** `plant.rs` in `crates/world/src/visual/evaluator/` always passes the rig's direction to `solve()` in `motion.rs`. Without one, `solve()` already uses the animated joint.
-- **Plan.** An optional setting per contact and clip, off by default, that mixes the two directions. Fall back smoothly to the rig's direction when the limb is nearly straight, or the joint flips.
-- **Check.** With the game's `disease-pole.mjs` at tick 223, the elbow's X should stay near 310 mm. Today it is 591 mm, and the doorpost is at 580 mm. Then both hands' supports, blending, slopes, replay and reload.
-
 ### Smaller character items
 
-- **ER-81, step up under a low ceiling.** *Owner: Claude (Mac), in progress.* The controller lifts the capsule by the whole `stepHeight` before it moves forward, and refuses the step when the ceiling stops that lift, even if the final pose fits (`stair` in `crates/world/src/physics/controller.rs`). Example: capsule 1.68 m tall with radius 0.235 m, riser 0.108 m, `stepHeight` 0.204 m, ceiling 1.85 m. Allow a partial lift, then check the whole sweep and the landing. Still refuse a ceiling below the final capsule and a riser above `stepHeight`. *Small, optional.*
+- **A follower stops at a step behind a lower ceiling**, such as a door lintel with a step up right behind it. The bake checks a slanted way between two cells (`connect` in `navigation/walk/graph.rs`), but the controller has to rise in front of the step (`stair` in `physics/controller.rs`). [Navigation](navigation.md) describes the limit. Let the bake check the same way the controller takes. *Small.*
 - **Trapped followers wake each other.** *Owner: Claude, in progress.* In `moves()` in `navigation/walk/drive.rs`, a blocked follower stops counting as an obstacle while it plans again, so its neighbours see a change and plan too: 5 searches in 900 ticks for two of them, where 2 would do. Keep a follower that the world stopped as an obstacle until it has a new route. Don't do this for every planning follower, or a flock routes around itself on its first tick. Measure flocks first, and keep today's rule if they get slower or stuck. *Small, low priority, because `navigate.budget` limits the cost.*
 - **A slow simulation run.** One 600-tick run of the forest took 8 to 9 minutes, against about 30 seconds the same morning. The machine was busy and the project had grown. Profile it on a quiet one. *Investigation.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant is still about 70 mm, because the foot itself sweeps. *Small, optional.*
