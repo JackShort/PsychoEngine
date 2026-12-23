@@ -54,6 +54,26 @@ test('fetches two pages at once, decodes one and serves only masked tiles',async
   assert.equal(dec.calls[1].args[1],1<<9)
 })
 
+test('decodes as many pages at once as there are decoders',async()=>{
+  const net=control(),dec=control()
+  let decoders=1
+  const v=new VirtualPages({fetch:net.call,decode:dec.call,fetches:4,decodes:()=>decoders})
+  const want=requests(...[0,1,2,3,4].map(x=>page(3,0,x,0,1)))
+  v.pump(want,1)
+  assert.equal(net.calls.length,4)
+  for(const c of net.calls)c.resolve(new Uint8Array(10))
+  await flush()
+  v.pump(want,1)
+  assert.equal(dec.calls.length,1)
+  decoders=2
+  v.pump(want,1)
+  assert.equal(dec.calls.length,2)
+  // Every page that is ready can be taken in the same frame.
+  for(const c of dec.calls)c.resolve(new Uint8Array(1))
+  await flush()
+  assert.deepEqual([v.take()?.name,v.take()?.name,v.take()],['materials/3-v0-0-0.mat','materials/3-v0-1-0.mat',null])
+})
+
 test('keeps recent compressed pages within the limit and serves a returning camera',async()=>{
   const net=control(),dec=control()
   const v=new VirtualPages({fetch:net.call,decode:dec.call,limit:250,fetches:4})

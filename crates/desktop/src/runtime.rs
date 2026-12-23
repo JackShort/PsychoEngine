@@ -401,6 +401,13 @@ enum Loaded {
 }
 /// Virtual page jobs at once, apart from the mesh and material stream.
 const VIRTUAL_JOBS: usize = 2;
+/// How many to prepare at once when `offered` are wanted. After a jump of the
+/// camera that is many, and every one of them shows as a coarse surface.
+fn virtual_jobs(offered: usize) -> usize {
+    static BURST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let burst = *BURST.get_or_init(|| std::thread::available_parallelism().map_or(VIRTUAL_JOBS, |n| (n.get() / 2).clamp(VIRTUAL_JOBS, 6)));
+    if offered > VIRTUAL_JOBS { burst } else { VIRTUAL_JOBS }
+}
 /// Bounded compressed virtual-page cache (16 MiB), cleared on every level
 /// change, reconnect, live swap or rollback.
 const VIRTUAL_CACHE_BYTES: usize = 16 * 1024 * 1024;
@@ -2885,12 +2892,18 @@ impl Runtime {
             self.load(name, Loaded::Page(id));
         }
     }
-    /// Hand one prepared virtual page to the renderer and start the pages
-    /// its tile feedback wants most, at most `VIRTUAL_JOBS` at once.
+    /// Hand the renderer the prepared virtual pages that its next upload has
+    /// room for and start those its tile feedback wants most.
     fn stream_virtual(&mut self) {
-        if let Some((slot, name, packet)) = self.virtual_pages.take_ready() {
+        loop {
             let Some(View::Spatial(r)) = &mut self.view else {
                 return;
+            };
+            if !r.virtual_room() {
+                break;
+            }
+            let Some((slot, name, packet)) = self.virtual_pages.take_ready() else {
+                break;
             };
             match r.virtual_tiles(slot, &packet) {
                 Ok(_) => self.virtual_pages.mark_applied(),
@@ -2905,8 +2918,9 @@ impl Runtime {
             return;
         };
         let (wanted, format) = (r.virtual_requests(), r.virtual_format());
+        let jobs = virtual_jobs(wanted.len() / 5);
         for page in wanted.chunks_exact(5) {
-            if self.virtual_pages.active() >= VIRTUAL_JOBS {
+            if self.virtual_pages.active() >= jobs {
                 break;
             }
             let &[slot, level, x, y, mask] = page else { continue };

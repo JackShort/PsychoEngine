@@ -830,6 +830,11 @@ impl Tiles {
         self.state.requests(|k| self.staged.iter().any(|t| t.0 == k))
     }
 
+    /// Whether the next upload has room for more than the tiles that wait.
+    pub fn room(&self) -> bool {
+        self.staged.len() * 2 * tiled::tile_bytes(self.format) < BUDGET
+    }
+
     /// Accept a prepared page for `slot`. Tiles wait for the frame's upload.
     pub fn receive(&mut self, slot: u32, packet: &[u8]) -> Result<usize, String> {
         let page = tiled::prepared(packet)?;

@@ -277,6 +277,7 @@ impl Materials{
     }
     /// Pages the camera needs: slot, level, column, row and tile mask each.
     pub fn virtual_requests(&self)->Vec<u32>{self.tiles.requests()}
+    pub fn virtual_room(&self)->bool{self.tiles.room()}
     /// A page prepared by `art::material::tiled::prepare` for this device.
     pub fn virtual_receive(&mut self,slot:u32,packet:&[u8])->Result<usize,String>{
         if !self.tiles.active(){return Err("this profile streams no virtual tiles".into())}

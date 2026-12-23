@@ -137,12 +137,12 @@ function prepare(bytes,background=false,virtual=null,edge=undefined){
 }
 // Virtual material pages. The renderer names the pages its tile feedback
 // wants, most urgent first, each with a mask of the tiles it lacks. Fetch at
-// most two pages at once and decode one, only the masked tiles. Recent
+// most `fetches` pages at once and decode `decodes()`, only the masked tiles. Recent
 // compressed pages stay for a camera that turns back, up to `limit` bytes.
 // A request that disappears before its turn is simply not served.
 class VirtualPages{
-  constructor({fetch,decode,limit=32*1024*1024,fetches=2,idle=120}){
-    Object.assign(this,{fetch,decode,limit,fetches,idleFrames:idle})
+  constructor({fetch,decode,limit=32*1024*1024,fetches=2,decodes=()=>1,idle=120}){
+    Object.assign(this,{fetch,decode,limit,fetches,decodes,idleFrames:idle})
     this.cache=new Map();this.cached=0
     this.generation=0
     this.reset()
@@ -167,7 +167,7 @@ class VirtualPages{
       if(this.pending.has(name)||this.failed.has(name))continue
       const bytes=this.cache.get(name)
       if(bytes){
-        if(this.decoding)continue
+        if(this.decoding>=this.decodes())continue
         // Most recently used last.
         this.cache.delete(name);this.cache.set(name,bytes)
         this.stats.hits++
@@ -214,6 +214,8 @@ const virtualPages=new VirtualPages({
   fetch:name=>asset(levelPrefix+name,false,streamAbort.signal),
   // A decoder that cannot start rejects rather than throwing into the frame.
   decode:(bytes,mask,format)=>Promise.resolve().then(()=>prepare(bytes,false,{mask,format})),
+  // After a jump of the camera many are wanted at once. One per decoder.
+  fetches:4,decodes:()=>reduced()?1:2,
 })
 let eventsIndex = 0, lastHud = -90, carry = 0, mustRefresh = true, suspended = false
 let opened = false // Whether `ready` was sent.
@@ -810,8 +812,9 @@ function stream(earlyOnly=false) {
   // Virtual tiles follow the visible base maps, which stand in for them
   // meanwhile. Offscreen base maps and extra detail stream beside them.
   if(renderer.virtualRequests&&!awaitingVisibleBase()){
-    const page=virtualPages.take()
-    if(page)try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
+    // As many as the next upload has room for.
+    let page
+    while(renderer.virtualRoom()&&(page=virtualPages.take()))try{renderer.virtualTiles(page.slot,page.packet)}catch(e){
       recordDetailFailure(`virtual:${page.slot}`,{kind:'virtual',id:page.slot,name:`virtual-${page.slot}`,url:'',reason:message(e)},'Virtual material tiles unavailable. Keeping the resident maps.')
     }
     virtualPages.pump(renderer.virtualRequests(),renderer.virtualFormat())

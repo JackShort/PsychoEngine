@@ -1722,6 +1722,9 @@ impl Renderer{
    /// Block format code the decoder must prepare pages in.
    #[wasm_bindgen(js_name=virtualFormat)]
    pub fn virtual_format(&self)->u32{art::material::tiled::format_code(self.steady.materials.tiles.format)}
+   /// Whether the next frame's upload has room for another prepared page.
+   #[wasm_bindgen(js_name=virtualRoom)]
+   pub fn virtual_room(&self)->bool{self.steady.materials.virtual_room()}
    /// A page prepared by `prepare_virtual_page`. Tiles upload over the next frames.
    #[wasm_bindgen(js_name=virtualTiles)]
    pub fn virtual_tiles(&mut self,slot:u32,data:&[u8])->JsResult<u32>{

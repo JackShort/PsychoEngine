@@ -13,10 +13,9 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ## Suggested order
 
 1. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-2. [ER-74 clothing after a restore](#er-74--clothing-is-coarse-for-a-moment-after-a-cold-restore).
-3. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
-4. The [smaller character items](#smaller-character-items).
-5. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+2. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
+3. The [smaller character items](#smaller-character-items).
+4. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
 
@@ -66,14 +65,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **ER-42, the browser's resolution floor.** Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop, with the same upscaler. The old reason for 66%, more flicker in motion, is gone: in a panned forest at 2560×1440, 10 to 14% of the edge pixels flicker at 66% and 11 to 14% at 50%. What 50% costs is sharpness: 18% of the edges are clearly off from the full-size picture, against 7 to 9%. It takes 15.2 ms instead of 18.4 ms on an M2 Max. Whether the browser should go to 50% too is best decided on a slow graphics card. The constructor in `web/resolution.mjs` takes a `floor`, but `web/platform.mjs` passes none. *Small, optional.*
 
 ## Streaming and materials
-
-### ER-74 · Clothing is coarse for a moment after a cold restore
-
-*Owner: Claude, in progress.* *Medium, optional.* A loaded recording can start far from the opening scene. Visible clothing then shows coarse tiles for 10 to 14 frames, and hasn't fully recovered when a short search ends. The compact tier has no fine tiles at all, so waiting never helps there.
-
-- First confirm with frame-aligned GPU data which stage is late.
-- Then consider a bounded preparation of the restored camera while the loading screen shows, with simulation, sound and progress held still. A missing tile must never block the load.
-- **Check.** Cold and warm, full and half resolution, both players: first frame, settled detail, disk work, time to control, memory, seek digest and number of sound cues.
 
 ### ER-51 · More than 248 distinct materials in one export
 
@@ -126,6 +117,7 @@ What a solution needs, read from the code and not tried:
 - **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
 - **`desktop_stream.py`** failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
 - **`native_pages.py`** fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
+- **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
 - **Custom materials in cells.** `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
 
 ## Captures and films
