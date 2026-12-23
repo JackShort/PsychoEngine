@@ -4,9 +4,15 @@ use crate::Result;
 use world::Program;
 pub const TYPES: &str=include_str!("ui.d.ts");
 pub(crate) const FILE: &str = "ui/game.jsx";
+/// Longest accepted source, in bytes of UTF-8.
+const LIMIT: usize = 48 * 1024;
 pub fn transform(src: &str) -> Result<Program> {
-    if src.len() > 48 * 1024 {
-        return Err(format!("{FILE} exceeds 48 KiB"));
+    if src.len() > LIMIT {
+        return Err(format!(
+            "{FILE} has {} bytes of UTF-8, {} more than the limit of {LIMIT} (48 KiB). Move fixed data such as item lists and texts to `initial` in ui/config.json and read it from the UI state",
+            src.len(),
+            src.len() - LIMIT
+        ));
     }
     let mut p = Parser {
         s: src.as_bytes(),
@@ -314,6 +320,23 @@ impl Parser<'_> {
         self.out.push_str(")");
         Ok(())
     }
+}
+#[test]
+fn source_limit_counts_utf8_bytes() {
+    // Two bytes each, so the text has far fewer characters than the limit.
+    let source = |bytes: usize| {
+        let (head, tail) = ("// ", "\nreturn <screen>\n<a></screen>");
+        let fill = bytes - head.len() - tail.len();
+        format!("{head}{}{}{tail}", "é".repeat(fill / 2), "x".repeat(fill % 2))
+    };
+    // At the limit the file is read, and its errors name the right line.
+    let full = source(LIMIT);
+    assert_eq!(full.len(), LIMIT);
+    let error = transform(&full).unwrap_err();
+    assert!(error.starts_with("ui/game.jsx:3:"), "{error}");
+    let error = transform(&source(LIMIT + 1)).unwrap_err();
+    assert!(error.starts_with("ui/game.jsx has 49153 bytes of UTF-8, 1 more than the limit of 49152"), "{error}");
+    assert!(error.contains("`initial` in ui/config.json"), "{error}");
 }
 #[test]
 fn jsx_nesting() {

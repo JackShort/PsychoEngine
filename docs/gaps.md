@@ -212,7 +212,6 @@ What a solution needs, read from the code and not tried:
 ## Input and interface
 
 - **Two touchscreens on the desktop.** *Owner: Claude, in progress.* A touch is identified by its finger only, so equal finger numbers on two screens collide. Add the device. *Small.*
-- *Owner: Claude. Finished, being tested before the push.* **ER-87, a UI source over 48 KiB** is refused with the file's name and the limit only (`crates/interface/src/jsx.rs`). Add its size in UTF-8 bytes, and suggest `ui.initial` for fixed data. Check multibyte text on both sides of the limit, and that line numbers stay right. *Small, optional.*
 - **ER-39, a full interface atlas.** *Owner: Claude. Finished, being tested before the push.* `qa.check` warns that text would be lost. Add the size of the glyph that didn't fit and the largest free space, per screen. The atlas has grown since, so check whether a real screen still needs more pages. *Small, optional.*
 - **Hot patches in rooms of SDK games.** *Owner: Claude. Finished, being tested before the push.* `crates/engine/src/network/hotpatch.rs` seems to compile a replacement script without the game's libraries and behaviors. Reproduce it first. *Small.*
 
