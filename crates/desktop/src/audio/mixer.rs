@@ -1492,7 +1492,7 @@ impl Mixer {
         }
         Ok(())
     }
-    /// Initialize deterministic offline rendering at `start_sample` (typically the 432-sample guard).
+    /// Initialize deterministic offline rendering at `start_sample` (typically the guard of the offline mix).
     pub fn offline_start(&mut self, tick: u32, start_sample: u64) {
         let shared = self.engine.clone();
         let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -1570,7 +1570,7 @@ impl Mixer {
         }
     }
     /// Advance offline audio state by one 60 Hz simulation tick at exact 48 kHz sample `sample`.
-    /// Requires `sample >= engine.frame` (maintained by the 432-sample guard window).
+    /// Requires `sample >= engine.frame` (maintained by the guard window of the offline mix).
     #[allow(clippy::too_many_arguments)]
     pub fn offline_tick(
         &mut self,

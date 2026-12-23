@@ -4,7 +4,9 @@
 import {Mixer,scoreStep,scores,textures,spatial} from './audio.mjs'
 
 const rate=48000
-const guard=432 // startLoops has a 9 ms scheduling offset. Trim it from output.
+// Room to schedule ahead, trimmed from the output. As whole blocks of 256 samples it
+// keeps voices that move on the steps they have in audio.render.
+const guard=512
 const when=sample=>(sample+guard)/rate
 const clamp=(v,min,max)=>Math.min(max,Math.max(min,v))
 const option=v=>typeof v==='string'?{preset:v}:v||{}
@@ -38,7 +40,7 @@ export async function soundtrack({samples,offset,events,listeners,audio,stem,aco
   m.master.gain.cancelScheduledValues(0)
   m.master.gain.setValueAtTime(1,0)
   for(const node of [...Object.values(m.bus),...Object.values(m.placed)])node.gain.cancelScheduledValues(0)
-  m.startLoops()
+  m.startLoops(guard/rate)
   let tension=listeners[0].tension||0,swelling=false
   for(const key of listeners){
     const time=when(key.sample)

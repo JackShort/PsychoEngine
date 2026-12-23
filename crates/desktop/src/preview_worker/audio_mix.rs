@@ -1,6 +1,6 @@
 //! Deterministic offline 48 kHz stereo PCM16 WAV rendering for clip previews.
 //! Reuses `crate::audio::{engine, mixer, graphs, occlusion}` with an exact
-//! sample clock (432-sample guard window, 800 samples per 60 Hz tick).
+//! sample clock (512-sample guard window, 800 samples per 60 Hz tick).
 use super::ProgressTracker;
 use crate::audio::{
     engine::Engine,
@@ -15,10 +15,11 @@ use std::sync::{
 };
 
 pub const SAMPLE_RATE: u32 = 48_000;
-/// 9 ms scheduling guard matching `tests/runtime/cinema-mix.mjs` (`guard = 432`).
+/// Scheduling guard matching `tests/runtime/cinema-mix.mjs`. As whole blocks of 256 samples it
+/// keeps voices that move on the steps they have in `audio.render`.
 /// Because `GUARD > 128` (Engine::QUANTUM), every tick's events stay strictly
 /// ahead of `engine.frame` as we step tick-by-tick, guaranteeing zero drift.
-pub const GUARD_SAMPLES: u64 = 432;
+pub const GUARD_SAMPLES: u64 = 512;
 pub const SAMPLES_PER_TICK: u64 = 800;
 
 /// Build the 44-byte RIFF/WAVE PCM16 48 kHz stereo header for `samples` stereo frames.

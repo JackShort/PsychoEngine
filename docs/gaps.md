@@ -160,7 +160,6 @@ What a solution needs, read from the code and not tried:
 
 ## Sound
 
-- **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 - **DSP nodes of the audio plugin in `play.audio`.** *Owner: Claude (gaps-work), in progress.* A graph with a `type: "plugin"` node is refused, because `linked_config` in `crates/world/src/audio/library.rs` links against an empty list of libraries. `audio.arrange` links its own and works. *Small.*
 
 ## Startup and long frames

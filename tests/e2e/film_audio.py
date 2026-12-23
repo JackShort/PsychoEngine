@@ -44,10 +44,19 @@ def check(client, folder):
     game = client("run.step", run=run, expectedTick=0, ticks=20, requestKey="step")
     assert game["tick"] == 20, game.get("error")
     recording = client("run.recording", run=run)["recording"]
+    mixed = client("audio.render", run=run, requestKey="mix")["artifact"]["path"]
+    with wave.open(mixed) as track:
+        mix = [v for (v,) in struct.iter_unpack("<h", track.readframes(20 * 800))]
     for backend in "native", "browser":
         capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
                          profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=10,
                          fps=30, audio=True, backend=backend, requestKey="move-"+backend)
+        # But for its level this is the mix of `audio.render`, also while the voice moves.
+        with wave.open(capture["audioPath"]) as track:
+            film = [v for (v,) in struct.iter_unpack("<h", track.readframes(20 * 800))]
+        level = sum(a * b for a, b in zip(film, mix)) / sum(b * b for b in mix)
+        apart = [abs(a - level * b) for a, b in zip(film, mix)]
+        print(backend, "against audio.render: level", level, "apart by", max(apart), "at", apart.index(max(apart)) / 1600)
         report = capture["audioReport"]
         assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
         with wave.open(capture["audioPath"]) as track:

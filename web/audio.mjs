@@ -1158,9 +1158,8 @@ export class Mixer {
       else node.start(t)
     }
   }
-  startLoops(){
+  startLoops(t=this.ctx.currentTime+.009){
     for(const v of this.active)if((v.loop&&!v.cursor)||v.score)this.release(v)
-    const t=this.ctx.currentTime+.009
     this.running=true
     this.beds=[]
     this.graphs?.startLoops(t)
