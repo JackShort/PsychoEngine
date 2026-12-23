@@ -3,6 +3,8 @@
 //! Three grids of growing cells follow the focus along all three axes. A
 //! probe's record stays in one slot, the remainder of its world cell, while a
 //! grid moves: a step replaces one plane of probes and leaves the others.
+//! World cells count from where the level opened, so they stay the same when
+//! a streamed world moves its origin.
 //! A changed light or object restarts the probes it can reach, those are
 //! traced again until their average settles, and then they rest.
 //! The CPU decides all of it from the scene's own values, never from a GPU
@@ -56,10 +58,15 @@ pub(super) struct Level {
     pace: u32,
     most: u32,
     hold: u8,
+    /// Where the origin of a streamed world has gone: whole cells, and what
+    /// is left over.
+    moved: IVec3,
+    over: Vec3,
 }
 impl Level {
     fn new([w, h]: [u32; 2], [across, up]: [f32; 2], [ground, lift, fade]: [f32; 3], [pace, most, hold]: [u32; 3]) -> Self {
-        Self { dims: [w, h, w, w * w * h], step: vec3(across, up, across), ground, lift, fade, pace, most, hold: hold as u8 }
+        let (dims, step) = ([w, h, w, w * w * h], vec3(across, up, across));
+        Self { dims, step, ground, lift, fade, pace, most, hold: hold as u8, moved: IVec3::ZERO, over: Vec3::ZERO }
     }
     fn size(&self) -> IVec3 {
         glam::ivec3(self.dims[0] as i32, self.dims[1] as i32, self.dims[2] as i32)
@@ -70,8 +77,8 @@ impl Level {
     /// The lowest cell of the grid around `focus`. It depends on nothing else,
     /// so a path walked twice places the probes alike.
     fn first(&self, focus: Vec3) -> IVec3 {
-        let c = (self.centre(focus) - Vec3::Y * self.ground) / self.step;
-        (c - (self.size() - 1).as_vec3() * 0.5).round().as_ivec3()
+        let c = (self.centre(focus) - self.base()) / self.step;
+        (c - (self.size() - 1).as_vec3() * 0.5).round().as_ivec3() - self.moved
     }
     /// Updates after which a probe holds this many samples, and the reverse.
     fn updates(&self, samples: u8) -> u8 {
@@ -80,8 +87,18 @@ impl Level {
     fn held(&self, updates: u8) -> u8 {
         if updates > AROUND { updates.saturating_sub(self.hold).max(AROUND) } else { updates }
     }
+    /// The place that cells in the frame's own coordinates count from.
+    fn base(&self) -> Vec3 {
+        Vec3::Y * self.ground + self.over
+    }
     pub fn place(&self, cell: IVec3) -> Vec3 {
-        cell.as_vec3() * self.step + Vec3::Y * self.ground
+        (cell + self.moved).as_vec3() * self.step + self.base()
+    }
+    /// `by` is how far the level's opening place lies from where it was.
+    fn shift(&mut self, by: Vec3) {
+        let cells = (by.as_dvec3() / self.step.as_dvec3()).floor();
+        self.moved = cells.as_ivec3();
+        self.over = (by.as_dvec3() - cells * self.step.as_dvec3()).as_vec3();
     }
     /// Cell of a slot, counted from the lowest one.
     fn cell(&self, slot: usize, first: IVec3) -> IVec3 {
@@ -206,6 +223,11 @@ impl Field {
         // Or the order of the first rays would tell of the scene before.
         self.waited.fill(0);
     }
+    /// Count from a new origin, `by` from the first one. Every probe keeps its
+    /// cell, its record and its samples.
+    pub fn shift(&mut self, by: Vec3) {
+        self.levels.iter_mut().for_each(|l| l.shift(by));
+    }
     /// Move the grids to `focus`. Probes that enter start without history.
     pub fn follow(&mut self, focus: Vec3) {
         self.woken = 0;
@@ -263,7 +285,7 @@ impl Field {
     pub fn wake(&mut self, k: usize, lo: Vec3, hi: Vec3, margin: f32, samples: u8) {
         let start = self.offset(k);
         let level = &self.levels[k];
-        let (base, size, first) = (Vec3::Y * level.ground, level.size(), self.first[k]);
+        let (base, size, first) = (level.base(), level.size(), self.first[k] + level.moved);
         let samples = level.updates(samples);
         let from = ((lo - margin - base) / level.step).ceil().as_ivec3().max(first) - first;
         let to = ((hi + margin - base) / level.step).floor().as_ivec3().min(first + size - 1) - first;
@@ -275,7 +297,7 @@ impl Field {
                 let cell = first[a] + i;
                 let p = cell as f32 * level.step[a] + base[a];
                 let d = p - p.clamp(lo[a], hi[a]);
-                axes[a][i as usize] = (d * d, (cell.rem_euclid(size[a]) * strides[a]) as usize);
+                axes[a][i as usize] = (d * d, ((cell - level.moved[a]).rem_euclid(size[a]) * strides[a]) as usize);
             }
         }
         for y in from.y..=to.y {
@@ -626,6 +648,37 @@ mod tests {
                     for x in 0..d[0] as i32 {
                         let s = level.slot(f.first[1] + glam::ivec3(x, y, z));
                         assert!(!std::mem::replace(&mut used[s], true));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_moved_origin_keeps_every_probe() {
+        for compact in [false, true] {
+            let (mut still, mut moving) = (Field::new(compact), Field::new(compact));
+            for i in 0..1200u32 {
+                // A walk through cells of 64 metres, up a tower at the end.
+                let at = vec3(i as f32 * 0.3931, 1.6171 + (i.saturating_sub(900) as f32) * 0.2917, i as f32 * -0.1277);
+                let by = (at / 64.).round() * -64.;
+                moving.shift(by);
+                still.follow(at);
+                moving.follow(at + by);
+                if i % 90 == 0 {
+                    let (lo, hi) = (at - 2., at + vec3(1., 3., 2.));
+                    for k in 0..3 {
+                        still.wake(k, lo, hi, 9., NEAR);
+                        moving.wake(k, lo + by, hi + by, 9., NEAR);
+                    }
+                }
+                let lamp = (at + 1.).extend(5.);
+                still.schedule(i, 12, false, &[lamp]);
+                moving.schedule(i, 12, false, &[lamp + by.extend(0.)]);
+                assert_eq!((still.first, still.before, still.ready), (moving.first, moving.before, moving.ready), "frame {i}");
+                assert_eq!(still.list, moving.list, "frame {i}");
+                for (a, b) in still.levels.iter().zip(&moving.levels) {
+                    for cell in [IVec3::ZERO, still.first[1]] {
+                        assert!((a.place(cell) + by).distance(b.place(cell)) < 1e-3, "frame {i}");
                     }
                 }
             }

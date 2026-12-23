@@ -487,6 +487,9 @@ pub struct Transport{
  field:field::Field,relief:relief::Relief,drift:field::Drift,pub count:usize,pub buffers:[Buffer;2],
  /// Set when a frame could not run its update, so its list has to come again.
  pub skipped:std::sync::atomic::AtomicBool,
+ /// Origin of a streamed world in the last update, and the pass that moves
+ /// the records along with it, with this frame's move.
+ origin:Vec3,carry:(w::ComputePipeline,w::BindGroup,Buffer),carried:bool,
  /// Frames since anything woke a probe, which decides when reflections rest.
  quiet:u32,
  /// Frames left of the extra rays around a lamp that went out.
@@ -577,7 +580,13 @@ impl Transport{
        flatten(&mut statics,&mut subset,0);
        (statics,covered_statics)
    };
-   Self{rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
+   let carry={
+       let pipeline=cs(d,&module(d,"moved origin",include_str!("shaders/probe_carry.wgsl").into()),"carry_probes");
+       let by=empty(d,"moved origin",B::UNIFORM|B::COPY_DST,16);
+       let bind=group(d,&pipeline,&[buf(0,&buffers[0]),buf(1,&buffers[1]),buf(2,&by)]);
+       (pipeline,bind,by)
+   };
+   Self{origin:Vec3::ZERO,carry,carried:false,rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,dirty_probe_slots:Vec::new(),probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,statics_all,statics_focus:Vec3::ZERO,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -708,6 +717,8 @@ impl Transport{
     let film=high_rays>0;
     let probes_at=focus;
     if std::mem::take(self.skipped.get_mut())||f.counts[3]==0{self.field.clear()}
+    self.carried=self.origin!=f.origin.truncate();
+    if self.carried{self.shift(q,f.origin.truncate())}
     self.field.follow(focus);
     for part in self.relief.follow(focus,relief::Ground{terrain:t,water_y,water:self.water_field.as_deref()},film||f.counts[3]==0){
         q.write_buffer(&self.heights,part.offset as u64*4,bytemuck::cast_slice(&part.values));
@@ -990,9 +1001,22 @@ impl Transport{
     }
     relit||!boxes.is_empty()||!passing.is_empty()
  }
- /// The frame of a streamed world has moved. The probes stand on steps that a
- /// cell is no multiple of, so none keeps its place, and their light is new.
- pub fn start_over(&mut self){self.field.clear()}
+ /// A streamed world has moved its origin. What the last frame left moves
+ /// along, so that no probe loses its light and nothing seems to have moved.
+ fn shift(&mut self,q:&w::Queue,origin:Vec3){
+    let by=(origin-self.origin).extend(0.);
+    self.origin=origin;
+    self.field.shift(origin);
+    q.write_buffer(&self.carry.2,0,bytemuck::bytes_of(&by));
+    let add=|v:&mut [f32;4]|*v=(Vec4::from_array(*v)+by).to_array();
+    for b in &mut self.seen{add(&mut b.min);add(&mut b.max)}
+    for l in &mut self.seen_lamps{add(&mut l.pos_radius)}
+    for v in &mut self.hot{*v+=by}
+ }
+ /// Move the records on the card along with the origin, before the update reads them.
+ pub fn carry(&self,e:&mut w::CommandEncoder){
+    if self.carried{dispatch(e,"moved origin",&self.carry.0,&self.carry.1,(self.count as u32).div_ceil(64),1,None)}
+ }
  /// Probes and reflection texels of this frame's update, in threads.
  pub fn threads(&self)->u32{self.field.list.len()as u32*PROBE_LANES+self.reflection_rays}
  /// Give the frame the records its update wrote.

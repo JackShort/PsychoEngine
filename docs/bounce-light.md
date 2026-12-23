@@ -40,7 +40,7 @@ A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever ch
 
 After a cut every probe is new. One in eight of the coarse and the wide grid goes first, so that every place has some light almost at once: in the first frame on Standard, in the second on Compact. All probes have light after 17 frames. Until then a probe without light counts as missing, and its neighbours or the next grid answer.
 
-The same happens when a streamed world moves its origin.
+A streamed world that moves its origin keeps the light of every probe. The grids count their cells from where the level opened, and the records on the graphics card move along with the origin. The next frame goes on as if nothing had moved.
 
 A film has no limit. It traces every probe in every frame.
 

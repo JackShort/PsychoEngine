@@ -2185,7 +2185,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let r=&mut self.steady;
       let shift=r.lamps.sync(&game.run).map_err(err)?;
-      if shift!=Vec3::ZERO{r.local.plan.shift(shift);r.transport.start_over();}
+      if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
@@ -3198,6 +3198,7 @@ impl Renderer{
     let ready=r.transport.hardware.as_ref().is_none_or(|h|h.build(&self.queue));
     #[cfg(target_arch="wasm32")]
     let ready=true;
+    r.transport.carry(e);
     if ready{encoded|=1<<3;dispatch(e,"multi-bounce DDGI",&p.update,&b.gi[i],r.transport.threads().div_ceil(64),1,compute(3));r.transport.publish(e);}
     else{r.transport.skipped.store(true,std::sync::atomic::Ordering::Relaxed)}
     encoded
