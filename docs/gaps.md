@@ -117,7 +117,7 @@ What a solution needs, read from the code and not tried:
 - **Lamps and flashlights don't light streamed ground.** *Owner: Claude (Mac), in progress.* The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **The origin follows a high focus out of the world.** *Owner: Claude (Mac), in progress.* A focus entity that flies into a layer without cells moves the simulation's origin there, and the live cells below it disappear. *Small.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
-- **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
+- **Shared scenery jumps** *Owner: Claude (Mac), in progress.* by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
 - **`desktop_stream.py`** *Owner: Claude (gaps-work), in progress.* failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
 - **`native_pages.py`** *Owner: Claude (gaps-work), in progress.* fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Coarse surfaces after a jump of the camera.** After a cold restore or a cut to a new place, streamed surfaces are coarse until their tiles arrive. On an M2 Max that takes 8 frames at 60 Hz on the desktop (237 tiles at 1280×720) and 0.15 to 0.18 s in the browser (128 tiles). To hide the rest, hold play for a few frames after a restore, with simulation, sound and progress still and with a deadline, so that a missing tile never blocks the load. *Optional.*
@@ -159,6 +159,13 @@ What a solution needs, read from the code and not tried:
 - **`fluids.Domain` counts its height from zero**, where other entities count from the ground under them.
 - **Crowds on a large walk grid.** Above 10,000 free points the heights are dropped (`crates/world/src/navigation/walk/overlay.rs`, `plugins/navigation/src/sim.rs`), so walkers can't tell stacked floors apart. Read in the code.
 - **Plain water beside a hole in a landscape.** `immersion` in `crates/world/src/physics/surface.rs` asks for the ground at the point itself, so a floating body in a room beside the hole probably gets no lift. Read in the code.
+
+### Heights of entities in plugins
+
+*Owner: Claude (Mac), in progress.* *Small each. Read in the code.*
+
+- **Objects of a plugin on high ground.** The y of a root entity counts from the ground below it. Ocean rocks, audio, cloth, vegetation, character animation and crowds take it as a world height, so what they start there can sit too low by the height of the ground. `Project::position_on_ground` gives the right one.
+- **Standing NPCs count as blocked** in the statistics. `plugins/npc/src/sim.rs` asks `is_walkable` with the centre of the body and not with its feet, in two places.
 
 ## Sound
 
