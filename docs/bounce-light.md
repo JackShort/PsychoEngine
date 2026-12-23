@@ -26,12 +26,23 @@ A probe averages its samples until it holds 40 of them, then rests. A resting fi
 
 | Change | What wakes |
 | --- | --- |
-| A box or model appears, moves or leaves | Probes around its old and new place, and those its sun shadow reaches |
+| A box or model appears, jumps, stops or leaves | Probes around its old and new place, and those its sun shadow reaches |
+| A box or model moves | The same probes, with more trust in the old light, so that it does not jitter around a passing car |
 | A lamp changes, moves, or goes on or off | Probes within its reach, before and after. Those close to it get four times the rays |
 | The sun, sky, fog or weather jumps | Every probe, with little trust in the old light |
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
 
-Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.27 ms.
+Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.3 ms.
+
+### The most rays in a frame
+
+A frame traces at most 27,492 rays on Standard and 5,958 on Compact, whatever changes. That is what the earlier grids traced in every frame. When more probes are due, they queue. The nearest go first, counted in cells of their own grid, and every frame of waiting moves a probe one cell ahead. So a change arrives a few frames later in place of a longer frame, and no probe waits for ever. Rays beyond the usual number, for new probes and those near lamps, come out of what is left.
+
+After a cut every probe is new. One in eight of the coarse and the wide grid goes first, so that every place has some light almost at once: in the first frame on Standard, in the second on Compact. All probes have light after 17 frames. Until then a probe without light counts as missing, and its neighbours or the next grid answer.
+
+The same happens when a streamed world moves its origin.
+
+A film has no limit. It traces every probe in every frame.
 
 Small steps of the sun add up. Once their sum matters, the probes wake, so a slow day does not advance in jumps. A film updates every probe on every frame with fixed shares and never rests.
 
@@ -78,13 +89,22 @@ In Chrome at 1280 × 720, Standard. Chrome rounds pass times to 0.066 ms:
 | | Rays a frame, before | now | `giUpdate` before | now |
 | --- | --- | --- | --- | --- |
 | Still, three views | 27,494 | 1,945 | 0.07 to 0.13 at 1950 to 2355 | 0.07 to 0.13 at 2175 to 2355 |
-| Sun moving without a pause | 27,494 | 34,075 | 0.13 at 2355 | 0.20 at 2355 |
 | Walking | 27,542 | 16,503 | 0.07 at 2355 | 0.07 at 2355 |
-| Rising 2.4 m a second | 27,494 | 31,361 | 0.07 at 2340 | 0.07 at 2355 |
 
-After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. So a still scene saves work, and a sun that never stops costs more than before, since there are three times the probes. Compact goes from 5,958 to 553 rays at rest, and to 9,333 under a moving sun.
+With exact timestamps, in the street of the test city, median of 900 frames at 2,340 to 2,355 MHz. "Without the limit" is this field before it had one and before moving boxes woke it more gently:
 
-A jump of the sun indoors is 91 to 95 percent done after 30 frames, and a lamp switched on or off 87 to 89 percent. The old grids needed 30 frames for 63 and 90 percent. A lamp can take longer than it did: on Compact, on the lower floor of the test tower, it is 84 percent done after 30 frames, where the old grids reached 92 to 95.
+| `giUpdate` in ms (rays a frame) | Before | Without the limit | Now |
+| --- | --- | --- | --- |
+| Still | 0.078 (27,494) | 0.069 (1,942) | 0.066 (1,942) |
+| One lorry at 14 m/s | 0.078 (27,595) | 0.116 (43,402) | 0.088 (24,384) |
+| 100 cars at 14 m/s | 0.081 (29,391) | 0.117 (44,469) | 0.089 (27,492) |
+| Sun moving without a pause | 0.079 (27,494) | 0.100 (35,395) | 0.091 (27,492) |
+
+On this card most of the time does not depend on the rays, so a still scene saves little. At the same number of rays the field costs about a tenth more than the earlier grids. A slower card should gain more from the rays that rest, which is not measured.
+
+After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. Compact goes from 5,958 to 553 rays at rest.
+
+A jump of the sun indoors is about 85 percent done after 30 frames on Standard, where the old grids reached 63. The light of such a jump is weak against the noise of the rays, so this can be off by ten percent. A lamp switched on or off on the lower floor of the test tower is 94 percent done after 30 frames on Standard and 89 to 90 on Compact, where the old grids reached 92 to 95.
 
 Memory for the whole field, with the ground heights and the reflection volumes:
 
@@ -103,7 +123,8 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
 * Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
 * The wall test is exact only for walls along the axes. A slanted or very thin wall can still let some light through.
-* A lamp or an object that never stops moving keeps the probes around it awake. One car that drives close by costs about 31,000 rays a frame and one lorry about 39,500, which is more than the 27,500 of the earlier grids.
+* A lamp or an object that never stops moving keeps the probes around it awake. A car that drives by costs about 11,000 rays a frame and a lorry 16,000 to 24,000.
+* When everything changes at once, as in a jump of the sun, the limit spreads the update. Of the old light at most 12 percent is left at the probes nearest to the focus after half a second, and 3 percent within eight cells and 12 percent at the edges after a second. On Compact half a second leaves up to 21 percent within eight cells.
 * Everything here assumes 60 frames a second. At 30, a change takes twice as long to arrive.
 * The first-order harmonics blur light from small bright openings.
 * Inside an object whose box proxy is solid, such as a closed pipe on Compact, no probe is valid. Such a point takes a little light from probes outside: 2.7 percent of the open ground's in the test pipe, 0.5 percent before.
@@ -120,4 +141,4 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 cargo test --locked -p render lighting
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 12 percent of the old light remains half a second after a change, that a slow change never restarts the probes, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.

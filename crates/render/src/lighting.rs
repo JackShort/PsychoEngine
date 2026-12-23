@@ -264,13 +264,13 @@ const REGIONS:usize=8;
 /// the light within a step. A large object also changes what a room or a
 /// street receives, and the ground its shadow falls on. Many of those wake
 /// nearly every probe around them, so then one region around them all does.
-fn wake_boxes(field:&mut field::Field,boxes:&[[Vec3;2]],sun:Vec3,floor:impl Fn(f32,f32)->f32){
+fn wake_boxes(field:&mut field::Field,boxes:&[[Vec3;2]],[near,around]:[u8;2],sun:Vec3,floor:impl Fn(f32,f32)->f32){
     let mut regions:[Vec<(Vec3,Vec3,f32)>;3]=Default::default();
     for &[lo,hi] in boxes{
         let half=(hi-lo).length()*0.5;
         let across=|f:&field::Field,k:usize|f.levels[k].step.x;
         for (k,least) in [0.4,0.,2.].into_iter().enumerate(){
-            if half>=least{let m=across(field,k);field.wake(k,lo,hi,m,field::NEAR);}
+            if half>=least{let m=across(field,k);field.wake(k,lo,hi,m,near);}
         }
         if half<1.2{continue}
         let mut far=|k:usize,lo,hi,m|if field.reaches(k,lo,hi,m){regions[k].push((lo,hi,m))};
@@ -290,8 +290,33 @@ fn wake_boxes(field:&mut field::Field,boxes:&[[Vec3;2]],sun:Vec3,floor:impl Fn(f
     for (k,list) in regions.iter().enumerate(){
         if list.len()>REGIONS{
             let (lo,hi)=list.iter().fold((Vec3::MAX,Vec3::MIN),|(a,b),&(lo,hi,m)|(a.min(lo-m),b.max(hi+m)));
-            field.wake(k,lo,hi,0.,field::AROUND);
-        }else{for &(lo,hi,m) in list{field.wake(k,lo,hi,m,field::AROUND);}}
+            field.wake(k,lo,hi,0.,around);
+        }else{for &(lo,hi,m) in list{field.wake(k,lo,hi,m,around);}}
+    }
+}
+/// Samples that probes go back to beside a box and farther off, when it comes,
+/// goes, jumps or stops, and while it moves.
+const PLACED:[u8;2]=[field::NEAR,field::AROUND];
+const MOVING:[u8;2]=[field::BESIDE,field::PASSING];
+/// Boxes on the move, with the frames since their last step.
+#[derive(Default)]
+struct Going(Vec<(usize,u8)>);
+impl Going{
+    /// Frames without a step after which a box has stopped. A slow one does
+    /// not take a step that counts in every frame.
+    const STOP:u8=8;
+    /// `steps` are the boxes that moved a short way, in order. `now` gives a
+    /// box's index in this frame, if it is still there and did not jump.
+    /// Answers with those that stopped.
+    fn step(&mut self,steps:&[usize],now:impl Fn(usize)->Option<usize>)->Vec<usize>{
+        let mut stopped=vec![];
+        let before=std::mem::replace(&mut self.0,steps.iter().map(|i|(*i,0)).collect());
+        for (k,still) in before{
+            let Some(i)=now(k) else{continue};
+            if steps.binary_search(&i).is_ok(){continue}
+            if still+1>=Self::STOP{stopped.push(i)}else{self.0.push((i,still+1))}
+        }
+        stopped
     }
 }
 /// Traced geometry after the box rows of the occluder buffer.
@@ -359,7 +384,7 @@ pub struct Transport{
  /// Frames since anything woke a probe, which decides when reflections rest.
  quiet:u32,
  /// Frames left of the extra rays around a lamp that went out.
- glow:u32,seen:Vec<BoxProxy>,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
+ glow:u32,seen:Vec<BoxProxy>,going:Going,seen_lamps:Vec<Radiance>,pub acceleration:Buffer,
  pub lights:Buffer,pub tiles:Buffer,pub cluster_words:Buffer,pub clusters:clusters::Clusters,pub layout:clusters::Layout,pub cluster_focus:[f32;3],pub heights:Buffer,pub changes:Buffer,
  pub statics:Vec<BoxProxy>,pub nodes:Vec<BoxProxy>,pub bright:Vec<Radiance>,pub last:Vec<BoxProxy>,
  pub hot:Vec<Vec4>,pub compact:bool,pub changed:u32,pub rays:u32,pub coverage:tiles::Coverage,
@@ -420,7 +445,7 @@ impl Transport{
    let changes=empty(d,"probes to update",common,count*4);
    let bytes=reflection_map.bytes+size*2+[&acceleration,&lights,&tiles,&cluster_words,&heights,&changes].iter().map(|b|b.size()as usize).sum::<usize>();
    let mut statics=Vec::new();flatten(&mut statics,&mut cover(&manifest.proxies,&traced.summary.covered),0);
-   Self{rigid:rigid::Records::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
+   Self{rigid:rigid::Records::default(),going:Going::default(),traced,all_probes,probes,active_probe_indices,probe_capacity,probe_cursor:0,probe_initialized:false,reflection_map,reflection_write,reflection_rays:0,water_field,field,relief,drift:Default::default(),skipped:false.into(),quiet:0,glow:0,seen:vec![],seen_lamps:vec![],count,buffers,acceleration,lights,tiles,cluster_words,clusters:clusters::Clusters::default(),layout:clusters::Layout::new(compact,true),cluster_focus:[0.;3],heights,changes,statics,
        nodes:Vec::with_capacity(2048),bright:vec![],last:vec![],hot:vec![],compact,
        changed:0,rays:0,coverage:tiles::Coverage::default(),tile_origin:[0.,0.],bytes,
        #[cfg(not(target_arch="wasm32"))]hardware}
@@ -598,13 +623,14 @@ impl Transport{
         self.glow-=1;
         if self.glow==0{self.hot.retain(|v|lights.iter().any(|l|l.pos_radius==v.to_array()))}
     }
-    let hot=std::mem::take(&mut self.hot);
     if f.settings[3]==3{
         // Without bounce light nothing reads the field, which is then out of date.
         self.field.hold();self.field.clear();
     }else if f.settings[3]==2&&f.counts[3]>0{self.field.hold()}
-    else{self.field.schedule(f.counts[3],rays,film,|p|hot.iter().any(|v|v.truncate().distance_squared(p)<(v.w+6.).min(13.).powi(2)))}
-    self.hot=hot;
+    else{
+        let bright=self.hot.iter().map(|v|v.truncate().extend((v.w+6.).min(13.))).collect::<Vec<_>>();
+        self.field.schedule(f.counts[3],rays,film,&bright);
+    }
     self.rays=self.field.scheduled;
     self.changed=self.field.woken;
     f.trace=[self.field.list.len()as u32,rays,self.count as u32,changed as u32];
@@ -700,7 +726,7 @@ impl Transport{
     let sun=f.sun.truncate();
     let ends=|b:&BoxProxy|[&b.min,&b.max].map(|v|Vec4::from_array(*v).truncate());
     let mut moved=vec![];
-    let mut boxes=vec![];
+    let (mut boxes,mut passing,mut steps)=(vec![],vec![],vec![]);
     let offset=now as isize-old as isize;
     for i in (0..head).chain(now-tail..now){
         let k=if i<head{i}else{(i as isize-offset)as usize};
@@ -711,7 +737,9 @@ impl Transport{
         if far(&a.min,&b.min)||far(&a.max,&b.max)||a.albedo!=b.albedo||a.max[3]!=b.max[3]||turned{
             let ([lo,hi],[to_lo,to_hi])=(ends(a),ends(b));
             // A short way counts as one box around both places.
-            if (lo-to_lo).abs().max((hi-to_hi).abs()).max_element()<1.{boxes.push([lo.min(to_lo),hi.max(to_hi)])}
+            if (lo-to_lo).abs().max((hi-to_hi).abs()).max_element()<1.{
+                passing.push([lo.min(to_lo),hi.max(to_hi)]);steps.push(i);
+            }
             else{boxes.extend([[lo,hi],[to_lo,to_hi]])}
             moved.push((k,i));
         }
@@ -719,9 +747,17 @@ impl Transport{
     let gone=&self.seen[head..old-tail];
     let come=&raw[head..now-tail];
     boxes.extend(gone.iter().chain(come).map(ends));
+    let stopped=self.going.step(&steps,|k|{
+        let i=if k<head{k}else if k>=old-tail{(k as isize+offset)as usize}else{return None};
+        (steps.binary_search(&i).is_ok()||moved.binary_search_by_key(&i,|m|m.1).is_err()).then_some(i)
+    });
+    boxes.extend(stopped.iter().map(|i|ends(&raw[*i])));
     if !changed{
         if gone.len()+come.len()>CROWD{self.field.wake_all(field::CHANGED)}
-        else{wake_boxes(&mut self.field,&boxes,sun,floor)}
+        else{
+            wake_boxes(&mut self.field,&boxes,PLACED,sun,floor);
+            wake_boxes(&mut self.field,&passing,MOVING,sun,floor);
+        }
     }
     // Boxes that stayed keep the place they last woke probes from, so slow
     // motion adds up.
@@ -732,8 +768,11 @@ impl Transport{
         for (_,i) in &moved{seen[*i]=raw[*i];}
         self.seen=seen;
     }
-    relit||!boxes.is_empty()
+    relit||!boxes.is_empty()||!passing.is_empty()
  }
+ /// The frame of a streamed world has moved. The probes stand on steps that a
+ /// cell is no multiple of, so none keeps its place, and their light is new.
+ pub fn start_over(&mut self){self.field.clear()}
  /// Probes and reflection texels of this frame's update, in threads.
  pub fn threads(&self)->u32{self.field.list.len()as u32*PROBE_LANES+self.reflection_rays}
  /// Give the frame the records its update wrote.
@@ -834,7 +873,7 @@ impl Transport{
  #[test]fn many_large_boxes_wake_at_least_what_each_one_does(){
     let rested=||{
         let mut f=field::Field::new(false);
-        for i in 0..1200{f.follow(Vec3::Y);f.schedule(i,12,false,|_|false);}
+        for i in 0..1200{f.follow(Vec3::Y);f.schedule(i,12,false,&[]);}
         f.follow(Vec3::Y);f
     };
     let sun=vec3(0.4,0.8,0.3).normalize();
@@ -845,12 +884,26 @@ impl Transport{
             [c-vec3(1.,1.,2.2),c+vec3(1.,1.,2.2)]
         }).collect::<Vec<_>>();
         let (mut each,mut all)=(rested(),rested());
-        for b in &boxes{wake_boxes(&mut each,&[*b],sun,|_,_|0.);}
-        wake_boxes(&mut all,&boxes,sun,|_,_|0.);
+        for b in &boxes{wake_boxes(&mut each,&[*b],PLACED,sun,|_,_|0.);}
+        wake_boxes(&mut all,&boxes,PLACED,sun,|_,_|0.);
         assert!(each.awake()>0&&all.awake()>=each.awake(),"{n}");
         assert!(all.samples.iter().zip(&each.samples).all(|(a,b)|a<=b),"{n}");
         if n==1{assert_eq!(all.samples,each.samples);}
     }
+ }
+ #[test]fn a_box_that_stops_settles_fast_and_a_slow_one_never_stops(){
+    let mut going=Going::default();
+    let same=|k:usize|Some(k);
+    assert!(going.step(&[2,5],same).is_empty());
+    // Box 5 takes a step that counts in every third frame, box 2 none.
+    let ends=(1..30).map(|i|going.step(if i%3==0{&[5]}else{&[]},same)).collect::<Vec<_>>();
+    assert!(ends.iter().enumerate().all(|(i,s)|if i+1==Going::STOP as usize{s==&[2]}else{s.is_empty()}),"{ends:?}");
+    // A box that went is forgotten, and one behind it keeps its count.
+    let mut going=Going::default();
+    going.step(&[2,5],same);
+    let first=going.step(&[],|k|if k==2{None}else{Some(k-1)});
+    let rest=(0..10).flat_map(|_|going.step(&[],same)).collect::<Vec<_>>();
+    assert!(first.is_empty()&&rest==[4],"{rest:?}");
  }
  #[test]fn a_moved_lamp_wakes_both_places_and_a_new_order_none(){
     let source=|x|Radiance{pos_radius:[x,1.,0.,6.],color_watts:[1.;4],..Default::default()};
@@ -862,7 +915,7 @@ impl Transport{
     let mut dim=old;dim[0].color_watts[3]=0.98;
     assert!(changed_lamps(&old,&dim).is_empty());
     let mut field=field::Field::new(false);
-    for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,|_|false);}
+    for i in 0..1200{field.follow(Vec3::ZERO);field.schedule(i,12,false,&[]);}
     assert_eq!(field.awake(),0);
     field.follow(Vec3::ZERO);
     wake_lamps(&mut field,&changed);

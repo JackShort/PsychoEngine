@@ -25,6 +25,10 @@ pub(super) const CHANGED: u8 = 3;
 pub(super) const NEAR: u8 = 5;
 pub(super) const AROUND: u8 = 12;
 pub(super) const DRIFT: u8 = 18;
+/// The same for a moving box, close to it and farther off. It restarts the
+/// probes in every frame, so at fewer samples their light would jitter.
+pub(super) const BESIDE: u8 = 9;
+pub(super) const PASSING: u8 = 16;
 /// Below this many updates a probe goes ahead of its grid's own pace.
 const URGENT: u8 = 20;
 /// One in this many resting probes is traced each frame, which corrects what
@@ -79,6 +83,11 @@ impl Level {
     pub fn place(&self, cell: IVec3) -> Vec3 {
         cell.as_vec3() * self.step + Vec3::Y * self.ground
     }
+    /// Cell of a slot, counted from the lowest one.
+    fn cell(&self, slot: usize, first: IVec3) -> IVec3 {
+        let (i, w) = (slot as i32, self.dims[0] as i32);
+        (glam::ivec3(i % w, i / (w * w), i / w % w) - first).rem_euclid(self.size())
+    }
     fn slot(&self, cell: IVec3) -> usize {
         let s = cell.rem_euclid(self.size());
         (s.x + s.z * self.dims[0] as i32 + s.y * (self.dims[0] * self.dims[2]) as i32) as usize
@@ -97,6 +106,17 @@ pub(super) struct Field {
     pub(super) samples: Vec<u8>,
     /// Updates of each probe since it entered, which spread its rays evenly.
     turns: Vec<u8>,
+    /// Whole cells from each probe to the centre of its grid, and `EIGHTH`.
+    cells: Vec<u8>,
+    /// Frames a due probe has waited for its rays.
+    waited: Vec<u8>,
+    /// New probes whose old record is already marked invalid.
+    void: Vec<bool>,
+    due: Vec<u32>,
+    order: Vec<u32>,
+    keys: Vec<u16>,
+    /// The most rays of a frame, film aside.
+    pub limit: u32,
     /// This frame's probes, packed by `entry`.
     pub list: Vec<u32>,
     /// Rays per probe before a level's factor.
@@ -109,6 +129,12 @@ const MOST_CELLS: usize = 24;
 /// Ray factors of a list entry.
 const MORE: u32 = 1;
 const FEWER: u32 = 2;
+/// Marks a record invalid without tracing.
+const EMPTY: u32 = 3;
+/// Marks one probe in eight, on every other cell along each axis.
+const EIGHTH: u8 = 128;
+/// Steps of the order in which due probes get their rays.
+const QUEUE: usize = 320;
 /// Values past any sample count, for the fixed shares a film blends with.
 const FILM: u32 = 62;
 const FILM_CHANGED: u32 = 63;
@@ -153,6 +179,13 @@ impl Field {
             placed: false,
             samples: vec![0; count],
             turns: vec![0; count],
+            cells: vec![0; count],
+            waited: vec![0; count],
+            void: vec![false; count],
+            due: vec![],
+            order: vec![],
+            keys: vec![],
+            limit: if compact { 5_958 } else { 27_492 },
             list: Vec::with_capacity(count),
             rays: 0,
             scheduled: 0,
@@ -169,6 +202,7 @@ impl Field {
     /// Forget every record, as after a cut to another scene or a lost update.
     pub fn clear(&mut self) {
         self.placed = false;
+        self.void.fill(false);
     }
     /// Move the grids to `focus`. Probes that enter start without history.
     pub fn follow(&mut self, focus: Vec3) {
@@ -180,6 +214,13 @@ impl Field {
             self.ready[k] = kept;
             self.before[k] = if kept { old } else { new };
             self.first[k] = new;
+            if new != old || !self.placed {
+                for (i, cells) in self.cells[start..start + level.dims[3] as usize].iter_mut().enumerate() {
+                    let cell = level.cell(i, new);
+                    let far = (cell * 2 - (size - 1)).as_vec3().length() * 0.5;
+                    *cells = far as u8 | if (cell + new) & 1 == IVec3::ZERO { EIGHTH } else { 0 };
+                }
+            }
             if !kept {
                 self.samples[start..start + level.dims[3] as usize].fill(0);
             } else if new != old {
@@ -255,67 +296,159 @@ impl Field {
     }
     /// Choose this frame's probes. `film` traces every probe with that many
     /// rays, as an offline frame has no budget and must not depend on what
-    /// was drawn before it. `more` asks for four times the rays at a place.
-    pub fn schedule(&mut self, frame: u32, rays: u32, film: bool, more: impl Fn(Vec3) -> bool) {
+    /// was drawn before it. Fine probes within the spheres of `bright` ask for
+    /// four times the rays.
+    /// Any other frame keeps to `self.limit` rays. Probes that do not fit
+    /// stay due, and go first by how near they are and how long they waited.
+    pub fn schedule(&mut self, frame: u32, rays: u32, film: bool, bright: &[Vec4]) {
         self.list.clear();
         self.rays = rays;
         self.scheduled = 0;
+        if film {
+            return self.film(rays);
+        }
         let new = self.samples.iter().filter(|n| **n == 0).count();
+        let mut due = std::mem::take(&mut self.due);
+        due.clear();
+        let mut extra = 0;
         let mut start = 0;
         for k in 0..3 {
             let level = &self.levels[k];
-            let (count, w) = (level.dims[3] as usize, level.dims[0]);
-            let samples = &mut self.samples[start..start + count];
-            let turns = &mut self.turns[start..start + count];
+            let count = level.dims[3] as usize;
+            let samples = &self.samples[start..start + count];
+            let waited = &self.waited[start..start + count];
             let urgent = samples.iter().filter(|n| **n < URGENT).count() as u32;
             let rest = level.updates(REST);
             let spread = urgent.div_ceil(level.most).max(1);
-            for (i, n) in samples.iter_mut().enumerate() {
+            for (i, (n, waited)) in samples.iter().zip(waited).enumerate() {
                 let i = i as u32;
                 // Neighbours along every axis take their turns apart.
-                let turn = i.wrapping_add(i / w * 3).wrapping_add(frame);
-                let due = match *n {
-                    _ if film => true,
+                let turn = i.wrapping_add(i / level.dims[0] * 3).wrapping_add(frame);
+                let ready = match *n {
                     0 => true,
                     v if v < URGENT => turn % spread == 0,
                     v if v < rest => turn % level.pace == 0,
                     _ => turn % TRICKLE == 0,
                 };
-                if !due {
+                if !ready && *waited == 0 {
                     continue;
                 }
-                let mut factor = 0;
-                if film {
-                    // Distant light varies slowly, and a film traces many rays.
-                    if k == 2 && rays >= 48 {
-                        factor = FEWER;
+                let wants = if *n == 0 && new <= NEW_WITH_MORE_RAYS {
+                    true
+                } else {
+                    k == 1 && !bright.is_empty() && {
+                        let p = level.place(self.first[k] + level.cell(i as usize, self.first[k]));
+                        bright.iter().any(|b| b.truncate().distance_squared(p) < b.w * b.w)
                     }
-                } else if *n == 0 && new <= NEW_WITH_MORE_RAYS {
-                    factor = MORE;
-                } else if k == 1 {
-                    let s = glam::ivec3((i % w) as i32, (i / (w * w)) as i32, (i / w % w) as i32);
-                    let cell = self.first[k] + (s - self.first[k]).rem_euclid(level.size());
-                    if more(level.place(cell)) {
-                        factor = MORE;
-                    }
-                }
-                let held = match *n {
-                    v if !film || v == 0 => u32::from(level.held(v)),
-                    v if v <= AROUND => FILM_CHANGED,
-                    _ => FILM,
                 };
-                let taken = &mut turns[i as usize];
-                *taken = if *n == 0 { 0 } else { taken.wrapping_add(1) };
-                *n = if film { rest } else { (*n + if factor == MORE && *n < AROUND { 3 } else { 1 }).min(level.updates(MOST)) };
-                self.scheduled += match factor {
-                    MORE => rays * 4,
-                    FEWER => rays / 4,
-                    _ => rays,
-                };
-                self.list.push(entry(start as u32 + i, factor, held, *taken));
+                extra += u32::from(wants);
+                due.push((start as u32 + i) | u32::from(wants) << 16);
             }
             start += count;
         }
+        let most = (self.limit / rays.max(1)) as usize;
+        if due.len() > most {
+            self.queue(&mut due, new > NEW_WITH_MORE_RAYS);
+        }
+        // What the plain rays leave goes to those that asked for more.
+        let taken = due.len().min(most);
+        let mut spare = (most - taken) as u32 / 3;
+        if extra > spare && due.len() <= most {
+            self.queue(&mut due, false);
+        }
+        for v in &due[..taken] {
+            let factor = if v >> 16 != 0 && spare > 0 {
+                spare -= 1;
+                MORE
+            } else {
+                0
+            };
+            self.take((v & 0xFFFF) as usize, factor);
+        }
+        for v in &due[taken..] {
+            let i = (v & 0xFFFF) as usize;
+            self.waited[i] = self.waited[i].saturating_add(1);
+            // The record of a probe that just entered belongs to another place.
+            if self.samples[i] == 0 && !std::mem::replace(&mut self.void[i], true) {
+                self.list.push(entry(i as u32, EMPTY, 0, 0));
+            }
+        }
+        self.due = due;
+    }
+    /// Update one probe with `rays` times its factor.
+    fn take(&mut self, i: usize, factor: u32) {
+        let level = &self.levels[self.level(i)];
+        let n = &mut self.samples[i];
+        let turn = &mut self.turns[i];
+        *turn = if *n == 0 { 0 } else { turn.wrapping_add(1) };
+        let held = u32::from(level.held(*n));
+        *n = (*n + if factor == MORE && *n < AROUND { 3 } else { 1 }).min(level.updates(MOST));
+        self.waited[i] = 0;
+        self.void[i] = false;
+        self.scheduled += if factor == MORE { self.rays * 4 } else { self.rays };
+        self.list.push(entry(i as u32, factor, held, *turn));
+    }
+    fn film(&mut self, rays: u32) {
+        let mut start = 0;
+        for (k, level) in self.levels.iter().enumerate() {
+            // Distant light varies slowly, and a film traces many rays.
+            let (factor, each) = if k == 2 && rays >= 48 { (FEWER, rays / 4) } else { (0, rays) };
+            for i in start..start + level.dims[3] as usize {
+                let n = &mut self.samples[i];
+                let held = match *n {
+                    0 => 0,
+                    v if v <= AROUND => FILM_CHANGED,
+                    _ => FILM,
+                };
+                let turn = &mut self.turns[i];
+                *turn = if *n == 0 { 0 } else { turn.wrapping_add(1) };
+                *n = level.updates(REST);
+                self.scheduled += each;
+                self.list.push(entry(i as u32, factor, held, *turn));
+            }
+            start += level.dims[3] as usize;
+        }
+        self.waited.fill(0);
+        self.void.fill(false);
+    }
+    /// Level of a record.
+    fn level(&self, i: usize) -> usize {
+        let coarse = self.levels[0].dims[3] as usize;
+        usize::from(i >= coarse) + usize::from(i >= coarse + self.levels[1].dims[3] as usize)
+    }
+    /// Put probes in the order in which they get their rays: by cells from
+    /// the centre of their grid, less a cell for every frame waited. Probes
+    /// that hold most of their light stand behind those that changed. `cold`
+    /// is a field that starts over. One in eight probes of the larger grids
+    /// goes first there, so that every place has light from the first frame.
+    fn queue(&mut self, due: &mut Vec<u32>, cold: bool) {
+        let mut ends = [0u32; QUEUE];
+        let rest = self.levels.each_ref().map(|l| l.updates(REST));
+        self.keys.clear();
+        for v in due.iter() {
+            let i = (v & 0xFFFF) as usize;
+            let k = self.level(i);
+            let (n, cells) = (self.samples[i], self.cells[i]);
+            let key = if cold && n == 0 && k != 1 && cells & EIGHTH != 0 {
+                usize::from(k == 0)
+            } else {
+                let settled = usize::from(n >= URGENT) * 6 + usize::from(n >= rest[k]) * 6;
+                258 + usize::from(cells & !EIGHTH) + settled - usize::from(self.waited[i])
+            };
+            ends[key] += 1;
+            self.keys.push(key as u16);
+        }
+        let mut at = 0;
+        for n in &mut ends {
+            at += std::mem::replace(n, at);
+        }
+        self.order.resize(due.len(), 0);
+        for (v, key) in due.iter().zip(&self.keys) {
+            let place = &mut ends[*key as usize];
+            self.order[*place as usize] = *v;
+            *place += 1;
+        }
+        std::mem::swap(due, &mut self.order);
     }
     /// Update nothing, for a frozen field.
     pub fn hold(&mut self) {
@@ -366,10 +499,88 @@ mod tests {
         frames
             .map(|i| {
                 f.follow(focus);
-                f.schedule(i, 12, false, |_| false);
+                f.schedule(i, 12, false, &[]);
                 f.scheduled
             })
             .collect()
+    }
+    /// Distance of a record's probe from the centre of its grid, in cells.
+    fn cells_from_centre(f: &Field, i: usize) -> f32 {
+        let level = &f.levels[f.level(i)];
+        let cell = level.cell(i - f.offset(f.level(i)), f.first[f.level(i)]);
+        (cell * 2 - (level.size() - 1)).as_vec3().length() * 0.5
+    }
+    #[test]
+    fn a_frame_never_traces_more_than_the_limit_and_no_probe_waits_for_ever() {
+        for (compact, rays) in [(false, 12), (true, 9)] {
+            let mut f = Field::new(compact);
+            let mut last = vec![0; f.count()];
+            let mut longest = 0;
+            for i in 0..900u32 {
+                // A crowd of lorries around a running player, lamps and all.
+                let at = vec3(i as f32 * 0.1, 1., 0.);
+                f.follow(at);
+                for k in 0..3 {
+                    f.wake(k, at - 9., at + 9., 40., AROUND);
+                    f.wake(k, at - 3., at + 3., 2., NEAR);
+                }
+                f.schedule(i, rays, false, &[at.extend(6.)]);
+                assert!(f.scheduled <= f.limit && f.scheduled + rays > f.limit, "{}", f.scheduled);
+                for e in f.list.iter().filter(|e| *e >> 16 & 3 != EMPTY) {
+                    let slot = (e & 0xFFFF) as usize;
+                    longest = longest.max(i - last[slot]);
+                    last[slot] = i;
+                }
+            }
+            longest = longest.max(last.iter().map(|n| 900 - n).max().unwrap());
+            // A resting probe is traced once in 128 frames anyway.
+            assert!(longest < 160, "{longest}");
+        }
+    }
+    #[test]
+    fn a_cold_field_lights_every_place_at_once_and_voids_what_must_wait() {
+        for (compact, rays) in [(false, 12), (true, 9)] {
+            let mut f = Field::new(compact);
+            let mut valid = vec![true; f.count()];
+            let mut full = 0;
+            for i in 0..40u32 {
+                f.follow(Vec3::Y);
+                f.schedule(i, rays, false, &[]);
+                for e in &f.list {
+                    valid[(e & 0xFFFF) as usize] = e >> 16 & 3 != EMPTY;
+                }
+                // No record of another place is ever read.
+                assert!((0..f.count()).all(|n| valid[n] == (f.samples[n] > 0)));
+                if i == 0 {
+                    let level = &f.levels[2];
+                    let lit = (f.offset(2)..f.count()).filter(|n| valid[*n]).count() as u32;
+                    assert!(lit >= level.dims[3] / 8, "one wide probe of each eight, not {lit}");
+                }
+                if full == 0 && valid.iter().all(|v| *v) {
+                    full = i + 1;
+                }
+            }
+            assert!((9..=20).contains(&full), "{full}");
+        }
+    }
+    #[test]
+    fn the_nearest_probes_go_first() {
+        let mut f = Field::new(false);
+        run(&mut f, Vec3::ZERO, 0..1200);
+        f.wake_all(CHANGED);
+        let mut done = vec![0; f.count()];
+        for i in 1200..1230 {
+            f.follow(Vec3::ZERO);
+            f.schedule(i, 12, false, &[]);
+            for e in &f.list {
+                done[(e & 0xFFFF) as usize] += 1;
+            }
+        }
+        let mean = |from: f32, to: f32| {
+            let all: Vec<_> = (0..f.count()).filter(|i| (from..to).contains(&cells_from_centre(&f, *i))).map(|i| done[i]).collect();
+            all.iter().sum::<i32>() as f32 / all.len() as f32
+        };
+        assert!(mean(0., 5.) > 2. * mean(10., 99.));
     }
     #[test]
     fn the_grids_reach_two_hundred_metres_and_the_street_below_a_tenth_floor() {
@@ -424,25 +635,33 @@ mod tests {
             let mut f = Field::new(compact);
             let at = vec3(0.4, 30.6, 2.);
             let begin = run(&mut f, at, 0..1200);
-            assert_eq!(begin[0], f.count() as u32 * 12, "the first frame traces every probe");
-            // The grids before this one traced about 27,500 rays a frame.
+            assert!(begin.iter().all(|n| *n <= f.limit));
             let rest = *run(&mut f, at, 1200..1500).iter().max().unwrap();
             assert!(rest < 2750, "{rest}");
             assert_eq!(f.awake(), 0);
             f.wake_all(CHANGED);
             let mut old = vec![1f32; f.count()];
-            for i in 1500..1530 {
+            let mut keeps = vec![];
+            let rays = if compact { 9 } else { 12 };
+            for i in 1500..1590 {
                 f.follow(at);
-                f.schedule(i, 12, false, |_| false);
+                f.schedule(i, rays, false, &[]);
+                assert!(f.scheduled <= f.limit);
                 for e in &f.list {
                     old[(e & 0xFFFF) as usize] *= 1. - share(*e);
                 }
+                // The most old light left within so many cells of the centre.
+                let left = |cells: f32| {
+                    let far = |i: usize| cells_from_centre(&f, i) > cells;
+                    old.iter().enumerate().filter(|(i, _)| !far(*i)).map(|(_, v)| *v).fold(0., f32::max)
+                };
+                if [1529, 1559, 1589].contains(&i) {
+                    keeps.push([left(4.), left(8.), left(99.)]);
+                }
             }
-            for k in 0..3 {
-                let s = f.offset(k);
-                let worst = old[s..s + f.levels[k].dims[3] as usize].iter().cloned().fold(0., f32::max);
-                assert!(worst < 0.12, "level {k} keeps {worst}");
-            }
+            // The probes around the focus have the new light after half a
+            // second, those they see after a second, and then all of them.
+            assert!(keeps[0][0] < 0.13 && keeps[1][1] < 0.08 && keeps[2][2] < 0.08, "{compact} {keeps:?}");
         }
     }
     #[test]
@@ -459,7 +678,7 @@ mod tests {
                 f.wake_all(n);
             }
             f.follow(at);
-            f.schedule(1200 + i, 12, false, |_| false);
+            f.schedule(1200 + i, 12, false, &[]);
             if i > 100 {
                 most = f.list.iter().map(|e| share(*e)).fold(most, f32::max);
             }
@@ -520,12 +739,12 @@ mod tests {
         for f in [&mut a, &mut b] {
             f.clear();
             f.follow(Vec3::ONE);
-            f.schedule(0, 96, true, |_| false);
+            f.schedule(0, 96, true, &[]);
         }
         assert_eq!(a.list, b.list);
         assert_eq!(a.list.len(), a.count());
         a.follow(Vec3::ONE);
-        a.schedule(1, 96, true, |_| false);
+        a.schedule(1, 96, true, &[]);
         assert!(a.list.iter().all(|e| share(*e) == 0.157 && e >> 24 == 1));
     }
     #[test]
@@ -550,7 +769,7 @@ mod tests {
         run(&mut f, Vec3::ZERO, 0..600);
         f.follow(Vec3::X * 60.);
         assert_eq!(f.ready, [true, false, true]);
-        f.schedule(600, 12, false, |_| false);
+        f.schedule(600, 12, false, &[]);
         assert!(f.list.len() >= f.levels[1].dims[3] as usize);
         f.clear();
         f.follow(Vec3::X * 60.);

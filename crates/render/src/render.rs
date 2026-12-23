@@ -2078,7 +2078,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
       }
       let shift=r.lamps.sync(&game.run).map_err(err)?;
-      if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
+      if shift!=Vec3::ZERO{r.local.plan.shift(shift);r.transport.start_over();}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));

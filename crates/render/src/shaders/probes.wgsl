@@ -281,8 +281,11 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
         if probe_thread{
             probe_starts[group]=relocate(loc,step_size.x);
             rays=f.trace.y;
-            if (entry&0x10000u)!=0u{rays*=4u;}
-            if (entry&0x20000u)!=0u{rays/=4u;}
+            let factor=(entry>>16u)&3u;
+            if factor==1u{rays*=4u;}
+            if factor==2u{rays/=4u;}
+            // A new probe that waits for its rays. Its record is another place's.
+            if factor==3u{rays=0u;next_field[id].pos=vec4u(0u);}
         }
         probe_rays[group]=rays;
     }
