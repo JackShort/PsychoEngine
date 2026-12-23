@@ -7,7 +7,6 @@ use super::geometry::{self, Bounds, Cast, Collider, Contact, Motion, Patch, surf
 use super::motion::rotation_delta;
 use super::*;
 use glam::DMat3 as Mat;
-use std::collections::BTreeSet;
 
 #[path = "constraints.rs"]
 mod constraints;
@@ -570,7 +569,8 @@ struct Scene<'a> {
     links: Vec<Link<'a>>,
     /// Bodies with at least one joint, by index.
     jointed: Vec<bool>,
-    excluded: BTreeSet<Pair>,
+    /// Sorted pairs whose joint turns their contacts off.
+    excluded: Vec<Pair>,
     dt: f64,
     /// Pairs in contact last tick, their normal and expected impulse.
     warm: Vec<(Pair, V, f64)>,
@@ -584,33 +584,42 @@ impl<'a> Scene<'a> {
         previous: &[ContactEvent],
     ) -> Result<Self> {
         let mut links = vec![];
-        let mut excluded = BTreeSet::new();
-        // Contacts are sorted and pair neighbours, so search upward from the
-        // last body found in growing steps before the plain search.
+        let mut excluded = vec![];
+        // Contacts and joints mostly name bodies close to the last one found.
+        // Search from there in growing steps before the plain search.
         let near = |from: usize, id: &str| {
-            let mut low = if bodies.get(from).is_some_and(|r| r.id <= id) { from } else { 0 };
-            let mut step = 1;
-            while bodies.get(low + step).is_some_and(|r| r.id <= id) {
-                low += step;
+            let above = |k: usize| bodies.get(k).is_none_or(|r| r.id > id);
+            let (mut low, mut high, mut step) = (from, from + 1, 1);
+            while low > 0 && above(low) {
+                high = low;
+                low = low.saturating_sub(step);
                 step *= 2;
             }
-            let high = (low + step).min(bodies.len());
-            bodies[low..high]
+            while !above(high) {
+                low = high;
+                high += step;
+                step *= 2;
+            }
+            let high = high.min(bodies.len());
+            bodies[low.min(high)..high]
                 .binary_search_by(|r| r.id.cmp(id))
-                .map(|k| low + k)
+                .map(|k| low.min(high) + k)
                 .map_err(|_| format!("Missing physics body {id}"))
         };
-        let index = |id: &str| near(0, id);
         let mut jointed = vec![false; bodies.len()];
+        let mut last = 0;
         for joint in &config.joints {
-            let pair = (index(&joint.a)?, index(&joint.b)?);
+            let i = near(last, &joint.a)?;
+            let pair = (i, near(i, &joint.b)?);
+            last = i;
             if !joint.contacts {
-                excluded.insert((pair.0.min(pair.1), pair.0.max(pair.1)));
+                excluded.push((pair.0.min(pair.1), pair.0.max(pair.1)));
             }
             links.push(Link { pair, joint });
             jointed[pair.0] = true;
             jointed[pair.1] = true;
         }
+        excluded.sort_unstable();
         let mut warm = vec![];
         let mut from = 0;
         for e in previous {
@@ -695,7 +704,7 @@ impl<'a> Scene<'a> {
         a.layer & b.mask != 0
             && b.layer & a.mask != 0
             && (a.group == 0 || a.group != b.group)
-            && !self.excluded.contains(&pair)
+            && self.excluded.binary_search(&pair).is_err()
     }
     /// Pairs whose bounds intersect at the current poses and whose filters
     /// allow contact, in the stable-ID order in which constraints are always
@@ -772,19 +781,11 @@ impl<'a> Scene<'a> {
             if !padded {
                 intervals.iter_mut().for_each(|(i, b)| *b = bounds[*i]);
             }
-            let found = broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
-                let pair = (i.min(j), i.max(j));
-                if self.allowed(bodies, pair) {
-                    pairs.push(pair);
-                    if pairs.len() > most {
-                        return Err("Physics broad-phase pair budget exceeded".into());
-                    }
-                }
-                Ok(())
-            });
-            if found.is_ok() || !padded {
+            let allow = |i, j| Some((usize::min(i, j), usize::max(i, j))).filter(|&p| self.allowed(bodies, p));
+            let fits = broad::collect(&intervals, &self.fixed, pairs, most, allow);
+            if fits || !padded {
                 pairs.sort_unstable();
-                return found.map(|()| padded);
+                return if fits { Ok(padded) } else { Err("Physics broad-phase pair budget exceeded".into()) };
             }
         }
         unreachable!("the exact search returns")
@@ -841,13 +842,16 @@ impl<'a> Scene<'a> {
         if workers > 1 && fresh.len() > 1 {
             #[cfg(test)]
             SPLITS.with(|n| n.set(n.get() + 1));
-            let pairs = &*patches;
-            let found = crate::parallel::with_threads(workers, || {
-                crate::parallel::par_map_indexed(fresh, 2, |_, &k| self.patch(bodies, pairs[k].pair))
+            let slots = crate::parallel::SyncMutPtr::new(patches);
+            crate::parallel::with_threads(workers, || {
+                crate::parallel::par_ranges(fresh.len(), 2, 4, |range| {
+                    for &k in &fresh[range] {
+                        // SAFETY: Every index is listed once and in bounds.
+                        let w = unsafe { &mut *slots.add(k) };
+                        w.patch = self.patch(bodies, w.pair);
+                    }
+                });
             });
-            for (&k, patch) in fresh.iter().zip(found) {
-                patches[k].patch = patch;
-            }
             return;
         }
         let _ = workers;
