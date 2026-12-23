@@ -200,6 +200,8 @@ What a solution needs, read from the code and not tried:
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
 - **Crash reports on Linux.** Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::`, then an exported game with `--crash-test panic`.
+- **The zip on a Mac.** `an_exported_game_becomes_the_same_zip_every_time` in `crates/engine/src/desktop/archive_tests.rs` holds the digest a fixed game gives on Windows. It has not run on another system yet. *Check only:* that test on a Mac, then a zipped `.app` that Archive Utility unpacks and the Finder starts.
+- **Installer.** The engine makes a zip and no installer. [The reasons and what one would need](native-player.md#ship-it-sign-then-zip). *Decision.*
 
 ## Not checked yet
 

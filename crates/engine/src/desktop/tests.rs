@@ -1,13 +1,13 @@
 use super::{windows::*, *};
 use std::cell::Cell;
 
-struct Folder(PathBuf);
+pub(super) struct Folder(pub PathBuf);
 impl Drop for Folder {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
-fn folder() -> Folder {
+pub(super) fn folder() -> Folder {
     thread_local!(static NEXT: Cell<u32> = const { Cell::new(0) });
     let n = NEXT.replace(NEXT.get() + 1);
     let path = std::env::temp_dir().join(format!("engine-desktop-{}-{:?}-{n}", std::process::id(), std::thread::current().id()));
@@ -15,7 +15,7 @@ fn folder() -> Folder {
     Folder(path)
 }
 /// A small Windows program: one section, room for more, no resources.
-fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
+pub(super) fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
     let mut out = vec![0u8; 0x600];
     let mut put = |at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, b"MZ");
@@ -39,7 +39,7 @@ fn program(machine: u16, subsystem: u16, dll: bool) -> Vec<u8> {
     put(0x400, b"code");
     out
 }
-const X64: u16 = 0x8664;
+pub(super) const X64: u16 = 0x8664;
 const WIN: Target = Target { os: Os::Windows, arm: false };
 
 fn install(root: &Path, target: Target, bytes: &[u8]) -> PathBuf {

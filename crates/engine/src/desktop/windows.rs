@@ -65,6 +65,10 @@ pub fn branded(player: &[u8], brand: &Brand) -> Result<Vec<u8>> {
     tree.insert(VERSION_INFO, BTreeMap::from([(Id::Number(1), leaf(version(brand)))]));
     header.append(player, &tree)
 }
+/// Whether a program carries a signature. Not whether Windows trusts it.
+pub fn signed(program: &[u8]) -> bool {
+    Header::read(program).is_ok_and(|h| h.directory(program, CERTIFICATES) != (0, 0))
+}
 pub fn subsystem(program: &[u8]) -> Option<u16> {
     u16_at(program, u32_at(program, 60)? as usize + 24 + 68)
 }

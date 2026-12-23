@@ -89,7 +89,7 @@ In a checkout, `warnings` also says when the player's source has changed since i
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
 - **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
 - **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
-- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export.
+- **Signing.** The program is not signed, so SmartScreen can warn about a downloaded copy. Sign the exported `.exe`, not the player, because the icon is added on export. [Ship it](#ship-it-sign-then-zip) shows where.
 
 ### Read the player's output on Windows
 
@@ -118,7 +118,7 @@ dist/native/
 
 The icon is the only file not taken from the web build. It is listed in the native manifest with its digest like the others.
 
-Keep the whole folder together when you distribute it, including the notices. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
+Keep the whole folder together when you distribute it, including the notices. [`pe zip`](#ship-it-sign-then-zip) makes one file of it. Game content, plugins and imported assets keep their own terms, as for a [web export](delivery.md).
 
 The player looks for `content/` beside itself, then in `../Resources/content` so it also works inside a macOS application bundle. It can open another export directly, including a web export, which is useful while developing:
 
@@ -159,6 +159,35 @@ python3 -B scripts/shader_compiler.py --from path/to/unpacked-dxc \
 From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil.dll`, which signs the shaders, and the script then requires and copies both. Versions before 1.6 do not work with wgpu.
 
 **Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
+
+## Ship it: sign, then zip
+
+An exported folder becomes one file for players in up to three steps:
+
+```sh
+./pe export ./game --target native --output dist/release
+# Your own signing command goes here, on dist/release/<project-id>.exe
+./pe zip ./game/dist/release
+```
+
+`pe zip` writes `dist/<project-id>-<version>-<platform>.zip`, or the file named with `--output`. In a session, `export.zip` does the same with a `path` and an optional `output` beneath `dist/`.
+
+- **The folder is checked first.** Every file in `content/` has to be the one its manifest names, and there may be no other. A missing, changed or extra file stops it. Files beside `content/`, such as a readme of yours, go in as they are. What a system leaves in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, `._*`) stays out and is listed as `skipped`. Links are refused.
+- **Equal folders give equal bytes,** on every system. Names are in a fixed order with `/` between folders, every date is 1 January 1980, and only the player is marked as a program, so it starts after unpacking on macOS and Linux. An update of the engine can change how the zip is compressed.
+- **The zip is checked after writing.** The engine reads every file back from it and compares the SHA-256 with what it read from the folder. Only then does the new zip take its name. Until that moment a zip that is already there stays as it was, also when something fails.
+- **Large games.** Files and zips over 4 GB work, with the zip format's fields for them. Python, .NET and the `tar` of Windows unpacked a game with files of 4.5 and 5.3 GB. FAT32 drives hold no file over 4 GB. Names beyond ASCII are stored as UTF-8.
+
+It returns the `path`, `bytes` and `sha256` of the zip, the number of `files`, the `target`, and for Windows whether the program is `signed`. That says only that a signature is there, not whether Windows trusts it.
+
+**Signing.** The engine signs nothing and holds no certificate. Sign between the two commands, because the export changes the program and the zip is final. On Windows, with your own certificate and the SDK's `signtool`:
+
+```powershell
+signtool sign /fd SHA256 /tr <your timestamp server> /td SHA256 /a dist\release\<project-id>.exe
+```
+
+On macOS, sign, notarize and staple the `.app` in the same place. Only the program may change: `content/` has to stay as exported. A signature with a timestamp differs each time, so sign once and keep that folder if you need the same zip again.
+
+**No installer.** The zip needs no rights, no setup and no uninstaller, and the game runs from any folder, so the engine makes no installer. Saves live [outside the folder](#saves-and-preferences), so a new version can replace the old one. An installer would add a Start menu entry, an entry for removing the game and updates in place. It would need a tool that writes `.msi`, `.msix` or `setup.exe` files, which Windows does not bring, and in practice a certificate: Windows installs an `.msix` only when it is signed, and warns about an unsigned installer as it does about the game. Stores bring their own installer and take the folder or the zip.
 
 ## Icon, version and company
 
