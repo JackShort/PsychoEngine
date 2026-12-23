@@ -55,9 +55,3 @@ Declare `maxDisplacementMm` from 1 through 1,000,000. Pick a conservative radius
 - Up to 32 streams per graph. Each designates one distinct `vec4f` buffer. The renderer reserves twice the buffer bytes for presentation history, at most 64 MiB across the project. Shared placements reuse history. The original resource, frame uniform and other allocations also count towards the graph and project budgets.
 - Compute producers and their transitive prerequisites run before shadows. A producer cannot require `@scene`, `@depth`, `@normals` or `@ids` from the frame it is creating. Put consumers after the writer. [Ordering edges](gpu-order.md) work across packages. Inspect `gpuOrder.beforeGeometry` for the prefix length. Initial data or a published buffer can drive an otherwise empty graph.
 - At runtime inspect `geometry.visuals.deformation` in the renderer report. It gives transfers, prior and current interpolation, history bytes, and per-part visibility, LOD and stride. In the frame graph look for the producer, the copy named `<plugin>.deform.<buffer>`, shadow and forward passes, then observers.
-
-## Reproduce
-
-Run with fresh, separate output directories. The GPU checks need a WebGPU browser. All inputs are original, generated test geometry.
-
-The executable example includes a complete manifest and WGSL. It moves a culled placement six metres, compares a CPU control, checks both shader inputs and diagnostic outputs, and removes the plugin. The detail example cooks a separate pair of world-space ranges from the public geometry tables. The film test independently decodes the exported EXR passes at 24 and 60 fps.

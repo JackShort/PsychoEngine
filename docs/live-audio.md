@@ -45,7 +45,6 @@ return {attachment, take}
 * `["master"]` taps the game's stereo output after master volume, sends and compressor.
 * Select any subset of `music`, `ambient`, `effects`, `dialogue` and `ui` for a dry post-fader sum. Music includes ducking. The sum excludes room returns and master processing. Duplicate names and combinations with master are rejected.
 
-
 An AudioWorklet reads only those nodes. Its extra output is silent, so tapping a bus does not double the sound. The worklet keeps only contiguous samples. A missed render quantum stops the take and reports the omitted interval in `droppedRanges`. Inspect `requested`, actual `range`, `frames`, `missingFrames`, `complete` and `diagnostics.captureDiscontinuity` before comparing takes. An unavailable source returns no audio artifact. Repeat an incomplete measurement with a fresh request key and keep the original partial report.
 
 ## Compare two revisions
@@ -78,7 +77,6 @@ try {
 }
 return {before, after, restored:await take("/a2")}
 ```
-
 
 Use a fresh `id` per comparison. Set the duration to include both repetitions and the release. Compare the same pose, channel layout and bus selection. Capturing while the listener moves is valid, but the change in pose can influence the result. Stamps give the observed eye, target, roll, tick, displayed frame, sample and voice count over the measurement interval.
 
@@ -122,7 +120,6 @@ For the A/B program supply `attachment`, `cue`, `graph`, `sampleBindings`, `fram
 
 Use one of `cue`, `parameter` or `stop` per row. Include `value` for a parameter. Schedule at most 64 ordered triggers. A WAV row can use `repeat` from 1 to 8. Repetition uses source frames, source rate and pitch. Each repeat starts at `offset + round(index × frames × outputRate / (sourceRate × pitch))`. The engine computes absolute boundaries, avoiding cumulative rounding. Preview PCM16 keeps the original source rate and must fit the 24 MiB bank alongside files held for restoration. The receipt reports `preview.decodedFrames` and `preview.rate`. The 64-event limit includes expanded repeats. Allow at least 15 ms before the first scheduled trigger. A control directed at a running graph can affect other voices using the same parameter.
 
-
 ## Captured artifacts
 
 A successful observation retains three private artifacts. Read them by `id` through `artifact.read` in chunks up to 262,144 bytes. Verify `metadata.sha256`.
@@ -138,7 +135,6 @@ Use `analysis.axes` for pixel coordinates, seconds, frequency and level range. T
 `analysis.levels` reports sample peak and RMS in dBFS, channel peaks, the count of samples at or above full scale, and ungated K-weighted stereo loudness in LKFS over the whole reported interval. A null logarithmic value denotes silence. This analysis does not estimate intersample peaks or program-gated loudness.
 
 Check `meters` for each selected bus and `scheduled` for the requested and actual event sample. `clock` holds the browser's context timestamp and available latency estimates. `setupMs`, `elapsedMs` and `analysis.analysisMs` cover observer setup, capture wall time and native analysis. Per-quantum tap timing and over-budget counts require an exposed high-resolution worklet clock. `tapProcessing` is null otherwise. Late DSP commands and captured render discontinuities are observable. Physical speaker output, hardware underruns and full device processing cost remain unmeasured.
-
 
 ## Separate listener updates from sound transport
 
@@ -166,14 +162,4 @@ A separate private regression in live-game-loop.py used an authorized recorded g
 
 Charts use machine-readable axes. Source newer than 182 also prints calibrated labels around the same sample-bearing pixels. The rendering test uses a synthesized antiphase signal to guard against accidental mono cancellation in the spectrum.
 
-
 The 187 timing checks cover a 103,200-frame score and three 20,640-frame acoustic probes in a muted local browser. All four captures had positive listener lead and zero late transport or listener commands. A separate 44.1 kHz fixture deliberately submitted one stale pose and one stale edit. The counters advanced independently and their sum was two. A first attempt at the nine-tap synthetic test exposed an interrupted absolute master range missing 5,824 frames. A fresh run captured all nine complete ranges. Neither clock diagnostics nor a successful tap establish physical output quality.
-
-### Sample substitution verification
-
-The [sample substitution test](../plugins/audio/tests/kit/graph.py) uses the unmodified Audio 09 package in a blank game. The first cold debug build exceeded the fixture's five-minute wait during player compression. The successful trial used the engine's byte-verified generic player transfer cache from a 193 build. It completed eight direct captures on their first attempts and a further three captures through Psychoscript. The proof does not certify a sealed SDK or physical output.
-
-A continuous reader looped the [smooth version](../plugins/audio/tests/review/graph/before.wav). After launch the test imported the [selected edit](../plugins/audio/tests/review/loops/selected-result.wav) from the loop kit and previewed that recording on the same reader. The [preview](../plugins/audio/tests/review/graph/selected.wav) reduced the last 80 ms peak range from 2.911 to 0.0035 dB on 5 ms windows. The [restored recording](../plugins/audio/tests/review/graph/restored.wav) matched the initial PCM exactly. Both versions repeated after 48,000 samples.
-
-A finite graph used two readers. Replacing one with a mono 44.1 kHz recording brought in 440 Hz while the unmodified 48 kHz reader retained its 660 Hz tone. Replacing both moved the second tone to 880 Hz. A separate sibling cue sharing the original file remained byte-identical during the continuous audition. The test also verifies the packet pin, wrong-owner refusal, cleanup on detach, previewing a graph with a previously unshipped logical file ID and an unchanged static manifest.
-

@@ -15,9 +15,9 @@ Fork toolchains with `sourcePaths:"remap1"` apply the same checks to the copied 
 From a complete source checkout, build the engine, then create a small project with [custom graphics passes](graphics.md) or substitute an existing project that has regression routes. Choose a new directory outside the project, either under the engine's `target` or outside the engine tree. The workspace contains private asset copies if the source project does.
 
 ```sh
-python3 -B scripts/author.py tests/fixtures/extension-grid.psy --out "$PWD/target/trial-project"
+python3 -B scripts/author.py tests/fixtures/graphics.psy --out "$PWD/target/trial-project"
 export FORK="$PWD/target/trial-fork"
-export PROJECT="$PWD/target/trial-project/extension-grid"
+export PROJECT="$PWD/target/trial-project/graphics"
 ./engine fork init "$FORK" --project "$PROJECT"
 ./engine fork status "$FORK"
 ```

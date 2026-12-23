@@ -106,9 +106,6 @@ The guest's `config` import still reads only the CPU plan. The input fingerprint
 
 For live hot-swapping on a running game, see [live.md](live.md).
 
-## Observation
-
-Add `extensionQueries:[{plugin:"vfx",method:"stats",args:{emitter:245270637}}]` to `play.inspect`, `runtime.query`, `runtime.capture` or `render.sweep`. Up to 32 query calls share one committed tick and a 16 million fuel ceiling. Commands are refused. Inspect the returned tick, typed results and fuel for the read itself. See [live VFX inspection](../plugins/vfx/examples/probe-live.psy) for the corresponding presentation, GPU counters and sample ages.
 ## Checking a visual change
 
 For each `render.sweep` tile, keep the `image` artifact ID in the session. Use `view.compare` with `left` and `right` set to those IDs. Supply `threshold` in display sRGB codes from 0 to 255. An optional `region` is `[x,y,width,height]` in pixels. The returned fraction and mean absolute difference describe image change. They do not by themselves establish a visual regression.

@@ -77,7 +77,7 @@ Each invocation uses an isolated guest store with explicit state loaded. Queries
 `atmosphere.field` uses the [versioned field header, bounds and masks](atmosphere.md). Declare a publication channel, `psy_v2.publish`, `channel.write` and `atmosphere.write`. The older `simulation.atmosphere` spelling addresses the same unique slot. Supplying both fails. The renderer continues to handle physical sky lighting when no field is published.
 ## Verified slot behavior
 
-The public test starts from authored water and uses a constant-height [Wasm probe](../tests/fixtures/provider-slots.wat) plus a [small corner marker](../tests/fixtures/provider-slots.wgsl). The fixture has no wave solver. It tests nine scenarios, including separate CPU and draw owners, a combined owner, both outside policies, a trapped query and complete removal. It also checks 24 expected refusals, session and package installs, tick-zero queries, failed replacements and saved-state recovery.
+The public test starts from authored water and uses a constant-height probe plus a small corner marker. The fixture has no wave solver. It tests nine scenarios, including separate CPU and draw owners, a combined owner, both outside policies, a trapped query and complete removal. It also checks 24 expected refusals, session and package installs, tick-zero queries, failed replacements and saved-state recovery.
 
 These results are from release 166. With an active query the east buoy settled at Y 1.262 m at tick 180, versus −0.014 m on the original. A dry region let the west buoy rest on the bed at −1.700 m. The trap left tick 3 intact on all three runners.
 

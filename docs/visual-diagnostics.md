@@ -107,7 +107,7 @@ Additional tables include `labels`, `coverage`, `materials`, `assets`, `actors`,
 
 For an imported Visual with an active GPU deformation stream, the diagnostic raster uses the same vertex descriptor as the displayed mesh. Posed bounds read back the selected vertex records from the submitted deformation buffer. The host applies morphs, skinning and the instance transform first, then the offset or world-space position, blend weight and authored travel limit. A fixed-tick stream interpolates the two positions in the current presentation record. Motion vectors also retain an older presentation which is excluded from the current bounds.
 
-Budget accounting includes the merged byte ranges actually read back. If the descriptor or readback is invalid, the diagnostic marks the pose unavailable and gives a reason. For independent checks use `tests/plugins/gpu-deformation.py` with `--browser`. It compares visibility against the object ID buffer on Standard and Compact, including an interpolated movement and a seek. Shader-only wind displacement remains outside CPU bounds.
+Budget accounting includes the merged byte ranges actually read back. If the descriptor or readback is invalid, the diagnostic marks the pose unavailable and gives a reason. Shader-only wind displacement remains outside CPU bounds.
 
 ## Compare materials and lighting
 

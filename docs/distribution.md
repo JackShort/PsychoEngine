@@ -1,6 +1,6 @@
 # Building PsychoEngine releases on a Mac
 
-The [install guide](install.md) describes the agent workflow and the intended release assets. GitHub hosts the source and release downloads. A Git push never triggers a build, publishes a plugin or creates a release.
+The [install guide](install.md) describes the agent workflow and the intended release assets. GitHub hosts the source and release downloads. A Git push never triggers a build or creates a release.
 
 ## Verified release CLI (`engine`)
 
@@ -42,7 +42,7 @@ A current kit includes one precomputed transfer record for the exact packaged We
 
 Only the files under `v0.1.0/` are release assets. These include `install.sh`, `install.ps1`, `signing-public.pem`, the platform archives, `SHA256SUMS` and `SHA256SUMS.sig`. The other folders are local working data. A cross-linked binary still requires testing on its target OS. See [third-party notices](release-licenses.md) for the exact meaning of the license fields.
 
-Each platform archive carries the engine's MIT license, a target-specific inventory and the corresponding Symphonia sources. Check the extracted files against the [reviewed inputs](release-licenses.md) before signing. The exported player and independently installed first-party plugins carry their own notices. Keep the review materials and local trial receipts private.
+Each platform archive carries the engine's MIT license, a target-specific inventory and the corresponding Symphonia sources. Check the extracted files against the [reviewed inputs](release-licenses.md) before signing. The exported player carries its own notices. Keep the review materials and local trial receipts private.
 
 ### Historical local run on December 17 (dry03)
 
@@ -58,9 +58,9 @@ python3 -B tests/e2e/distribution.py prepare target/test-releases "$CACHE" targe
 python3 -B tests/e2e/distribution.py browser target/test-releases "$CACHE" target/install-proof --previous 0.1.0-rc.1
 ```
 
-The tests create an empty home, initialize MCP, create a blank game, verify the source registry, grant Phase and Ocean, confirm MCP reports the new tools, sample a wave, build a small interactive scene through Psychoscript, simulate it and export a standalone game. The browser check sends real input, compares the presented frame and simulation tick, rolls back while the game is running, attaches to the same instance, then tests the standalone export for development endpoints. It uses managed Node, Playwright and Chrome from the selected cache. Keep any session IDs, development captures and machine paths in the local proof folder.
+The tests create an empty home, initialize MCP, create a blank game, sample a wave of the Ocean plugin, build a small interactive scene through Psychoscript, simulate it and export a standalone game. The browser check sends real input, compares the presented frame and simulation tick, rolls back while the game is running, attaches to the same instance, then tests the standalone export for development endpoints. It uses managed Node, Playwright and Chrome from the selected cache. Keep any session IDs, development captures and machine paths in the local proof folder.
 
-The negative checks cover a missing project version, malformed selector, altered checksum, signature or package and a damaged rollback target. The previous active version must survive each failure.
+The negative checks cover a missing project version, malformed selector, altered checksum, signature or archive and a damaged rollback target. The previous active version must survive each failure.
 
 ## Publication procedure
 

@@ -87,8 +87,6 @@ A single guest invocation may read up to 65,536 navigation rows in pages of 128,
 
 ## The public test
 
-This test has since been removed, but its guest is still there. The CLI fixture retrieved the public SDK, compiled a [standalone guest](../tests/fixtures/controllers.rs), installed it in a blank project and exported a sealed build. The browser comparison loaded the exported player and checked both the committed game digest and the guest's published bytes. No external service is used.
-
 On release pair 175 the fixture moved 256 kinematic bodies in alternating 32- and 64-member pages. It checked two profiles, two 128-cell live pages, 1,840 directed edges and a moving door. The wider profile could not use that aperture. The guest's static and live revisions matched the public navigation query. The first actor's reported displacement, grounded state, support and hits matched Psychoscript through collision and release. The native test exercised 39 refusals including two plugins attempting a combined 257 moves and a competing scripted route. Chromium matched 16 native digest checks and 13 guest packets, including restoration and rewind.
 
 Each native `packets` row is the test guest's 44-word summary. Words 0–11 capture the tick, movement, support and page counters. Words 12–23 describe the graph, door and page width. Words 24–31 and 32–39 contain the static and live revisions. Words 40–43 count diagonals, directed link edges, first-actor hits and the result flags with a zero-length hit buffer. The guest also checks every edge, cell and movement record before publishing the summary.
