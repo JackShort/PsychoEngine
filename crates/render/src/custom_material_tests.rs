@@ -2883,6 +2883,8 @@ fn measure_per_master_pipeline_compile_time() {
         0.0,
         10
     );
+    // Only Direct3D 12 has one, and only in a program that exports DxcCreateInstance.
+    eprintln!("DXIL cache: {}", undo_res["customMaterials"]["dxilCache"]);
     eprintln!("================================================================================\n");
 }
 

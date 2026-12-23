@@ -175,7 +175,15 @@ Custom opaque and masked Masters (`Program::Plain`, including first-person viewm
   node tests/e2e/custom-materials.mjs target/custom-materials
   ```
 
-  On a Mac this exercises Chromium's WebGPU/Metal backend; run the same two commands on Windows to cover Chromium's WebGPU/D3D12 path.
+  On a Mac this exercises Chromium's WebGPU/Metal backend, on Windows WebGPU/D3D12. On Windows the second command looks for Playwright's own browser. `CHROMIUM` points it at another one, such as the `chrome.exe` in the engine's browser cache.
+
+  It passed on Windows on 2026-12-22, in a hidden Chromium 151 on the PC below, at commit `29ed45e7`. Both profiles draw four deferred Masters and one translucent one with 13 pipelines and no page error. The page reports only `BrowserWebGpu`, so that it was Direct3D 12 follows from Chromium's default and was not read back. Some of the readings:
+
+  | Reading | `standard` | `compact` |
+  | --- | --- | --- |
+  | Masked panel, distance between solid and cut-out colour (over 0.4) | 1.70 | 1.66 |
+  | Displaced panel, change of its upper band in 0.5 s | 0.91 | 0.89 |
+  | Bump map, spread of the normals (over 0.015) | 0.71 | 0.71 |
 
 - **Windows compile verification of `dxil_cache.rs` from macOS:** Type-checks the `desktop` player and Windows-only `crates/render/src/dxil_cache.rs` against `x86_64-pc-windows-gnu` without linking or running on Windows:
 
@@ -188,33 +196,45 @@ Custom opaque and masked Masters (`Program::Plain`, including first-person viewm
 
 ### Windows Direct3D 12 DXIL cold-vs-warm benchmark
 
-**Not yet run on Windows** after the decoupled thin G-buffer and DXIL cache telemetry landed. Run this procedure on a Windows 10 or 11 PC with the MSVC toolchain and `dxcompiler.dll` (version 1.6+, plus `dxil.dll` for versions before 1.8.2505) on `PATH` or beside the test executable. Do not set `WGPU_DX12_COMPILER`, which bypasses `dxil_cache.rs`.
+Ran on 2026-12-22 at commit `29ed45e7` on Windows 11 Home 10.0.26300 with an RTX 4090 Laptop GPU, driver 621.47 and `dxcompiler.dll` 1.6.2112.16. The test program was unoptimized. Other builds kept the processor 77 to 100% busy most of the time, so the cold times scatter. In milliseconds:
 
-`crates/desktop/build.rs` exports `DxcCreateInstance` automatically for MSVC builds of the desktop player. When running the `render` library benchmark directly via `cargo test`, pass `/EXPORT:DxcCreateInstance` in `RUSTFLAGS` so `dxil_cache.rs` intercepts wgpu's DXC calls:
+| Compiled Masters (pipelines) | Cache off | Empty folder | Same folder, new process |
+| --- | --- | --- | --- |
+| 1 (1) | 1986, 1242 | 740, 1250 | 215, 222 |
+| 5 (13) | 15810, 13773 | 8181, 13434 | 1660, 1806 |
+| 10 (30) | 15635, 16973 | 10132, 14738 | 2944, 2874 |
+| 10: per Master | 1564, 1697 | 1013, 1474 | 294, 287 |
+| 10: per pipeline | 521, 566 | 338, 491 | 98, 96 |
+| One edited Master of 10 (5) | 1046, 1506 | 800, 1213 | 215, 218 |
 
-1. **Cold compile (DXIL disk cache disabled):**
+The first number of each pair comes from one program file for all three runs. In the second round each cold run had a new file name, because the graphics driver keeps results of its own by program. Materials that are unchanged in the same process took 1 to 5 ms in every run.
 
-   ```powershell
-   $env:WGPU_BACKEND = "dx12"
-   $env:RUSTFLAGS = "-C link-arg=/EXPORT:DxcCreateInstance"
-   $env:PSYCHOENGINE_SHADER_CACHE = "off"
-   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
-   ```
+The counters of another pair of runs: with an empty folder 0 hits, 151 misses and 87 s of DXC time over all threads. With the filled folder 144 hits, 0 misses and 0.6 s of reading. `unsignedSkipped` was 0 in both. The counters of an exported game were not read.
 
-2. **Cold-to-warm populate (default DXIL disk cache):** Clear `%LOCALAPPDATA%\PsychoEngine\shader-cache` (or point `PSYCHOENGINE_SHADER_CACHE` at an empty scratch folder for an isolated trial), unset `PSYCHOENGINE_SHADER_CACHE=off`, and run once to compile and store signed DXIL blobs on disk:
+To repeat it, use a PC with the MSVC toolchain and `dxcompiler.dll` (version 1.6+, plus `dxil.dll` for versions before 1.8.2505) on `PATH` or beside the test program. `scripts/native.sh` puts both into `target/native`. Do not set `WGPU_DX12_COMPILER`, which bypasses `dxil_cache.rs`.
 
-   ```powershell
-   Remove-Item Env:PSYCHOENGINE_SHADER_CACHE -ErrorAction SilentlyContinue
-   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
-   ```
+`crates/desktop/build.rs` exports `DxcCreateInstance` for MSVC builds of the desktop player, so that `dxil_cache.rs` intercepts wgpu's DXC calls. The test program of `render` needs the same linker option. Pass it with `cargo rustc`, which gives it to that program alone. In `RUSTFLAGS` it also reaches the build scripts, which then fail to link with `LNK2001: unresolved external symbol DxcCreateInstance`.
 
-3. **Warm replay (fresh process, DXIL disk cache hits):** Run the same command a second time in a new process with the populated cache intact:
+```powershell
+cargo rustc --locked -p render --lib --profile test -- -C link-arg=/EXPORT:DxcCreateInstance
+$test = (Get-ChildItem target/debug/deps/render-*.exe | Sort-Object LastWriteTime)[-1].FullName
+$env:PATH = "$PWD\target\native;$env:PATH"
+$env:WGPU_BACKEND = "dx12"
+$env:RUST_MIN_STACK = "8388608" # As in .cargo/config.toml, which only cargo reads.
 
-   ```powershell
-   cargo test --locked -p render --lib measure_per_master_pipeline_compile_time -- --nocapture
-   ```
+# 1. Without the cache.
+$env:PSYCHOENGINE_SHADER_CACHE = "off"
+& $test measure_per_master_pipeline_compile_time --nocapture
 
-Record the Windows version, GPU, DXC version, and the printed `Cold (1/5/10 masters)` `Wall (ms)`, `ms/Master`, and `ms/Pipe` figures for steps 1–3 alongside `renderer.report().customMaterials.dxilCache` (`hits`, `misses`, `unsignedSkipped`, `compileMs`, `readMs`) on an exported Direct3D 12 build (confirming `unsignedSkipped == 0` and warm cache hits across process restarts).
+# 2. Into an empty folder. Leave %LOCALAPPDATA%\PsychoEngine\shader-cache alone: it belongs to the games on this PC.
+$env:PSYCHOENGINE_SHADER_CACHE = "$PWD\target\shader-cache-trial"
+& $test measure_per_master_pipeline_compile_time --nocapture
+
+# 3. Again, in a new process that finds the shaders there.
+& $test measure_per_master_pipeline_compile_time --nocapture
+```
+
+Record the Windows version, GPU, DXC version, the `Cold` lines and the last line, which has the cache's counters. `unsignedSkipped` must be 0, and the third run must have hits and no misses.
 
 ## Checks for a person with the machine
 
