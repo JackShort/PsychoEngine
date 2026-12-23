@@ -546,10 +546,14 @@ if __name__ == "__main__":
         report["icons"] = icons(p)
         if browser:
             report["browser"] = browser_route(p, report["route"]["route"])
+        else:
+            print("SKIPPED the route in Chromium, pass --client target/client --browser", file=sys.stderr)
         if os.environ.get("DESKTOP_WINDOW", "1") != "0":
             report["window"] = windowed(p, folder, binary)
             assert report["window"]["inputs"] >= 2, report["window"]
             assert report["window"]["peak"] > 300, "the mix is silent"
+        else:
+            print("SKIPPED everything in a window, DESKTOP_WINDOW is 0", file=sys.stderr)
         report["example"] = example(p, os.environ.get("DESKTOP_WINDOW", "1") != "0")
         if os.environ.get("DESKTOP_WINDOW", "1") != "0":
             report["spatial"] = spatial(p, rev)

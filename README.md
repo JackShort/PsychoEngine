@@ -239,7 +239,7 @@ On Windows, install the Visual Studio C++ build tools and Python 3, and run thes
 python3 -B scripts/run-tests.py --list --tier unit-node --tier unit-py --tier e2e
 ```
 
-Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
+Tests are organized under [tests/](tests/) (`unit/`, `e2e/`, `runtime/`, `plugins/`, `fixtures/`), indexed in [tests/manifest.json](tests/manifest.json), and guarded against drift by `tests/unit/manifest.test.mjs`. Cargo tests default `ENGINE_STATE` into `target/test-state` via [.cargo/config.toml](.cargo/config.toml) so local runs stay isolated from live sessions. `run-tests.py` passes a test the arguments in its `run` field of the manifest, names the tests that it can't run without arguments of yours, and prints below a passed test what that test left out. For packaged collections, run `./scripts/with-env node tests/e2e/delivery.mjs <collection-dir> target/delivery-proof`.
 
 Use fresh output directories for independent runs. The default Rust suite excludes a slow optional faction distribution sweep. Inspect [raw performance measurements](docs/profiling.md) on a quiet machine with browser and GPU adapter recorded.
 

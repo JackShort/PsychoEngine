@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -134,6 +135,8 @@ def exercise(project, graphical):
                               "cellBytes": sum(p.stat().st_size for p in packages),
                               "pageBytes": sum(p.stat().st_size for p in pages)}
         report["ledger"] = project.compare(run)
+    else:
+        print("SKIPPED the export and its replay in WebAssembly, pass --client target/client", file=sys.stderr)
     if os.environ.get("STREAM_DIST"):
         shutil.copytree(project.dist, os.environ["STREAM_DIST"], dirs_exist_ok=True)
     if graphical:
@@ -141,6 +144,8 @@ def exercise(project, graphical):
                               env=project.env, text=True, capture_output=True, cwd=ROOT, timeout=600)
         assert not proc.returncode, (proc.stdout[-1200:], proc.stderr[-4000:])
         report["player"] = json.loads(proc.stdout.strip().splitlines()[-1])
+    else:
+        print("SKIPPED the browser run, pass --client target/client --browser", file=sys.stderr)
     (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

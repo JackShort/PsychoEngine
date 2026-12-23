@@ -5,6 +5,7 @@ import fnmatch
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,9 @@ MANIFEST_PATH = ROOT / "tests" / "manifest.json"
 # Modules that something else imports or starts. On its own such a file does
 # nothing, or waits for settings that never come.
 NOT_TESTS = {"runtime", "helper"}
+# What a test prints when it leaves something out: "SKIPPED the browser run, ...",
+# or the count that unittest and node --test give.
+SKIPPED = re.compile(r"^SKIPPED .+|\bskipped=[1-9]\d*|^\S+ skipped [1-9]\d*$", re.MULTILINE)
 
 
 def load_manifest():
@@ -33,20 +37,20 @@ def select_entries(manifest, tiers, patterns):
 
 
 def command_for(name, meta):
-    rel = f"tests/{name}"
+    rel = [f"tests/{name}", *meta.get("run", [])]
     # Windows cannot start a shell script by its path. Git Bash puts sh on PATH.
     with_env = ["sh", "scripts/with-env"] if os.name == "nt" else ["./scripts/with-env"]
     if name.endswith(".mjs"):
         if meta["tier"] == "unit-node" or name.endswith(".test.mjs"):
-            return [*with_env, "node", "--test", rel]
-        return [*with_env, "node", rel]
+            return [*with_env, "node", "--test", *rel]
+        return [*with_env, "node", *rel]
     if name.endswith(".py"):
-        return [*with_env, sys.executable, "-B", rel]
+        return [*with_env, sys.executable, "-B", *rel]
     return None
 
 
 def run(cmd, env, timeout):
-    """Exit code and output of one test. One that takes too long has failed, the rest still run."""
+    """Exit code, error output and full output of one test. One that takes too long has failed, the rest still run."""
     try:
         proc = subprocess.run(
             cmd,
@@ -56,10 +60,11 @@ def run(cmd, env, timeout):
             capture_output=True,
             timeout=timeout,
         )
-        code, out = proc.returncode, proc.stderr or proc.stdout
+        code, out, err = proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired as late:
-        code, out = f"none, stopped after {timeout} s", late.stderr or late.stdout or b""
-    return code, out.decode("utf-8", errors="replace")
+        code, out, err = f"none, stopped after {timeout} s", late.stdout or b"", late.stderr or b""
+    out, err = (text.decode("utf-8", errors="replace") for text in (out, err))
+    return code, err or out, out + "\n" + err
 
 
 def main():
@@ -97,11 +102,15 @@ def main():
     if skipped:
         entries = [e for e in entries if e[1]["tier"] not in NOT_TESTS]
         print(f"Not tests by themselves, skipped: {', '.join(skipped)}", file=sys.stderr)
+    by_hand = [name for name, meta in entries if "args" in meta["requires"]]
+    if by_hand:
+        entries = [e for e in entries if e[0] not in by_hand]
+        print(f"Need arguments, not run: {', '.join(by_hand)}", file=sys.stderr)
     if not entries:
         print("No tests matched selection.", file=sys.stderr)
         return 2
 
-    passed = 0
+    passed = partly = 0
     failed = []
     start_all = time.monotonic()
 
@@ -121,11 +130,15 @@ def main():
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
             t0 = time.monotonic()
-            code, out = run(cmd, env, args.timeout)
+            code, out, everything = run(cmd, env, args.timeout)
             dt = time.monotonic() - t0
             if code == 0:
                 passed += 1
+                left_out = SKIPPED.findall(everything)
+                partly += bool(left_out)
                 print(f"PASS [{meta['tier']}] tests/{name} ({dt:.2f}s)")
+                for line in left_out:
+                    print(f"  | {line}")
             else:
                 failed.append(name)
                 print(f"FAIL [{meta['tier']}] tests/{name} (rc={code}, {dt:.2f}s)", file=sys.stderr)
@@ -138,7 +151,8 @@ def main():
         return 0
 
     total_dt = time.monotonic() - start_all
-    print(f"Summary: {passed} passed, {len(failed)} failed ({total_dt:.2f}s)")
+    part = f" ({partly} in part)" if partly else ""
+    print(f"Summary: {passed} passed{part}, {len(failed)} failed ({total_dt:.2f}s)")
     if failed:
         print("Failed:", ", ".join(failed), file=sys.stderr)
         return 1
