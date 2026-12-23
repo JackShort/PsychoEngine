@@ -140,7 +140,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 `material.bake` evaluates a `Material` or `MaterialInstance` offscreen across `[0, 1]^2` UV space and cooks the result into a standard immutable `"surface"` texture asset in `assets`:
 
 - **Outputs baked:** sRGB base color + alpha coverage, tangent-space normal XY + roughness + metallic, and emission + ambient occlusion (blending `baseSurface` and `normal_tangent` / `normal_world`).
-- **Resolution & virtual streaming:** Supports `edge` of `512` (default), `1024`, `2048`, or `4096`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md); `4096` always streams as virtual tiles.
+- **Resolution & virtual streaming:** Supports an `edge` of `512` (default), `1024`, `2048`, or `4096`. Pass `virtual: true` with `1024` or `2048` to stream bordered tiles through the [virtual texture cache](virtual-texturing.md); `4096` always streams as virtual tiles.
 - **Cutouts:** Baking a `blend: "masked"` material automatically sets cutout surface flags and generates coverage-preserving alpha mips at the resolved `cutoff`, making the baked surface immediately usable on foliage cards and terrain `cover`.
 
 ### When to bake vs keep live

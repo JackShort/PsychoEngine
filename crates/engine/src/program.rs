@@ -59,7 +59,7 @@ fn run(db:&Db,s:&Session,a:&Value,invoke:Host,pinned:Option<(&str,&str,&str)>)->
             let mut arg=args[1].to_json().context("expected JSON arguments")?;
             world::portable_numbers(&mut arg);
             ensure!(arg.is_object()&&arg.get("session").is_none(),"the host binds the session");
-            if command.is_some_and(|cmd|cmd.session()){arg["session"]=json!(session)}
+            if command.is_some_and(|cmd|cmd.session()||cmd.session_optional()){arg["session"]=json!(session)}
             let input=world::fingerprint(&(op,crate::store::canonical_request(&arg)));let journal=Db::open(&root,&scope)?;
             let prior:Option<(String,String)>=journal.sql.query_row("select input,result from program_calls where actor=? and task=? and ordinal=?",params![scope,task_id,n],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
             let reply=if let Some((before,data))=prior{

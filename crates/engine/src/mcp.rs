@@ -198,6 +198,8 @@ impl Bridge {
             );
             if c.session() {
                 data["session"] = json!(args.text("session")?)
+            } else if let Some(session) = args.opt("session").filter(|_| c.session_optional()) {
+                data["session"] = json!(session)
             }
             return self.client.call(op, data);
         }

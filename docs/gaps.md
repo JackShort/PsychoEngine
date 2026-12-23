@@ -140,7 +140,6 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **ER-102, material guide example.** *Owner: Claude. Finished, being tested before the push.* *Small.* On `e8d4fe68` the opening example in [custom materials](custom-materials.md) supplies `value`. The CLI rejects it in `material.validate`, then `scene.patch` reports a missing material. Use the keys in `crates/engine/src/registry.rs` and `materials.rs` — `function` for the function, `material` for validation and creation, `instance` for the child. The Dreadnaught impact test validated and bound a master and four instances with those keys. Check by running the full bronze example in a blank project through inspection and capture.
 - **Distant models are boxes.** Past the live radius, models in cells still draw as boxes. Placing them for drawing only would fix forests. Until then a game can raise `load`. *Medium.*
 - **Lamps and flashlights don't light streamed ground.** The sun and its shadows do. See `far_field.wgsl`. *Medium.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*

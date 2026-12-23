@@ -1551,6 +1551,20 @@ mod tests {
             .unwrap();
         assert_eq!(inst_val["valid"], true);
 
+        // A program validates against the functions of its own session.
+        let from_program = svc
+            .call(
+                "script.run",
+                json!({
+                    "session": session,
+                    "requestKey": "validate-in-program",
+                    "input": {"material": mossy["material"]},
+                    "source": "return await call('material.validate', {id: 'probe', material: ctx.input.material})"
+                }),
+            )
+            .unwrap();
+        assert_eq!(from_program["result"]["valid"], true);
+
         // Assign instance to a scene entity.
         let patch_res = svc
             .call(

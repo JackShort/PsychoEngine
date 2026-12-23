@@ -272,6 +272,8 @@ impl Command{
         if !self.domain.is_empty(){self.domain}else{self.name.split('.').next().unwrap_or(self.name)}
     }
     pub fn session(&self)->bool{!self.grant.is_empty()}
+    /// Works without a session, and with one reads its project too.
+    pub fn session_optional(&self)->bool{self.signature.split(' ').any(|field|field=="session?")}
     pub fn input(&self)->Value{
         let mut sig=self.signature.to_string();
         if self.session(){sig.push_str(" session")}
