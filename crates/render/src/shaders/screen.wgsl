@@ -940,6 +940,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let c_y=rgb_to_ycocg(taa_tonemap(max(vec3f(0.),select(current.rgb,exact_rgb,upscaling))));
     var m1=c_y;var m2=c_y*c_y;
     var lo_y=c_y;var hi_y=c_y;
+    // The same range without filtering: what the samples of this frame really hit.
+    var hit_lo=rgb_to_ycocg(taa_tonemap(exact_rgb));var hit_hi=hit_lo;
     let center_d=select(current.w,exact_w,upscaling);
     var min_d=center_d;var max_d=center_d;
     var best_uv=center_uv;var far_uv=center_uv;
@@ -1002,6 +1004,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             }
             var s=vec4f(max(vec3f(0.),exact_tap.rgb),sw);
             if !upscaling{
+                let hit=rgb_to_ycocg(taa_tonemap(s.rgb));
+                hit_lo=min(hit_lo,hit);hit_hi=max(hit_hi,hit);
                 s=textureSampleLevel(image,interpolate_color,tap_uv,0.);
                 if oy==0||ox==0{
                     if oy==0{cross_x+=s.rgb;}
@@ -1016,6 +1020,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             if s.w>max_d{max_d=s.w;far_uv=tap_mv;}
         }
     }
+    if upscaling{hit_lo=lo_y;hit_hi=hi_y;}
     let out_w=select(center_d,exact_w,has_vm);
     if has_vm{best_uv=vm_best_uv;}
     let movement_center=textureSampleLevel(vectors,interpolate_color,uv,0.);
@@ -1191,8 +1196,9 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
     // Depth that bends or jumps within a pixel shows a detail with a shape, like a
     // slat. Light and paint do not bend it, and neither does the ground, however
-    // steep.
-    let solid=max(abs(s_ex-s_wx),abs(s_sy-s_ny))>max(.015,cur_d_abs*.005);
+    // steep. At the border of the picture the tap beyond it is missing.
+    let inner=vec2f((cur_px>vec2i(0))&(cur_px<img_max));
+    let solid=max(abs(s_ex-s_wx)*inner.x,abs(s_sy-s_ny)*inner.y)>max(.015,cur_d_abs*.005);
     let still_edge=parked&&solid;
     // On a still grille, jitter can expose the gaps between slats. Only
     // discard the old foreground here if the new surface is continuous, and never
@@ -1262,6 +1268,15 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             }
         }
     }
+    // A detail that this jitter phase missed is missing from the depth too. Where the
+    // edge is still there and yet nothing here comes near the old colour, the light on
+    // it has changed, and holding it would leave a lit outline behind a lamp.
+    // The margin leaves room for a glint much thinner than the slat that carries it.
+    let step_seen=shown_scale(max(hist_y.x,hi_y.x));
+    let off=max(hit_lo-hist_y,hist_y-hit_hi)/step_seen;
+    let span=(hit_hi-hit_lo)/step_seen;
+    let relit=still_edge&&!moves&&world_hd>=min_d-near_gap&&max(off.x,max(off.y,off.z))>max(.04,2.*max(span.x,max(span.y,span.z)));
+    if relit{hold=0.;}
     var k=mix(weight,max(weight,hold_target),hold)*(1.-var_disocc*.85);
     // Twice the jitter phases need a longer memory. In motion every sample gets
     // the same share, or thin details would follow each one that lands on the
@@ -1312,7 +1327,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     var next=select(0u,LEFT,moves||replaced);
     // History that the clamp or the light has just changed is young again. It must not
     // be held as a detail, which is how thin shadows left specks.
-    let cut=abs(clipped_y-hist_y)/shown_scale(max(hist_y.x,hi_y.x));
+    let cut=abs(clipped_y-hist_y)/step_seen;
     if parked&&!moves&&state<LEARNING&&(shifted||max(cut.x,max(cut.y,cut.z))>.06){next=FRESH+2u;}
     if young{
         // The third step stays for about 4 frames, and the last for about 8.
@@ -1340,7 +1355,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             if learnt&&(check||solid){kept=LASTING;}
             else if !learnt&&(!young||state>FRESH)&&(check||(solid&&(young||since==1u))){kept=LEARNING;}
         }
-        next=select(next,kept,kept>=LEARNING);
+        next=select(select(next,kept,kept>=LEARNING),FRESH,relit);
     }
     let resolved=taa_untonemap(ycocg_to_rgb(mix(fresh_y,clipped_y,k)));
     return vec4f(clamp(resolved,vec3f(0.),vec3f(65504.)),with_state(out_w,next));

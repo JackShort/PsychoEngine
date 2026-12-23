@@ -130,6 +130,11 @@ impl Bench {
     /// Resolve `frames` pictures of a scene, which gives the colour, the depth
     /// in front of the camera and the own motion at a point in a frame.
     fn film(&self, scale: f32, frames: u32, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+        self.pan(scale, frames, Vec2::ZERO, scene, keep)
+    }
+    /// The same while the camera turns, so that everything still moves by `pan`
+    /// output pixels a frame.
+    fn pan(&self, scale: f32, frames: u32, pan: Vec2, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
         let out = vec2(OUT[0] as f32, OUT[1] as f32);
         let size = [(out.x * scale).round() as u32, (out.y * scale).round() as u32];
         let input = vec2(size[0] as f32, size[1] as f32);
@@ -168,13 +173,13 @@ impl Bench {
                     let ndc = (uv - 0.5) * vec2(2., -2.);
                     let distance = depth * (ndc * spread).extend(1.).length();
                     pixels.push([c.x, c.y, c.z, distance]);
-                    let mv = (jitter - last.0) * flip + own / out;
+                    let mv = (jitter - last.0) * flip + (own + pan) / out;
                     vectors.push([mv.x, mv.y, 0., 0.]);
                 }
             }
             let frame = Frame {
                 clip,
-                previous: last.1,
+                previous: Mat4::from_translation((pan / out / flip * -1.).extend(0.)) * last.1,
                 inv_clip,
                 camera_dir: camera_dir.extend(0.),
                 clip_planes: vec4(near, far, near.recip(), far.recip()),
@@ -463,6 +468,54 @@ fn the_bars_of_a_still_grille_do_not_flash() {
                 .count();
             eprintln!("scale {scale}: {bars} bars {width} wide every {period}: {flashing} pixels flash");
             assert!(flashing <= limit, "scale {scale}: {bars} bars {width} wide every {period}: {flashing} pixels flash");
+        }
+    }
+}
+
+#[test]
+fn a_bright_lamp_leaves_no_lit_edges_behind() {
+    let Some(bench) = Bench::new() else { return };
+    // Blades and crates stand out from the ground, and there the resolve holds on to
+    // what a jitter phase misses. It took their rims for that when the lamp had left,
+    // and 90 to 470 pixels stayed lit.
+    let place = |p: Vec2| {
+        let blade = p.x * 0.23 + p.y * 0.05;
+        if p.y > 62. + 20. * noise(vec2(blade.floor(), 3.)) && blade.rem_euclid(1.) < 0.3 {
+            return (vec3(0.5, 0.6, 0.25), GROUND - 0.25);
+        }
+        let d = vec2((p.x - 38.).rem_euclid(80.) - 40., p.y - 38.).abs();
+        if d.x < 13. && d.y < 11. {
+            return (vec3(0.55, 0.42, 0.3) * if d.x > 11.5 || d.y > 9.5 { 1.4 } else { 1. }, GROUND - 0.8);
+        }
+        (wood(p) * 0.6, GROUND)
+    };
+    // Either the lamp moves over a still picture, or the camera turns with it.
+    for (scale, speed, turns, limits) in [
+        (1., 2.5, false, [10, 5]), (1., 7., false, [20, 15]), (1., 7., true, [5, 5]),
+        (0.66, 2.5, false, [15, 5]), (0.66, 7., false, [10, 5]), (0.66, 7., true, [5, 5]),
+        (0.5, 2.5, false, [15, 10]), (0.5, 7., false, [10, 5]),
+    ] {
+        let end = 24 + (120. / speed) as u32;
+        let pan = if turns { vec2(-speed, 0.) } else { Vec2::ZERO };
+        let lamp = |n: u32| vec2(if turns { 180. } else { 60. + speed * n.saturating_sub(24) as f32 }, 48.);
+        let film = |power: f32| {
+            let lit = |p: Vec2, n| {
+                let (albedo, depth) = place(p - pan * n as f32);
+                (albedo * (0.03 + power * ((31. - p.distance(lamp(n))) / 10.).clamp(0., 1.)), depth, Vec2::ZERO)
+            };
+            bench.pan(scale, end + 1, pan, lit, |n| n == end).remove(0)
+        };
+        let (seen, dark) = (film(2.2), film(0.));
+        for (after, limit) in [3., 12.].into_iter().zip(limits) {
+            // How many frames ago the light has left a pixel.
+            let ago = |p: Vec2| (lamp(end).x - (31.5f32.powi(2) - (p.y - 48.).powi(2)).max(0.).sqrt() - p.x) / speed;
+            let left = pixels().filter(|&(_, p)| (p.y - 48.).abs() < 30. && (after..after + 9.).contains(&ago(p)));
+            let off: Vec<f32> = left.map(|(i, _)| (seen[i] - dark[i]).abs()).collect();
+            let old = off.iter().filter(|&&v| v > 0.1).count();
+            let most = off.iter().fold(0f32, |a, &b| a.max(b)) * 255.;
+            let who = if turns { "camera" } else { "lamp" };
+            eprintln!("scale {scale}, {who} at {speed} pixels a frame: {after} frames on, {old} of {} pixels are still lit, by up to {most:.0} of 255", off.len());
+            assert!(old <= limit, "scale {scale}, {who} at {speed} pixels a frame: {after} frames on, {old} pixels are still lit");
         }
     }
 }
