@@ -81,6 +81,19 @@ The card changes its clock with the load, so GPU times differ between launches m
 | Export while the old game runs | Refused in the same folder and made in another. The game went on. |
 | Refusals, by `tests/e2e/windows_export.py` | Wrong bytes, version and platform, and a missing receipt. |
 
+Since then the graphics device opens on a thread of its own. The longest time that the window of `bell-yard` did not answer, on 2026-12-22 on the same PC, with shaders cached unless noted:
+
+| Start | Before | Since |
+| --- | --- | --- |
+| Vulkan | 2.2 to 3.3 s | 0.2 s |
+| Vulkan, with every core kept busy | 7.8 s | 1.2 s |
+| Direct3D 12 | 1.5 s without cached shaders | 0.2 s |
+| A game without a third dimension, on Vulkan | 1.4 s | 0.2 s |
+| Vulkan fails and Direct3D 12 takes over | 2.6 s, then 1.2 s | 0.1 s, then 0.6 s |
+| Direct3D 12 fails and Vulkan takes over | 1.8 s, then 1.4 s | 0.5 s, then 0.9 s, with builds running beside it |
+
+Most of it was the driver: 0.1 to 0.7 s for the instance, 0.7 to 2.0 s for the adapter and 0.2 to 0.5 s for the device. What is left on the window's thread is reading the game's files, 0.2 s for the swapchain on Vulkan, and the first frames of the scene.
+
 One Direct3D 12 start of `lantern-road` took 82 s and did not answer for 15.9 s, while other programs kept the processor and the graphics card busy. The test then asked Windows only after the window had answered, so it missed whether Windows called it unresponsive. It now asks during the silence, and fails if so. Fourteen more starts did not repeat it, and the cause is not known.
 
 The run found these faults, which are fixed:

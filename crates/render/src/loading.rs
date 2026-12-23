@@ -29,12 +29,12 @@ pub struct Brand {
 }
 
 /// What a window shows until its game can be drawn.
-pub enum Loading<'a> {
+pub enum Loading {
     Black,
     /// The game's own packed interface, which knows the loading phase.
-    Interface(&'a [u8]),
+    Interface(Vec<u8>),
     /// The picture, with the packed interface for its font.
-    Picture(Brand, Option<&'a [u8]>),
+    Picture(Brand, Option<Vec<u8>>),
 }
 
 /// Straight RGBA in window pixels, for the icon and the name below it.
@@ -158,8 +158,12 @@ struct Drawn {
 }
 
 impl Picture {
-    pub fn new(brand: Brand, interface: Option<&[u8]>) -> Self {
-        Self { brand, interface: interface.map(<[u8]>::to_vec), fonts: None, drawn: None, since: None, filled: 0., last: 0. }
+    pub fn new(brand: Brand, interface: Option<Vec<u8>>) -> Self {
+        Self { brand, interface, fonts: None, drawn: None, since: None, filled: 0., last: 0. }
+    }
+    /// Go on where another graphics device left off.
+    pub fn follow(&mut self, before: Self) {
+        *self = Self { drawn: None, ..before };
     }
     /// Draw into the pass, which has cleared to black. `age` is how long the start has taken and `done` how
     /// much of the work is over.

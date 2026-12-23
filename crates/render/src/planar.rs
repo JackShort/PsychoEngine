@@ -37,17 +37,22 @@ impl PlanarRenderer {
         width: u32,
         height: u32,
     ) -> JsResult<PlanarRenderer> {
-        Self::assemble(Some(canvas), compact, width, height).await
+        Ok(Flat::connect(Some(canvas), compact, width, height).await?.assemble())
     }
 }
-impl PlanarRenderer {
-    pub(super) async fn assemble(
+/// The open device of a planar renderer, before it draws to its window.
+pub struct Flat {
+    context: Context,
+    compact: bool,
+}
+impl Flat {
+    pub(super) async fn connect(
         canvas: Option<Canvas>,
         compact: bool,
         width: u32,
         height: u32,
         #[cfg(not(target_arch = "wasm32"))] attempt: &crate::backend::Attempt,
-    ) -> JsResult<PlanarRenderer> {
+    ) -> JsResult<Self> {
         let context = connect_surface(
             canvas,
             width,
@@ -61,20 +66,22 @@ impl PlanarRenderer {
         .await;
         #[cfg(not(target_arch = "wasm32"))]
         let context = context.map_err(|e| attempt.blame(e));
-        let Context {
-            device,
-            queue,
-            output,
-            config,
-            device_info,
-            clock,
-            fault,
-            ..
-        } = context?;
+        Ok(Self { context: context?, compact })
+    }
+    /// The renderer, once the window is free for it: see `Context::present`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn present(mut self, size: [u32; 2]) -> PlanarRenderer {
+        [self.context.config.width, self.context.config.height] = size;
+        self.context.present();
+        self.assemble()
+    }
+    pub(super) fn assemble(self) -> PlanarRenderer {
+        let Self { context, compact } = self;
+        let Context { device, queue, output, config, device_info, clock, fault, .. } = context;
         // Depth is not sampled for a planar projection. The binding keeps
         // planar and spatial interfaces on the exact same shader and layout.
         let depth = Image::new(&device, "unused depth binding", 1, 1, DEPTH);
-        Ok(Self {
+        PlanarRenderer {
             device,
             queue,
             output,
@@ -91,7 +98,7 @@ impl PlanarRenderer {
             compact,
             #[cfg(not(target_arch = "wasm32"))]
             capture: None,
-        })
+        }
     }
 }
 #[wasm_bindgen]

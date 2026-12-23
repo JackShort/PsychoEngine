@@ -299,9 +299,11 @@ Ask `Terrain::hole` first, as `crates/interface/src/pick.rs` does. Check with a 
 
 **Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
 
-1. The window while one backend gives way to another: the loading screen, the picture's size after a change of quality tier, and whether it answers. The graphics device is opened on the window's own thread, which kept it silent for up to 5 s on a busy PC. Windows then calls it unresponsive.
+1. The picture's size after one backend gives way to another and the quality tier changes with it.
 2. A double-click start with no backend left: whether the message box appears. It does for a game without its content, and a scripted start stops within 30 s with every reason.
-3. The words in the window title during a compile longer than 60 s.
+3. The words in the window title while the device opens or the shaders compile for longer than 60 s.
+
+A change of quality tier or display output opens the device and compiles the shaders on the window's own thread. The window is silent until that is done.
 
 **Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
 

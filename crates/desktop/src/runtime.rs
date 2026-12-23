@@ -5,7 +5,7 @@
 use crate::bundle::{Bundle, Res, page_file};
 use crate::frame_time::FrameTimes;
 use crate::levels::{LevelBundle, Levels, Tick};
-use render::{CameraController, Game, Opening, Packet, PlanarRenderer, Renderer};
+use render::{CameraController, Connecting, Game, Opening, Packet, PlanarRenderer, Renderer, Screen};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,6 +34,19 @@ macro_rules! both {
         match $self {
             View::Spatial($r) => $body,
             View::Planar($r) => $body,
+        }
+    };
+}
+/// A device that is still being opened, for either kind of renderer.
+enum Device {
+    Spatial(Connecting),
+    Planar(Connecting<render::Flat>),
+}
+macro_rules! each {
+    ($self:expr, $c:ident => $body:expr) => {
+        match $self {
+            Device::Spatial($c) => $body,
+            Device::Planar($c) => $body,
         }
     };
 }
@@ -1680,6 +1693,8 @@ pub struct Runtime {
     pub source: Value,
     pub game: Game,
     pub view: Option<View>,
+    /// The device that opens beside the window's thread, before `opening`.
+    connecting: Option<Device>,
     /// The next renderer, while its pipelines compile.
     opening: Option<Opening>,
     scenery: Value,
@@ -1855,6 +1870,7 @@ impl Runtime {
             source,
             game,
             view: None,
+            connecting: None,
             opening: None,
             carry: 0.,
             control_key: None,
@@ -1951,12 +1967,13 @@ impl Runtime {
             "Preparing lighting"
         });
         this.launch.end("world", render::timestamp());
-        this.begin()?;
-        // A window keeps answering while its pipelines compile, and `frame`
-        // finishes the renderer. A script counts frames, so it waits here, also
-        // for the next graphics backend when one fails.
-        if planar || render_when_occluded {
-            while !this.complete(None)? {}
+        // A window keeps answering while its device opens and its pipelines
+        // compile, and `frame` finishes the renderer. A script counts frames,
+        // so it waits here, also for the next graphics backend when one fails.
+        let beside = render::BESIDE && !render_when_occluded;
+        this.begin(beside.then_some(None))?;
+        if render_when_occluded || planar && !beside {
+            while !this.complete(None, false)? {}
         }
         Ok((this, world))
     }
@@ -2054,12 +2071,13 @@ impl Runtime {
             (Some(_), Some(view)) => Some(view.interface_snapshot()),
             _ => None,
         };
-        self.begin()?;
-        while !self.complete(restore.clone())? {}
+        self.begin(None)?;
+        while !self.complete(restore.clone(), false)? {}
         Ok(())
     }
-    /// Create the device and leave the pipelines compiling.
-    fn begin(&mut self) -> Res<()> {
+    /// Create the device and leave the pipelines compiling. With `beside` the
+    /// device opens on another thread too, while the screen in it goes on.
+    fn begin(&mut self, beside: Option<Option<Box<Screen>>>) -> Res<()> {
         self.next_generation();
         self.held.clear();
         self.failed.clear();
@@ -2068,34 +2086,37 @@ impl Runtime {
         // Release the old surface before another one is made for the window.
         self.view = None;
         self.opening = None;
+        self.connecting = None;
+        let s = self.size;
         if self.planar {
             // A flat scene needs little of the card, whichever it is.
             self.compact = self.quality.compact();
             self.tier = if self.compact { "compact" } else { "standard" };
+            if beside.is_some() {
+                self.connecting = Some(Device::Planar(PlanarRenderer::open_beside(self.window.clone(), self.compact, s.width, s.height)?));
+            }
             return Ok(());
         }
-        let s = self.size;
-        let opening = Renderer::begin(
-            self.window.clone(),
-            &self.game,
-            &self.scenery_text,
-            false,
-            s.width,
-            s.height,
-            s.scale as f32,
-            true,
-            Some([s.resolve_width, s.resolve_height]),
-            Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string()),
-            // Only a game with a startup gate knows the loading phase.
-            match (self.interface.as_deref(), &self.startup) {
-                (Some(interface), Some(_)) => render::Loading::Interface(interface),
-                (interface, _) => render::Loading::Picture(self.brand.clone(), interface),
-            },
-            render::Level {
-                base: self.base.clone(),
-                coarse: self.coarse.clone(),
-            },
-        )?;
+        let resolve = Some([s.resolve_width, s.resolve_height]);
+        let options = Some(serde_json::json!({"output": self.output, "tier": self.quality.tier, "graphicsMemoryMiB": self.quality.graphics_memory}).to_string());
+        // Only a game with a startup gate knows the loading phase.
+        let loading = match (self.interface.clone(), &self.startup) {
+            (Some(interface), Some(_)) => render::Loading::Interface(interface),
+            (interface, _) => render::Loading::Picture(self.brand.clone(), interface),
+        };
+        let level = render::Level { base: self.base.clone(), coarse: self.coarse.clone() };
+        let (window, scale) = (self.window.clone(), s.scale as f32);
+        if let Some(before) = beside {
+            let connecting = Renderer::begin_beside(window, &self.game, &self.scenery_text, false, s.width, s.height, scale, resolve, options, loading, level, before)?;
+            self.connecting = Some(Device::Spatial(connecting));
+            return Ok(());
+        }
+        let opening = Renderer::begin(window, &self.game, &self.scenery_text, false, s.width, s.height, scale, true, resolve, options, loading, level)?;
+        self.opened(opening);
+        Ok(())
+    }
+    /// Only the open device tells what the graphics card is, and so the tier.
+    fn opened(&mut self, opening: Opening) {
         self.tier = opening.tier_name();
         self.compact = matches!(self.tier, "compact" | "mobile");
         self.opening = Some(opening);
@@ -2103,17 +2124,38 @@ impl Runtime {
         if let Some(startup) = &mut self.startup {
             startup.expect(&layers, self.compact);
         }
-        Ok(())
+    }
+    /// Take over the device that has opened beside this thread. Returns whether
+    /// that makes the renderer complete, as it does for a planar game.
+    fn adopt(&mut self) -> Res<bool> {
+        let s = self.size;
+        match self.connecting.take() {
+            Some(Device::Spatial(connecting)) => {
+                let opening = connecting.adopt(s.width, s.height, s.scale as f32, Some([s.resolve_width, s.resolve_height]))?;
+                self.opened(opening);
+                Ok(false)
+            }
+            Some(Device::Planar(connecting)) => {
+                let view = View::Planar(connecting.adopt(s.width, s.height)?);
+                self.install(view, None)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
     /// Wait for the pipelines, then create the renderer and its resources.
-    /// `Ok(false)` when the graphics backend failed and another one has begun.
-    fn complete(&mut self, restore: Option<String>) -> Res<bool> {
+    /// `Ok(false)` when the graphics backend failed and another one has begun,
+    /// `beside` this thread or on it.
+    fn complete(&mut self, restore: Option<String>, beside: bool) -> Res<bool> {
         let s = self.size;
-        let mut next = match self.opening.take() {
+        let next = match self.opening.take() {
             Some(opening) => {
-                let Some(r) = opening.finish(&self.game)? else {
-                    self.begin()?;
-                    return Ok(false);
+                let r = match opening.conclude(&self.game)? {
+                    Ok(r) => r,
+                    Err(screen) => {
+                        self.begin(beside.then_some(screen))?;
+                        return Ok(false);
+                    }
                 };
                 let [device, pipelines] = r.opened();
                 self.launch.end("device", device);
@@ -2127,6 +2169,11 @@ impl Runtime {
                 s.height,
             )?),
         };
+        self.install(next, restore)?;
+        Ok(true)
+    }
+    /// Load what the renderer needs besides its pipelines, and draw with it.
+    fn install(&mut self, mut next: View, restore: Option<String>) -> Res<()> {
         both!(&mut next, r => r.set_render_when_occluded(self.render_when_occluded));
         if let Some(pack) = &self.interface {
             // The one that drew the loading screen carries on.
@@ -2140,7 +2187,7 @@ impl Runtime {
         }
         let mut resident = None;
         if let Some(r) = next.spatial() {
-            r.set_anti_aliasing(s.anti_aliasing);
+            r.set_anti_aliasing(self.size.anti_aliasing);
             if let Some(sky) = &self.sky {
                 r.sky(sky)?;
             }
@@ -2152,20 +2199,27 @@ impl Runtime {
         self.held.insert(0);
         self.must_refresh = true;
         self.launch.end("scene", render::timestamp());
-        Ok(true)
+        Ok(())
     }
-    /// Whether the pipelines are still compiling, so that nothing is playable.
+    /// Whether the device still opens or the pipelines still compile, so that
+    /// nothing is playable.
     pub fn opening(&self) -> bool {
-        self.opening.is_some()
+        self.connecting.is_some() || self.opening.is_some()
     }
     /// The shaders that are compiled, and whether that takes unusually long.
     pub fn compiling(&mut self) -> Option<Value> {
+        if self.connecting.is_some() {
+            return Some(json!({"ready":0,"total":0,"slow":false}));
+        }
         let opening = self.opening.as_mut()?;
         let ((ready, total), slow) = (opening.progress(), opening.slow());
         Some(json!({"ready":ready,"total":total,"slow":slow}))
     }
     /// What a window title says about a long compile.
     pub fn delay(&mut self) -> Option<String> {
+        if let Some(connecting) = &mut self.connecting {
+            return each!(connecting, c => c.slow()).then(|| "still opening the graphics device".into());
+        }
         let c = self.compiling().filter(|c| c["slow"] == true)?;
         Some(format!("still compiling shaders ({} of {})", c["ready"], c["total"]))
     }
@@ -2180,10 +2234,16 @@ impl Runtime {
         if self.suspended {
             return Ok(());
         }
+        if let Some(connecting) = &mut self.connecting {
+            each!(connecting, c => { c.slow(); });
+            if each!(connecting, c => c.ready()) {
+                self.adopt()?;
+            }
+        }
         if let Some(opening) = &mut self.opening {
             opening.slow();
             if opening.ready() {
-                self.complete(None)?;
+                self.complete(None, render::BESIDE)?;
             }
         }
         if self.view.is_some() && self.startup.as_ref().is_some_and(Startup::waiting) {
@@ -2195,15 +2255,25 @@ impl Runtime {
         }
         Ok(())
     }
-    /// Draw the loading screen while the pipelines compile, then create the
-    /// renderer. Returns whether there is one.
+    /// Draw the loading screen while the device opens, where one gave way, and
+    /// while the pipelines compile. Then create the renderer. Returns whether
+    /// there is one.
     fn open_frame(&mut self, size: Size, interface: Option<&Value>) -> Res<bool> {
         self.resize(size);
+        if let Some(connecting) = &mut self.connecting {
+            if !each!(connecting, c => c.ready()) {
+                each!(connecting, c => c.draw(&self.game, interface.map(Value::to_string).as_deref()));
+                return Ok(false);
+            }
+            if self.adopt()? {
+                return Ok(true);
+            }
+        }
         let Some(opening) = &mut self.opening else {
             return Ok(self.view.is_some());
         };
         if opening.ready() {
-            return self.complete(None);
+            return self.complete(None, render::BESIDE);
         }
         if opening.draw(&self.game, interface.map(Value::to_string).as_deref())? {
             self.launch.loading.get_or_insert_with(render::timestamp);
@@ -3022,6 +3092,9 @@ impl Runtime {
             }
             Some(View::Planar(r)) => r.resize(size.width, size.height),
             None => {
+                if let Some(connecting) = &mut self.connecting {
+                    each!(connecting, c => c.resize(size.width, size.height, size.scale as f32));
+                }
                 if let Some(opening) = &mut self.opening {
                     opening.resize(size.width, size.height, size.scale as f32, Some([size.resolve_width, size.resolve_height]));
                 }

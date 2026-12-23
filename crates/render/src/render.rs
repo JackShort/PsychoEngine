@@ -1050,6 +1050,13 @@ struct Context{
     #[cfg(not(target_arch="wasm32"))]software:bool,
     #[cfg(not(target_arch="wasm32"))]probe:crate::card::Probe,
 }
+#[cfg(not(target_arch="wasm32"))]
+impl Context{
+    /// Make the swapchain. A window has only one, so the renderer before this
+    /// one must have let go of its surface. Making it can send the window
+    /// messages, which its own thread answers.
+    fn present(&self){if let Some(output)=&self.output{output.configure(&self.device,&self.config)}}
+}
 /// Optional trailing argument of `Renderer.connect`. Absent fields keep the
 /// automatic choice, so existing callers are unaffected.
 #[derive(Deserialize,Default)]
@@ -1267,6 +1274,8 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
             #[cfg(not(target_arch="wasm32"))]
             let mut config=native::surface_config(output,&adapter,config);
             let output_mode=crate::output::Output::configure(output,&adapter,&mut config,request,hint,options.headroom);
+            // On the desktop, `Context::present` does it on the window's own thread.
+            #[cfg(target_arch="wasm32")]
             output.configure(&device,&config);
             (config,output_mode)
          }
@@ -1364,8 +1373,8 @@ impl Renderer{
 impl Renderer{
    #[cfg(target_arch="wasm32")]
    #[allow(clippy::too_many_arguments)]
-   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
-      let (plan,recipe,manifest)=Plan::new(Some(canvas),game,manifest_text,compact,w,h,scale,fixed_products,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
+   async fn assemble(canvas:Canvas,game:&Game,manifest_text:String,base:Vec<u8>,compact:bool,w:u32,h:u32,scale:f32,_fixed_products:Option<bool>,resolve_w:Option<u32>,resolve_h:Option<u32>,options:Option<String>,pipelines:Option<PipelineBatch>)->JsResult<Renderer>{
+      let (plan,recipe,manifest)=Plan::new(Some(canvas),Basis::new(game),manifest_text,compact,w,h,scale,resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]),options).await?;
       let device=&plan.context.device;
       let scope=device.push_error_scope(w::ErrorFilter::Validation);
       // Pipelines created one by one compile in sequence, which can hold the
@@ -1415,15 +1424,23 @@ impl Contents{
 /// choices that follow from the game. `finish` joins the pipelines and the
 /// contents, and creates what needs both.
 struct Plan{context:Context,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:bool}
+/// What a plan needs to know of the game. The game itself stays on its thread.
+#[derive(Clone,Copy)]
+struct Basis<'a>{project:&'a world::Project,
+   /// Whether the game changes levels.
+   switching:bool}
+impl<'a> Basis<'a>{
+   fn new(game:&'a Game)->Self{Self{project:&game.project,switching:game.run.active_level().is_some()}}
+}
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Option<Canvas>,game:&Game,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,_fixed_products:Option<bool>,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,Basis{project,switching}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
          Some("auto")=>None,
-         None if !compact&&game.project.game.budgets.is_some()=>
-            Some((Tier::from_render_tier(game.project.budgets().rendering.tier),"project","the project's budgets")),
+         None if !compact&&project.game.budgets.is_some()=>
+            Some((Tier::from_render_tier(project.budgets().rendering.tier),"project","the project's budgets")),
          None=>Some((Tier::new(compact,None).map_err(err)?,"default",if compact{"the compact profile"}else{"the standard profile"})),
          name=>Some((Tier::new(compact,name).map_err(err)?,"player","asked for by the player")),
       };
@@ -1440,34 +1457,33 @@ impl Plan{
       #[cfg(target_arch="wasm32")]
       let card:Option<pools::Card>=None;
       let limits=context.device.limits();
-      let (tier,source,reason)=named.unwrap_or_else(||pools::choose(&game.project,
+      let (tier,source,reason)=named.unwrap_or_else(||pools::choose(project,
          &card.unwrap_or(pools::Card::unknown(pools::Kind::Unknown)),limits.max_texture_dimension_2d));
       let compact=tier.compact();
-      let mut asked=tier.resolve(&game.project,limits.max_texture_dimension_2d);
+      let mut asked=tier.resolve(project,limits.max_texture_dimension_2d);
       asked.geometry_budget=asked.geometry_budget.min(limits.max_buffer_size as usize);
       let mut render_budgets=pools::fit(&asked,card.as_ref());
       if options.whole_textures{
          render_budgets.texture_pool=usize::MAX/2;
          // The pool had cut the tile cache as well.
-         let set=game.project.game.budgets.as_ref().and_then(|b|b.rendering.as_ref()).and_then(|r|r.virtual_cache_mib);
+         let set=project.game.budgets.as_ref().and_then(|b|b.rendering.as_ref()).and_then(|r|r.virtual_cache_mib);
          if !compact{render_budgets.virtual_cache_bytes=set.map_or(tier.virtual_budget(),|v|(v as usize)<<20)}
       }
       let choice=Choice{tier,render_budgets,asked,card,source,reason};
-      let graph=game.project.game.gpu.as_ref();
+      let graph=project.game.gpu.as_ref();
       if let Some(g)=graph{g.check().map_err(err)?}
-      let switching=game.run.active_level().is_some();
-      let forward=ForwardFeatures::new(&game.project,switching);
+      let forward=ForwardFeatures::new(project,switching);
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
-      let rtt=rtt::has_render_targets(&game.project);
-      let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,&game.project);
-      let has_native_deform=crate::plugin::global_render_registry().active_plugins(&game.project).iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::VertexDeform));
+      let rtt=rtt::has_render_targets(project);
+      let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project);
+      let has_native_deform=crate::plugin::global_render_registry().active_plugins(project).iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::VertexDeform));
       // The compact profile never spreads light on screen, so it holds no target for it.
-      let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,&game.project))
+      let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
-         .with_indirect(!compact).with_land(opaque::Demand::holds_land(&game.project));
-      let custom=custom_pipelines::CustomProjectPlan::from_project(&game.project).map_err(err)?;
-      let mut wanted=crate::surfaces::opening(&manifest,&game.project);
-      wanted.add(Kind::Clouds,cloudy(&game.project,false));
+         .with_indirect(!compact).with_land(opaque::Demand::holds_land(project));
+      let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
+      let mut wanted=crate::surfaces::opening(&manifest,project);
+      wanted.add(Kind::Clouds,cloudy(project,false));
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }

@@ -74,7 +74,7 @@ mod timing;
 mod shared;
 pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};
 #[cfg(not(target_arch="wasm32"))]
-pub use {render::{Renderer,PreparedLevel,planar::PlanarRenderer,native::{Canvas,Handoff,Image8,Level,Opening}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
+pub use {render::{Renderer,PreparedLevel,planar::{Flat,PlanarRenderer},native::{Canvas,Connecting,Handoff,Image8,Level,Opening,Prepared,Screen,BESIDE}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
 /// Milliseconds since first use, like `performance.now()` on the page. It
 /// labels presentation and profiling samples and never reaches the simulation.
 /// The desktop player calls it first thing, so its launch stages start there.

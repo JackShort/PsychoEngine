@@ -9,6 +9,11 @@ use std::{
     time::Duration,
 };
 
+#[path = "connecting.rs"]
+mod connecting;
+use connecting::Order;
+pub use connecting::{Connecting, Prepared, Screen, BESIDE};
+
 /// Any window wgpu can present to, for example `Arc<winit::window::Window>`.
 pub type Canvas = w::SurfaceTarget<'static>;
 pub use super::presentation::Handoff;
@@ -218,22 +223,15 @@ impl Renderer {
         width: u32,
         height: u32,
         scale: f32,
-        fixed_products: bool,
+        _fixed_products: bool,
         resolve: Option<[u32; 2]>,
         options: Option<String>,
         loading: crate::Loading,
         level: Level,
     ) -> JsResult<Opening> {
-        let (plan, recipe, manifest) = crate::backend::open(|attempt| {
-            let canvas = canvas.clone().into();
-            wait(
-                None,
-                Plan::new(Some(canvas), game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
-            )
-        })?;
-        let Level { base, coarse } = level;
-        let source = Source { manifest, base, coarse };
-        Opening::new(plan, recipe, source, game.project.clone(), loading)
+        Order::new(game, manifest_text, compact, [width, height], scale, resolve, options, loading, level)
+            .open(Some(&|| canvas.clone().into()))?
+            .begin_here()
     }
     /// Create a windowless native renderer device and start compiling pipelines.
     #[allow(clippy::too_many_arguments)]
@@ -244,21 +242,14 @@ impl Renderer {
         width: u32,
         height: u32,
         scale: f32,
-        fixed_products: bool,
+        _fixed_products: bool,
         resolve: Option<[u32; 2]>,
         options: Option<String>,
         interface: Option<&[u8]>,
         level: Level,
     ) -> JsResult<Opening> {
-        let (plan, recipe, manifest) = crate::backend::open_headless(|attempt| {
-            wait(
-                None,
-                Plan::new(None, game, manifest_text.into(), compact, width, height, scale, Some(fixed_products), resolve, options.clone(), attempt),
-            )
-        })?;
-        let Level { base, coarse } = level;
-        let source = Source { manifest, base, coarse };
-        Opening::new(plan, recipe, source, game.project.clone(), interface.map_or(crate::Loading::Black, crate::Loading::Interface))
+        let loading = interface.map_or(crate::Loading::Black, |pack| crate::Loading::Interface(pack.to_vec()));
+        Order::new(game, manifest_text, compact, [width, height], scale, resolve, options, loading, level).open(None)?.begin_here()
     }
     /// Open a headless renderer to completion, retrying backends and software
     /// fallback automatically if shader compilation or device setup fails.
@@ -475,13 +466,7 @@ const SLOW: f64 = 60_000.;
 /// stays free to answer events and draw a loading screen. The level's contents
 /// are created meanwhile, on one more thread.
 pub struct Opening {
-    plan: Plan,
-    overlay: Option<crate::ui::Overlay>,
-    /// For a game without a loading screen of its own.
-    picture: Option<crate::loading::Picture>,
-    /// The interface tests scene depth. There is no scene yet.
-    depth: w::TextureView,
-    presentation: presentation::Presentation,
+    screen: Screen,
     device_ready: f64,
     /// The pipelines and when they were ready.
     programs: Job<(Programs, f64)>,
@@ -506,7 +491,7 @@ impl Opening {
         let overlay = interface
             .and_then(|pack| {
                 let white = crate::output::shader_white(config.format, config.color_space, output_mode.white());
-                let made = || crate::ui::Overlay::create(device, config.format, white, pack).ok();
+                let made = || crate::ui::Overlay::create(device, config.format, white, &pack).ok();
                 match crate::ray_query::caught(device, made) {
                     (layer, None) => layer,
                     _ => None,
@@ -543,21 +528,18 @@ impl Opening {
                 (_, Some(reason)) => Err(Failure { reason, backend: true }),
             }
         })?;
+        let depth = depth.create_view(&Default::default());
         Ok(Self {
-            depth: depth.create_view(&Default::default()),
-            overlay,
-            picture,
-            presentation: Default::default(),
+            screen: Screen { plan, overlay, picture, depth, presentation: Default::default(), since: device_ready, shown: false },
             device_ready,
             programs,
             progress,
             report: device_ready + SLOW,
             contents,
-            plan,
         })
     }
     pub fn tier_name(&self) -> &'static str {
-        self.plan.choice.tier.name()
+        self.screen.plan.choice.tier.name()
     }
     /// Whether `finish` can go on without waiting. One failure is enough: the
     /// other work is then left behind.
@@ -594,84 +576,56 @@ impl Opening {
     /// Why the device stopped working, such as a driver that crashed over a
     /// shader. The compiles still running are then left behind.
     fn fault(&self) -> Option<String> {
-        self.plan.context.fault.lock().unwrap().clone()
+        self.screen.plan.context.fault.lock().unwrap().clone()
     }
     pub fn resize(&mut self, width: u32, height: u32, scale: f32, resolve: Option<[u32; 2]>) {
-        self.plan.scale = scale;
-        self.plan.resolve = resolve;
-        let Context { device, output, config, .. } = &mut self.plan.context;
-        let [width, height] = display_dims(width, height);
-        if [width, height] != [config.width, config.height] {
-            (config.width, config.height) = (width, height);
-            if let Some(output) = output {
-                output.configure(device, config);
-            }
-        }
+        self.screen.plan.resolve = resolve;
+        self.screen.resize(width, height, scale);
     }
-    /// Present the interface over black, or the picture once the wait is long
-    /// enough for one, or black alone.
-    /// `Ok(false)` means that the surface was not available.
+    /// Present the loading screen. `Ok(false)` means that the surface was not
+    /// available.
     pub fn draw(&mut self, game: &Game, interface: Option<&str>) -> JsResult<bool> {
-        let Context { device, queue, output, config, output_mode, .. } = &self.plan.context;
-        let Some(frame) = self.presentation.acquire(output.as_ref(), device, config)? else {
-            return Ok(false);
-        };
-        let view = frame.texture().create_view(&Default::default());
-        let mut commands = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = commands.begin_render_pass(&w::RenderPassDescriptor {
-                label: Some("loading"),
-                color_attachments: &[attach(&view, false)],
-                ..Default::default()
-            });
-            if let Some(picture) = &mut self.picture {
-                let white = crate::output::shader_white(config.format, config.color_space, output_mode.white());
-                let age = crate::timestamp() - self.device_ready;
-                picture.draw(device, queue, &mut pass, (config.format, white), [config.width, config.height], self.plan.scale, age, self.progress.share());
-            }
-        }
-        if let (Some(layer), Some(data)) = (&mut self.overlay, interface) {
-            let flat = glam::Mat4::IDENTITY.to_cols_array();
-            let drawn = layer
-                .frame(data)
-                .and_then(|_| layer.record(game, device, queue, &mut commands, &view, &self.depth, flat, 1., None));
-            if drawn.is_err() {
-                // The finished renderer loads it again and reports why.
-                self.overlay = None;
-            }
-        }
-        let submission = queue.submit([commands.finish()]);
-        self.presentation.finish(frame, queue, submission)?;
-        Ok(true)
+        self.screen.draw(game, interface, self.progress.share())
     }
     /// Wait for the pipelines and the contents, then create the rest of the
     /// renderer. `Ok(None)` when this backend could not: `Renderer::begin` then
     /// takes the next one, or gives every reason once none is left.
-    pub fn finish(mut self, game: &Game) -> JsResult<Option<Renderer>> {
+    pub fn finish(self, game: &Game) -> JsResult<Option<Renderer>> {
+        Ok(self.conclude(game)?.ok())
+    }
+    /// As `finish`. When the backend failed, its screen is left to draw while
+    /// the next one opens, unless the device failed too.
+    pub fn conclude(mut self, game: &Game) -> JsResult<Result<Renderer, Option<Box<Screen>>>> {
         while !self.ready() {
             self.slow();
             std::thread::sleep(Duration::from_millis(2));
         }
-        let attempt = crate::backend::Attempt::resumed_with(
-            self.plan.context.device.adapter_info().backend,
-            self.plan.context.software,
-        );
+        let context = &self.screen.plan.context;
+        let attempt = crate::backend::Attempt::resumed_with(context.device.adapter_info().backend, context.software);
         let stopped = self.fault().map(|reason| Failure { reason, backend: true });
-        let Self { plan, overlay, device_ready, programs, contents, .. } = self;
+        let lost = stopped.is_some();
+        let Self { screen, device_ready, programs, contents, .. } = self;
         let parts = match stopped {
             Some(failure) => Err(failure),
             // Do not wait for one part when the other has failed.
             None if contents.failed() => contents.join().map(|_| unreachable!("it failed")),
             None => programs.join().and_then(|programs| Ok((programs, contents.join()?))),
         };
-        let blame = |Failure { reason, backend }| if backend { attempt.blame(reason) } else { reason };
-        let made = parts.map_err(blame).and_then(|((programs, compiled), contents)| {
-            let mut renderer = wait(None, plan.finish(game, programs, contents, &attempt))?;
+        let ((programs, compiled), contents) = match parts {
+            Ok(parts) => parts,
+            Err(Failure { reason, backend }) => {
+                let reason = if backend { attempt.blame(reason) } else { reason };
+                crate::backend::finish::<()>(&attempt, Err(reason))?;
+                return Ok(Err((!lost).then(|| Box::new(screen))));
+            }
+        };
+        let Screen { plan, overlay, .. } = screen;
+        let made = wait(None, plan.finish(game, programs, contents, &attempt)).map(|mut renderer| {
             renderer.overlay = overlay;
             renderer.opened = [device_ready, compiled];
-            Ok(renderer)
+            renderer
         });
-        crate::backend::finish(&attempt, made)
+        Ok(crate::backend::finish(&attempt, made)?.ok_or(None))
     }
 }
 
@@ -695,10 +649,12 @@ impl planar::PlanarRenderer {
         self.device.destroy();
     }
     pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
-        crate::backend::open(|attempt| wait(None, Self::assemble(Some(canvas.clone().into()), compact, width, height, attempt)))
+        let flat = crate::backend::open(|attempt| wait(None, planar::Flat::connect(Some(canvas.clone().into()), compact, width, height, attempt)))?;
+        Ok(flat.present(display_dims(width, height)))
     }
     pub fn open_headless(compact: bool, width: u32, height: u32) -> JsResult<Self> {
-        crate::backend::open_headless(|attempt| wait(None, Self::assemble(None, compact, width, height, attempt)))
+        let flat = crate::backend::open_headless(|attempt| wait(None, planar::Flat::connect(None, compact, width, height, attempt)))?;
+        Ok(flat.present(display_dims(width, height)))
     }
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);

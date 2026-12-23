@@ -365,7 +365,8 @@ impl Platform {
         let library = Library::new(&bundle);
         let size = Size { ..view.size };
         let (mut runtime, world) = Runtime::start(bundle, window.clone(), quality, size, &output, options.scripted, options.icon.clone(), &mut progress)?;
-        // Only the open device tells what the graphics card is.
+        // Only the open device tells what the graphics card is. `frame` looks
+        // again when it opens later.
         if runtime.compact != compact {
             compact = runtime.compact;
             resolution = Resolution::new(compact, video.scale());
@@ -607,6 +608,14 @@ impl Platform {
             self.resolution = Resolution::new(self.runtime.compact, self.video.scale());
             let limit = self.store.get("game.renderer.cadence").and_then(|v| v.parse().ok());
             self.cadence = Cadence::new(self.runtime.compact, limit);
+        }
+    }
+    /// The same under the loading screen. The device can open there, or
+    /// another graphics backend take over with another graphics card.
+    fn follow_tier(&mut self, before: bool) {
+        if self.runtime.compact != before {
+            self.suit_tier(before);
+            self.measure();
         }
     }
     fn measure(&mut self) {
@@ -1464,9 +1473,11 @@ impl Platform {
         }
         if self.ready && self.hidden {
             let before = self.runtime.game.tick();
+            let compact = self.runtime.compact;
             if let Err(reason) = self.runtime.load_unseen() {
                 self.recover(reason, before)?;
             }
+            self.follow_tier(compact);
         }
         if !self.ready || self.hidden {
             return Ok(false);
@@ -1542,12 +1553,7 @@ impl Platform {
                 return Ok(false);
             }
         };
-        // Under the loading screen another graphics backend can take over,
-        // with another graphics card.
-        if self.runtime.compact != compact {
-            self.suit_tier(compact);
-            self.measure();
-        }
+        self.follow_tier(compact);
         self.show_title();
         // Simulation can advance even when the surface skips presentation.
         // In that case self.tick still describes an older displayed frame.

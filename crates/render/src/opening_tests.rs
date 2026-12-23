@@ -1,5 +1,6 @@
-//! What follows when a graphics backend fails while a game opens, on this
-//! computer's graphics card and without a window.
+//! What follows when a graphics backend fails while a game opens, and whether
+//! the window answers meanwhile, on this computer's graphics card and without a
+//! window that anybody sees.
 //!
 //! A program remembers the backends that failed, so each case runs in a
 //! process of its own: this test program again, beside the shader compiler of
@@ -61,6 +62,18 @@ fn vulkan_takes_over_when_direct3d_12_has_no_shader_compiler() {
 fn a_device_lost_while_shaders_compile_and_failed_contents_give_way() {
     run("in turn", true, &[]);
 }
+#[test]
+fn a_window_answers_while_its_device_opens() {
+    run("window on Vulkan", true, &[("WGPU_BACKEND", "vulkan")]);
+    run("window on Dx12", true, &[("WGPU_BACKEND", "dx12")]);
+    run("window without a third dimension", false, &[("WGPU_BACKEND", "dx12")]);
+}
+#[test]
+fn a_window_keeps_its_loading_screen_while_the_next_backend_opens() {
+    run("window, Dx12 after Vulkan", true, &[("PSYCHOENGINE_BACKEND_FAIL", "vulkan")]);
+    run("minimized, Dx12 after Vulkan", true, &[("PSYCHOENGINE_BACKEND_FAIL", "vulkan")]);
+    run("window, Vulkan after Dx12", true, &[("WGPU_BACKEND", "dx12"), ("PSYCHOENGINE_BACKEND_FAIL", "dx12")]);
+}
 
 /// Not a test of its own: `run` starts it in another process.
 #[test]
@@ -71,6 +84,18 @@ fn the_case() {
         Ok("vulkan after Dx12") => plays("Vulkan", "Direct3D 12", "broken on purpose"),
         Ok("vulkan without a compiler") => plays("Vulkan", "Direct3D 12", "dxcompiler.dll is not beside the player"),
         Ok("in turn") => in_turn(),
+        Ok("window on Vulkan") => opens_in_a_window(&["Vulkan"], true),
+        Ok("window on Dx12") => opens_in_a_window(&["Dx12"], true),
+        Ok("window, Dx12 after Vulkan") => opens_in_a_window(&["Vulkan", "Dx12"], true),
+        Ok("minimized, Dx12 after Vulkan") => opens_in_a_window(&["Vulkan", "Dx12"], false),
+        Ok("window, Vulkan after Dx12") => opens_in_a_window(&["Dx12", "Vulkan"], true),
+        Ok("window without a third dimension") => {
+            let window = window::Hidden::new();
+            let connecting = planar::PlanarRenderer::open_beside(window.clone(), false, SIZE[0], SIZE[1]).unwrap();
+            window.answers_until(|| connecting.ready());
+            let renderer = connecting.adopt(200, 150).unwrap();
+            assert_eq!([renderer.config.width, renderer.config.height], [200, 150]);
+        }
         Ok(other) => panic!("no case {other}"),
     }
 }
@@ -125,7 +150,7 @@ fn plays(backend: &str, failed: &str, reason: &str) {
 /// which no other backend would change.
 fn in_turn() {
     let scene = test_scene();
-    let adapter = |opening: &Opening| opening.plan.context.device.adapter_info();
+    let adapter = |opening: &Opening| opening.screen.plan.context.device.adapter_info();
     let fails = |backend| Job::start("contents", move || Err(Failure { reason: "no contents".into(), backend })).unwrap();
     let ends = |opening: Opening| {
         // The compiles still running are left behind.
@@ -144,8 +169,8 @@ fn in_turn() {
     vulkan.device_ready -= SLOW;
     assert!(vulkan.slow());
     assert!(!vulkan.programs.thread.is_finished(), "the shaders were ready before the device was lost");
-    vulkan.plan.context.device.destroy();
-    let _ = vulkan.plan.context.device.poll(w::PollType::Poll);
+    vulkan.screen.plan.context.device.destroy();
+    let _ = vulkan.screen.plan.context.device.poll(w::PollType::Poll);
     // In a shipped player a panic on any thread ends the program.
     let contents = std::mem::replace(&mut vulkan.contents, fails(true));
     assert!(contents.thread.join().is_ok(), "creating the contents on a lost device panicked");
@@ -168,4 +193,134 @@ fn in_turn() {
     let failed: Vec<_> = failed.as_array().unwrap().iter().map(|f| [&f["backend"], &f["reason"]].map(|v| v.as_str().unwrap())).collect();
     assert_eq!(failed.iter().map(|f| f[0]).collect::<Vec<_>>(), ["Vulkan", "Direct3D 12"]);
     assert!(failed[0][1].starts_with("device_lost") && failed[1][1] == "no contents", "{failed:?}");
+}
+
+const SIZE: [u32; 2] = [320, 240];
+
+/// Open as the player does in a window, on each of `backends` in turn. All but
+/// the last one fail. A window that is not `seen` draws nothing meanwhile.
+fn opens_in_a_window(backends: &[&str], seen: bool) {
+    let (game, manifest, base) = &test_scene();
+    let window = window::Hidden::new();
+    let begin = |before| {
+        let brand = crate::Brand { icon: (2, 2, vec![200; 16]), name: "Bell Yard".into() };
+        let level = Level { base: base.clone(), coarse: None };
+        let options = Some(r#"{"tier":"auto"}"#.into());
+        Renderer::begin_beside(window.clone(), game, manifest, false, SIZE[0], SIZE[1], 1., None, options, crate::Loading::Picture(brand, None), level, before).unwrap()
+    };
+    let mut before: Option<Box<Screen>> = None;
+    for (turn, backend) in backends.iter().enumerate() {
+        let since = before.as_ref().map(|screen| screen.since);
+        let begun = Instant::now();
+        let mut connecting = begin(before.take());
+        // The longest that the window's thread was kept meanwhile, and what it drew.
+        let (mut kept, mut drawn) = (begun.elapsed(), 0);
+        window.answers_until(|| {
+            let from = Instant::now();
+            drawn += (seen && connecting.draw(game, None)) as u32;
+            kept = kept.max(from.elapsed());
+            connecting.ready()
+        });
+        let opened = begun.elapsed();
+        assert_eq!(drawn > 0, seen && turn > 0, "{drawn} frames of the last backend's loading screen");
+        let from = Instant::now();
+        // The window can change its size while the device opens.
+        let mut opening = connecting.adopt(300, 200, 1., None).unwrap();
+        eprintln!("{backend}: opened in {opened:?}, with the window's thread kept for {kept:?} at most and {drawn} frames, taken over in {:?}", from.elapsed());
+        assert!(kept < opened / 2, "{backend}: {kept:?} of {opened:?} on the window's thread");
+        let context = &opening.screen.plan.context;
+        assert_eq!(format!("{:?}", context.device.adapter_info().backend), *backend);
+        assert_eq!([context.config.width, context.config.height], [300, 200]);
+        assert_eq!(opening.screen.since, since.unwrap_or(opening.device_ready), "the picture began again");
+        drawn = 0;
+        while !opening.ready() {
+            window.pump();
+            drawn += (seen && opening.draw(game, None).unwrap()) as u32;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(drawn > 0, seen, "{backend}: {drawn} frames while the shaders compiled");
+        match opening.conclude(game).unwrap() {
+            Ok(mut renderer) => {
+                assert_eq!(turn + 1, backends.len());
+                assert!(renderer.draw(game, VIEW).unwrap());
+            }
+            Err(screen) => before = Some(screen.expect("the screen was lost with the backend")),
+        }
+    }
+    assert!(before.is_none(), "no backend was left");
+}
+
+/// A native window that is never shown.
+mod window {
+    use super::*;
+    use std::thread::ThreadId;
+    use w::rwh::*;
+    use windows::{
+        core::w,
+        Win32::{
+            Foundation::{HWND, LPARAM, WPARAM},
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::*,
+        },
+    };
+
+    pub struct Hidden {
+        window: isize,
+        thread: ThreadId,
+    }
+    impl HasWindowHandle for Hidden {
+        /// winit does not give it out on another thread either.
+        fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+            if std::thread::current().id() != self.thread {
+                return Err(HandleError::Unavailable);
+            }
+            let mut handle = Win32WindowHandle::new(self.window.try_into().unwrap());
+            handle.hinstance = (unsafe { GetModuleHandleW(None) }.unwrap().0 as isize).try_into().ok();
+            Ok(unsafe { WindowHandle::borrow_raw(handle.into()) })
+        }
+    }
+    impl HasDisplayHandle for Hidden {
+        fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+            Ok(DisplayHandle::windows())
+        }
+    }
+    impl Hidden {
+        pub fn new() -> Arc<Self> {
+            let [width, height] = SIZE.map(|v| v as i32);
+            let window = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), w!("opening test"), WS_POPUP, 0, 0, width, height, None, None, None, None) }.unwrap();
+            Arc::new(Self { window: window.0 as isize, thread: std::thread::current().id() })
+        }
+        pub fn pump(&self) {
+            let mut message = MSG::default();
+            while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                unsafe { DispatchMessageW(&message) };
+            }
+        }
+        /// Run the window until `done`, while another thread asks it for a sign
+        /// of life as Windows does.
+        pub fn answers_until(&self, mut done: impl FnMut() -> bool) {
+            let (window, over) = (self.window, Arc::new(AtomicBool::new(false)));
+            let stop = over.clone();
+            let asks = std::thread::spawn(move || {
+                let mut answers = 0;
+                while !stop.load(Ordering::Acquire) {
+                    let answer = unsafe { SendMessageTimeoutW(HWND(window as _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 1000, None) };
+                    answers += (answer.0 != 0) as u32;
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                answers
+            });
+            while !done() {
+                self.pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            over.store(true, Ordering::Release);
+            // Its last question may still wait for an answer.
+            while !asks.is_finished() {
+                self.pump();
+            }
+            let answers = asks.join().unwrap();
+            assert!(answers > 3, "the window answered {answers} times");
+        }
+    }
 }
