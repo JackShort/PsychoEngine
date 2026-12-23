@@ -38,7 +38,7 @@ impl Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kinds(u8);
 impl Kinds {
-    pub const ALL: Self = Self(u8::MAX);
+    pub const ALL: Self = Self((1 << Kind::ALL.len()) - 1);
     /// The pipelines that draw models.
     pub const MODELS: Self = Self((1 << Kind::Clouds as u8) - 1);
     pub fn one(kind: Kind) -> Self {

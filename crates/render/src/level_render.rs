@@ -234,6 +234,10 @@ impl Renderer {
         }
         self.native_plugins = level.native_plugins;
         self.steady = level.steady;
+        if self.program.rtt {
+            // The program can have learned to read them since.
+            self.steady.rtt.allocate(&self.device, &self.program, self.compact);
+        }
         self.rtt_slots = Default::default();
         if !level.catalog {
             let bind_matches = level.detail_program == self.program.detail
@@ -277,11 +281,9 @@ impl Renderer {
             if custom_changed {
                 self.rebind_subs();
             }
-            if !self.live() {
-                self.widen_now()?;
-            }
-            self.admit_rtt();
+            self.admit_needs()?;
         }
+        self.arrived();
         *self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;

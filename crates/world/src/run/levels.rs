@@ -55,6 +55,11 @@ impl Run {
         self.state.play.as_ref()?.level.as_ref()
     }
 
+    /// The project with every level. `Game::project` holds the active one alone.
+    pub fn whole_project(&self) -> &Project {
+        &self.template
+    }
+
     pub fn level_view(&self) -> Option<Value> {
         self.state
             .play

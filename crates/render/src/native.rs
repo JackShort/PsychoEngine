@@ -912,6 +912,8 @@ mod headless_tests {
         let (game, manifest, base) = test_scene();
         let level = Level { base, coarse: None };
         let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        // As in a window. A picture that nobody follows up waits instead.
+        renderer.exact = false;
         let look = |renderer: &mut Renderer| {
             renderer.request_capture();
             assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
@@ -945,6 +947,111 @@ mod headless_tests {
             assert!(off < 2 * before.len() as u32, "mean difference {}", off as f32 / before.len() as f32);
         }
         assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    #[test]
+    fn what_the_next_level_needs_compiles_while_this_one_runs() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base: base.clone(), coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        let look = |renderer: &mut Renderer, game: &Game| {
+            renderer.request_capture();
+            assert!(renderer.draw(game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+            renderer.take_capture().expect("take_capture").expect("image").rgba
+        };
+        for _ in 0..4 {
+            look(&mut renderer, &game);
+        }
+        // A level with a landscape and a camera that draws into a texture, and
+        // fine maps that can also come later.
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "landscape": {"cells": 64, "spacing": 2}})).unwrap());
+        project.scene.entities.push(serde_json::from_value(json!({
+            "id": "screen", "name": "Screen", "components": {
+                "Transform": {"translation": [0, 3, 6]}, "RenderTarget": {"target": [0, 0, 0], "fov": 50, "size": [64, 64]}
+            }
+        })).unwrap());
+        let mut next: Manifest = world::parse_json(&manifest).unwrap();
+        next.materials = vec![art::material::Layer { slot: 0, id: "stone".into(), detail_edge: Some(1024), ..Default::default() }];
+        let waits = renderer.expect(&next, &project);
+        assert!(renderer.compiling(waits), "the level would begin without a picture");
+        let (module, start) = (renderer.program.lighting.clone(), std::time::Instant::now());
+        let mut before = look(&mut renderer, &game);
+        while renderer.compiling(waits) {
+            assert!(renderer.program.lighting == module, "a frame waited for the pipelines");
+            assert!(start.elapsed().as_secs() < 240, "the wider group never came");
+            before = look(&mut renderer, &game);
+        }
+        let p = &renderer.program;
+        assert!(p.rtt && p.signals.land && p.detail && p.lighting != module);
+        // This level goes on as it was.
+        let after = look(&mut renderer, &game);
+        let off: u32 = before.iter().zip(&after).map(|(a, b)| u32::from(a.abs_diff(*b))).sum();
+        assert!(off < 2 * before.len() as u32, "mean difference {}", off as f32 / before.len() as f32);
+        // The next one begins without another module.
+        let module = renderer.program.lighting.clone();
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let other = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        renderer.replace_scene_now(&other, &manifest, &base, None, None).expect("replace_scene_now");
+        look(&mut renderer, &other);
+        assert!(renderer.program.lighting == module && renderer.steady.world.land.is_some() && renderer.steady.rtt.has_targets());
+        // And one without either of them.
+        renderer.replace_scene_now(&game, &manifest, &base, None, None).expect("replace_scene_now");
+        look(&mut renderer, &game);
+        assert!(renderer.program.lighting == module && renderer.steady.world.land.is_none());
+    }
+
+    /// The pipelines know camera screens and landscapes from the start if any
+    /// level has one.
+    #[test]
+    fn a_game_knows_the_screens_and_landscapes_of_its_other_levels() {
+        let (game, manifest, base) = test_scene();
+        let opens = |initial: &str| {
+            let mut project = game.project.clone();
+            project.scene.entities.push(serde_json::from_value(json!({
+                "id": "cctv", "name": "Camera", "tags": ["vault"], "components": {
+                    "Transform": {"translation": [0, 3, 6]}, "RenderTarget": {"target": [0, 0, 0], "fov": 50, "size": [64, 64]}
+                }
+            })).unwrap());
+            project.game.play.as_mut().unwrap().levels = Some(serde_json::from_value(json!({
+                "version": 1, "initial": initial, "shared": ["camera", "pillar"], "scenes": {"hall": {}, "vault": {"tags": ["vault"], "terrain": {"form": "flat", "landscape": {"cells": 64, "spacing": 2}}}}
+            })).unwrap());
+            let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+            let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+            let level = Level { base: base.clone(), coarse: None };
+            let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+            assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+            let (r, p) = (&renderer.steady, &renderer.program);
+            assert_eq!(r.rtt.has_targets(), r.world.land.is_some());
+            (r.world.land.is_some(), p.rtt && p.signals.land)
+        };
+        assert_eq!(opens("hall"), (false, true));
+        assert_eq!(opens("vault"), (true, true));
+    }
+
+    /// Fine maps arrive in a game whose shader does not know them yet.
+    #[test]
+    fn fine_maps_wait_for_their_shader_in_the_512_array() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        let look = |renderer: &mut Renderer| assert!(renderer.draw(&game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+        (0..4).for_each(|_| look(&mut renderer));
+        let layers = [art::material::Layer { slot: 0, id: "stone".into(), detail_edge: Some(1024), ..Default::default() }];
+        renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
+        renderer.steady.materials.parameters[0] = [1024., 0., 256., 1024.];
+        renderer.rebind_kinds();
+        look(&mut renderer);
+        assert!(!renderer.program.detail && renderer.steady.materials.shown()[0][0] <= 512., "a row that the shader cannot read");
+        let start = std::time::Instant::now();
+        while !renderer.program.detail {
+            assert!(start.elapsed().as_secs() < 240, "the wider group never came");
+            look(&mut renderer);
+        }
+        look(&mut renderer);
+        assert_eq!(renderer.steady.materials.shown()[0][0], 1024.);
     }
 
     #[test]

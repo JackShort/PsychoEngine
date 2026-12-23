@@ -145,6 +145,7 @@ fn late() {
             let layers = [art::material::Layer { slot: 0, id: "stone".into(), virtual_edge: Some(4096), ..Default::default() }];
             renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
             renderer.rebind_kinds();
+            renderer.exact = false;
             renderer.program.graph.spec = Some(
                 serde_json::from_value(json!({
                     "version": 1, "budget": {"width": 512, "height": 512, "bytes": 16777216, "operationsPerPixel": 256},

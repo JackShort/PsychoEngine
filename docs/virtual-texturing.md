@@ -182,7 +182,7 @@ A film finds the tiles of each exposure first. The worker draws every shutter sa
 * A parallax shift longer than a tile asks for its two ends and nothing between. The largest height, 63.75 mm, can move reads by about 320 mm at a grazing view, which crosses two finest tiles of a 4096 map spread over 4 m. Reads between take the nearest coarser resident tile unless neighbouring pixels asked for theirs.
 * Terrain requests leave out the forward pass's warp of the main ground layers, up to a tenth of their repeat. The tiles around a warped read are usually wanted by neighbouring pixels.
 * Compact and Mobile have no cache. Their 256 arrays hold every material whole.
-* A level change, live model swap or material swap that first brings tiles relinks the surface programs once, a pause like the one a first skin material causes. Rolling back keeps the feedback attachment and empties the cache. Swaps were tested in Chromium only, not in the desktop player.
+* A level change, live model swap or material swap that first brings tiles relinks the surface programs once, behind the running game. Rolling back keeps the feedback attachment and empties the cache. Swaps were tested in Chromium only, not in the desktop player.
 * When plugin signals and skin light fill the forward attachments, feedback is left out and virtual layers draw their arrays.
 * A cooked model, tiles included, must fit in `game.budgets.assets.maxFileBytes` when the project sets it. The `web` profile sets 24 MiB.
 * The arrays are resampled from sRGB values, the tiles' finest level is the source itself. On high-contrast fine detail the two differ in mean brightness: the grid's mean luminance was 0.0328 from the array and 0.0342 from the tiles.

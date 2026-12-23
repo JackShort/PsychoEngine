@@ -16,6 +16,7 @@ pub struct Materials{
     pub tiles: tiles::Tiles,
     pub maps:[w::TextureView;2],
     pub settings:w::Buffer,
+    detail_known:bool,
     pub parameters:[[f32;4];MAX_LAYERS],
     pub bytes:usize,
     /// The base arrays and tables, which every profile always holds.
@@ -163,7 +164,7 @@ impl Materials{
             let layer=&material::Layer{layer:loaded(layer.layer),stretched:loaded(layer.stretched),compressed:loaded(layer.compressed),..layer.clone()};
             if layer.relief.is_some_and(|r|r<count){links[layer.slot as usize]=material::relief::link(layer)}
         }
-        Ok(Box::new(Self{maps,settings,parameters,textures,format,dim,count,bytes,fixed:bytes,detail_limit,changed:false,names,detail,tiles,inherited:Vec::new(),links}))
+        Ok(Box::new(Self{maps,settings,parameters,textures,format,dim,count,bytes,fixed:bytes,detail_limit,detail_known:true,changed:false,names,detail,tiles,inherited:Vec::new(),links}))
     }
     /// The slot of a level surface by its asset ID.
     pub fn slot(&self,id:&str)->Option<u32>{self.names.get(id).map(|v|v.0)}
@@ -223,7 +224,7 @@ impl Materials{
             // level above them only steers the mip filter.
             let dim=self.dim as f32;
             *self.base_state(slot)=[edge as f32,first as f32,(flags&255) as f32,dim];
-            q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));
+            self.publish(q);
             return Ok(())
         }
         let format=self.format;
@@ -242,7 +243,7 @@ impl Materials{
                 }
             });
         }
-        q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.parameters));Ok(())
+        self.publish(q);Ok(())
     }
 }
 impl Materials{
@@ -257,6 +258,18 @@ impl Materials{
     fn count_bytes(&mut self){
         self.bytes=self.fixed+self.tiles.cache_bytes()+self.detail.bytes(self.format.compressed());
     }
+    /// Whether materials of this level have 1K or 2K maps.
+    pub fn has_detail(&self)->bool{self.dim==512&&self.detail.layout.bytes>0}
+    /// Whether the shaders in use know those maps. Others read every layer
+    /// from the 512 array, by its own row.
+    pub fn show_detail(&mut self,q:&w::Queue,known:bool){
+        if std::mem::replace(&mut self.detail_known,known)!=known{self.publish(q);}
+    }
+    /// The rows as those shaders may read them.
+    pub(crate) fn shown(&self)->[[f32;4];MAX_LAYERS]{
+        std::array::from_fn(|i|if !self.detail_known&&self.parameters[i][0]>512.{self.detail.base[i]}else{self.parameters[i]})
+    }
+    fn publish(&self,q:&w::Queue){q.write_buffer(&self.settings,0,bytemuck::cast_slice(&self.shown()));}
     /// Whether a material lost its finer maps since the last call.
     pub fn take_changed(&mut self)->bool{std::mem::take(&mut self.changed)}
     /// Follow a pool that changed size. True for each of the tile cache and

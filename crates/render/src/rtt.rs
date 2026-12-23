@@ -128,7 +128,16 @@ impl RttAtlas {
         compact: bool,
         keep_binding: bool,
     ) -> Self {
-        let specs = extract_specs(project);
+        Self::with(d, p, extract_specs(project), compact, keep_binding)
+    }
+    /// Give the pipelines that read it something to bind, in a world without
+    /// such cameras.
+    pub(super) fn allocate(&mut self, d: &Device, p: &Programs, compact: bool) {
+        if self.image.is_none() {
+            *self = Self::with(d, p, std::mem::take(&mut self.specs), compact, true);
+        }
+    }
+    fn with(d: &Device, p: &Programs, specs: Vec<RttSpec>, compact: bool, keep_binding: bool) -> Self {
         if specs.is_empty() && !keep_binding {
             return Self {
                 specs,

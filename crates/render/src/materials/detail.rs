@@ -19,7 +19,7 @@ pub(super) struct Detail {
     /// Per material, the pair it draws from.
     pairs: [u8; MAX_LAYERS],
     /// Per material with detail, the state of its common 512 array.
-    base: [[f32; 4]; MAX_LAYERS],
+    pub(super) base: [[f32; 4]; MAX_LAYERS],
     // A bank may have been allocated by a partial or cancelled packet.
     // Bind it on the next publication, never expose partial residency.
     rebind: bool,
@@ -280,7 +280,7 @@ impl Materials {
         self.detail.owners[i][old as usize] = None;
         self.detail.evictions += 1;
         self.changed = true;
-        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
+        self.publish(q);
     }
     /// Fit the arrays to another share of the pool, keeping what still has a
     /// place. True when the bindings must follow.
@@ -336,7 +336,7 @@ impl Materials {
             self.parameters[s] = Self::resident_params(pair as u8, DETAIL_EDGES[i], self.parameters[s][2] as u32);
         }
         q.submit(Some(e.finish()));
-        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
+        self.publish(q);
         self.count_bytes();
         self.detail.rebind = false;
         had
@@ -367,7 +367,7 @@ impl Materials {
         }
         self.detail.pairs[s] = pair;
         self.parameters[s] = Self::resident_params(pair, edge, flags);
-        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
+        self.publish(q);
         std::mem::take(&mut self.detail.rebind)
     }
 

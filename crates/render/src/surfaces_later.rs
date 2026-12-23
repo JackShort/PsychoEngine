@@ -1,10 +1,11 @@
 //! Pipelines that a game opens without and may still draw with. They compile
 //! behind the running game, and `admit_kinds` creates one a frame needs first.
 //!
-//! A level can also need every surface pipeline anew, because its materials
-//! are the first to stream tiles. Compiling them takes up to a minute in a
-//! browser, and the frame that draws with one waits for it. The game therefore
-//! goes on with the `Group` it has, and takes the wider one when it is done.
+//! A level can also need every surface pipeline anew, because it is the first
+//! with something that their shader must know: see `Needs`. Compiling them
+//! takes up to a minute in a browser, and the frame that draws with one waits
+//! for it. The game therefore goes on with the `Group` it has, and takes the
+//! wider one when it is done.
 use super::*;
 use crate::clouds::CloudPipelines;
 
@@ -84,20 +85,50 @@ impl Drop for Later{
     }
 }
 
-/// Everything a surface group with more signals is compiled from.
+/// What worlds bring that the shader of the surface pipelines leaves out
+/// until one of them does.
+#[derive(Clone,Copy,Default,PartialEq,Eq)]
+pub(super) struct Needs{
+    /// Materials that stream tiles, and those with 1K and 2K maps. Without
+    /// these the 512 array stands in.
+    tiles:bool,detail:bool,
+    /// Cameras that draw into a texture, a landscape, and simulated cloth and
+    /// hair. Without these a picture is wrong.
+    rtt:bool,land:bool,sim:bool,
+}
+impl Needs{
+    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,land:self.land||o.land,sim:self.sim||o.sim}}
+    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,land:self.land&&!o.land,sim:self.sim&&!o.sim}}
+    fn any(self)->bool{self!=Self::default()}
+    /// Those that no picture can do without.
+    fn firm(self)->Self{Self{tiles:false,detail:false,..self}}
+    /// What a level that is on its way will need.
+    fn of(manifest:&Manifest,project:&world::Project,compact:bool)->Self{
+        let any=|f:fn(&art::material::Layer)->bool|!compact&&manifest.materials.iter().any(f);
+        Self{tiles:any(|m|m.virtual_edge.is_some()),detail:any(|m|m.detail_edge.is_some()),rtt:rtt::has_render_targets(project),
+            land:project.game.terrain().landscape.is_some(),sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project)}
+    }
+}
+/// How a surface group is specialized for them.
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) struct Shape{signals:opaque::Demand,detail:bool,rtt:bool}
+
+/// After the kinds, one more number stands for a whole surface group.
+const GROUP:u32=Kind::ALL.len() as u32;
+/// Everything a wider surface group is compiled from.
 pub(super) struct Group{
-    signals:opaque::Demand,
+    shape:Shape,
     /// The module in use when this group began. Another one means that the
     /// surface pipelines were rebuilt meanwhile, and this group is out of date.
     from:w::ShaderModule,
-    models:bool,graph:Option<world::graphics::Graph>,forward:ForwardFeatures,detail:bool,rtt:bool,
+    models:bool,graph:Option<world::graphics::Graph>,forward:ForwardFeatures,
     kinds:Kinds,resolve:bool,
     masters:Option<custom_pipelines::PreparedReconcile>,
 }
 type Compiled=(SurfacePrograms,Option<custom_pipelines::CompileBatchOutput>);
 impl Group{
     fn compile(&self,d:&Device)->Compiled{
-        (SurfacePrograms::new(d,self.models,self.graph.as_ref(),self.signals,self.forward,self.detail,self.rtt,self.kinds,self.resolve),
+        (SurfacePrograms::new(d,self.models,self.graph.as_ref(),self.shape.signals,self.forward,self.shape.detail,self.shape.rtt,self.kinds,self.resolve),
             self.masters.as_ref().map(|m|m.compile(d)))
     }
 }
@@ -156,7 +187,7 @@ impl Targets{
 impl Renderer{
     /// Whether a picture may show materials coarser than they are for a
     /// moment. Films, captures and previews wait for the pipelines instead.
-    pub(super) fn live(&self)->bool{self.film.is_none()&&!self.whole&&self.output.is_some()}
+    pub(super) fn live(&self)->bool{self.film.is_none()&&!self.exact}
     /// Take what this renderer would wait for when it is dropped, and call it off.
     #[cfg(not(target_arch="wasm32"))]
     pub fn leave(&mut self)->Leftover{
@@ -165,30 +196,47 @@ impl Renderer{
         if let Some(behind)=&behind{behind.stop();}
         Leftover{_later:later,_behind:behind,_device:self.device.clone()}
     }
-    /// The signals that this world needs and the surface group lacks.
-    pub(super) fn outgrown(&self)->Option<opaque::Demand>{
+    /// What the surface group knows.
+    fn known(&self)->Needs{
         let p=&self.program;
-        let held=!self.compact&&self.steady.materials.tiles.active();
-        let next=p.signals.with_indirect(false).with_feedback(p.signals.feedback||held).with_indirect(!self.compact);
-        (next.feedback&&!p.signals.feedback).then_some(next)
+        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,land:p.signals.land,sim:p.signals.presentation_sim}
+    }
+    /// What this world has and the surface group lacks.
+    fn lacking(&self)->Needs{
+        let r=&self.steady;
+        Needs{tiles:!self.compact&&r.materials.tiles.active(),detail:!self.compact&&r.materials.has_detail(),rtt:r.rtt.has_targets(),land:r.world.land.is_some(),
+            sim:r.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim())}.without(self.known())
+    }
+    /// The surface group for this world and the next level, if this one is not
+    /// enough. None when the attachments have no room for what is missing.
+    pub(super) fn outgrown(&self)->Option<Shape>{
+        let more=self.lacking().or(self.ahead.without(self.known()));
+        if !more.any(){return None}
+        let p=&self.program;
+        let mut signals=p.signals.with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact);
+        signals.land|=more.land;
+        signals.presentation_sim|=more.sim;
+        let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt};
+        (next!=Shape{signals:p.signals,detail:p.detail,rtt:p.rtt}).then_some(next)
     }
     fn wider(&self)->Option<Group>{
-        let signals=self.outgrown()?;
+        let shape=self.outgrown()?;
         let p=&self.program;
         let graph=p.graph.spec.clone();
-        let env=custom_pipelines::ForwardEnvKey::new(signals,p.forward,p.detail,p.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref()));
-        Some(Group{signals,from:p.lighting.clone(),models:p.visuals.is_some(),forward:p.forward,detail:p.detail,rtt:p.rtt,
-            kinds:p.held(),resolve:p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready(),
+        let env=custom_pipelines::ForwardEnvKey::new(shape.signals,p.forward,shape.detail,shape.rtt,p.surface.ray_queries,graphics::graph_materials_digest(graph.as_ref()));
+        Some(Group{shape,from:p.lighting.clone(),models:p.visuals.is_some(),forward:p.forward,
+            kinds:p.held().union(self.first.shared(self.missing())),resolve:p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready(),
             masters:p.custom.ahead(graph.as_ref(),env),graph})
     }
     /// Whether nothing else has changed or added surface pipelines since.
     fn fits(&self,group:&Group)->bool{
         let p=&self.program;
-        group.from==p.lighting&&self.outgrown()==Some(group.signals)&&p.held().without(group.kinds).is_empty()
+        group.from==p.lighting&&self.outgrown()==Some(group.shape)&&p.held().without(group.kinds).is_empty()
             &&(group.resolve||!p.surface.custom_resolve_ready())
     }
     /// Draw with the wider group from the next frame on.
-    fn widen(&mut self,signals:opaque::Demand,(surface,masters):Compiled){
+    fn widen(&mut self,Shape{signals,rtt,..}:Shape,(surface,masters):Compiled){
+        if rtt{self.steady.rtt.allocate(&self.device,&self.program,self.compact);}
         let p=&mut self.program;
         p.signals=signals;
         p.surface=surface;
@@ -208,14 +256,20 @@ impl Renderer{
         if let Some(film)=&mut self.film{film.rebind(&self.device,&self.targets);}
         self.invalidate_live_inspector();
     }
-    /// Compile what the world needs now, and wait for it.
-    pub(super) fn widen_now(&mut self)->JsResult<()>{
+    /// Before a frame: compile what its picture cannot do without, and wait.
+    pub(super) fn admit_needs(&mut self)->JsResult<()>{
+        let lacking=self.lacking();
+        if if self.live(){lacking.firm()}else{lacking}.any(){self.widen_now()?;}
+        self.steady.materials.show_detail(&self.queue,self.program.detail);
+        Ok(())
+    }
+    fn widen_now(&mut self)->JsResult<()>{
         let Some(group)=self.wider() else{return Ok(())};
         #[cfg(not(target_arch="wasm32"))]
         let made=self.compile_now(&self.device,||group.compile(&self.device))?;
         #[cfg(target_arch="wasm32")]
         let made=group.compile(&self.device);
-        self.widen(group.signals,made);
+        self.widen(group.shape,made);
         Ok(())
     }
     /// The same behind the game. True while there is a group to wait for.
@@ -229,17 +283,23 @@ impl Renderer{
             let (group,made)=self.behind.take().unwrap().take();
             if self.fits(&group){
                 match made{
-                    Some(made)=>self.widen(group.signals,made),
+                    Some(made)=>self.widen(group.shape,made),
                     // Once more, for the error and the next backend.
                     None=>self.widen_now()?,
                 }
             }
         }
+        if self.kinds_first(){return Ok(false)}
         let Some(group)=self.wider() else{return Ok(false)};
         if let Some(later)=&self.later{later.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
         self.behind=Behind::start(&self.device,group);
         if self.behind.is_none(){self.widen_now()?}
         Ok(self.behind.is_some())
+    }
+    /// Whether the next level waits for kinds alone. They come before the
+    /// group then, as it takes longer.
+    fn kinds_first(&self)->bool{
+        !self.ahead.without(self.known()).firm().any()&&self.compiling(u32::from(self.first.bits()))
     }
     /// Kinds this game may need and has not compiled.
     fn missing(&self)->Kinds{
@@ -265,8 +325,7 @@ impl Renderer{
     /// What a level opens with and this game has yet to compile. The game asks
     /// once a level is on its way, so these go before the others.
     pub fn level_pipelines(&mut self,game:&Game,id:&str,manifest_text:&str)->u32{
-        let missing=self.missing();
-        if missing.is_empty()||!self.live(){return 0}
+        if !self.live(){return 0}
         // A level that does not fit fails where it is prepared.
         let Ok(manifest)=world::parse_json::<Manifest>(manifest_text) else{return 0};
         let own;
@@ -274,17 +333,29 @@ impl Renderer{
             let Ok(project)=game.run.level_presentation(id) else{return 0};
             own=project;&own
         };
-        let mut kinds=crate::surfaces::opening(&manifest,project);
+        self.expect(&manifest,project)
+    }
+    pub(super) fn expect(&mut self,manifest:&Manifest,project:&world::Project)->u32{
+        let mut kinds=crate::surfaces::opening(manifest,project);
         kinds.add(Kind::Clouds,cloudy(project,false));
-        self.first=kinds.shared(missing);
+        self.first=kinds.shared(self.missing());
+        self.ahead=Needs::of(manifest,project,self.compact);
         #[cfg(not(target_arch="wasm32"))]
         if let Some(later)=&self.later{later.first.store(self.first.bits(),std::sync::atomic::Ordering::Relaxed);}
-        u32::from(self.first.bits())
+        let group=if self.ahead.without(self.known()).firm().any(){1<<GROUP}else{0};
+        u32::from(self.first.bits())|group
+    }
+    /// The level is here, or will not come.
+    pub(super) fn arrived(&mut self){
+        self.first=Kinds::default();
+        self.ahead=Needs::default();
     }
     /// Whether some of them are still on their way. A level that begins now
     /// would wait for them in its first frame, without a picture.
-    pub fn compiling(&self,kinds:u32)->bool{
-        if !self.live()||self.missing().shared(Kinds::from_bits(kinds as u8)).is_empty(){return false}
+    pub fn compiling(&self,what:u32)->bool{
+        if !self.live(){return false}
+        if what>>GROUP&1!=0&&self.ahead.without(self.known()).firm().any(){return true}
+        if self.missing().shared(Kinds::from_bits(what as u8)).is_empty(){return false}
         // One that failed is left to the frame that needs it.
         #[cfg(not(target_arch="wasm32"))]
         return self.behind.is_some()||self.later.as_ref().is_none_or(|l|!l.done());
@@ -364,17 +435,14 @@ impl Renderer{
 }
 
 /// `compileLater` in `web/pipelines.mjs` drives these, as wgpu has no
-/// asynchronous pipeline call. After the kinds, one more number stands for a
-/// whole surface group.
-#[cfg(target_arch="wasm32")]
-const GROUP:u32=Kind::ALL.len() as u32;
+/// asynchronous pipeline call.
 #[cfg(target_arch="wasm32")]
 #[wasm_bindgen]
 impl Renderer{
     /// What to compile behind the game next, or nothing.
     #[wasm_bindgen(js_name=laterPipeline)]
     pub fn later_pipeline(&mut self)->Option<u32>{
-        if self.outgrown().is_some(){return Some(GROUP)}
+        if !self.kinds_first()&&self.outgrown().is_some(){return Some(GROUP)}
         let next=next(self.missing(),self.first).map(|kind|kind as u32);
         if next.is_some(){self.later=Some(self.program.lighting.clone());}
         next
@@ -401,7 +469,7 @@ impl Renderer{
             let Some(group)=self.behind.take().or_else(||self.wider()) else{return};
             if self.fits(&group){
                 let made=group.compile(&self.device);
-                self.widen(group.signals,made);
+                self.widen(group.shape,made);
             }
             return
         }

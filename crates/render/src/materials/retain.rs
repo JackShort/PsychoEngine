@@ -121,7 +121,7 @@ impl Materials {
               }
             }
         }
-        q.write_buffer(&self.settings, 0, bytemuck::cast_slice(&self.parameters));
+        self.publish(q);
         // All writes go to staged textures. Cancellation cannot mutate src.
         q.submit(Some(encoder.finish()));
         self.inherited = plan;

@@ -1006,11 +1006,12 @@ pub struct Renderer{
    /// When the device was ready and when its pipelines were, by `timestamp`.
    #[cfg(not(target_arch="wasm32"))]opened:[f64;2],
    switching:bool,possible:Kinds,
-   /// Opened with `wholeTextures`, for pictures that wait for everything.
-   whole:bool,
    #[cfg(not(target_arch="wasm32"))]later:Option<later::Later>,
-   /// The kinds that the next level opens with.
-   first:Kinds,
+   /// The kinds that the next level opens with, and what it needs beside them.
+   first:Kinds,ahead:later::Needs,
+   /// Each picture must be final, as nobody sees the next one. Set without a
+   /// window and with `wholeTextures`.
+   exact:bool,
    /// The wider surface group being compiled now.
    #[cfg(not(target_arch="wasm32"))]behind:Option<later::Behind>,
    #[cfg(target_arch="wasm32")]behind:Option<later::Group>,
@@ -1436,13 +1437,19 @@ struct Plan{context:Context,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:
 #[derive(Clone,Copy)]
 struct Basis<'a>{project:&'a world::Project,
    /// Whether the game changes levels.
-   switching:bool}
+   switching:bool,
+   /// Whether a camera draws into a texture in any of them, and whether any
+   /// ground is a landscape. The surface pipelines know it from the start.
+   rtt:bool,land:bool}
 impl<'a> Basis<'a>{
-   fn new(game:&'a Game)->Self{Self{project:&game.project,switching:game.run.active_level().is_some()}}
+   fn new(game:&'a Game)->Self{
+      let any=|f:fn(&world::Project)->bool|f(&game.project)||f(game.run.whole_project());
+      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),land:any(opaque::Demand::holds_land)}
+   }
 }
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Option<Canvas>,Basis{project,switching}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,land}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1482,13 +1489,12 @@ impl Plan{
       if let Some(g)=graph{g.check().map_err(err)?}
       let forward=ForwardFeatures::new(project,switching);
       let detail=!compact&&manifest.materials.iter().any(|m|m.detail_edge.is_some());
-      let rtt=rtt::has_render_targets(project);
       let has_pres_sim=crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project);
       let has_native_deform=crate::plugin::global_render_registry().active_plugins(project).iter().any(|p|p.stages().contains(&crate::plugin::RenderStage::VertexDeform));
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
-         .with_indirect(!compact).with_land(opaque::Demand::holds_land(project));
+         .with_indirect(!compact).with_land(land);
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
@@ -1539,6 +1545,7 @@ impl Plan{
       let gpu_ctx=crate::plugin::GpuCtx{device:&device,queue:&queue,hdr_format:HDR,depth_format:DEPTH,extent:[targets.color.width,targets.color.height],frame_bind_group_layout:&program.plugin_frame_layout};
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
+      let exact=whole||output.is_none();
       Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
@@ -1550,7 +1557,7 @@ impl Plan{
          anti_aliasing:Default::default(),
          #[cfg(not(target_arch="wasm32"))]capture:None,
          #[cfg(not(target_arch="wasm32"))]opened:[0.;2],
-         switching,whole,possible:possible(&game.project,switching),later:None,first:Kinds::default(),behind:None})
+         switching,possible:possible(&game.project,switching),later:None,first:Kinds::default(),ahead:Default::default(),exact,behind:None})
    }
 }
 impl Renderer{
@@ -1614,38 +1621,6 @@ impl Renderer{
       self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
       self.invalidate_live_inspector();
    }
-   /// A level or scene replacement that first introduces live presentation cloth
-   /// or hair-strand grooms links `deformation.wgsl` into forward shaders with
-   /// zero extra bindings or MRT target reallocation.
-   pub(crate) fn admit_presentation_sim(&mut self)->bool{
-      let p=&mut self.program;
-      if p.signals.presentation_sim||!self.steady.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()){return false}
-      p.signals.presentation_sim=true;
-      let want_resolve=p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt,p.held(),want_resolve);
-      let env=p.env_key();
-      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
-      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
-      self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
-      self.rebind_subs();
-      self.invalidate_live_inspector();
-      true
-   }
-   /// The same for the first level whose ground is a landscape.
-   fn admit_land(&mut self)->bool{
-      let p=&mut self.program;
-      if p.signals.land||self.steady.world.land.is_none(){return false}
-      p.signals.land=true;
-      let want_resolve=p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,p.rtt,p.held(),want_resolve);
-      let env=p.env_key();
-      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
-      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
-      self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
-      self.rebind_subs();
-      self.invalidate_live_inspector();
-      true
-   }
    /// Shade the landscape and its plants over their finished depth.
    fn draw_land(&self,pass:&mut w::RenderPass<'_>,i:usize){
       let Some((land,programs,bind))=self.land() else{return};
@@ -1658,22 +1633,6 @@ impl Renderer{
    }
    fn land(&self)->Option<(&crate::land::Land,&crate::land::Programs,&crate::land::Bindings)>{
       Some((self.steady.world.land.as_ref()?,self.program.land.as_ref()?,self.bind.land.as_ref()?))
-   }
-   /// A level or scene replacement that first introduces `RenderTarget` cameras
-   /// enables RTT shader linking and binds `@binding(52)`/`@binding(53)` on
-   /// forward pipelines without affecting non-RTT scenes.
-   pub(crate) fn admit_rtt(&mut self)->bool{
-      let p=&mut self.program;
-      if p.rtt||!self.steady.rtt.has_targets(){return false}
-      let want_resolve=p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready();
-      p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,p.detail,true,p.held(),want_resolve);
-      let env=p.env_key();
-      p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
-      self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
-      self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
-      self.rebind_subs();
-      self.invalidate_live_inspector();
-      true
    }
    fn virtual_report(&self)->Value{
       let mut report=self.steady.materials.tiles.report();
@@ -1710,14 +1669,6 @@ impl Renderer{
    }
    fn material_ready(&mut self,rebind:bool){
       if rebind {
-         if !self.program.detail {
-            // A new level or live model replacement introduced detail.
-            let p=&mut self.program;
-            let want_resolve=p.custom.deferred_opaque_masters()>0||p.surface.custom_resolve_ready();
-            p.surface=SurfacePrograms::new(&self.device,p.visuals.is_some(),p.graph.spec.as_ref(),p.signals,p.forward,true,p.rtt,p.held(),want_resolve);
-            let env=p.env_key();
-            p.custom.reconcile_env(&self.device,p.graph.spec.as_ref(),env);
-         }
          self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
          self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
       }
@@ -2053,8 +2004,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let rtt_views:Vec<View>=due_rtt.iter().map(|p|p.view).collect();
       let view=View{eye,clip,px,compact:self.compact};
       let (sights,seen)=self.sights(view,&lenses,&rtt_views);
-      self.admit_presentation_sim();
-       self.admit_land();
+      self.admit_needs()?;
       let run=camera.film_run.filter(|_|offline);
       let motion=match run{Some(run)=>Some(self.film_motion(game,run)?),None=>None};
       let advance=motion.as_ref().is_some_and(|m|m.advance);
