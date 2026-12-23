@@ -15,13 +15,15 @@ Windows 11, Core i9-13950HX, RTX 4090 Laptop GPU, Rust 1.99.1 with MSVC 14.44, o
 | Every script in `tests/manifest.json` | Passed, except those [listed below](#not-run-on-windows). |
 | `tests/e2e/desktop_player.py --browser` | Passed: export, parity with the headless runner and Chrome, window, scripted keyboard, mouse and controller, saves, icons, sound. |
 | `tests/e2e/live-play-edit.test.mjs` | Passed. It had failed while a debug view still compiled its shaders inside one frame. They now compile off the frame. |
+| Killed export | An export was killed while it cooked, with a second one cooking beside it. The next export removed the folder that the killed one had left in the temp folder and kept the other. |
 | Window modes | Windowed, borderless and exclusive fullscreen, 540p, 720p and native output, TSR, FXAA and no anti-aliasing, and a changed key all took effect, and all came back on the next start. |
+| Clipboard | Its unit tests pass. The player calls Windows itself and starts no helper program, so there is none to stop. |
 | Sound | A streamed FLAC track and a streamed ADPCM bed played together on the sound device. The dumped mix holds both tones. |
 | `pe fork` | The whole cycle works: an edited renderer was built, compared, pinned, run and rolled back. A fork had left out the engine's icon, so `build` had failed on every system. |
 | Plugin SDK | `scripts/plugin-sdk.py` packaged a kit from this build, and its own `--verify` accepted it. |
 | Plugins | All 14 built and passed their tests in a scratch copy, with 14 examples and 4 compositions, in 9 minutes. `scripts/verify-plugins.sh` itself stops on every system, because published plugins have changed without a new version. |
 | Backend chosen | Vulkan, with BC7, half precision and hardware ray queries in use. |
-| `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. |
+| `tests/e2e/desktop_backends.py` | Passed: an export plays on Direct3D 12 and on Vulkan with nothing added by hand, each gives way to the other when it fails, and the player stops with every reason when none is left. Each launch is scripted. |
 | Direct3D 12 with the `dxcompiler.dll` of the export | Rendered correctly, with half precision and ray queries. |
 | Direct3D 12 without it | A 3D game goes to Vulkan at once and says why. |
 | Frame rate in a small scene | 60 frames per second on a 60 Hz display, with about 4.5 ms of GPU time. |

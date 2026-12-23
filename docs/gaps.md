@@ -284,11 +284,8 @@ What a solution needs, read from the code and not tried:
 3. A device lost while shaders compile, and a switch that changes the graphics card or quality tier.
 4. A missing `dxcompiler.dll`.
 5. A double-click start with no backend left: how long until it stops, and whether the message box appears.
-6. A scripted launch that falls back, and `live-play-edit.test.mjs`.
-7. The level's contents created on a second thread while shaders compile, and a failure there.
-8. The window title during a compile longer than 60 s.
-9. The clean-up of cook folders: `running()` in `crates/engine/src/cook_folder.rs` has never been compiled for Windows. Run `cargo test -p engine --lib cook_folder`, then kill an export while it cooks and export again.
-10. The clipboard helper in `crates/desktop/src/clipboard.rs` stops only itself there, not the programs it started. The child should be gone once the time limit has passed.
+6. The level's contents created on a second thread while shaders compile, and a failure there.
+7. The window title during a compile longer than 60 s.
 
 **Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
 
