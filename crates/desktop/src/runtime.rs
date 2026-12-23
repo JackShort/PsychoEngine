@@ -1673,12 +1673,33 @@ fn poll_now<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// How to leave the running build for one it was swapped with before.
 struct SwapCheckpoint {
     bundle: Bundle,
+    /// How the swap was asked to treat poses. Rolling back preserves them.
+    pose_mode: String,
     param_rollback: Option<Map<String, Value>>,
     clear_preview: Vec<String>,
     preview_params: bool,
     keep_collider: bool,
+}
+impl SwapCheckpoint {
+    fn options(&self, pose_mode: &str) -> LiveSwapOptions {
+        LiveSwapOptions {
+            pose_mode: pose_mode.into(),
+            keep_collider: self.keep_collider,
+            expected_tick: None,
+            params: self.param_rollback.clone(),
+            preview_params: self.preview_params,
+            clear_preview: self.clear_preview.clone(),
+        }
+    }
+}
+fn remember(list: &mut Vec<SwapCheckpoint>, swap: SwapCheckpoint) {
+    if list.len() >= 16 {
+        list.remove(0);
+    }
+    list.push(swap);
 }
 struct Item {
     /// A page id, or `-1 - slot` for a material layer.
@@ -1772,6 +1793,8 @@ pub struct Runtime {
     pub occlusion: Option<crate::audio::occlusion::Occlusion>,
     /// Rollback stack for desktop live swaps.
     swap_history: Vec<SwapCheckpoint>,
+    /// Swaps that were rolled back, newest last. A new swap clears it.
+    undone_swaps: Vec<SwapCheckpoint>,
 }
 
 pub struct World {
@@ -1916,6 +1939,7 @@ impl Runtime {
             times: FrameTimes::default(),
             occlusion: None,
             swap_history: vec![],
+            undone_swaps: vec![],
             bundle,
         };
         if !this.source["game"]["play"]["levels"].is_null() {
@@ -3654,14 +3678,13 @@ impl Runtime {
         &mut self,
         target: Bundle,
         options: LiveSwapOptions,
-        record_history: bool,
-    ) -> Res<Value> {
+    ) -> Res<(Value, Option<SwapCheckpoint>)> {
         let plan = DesktopSwapPlan::between(&self.bundle, &target, &options);
         if !plan.compatible {
             return Err(format!("Incompatible live swap: {}", plan.to_json()));
         }
         if plan.steps.is_empty() {
-            return Ok(json!({
+            return Ok((json!({
                 "fromBuild": plan.from_build,
                 "build": plan.to_build,
                 "tick": self.game.tick(),
@@ -3671,8 +3694,7 @@ impl Runtime {
                     "changed": plan.virtual_pages_changed,
                     "pages": plan.virtual_page_count,
                 },
-                "canRollback": !self.swap_history.is_empty(),
-            }));
+            }), None));
         }
         let prev_bundle = self.bundle.clone();
         let prev_interface = self.interface.clone();
@@ -3745,18 +3767,14 @@ impl Runtime {
 
         self.bundle = target;
         let (param_rollback, clear_preview) = param_undo(&applied);
-        if record_history {
-            if self.swap_history.len() >= 16 {
-                self.swap_history.remove(0);
-            }
-            self.swap_history.push(SwapCheckpoint {
-                bundle: prev_bundle,
-                param_rollback,
-                clear_preview,
-                preview_params: options.preview_params,
-                keep_collider: options.keep_collider,
-            });
-        }
+        let back = SwapCheckpoint {
+            bundle: prev_bundle,
+            pose_mode: options.pose_mode,
+            param_rollback,
+            clear_preview,
+            preview_params: options.preview_params,
+            keep_collider: options.keep_collider,
+        };
         let applied_json: Vec<Value> = applied
             .into_iter()
             .enumerate()
@@ -3768,7 +3786,7 @@ impl Runtime {
                 })
             })
             .collect();
-        Ok(json!({
+        Ok((json!({
             "fromBuild": from_build,
             "build": to_build,
             "tick": self.game.tick(),
@@ -3779,33 +3797,59 @@ impl Runtime {
                 "pages": plan.virtual_page_count,
                 "transfer": self.virtual_pages.report(),
             },
-            "canRollback": !self.swap_history.is_empty(),
-        }))
+        }), Some(back)))
+    }
+
+    fn swap_receipt(&self, mut out: Value) -> Value {
+        out["canRollback"] = json!(!self.swap_history.is_empty());
+        out["canRedo"] = json!(!self.undone_swaps.is_empty());
+        out
     }
 
     pub fn live_swap(&mut self, target: Bundle, options: LiveSwapOptions) -> Res<Value> {
-        self.execute_live_swap(target, options, true)
+        let (out, back) = self.execute_live_swap(target, options)?;
+        if let Some(back) = back {
+            self.undone_swaps.clear();
+            remember(&mut self.swap_history, back);
+        }
+        Ok(self.swap_receipt(out))
     }
 
     pub fn rollback_live_swap(&mut self) -> Res<Value> {
         let Some(checkpoint) = self.swap_history.pop() else {
             return Err("No previous live swap to roll back".into());
         };
-        let options = LiveSwapOptions {
-            pose_mode: "preserve".into(),
-            keep_collider: checkpoint.keep_collider,
-            expected_tick: None,
-            params: checkpoint.param_rollback.clone(),
-            preview_params: checkpoint.preview_params,
-            clear_preview: checkpoint.clear_preview.clone(),
-        };
-        match self.execute_live_swap(checkpoint.bundle.clone(), options, false) {
-            Ok(mut out) => {
+        match self.execute_live_swap(checkpoint.bundle.clone(), checkpoint.options("preserve")) {
+            Ok((mut out, back)) => {
+                if let Some(back) = back {
+                    let pose_mode = checkpoint.pose_mode;
+                    remember(&mut self.undone_swaps, SwapCheckpoint { pose_mode, ..back });
+                }
                 out["rolledBack"] = json!(true);
-                Ok(out)
+                Ok(self.swap_receipt(out))
             }
             Err(err) => {
                 self.swap_history.push(checkpoint);
+                Err(err)
+            }
+        }
+    }
+
+    /// Apply the swap again that was rolled back last.
+    pub fn redo_live_swap(&mut self) -> Res<Value> {
+        let Some(checkpoint) = self.undone_swaps.pop() else {
+            return Err("No rolled back live swap to apply again".into());
+        };
+        match self.execute_live_swap(checkpoint.bundle.clone(), checkpoint.options(&checkpoint.pose_mode)) {
+            Ok((mut out, back)) => {
+                if let Some(back) = back {
+                    remember(&mut self.swap_history, back);
+                }
+                out["redone"] = json!(true);
+                Ok(self.swap_receipt(out))
+            }
+            Err(err) => {
+                self.undone_swaps.push(checkpoint);
                 Err(err)
             }
         }

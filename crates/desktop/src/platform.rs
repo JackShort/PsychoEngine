@@ -1305,6 +1305,13 @@ impl Platform {
         Ok(receipt)
     }
 
+    /// Apply the desktop live swap again that was rolled back last.
+    pub fn redo_live_swap(&mut self) -> Res<Value> {
+        let receipt = self.runtime.redo_live_swap()?;
+        self.sync_after_swap(&receipt);
+        Ok(receipt)
+    }
+
     fn sync_after_swap(&mut self, receipt: &Value) {
         self.build = self.runtime.bundle.build().to_string();
         self.game = self.runtime.source["game"].clone();

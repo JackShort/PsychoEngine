@@ -382,6 +382,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"import": "file.json"}` | Hand the shell a recording file, as a drop would. |
 | `{"swap": "path/to/build", "poseMode": "preserve", "params": {...}, "preview": false}` | Live-swap materials, models, scene, bytecode, interface and/or runtime parameters from another sealed build folder (`content/` or `app-<build>/`), resetting virtual-texture caches and rolling back automatically on error. With `"preview": true`, `"clearPreview": ["name"]` drops the preview of the listed parameters. |
 | `{"rollback": true}` | Roll back the most recent desktop live swap to its previous sealed build and parameter values. |
+| `{"redo": true}` | Apply the swap again that was rolled back last, with its parameter values. A new `swap` forgets the ones rolled back before it. |
 | `{"inspect": "state.json"}` | Write the shell's state: phase, tick, digest, HUD, interface nodes, input, audio, persistence, timings. |
 | `{"record": "played.json"}` | Write `{tick, digest, recording}`. |
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |

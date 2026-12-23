@@ -201,15 +201,11 @@ What a solution needs, read from the code and not tried:
 ## Sound
 
 - **Safari.** It isn't known whether sound starts when a menu turns it on. If not, open the output on the first click. *Small.*
-- **Redo of a live edit.** *Owner: Claude, in progress.* The desktop player can undo one but has no command to apply it again. *Small, low priority.*
 - **Films and `audio.render`** differ in single samples once a sound moves, because a film starts 432 samples in and its smoothing grid sits elsewhere. *Small, optional.*
 - **One-shots after a seek or load.** *Owner: Claude (Mac), in progress.* Seek back to just before a sound, and it stays silent: both players count it as a repeat (`duplicates` in the audio report). To see it, play a clap at tick 130 and `seek` to 126. `seen` in `web/audio.mjs` and `crates/desktop/src/audio/mixer.rs` survives the restore. The opposite happens too: after a load, a clap from about 11 ticks before the save sounds again. That cause isn't traced. *Small, worth doing.*
 - **3D sound in a streamed world with 256 m cells.** *Owner: Claude (Mac), in progress.* `audio.render` with a `run` stops with "Invalid terrain sampling dimensions" after about 420 ticks of fast travel. Cells of 128 m work. The occlusion rays call `check` in `crates/world/src/physics/surface.rs`, which allows a terrain center up to 512 m from the origin. That is probably the limit it meets, but it isn't confirmed. *Small to medium.*
 - **Sound in the two preview workers.** *Owner: Claude (Mac), in progress.* The browser one doesn't measure occlusion (`tools/preview.mjs`), the native one does. The native one fades its room send in over the first 0.1 s, so a clap at tick 2 has about half the tail. *Small.*
 - **Frame shifts of a streamed world.** Sounds that already play keep their old coordinates, by reading `crates/world/src/audio/continuous.rs`. Zones tied to an entity move along. Fixed zones don't, which the guide says. *Small to medium, not yet heard in a game.*
-
-## Input and interface
-
 
 ## Startup and long frames
 

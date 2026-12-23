@@ -444,6 +444,35 @@ def streamed(p):
     return dict(build=build, hz=rising, peak=peak, stream=audio["streams"][0])
 
 
+def edited(p):
+    """A live swap to a build without a parameter, taken back, applied again and taken back once more."""
+    rev = p.call("session.attach")["revision"]
+    source = "return {step(f){ const glow=f.params?.glow??null; return {state:{},ui:{glow}} }}"
+    glow = {"glow": {"type": "number", "default": 1, "min": 0, "max": 10}}
+    play = {"state": {}, "sdk": {"version": 1}, "controls": {"move": False, "actions": []}}
+    ops = [dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=source)]
+    plain = p.mcp("scene.patch", base=rev, ops=ops, requestKey="edited-plain")["revision"]
+    job = p.call("build.create", revision=plain, requestKey="edited-plain-build")
+    without = p.wait_job(job["id"])["build"]
+    target = p.call("export.native", build=without, path="dist/desktop-edited-plain", requestKey="native-edited-plain")["path"]
+    ops = [dict(op="game.set", field="play.params", value=glow)]
+    rev = p.mcp("scene.patch", base=plain, ops=ops, requestKey="edited")["revision"]
+    steps, names = [{"swap": "SELF", "params": {"glow": 2.5}}], ["set", "gone", "back", "again", "last"]
+    for name, step in zip(names, [None, {"swap": target}, {"rollback": True}, {"redo": True}, {"rollback": True}]):
+        steps += [step] if step else []
+        steps += [{"wait": {"ms": 300, "frames": 5}}, {"inspect": name+".json"}]
+    steps[0]["swap"] = str(p.root/"dist/desktop-edited")
+    with_glow, work, _ = play_native(p, rev, "edited", steps)
+    seen = [json.loads((work/(name+".json")).read_text()) for name in names]
+    assert not seen[-1]["errors"], seen[-1]["errors"]
+    assert [s["build"] for s in seen] == [with_glow, without, with_glow, without, with_glow], [s["build"] for s in seen]
+    values = [s["hud"]["play"]["glow"] for s in seen]
+    assert values == [2.5, None, 2.5, None, 2.5], values
+    flags = [(s["liveSwap"].get("rolledBack"), s["liveSwap"].get("redone"), s["liveSwap"]["canRollback"], s["liveSwap"]["canRedo"]) for s in seen]
+    assert flags[1:] == [(None, None, True, False), (True, None, True, True), (None, True, True, False), (True, None, True, True)], flags
+    return dict(builds=[with_glow, without], glow=values)
+
+
 def occluded(p):
     """Positional clips go through the spatial stream, and a probe beside the game measures them."""
     rev = p.call("session.attach")["revision"]
@@ -526,6 +555,7 @@ if __name__ == "__main__":
             report["spatial"] = spatial(p, rev)
             report["streamed"] = streamed(p)
             report["occluded"] = occluded(p)
+            report["edited"] = edited(p)
         if "DESKTOP_PROOF" in os.environ:
             Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n")
         print(json.dumps(report))

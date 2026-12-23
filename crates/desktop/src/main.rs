@@ -536,6 +536,9 @@ impl Host {
             if step["rollback"] == true {
                 live.shell.rollback_live_swap()?;
             }
+            if step["redo"] == true {
+                live.shell.redo_live_swap()?;
+            }
             if let Some(path) = file(&step["import"]) {
                 live.shell.import(&path);
             }
