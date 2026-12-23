@@ -950,6 +950,66 @@ mod headless_tests {
     }
 
     #[test]
+    fn streamed_ground_is_lit_by_lamps_once_their_pipelines_are_there() {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "water": "dry"})).unwrap());
+        project.game.play = Some(serde_json::from_value(json!({"levels": {
+            "version": 1, "initial": "start", "shared": ["camera", "pillar", "lamp"], "scenes": {"start": {}}, "references": ["pillar"],
+            "cells": {"size": 32, "origins": {"start": [0, 0, 0]}, "focus": "pillar", "terrain": {"segments": 8},
+                "stream": {"extent": {"min": [-2, 0, -2], "max": [2, 0, 2]}, "assign": true}}
+        }})).unwrap());
+        project.scene.entities.push(serde_json::from_value(json!({"id": "lamp", "name": "Lamp", "components": {
+            "Transform": {"translation": [3, 3, 0]}, "Light": {"color": "#ffffff", "lumens": 200000, "radius": 20}
+        }})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        let look = |renderer: &mut Renderer| {
+            renderer.request_capture();
+            assert!(renderer.draw(&game, r#"{"eye":[0,6,9],"target":[0,0,0],"fov":60}"#).expect("draw"));
+            let rgba = renderer.take_capture().expect("take_capture").expect("image").rgba;
+            rgba.iter().map(|&v| f64::from(v)).sum::<f64>() / rgba.len() as f64
+        };
+        for x in -2..=2 {
+            for z in -2..=2 {
+                let pack = json!({"cell": [x, 0, z], "name": format!("c{x}_0_{z}"), "size": 32, "segments": 8, "heights": vec![0; 81], "entities": 0});
+                renderer.cell_data(&pack.to_string()).expect("cell_data");
+            }
+        }
+        assert!(renderer.program.lit_ground.is_some(), "a world that opens with lamps has them from the first frame");
+        // A lamp that comes later: a picture that nobody follows up waits.
+        renderer.program.lit_ground = None;
+        look(&mut renderer);
+        let lit = look(&mut renderer);
+        // A game in a window goes on, with unlit ground at first.
+        renderer.exact = false;
+        renderer.program.lit_ground = None;
+        renderer.later = None;
+        let dark = look(&mut renderer);
+        assert!(lit > dark + 5., "{lit} is lit and {dark} is not");
+        let start = std::time::Instant::now();
+        let until = |renderer: &mut Renderer, done: fn(&Renderer) -> bool| {
+            while !done(renderer) {
+                assert!(start.elapsed().as_secs() < 240, "the pipelines never came");
+                look(renderer);
+            }
+            look(renderer)
+        };
+        let again = until(&mut renderer, |r| r.ground_lamps(0).is_some());
+        assert!(again > (dark + lit) / 2., "{again} between {dark} and {lit}");
+        // The first tiles bring another attachment, which the ground follows.
+        let layers = [art::material::Layer { slot: 0, id: "stone".into(), virtual_edge: Some(4096), ..Default::default() }];
+        renderer.steady.materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
+        renderer.rebind_kinds();
+        until(&mut renderer, |r| r.outgrown().is_none());
+        let again = until(&mut renderer, |r| r.ground_lamps(0).is_some());
+        assert!(again > (dark + lit) / 2., "{again} between {dark} and {lit}");
+        assert_eq!(renderer.occluded_frame_count(), 0);
+    }
+
+    #[test]
     fn what_the_next_level_needs_compiles_while_this_one_runs() {
         let (game, manifest, base) = test_scene();
         let level = Level { base: base.clone(), coarse: None };

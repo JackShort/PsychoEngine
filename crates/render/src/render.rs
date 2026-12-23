@@ -27,7 +27,7 @@ use super::quality;
 use crate::surfaces::{Kind,Kinds};
 #[path = "surfaces_later.rs"]
 mod later;
-use later::{cloudy,possible};
+use later::{cloudy,lit_ground,possible};
 #[path="level_render.rs"]
 mod level_render;
 #[path="replacement.rs"]
@@ -110,7 +110,7 @@ fn kind_pipeline(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFo
         Kind::ViewmodelBlend=>return viewmodel_blend(d,module,formats,features),
         // Full-screen Visibility Buffer material + depth resolve pass.
         Kind::Resolve=>("fullscreen","vis_resolve"),
-        Kind::Clouds=>unreachable!("clouds have a shader module of their own"),
+        Kind::Clouds|Kind::LitGround=>unreachable!("these have shader modules of their own"),
     };
     forward_surface(d,module,vs,fs,formats,features)
 }
@@ -164,7 +164,7 @@ impl SurfacePrograms{
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
           signals.land.then(||crate::land::Programs::new(d,lighting,attachments,coverage_writes,forward)),
           lighting.clone(),
-          Kind::ALL.map(|kind|(wanted.has(kind)&&kind!=Kind::Clouds&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
+          Kind::ALL.map(|kind|(wanted.has(kind)&&!matches!(kind,Kind::Clouds|Kind::LitGround)&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
           want_custom_resolve.then(||forward_surface(d,lighting,"fullscreen","custom_resolve",attachments,forward)),
        )
     };
@@ -206,6 +206,8 @@ struct Programs{
     compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
     skin:Option<RenderPipeline>,
+    /// Streamed ground under lamps, from the first lamp on.
+    lit_ground:Option<far_field::Pipelines>,
     /// Shared `@group(0)` bind group layout exposed to compiled `RenderPlugin`s.
     plugin_frame_layout:w::BindGroupLayout,
     sampler:w::Sampler,shadow_filter:w::Sampler,tile:w::Sampler,
@@ -248,6 +250,7 @@ impl Programs{
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
        present:screen(d,&post,"present",format),
+       lit_ground:wanted.has(Kind::LitGround).then(||far_field::Pipelines::new(d,signals.formats(),true)),
        plugin_frame_layout:crate::plugin::create_plugin_frame_bind_group_layout(d),
        sampler,shadow_filter,tile,
     })
@@ -1498,6 +1501,7 @@ impl Plan{
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
+      wanted.add(Kind::LitGround,lit_ground(project));
       let recipe=Recipe{#[cfg(not(target_arch="wasm32"))]broken:attempt.sabotaged(),format:context.config.format,models:!manifest.visuals.is_empty()||switching,graph:graph.cloned(),custom,demand,forward,detail,rtt,wanted};
       Ok((Self{context,choice,resolve,scale,rtt},recipe,manifest))
    }
@@ -2226,6 +2230,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       *self.frame=f;
       self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,offline);
       self.prepare_cells(game,alpha);
+      self.admit_ground()?;
       self.grade=grade;self.optics=lens;self.quality=quality;
       if !self.steady.materials.detail_whole(){
           let demand=self.material_demand();
@@ -2577,6 +2582,10 @@ impl Renderer{
       let jittered=self.quality.anti_aliasing.temporal()&&(self.frame.lens.y!=0.||self.frame.lens.z!=0.);
       up["jitterPhases"]=json!(if jittered{quality::tsr_jitter_phases(scale)}else{1});
       report
+  }
+  /// How streamed ground takes the light of lamps, once that is compiled.
+  fn ground_lamps(&self,i:usize)->Option<(&far_field::Pipelines,&BindGroup)>{
+      self.program.lit_ground.as_ref().filter(|p|p.fit(self.program.signals.formats())).zip(Some(&self.bind.plugin_frame[i]))
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter}
@@ -3168,7 +3177,7 @@ impl Renderer{
             pass.set_bind_group(0,&vis.resolve_bg[i],&[]);
             pass.draw(0..3,0..1);
         }
-        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p));
+        self.cells.draw(&mut pass,&self.queue,&self.frame,self.sun_maps(r,p),self.ground_lamps(i));
         if self.has_native_stage(crate::plugin::RenderStage::Opaque){
             drop(pass);
             encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::Opaque,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));

@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 mod stream_cells;
 use stream_cells::*;
 
-const SHADER: &str = include_str!("shaders/far_field.wgsl");
 const SKIRT: f32 = 3.0;
 const TERRAIN_BYTES: u64 = 24;
 const PROXY_BYTES: u64 = 24;
@@ -52,11 +51,17 @@ pub(crate) struct SunMaps<'a> {
     pub filter: &'a w::Sampler,
 }
 
-struct Gpu {
+/// What draws the field: near the camera, and at the horizon.
+pub(crate) struct Pipelines {
     near: RenderPipeline,
     horizon: RenderPipeline,
     proxy: RenderPipeline,
     proxy_horizon: RenderPipeline,
+    /// Of the attachments they draw into.
+    formats: &'static [TextureFormat],
+}
+struct Gpu {
+    plain: Pipelines,
     uniform: Buffer,
     layout: w::BindGroupLayout,
     terrain: Option<(Buffer, Buffer, u32)>,
@@ -86,7 +91,10 @@ pub(crate) struct Field {
     reach: f32,
     /// Forget pages and packages near the camera too, once.
     narrow: bool,
+    /// A lamp has shone in this world.
+    lamps: bool,
 }
+
 
 fn hash(v: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher;
@@ -227,16 +235,63 @@ impl Field {
     pub(crate) fn stats(&self) -> &Value {
         &self.stats
     }
+    /// Whether this world draws streamed ground that a lamp can reach.
+    pub(crate) fn lamps(&self) -> bool {
+        self.gpu.is_some() && self.lamps
+    }
 
     /// Force a terrain & visual cache refresh on the next frame (e.g. after a level commit).
     pub(crate) fn invalidate(&mut self) {
         self.signature = 0;
     }
+}
 
-    fn create(d: &Device, formats: &[TextureFormat]) -> Gpu {
+fn layout(d: &Device) -> w::BindGroupLayout {
+    let depth = |binding| w::BindGroupLayoutEntry {
+        binding,
+        visibility: w::ShaderStages::FRAGMENT,
+        ty: w::BindingType::Texture {
+            sample_type: w::TextureSampleType::Depth,
+            view_dimension: w::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        count: None,
+    };
+    d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("far field"),
+        entries: &[
+            w::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: w::ShaderStages::VERTEX_FRAGMENT,
+                ty: w::BindingType::Buffer {
+                    ty: w::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            depth(1),
+            depth(2),
+            w::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: w::ShaderStages::FRAGMENT,
+                ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
+                count: None,
+            },
+        ],
+    })
+}
+
+impl Pipelines {
+    pub(crate) fn fit(&self, formats: &[TextureFormat]) -> bool {
+        self.formats == formats
+    }
+    /// `lamps` adds the light of the scene's lamps. Such a set takes longer to
+    /// compile, and a scene without lamps does without it.
+    pub(crate) fn new(d: &Device, formats: &'static [TextureFormat], lamps: bool) -> Self {
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("far field"),
-            source: w::ShaderSource::Wgsl(SHADER.into()),
+            source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_field(lamps).into()),
         });
         let targets = formats
             .iter()
@@ -276,42 +331,12 @@ impl Field {
                 ],
             }),
         ];
-        let depth = |binding| w::BindGroupLayoutEntry {
-            binding,
-            visibility: w::ShaderStages::FRAGMENT,
-            ty: w::BindingType::Texture {
-                sample_type: w::TextureSampleType::Depth,
-                view_dimension: w::TextureViewDimension::D2Array,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-            label: Some("far field"),
-            entries: &[
-                w::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                    ty: w::BindingType::Buffer {
-                        ty: w::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                depth(1),
-                depth(2),
-                w::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: w::ShaderStages::FRAGMENT,
-                    ty: w::BindingType::Sampler(w::SamplerBindingType::Comparison),
-                    count: None,
-                },
-            ],
-        });
+        let own = layout(d);
+        let frame = lamps.then(|| crate::plugin::create_plugin_frame_bind_group_layout(d));
+        let groups = [frame.as_ref(), Some(&own)];
         let pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("far field"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &groups[usize::from(!lamps)..],
             immediate_size: 0,
         });
         let make = |vs: &str, buffers: &[Option<w::VertexBufferLayout<'_>>]| {
@@ -343,6 +368,18 @@ impl Field {
                 cache: None,
             })
         };
+        Self {
+            near: make("terrain", &terrain),
+            horizon: make("terrain_horizon", &terrain),
+            proxy: make("proxy", &proxy),
+            proxy_horizon: make("proxy_horizon", &proxy),
+            formats,
+        }
+    }
+}
+
+impl Field {
+    fn create(d: &Device, formats: &'static [TextureFormat]) -> Gpu {
         let uniform = d.create_buffer(&w::BufferDescriptor {
             label: Some("far field"),
             size: std::mem::size_of::<Uniform>() as u64,
@@ -357,12 +394,9 @@ impl Field {
             )
         });
         Gpu {
-            near: make("terrain", &terrain),
-            horizon: make("horizon", &terrain),
-            proxy: make("proxy", &proxy),
-            proxy_horizon: make("proxy_horizon", &proxy),
+            plain: Pipelines::new(d, formats, false),
             uniform,
-            layout,
+            layout: layout(d),
             terrain: None,
             shapes,
             asset_meshes: BTreeMap::new(),
@@ -537,7 +571,7 @@ impl Field {
 
     /// Every view writes the shared uniform from its own frame, after the
     /// view before it was submitted, so each sees its own camera.
-    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>) {
+    pub(crate) fn draw(&self, pass: &mut w::RenderPass<'_>, queue: &w::Queue, f: &Frame, sun: SunMaps<'_>, lamps: Option<(&Pipelines, &w::BindGroup)>) {
         let Some(g) = &self.gpu else { return };
         if self.reach == 0. {
             return;
@@ -579,19 +613,26 @@ impl Field {
         // Only the default projection uses the compressed horizon band.
         // Replaying the whole mesh at the back would resurrect geometry
         // outside an explicitly authored clip range, including the near cut.
-        let layers = [(&g.near, &g.proxy), (&g.horizon, &g.proxy_horizon)];
+        // With lamps, the first group holds the frame and what lights it.
+        let lamps = lamps.filter(|_| f.counts[2] > 0);
+        let p = lamps.map_or(&g.plain, |(lit, _)| lit);
+        let own = u32::from(lamps.is_some());
+        if let Some((_, frame)) = lamps {
+            pass.set_bind_group(0, frame, &[]);
+        }
+        let layers = [(&p.near, &p.proxy), (&p.horizon, &p.proxy_horizon)];
         let passes = if f.camera_dir.w > 0.5 { 1 } else { 2 };
         for (pass_idx, (ground, boxes)) in layers.into_iter().take(passes).enumerate() {
             if let Some((v, i, n)) = &g.terrain {
                 pass.set_pipeline(ground);
-                pass.set_bind_group(0, &bind, &[]);
+                pass.set_bind_group(own, &bind, &[]);
                 pass.set_vertex_buffer(0, v.slice(..));
                 pass.set_index_buffer(i.slice(..), w::IndexFormat::Uint32);
                 pass.draw_indexed(0..*n, 0, 0..1);
             }
             if let Some((b, _)) = &g.instances {
                 pass.set_pipeline(boxes);
-                pass.set_bind_group(0, &bind, &[]);
+                pass.set_bind_group(own, &bind, &[]);
                 pass.set_vertex_buffer(1, b.slice(..));
                 for (k, (v, i, n)) in g.shapes.iter().enumerate() {
                     // Vegetation only lives within near range; skip in horizon pass.
@@ -640,9 +681,14 @@ impl Renderer {
         let load_dist = world.stream.load(size) as f32;
         let release_dist = world.stream.release(size) as f32;
         let far_dist = (far.cells * size) as f32;
-        if self.cells.gpu.is_none() {
-            self.cells.gpu = Some(Field::create(&self.device, self.program.signals.formats()));
+        let formats = self.program.signals.formats();
+        match &mut self.cells.gpu {
+            None => self.cells.gpu = Some(Field::create(&self.device, formats)),
+            // A later level brought another attachment.
+            Some(g) if !g.plain.fit(formats) => g.plain = Pipelines::new(&self.device, formats, false),
+            _ => {}
         }
+        self.cells.lamps |= self.frame.counts[2] > 0;
         let f = &self.frame;
         let eye = f.eye.truncate();
         let focus = world::levels::cells::Address::new(origin, eye.to_array(), size)
@@ -1296,13 +1342,14 @@ mod tests {
     #[test]
     fn wgsl_shader_validates_with_naga_and_matches_buffer_layouts() {
         use naga::valid::{Capabilities, ValidationFlags, Validator};
-        let module = naga::front::wgsl::parse_str(SHADER)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+        let shader = crate::gpu::shader_source::far_field(false);
+        let module = naga::front::wgsl::parse_str(&shader)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
         let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
             .validate(&module)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(SHADER)));
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&shader)));
         let names: Vec<&str> = module.entry_points.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["terrain", "horizon", "proxy", "proxy_horizon", "shade"]);
+        assert_eq!(names, ["terrain", "terrain_horizon", "proxy", "proxy_horizon", "shade"]);
 
         // Verify uniform size & alignment match WGSL struct U cleanly.
         assert_eq!(std::mem::size_of::<Uniform>(), 1696);

@@ -17,6 +17,12 @@ pub(super) fn cloudy(project:&world::Project,ever:bool)->bool{
     world::climate::ResolvedClouds::resolve(env,&weather).active
 }
 
+/// Whether this world begins with lamps over streamed ground.
+pub(super) fn lit_ground(project:&world::Project)->bool{
+    let cells=project.game.play.as_ref().and_then(|p|p.levels.as_ref()).and_then(|l|l.cells.as_ref());
+    cells.is_some_and(|c|c.stream.is_some())&&project.scene.entities.iter().any(|e|e.components.light.is_some())
+}
+
 /// What this game could draw with after its first frame. A game with levels
 /// brings models this world does not have.
 pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
@@ -26,14 +32,17 @@ pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
     kinds.add(Kind::Blend,true);
     kinds.add(Kind::ViewmodelBlend,true);
     kinds.add(Kind::Clouds,cloudy(project,true));
+    // Once there is a lamp, which an edit can add: see `missing`.
+    kinds.add(Kind::LitGround,true);
     kinds
 }
 
 /// The kind to compile next: one that a level waits for, if there is one.
 fn next(left:Kinds,first:Kinds)->Option<Kind>{left.shared(first).iter().next().or(left.iter().next())}
 
-enum Made{Surface(RenderPipeline),Clouds(CloudPipelines)}
-fn make(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&[TextureFormat],forward:ForwardFeatures)->Made{
+enum Made{Surface(RenderPipeline),Clouds(CloudPipelines),LitGround(far_field::Pipelines)}
+fn make(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&'static [TextureFormat],forward:ForwardFeatures)->Made{
+    if kind==Kind::LitGround{return Made::LitGround(far_field::Pipelines::new(d,formats,true))}
     if kind==Kind::Clouds{return Made::Clouds(CloudPipelines::new(d))}
     Made::Surface(kind_pipeline(d,module,kind,formats,forward))
 }
@@ -46,6 +55,8 @@ pub(super) struct Later{
     stop:Arc<std::sync::atomic::AtomicBool>,
     /// The kinds that the next level opens with.
     first:Arc<std::sync::atomic::AtomicU8>,
+    /// What it was asked for, with the kinds of the threads before it.
+    asked:Kinds,
     thread:Option<std::thread::JoinHandle<()>>,
 }
 #[cfg(not(target_arch="wasm32"))]
@@ -54,7 +65,7 @@ impl Later{
         let (send,ready)=std::sync::mpsc::channel();
         let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first=Arc::new(std::sync::atomic::AtomicU8::new(first.bits()));
-        let (d,module,forward,formats,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals.formats().to_vec(),stop.clone(),first.clone());
+        let (d,module,forward,formats,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals.formats(),stop.clone(),first.clone());
         // Shader translation recurses deeply in unoptimized builds.
         let thread=std::thread::Builder::new().name("later pipelines".into()).stack_size(16<<20).spawn(move||{
             let mut left=kinds;
@@ -62,18 +73,18 @@ impl Later{
                 left=left.without(Kinds::one(kind));
                 if halt.load(std::sync::atomic::Ordering::Relaxed){return}
                 // One that fails is created again by the frame that needs it.
-                if let (made,None)=crate::ray_query::caught(&d,||make(&d,&module,kind,&formats,forward))
+                if let (made,None)=crate::ray_query::caught(&d,||make(&d,&module,kind,formats,forward))
                     &&send.send((kind,made)).is_err(){return}
             }
         }).ok()?;
-        Some(Self{module:p.lighting.clone(),ready,stop,first,thread:Some(thread)})
+        Some(Self{module:p.lighting.clone(),ready,stop,first,asked:kinds,thread:Some(thread)})
     }
     fn done(&self)->bool{self.thread.as_ref().is_none_or(|t|t.is_finished())}
     /// A driver that is inside one pipeline for `time`.
     #[cfg(all(test,windows))]
     pub(super) fn slow(p:&Programs,time:std::time::Duration)->Self{
         let (_,ready)=std::sync::mpsc::channel();
-        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),thread:Some(std::thread::spawn(move||std::thread::sleep(time)))}
+        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),asked:Kinds::ALL,thread:Some(std::thread::spawn(move||std::thread::sleep(time)))}
     }
 }
 #[cfg(not(target_arch="wasm32"))]
@@ -306,6 +317,7 @@ impl Renderer{
         let p=&self.program;
         let mut held=p.held();
         held.add(Kind::Clouds,p.clouds.ready());
+        held.add(Kind::LitGround,!self.cells.lamps()||p.lit_ground.as_ref().is_some_and(|g|g.fit(p.signals.formats())));
         held.add(Kind::ViewmodelBlend,!self.switching&&!self.steady.world.visuals.as_ref().is_some_and(|v|v.has_any_viewmodel()));
         if p.visuals.is_none(){held=held.union(Kinds::MODELS)}
         self.possible.without(held)
@@ -314,6 +326,7 @@ impl Renderer{
         match made{
             Made::Surface(pipeline)=>self.program.surface.kinds[kind as usize]=Some(pipeline),
             Made::Clouds(clouds)=>self.program.clouds.set(clouds),
+            Made::LitGround(ground)=>self.program.lit_ground=Some(ground),
         }
     }
     pub(super) fn rebind_kinds(&mut self){
@@ -338,6 +351,7 @@ impl Renderer{
     pub(super) fn expect(&mut self,manifest:&Manifest,project:&world::Project)->u32{
         let mut kinds=crate::surfaces::opening(manifest,project);
         kinds.add(Kind::Clouds,cloudy(project,false));
+        kinds.add(Kind::LitGround,lit_ground(project));
         self.first=kinds.shared(self.missing());
         self.ahead=Needs::of(manifest,project,self.compact);
         #[cfg(not(target_arch="wasm32"))]
@@ -396,6 +410,18 @@ impl Renderer{
         self.program.clouds.set(made);
         Ok(())
     }
+    /// The same for lamps on streamed ground. A running game draws it unlit
+    /// until they are ready.
+    pub(super) fn admit_ground(&mut self)->JsResult<()>{
+        if self.live()||!self.missing().has(Kind::LitGround){return Ok(())}
+        let formats=self.program.signals.formats();
+        #[cfg(not(target_arch="wasm32"))]
+        let made=self.compile_now(&self.device,||far_field::Pipelines::new(&self.device,formats,true))?;
+        #[cfg(target_arch="wasm32")]
+        let made=far_field::Pipelines::new(&self.device,formats,true);
+        self.program.lit_ground=Some(made);
+        Ok(())
+    }
     /// Compile what the frame cannot go on without. A backend that cannot is
     /// not opened again, and the host opens the next one: see backend.rs.
     #[cfg(not(target_arch="wasm32"))]
@@ -423,7 +449,15 @@ impl Renderer{
             }
             Some(later)=>{
                 let made:Vec<_>=later.ready.try_iter().collect();
-                if made.is_empty(){return Ok(())}
+                if made.is_empty(){
+                    // Something new, such as the first lamp over streamed ground.
+                    let (asked,more)=(later.asked,self.missing().without(later.asked));
+                    if later.done()&&!more.is_empty(){
+                        self.later=Later::start(&self.device,&self.program,more,self.first);
+                        if let Some(later)=&mut self.later{later.asked=asked.union(more);}
+                    }
+                    return Ok(())
+                }
                 for (kind,made) in made{
                     if !self.program.held().has(kind){self.store(kind,made);}
                 }

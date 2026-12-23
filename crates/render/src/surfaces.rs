@@ -23,10 +23,12 @@ pub enum Kind {
     Resolve,
     /// Every pass of the volumetric clouds.
     Clouds,
+    /// Streamed ground under lamps.
+    LitGround,
 }
 impl Kind {
-    pub const ALL: [Self; 7] =
-        [Self::Solid, Self::Deep, Self::Living, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds];
+    pub const ALL: [Self; 8] =
+        [Self::Solid, Self::Deep, Self::Living, Self::Blend, Self::ViewmodelBlend, Self::Resolve, Self::Clouds, Self::LitGround];
     /// The forward programs with their pipelines, in drawing order.
     pub const OPAQUE: [(Program, Self); 3] =
         [(Program::Plain, Self::Solid), (Program::Deep, Self::Deep), (Program::Living, Self::Living)];
@@ -38,7 +40,7 @@ impl Kind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kinds(u8);
 impl Kinds {
-    pub const ALL: Self = Self((1 << Kind::ALL.len()) - 1);
+    pub const ALL: Self = Self(u8::MAX >> (8 - Kind::ALL.len()));
     /// The pipelines that draw models.
     pub const MODELS: Self = Self((1 << Kind::Clouds as u8) - 1);
     pub fn one(kind: Kind) -> Self {
@@ -169,7 +171,7 @@ mod tests {
         a.add(Kind::Clouds, true);
         a.add(Kind::Solid, false);
         assert_eq!(a.iter().collect::<Vec<_>>(), [Kind::Blend, Kind::Clouds]);
-        assert_eq!(Kinds::ALL.iter().count(), 7);
+        assert_eq!(Kinds::ALL.iter().count(), 8);
         assert_eq!(Kinds::MODELS.iter().last(), Some(Kind::Resolve));
         assert!(a.without(Kinds::ALL).is_empty());
         assert_eq!(a.union(Kinds::MODELS).without(Kinds::MODELS).iter().collect::<Vec<_>>(), [Kind::Clouds]);

@@ -4,7 +4,7 @@
 // heightfield directional horizon self-shadowing, PBR-like sun specular and
 // complementary 4x4 Bayer screen-door cross-fade.
 // Match FoliageBend in global.wgsl.
-struct FoliageBend {
+struct FarBend {
     base: vec4f,
     turn: vec4f,
     size: vec4f,
@@ -23,7 +23,7 @@ struct U {
     origin_cell: vec4i,
     world_phase: vec4f,
     bend: vec4u,
-    bends: array<FoliageBend, 16>,
+    bends: array<FarBend, 16>,
     // Sun cascades, as in global.wgsl: near, far, two distant, detail.
     sun_clip: array<mat4x4f, 5>,
     sun_pitch: vec4f, // texel size in metres of the first four
@@ -32,8 +32,8 @@ struct U {
     sun_more: vec4f,  // cascade count, detail cascade ready, its texel size
 }
 @group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var sun_pair: texture_depth_2d_array;
-@group(0) @binding(2) var sun_distant: texture_depth_2d_array;
+@group(0) @binding(1) var far_pair: texture_depth_2d_array;
+@group(0) @binding(2) var far_distant: texture_depth_2d_array;
 @group(0) @binding(3) var sun_filter: sampler_comparison;
 
 struct V {
@@ -51,7 +51,7 @@ struct Pixel {
     @location(1) motion: vec4f,
 }
 
-const PI: f32 = 3.14159265;
+const FAR_PI: f32 = 3.14159265;
 const HALF_PI: f32 = 1.57079633;
 
 fn srgb(c: vec3f) -> vec3f {
@@ -145,7 +145,7 @@ fn behind(v: V) -> V {
     return o;
 }
 
-@vertex fn horizon(
+@vertex fn terrain_horizon(
     @location(0) p: vec3f,
     @location(1) c: vec4f,
     @location(2) n: vec4f,
@@ -182,7 +182,7 @@ fn bend_stir(p:vec3f)->f32{
 fn bend_up(q:vec4f)->vec3f{
     return vec3f(2.*(q.x*q.y-q.w*q.z),1.-2.*(q.x*q.x+q.z*q.z),2.*(q.y*q.z+q.w*q.x));
 }
-fn foliage_press(p:vec3f,weight:f32,b:FoliageBend)->vec3f{
+fn foliage_press(p:vec3f,weight:f32,b:FarBend)->vec3f{
     let d=p-b.base.xyz;
     if dot(d,d)>b.reach.x{return p;}
     let q=bend_local(d,b.turn);
@@ -280,18 +280,18 @@ fn terrain_horizon_shadow(h: vec4f, sun: vec3f) -> vec2f {
 
 // Sun visibility from the cascades the scene drew. The choice of cascade and
 // the blend across borders follow umbra in light.wgsl, with a fixed filter.
-fn sun_side(i: u32) -> f32 {
+fn far_side(i: u32) -> f32 {
     if i < 2u {
-        return f32(textureDimensions(sun_pair).x);
+        return f32(textureDimensions(far_pair).x);
     }
-    return f32(textureDimensions(sun_distant).x);
+    return f32(textureDimensions(far_distant).x);
 }
-fn sun_edge(i: u32, p: vec3f) -> f32 {
+fn far_edge(i: u32, p: vec3f) -> f32 {
     let c = u.sun_clip[i] * vec4f(p, 1.);
     if u.sun_more.x <= 2. || i == 4u {
         return max(abs(c.x), abs(c.y));
     }
-    let half = .5 * u.sun_pitch[i] * sun_side(i);
+    let half = .5 * u.sun_pitch[i] * far_side(i);
     return length(vec3f(c.xy * half, (c.z - u.sun_mid[i]) * u.sun_depth[i])) / half;
 }
 fn sun_tap(i: u32, p: vec3f, n: vec3f, sun: vec3f) -> f32 {
@@ -306,15 +306,15 @@ fn sun_tap(i: u32, p: vec3f, n: vec3f, sun: vec3f) -> f32 {
         return 1.;
     }
     // At least two centimetres wide, so the detail cascade stays soft.
-    let reach = max(1.6, .02 / pitch) / sun_side(i);
+    let reach = max(1.6, .02 / pitch) / far_side(i);
     var lit = 0.;
     for (var k = 0u; k < 8u; k++) {
         let a = f32(k) * 2.39996323;
         let at = uv + sqrt((f32(k) + .5) / 8.) * reach * vec2f(cos(a), sin(a));
         if i < 2u {
-            lit += textureSampleCompareLevel(sun_pair, sun_filter, at, i32(i), c.z);
+            lit += textureSampleCompareLevel(far_pair, sun_filter, at, i32(i), c.z);
         } else {
-            lit += textureSampleCompareLevel(sun_distant, sun_filter, at, i32(i) - 2, c.z);
+            lit += textureSampleCompareLevel(far_distant, sun_filter, at, i32(i) - 2, c.z);
         }
     }
     return lit / 8.;
@@ -327,7 +327,7 @@ fn sun_walk(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     var i = 0u;
     var edge = 0.;
     for (; i < count; i++) {
-        edge = sun_edge(i, p);
+        edge = far_edge(i, p);
         if edge < .985 || i + 1u == count {
             break;
         }
@@ -345,9 +345,9 @@ fn sun_walk(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     }
     return mix(a, next, smoothstep(.88, .985, edge));
 }
-fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
+fn far_umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     if u.sun_more.y > 0. {
-        let edge = sun_edge(4u, p);
+        let edge = far_edge(4u, p);
         if edge < .985 {
             let a = sun_tap(4u, p, n, sun);
             if edge <= .88 {
@@ -357,6 +357,20 @@ fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
         }
     }
     return sun_walk(p, n, sun);
+}
+
+// Highlight of light from `L`, for a squared lobe width `a2`.
+fn far_gloss(n: vec3f, eye: vec3f, L: vec3f, f0: vec3f, a2: f32) -> vec3f {
+    let ndl = max(dot(n, L), 0.0);
+    let ndv = max(dot(n, eye), 0.001);
+    let H = normalize(L + eye);
+    let ndh = max(dot(n, H), 0.0);
+    let hdv = max(dot(H, eye), 0.0);
+    let fresnel = f0 + (vec3f(1.0) - f0) * pow(1.0 - hdv, 5.0);
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let ndf = a2 / max(FAR_PI * denom * denom, 1e-4);
+    let vis = 0.25 / max(ndl * ndv + 0.12, 0.12);
+    return min(fresnel * (ndf * vis), vec3f(4.0));
 }
 
 @fragment fn shade(v: V) -> Pixel {
@@ -453,7 +467,7 @@ fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     }
 
     if shadow > 0.0 && (dot(n, L) > 0.0 || translucency > 0.0) {
-        shadow *= umbra(v.p, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), L);
+        shadow *= far_umbra(v.p, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), L);
     }
 
     let ndl = max(dot(n, L), 0.0);
@@ -468,7 +482,7 @@ fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     let a = max(roughness * roughness, 0.006);
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
-    let ndf = a2 / max(PI * denom * denom, 1e-4);
+    let ndf = a2 / max(FAR_PI * denom * denom, 1e-4);
     let vis = 0.25 / max(ndl * ndv + 0.12, 0.12);
     let spec = min(fresnel * (ndf * vis), vec3f(4.0));
 
@@ -483,6 +497,7 @@ fn umbra(p: vec3f, n: vec3f, sun: vec3f) -> f32 {
     let emissive_term = max(albedo, vec3f(0.15)) * emission;
 
     var c = direct_diff + direct_spec + backlit + ambient_term + emissive_term;
+    c += far_lamps(v.p, n, normalize(select(vec3f(0., 1., 0.), v.n, dot(v.n, v.n) > 1e-6)), Vdir, albedo * (1.0 - metallic), f0, a2);
 
     // Atmospheric aerial perspective with subtle forward sun scattering.
     let h = max(0., v.p.y - u.aerial.z) / max(0.001, u.aerial.y);

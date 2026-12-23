@@ -122,6 +122,9 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let fwd_traced = ["enable wgpu_ray_query;", &fwd_tiles.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
     out.extend(survey("forward+tiles+rays", &fwd_traced));
     out.extend(survey("image", &image_formation()));
+    // Streamed ground under lamps keeps its own bindings in group 1.
+    let ground = include_str!("../src/shaders/far_field.wgsl").replace("@group(0)", "@group(1)");
+    out.extend(survey("ground+lamps", &lit(&[&ground, include_str!("../src/shaders/far_lamps.wgsl")].join("\n"))));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(

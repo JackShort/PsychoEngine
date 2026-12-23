@@ -108,13 +108,13 @@ The standard desktop and web players use the archive automatically. Its version,
 
 ## Restrictions
 
-These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Streamed ground takes sun shadows from the scene's cascades with a fixed filter, and its own analytic horizon. It does not use virtual-texture material splats or receive local lights.
+These are not supported in a streamed world yet and are rejected by validation: `cells.collision`, `cells.prefetch`, `cells.visibility`, per-scene navigation or environment, generated jumps, drops and climbs, and fly or swim profiles. Joints may only join shared bodies. Each stratum keeps its own ground. Streamed ground takes sun shadows from the scene's cascades with a fixed filter, and its own analytic horizon. Lamps light it and the stand-ins of distant models as they light the models in a cell, with the same shadows. It does not use virtual-texture material splats.
 
 ## Not done yet
 
 - Only focus actors load cells. Another follower with a distant goal stops at the seam of the last live cell until a focus brings the next cell in.
 - Generated jumps, drops and climbs, and fly or swim profiles are not yet supported in streamed navigation.
-- Lamps and flashlights light the models in a cell, but not the streamed ground.
+- A `Light` on an entity in a cell does not shine. Put lamps in the shared scene.
 - The geometry of cell models loads with the level. It does not yet follow the cells that use it.
 
 ## Measurements

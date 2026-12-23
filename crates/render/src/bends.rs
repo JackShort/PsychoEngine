@@ -10,7 +10,7 @@ pub const ROWS: usize = 2 * MAX_BENDS;
 /// Pressed leaves end up this far below the underside, in metres.
 const CLEARANCE: f32 = 0.01;
 
-/// Match `FoliageBend` in global.wgsl and far_field.wgsl.
+/// Match `FoliageBend` in global.wgsl and `FarBend` in far_field.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Row {

@@ -1185,7 +1185,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             self.draw_land(&mut pass, probe_idx);
-            self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p));
+            self.cells.draw(&mut pass, &self.queue, f, self.sun_maps(r, p), self.ground_lamps(probe_idx));
             pass.set_pipeline(&p.sky);
             pass.set_bind_group(0, &b.sky, &[]);
             pass.draw(0..3, 0..1);

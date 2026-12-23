@@ -22,6 +22,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
 | Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`) | 0 | 2–4 | 8,560 B (32,768 B `+params`) |
+| Streamed ground `shade` under lamps, own bindings in group 1 | 4 | 2 | 3 | 0 | 4 | 44,032 B |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
 | Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 3 | 0 | 1 | 8,560 B |

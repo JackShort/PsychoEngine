@@ -65,6 +65,18 @@ pub fn link_ray_query_custom(src: &str, disable_derivative_uniformity: bool) -> 
     ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
 }
 
+/// Streamed ground. With `lamps`, its own bindings move to group 1 and group 0
+/// holds the frame and its lamps, as for a native plugin.
+pub fn far_field(lamps: bool) -> String {
+    let field = include_str!("shaders/far_field.wgsl");
+    if lamps {
+        let field = field.replace("@group(0)", "@group(1)");
+        return link(&[&field, include_str!("shaders/far_lamps.wgsl")].join("\n"), true);
+    }
+    let dark = "fn far_lamps(p:vec3f,n:vec3f,gn:vec3f,eye:vec3f,diffuse:vec3f,f0:vec3f,a2:f32)->vec3f{return vec3f(0.);}";
+    [field, dark].join("\n")
+}
+
 pub fn image_formation() -> String {
     let screen = include_str!("shaders/screen.wgsl");
     #[cfg(fault = "lightning_solid_wash")]
@@ -130,7 +142,8 @@ mod live_shader_tests {
         validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));
         validate_wgsl("vis_raster.wgsl", &link(include_str!("shaders/vis_raster.wgsl"), false));
         validate_wgsl("diagnostic_overlay.wgsl", &link(include_str!("shaders/diagnostic_overlay.wgsl"), false));
-        validate_wgsl("far_field.wgsl", include_str!("shaders/far_field.wgsl"));
+        validate_wgsl("far_field.wgsl", &far_field(false));
+        validate_wgsl("far_field.wgsl with lamps", &far_field(true));
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
         #[cfg(feature = "portable-ui")]
         {
