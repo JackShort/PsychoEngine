@@ -1136,7 +1136,10 @@ impl Project {
         issues
     }
     /// Root-relative position before adding the height of the root's ground.
-    pub fn position(&self,e:&Entity)->[f32;3]{
+    pub fn position(&self,e:&Entity)->[f32;3]{self.placed(e,false)}
+    /// Position when play starts. A root's height counts from the ground below it.
+    pub fn position_on_ground(&self,e:&Entity)->[f32;3]{self.placed(e,true)}
+    fn placed(&self,e:&Entity,on_ground:bool)->[f32;3]{
         use glam::{Vec3,Quat};
         let mut v=Vec3::from_array(e.components.transform.translation);
         let mut current=e;
@@ -1145,6 +1148,10 @@ impl Project {
             let tr=&parent.components.transform;
             v=Vec3::from_array(tr.translation)+Quat::from_array(tr.rotation).normalize()*v;
             current=parent;
+        }
+        if on_ground{
+            let [x,_,z]=current.components.transform.translation;
+            v.y+=self.game.terrain().height(x,z);
         }
         v.to_array()
     }

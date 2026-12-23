@@ -116,7 +116,7 @@ impl FluidsState {
                 let comp: FluidDomainComponent = world::parse_json_value(raw)
                     .map_err(|e| format!("entity {} fluids.Domain: {e}", entity.id))?;
                 comp.validate()?;
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rot_q = entity.components.transform.rotation;
                 let rc = comp.to_region_config(&entity.id, pos, rot_q);
                 state.add_region_from_config(&rc, &materials, &config.shared_fields, Some(terrain))?;
@@ -140,7 +140,7 @@ impl FluidsState {
                 } else {
                     fnv1a_24(&entity.id)
                 };
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rq = entity.components.transform.rotation;
                 let geo = Geom {
                     center: crate::math::add(pos, rot(rq, comp.center)),
@@ -216,7 +216,7 @@ impl FluidsState {
                 } else {
                     fnv1a_24(&entity.id)
                 };
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rq = entity.components.transform.rotation;
                 let (shape, half) = if comp.shape == 3 {
                     if let Some(body) = &entity.components.body {
@@ -270,7 +270,7 @@ impl FluidsState {
                 } else {
                     fnv1a_24(&entity.id)
                 };
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rq = entity.components.transform.rotation;
                 let field = Field {
                     id,
@@ -312,7 +312,7 @@ impl FluidsState {
                 } else {
                     fnv1a_24(&entity.id)
                 };
-                let pos = project.position(entity);
+                let pos = project.position_on_ground(entity);
                 let rq = entity.components.transform.rotation;
                 let sensor = Sensor {
                     id,

@@ -121,7 +121,7 @@ impl FluidRegion {
                 };
                 let b = self.boundary;
                 if edge == b.face && b.provider >= 3 {
-                    let target = (b.height - a.base() - c.bed).clamp(0.0, a.size[1] - c.bed);
+                    let target = (b.height - a.base() - c.bed).clamp(0.0, (a.size[1] - c.bed).max(0.0));
                     let delta = target - c.d;
                     w.delta[i] += delta;
                     boundary_volume += delta as f64 * a.area() as f64;
@@ -169,7 +169,8 @@ impl FluidRegion {
         for i in 0..a.cells {
             let c = &mut self.cells[i];
             c.d = (c.d + w.delta[i]).max(0.0);
-            let cap = a.size[1] - c.bed;
+            // The ground can reach above the region. Nothing stands on it there.
+            let cap = (a.size[1] - c.bed).max(0.0);
             if c.d > cap {
                 self.ledger.escaped += (c.d - cap) as f64 * a.area() as f64;
                 c.d = cap;

@@ -580,7 +580,7 @@ impl FluidRegion {
                     continue;
                 }
                 if a.solver == SOLVER_SHALLOW {
-                    p[1] = b.geo.center[1].clamp(a.base() + c.bed, a.base() + a.size[1]);
+                    p[1] = b.geo.center[1].min(a.base() + a.size[1]).max(a.base() + c.bed);
                 }
                 if !b.geo.hit(p, b.geo.shape == 2) {
                     continue;

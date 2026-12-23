@@ -293,6 +293,32 @@ fn all_five_solvers_run_and_satisfy_queries() {
         assert_eq!([ground[0], ground[31]], [open, beside], "{center:?}");
         step_state(&mut state, &proj, 60);
     }
+
+    // A region on an entity stands on the ground, like its emitters and like
+    // everything else. A hill through its top stays dry, and nothing is lost.
+    proj.game.terrain = Some(
+        serde_json::from_value(json!({"form": "flat", "elevation": 5,
+            "brushes": [{"center": [3, 0], "radius": 3, "core": 0.4, "add": 3}]})).unwrap(),
+    );
+    let pool = proj.scene.entities.iter_mut().find(|e| e.parent.is_none()).unwrap();
+    pool.components.transform.translation = [-2.0, 1.0, 0.0];
+    pool.components.transform.rotation = [0.0, 0.0, 0.0, 1.0];
+    pool.components.plugin_data.insert(
+        "fluids.Domain".into(),
+        json!({"region": 1, "solver": SOLVER_SHALLOW, "size": [14.0, 2.0, 4.0],
+            "resolution": [28, 1, 8], "initialVolume": 14.0, "terrain": true}),
+    );
+    let config = FluidsConfig::default();
+    let mut state = FluidsState::from_project(&proj, config, 99).unwrap();
+    assert_eq!(state.regions[0].domain.center, [-2.0, 6.0, 0.0]);
+    step_state(&mut state, &proj, 240);
+    let at = |x: f32, y: f32| run_query(&state, &proj, "sample", json!({"region": 1, "point": [x, y, 0.25]}));
+    let (low, high) = (at(-6.0, 5.1), at(3.0, 6.0));
+    assert!(low["bedY"] == 5.0 && low["wet"] == true, "{low}");
+    assert!(high["bedY"].as_f64().unwrap() > 7.0 && high["depthM"] == 0.0, "{high}");
+    let volume = run_query(&state, &proj, "volume", json!({"region": 1}));
+    let part = |k: &str| volume[k].as_f64().unwrap();
+    assert!((part("contained") + part("escaped") - 14.0).abs() < 0.01, "{volume}");
 }
 
 #[test]

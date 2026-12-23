@@ -1344,10 +1344,12 @@ pub fn project_uses_fluids(project: &Project) -> bool {
 // ============================================================================
 
 /// Entity-attached local fluid simulation domain (`PluginData["fluids.Domain"]`).
+/// The entity's height counts from the ground below it, as everywhere. `center` in
+/// `pluginConfigs.fluids.regions` and in `create` is a world position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "fluids.Domain",
-    summary = "Local deterministic gas, shallow water, or FLIP liquid region anchored to an entity Transform."
+    summary = "Local deterministic gas, shallow water, or FLIP liquid region centered on its entity, whose y counts from the ground below it."
 )]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FluidDomainComponent {
