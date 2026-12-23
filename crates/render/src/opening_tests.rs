@@ -254,17 +254,17 @@ const SIZE: [u32; 2] = [320, 240];
 fn opens_in_a_window(backends: &[&str], seen: bool) {
     let (game, manifest, base) = &test_scene();
     let window = window::Hidden::new();
-    let begin = |before| {
+    let begin = |before, last| {
         let brand = crate::Brand { icon: (2, 2, vec![200; 16]), name: "Bell Yard".into() };
         let level = Level { base: base.clone(), coarse: None };
         let options = Some(r#"{"tier":"auto"}"#.into());
-        Renderer::begin_beside(window.clone(), game, manifest, false, SIZE[0], SIZE[1], 1., None, options, crate::Loading::Picture(brand, None), level, before).unwrap()
+        Renderer::begin_beside(window.clone(), game, manifest, false, SIZE[0], SIZE[1], 1., None, options, crate::Loading::Picture(brand, None), level, before, last).unwrap()
     };
     let mut before: Option<Box<Screen>> = None;
     for (turn, backend) in backends.iter().enumerate() {
         let since = before.as_ref().map(|screen| screen.since);
         let begun = Instant::now();
-        let mut connecting = begin(before.take());
+        let mut connecting = begin(before.take(), None);
         // The longest that the window's thread was kept meanwhile, and what it drew.
         let (mut kept, mut drawn) = (begun.elapsed(), 0);
         window.answers_until(|| {
@@ -295,6 +295,21 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
             Ok(mut renderer) => {
                 assert_eq!(turn + 1, backends.len());
                 assert!(renderer.draw(game, VIEW).unwrap());
+                // Another quality tier takes the window over, while the driver
+                // still compiles for this one.
+                let slow = Duration::from_secs(2);
+                renderer.later = Some(later::Later::slow(&renderer.program, slow));
+                let from = Instant::now();
+                let last = renderer.leave();
+                drop(renderer);
+                let connecting = begin(None, Some(last));
+                let kept = from.elapsed();
+                window.answers_until(|| connecting.ready());
+                eprintln!("{backend}: another renderer kept the window's thread for {kept:?} and opened in {:?}", from.elapsed());
+                assert!(kept < slow / 2, "{backend}: the window's thread waited {kept:?} for the last renderer");
+                assert!(from.elapsed() >= slow * 9 / 10, "{backend}: two renderers at once");
+                let opening = connecting.adopt(300, 200, 1., None).unwrap();
+                assert!(opening.finish(game).unwrap().unwrap().draw(game, VIEW).unwrap());
             }
             Err(screen) => before = Some(screen.expect("the screen was lost with the backend")),
         }

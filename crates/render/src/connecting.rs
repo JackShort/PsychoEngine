@@ -60,6 +60,8 @@ pub struct Connecting<T = Prepared> {
 impl Renderer {
     /// As `begin`, without waiting for the device. Call it on the window's
     /// thread. `before` is what `Opening::conclude` left of the last backend.
+    /// `last` is what `leave` took from the renderer before this one. It has to
+    /// be gone first, since a graphics card may not have room for both.
     #[allow(clippy::too_many_arguments)]
     pub fn begin_beside<W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static>(
         window: Arc<W>,
@@ -74,10 +76,14 @@ impl Renderer {
         loading: crate::Loading,
         level: Level,
         before: Option<Box<Screen>>,
+        last: Option<Leftover>,
     ) -> JsResult<Connecting> {
         let order = Order::new(game, manifest_text, compact, [width, height], scale, resolve, options, loading, level);
         let window = Held::new(window)?;
-        Connecting::start(before, move || order.open(Some(&|| window.clone().into())))
+        Connecting::start(before, move || {
+            drop(last);
+            order.open(Some(&|| window.clone().into()))
+        })
     }
 }
 impl planar::PlanarRenderer {

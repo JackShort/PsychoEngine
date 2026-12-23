@@ -68,6 +68,12 @@ impl Later{
         Some(Self{module:p.lighting.clone(),ready,stop,first,thread:Some(thread)})
     }
     fn done(&self)->bool{self.thread.as_ref().is_none_or(|t|t.is_finished())}
+    /// A driver that is inside one pipeline for `time`.
+    #[cfg(all(test,windows))]
+    pub(super) fn slow(p:&Programs,time:std::time::Duration)->Self{
+        let (_,ready)=std::sync::mpsc::channel();
+        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),thread:Some(std::thread::spawn(move||std::thread::sleep(time)))}
+    }
 }
 #[cfg(not(target_arch="wasm32"))]
 impl Drop for Later{
@@ -127,6 +133,11 @@ impl Drop for Behind{
     }
 }
 
+/// What outlives a renderer: its device and the pipelines a driver still
+/// compiles for it. Dropping this waits for them, which can take seconds.
+#[cfg(not(target_arch="wasm32"))]
+pub struct Leftover{_later:Option<Later>,_behind:Option<Behind>,_device:Device}
+
 impl Targets{
     /// Follow the signals of the surface group. Tile feedback is an image of
     /// its own, so the history and depth of a running game stay. Returns
@@ -146,6 +157,14 @@ impl Renderer{
     /// Whether a picture may show materials coarser than they are for a
     /// moment. Films, captures and previews wait for the pipelines instead.
     pub(super) fn live(&self)->bool{self.film.is_none()&&!self.whole&&self.output.is_some()}
+    /// Take what this renderer would wait for when it is dropped, and call it off.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn leave(&mut self)->Leftover{
+        let (later,behind)=(self.later.take(),self.behind.take());
+        if let Some(later)=&later{later.stop.store(true,std::sync::atomic::Ordering::Relaxed);}
+        if let Some(behind)=&behind{behind.stop();}
+        Leftover{_later:later,_behind:behind,_device:self.device.clone()}
+    }
     /// The signals that this world needs and the surface group lacks.
     pub(super) fn outgrown(&self)->Option<opaque::Demand>{
         let p=&self.program;

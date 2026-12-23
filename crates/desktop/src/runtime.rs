@@ -1826,6 +1826,8 @@ pub struct Runtime {
     recoveries: u32,
     /// Set while a renderer opens in place of one that worked.
     reopening: Option<Reopening>,
+    /// The next frame begins it.
+    due: bool,
     /// Why there is no renderer, until the next frame reports it.
     fault: Option<String>,
     /// How the reopening ended, once, for the shell to take.
@@ -1988,6 +1990,7 @@ impl Runtime {
             recoveries: 0,
             reopening: None,
             reopened: None,
+            due: false,
             fault: None,
             last_loss: None,
             levels: None,
@@ -2200,15 +2203,25 @@ impl Runtime {
         let before = self.reopening.take().and_then(|r| r.before).unwrap_or(before);
         self.reopening = Some(Reopening { restore, before: Some(before) });
         self.reopened = None;
-        let begun = self.begin(render::BESIDE.then_some(None));
-        let mut step = self.or_as_before(begun);
-        // A script counts frames, so it waits here, as at the start.
-        let wait = self.render_when_occluded || self.planar && !render::BESIDE;
-        while wait && step.is_ok() && self.reopening.is_some() {
+        self.due = true;
+        // A script counts frames, so it waits here, as at the start. Otherwise
+        // the next frame begins, once for all that this one changed.
+        if !(self.render_when_occluded || self.planar && !render::BESIDE) {
+            return;
+        }
+        let mut step = self.begin_due();
+        while step.is_ok() && self.reopening.is_some() {
             step = self.wait_opening();
         }
         // The next frame hears of it, as of any other loss.
         self.fault = step.err();
+    }
+    fn begin_due(&mut self) -> Res<()> {
+        if !self.due {
+            return Ok(());
+        }
+        let begun = self.begin(render::BESIDE.then_some(None));
+        self.or_as_before(begun)
     }
     pub fn reopening(&self) -> bool {
         self.reopening.is_some()
@@ -2247,7 +2260,13 @@ impl Runtime {
         self.arm = None;
         self.arm_active = false;
         // Release the old surface before another one is made for the window.
+        // What the old renderer still compiles is waited for beside this thread.
+        let last = match &mut self.view {
+            Some(View::Spatial(r)) if beside.is_some() => Some(r.leave()),
+            _ => None,
+        };
         self.view = None;
+        self.due = false;
         self.opening = None;
         self.connecting = None;
         let s = self.size;
@@ -2271,7 +2290,7 @@ impl Runtime {
         let level = render::Level { base: self.base.clone(), coarse: self.coarse.clone() };
         let (window, scale) = (self.window.clone(), s.scale as f32);
         if let Some(before) = beside {
-            let connecting = Renderer::begin_beside(window, &self.game, &self.scenery_text, false, s.width, s.height, scale, resolve, options, loading, level, before)?;
+            let connecting = Renderer::begin_beside(window, &self.game, &self.scenery_text, false, s.width, s.height, scale, resolve, options, loading, level, before, last)?;
             self.connecting = Some(Device::Spatial(connecting));
             return Ok(());
         }
@@ -2375,7 +2394,7 @@ impl Runtime {
     /// Whether the device still opens or the pipelines still compile, so that
     /// nothing is playable.
     pub fn opening(&self) -> bool {
-        self.connecting.is_some() || self.opening.is_some()
+        self.due || self.connecting.is_some() || self.opening.is_some()
     }
     /// The shaders that are compiled, and whether that takes unusually long.
     pub fn compiling(&mut self) -> Option<Value> {
@@ -2405,6 +2424,7 @@ impl Runtime {
         if self.suspended {
             return Ok(());
         }
+        self.begin_due()?;
         let loaded = self.advance_unseen();
         self.or_as_before(loaded)
     }
@@ -3292,7 +3312,11 @@ impl Runtime {
     /// Advance the fixed clock by the elapsed real time, then draw. `None`
     /// means the surface was not available and nothing was presented.
     pub fn frame(&mut self, size: Size, args: FrameArgs) -> Res<Option<FrameOut>> {
-        if self.suspended || (self.view.is_none() && !self.open_frame(size, args.interface.as_ref())?) {
+        if self.suspended {
+            return Ok(None);
+        }
+        self.begin_due()?;
+        if self.view.is_none() && !self.open_frame(size, args.interface.as_ref())? {
             return Ok(None);
         }
         // Frames of the loading screen are not measured.

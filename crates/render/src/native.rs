@@ -12,6 +12,7 @@ use std::{
 #[path = "connecting.rs"]
 mod connecting;
 use connecting::Order;
+pub use later::Leftover;
 pub use connecting::{Connecting, Prepared, Screen, BESIDE};
 
 /// Any window wgpu can present to, for example `Arc<winit::window::Window>`.
