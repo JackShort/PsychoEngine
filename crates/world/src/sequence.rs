@@ -620,8 +620,9 @@ impl SequencePlayer {
             } else if let Some(ent) = project.by_id(cam_id)
                 && let Some(cam) = &ent.components.camera
             {
-                eye = glam::Vec3::from_array(project.position(ent)).as_dvec3();
-                target = glam::Vec3::from_array(cam.target).as_dvec3();
+                let shift = glam::Vec3::from_array(run.frame_shift());
+                eye = (glam::Vec3::from_array(project.position(ent)) + shift).as_dvec3();
+                target = (glam::Vec3::from_array(cam.target) + shift).as_dvec3();
                 fov = f64::from(cam.fov);
                 near_meters = cam.near_meters;
                 far_meters = cam.far_meters;

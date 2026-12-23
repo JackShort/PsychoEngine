@@ -100,9 +100,16 @@ pub(super) struct Take {
     rooms: Vec<Vec<world::audio::RoomPose>>,
     /// How often their frame had shifted by each tick.
     shifts: Vec<u32>,
+    /// How far the frame of a streamed level had moved by each tick.
+    frames: Vec<[f32; 3]>,
     weather: Vec<Option<world::climate::Weather>>,
 }
 impl Take {
+    /// What a place in the frame of tick `from` gains in the frame of `tick`. A level visit starts anew.
+    pub(super) fn moved(&self, from: u32, tick: u32) -> DVec3 {
+        let at = |t: u32| Vec3::from_array(self.frames[t as usize]).as_dvec3();
+        at(tick) - if self.levels.continuous(from, tick) { at(from) } else { DVec3::ZERO }
+    }
     pub fn record(
         p: &Project,
         code: &[u8],
@@ -228,6 +235,7 @@ impl Take {
         let mut tracker = occlusion::rooms(p, &seq.audio)?;
         let mut rooms = Vec::new();
         let mut shifts: Vec<u32> = Vec::new();
+        let mut frames = Vec::with_capacity(ticks as usize + 1);
         for tick in 0..=ticks {
             let previous = run.events.len();
             if tick != 0 {
@@ -239,6 +247,7 @@ impl Take {
             let s = &run.state;
             levels.commit(&layout, &run, &mut poses)?;
             hashes.push(s.digest());
+            frames.push(run.frame_shift());
             if let Some(game) = &s.play {
                 lenses.push(game.camera.clone());
                 weather.push(game.weather.clone());
@@ -288,6 +297,7 @@ impl Take {
             zones: tracker.map(|t| t.zones).unwrap_or_default(),
             rooms,
             shifts,
+            frames,
             weather,
             poses,
         })
@@ -311,7 +321,11 @@ impl Take {
             )
         })?;
         let shape = self.levels.scene(right as u32).shapes.get(id).context("unresolved binding")?;
-        let a = if self.levels.continuous(left as u32, right as u32) { keys[left].unwrap_or(b) } else { b };
+        let (mut a, joined) = (b, self.levels.continuous(left as u32, right as u32));
+        if let Some(key) = keys[left].filter(|_| joined) {
+            a = key;
+            a.at += self.moved(left as u32, right as u32);
+        }
         let mut pose = Pose {
             at: a.at.lerp(b.at, raw.fract()),
             q: a.q.slerp(b.q, raw.fract()),
@@ -473,6 +487,11 @@ pub(super) struct Director<'a> {
     pub height: u32,
 }
 impl Director<'_> {
+    /// Fixed places in a shot count in the frame that the shot or the level visit begins in.
+    pub(super) fn moved(&self, shot: &Shot, tick: u32) -> DVec3 {
+        let first = shot.time(self.seq, shot.range[0] as f64 + 0.5).ceil();
+        self.take.moved(first.clamp(0., self.take.recording.ticks as f64) as u32, tick)
+    }
     pub fn camera(&self, shot: &Shot, frame: f64) -> Result<Camera> {
         self.resolve(shot, frame)
             .with_context(|| format!("shot {} frame {frame:.4}", shot.id))
@@ -595,8 +614,9 @@ impl Director<'_> {
                     .camera
                     .as_ref()
                     .context("camera component missing")?;
-                eye = Vec3::from_array(project.position(e)).as_dvec3();
-                target = Vec3::from_array(lens.target).as_dvec3();
+                let shift = Vec3::from_array(self.take.frames[tick as usize]);
+                eye = (Vec3::from_array(project.position(e)) + shift).as_dvec3();
+                target = (Vec3::from_array(lens.target) + shift).as_dvec3();
                 grade=lens.grade.unwrap_or(grade);
                 optics=lens.optics;
                 lens.fov
@@ -626,13 +646,15 @@ impl Director<'_> {
                         let t = shot.time(seq, f + 0.5);
                         if !self.take.levels.continuous(tick,t.ceil() as u32) { continue; }
                         let p = self.take.anchor(id, t, shot, f)?;
-                        at += resolve(p) * weight;
+                        at += (resolve(p) + self.take.moved(t.ceil() as u32, tick)) * weight;
                         sum += weight;
                     }
                 }
                 Ok(at / sum)
+            } else if shot.tracks.contains_key(name) {
+                Ok(shot.vector(name, frame, base) + self.moved(shot, tick))
             } else {
-                Ok(shot.vector(name, frame, base))
+                Ok(base)
             }
         };
         eye = position(&shot.follow, "eye", eye)?;

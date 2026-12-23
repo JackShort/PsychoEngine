@@ -131,7 +131,7 @@ impl Fixture {
             let (right, up) = c.axes();
             c.eye + right * offset.x + up * offset.y + forward * offset.z
         } else {
-            offset
+            offset + d.moved(shot, c.tick)
         };
         ensure!(position.is_finite(), "invalid position");
         let color = art::linear(art::to_rgb(self.color.as_deref().unwrap_or("#ffffff")));
@@ -144,6 +144,8 @@ impl Fixture {
             let mut target = self.vector("target", frame, DVec3::ZERO);
             if let Some(name) = &self.look_at {
                 target += anchor(name)?.at;
+            } else {
+                target += d.moved(shot, c.tick);
             }
             ensure!(
                 target.is_finite() && target.distance(position) >= 0.001,

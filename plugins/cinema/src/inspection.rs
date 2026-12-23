@@ -199,12 +199,13 @@ impl<'a> Inspector<'a> {
     ) -> Result<Value> {
         let hz = d.seq.fps[0] as f64 / d.seq.fps[1] as f64;
         let q = View::new(c).rotation();
-        let speed = prev.map(|v| (c.eye - v.eye) * hz);
+        let eye = |v: &Camera| v.eye + d.take.moved(v.tick, c.tick);
+        let speed = prev.map(|v| (c.eye - eye(v)) * hz);
         let mut acceleration = None;
         if frame >= s.range[0] + 2 && prev.is_some() && d.same_level(s,c.tick,frame as f64 - 2.) {
             let prior = d.camera(s, (frame - 2) as f64)?;
             let last = prev.context("missing previous camera")?;
-            acceleration = Some((c.eye - last.eye * 2. + prior.eye) * hz * hz);
+            acceleration = Some((c.eye - eye(last) * 2. + eye(&prior)) * hz * hz);
         }
         let angular = prev.map(|p| {
             let mut delta = q * View::new(p).rotation().conjugate();

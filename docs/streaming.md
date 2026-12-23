@@ -182,6 +182,14 @@ export, then checks residency again. Missing, damaged or incomplete packages
 stop the job. No simulation tick or extra rendered frame is needed to warm
 the cell feed. Normal real-time streaming remains asynchronous.
 
+A shot runs on when the [frame](#floating-frame) moves. A scene camera, such as
+`camera:"overlook"`, keeps its place in the world. Fixed `eye` and `target`
+tracks, and the `position` and `target` of a film light, count in the frame
+that the shot begins in, or the level visit if that began later. So write the
+coordinates that scripts see at the shot's first tick. A `translation` track of
+an actor and the live sequence player use the frame of the current tick
+instead. There, avoid fixed places in a shot that spans a `level.rebased` event.
+
 Use the current film renderer (with `cellWantsAt`) when rendering an older
 streamed release. An incompatible embedded renderer falls back to the local
 film client. The plan pins that client and the stream loader. Regenerate a plan

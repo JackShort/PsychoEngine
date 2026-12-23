@@ -285,3 +285,65 @@ fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
         assert!((eye - height).abs() < 1e-3, "{x} {look}: {eye}");
     }
 }
+
+/// The frame of a streamed level moves by whole cells. A shot goes on as if nothing had happened.
+#[test]
+fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
+    let mut p = project::template("blank").unwrap();
+    p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
+    p.game.play = Some(
+        serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
+            "version":1,"initial":"start","shared":["camera","hero"],"references":["hero"],"scenes":{"start":{}},
+            "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
+                "terrain":{"segments":16,"seed":9,"relief":0,"ridges":0},
+                "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true}}}}))
+        .unwrap(),
+    );
+    p.scene.entities = serde_json::from_value(json!([
+        {"id":"camera","name":"Eye","components":{"Transform":{"translation":[40,6,9]},"Camera":{"target":[30,0,0],"fov":55}}},
+        {"id":"hero","name":"Hero","components":{"Transform":{"translation":[0,3,0]},
+            "Body":{"velocity":[40,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.4}},"Driver":{}}}
+    ]))
+    .unwrap();
+    let source = "return {step(f){return {state:{}}}}";
+    p.scripts.insert(p.game.rules.clone(), source.into());
+    let code = world::cook_rules(source).unwrap();
+    let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+    run.advance(200).unwrap();
+    for (label, shot) in [
+        ("scene", json!({"camera":"camera"})),
+        ("fixed", json!({"tracks":{"eye":[40,6,9],"target":[30,0,0]},
+            "lights":{"key":{"tracks":{"position":[35,4,0],"target":[30,0,0],"lumens":900}}}})),
+        ("damped", json!({"follow":"hero","lookAt":"hero","dampingFrames":6,"tracks":{"eye":[0,3,8],"target":[0,1,0]}})),
+    ] {
+        let mut shot = shot;
+        shot["id"] = json!("a");
+        shot["range"] = json!([0, 48]);
+        let seq: timeline::Sequence = serde_json::from_value(json!({
+            "version":1,"title":"Shift","fps":[24,1],"sensorMm":36,"aspect":[16,9],"startTick":60,"shots":[shot]
+        }))
+        .unwrap();
+        seq.validate(&p).unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None).unwrap();
+        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        let cameras = (0..48).map(|f| director.camera(&seq.shots[0], f64::from(f)).unwrap()).collect::<Vec<_>>();
+        // At 40 m/s the hero is a frame further in 1.67 m.
+        let step = if label == "damped" { 40. / 24. } else { 0. };
+        let mut shifts = 0;
+        for pair in cameras.windows(2) {
+            let moved = take.moved(pair[0].tick, pair[1].tick);
+            shifts += usize::from(moved.x != 0.);
+            for (a, b) in [(pair[0].eye, pair[1].eye), (pair[0].target, pair[1].target)] {
+                let way = b - (a + moved);
+                // The damping window is cut off at the ends of the shot.
+                assert!((way.x - step).abs() <= step * 0.6 + 1e-3 && way.y.abs() < 1e-3, "{label} {}: {way}", pair[1].tick);
+            }
+        }
+        assert!(shifts >= 1, "{label}: the frame never moved");
+        for c in cameras.iter().filter(|_| label == "fixed") {
+            let lamp: [f64; 3] = serde_json::from_value(c.lighting["filmLights"][0]["position"].clone()).unwrap();
+            let moved = take.moved(cameras[0].tick, c.tick);
+            assert_eq!(glam::DVec3::from(lamp), glam::dvec3(35., 4., 0.) + moved);
+        }
+    }
+}
