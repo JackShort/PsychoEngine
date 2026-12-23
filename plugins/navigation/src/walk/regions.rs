@@ -28,12 +28,15 @@ impl Network {
             for edge in &span.edges {
                 let j = edge.to as usize;
                 let both = edge.link.is_none() && layer.joined(edge.to, i as Cell);
-                if (both && j < i) || blocked[j] || v.edge(i as Cell, edge)?.is_some() {
+                if (both && j < i) || blocked[j] {
                     continue;
                 }
-                outgoing[i].push(j);
-                incoming[j].push(i);
-                if both {
+                if v.edge(i as Cell, edge)?.is_none() {
+                    outgoing[i].push(j);
+                    incoming[j].push(i);
+                }
+                // What hangs over a step can leave one of the two ways open.
+                if both && v.edge(edge.to, &graph::Edge { to: i as Cell, ..*edge })?.is_none() {
                     outgoing[j].push(i);
                     incoming[i].push(j);
                 }

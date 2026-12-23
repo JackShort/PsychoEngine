@@ -650,8 +650,8 @@ impl Physics {
 
 impl QueryIndex<'_> {
     /// Whether a kinematic body that isn't in the world can walk straight from
-    /// one point to another, `stride` metres a tick, among the still bodies of
-    /// this index.
+    /// one point to another, `stride` metres a tick, among the bodies of this
+    /// index, held still. It passes through the body `ignore`.
     ///
     /// The points say where floors are. A rounded foot closer than its radius
     /// to a step can't stand on one, so the walk starts in front of a step
@@ -664,6 +664,7 @@ impl QueryIndex<'_> {
         [from, to]: [[f32; 3]; 2],
         stride: f32,
         request: &CharacterMove,
+        ignore: Option<&str>,
     ) -> Result<bool> {
         let foot = match body.shape {
             Shape::Capsule { radius, .. } => f64::from(radius),
@@ -675,7 +676,7 @@ impl QueryIndex<'_> {
         let mut entry = alone.0.bodies.remove("walker").unwrap();
         let mut request = request.clone();
         let depth = f64::from(request.snap_distance) + 3. * SKIN;
-        let start = self.controller(terrain, &entry, &request);
+        let start = self.controller(terrain, &entry, &request, ignore);
         let mut p = vec(from);
         if let Some(rise) = start.tread(p, Q::IDENTITY, f64::from(request.step_height))? {
             let back = p - toward * foot;
@@ -729,7 +730,7 @@ impl QueryIndex<'_> {
             } else {
                 V::NEG_Y * f64::from(request.step_height)
             });
-            let moved = self.controller(terrain, &entry, &request).plan()?;
+            let moved = self.controller(terrain, &entry, &request, ignore).plan()?;
             if distance - (vec(to) - vec(moved.translation)).with_y(0.).length() < 0.5 * step {
                 idle += 1;
             }
@@ -742,6 +743,7 @@ impl QueryIndex<'_> {
         terrain: &'a Terrain,
         entry: &'a Entry,
         request: &'a CharacterMove,
+        ignore: Option<&str>,
     ) -> Controller<'a> {
         Controller {
             physics: self.physics,
@@ -756,6 +758,7 @@ impl QueryIndex<'_> {
                 layer: entry.body.layer,
                 mask: entry.body.mask,
                 terrain: entry.body.terrain,
+                ignore: ignore.map(str::to_string),
                 limit: 1,
                 ..Default::default()
             },

@@ -85,6 +85,7 @@ impl PackedLayer {
             && self
                 .seams_ortho
                 .iter()
+                .chain(&self.seams_once)
                 .all(|s| span(s.from) && remote(s.col))
             && self
                 .seams_diag

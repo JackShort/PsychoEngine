@@ -92,6 +92,10 @@ pub(crate) struct PackedLayer {
     pub extra: Vec<ExtraEdge>,
     pub seams_ortho: Vec<OrthoSeam>,
     pub seams_diag: Vec<DiagSeam>,
+    /// Steps out of the tile that a low ceiling leaves open in this direction
+    /// only. The neighbouring tile holds those that lead in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seams_once: Vec<OrthoSeam>,
 }
 
 impl PackedLayer {
@@ -114,9 +118,11 @@ impl PackedLayer {
             + self.extra.len() * std::mem::size_of::<ExtraEdge>()
             + self.seams_ortho.len() * std::mem::size_of::<OrthoSeam>()
             + self.seams_diag.len() * std::mem::size_of::<DiagSeam>()
+            + self.seams_once.len() * std::mem::size_of::<OrthoSeam>()
     }
     fn seams(&self) -> usize {
         self.seams_ortho.len()
+            + self.seams_once.len()
             + self
                 .seams_diag
                 .iter()
@@ -284,6 +290,7 @@ pub fn bake_in(
         let mut extra = Vec::new();
         let mut seams_ortho = Vec::new();
         let mut seams_diag = Vec::new();
+        let mut seams_once = Vec::new();
         for (u, &src_i) in kept_src.iter().enumerate() {
             let s = &layer.spans[src_i];
             let u16_idx = u as u16;
@@ -359,11 +366,10 @@ pub fn bake_in(
                             });
                         }
                     }
-                    // Joining tiles opens a seam both ways, so leave out a step that
-                    // a low ceiling lets a follower take in one direction only.
-                    (PackedTarget::Remote(..), None) if !layer.joined(e.to, src_i as Cell) => {}
                     (PackedTarget::Remote(col, y), None) => {
-                        seams_ortho.push(OrthoSeam {
+                        let both = layer.joined(e.to, src_i as Cell);
+                        let seams = if both { &mut seams_ortho } else { &mut seams_once };
+                        seams.push(OrthoSeam {
                             from: u16_idx,
                             col,
                             y,
@@ -394,6 +400,7 @@ pub fn bake_in(
                 extra,
                 seams_ortho,
                 seams_diag,
+                seams_once,
             },
         );
     }
@@ -417,6 +424,8 @@ pub struct Tiled {
     pub cells: Vec<[i32; 3]>,
     /// Adjacent live cells joined by at least one seam edge or authored link.
     pub joined: BTreeSet<([i32; 3], [i32; 3])>,
+    /// Adjacent live cells, from and to, with a seam edge open that way only.
+    pub once: BTreeSet<([i32; 3], [i32; 3])>,
     /// Span ranges of each cell per profile.
     pub ranges: BTreeMap<String, Vec<([i32; 3], u32, u32)>>,
     pub exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
@@ -433,6 +442,10 @@ impl std::fmt::Debug for Tiled {
 impl Tiled {
     pub fn live(&self, c: [i32; 3]) -> bool {
         self.cells.binary_search(&c).is_ok()
+    }
+    /// Whether an edge leads from one live cell into the adjacent one.
+    pub fn leads(&self, from: [i32; 3], to: [i32; 3]) -> bool {
+        self.joined.contains(&(from.min(to), from.max(to))) || self.once.contains(&(from, to))
     }
     /// Frame offset of a cell centre.
     pub fn offset(&self, c: [i32; 3]) -> [f32; 3] {
@@ -730,6 +743,7 @@ fn finish_layer_seams(
     region: &Config,
     terrain: Option<&Terrain>,
     joined: &mut BTreeSet<([i32; 3], [i32; 3])>,
+    once: &mut BTreeSet<([i32; 3], [i32; 3])>,
     touched: &mut Vec<u32>,
 ) -> Result<()> {
     let width = layer.grid.width as i64;
@@ -764,13 +778,18 @@ fn finish_layer_seams(
             }
         };
 
-        for s in &packed.seams_ortho {
+        let ortho = packed.seams_ortho.iter().map(|s| (s, true));
+        for (s, both) in ortho.chain(packed.seams_once.iter().map(|s| (s, false))) {
             let Some((to, cell)) = resolve(PackedTarget::Remote(s.col, s.y), layer) else {
                 continue;
             };
             let from = base + u32::from(s.from);
             if cell != *c {
-                joined.insert((*c.min(&cell), *c.max(&cell)));
+                if both {
+                    joined.insert((*c.min(&cell), *c.max(&cell)));
+                } else {
+                    once.insert((*c, cell));
+                }
             }
             let edge = Edge {
                 to,
@@ -779,7 +798,9 @@ fn finish_layer_seams(
                 sides: None,
             };
             layer.spans[from as usize].edges.push(edge);
-            resolved_seams.push((from, edge));
+            if both {
+                resolved_seams.push((from, edge));
+            }
             touched.push(from);
         }
         for s in &packed.seams_diag {
@@ -805,8 +826,8 @@ fn finish_layer_seams(
         }
     }
 
-    // A seam edge baked on one side only still joins both directions.
-    // Passages open one way only are never written as seams.
+    // A seam edge baked on one side only still joins both directions, unless
+    // its bake found the way back closed.
     let mut extra_rev = Vec::new();
     for (from, e) in resolved_seams {
         if !layer.spans[e.to as usize]
@@ -936,6 +957,7 @@ pub fn assemble_in(
     let (region, grid, x0, z0) = prepare_region_config(config, size, origin, initial, &cells)?;
     let mut layers = BTreeMap::new();
     let mut joined = BTreeSet::new();
+    let mut once = BTreeSet::new();
     let mut ranges = BTreeMap::new();
     let mut total = 0;
 
@@ -994,6 +1016,7 @@ pub fn assemble_in(
             &region,
             terrain,
             &mut joined,
+            &mut once,
             &mut touched,
         )?;
         layers.insert(name.clone(), layer);
@@ -1014,6 +1037,7 @@ pub fn assemble_in(
             side: k,
             cells,
             joined,
+            once,
             ranges,
             exists,
         })),
@@ -1065,6 +1089,7 @@ pub fn update_in(
 
     let mut layers = BTreeMap::new();
     let mut joined = BTreeSet::new();
+    let mut once = BTreeSet::new();
     let mut ranges = BTreeMap::new();
     let mut total = 0;
 
@@ -1200,6 +1225,7 @@ pub fn update_in(
             &region,
             terrain,
             &mut joined,
+            &mut once,
             &mut touched,
         )?;
         layers.insert(name.clone(), layer);
@@ -1220,6 +1246,7 @@ pub fn update_in(
             side: k,
             cells,
             joined,
+            once,
             ranges,
             exists,
         })),

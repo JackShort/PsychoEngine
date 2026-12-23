@@ -1,7 +1,7 @@
 //! Long-range goals in streamed worlds. A coarse route over the cell grid
-//! assumes unloaded cells are passable, joins live cells only where their
-//! tiles share a seam and forgets seams the follower failed to cross. The
-//! follower walks to the seam at the end of the live prefix of that route,
+//! assumes unloaded cells are passable, joins live cells only where a seam of
+//! their tiles leads across and forgets seams the follower failed to cross.
+//! The follower walks to the seam at the end of the live prefix of that route,
 //! and the route refines whenever the live set changes. Every input is
 //! committed state, so load timing never changes a decision.
 use super::*;
@@ -76,7 +76,7 @@ fn route(t: &Tiled, from: C3, to: C3, blocked: &[(C3, C3)]) -> Option<Vec<C3>> {
                 continue;
             };
             let p = pair(c, n);
-            if !(t.exists)(n) || blocked.binary_search(&p).is_ok() || (t.live(c) && t.live(n) && !t.joined.contains(&p)) {
+            if !(t.exists)(n) || blocked.binary_search(&p).is_ok() || (t.live(c) && t.live(n) && !t.leads(c, n)) {
                 continue;
             }
             if best.get(&n).is_none_or(|&b| g + 1 < b) {

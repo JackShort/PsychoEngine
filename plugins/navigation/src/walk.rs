@@ -70,6 +70,7 @@ pub(super) trait ProfileExt {
     fn filter(&self, ignore: Option<&str>) -> QueryFilter;
     fn floor_normal(&self) -> f32;
     fn shape(&self) -> (Shape, f32);
+    fn crown(&self, by: f32) -> (Shape, f32);
     fn check_actor(&self, physics: &Physics, id: &str) -> Result<Point>;
 }
 
@@ -106,6 +107,14 @@ impl ProfileExt for Profile {
             },
             step + radius + half_height + 0.003,
         )
+    }
+    /// The same body with its crown higher or lower, and the same underside.
+    fn crown(&self, by: f32) -> (Shape, f32) {
+        let (Shape::Capsule { radius, half_height }, lift) = self.shape() else {
+            unreachable!()
+        };
+        let by = (by * 0.5).max(-half_height);
+        (Shape::Capsule { radius, half_height: half_height + by }, lift + by)
     }
     fn check_actor(&self, physics: &Physics, id: &str) -> Result<Point> {
         let b = physics

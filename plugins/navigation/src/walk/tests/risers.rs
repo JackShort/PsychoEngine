@@ -205,7 +205,8 @@ fn the_access_to_a_riser_can_be_on_a_continuous_slope() {
 fn a_walker_takes_every_step_under_a_low_ceiling_that_its_route_promises() {
     // 1.54 m tall, a 20 cm riser and 29.5 cm of step height. The ceiling runs
     // over both floors, or begins with the upper one.
-    for over in [-3., 0.] {
+    // As a body that may move, the ceiling is checked against the finished mesh.
+    for (over, kind) in [-3., 0.].into_iter().flat_map(|z| [(z, BodyKind::Static), (z, BodyKind::Kinematic)]) {
         // The bake wants its padding, 12 mm here, over the head as well.
         for (gap, fits) in [(0.5, true), (0.05, true), (0.02, true), (0.01, false), (-0.002, false)] {
             let mut physics = Physics::default();
@@ -216,7 +217,8 @@ fn a_walker_takes_every_step_under_a_low_ceiling_that_its_route_promises() {
                 ("lid", [-1., lid, over], [1., lid + 0.3, 3.]),
             ] {
                 let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
-                wall(&mut physics, name, BodyKind::Static, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
+                let kind = if name == "lid" { kind } else { BodyKind::Static };
+                wall(&mut physics, name, kind, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
             }
             let (t, mut p, prior, g) = stairs([0.3125, 16.77012, -1.5625], [0.3125, 16.2, 1.5625], 0.295, None);
             let walker = p.body("walker").unwrap().clone();
@@ -227,17 +229,57 @@ fn a_walker_takes_every_step_under_a_low_ceiling_that_its_route_promises() {
             let plan = m.route(&t, &p, &parse(route), MAX_EXPANSIONS).unwrap();
             let run = travel::travel(&m, &t, &mut p, &g, 160, 13);
             let arrived = run.arrived.contains_key("walker");
-            assert_eq!(plan["reachable"], fits, "{over} {gap} {plan}");
-            assert_eq!(arrived, fits, "{over} {gap} {:?}", run.agents.report("walker"));
+            assert_eq!(plan["reachable"], fits, "{over} {kind:?} {gap} {plan}");
+            assert_eq!(arrived, fits, "{over} {kind:?} {gap} {:?}", run.agents.report("walker"));
         }
     }
 }
 
+/// The region of a streamed world with 4 m cells, two in a row along Z. The
+/// first is centred on the frame, so the tiles meet at `z = 2`.
+fn two_tiles(c: &Config, t: &Terrain, p: &Physics) -> Mesh {
+    let tiles = [0, 1].map(|cell| {
+        let mut own = Physics::default();
+        for (id, pose) in p.poses() {
+            let body = p.body(id).unwrap();
+            if body.kind == BodyKind::Static {
+                let [x, y, z] = pose.translation;
+                own.insert(id, body, [x, y, z - 4. * cell as f32], pose.rotation).unwrap();
+            }
+        }
+        ([0, 0, cell], Arc::new(tiles::bake(c, 4, t, -2., &own).unwrap()))
+    });
+    let exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync> =
+        Arc::new(|c| c[0] == 0 && c[1] == 0 && (0..2).contains(&c[2]));
+    let join = |tiles: &[_]| tiles::assemble(c, 4, [0; 3], -2., tiles, exists.clone()).unwrap();
+    let mesh = join(&tiles);
+    // The second cell may also arrive later.
+    let first = join(&tiles[..1]);
+    let grown = tiles::update_in(&first, c, 4, [0; 3], [0; 3], -2., None, &tiles, exists.clone()).unwrap();
+    let edges = |m: &Mesh| m.layers["walk"].spans.iter().map(|s| json!(s.edges)).collect::<Vec<_>>();
+    assert_eq!(edges(&mesh), edges(&grown));
+    mesh
+}
+
 #[test]
 fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
+    for (tiled, kind) in [
+        (false, BodyKind::Static),
+        (true, BodyKind::Static),
+        (false, BodyKind::Kinematic),
+        (true, BodyKind::Kinematic),
+    ] {
+        lintels(tiled, kind);
+    }
+}
+
+/// The step lies near the line between two cells, which with `tiled` is also
+/// the line between two tiles. A kinematic lintel isn't part of the mesh.
+fn lintels(tiled: bool, kind: BodyKind) {
     // A lintel 20 cm deep ends `gap` before a 20 cm step at z = `shift`, with
     // `room` over the head of a 1.8 m body on the lower floor. The body rises
     // where its foot meets the step, up to 30 cm before it.
+    let line = if tiled { 2. } else { 0. };
     let mut only_down = 0;
     for (shift, room, gap, up, down) in [
         (0.02, 0.05, 0.1, false, false),
@@ -249,7 +291,7 @@ fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
         (0.48, 0.1, 0.4, false, true),
     ] {
         only_down += usize::from(down && !up);
-        let (low, high) = ([0.25, 0., -1.75], [0.25, 0.2, 1.75]);
+        let (low, high) = ([0.25, 0., line - 1.75], [0.25, 0.2, line + 1.75]);
         for (from, to, fits) in [(low, high, up), (high, low, down)] {
             let mut p = Physics::default();
             for (name, lo, hi) in [
@@ -257,8 +299,9 @@ fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
                 ("upper", [-1., -1., shift], [1., 0.2, 3.]),
                 ("lintel", [-1., 1.8 + room, shift - gap - 0.2], [1., 3., shift - gap]),
             ] {
-                let (lo, hi) = (Vec3::from(lo), Vec3::from(hi));
-                wall(&mut p, name, BodyKind::Static, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
+                let (lo, hi) = (Vec3::from(lo) + Vec3::Z * line, Vec3::from(hi) + Vec3::Z * line);
+                let kind = if name == "lintel" { kind } else { BodyKind::Static };
+                wall(&mut p, name, kind, ((lo + hi) * 0.5).to_array(), ((hi - lo) * 0.5).to_array());
             }
             let walker = Body {
                 kind: BodyKind::Kinematic,
@@ -270,10 +313,10 @@ fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
             let c = parse(json!({"bounds":[-1,-3,1,3],"avoidance":{"enabled":false},
                 "profiles":{"walk":{"terrain":false}}}));
             let t = flat();
-            let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+            let m = if tiled { two_tiles(&c, &t, &p) } else { Mesh::bake(&c, &t, -2., &p).unwrap() };
             let route = parse(json!({"actor":"walker","to":to}));
             let plan = m.route(&t, &p, &route, MAX_EXPANSIONS).unwrap();
-            assert_eq!(plan["reachable"], fits, "{shift} {room} {gap} {from:?} {plan}");
+            assert_eq!(plan["reachable"], fits, "{tiled} {kind:?} {shift} {room} {gap} {from:?} {plan}");
             // From below, the upper floor is a region that only leads here.
             if down && !up && from == low {
                 let all = m.regions(&t, &p, "walk", Some("walker"), None, (0, 9)).unwrap();
@@ -286,7 +329,7 @@ fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
             let g = goals(json!({"walker":{"to":to,"speed":1.4,"acceptance":0.13}}));
             let run = travel::travel(&m, &t, &mut p, &g, 260, 13);
             let r = run.agents.report("walker");
-            assert_eq!(run.arrived.contains_key("walker"), fits, "{shift} {room} {gap} {from:?} {r:?}");
+            assert_eq!(run.arrived.contains_key("walker"), fits, "{tiled} {kind:?} {shift} {room} {gap} {from:?} {r:?}");
             // The controller alone, without a route, agrees.
             if !fits {
                 let start = BodyAction::Teleport { translation: [from[0], from[1] + 0.901, from[2]], rotation: UNIT };
@@ -297,7 +340,7 @@ fn a_route_past_a_lintel_beside_a_step_leads_where_a_walker_gets_through() {
                     p.step_at(&t, -2., tick).unwrap();
                 }
                 let z = p.pose("walker").unwrap().translation[2];
-                assert!((z - from[2]).abs() < 3., "{shift} {room} {gap} {from:?} {z}");
+                assert!((z - from[2]).abs() < 3., "{tiled} {kind:?} {shift} {room} {gap} {from:?} {z}");
             }
         }
     }

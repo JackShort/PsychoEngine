@@ -28,6 +28,9 @@ impl Block {
 /// profile in a tick. A view adds the querying actor and its own revision.
 pub(super) struct Shared<'a> {
     index: QueryIndex<'a>,
+    /// The same bodies with those of the bake, once something hangs low over
+    /// a step and the character controller has to try it.
+    whole: std::cell::OnceCell<QueryIndex<'a>>,
     pub moved: Vec<String>,
     live: Vec<(&'a str, Point, [f32; 4])>,
     stamp: String,
@@ -81,6 +84,7 @@ impl<'a> Shared<'a> {
         let index = physics.query_index_where(include);
         Ok(Self {
             index,
+            whole: Default::default(),
             moved,
             live,
             stamp,
@@ -305,7 +309,52 @@ impl<'a> View<'a> {
                 }
             }
         }
-        self.blocked(self.at(n), self.at(e.to), None)
+        self.passage(&self.layer.spans[n as usize], &self.layer.spans[e.to as usize])
+    }
+    /// The way from one floor to the next. On a step a body rises before it or
+    /// comes down behind it, so a straight line doesn't tell what its head
+    /// meets there. What hangs low over a step can shut it one way only.
+    fn passage(&self, a: &bake::Span, b: &bake::Span) -> Result<Option<Block>> {
+        let p = self.profile();
+        let straight = self.blocked(a.at, b.at, None)?;
+        if !p.medium.is_walk() || !a.steps(b) {
+            return Ok(straight);
+        }
+        let ignore = self.ignore.as_deref();
+        let hit = |shape, a, b| -> Result<Option<Block>> {
+            let hit = bake::swept(&self.shared.index, self.terrain, shape, p.filter(ignore), a, b)?;
+            Ok(hit.map(|h| Block::new("obstacle", Some(&h.id), None)))
+        };
+        let block = match straight {
+            Some(block) => block,
+            // On two level treads a body is never higher than on the upper one.
+            None => {
+                let level = a.normal[1].min(b.normal[1]) >= 0.99999;
+                let (_, high, front) = graph::tread(p, a.at, b.at);
+                let crown = p.crown(if level { 0. } else { p.step_height });
+                match hit(crown, [front[0], high[1], front[2]], high)? {
+                    Some(block) => block,
+                    None => return Ok(None),
+                }
+            }
+        };
+        // No room to stand at one end, or something in the way of the torso.
+        if self.blocked(b.at, b.at, None)?.is_some()
+            || hit(p.crown(-p.step_height), a.at, b.at)?.is_some()
+            || self.blocked(a.at, a.at, None)?.is_some()
+        {
+            return Ok(Some(block));
+        }
+        // It hangs beside the step. The character controller has to try.
+        let whole = self.shared.whole.get_or_init(|| {
+            let live = &self.shared.moved;
+            self.physics.query_index_where(|id, b, _| {
+                b.kind == BodyKind::Static && !b.sensor
+                    || live.binary_search_by(|x| x.as_str().cmp(id)).is_ok()
+            })
+        });
+        let free = graph::walk(whole, self.terrain, p, ignore, [a.at, b.at])?;
+        Ok((!free).then_some(block))
     }
     pub fn links(&self) -> Result<Vec<Value>> {
         self.mesh.config.links.iter().enumerate().map(|(i,l)|{

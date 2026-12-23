@@ -59,6 +59,13 @@ fn height(s: &Span, x: f32, z: f32) -> f32 {
     y - ((x - u) * i + (z - v) * k) / j
 }
 
+impl Span {
+    /// Whether the way to a neighbour leads over a step, not along one slope.
+    pub(super) fn steps(&self, to: &Span) -> bool {
+        (height(self, to.at[0], to.at[2]) - to.at[1]).abs() > 0.05
+    }
+}
+
 pub(super) trait LinkExt {
     fn crosses(&self, a: Point, b: Point, radius: f32) -> bool;
 }
@@ -82,6 +89,36 @@ impl LinkExt for Link {
         let w = a.lerp(b, u / (u - v));
         w.length() <= self.width * 0.5 + radius
     }
+}
+
+/// The lower and the higher end of a step, and how far before the lower one a
+/// foot can meet it: up to its radius.
+pub(super) fn tread(p: &Profile, a: Point, b: Point) -> (Point, Point, Point) {
+    let (low, high) = if a[1] < b[1] { (a, b) } else { (b, a) };
+    let back = (Vec3::from(low) - Vec3::from(high)).with_y(0.).normalize_or_zero() * p.radius;
+    (low, high, (Vec3::from(low) + back).to_array())
+}
+/// Whether the character controller gets from one floor to another among the
+/// bodies of an index, except `ignore`.
+pub(super) fn walk(
+    index: &QueryIndex<'_>,
+    terrain: &Terrain,
+    p: &Profile,
+    ignore: Option<&str>,
+    ends: [Point; 2],
+) -> Result<bool> {
+    // The head keeps the padding of the sweeps. They have seen the sides.
+    let half = (p.height + p.padding + 0.003) * 0.5;
+    let body = Body {
+        kind: BodyKind::Kinematic,
+        shape: Shape::Capsule { radius: p.radius, half_height: half - p.radius },
+        layer: p.layer,
+        mask: p.mask,
+        terrain: p.terrain,
+        ..Default::default()
+    };
+    let ends = ends.map(|[x, y, z]| [x, y + half, z]);
+    index.walk(terrain, &body, ends, STRIDE, &p.controller([0.; 3]), ignore)
 }
 
 impl Context<'_> {
@@ -125,8 +162,7 @@ impl Context<'_> {
                 return Ok([false; 2]);
             }
         }
-        let step = (height(a, b.at[0], b.at[2]) - b.at[1]).abs() > 0.05;
-        self.clear(p, a.at, b.at, step)
+        self.clear(p, a.at, b.at, a.steps(b))
     }
     /// The body's way there and back past ceilings and walls. A straight
     /// sweep tells for one floor or slope, and for a step with room over it.
@@ -140,24 +176,13 @@ impl Context<'_> {
         let free = |shape, a, b| -> Result<bool> {
             Ok(bake::swept(self.index, self.terrain, shape, p.filter(None), a, b)?.is_none())
         };
-        let (Shape::Capsule { radius, half_height }, lift) = p.shape() else {
-            unreachable!()
-        };
-        // The body with its crown up to a step higher or lower.
-        let crown = |by: f32| {
-            let by = (by * 0.5).max(-half_height);
-            (Shape::Capsule { radius, half_height: half_height + by }, lift + by)
-        };
-        // A foot meets the step up to its radius before the lower point.
-        let (low, high) = if a[1] < b[1] { (a, b) } else { (b, a) };
-        let back = (Vec3::from(low) - Vec3::from(high)).with_y(0.).normalize_or_zero() * p.radius;
-        let front = (Vec3::from(low) + back).to_array();
-        if free(crown(p.step_height), a, b)?
-            && (!step || free(crown(p.step_height), front, low)?)
+        let (low, _, front) = tread(p, a, b);
+        if free(p.crown(p.step_height), a, b)?
+            && (!step || free(p.crown(p.step_height), front, low)?)
         {
             return Ok([true; 2]);
         }
-        if !free(crown(-p.step_height), a, b)? {
+        if !free(p.crown(-p.step_height), a, b)? {
             return Ok([false; 2]);
         }
         // A level floor without a sill.
@@ -165,22 +190,8 @@ impl Context<'_> {
         if (a[1] - b[1]).abs() < 0.005 && free((foot, p.radius + 0.005), a, b)? {
             return Ok([free(p.shape(), a, b)?; 2]);
         }
-        Ok([self.walk(p, a, b)?, self.walk(p, b, a)?])
-    }
-    fn walk(&self, p: &Profile, from: Point, to: Point) -> Result<bool> {
-        // The head keeps the padding of the sweeps. They have seen the sides.
-        let half = (p.height + p.padding + 0.003) * 0.5;
-        let body = Body {
-            kind: BodyKind::Kinematic,
-            shape: Shape::Capsule { radius: p.radius, half_height: half - p.radius },
-            layer: p.layer,
-            mask: p.mask,
-            terrain: p.terrain,
-            ..Default::default()
-        };
-        let centre = |[x, y, z]: Point| [x, y + half, z];
-        let ends = [centre(from), centre(to)];
-        self.index.walk(self.terrain, &body, ends, STRIDE, &p.controller([0.; 3]))
+        let walk = |ends| walk(self.index, self.terrain, p, None, ends);
+        Ok([walk([a, b])?, walk([b, a])?])
     }
     fn inspect_link(
         &self,
