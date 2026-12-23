@@ -70,3 +70,19 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Shared<V> {
         BTreeMap::deserialize(d).map(Self::from)
     }
 }
+
+/// Looks up ascending keys by walking along a sorted map. For most of the keys
+/// of a large map that takes far fewer string comparisons than a search each.
+pub(crate) struct Along<'a, V> {
+    rest: std::iter::Peekable<btree_map::Iter<'a, String, V>>,
+}
+impl<'a, V> Along<'a, V> {
+    pub fn new(map: &'a BTreeMap<String, V>) -> Self {
+        Self { rest: map.iter().peekable() }
+    }
+    /// Every call needs a key after the one before.
+    pub fn get(&mut self, key: &str) -> Option<&'a V> {
+        while self.rest.next_if(|(k, _)| k.as_str() < key).is_some() {}
+        self.rest.next_if(|(k, _)| *k == key).map(|(_, v)| v)
+    }
+}

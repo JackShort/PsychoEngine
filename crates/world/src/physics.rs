@@ -923,6 +923,13 @@ impl Physics {
             .iter()
             .map(|(id, entry)| (id.as_str(), &entry.pose))
     }
+    /// Every body with its pose, in the order of the IDs.
+    pub fn bodies(&self) -> impl ExactSizeIterator<Item = (&str, &Body, &Pose)> {
+        self.0
+            .bodies
+            .iter()
+            .map(|(id, entry)| (id.as_str(), &*entry.body, &entry.pose))
+    }
     /// World-space axis-aligned bounding box `(min, max)` of a body in metres.
     pub fn bounds(&self, id: &str) -> Option<([f32; 3], [f32; 3])> {
         let entry = self.0.bodies.get(id)?;

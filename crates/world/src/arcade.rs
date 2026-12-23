@@ -1243,10 +1243,16 @@ impl Arcade{
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
         let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
+        let mut poses=crate::shared::Along::new(&self.poses);
+        let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
+        let mut bodies=self.physics.bodies().peekable();
         for (key,spec) in &stage.actors{
-            if !self.poses.contains_key(key){continue}
-            if self.sdk.as_ref().is_some_and(|s|!s.members.contains_key(key)){continue}
-            if !spec.receive.unwrap_or_else(||!self.physics.body(key).is_some_and(|b|b.kind==BodyKind::Static)){continue}
+            if spec.receive==Some(false)||poses.get(key).is_none(){continue}
+            if members.as_mut().is_some_and(|m|m.get(key).is_none()){continue}
+            if spec.receive.is_none(){
+                while bodies.next_if(|(id,..)|*id<key.as_str()).is_some(){}
+                if bodies.peek().is_some_and(|(id,b,_)|id==key&&b.kind==BodyKind::Static){continue}
+            }
             receiving+=1;
             if sdk_managed{continue}
             if projection.is_some_and(|v|!v.includes(key)){continue}
@@ -2090,8 +2096,10 @@ impl State{
         }
         if !game.physics.is_empty()&&!locks.has("physics"){
             game.step_bodies(stage,tick,&locks)?;
+            let mut targets=game.poses.iter_mut().peekable();
             for(id,body)in game.physics.poses(){
-                let Some(target)=game.poses.get_mut(id)else{
+                while targets.next_if(|(key,_)|key.as_str()<id).is_some(){}
+                let Some((_,target))=targets.next_if(|(key,_)|*key==id)else{
                     if game.physics.cell_owner(id).is_some(){continue}
                     return Err("missing actor in physics step".into())
                 };

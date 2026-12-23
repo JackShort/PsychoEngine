@@ -73,8 +73,7 @@ impl<'a> Shared<'a> {
                 && b.layer & profile.mask != 0
         };
         let mut live = vec![];
-        for (id, p) in physics.poses() {
-            let body = physics.body(id).unwrap();
+        for (id, body, p) in physics.bodies() {
             if include(id, body, p) && p.enabled {
                 live.push((id, p.translation, p.rotation))
             }

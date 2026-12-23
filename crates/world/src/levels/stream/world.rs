@@ -30,7 +30,7 @@ pub struct World {
     pub(super) shared: Vec<usize>,
     /// Shared roots that would have no pose, although their tree holds something that has a place.
     pub(super) scenery: Set<usize>,
-    homes: Map<String, Cell>,
+    homes: Map<String, Home>,
     stamped: Set<String>,
     cache: Mutex<Map<Cell, Arc<Content>>>,
     /// Shared derived data for every region of this world.
@@ -43,6 +43,12 @@ pub struct World {
     pub(super) region_cache: Mutex<Option<region::CachedRegion>>,
     /// Milliseconds the warm worker waits before each cell. Tests and tools.
     pub delay: std::sync::atomic::AtomicU32,
+}
+/// Where an authored actor belongs.
+struct Home {
+    cell: Cell,
+    /// The root of a tree that can leave the cell.
+    roams: bool,
 }
 impl std::fmt::Debug for World {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -158,12 +164,12 @@ impl World {
             let members = tree(i);
             let root_is_actor = actor(e) || (sg && members.len() > 1);
             if root_is_actor {
-                world.homes.insert(e.id.clone(), cell);
+                world.homes.insert(e.id.clone(), Home { cell, roams: mobile(&e.components) });
             }
             for &child_idx in &members[1..] {
                 let child = &entities[child_idx];
                 if sg || actor(child) {
-                    world.homes.insert(child.id.clone(), cell);
+                    world.homes.insert(child.id.clone(), Home { cell, roams: false });
                 }
             }
             world.roots.entry(cell).or_default().push(Root { tree: members, local });
@@ -267,9 +273,22 @@ impl World {
     }
     /// Authored or stamped home cell of a cell-owned actor.
     pub fn home(&self, id: &str) -> Option<Cell> {
-        self.homes.get(id).copied().or_else(|| {
-            let cell = stamp::home(id)?;
-            (self.stamped.contains(id.split('.').next()?) && self.exists(cell)).then_some(cell)
+        self.homes.get(id).map(|h| h.cell).or_else(|| self.stamped_home(id))
+    }
+    fn stamped_home(&self, id: &str) -> Option<Cell> {
+        let cell = stamp::home(id)?;
+        (self.stamped.contains(id.split('.').next()?) && self.exists(cell)).then_some(cell)
+    }
+    /// Those of `actors` that may have left their home cell, with that cell:
+    /// authored roots that can move, and everything from a stamp.
+    pub(super) fn roaming<'a, V>(&self, actors: &'a Map<String, V>) -> impl Iterator<Item = (&'a String, Cell, &'a V)> {
+        let mut homes = crate::shared::Along::new(&self.homes);
+        actors.iter().filter_map(move |(id, v)| {
+            let cell = match homes.get(id) {
+                Some(h) => h.roams.then_some(h.cell),
+                None => self.stamped_home(id),
+            }?;
+            Some((id, cell, v))
         })
     }
     /// Terrain source of a cell: a named scene's override or the base.

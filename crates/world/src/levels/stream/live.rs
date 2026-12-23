@@ -489,10 +489,9 @@ impl Arcade {
         self.release_actors_batch(&static_release)?;
 
         // Residency: a cell-owned mobile actor (and its Scene Graph subtree) outside every live cell parks.
-        let movers = self
-            .poses
-            .iter()
-            .filter_map(|(id, p)| Some((id.clone(), w.home(id)?, p.translation, p.rotation)))
+        let movers = w
+            .roaming(&self.poses)
+            .map(|(id, home, p)| (id.clone(), home, p.translation, p.rotation))
             .collect::<Vec<_>>();
         let mut park_release = vec![];
         for (id, home, at, rotation) in movers {
