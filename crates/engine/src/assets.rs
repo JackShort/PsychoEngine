@@ -19,7 +19,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     out.extend(stamped.into_iter().filter(|k|p.scene.prefabs.get(*k).and_then(|c|c.light.as_ref()?.profile.as_ref()).is_some_and(|q|q.asset==id)).map(|k|format!("prefab:{k}/light")));
     out.extend(world::levels::stream::stamped_visuals(p).into_iter().filter(|(_,v)|v.uses(id)).map(|(k,_)|format!("prefab:{k}/visual")).collect::<BTreeSet<_>>());
     out.extend(p.game.terrain().users(id));
-    out.extend(crate::geometry::collision_users(p,id));
+    out.extend(collision_users(p,id));
     for kind in ["fonts","images"]{
         if p.ui[kind].as_object().is_some_and(|refs|refs.values().any(|v|v.as_str()==Some(id))){out.push(format!("ui:{kind}"))}
     }
@@ -135,7 +135,7 @@ pub fn source_usage(p:&Project)->Value{
 }
 pub fn check_rights(p:&Project)->Result<()>{
     validate(p)?;
-    crate::geometry::check_collision_rights(p)?;
+    check_collision_rights(p)?;
     for(k,asset)in &p.assets{
         if !users(p,k).is_empty(){ensure!(asset.distribute,"{k} lacks permission to distribute with the exported game")}
     }
@@ -151,6 +151,59 @@ pub fn check_sources(root:&Path,p:&Project)->Result<()>{
     let more=gone.len().saturating_sub(NAMED);
     ensure!(gone.is_empty(),"the source files of these assets are missing from the project folder: {}{}",gone[..gone.len()-more].join(", "),if more>0{format!(" and {more} more")}else{String::new()});
     Ok(())
+}
+const GEOMETRY_RECIPE_PREFIX:&str="geometry.output.";
+pub(crate) fn collision_users(p:&Project,asset:&str)->Vec<String>{
+    p.scene.recipes.iter().filter_map(|(key,r)|{
+        let name=key.strip_prefix(GEOMETRY_RECIPE_PREFIX)?;
+        if r["kind"]!="collision"{return None}
+        r["info"]["source"]["assets"].as_array()?.iter().any(|v|v["id"]==asset).then(||format!("collision:{name}"))
+    }).collect()
+}
+pub(crate) fn check_collision_rights(p:&Project)->Result<()>{
+    for (key,r) in &p.scene.recipes{
+        if !key.starts_with(GEOMETRY_RECIPE_PREFIX)||r["kind"]!="collision"{continue}
+        for v in r["info"]["source"]["assets"].as_array().into_iter().flatten(){
+            let id=v.text("id")?;
+            if p.assets.get(id).is_none_or(|a|v["digest"]!=a.digest){
+                ensure!(v.flag("distribute"),"Collision {key} uses a previous {id} without permission to distribute");
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn stale_collision_fits(p:&Project)->Value{
+    let mut records=vec![];
+    for (key,v) in &p.scene.recipes{
+        let Some(id)=key.strip_prefix(GEOMETRY_RECIPE_PREFIX)else{continue};
+        if v["kind"]!="collision"{continue}
+        let s=&v["info"]["source"];
+        let mut issues=vec![];
+        if let Some(eid)=s.opt("entity"){
+            if let Some(e)=p.by_id(eid){
+                if e.components.visual.as_ref().map(world::fingerprint).as_deref()!=s.opt("visual"){
+                    issues.push(format!("{eid}: Visual changed"));
+                }
+                let prior:Option<[f32;16]>=serde_json::from_value(s["matrix"].clone()).ok();
+                let m=art::scene::entity_matrix(p,e).to_cols_array();
+                if prior.is_none_or(|a|a.iter().zip(m).any(|(x,y)|(x-y).abs()>1e-5)){
+                    issues.push(format!("{eid}: placement changed"));
+                }
+            }else{
+                issues.push(format!("{eid}: source removed"));
+            }
+        }
+        for a in s["assets"].as_array().into_iter().flatten(){
+            let Some(aid)=a.opt("id")else{continue};
+            if p.assets.get(aid).is_none_or(|cur|a["digest"]!=cur.digest||a["distribute"]!=cur.distribute||a["author"]!=cur.author||a["license"]!=cur.license){
+                issues.push(format!("{aid}: source asset changed or removed"));
+            }
+        }
+        if !issues.is_empty(){
+            records.push(json!({"id":id,"issues":issues,"shapeCount":v["info"]["shapeCount"],"digest":v["info"]["digest"]}));
+        }
+    }
+    Value::Array(records)
 }
 fn read_bounded(path:&Path,limit:u64)->Result<Vec<u8>>{
     let meta=project::inspect(path)?;

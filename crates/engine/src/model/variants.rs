@@ -66,7 +66,7 @@ fn transform(
 }
 
 #[derive(Default)]
-pub(crate) struct Variants {
+pub struct Variants {
     boxes: BTreeMap<usize, Box3>,
     matches: BTreeMap<usize, Vec<usize>>,
     pub checked: bool,

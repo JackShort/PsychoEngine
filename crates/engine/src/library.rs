@@ -1,6 +1,6 @@
 //! A private, immutable library per actor and service scope. Content identity
 //! is separate from the grant, project and original marketplace receipt.
-use crate::{assets,error::{Args,id,page,fault},fab,pack,project,service::Service,store::{self,Db,Session}};
+use crate::{assets,error::{Args,id,page,fault},provenance as fab,pack,project,service::Service,store::{self,Db,Session}};
 use std::{fs,path::{Path,PathBuf}};
 use anyhow::{Result,ensure,Context};
 use serde::{Deserialize,Serialize};

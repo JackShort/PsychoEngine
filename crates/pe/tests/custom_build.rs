@@ -394,7 +394,7 @@ fn no_plugins_minimal_web_and_dotted_json_targets() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(all_plugins.len(), 11);
+    assert_eq!(all_plugins.len(), 14);
     let atmo_idx = all_plugins.iter().position(|&p| p == "atmosphere").unwrap();
     let ocean_idx = all_plugins.iter().position(|&p| p == "ocean").unwrap();
     let vfx_idx = all_plugins.iter().position(|&p| p == "vfx").unwrap();
@@ -404,8 +404,12 @@ fn no_plugins_minimal_web_and_dotted_json_targets() {
         .unwrap();
     let cloth_idx = all_plugins.iter().position(|&p| p == "cloth").unwrap();
     let crowds_idx = all_plugins.iter().position(|&p| p == "crowds").unwrap();
+    let nav_idx = all_plugins.iter().position(|&p| p == "navigation").unwrap();
+    let npc_idx = all_plugins.iter().position(|&p| p == "npc").unwrap();
+    assert!(all_plugins.contains(&"ui"));
     assert!(atmo_idx < ocean_idx && ocean_idx < vfx_idx);
     assert!(anim_idx < cloth_idx && anim_idx < crowds_idx && ocean_idx < crowds_idx);
+    assert!(ocean_idx < nav_idx && nav_idx < npc_idx);
 }
 
 #[test]

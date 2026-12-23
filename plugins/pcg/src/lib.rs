@@ -1,22 +1,41 @@
+//! `pe-pcg` — Tier-1 compiled PsychoEngine procedural geometry, collision
+//! fitting, terrain layers, interiors, and PCG authoring plugin.
+//!
 //! Registry-facing geometry operations. The headless authoring host emits
 //! ordinary Visual and Body components, so a player needs no geometry tools.
-use crate::error::{Args, id};
 use anyhow::{Context, Result, bail, ensure};
+use engine::error::{Args, id};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use world::geometry::{AuthoredSpace, Curve, Mesh, Sampling, Sweep};
 use world::{Project, Terrain};
 
+pub mod author;
 mod collision;
 mod examples;
-pub(crate) use examples::apply as example;
 mod instances;
 mod interior;
 mod layers;
 mod pcg;
 mod recipes;
-pub(crate) use layers::{after as terrain_after, before as terrain_before};
+
+pub use examples::apply as example;
+pub use layers::{after as terrain_after, before as terrain_before};
 use recipes::{Product, Recipe};
+
+/// Zero-sized plugin descriptor implementing `engine::plugin::AuthorPlugin`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PcgPlugin;
+
+/// Register `PcgPlugin` globally as an `engine::plugin::AuthorPlugin`.
+pub fn register_author() {
+    engine::plugin::register_global_author_plugin(PcgPlugin);
+}
+
+/// Register all `pe-pcg` plugin facets (`PcgPlugin`).
+pub fn register_all() {
+    register_author();
+}
 
 fn decode<T: DeserializeOwned>(v: &Value) -> Result<T> {
     Ok(serde_json::from_value(v.clone())?)
@@ -119,19 +138,19 @@ fn evaluate(p: &Project, name: &str, item: &Value, args: &Value) -> Result<Value
         }
         "geometry.convex" | "geometry.compound" => {
             #[derive(Deserialize)]
-            #[serde(rename_all="camelCase",deny_unknown_fields)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
             struct Input {
                 shape: world::Shape,
                 mass: Option<f32>,
-                center_of_mass: Option<[f32;3]>,
+                center_of_mass: Option<[f32; 3]>,
             }
             let input: Input = decode(item)?;
-            let mass=input.mass.unwrap_or(1.);
-            let pivot=input.center_of_mass.unwrap_or([0.;3]);
-            if name=="geometry.compound" {
-                Ok(json!(checked(input.shape.compound_properties(mass,pivot))?))
+            let mass = input.mass.unwrap_or(1.);
+            let pivot = input.center_of_mass.unwrap_or([0.; 3]);
+            if name == "geometry.compound" {
+                Ok(json!(checked(input.shape.compound_properties(mass, pivot))?))
             } else {
-                Ok(json!(checked(input.shape.convex_properties(mass,pivot))?))
+                Ok(json!(checked(input.shape.convex_properties(mass, pivot))?))
             }
         }
         "geometry.ragdoll" => {
@@ -149,7 +168,11 @@ fn evaluate(p: &Project, name: &str, item: &Value, args: &Value) -> Result<Value
             }
             let input: Input = decode(item)?;
             ensure!(input.bones.len() <= 1024, "At most 1,024 bones");
-            let bones = if input.local { checked(Bone::from_local(&input.bones))? } else { input.bones };
+            let bones = if input.local {
+                checked(Bone::from_local(&input.bones))?
+            } else {
+                input.bones
+            };
             let doll = checked(Ragdoll::assemble(&bones, &input.options))?;
             let mut out = json!(doll);
             if let Some(actor) = input.actor {
@@ -193,7 +216,14 @@ pub fn inspect_at(
     }
     let items = a["items"].as_array().context("Expected geometry items")?;
     ensure!((1..=128).contains(&items.len()), "Expected 1–128 requests");
-    let bind = world::fingerprint(&(revision, op, items, a.flag("buffers"), a.get("slice"), a.get("level")));
+    let bind = world::fingerprint(&(
+        revision,
+        op,
+        items,
+        a.flag("buffers"),
+        a.get("slice"),
+        a.get("level"),
+    ));
     let mut start = 0;
     if let Some(cursor) = a.opt("cursor") {
         let (key, offset) = cursor.rsplit_once(':').context("Invalid geometry cursor")?;
@@ -222,17 +252,28 @@ pub fn inspect_at(
     let mut rows = vec![];
     let mut bytes = 0;
     for (i, item) in items.iter().enumerate().skip(start).take(limit as usize) {
-        let row=(||->Result<Value>{
-            match (&space,&nav){
-                (Some(space),Some(nav))=>Ok(json!({"samples":checked(space.sample(nav,&decode(item)?))?,"form":p.game.terrain().form,"water":p.game.terrain().water})),
-                (Some(space),None) if op=="geometry.scatter"=>instances::preview(p,space,item,a),
-                (Some(space),None) if matches!(item.opt("type"),Some("nearest"|"region"))=>Ok(json!(checked(space.query(&decode(item)?))?)),
-                (Some(_),None) if index.is_some()=>Ok(json!({"hits":checked(index.as_ref().unwrap().query(p.game.terrain(),&decode(item)?))?})),
-                (Some(space),None)=>Ok(json!({"hits":checked(space.cast(&decode(item)?))?})),
-                _ if op=="geometry.collision"=>collision::preview(Some(root),p,item,a),
-                _=>evaluate(p,op,item,a)
+        let row = (|| -> Result<Value> {
+            match (&space, &nav) {
+                (Some(space), Some(nav)) => Ok(json!({
+                    "samples": checked(space.sample(nav, &decode(item)?))?,
+                    "form": p.game.terrain().form,
+                    "water": p.game.terrain().water
+                })),
+                (Some(space), None) if op == "geometry.scatter" => {
+                    instances::preview(p, space, item, a)
+                }
+                (Some(space), None) if matches!(item.opt("type"), Some("nearest" | "region")) => {
+                    Ok(json!(checked(space.query(&decode(item)?))?))
+                }
+                (Some(_), None) if index.is_some() => Ok(json!({
+                    "hits": checked(index.as_ref().unwrap().query(p.game.terrain(), &decode(item)?))?
+                })),
+                (Some(space), None) => Ok(json!({"hits": checked(space.cast(&decode(item)?))?})),
+                _ if op == "geometry.collision" => collision::preview(Some(root), p, item, a),
+                _ => evaluate(p, op, item, a),
             }
-        })().with_context(||format!("{op} items[{i}]"))?;
+        })()
+        .with_context(|| format!("{op} items[{i}]"))?;
         let size = serde_json::to_vec(&row)?.len();
         if bytes + size > 960 * 1024 {
             ensure!(
@@ -245,19 +286,25 @@ pub fn inspect_at(
         bytes += size;
     }
     let end = start + rows.len();
-    Ok(
-        json!({"revision":revision,"rows":rows,"offset":start,"total":items.len(),"truncated":end<items.len(),
-        "cursor":(end<items.len()).then(||format!("{bind}:{end}"))}),
-    )
+    Ok(json!({
+        "revision": revision,
+        "rows": rows,
+        "offset": start,
+        "total": items.len(),
+        "truncated": end < items.len(),
+        "cursor": (end < items.len()).then(|| format!("{bind}:{end}"))
+    }))
 }
 
 #[cfg(test)]
 fn inspect(p: &Project, revision: &str, op: &str, a: &Value) -> Result<Value> {
     inspect_at(std::path::Path::new("."), p, revision, op, a)
 }
+
 pub fn fit(root: &std::path::Path, p: &mut Project, a: &Value) -> Result<Value> {
     collision::generate(Some(root), p, a)
 }
+
 pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
     match op {
         "geometry.layer" => layers::edit(p, a),
@@ -299,7 +346,12 @@ pub fn stale_fits(p: &Project) -> Value {
         }
         let issues = collision::stale(p, &v["info"]);
         if issues.as_array().is_some_and(|v| !v.is_empty()) {
-            records.push(json!({"id":id,"issues":issues,"shapeCount":v["info"]["shapeCount"],"digest":v["info"]["digest"]}));
+            records.push(json!({
+                "id": id,
+                "issues": issues,
+                "shapeCount": v["info"]["shapeCount"],
+                "digest": v["info"]["digest"]
+            }));
         }
     }
     Value::Array(records)
@@ -307,7 +359,7 @@ pub fn stale_fits(p: &Project) -> Value {
 
 /// Generated collision can reference a model even when no rendered entity
 /// uses it. Preserve that attribution through packing and rights checks.
-pub(crate) fn collision_users(p: &Project, asset: &str) -> Vec<String> {
+pub fn collision_users(p: &Project, asset: &str) -> Vec<String> {
     p.scene
         .recipes
         .iter()
@@ -325,7 +377,7 @@ pub(crate) fn collision_users(p: &Project, asset: &str) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn check_collision_rights(p: &Project) -> Result<()> {
+pub fn check_collision_rights(p: &Project) -> Result<()> {
     for (key, r) in &p.scene.recipes {
         if !key.starts_with(recipes::PREFIX) || r["kind"] != "collision" {
             continue;

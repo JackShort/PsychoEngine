@@ -44,8 +44,13 @@ struct Window {
 }
 
 fn summary(data: &ScatterResult) -> Value {
-    json!({"requested":data.requested,"accepted":data.placements.len(),"attempts":data.attempts,
-        "rejected":data.rejected,"next":data.next})
+    json!({
+        "requested": data.requested,
+        "accepted": data.placements.len(),
+        "attempts": data.attempts,
+        "rejected": data.rejected,
+        "next": data.next
+    })
 }
 
 pub(super) fn preview(
@@ -89,10 +94,7 @@ impl Source {
                 .clone(),
             _ => bail!("Provide one Visual template or prefab ID"),
         };
-        ensure!(
-            template.camera.is_none(),
-            "Expected a scenery prefab"
-        );
+        ensure!(template.camera.is_none(), "Expected a scenery prefab");
         if let Some(v) = &template.visual {
             checked(v.validate(p))?;
         }
@@ -273,14 +275,26 @@ fn entity(
                 *half_height *= s;
                 *center = center.map(|x| x * s);
             }
-            Shape::Compound{parts} => {
+            Shape::Compound { parts } => {
                 for part in parts {
                     match part {
-                        Shape::Convex {vertices,..} => {
-                            for v in vertices { *v=v.map(|x|x*s) }
+                        Shape::Convex { vertices, .. } => {
+                            for v in vertices {
+                                *v = v.map(|x| x * s)
+                            }
                         }
-                        Shape::Cylinder { radius, half_height, center, .. }
-                        | Shape::Cone { radius, half_height, center, .. } => {
+                        Shape::Cylinder {
+                            radius,
+                            half_height,
+                            center,
+                            ..
+                        }
+                        | Shape::Cone {
+                            radius,
+                            half_height,
+                            center,
+                            ..
+                        } => {
                             *radius *= s;
                             *half_height *= s;
                             *center = center.map(|x| x * s);
@@ -480,14 +494,30 @@ pub(super) fn sync(p: &mut Project, a: &Value, batch: Batch) -> Result<Value> {
         "Body capacity exceeded (limit {}; raise game.budgets.world.bodies)",
         wb.bodies
     );
-    let status = json!({"orphans":compact_ids(&orphans),"suppressed":compact_ids(&suppressed),"overrides":compact_ids(&overrides)});
-    let record = json!({"kind":kind,"version":1,"spec":spec,"info":info,"status":status,
-        "bounds":bounds,"originals":next});
+    let status = json!({
+        "orphans": compact_ids(&orphans),
+        "suppressed": compact_ids(&suppressed),
+        "overrides": compact_ids(&overrides)
+    });
+    let record = json!({
+        "kind": kind,
+        "version": 1,
+        "spec": spec,
+        "info": info,
+        "status": status,
+        "bounds": bounds,
+        "originals": next
+    });
     p.scene.recipes.insert(key, record);
-    Ok(
-        json!({"id":name,"changed":changed,"info":info,"bounds":bounds,
-        "orphans":status["orphans"],"suppressed":status["suppressed"],"overrides":status["overrides"]}),
-    )
+    Ok(json!({
+        "id": name,
+        "changed": changed,
+        "info": info,
+        "bounds": bounds,
+        "orphans": status["orphans"],
+        "suppressed": status["suppressed"],
+        "overrides": status["overrides"]
+    }))
 }
 
 pub(super) fn inspect(p: &Project, revision: &str, name: &str, a: &Value) -> Result<Value> {
@@ -514,10 +544,19 @@ pub(super) fn inspect(p: &Project, revision: &str, name: &str, a: &Value) -> Res
             suppressed.push(id)
         }
     }
-    let mut report = json!({"id":name,"revision":revision,"kind":source["kind"],"version":1,
-        "bounds":source["bounds"],"info":source["info"],"overrides":overrides.iter().take(64).collect::<Vec<_>>(),
-        "overrideCount":overrides.len(),"suppressed":compact_ids(&suppressed),"orphans":source["status"]["orphans"],
-        "terrainLayers":layers::stack(p)?.reads(decode(&source["bounds"])?)});
+    let mut report = json!({
+        "id": name,
+        "revision": revision,
+        "kind": source["kind"],
+        "version": 1,
+        "bounds": source["bounds"],
+        "info": source["info"],
+        "overrides": overrides.iter().take(64).collect::<Vec<_>>(),
+        "overrideCount": overrides.len(),
+        "suppressed": compact_ids(&suppressed),
+        "orphans": source["status"]["orphans"],
+        "terrainLayers": layers::stack(p)?.reads(decode(&source["bounds"])?)
+    });
     if source["kind"] == "collision" {
         report["stale"] = collision::stale(p, &source["info"]);
     }
@@ -543,5 +582,9 @@ pub(super) fn remove(p: &mut Project, name: &str) -> Result<Value> {
         true
     });
     p.scene.recipes.remove(&k);
-    Ok(json!({"id":name,"removed":before-p.scene.entities.len(),"orphans":compact_ids(&orphans)}))
+    Ok(json!({
+        "id": name,
+        "removed": before - p.scene.entities.len(),
+        "orphans": compact_ids(&orphans)
+    }))
 }

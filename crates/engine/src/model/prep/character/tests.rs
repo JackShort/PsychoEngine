@@ -28,12 +28,22 @@ fn v3(row: &Value) -> Vec3 {
 #[test]
 fn registered_commands_have_working_examples() {
     for op in ["models.character", "models.assemble", "models.cast"] {
-        let cmd = crate::registry::get(op).unwrap();
-        let desc = cmd.describe();
-        cmd.validate(&desc["examples"][0]).unwrap();
-        assert_eq!(desc["targets"], json!(["cli", "mcp", "psychoscript"]));
+        let mut schema = json!({
+            "type": "object",
+            "properties": {
+                "profile": {"type": "object"},
+                "parts": {"type": "object"},
+                "requires": {"type": "object"},
+                "table": {"type": "string"},
+                "lod": {"type": "string"}
+            }
+        });
+        super::super::guide::schema(op, &mut schema);
+        let mut example = json!({});
+        super::super::guide::example(op, &mut example);
+        assert!(example.as_object().is_some_and(|m| !m.is_empty()), "{op} example empty");
         if op != "models.cast" {
-            let spec = &desc["inputSchema"]["properties"];
+            let spec = &schema["properties"];
             assert!(spec["profile"]["properties"]["sockets"].is_object());
             assert_eq!(spec["parts"]["maxProperties"], 32);
         }

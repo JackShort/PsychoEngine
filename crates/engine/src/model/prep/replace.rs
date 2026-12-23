@@ -33,8 +33,13 @@ impl Review {
             "models":self.models,"invalidates":HISTORIES})
     }
     pub fn fits(&mut self, old: &Project, next: &Project, keep: bool) {
-        let prior = crate::geometry::stale_fits(old);
-        let current = crate::geometry::stale_fits(next);
+        let stale = |p: &Project| {
+            crate::plugin::global_author_registry()
+                .stale_collision_fits(p)
+                .unwrap_or_else(|| crate::assets::stale_collision_fits(p))
+        };
+        let prior = stale(old);
+        let current = stale(next);
         for record in current.as_array().into_iter().flatten() {
             if prior.as_array().is_some_and(|rows| rows.contains(record)) {
                 continue;

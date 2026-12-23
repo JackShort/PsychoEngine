@@ -41,6 +41,11 @@ WORKSPACE_MANIFESTS = {
     "pe-crowds": "plugins/crowds/Cargo.toml",
     "pe-network": "plugins/network/Cargo.toml",
     "pe-cinema": "plugins/cinema/Cargo.toml",
+    "pe-navigation": "plugins/navigation/Cargo.toml",
+    "pe-npc": "plugins/npc/Cargo.toml",
+    "pe-pcg": "plugins/pcg/Cargo.toml",
+    "pe-ui": "plugins/ui/Cargo.toml",
+    "pe-importers": "plugins/importers/Cargo.toml",
 }
 WORKSPACE = set(WORKSPACE_MANIFESTS)
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"

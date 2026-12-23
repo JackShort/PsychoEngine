@@ -332,11 +332,23 @@ pub(super) fn generate(p: &mut Project, a: &Value) -> Result<Value> {
             .collision
             .then_some(recipe.collision_lod.unwrap_or(recipe.lod))
     );
-    let record = json!({"kind":"geometry","version":1,"spec":spec,"bounds":bounds,
-        "original":original,"info":info});
+    let record = json!({
+        "kind": "geometry",
+        "version": 1,
+        "spec": spec,
+        "bounds": bounds,
+        "original": original,
+        "info": info
+    });
     p.scene.recipes.insert(k, record);
-    let mut report = json!({"id":name,"changed":changed,"overrides":overrides,"suppressed":suppressed,
-        "bounds":bounds,"info":info});
+    let mut report = json!({
+        "id": name,
+        "changed": changed,
+        "overrides": overrides,
+        "suppressed": suppressed,
+        "bounds": bounds,
+        "info": info
+    });
     if let Some(v) = mouths {
         report["mouths"] = v
     }
@@ -364,8 +376,15 @@ pub(super) fn inspect(p: &Project, revision: &str, a: &Value) -> Result<Value> {
             &mut changes,
         );
     }
-    let mut report = json!({"id":name,"revision":revision,"bounds":record["bounds"],"info":record["info"],
-        "suppressed":current.is_none(),"overrides":changes,"version":record["version"]});
+    let mut report = json!({
+        "id": name,
+        "revision": revision,
+        "bounds": record["bounds"],
+        "info": record["info"],
+        "suppressed": current.is_none(),
+        "overrides": changes,
+        "version": record["version"]
+    });
     report["terrainLayers"] = json!(layers::stack(p)?.reads(decode(&record["bounds"])?));
     if a.flag("source") {
         report["recipe"] = record["spec"].clone()

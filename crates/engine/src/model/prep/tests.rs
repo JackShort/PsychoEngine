@@ -67,17 +67,29 @@ fn args(name: &str, v: Value, settings: Value) -> Value {
 
 #[test]
 fn discovery_example_is_executable_and_names_the_model_fields() {
-    let cmd = crate::registry::get("models.prepare").unwrap();
-    let description = cmd.describe();
-    let example = &description["examples"][0];
-    cmd.validate(example).unwrap();
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "base": {"type": "string"},
+            "id": {"type": "string"},
+            "source": {"type": "string"},
+            "geometry": {"type": "object"},
+            "derivedFrom": {"type": "array"},
+            "author": {"type": "string"},
+            "license": {"type": "string"},
+            "distribute": {"type": "boolean"},
+            "settings": {"type": "object"}
+        }
+    });
+    guide::schema("models.prepare", &mut schema);
     assert!(
-        description["inputSchema"]["properties"]["settings"]["properties"]["rig"]["description"]
-            .is_string()
+        schema["properties"]["settings"]["properties"]["rig"]["description"].is_string()
     );
+    let mut example = json!({"base": "r_1", "id": "hero", "requestKey": "k1", "session": "s_1"});
+    guide::example("models.prepare", &mut example);
     let root = Workspace::new();
     let mut p = crate::project::template("blank").unwrap();
-    let result = prepare(&root.0, &mut p, example).unwrap();
+    let result = prepare(&root.0, &mut p, &example).unwrap();
     assert_eq!(result["id"], "marker");
     assert_eq!(result["report"]["joints"], 5);
     assert_eq!(result["report"]["clips"][0]["name"], "rig-check");
@@ -620,7 +632,7 @@ fn nested_credits_retain_each_listing_and_local_author_after_source_removal() {
         "Visual":{"kind":"model","asset":"resident"}}}))
         .unwrap(),
     );
-    let list = crate::fab::credits(&p);
+    let list = crate::provenance::credits(&p);
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["license"], "Fab Standard");
     assert_eq!(list[1]["license"], "CC BY 4.0");
@@ -629,7 +641,7 @@ fn nested_credits_retain_each_listing_and_local_author_after_source_removal() {
             .all(|v| v["assets"].as_array().unwrap().len() == 1
                 && v["assets"][0]["id"] == "resident")
     );
-    let text = crate::fab::credit_text(&p);
+    let text = crate::provenance::credit_text(&p);
     assert!(text.contains("Test · Test fixture"));
     assert!(text.contains("maker-clip · Fab Standard"));
     assert!(text.contains("maker-surface · CC BY 4.0"));
@@ -810,11 +822,11 @@ fn live_preflight_tracks_fitted_colliders_and_retains_original_credits() {
     let fit = json!({"kind":"collision","version":1,"info":{
         "digest":"collider","shapeCount":1,"source":{"type":"asset","asset":"live","assets":[{
             "id":"live","digest":asset.digest,"format":asset.format,"author":asset.author,"license":asset.license,
-            "distribute":true,"credits":crate::fab::collision_credits(asset)
+            "distribute":true,"credits":crate::provenance::collision_credits(asset)
         }]}
     }});
     p.scene.recipes.insert("geometry.output.shell".into(), fit);
-    assert_eq!(crate::geometry::stale_fits(&p), json!([]));
+    assert_eq!(crate::assets::stale_collision_fits(&p), json!([]));
     let old = p.clone();
     let mut request = json!({"id":"live","replacement":"other"});
     let review = compatibility(&root.0, &p, "rev1", &request).unwrap();
@@ -828,10 +840,10 @@ fn live_preflight_tracks_fitted_colliders_and_retains_original_credits() {
     let accepted = live::compare(&root.0, &old, &p, true).unwrap();
     assert_eq!(accepted["compatible"], true);
     assert_eq!(accepted["warnings"][0]["code"], "stale_collision_fit");
-    let credits = crate::fab::credits(&p);
+    let credits = crate::provenance::credits(&p);
     assert_eq!(credits.len(), 1);
     assert_eq!(credits[0]["assets"][0]["format"], "collision");
-    assert!(crate::fab::credit_text(&p).contains("First author · CC BY 4.0"));
+    assert!(crate::provenance::credit_text(&p).contains("First author · CC BY 4.0"));
     p.scene
         .entities
         .iter_mut()
@@ -1034,7 +1046,7 @@ fn inline_geometry_pins_immutable_sources_and_restricts_export() {
     p.scene.entities.push(serde_json::from_value(json!({"id":"exhibit","name":"Stone","components":{
         "Visual":{"kind":"model","asset":"out"}}})).unwrap());
     assert!(assets::check_rights(&p).is_err());
-    let text=crate::fab::credit_text(&p);
+    let text=crate::provenance::credit_text(&p);
     assert!(text.contains("Sample collection · Test scan license"),"{text}");
     assert!(text.contains("Test · Test fixture"));
 }
@@ -1075,7 +1087,7 @@ fn identical_meshes_keep_distinct_credits_after_repeated_preparation() {
     p.assets.retain(|key,_| key=="child");
     p.scene.entities.push(serde_json::from_value(json!({"id":"exhibit","name":"Stone","components":{
         "Visual":{"kind":"model","asset":"child"}}})).unwrap());
-    let credits = crate::fab::credit_text(&p);
+    let credits = crate::provenance::credit_text(&p);
     for name in ["Test", "blue", "green", "red"] {
         assert_eq!(credits.matches(&format!(" · {name} · ")).count(), 1, "{credits}");
     }

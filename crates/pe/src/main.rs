@@ -171,10 +171,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             ensure!(client.socket.is_none(),"record agreement with the local CLI");
             let (db,s)=client.service.connect(data.text("session")?)?;
             s.require("acquire")?;
-            eprintln!("Project {}\n{}",db.root.display(),engine::fab::ACCEPT);
+            eprintln!("Project {}\n{}",db.root.display(),pe_importers::fab::ACCEPT);
             let answer=if let Some(s)=data.opt("answer"){s.to_string()}else{let mut line=String::new();io::stdin().read_line(&mut line)?;line};
-            ensure!(matches!(answer.trim().to_lowercase().as_str(),"yes"|"i agree")||answer.trim()==engine::fab::ACCEPT,"acceptance was not recorded");
-            Ok(Some(engine::fab::consent(&db.root,&s.actor,engine::fab::ACCEPT)?))
+            ensure!(matches!(answer.trim().to_lowercase().as_str(),"yes"|"i agree")||answer.trim()==pe_importers::fab::ACCEPT,"acceptance was not recorded");
+            Ok(Some(pe_importers::fab::consent(&db.root,&s.actor,pe_importers::fab::ACCEPT)?))
         }
         "play"=>{
             ensure!(client.socket.is_none(),"use runtime.open over a daemon socket");
@@ -316,6 +316,11 @@ fn register_plugins(){
     pe_crowds::register_all();
     pe_network::register_all();
     pe_cinema::register_all();
+    pe_navigation::register_all();
+    pe_npc::register_all();
+    pe_pcg::register_all();
+    pe_ui::register_all();
+    pe_importers::register_all();
 }
 
 fn main(){

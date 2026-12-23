@@ -176,7 +176,7 @@ impl Graph{
             self.node(origin.clone(),"source",d,json!({"format":a.settings["sourceFormat"]}));
             self.edge(key,&origin,"imported model source");inherited=true;
         }
-        for (meta,license) in crate::fab::origins(a){
+        for (meta,license) in crate::provenance::origins(a){
             let Some(hash)=meta.opt("digest")else{continue};
             let origin=sha(hash);
             self.node(origin.clone(),"source",hash,json!({"listing":meta["uid"],"title":meta["title"],"provider":"Fab","file":meta["file"],"format":meta["format"],"bytes":meta["bytes"],"license":license,"sha256":meta["sha256"]}));
@@ -230,7 +230,7 @@ fn attach_build(&mut self,db:&Db,p:&Project,id:&str)->Result<()>{
                 "scenery.json" if world::levels::config(p).is_none()=>self.edge(key,"scene","placement, model index, light and shadow layout"),
                 "levels.json"=>self.edge(key,"file:game.json","level catalog"),
                 "credits.txt"=>for (key_id,a) in &p.assets{
-                    if !assets::users(p,key_id).is_empty()&&(!crate::fab::origins(a).is_empty()||a.settings.get("localCredits").is_some()){
+                    if !assets::users(p,key_id).is_empty()&&(!crate::provenance::origins(a).is_empty()||a.settings.get("localCredits").is_some()){
                         self.edge(key,&asset(key_id),"credit and provenance")
                     }
                 },

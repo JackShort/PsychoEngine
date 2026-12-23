@@ -387,8 +387,54 @@ pub trait AuthorPlugin: Send + Sync + 'static {
         None
     }
 
+    /// Handle a plugin-owned `scene.patch` operation that returns a structured JSON receipt
+    /// (e.g., `navigation.*`, `npc.*`, `geometry.*`, `ui.set`).
+    /// Return `None` if this plugin does not own `op`.
+    fn patch_op_value(
+        &self,
+        op: &str,
+        step: &Value,
+        project: &mut Project,
+    ) -> Option<Result<Value>> {
+        self.patch_op(op, step, project)
+            .map(|res| res.map(|()| json!({ "op": op })))
+    }
+
+    /// Optional pre-hook before a `terrain.*` patch operation so a terrain-stack plugin
+    /// (such as `pe-pcg`) can capture prior state before a direct terrain edit.
+    fn before_terrain_edit(
+        &self,
+        _project: &Project,
+        _op: &str,
+        _step: &Value,
+    ) -> Option<Value> {
+        None
+    }
+
+    /// Optional post-hook after a `terrain.*` patch operation paired with [`before_terrain_edit`].
+    fn after_terrain_edit(
+        &self,
+        _project: &mut Project,
+        _op: &str,
+        _step: &Value,
+        _before: Value,
+    ) -> Option<Result<Value>> {
+        None
+    }
+
+    /// Optional hook to report stale fitted collision recipes for a project (owned by `pe-pcg`).
+    fn stale_collision_fits(&self, _project: &Project) -> Option<Value> {
+        None
+    }
+
     /// Optional hook to enrich a command's JSON input schema (e.g., enum/range/description details).
     fn enrich_input_schema(&self, _name: &str, _schema: &mut Value) {}
+
+    /// Optional hook to enrich a command's JSON output schema. Return `true` if the plugin
+    /// finalized `schema["required"]` itself (skipping the default empty-required override).
+    fn enrich_output_schema(&self, _name: &str, _schema: &mut Value) -> bool {
+        false
+    }
 
     /// Optional hook to enrich a command's example payload in `describe`.
     fn enrich_example(&self, _name: &str, _example: &mut Value) {}
@@ -524,11 +570,80 @@ impl AuthorPluginRegistry {
         None
     }
 
+    /// Dispatch a plugin-owned `scene.patch` operation to the first registered [`AuthorPlugin`]
+    /// that handles `op`, returning its structured receipt `Value`.
+    pub fn apply_patch_op_value(
+        &self,
+        op: &str,
+        step: &Value,
+        project: &mut Project,
+    ) -> Option<Result<Value>> {
+        for plugin in self.plugins.values() {
+            if let Some(res) = plugin.patch_op_value(op, step, project) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    /// Capture pre-edit terrain snapshot from the first registered [`AuthorPlugin`] that tracks terrain edits.
+    pub fn before_terrain_edit(
+        &self,
+        project: &Project,
+        op: &str,
+        step: &Value,
+    ) -> Option<Value> {
+        for plugin in self.plugins.values() {
+            if let Some(val) = plugin.before_terrain_edit(project, op, step) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    /// Run post-edit terrain reconciliation on the first registered [`AuthorPlugin`] that handles it.
+    pub fn after_terrain_edit(
+        &self,
+        project: &mut Project,
+        op: &str,
+        step: &Value,
+        before: Value,
+    ) -> Option<Result<Value>> {
+        for plugin in self.plugins.values() {
+            if let Some(res) = plugin.after_terrain_edit(project, op, step, before.clone()) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    /// Query stale fitted collision recipes from any registered [`AuthorPlugin`] that tracks them.
+    pub fn stale_collision_fits(&self, project: &Project) -> Option<Value> {
+        for plugin in self.plugins.values() {
+            if let Some(val) = plugin.stale_collision_fits(project) {
+                return Some(val);
+            }
+        }
+        None
+    }
+
     /// Invoke [`AuthorPlugin::enrich_input_schema`] across all registered author plugins.
     pub fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
         for plugin in self.plugins.values() {
             plugin.enrich_input_schema(name, schema);
         }
+    }
+
+    /// Invoke [`AuthorPlugin::enrich_output_schema`] across all registered author plugins.
+    /// Returns `true` if any plugin finalized `schema["required"]`.
+    pub fn enrich_output_schema(&self, name: &str, schema: &mut Value) -> bool {
+        let mut finalized = false;
+        for plugin in self.plugins.values() {
+            if plugin.enrich_output_schema(name, schema) {
+                finalized = true;
+            }
+        }
+        finalized
     }
 
     /// Invoke [`AuthorPlugin::enrich_example`] across all registered author plugins.

@@ -831,6 +831,9 @@ fn register_plugins() {
     pe_vehicles::register_all();
     pe_destruction::register_all();
     pe_crowds::register_all();
+    pe_navigation::register_all();
+    pe_npc::register_all();
+    pe_ui::register_all();
 }
 
 fn main() -> ExitCode {

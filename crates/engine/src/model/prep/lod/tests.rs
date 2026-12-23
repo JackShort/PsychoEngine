@@ -170,9 +170,9 @@ fn infeasible_limits_and_animated_sources_fail_closed() {
 
 #[test]
 fn cli_schema_explains_analysis_and_adoption() {
-    let command = crate::registry::get("models.prepare").unwrap();
-    let info = command.describe();
-    let settings = &info["inputSchema"]["properties"]["settings"]["properties"];
+    let mut schema = json!({"type": "object", "properties": {"settings": {"type": "object"}}});
+    super::super::guide::schema("models.prepare", &mut schema);
+    let settings = &schema["properties"]["settings"]["properties"];
     assert!(settings["lodAdvice"]["properties"]["maxAddedStretch"].is_object());
     assert!(settings["coarseAllocation"]["properties"]["expectedDigest"].is_object());
 }

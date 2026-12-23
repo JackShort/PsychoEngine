@@ -27,7 +27,7 @@ pub(super) fn generate(p: &mut Project, a: &Value) -> Result<Value> {
     .to_string();
 
     let built = checked(blueprint.build(&prefab_name))?;
-    let refresh_report = crate::author::define_prefab_tree(p, &prefab_name, built.tree)?;
+    let refresh_report = engine::author::define_prefab_tree(p, &prefab_name, built.tree)?;
 
     let mut instantiated = Value::Null;
     if let Some(inst_args) = a.get("instantiate").filter(|v| !v.is_null()) {
@@ -38,7 +38,7 @@ pub(super) fn generate(p: &mut Project, a: &Value) -> Result<Value> {
         let mut req = inst_args.clone();
         req["op"] = json!("prefab.instantiate");
         req["prefab"] = json!(&prefab_name);
-        instantiated = crate::author::instantiate_prefab(p, &prefab_name, &req)?;
+        instantiated = engine::author::instantiate_prefab(p, &prefab_name, &req)?;
     }
 
     let b = built.stats.bounds;

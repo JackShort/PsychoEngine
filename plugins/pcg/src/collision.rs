@@ -138,15 +138,23 @@ pub(super) fn preview(root: Option<&Path>, p: &Project, item: &Value, a: &Value)
     for (i, s) in fit.shapes.iter().enumerate() {
         let summary = index != Some(i) && (!a.flag("buffers") || index.is_some());
         let shape = match &s.shape {
-            Shape::Compound{parts} if summary => {
-                let (nv,nt)=s.shape.indexed_counts();
+            Shape::Compound { parts } if summary => {
+                let (nv, nt) = s.shape.indexed_counts();
                 json!({"type":"compound","partCount":parts.len(),"vertexCount":nv,"triangleCount":nt})
             }
-            Shape::Convex { vertices,triangles } | Shape::Mesh {
+            Shape::Convex {
+                vertices,
+                triangles,
+            }
+            | Shape::Mesh {
                 vertices,
                 triangles,
             } if summary => {
-                let tag = if matches!(s.shape,Shape::Convex{..}) { "convex" } else { "mesh" };
+                let tag = if matches!(s.shape, Shape::Convex { .. }) {
+                    "convex"
+                } else {
+                    "mesh"
+                };
                 json!({"type":tag,"vertexCount":vertices.len(),"triangleCount":triangles.len()})
             }
             shape => json!(shape),
@@ -211,7 +219,11 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
         ..Default::default()
     });
     ensure!(
-        template.kind == BodyKind::Static || matches!(fit.info.kind,world::geometry::FitKind::Convex | world::geometry::FitKind::Compound),
+        template.kind == BodyKind::Static
+            || matches!(
+                fit.info.kind,
+                world::geometry::FitKind::Convex | world::geometry::FitKind::Compound
+            ),
         "Fitted roots are static unless settings.kind is convex or compound. A returned primitive can also be assigned to a moving Body"
     );
     let mut bounds = fit.info.bounds.xz();
@@ -372,7 +384,13 @@ pub(super) fn refresh(p: &mut Project, name: &str) -> Result<Value> {
         }
         *prior = json!(next);
     }
-    let report = json!({"id":name,"bounds":record["bounds"],"changed":changed,"overrides":overrides,"suppressed":suppressed});
+    let report = json!({
+        "id": name,
+        "bounds": record["bounds"],
+        "changed": changed,
+        "overrides": overrides,
+        "suppressed": suppressed
+    });
     p.scene.recipes.insert(key, record);
     Ok(report)
 }

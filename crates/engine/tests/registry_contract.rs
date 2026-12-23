@@ -148,7 +148,7 @@ fn assert_structured_error(op: &str, err: &anyhow::Error) -> Value {
 #[test]
 fn registry_metadata_hygiene_and_uniqueness() {
     assert!(
-        registry::COMMANDS.len() > 150,
+        registry::COMMANDS.len() > 100,
         "expected full core command registry, got {}",
         registry::COMMANDS.len()
     );
@@ -389,14 +389,10 @@ fn registry_handler_dispatch_parity_without_external_side_effects() {
         ("route.list", json!({"session": lab.session})),
         ("kit.list", json!({"session": lab.session})),
         ("asset.list", json!({"session": lab.session})),
-        ("ui.read", json!({"session": lab.session})),
-        ("ui.schema", json!({"session": lab.session})),
-        ("ui.bindings", json!({"session": lab.session})),
         ("gpu.inspect", json!({"session": lab.session})),
         ("toolset.list", json!({"session": lab.session})),
         ("sdk.libraries", json!({"session": lab.session})),
         ("workspace.status", json!({"session": lab.session})),
-        ("fab.policy", json!({"session": lab.session})),
     ];
     for (op, args) in smoke_ok {
         lab.service

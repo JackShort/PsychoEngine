@@ -308,7 +308,7 @@ pub(crate) fn refresh_prefab_instances(p:&mut Project,changed_prefab:&str)->Resu
     if !orphans.is_empty(){out["orphans"]=json!(orphans);}
     Ok(out)
 }
-pub(crate) fn define_prefab_tree(p:&mut Project,key:&str,tree:PrefabTree)->Result<Value>{
+pub fn define_prefab_tree(p:&mut Project,key:&str,tree:PrefabTree)->Result<Value>{
     let key=id(key)?;
     let prev_flat=p.scene.prefabs.get(key).cloned();
     let prev_tree=p.scene.prefab_trees.get(key).cloned();
@@ -332,7 +332,7 @@ pub(crate) fn define_prefab_tree(p:&mut Project,key:&str,tree:PrefabTree)->Resul
     }
     refresh_prefab_instances(p,key)
 }
-pub(crate) fn instantiate_prefab(p:&mut Project,key:&str,op:&Value)->Result<Value>{
+pub fn instantiate_prefab(p:&mut Project,key:&str,op:&Value)->Result<Value>{
     let key=id(key)?;
     ensure!(p.scene.prefabs.contains_key(key),"unknown prefab");
     let has_overrides=op.get("overrides").is_some_and(|v|!v.is_null());
@@ -553,7 +553,7 @@ fn generate(p:&mut Project,op:&Value)->Result<Value>{
 }
 fn apply(p:&mut Project,op:&Value)->Result<Value>{
     let key=op.text("op")?;
-    let terrain_before=crate::geometry::terrain_before(p,key,op);
+    let terrain_before=crate::plugin::global_author_registry().before_terrain_edit(p,key,op);
     match key{
         "create"=>add(p,make_entity(op,Components::default())?)?,
         "remove"=>{
@@ -677,7 +677,6 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
             t.changed();
             t.validate().map_err(anyhow::Error::msg)?;
         }
-        "ui.set"=>{crate::ui::set(p,op)?;},
         "game.set"=>{
             ensure!(!matches!(op.text("field")?,"id"|"schema"),"project identity and schema need explicit migration");
             let mut next=serde_json::to_value(&p.game)?;
@@ -700,27 +699,28 @@ fn apply(p:&mut Project,op:&Value)->Result<Value>{
         "prefab.detach"=>ensure!(p.scene.instances.remove(op.text("entity")?).is_some(),"unknown instance"),
         "prefab.define"|"prefab.remove"|"prefab.instantiate"|"prefab.pool"=>return prefab(p,op),
         "scatter"=>return generate(p,op),
-        _ if key.starts_with("navigation.")=>return crate::navigation::edit(p,key,op),
         _ if key.starts_with("audio.")=>return crate::audio::edit(p,key,op),
         _ if key.starts_with("animation.")=>return crate::animation::edit(p,key,op),
-        _ if key.starts_with("npc.")=>return crate::npc::edit(p,key,op),
         _ if key.starts_with("level.")=>return crate::levels::edit(p,key,op),
-        _ if key.starts_with("geometry.")=>return crate::geometry::edit(p,key,op),
         "material.set"|"material.instance"|"material.function"|"material.remove"=>return crate::materials::edit(p,key,op),
         "asset.remove"=>ensure!(p.assets.remove(op.text("id")?).is_some(),"unknown asset"),
         _=>{
-            if let Some(res)=crate::plugin::global_author_registry().apply_patch_op(key,op,p){
-                res?;
+            if let Some(res)=crate::plugin::global_author_registry().apply_patch_op_value(key,op,p){
+                return res;
             }else{
                 bail!("unknown operation {key}")
             }
         }
     }
-    if let Some(previous)=terrain_before{return crate::geometry::terrain_after(p,key,op,previous)}
+    if let Some(previous)=terrain_before{
+        if let Some(res)=crate::plugin::global_author_registry().after_terrain_edit(p,key,op,previous){
+            return res;
+        }
+    }
     Ok(json!({"op":key}))
 }
 pub fn patch(p:&mut Project,op:&str,args:&Value)->Result<Value>{
-    if op.starts_with("terrain.")||op.starts_with("navigation.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("npc.")||op.starts_with("geometry.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"||crate::plugin::global_author_registry().command(op).is_some(){
+    if op.starts_with("terrain.")||op.starts_with("audio.")||op.starts_with("animation.")||op.starts_with("level.")||matches!(op,"material.set"|"material.instance"|"material.function"|"material.remove")||op=="prefab.instantiate"||op=="prefab.define"||op=="prefab.pool"||op=="scene.generate"||crate::plugin::global_author_registry().command(op).is_some(){
         let mut v=args.clone();v["op"]=if op=="scene.generate"{json!("scatter")}else{json!(op)};
         return apply(p,&v)
     }

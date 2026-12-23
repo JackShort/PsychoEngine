@@ -182,13 +182,6 @@ impl Service{
             _ if op=="project.files"||op.starts_with("dependencies.")=>crate::dependencies::dispatch(&db,&s,op,&a),
             "session.attach"=>{let mut current=s.info();current["project"]=json!(db.root);current["schemaDigest"]=json!(&*registry::DIGEST);Ok(current)}
             _ if op.starts_with("toolset.")=>crate::toolset::dispatch(&db,&s,op,&a),
-            "ui.reload"=>crate::ui::reload(&db,&s,&a),
-            "ui.test" if a.opt("run").is_some()=>{
-                let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
-                ensure!(a.opt("revision").is_none_or(|r|r==rev),"requested revision does not match run");
-                let p=store::read(&db.sql,&rev)?;
-                crate::ui::inspect(&db,&p,&rev,op,&a,Some(run))
-            },
             "scene.audit" if a.opt("run").is_some()=>{
                 s.require("execute")?;
                 let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
@@ -196,20 +189,8 @@ impl Service{
                 let p=store::read(&db.sql,&rev)?;
                 crate::audit::scene_audit(&p,&rev,&a,Some(run))
             },
-            "npc.spots" if a.opt("run").is_some()=>{
-                s.require("execute")?;
-                let (rev,run)=runner::read_only_take(&db,&s,a.text("run")?)?;
-                ensure!(a.opt("revision").is_none_or(|r|r==rev),"requested revision does not match run");
-                let p=store::read(&db.sql,&rev)?;
-                crate::npc::spots(&p,&rev,&a,Some(run))
-            },
             "audio.render"=>crate::audio::render(&db,&s,&a),
-            "models.preflight"|"models.swap"=>crate::model::pipeline::prep::dispatch(&db,&s,op,&a),
             _ if op.starts_with("runtime.")=>crate::live::dispatch(&db,&s,op,&a),
-            "fab.search"|"fab.inspect"|"fab.sellers"=>crate::fab::catalog(op,&a),
-            "fab.policy"=>Ok(crate::fab::policy(&db.root,&s.actor)),
-            "fab.sources"|"fab.contents"=>crate::fab::inventory(&db.root,op,&a),
-            "fab.files"|"fab.acquire"=>crate::fab::dispatch(&db,&s,op,&a),
             "branch.fork"=>db.fork(&s,&a),
             "branch.list"=>db.branches(),
             "revision.list"=>db.history(&s,&a),
@@ -226,10 +207,9 @@ impl Service{
             "qa.playtest"=>runner::qa_playtest(&db,&s,&a),
             "profile.triage"=>runner::profile_triage(&db,&s,&a),
             _ if cmd.effect=="run"=>runner::mutate(&db,&s,op,&a),
-            _ if op.starts_with("run.")||matches!(op,"physics.query"|"navigation.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
+            _ if op.starts_with("run.")||matches!(op,"physics.query"|"play.inspect"|"play.actors"|"play.bindings"|"play.why")||op=="state.diff"||op=="trace.explain"=>runner::inspect(&db,&s,op,&a),
             _ if matches!(cmd.effect,"edit"|"preview")=>{
                 db.edit(&s,op,&a,|p|match op{
-                    "ui.set"=>crate::ui::set(p,&a),
                     "gpu.install"=>{
                         ensure!(a.flag("clear")!=a.get("graph").is_some(),"Supply either graph or clear:true");
                         p.game.gpu=a.get("graph").cloned().map(serde_json::from_value).transpose()?;
@@ -239,13 +219,6 @@ impl Service{
                         }else{Ok(json!({"enabled":false}))}
                     },
                     "kit.apply"|"kit.remove"=>crate::kit::edit(&db.root,p,op,&a),
-                    "fab.import" if matches!(a.opt("kind"),Some("sky"|"audio"|"font"|"image"))=>crate::media::import(&db.root,p,&a),
-                    "fab.import"=>crate::surfaces::import(&db.root,p,&a),
-                    "models.replace"=>crate::model::pipeline::prep::replace(&db.root,p,&a),
-                    "geometry.fit"=>crate::geometry::fit(&db.root,p,&a),
-                    "models.refinement"=>crate::model::pipeline::prep::refinement::configure(&db.root,p,&a),
-                    "models.prepare"=>crate::model::pipeline::prep::prepare(&db.root,p,&a),
-                    "models.assemble"=>crate::model::pipeline::prep::character::assemble(&db.root,p,&a),
                     "asset.import"=>crate::assets::import(&db.root,p,&a),
                     "plugin.animation.bind"=>crate::pose_binding::bind(&db.root,p,&a),
                     "material.bake"=>crate::materials::bake(&db.root,p,&a),
@@ -329,20 +302,13 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             result["invalidated"]=change::invalidated(&before,p)?;
             result["revision"]=json!(rev);Ok(result)
         }
-        _ if op.starts_with("ui.")=>crate::ui::inspect(db,p,rev,op,a,None),
         "scene.query"=>author::query(p,rev,a),
         "scene.audit"=>crate::audit::scene_audit(p,rev,a,None),
-        "navigation.path"=>runner::path(crate::levels::scope(p,a)?.as_ref(),a),
-        _ if op.starts_with("navigation.")=>crate::navigation::authored(p,rev,op,a),
         "terrain.sample"=>runner::terrain(crate::levels::scope(p,a)?.as_ref(),a),
         "audio.inspect"=>crate::audio::inspect(&db.root,p,rev,a),
         "animation.inspect"=>crate::animation::inspect(p,rev,a),
         "plugin.animation.inspect"=>crate::pose_binding::inspect(p,rev,a),
-        "npc.policy.inspect"=>crate::npc::policy_inspect(p,rev,a),
-        "npc.spots"=>crate::npc::spots(p,rev,a,None),
         _ if op.starts_with("level.")=>crate::levels::inspect(p,rev,op,a),
-        "geometry.query"|"geometry.sample"=>crate::geometry::inspect_at(&db.root,crate::levels::scope(p,a)?.as_ref(),rev,op,a),
-        _ if op.starts_with("geometry.")=>crate::geometry::inspect_at(&db.root,p,rev,op,a),
         "prefab.list"=>{
             let scene_val=serde_json::to_value(&p.scene)?;
             let instances=p.scene.instances.iter().map(|(k,v)|{
@@ -361,12 +327,6 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
             let mut result=crate::kit::inspect(p,op,a)?;
             result["base"]=json!(rev);Ok(result)
         },
-        "fab.credits"=>Ok(json!({"revision":rev,"listings":crate::fab::credits(p)})),
-        "models.compatibility"=>crate::model::pipeline::prep::compatibility(&db.root,p,rev,a),
-        "models.character"=>crate::model::pipeline::prep::character::character(&db.root,p,rev,a),
-        "models.cast"=>crate::model::pipeline::prep::character::cast(p,rev,a),
-        "models.mesh"=>crate::model::pipeline::prep::mesh::read(&db.root,p,rev,a),
-        "models.inspect"|"models.pose"|"models.match"=>crate::model::pipeline::prep::inspect(&db.root,p,rev,op,a),
         "asset.list"|"asset.inspect"=>crate::assets::inspect(&db.root,p,rev,op,a),
         _=>fault("unknown_operation","Operation has no project handler",json!({"operation":op,"project":db.root}))
     }

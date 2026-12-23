@@ -212,6 +212,11 @@ fn register_all_plugins() {
     pe_crowds::register_all();
     pe_network::register_all();
     pe_cinema::register_all();
+    pe_navigation::register_all();
+    pe_npc::register_all();
+    pe_pcg::register_all();
+    pe_ui::register_all();
+    pe_importers::register_all();
 }
 
 #[test]

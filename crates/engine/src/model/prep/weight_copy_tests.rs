@@ -206,8 +206,9 @@ fn malformed_writers_and_unstable_sources_cannot_publish() {
 
 #[test]
 fn schema_publishes_addressing_and_limits() {
-    let desc = crate::registry::get("models.prepare").unwrap().describe();
-    let schema = &desc["inputSchema"]["properties"]["settings"]["properties"]["rig"]["properties"]
+    let mut input = json!({"type": "object", "properties": {"settings": {"type": "object"}}});
+    super::guide::schema("models.prepare", &mut input);
+    let schema = &input["properties"]["settings"]["properties"]["rig"]["properties"]
         ["weightCopies"];
     assert_eq!(schema["minItems"], 1);
     assert_eq!(schema["maxItems"], 8192);

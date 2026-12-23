@@ -257,19 +257,19 @@ fn detach_orphaned_children(p: &mut Project, before_world: &BTreeMap<String, gla
     let live_ids: BTreeSet<String> = p.scene.entities.iter().map(|e| e.id.clone()).collect();
     let terrain = p.game.terrain().clone();
     for e in &mut p.scene.entities {
-        if let Some(pid) = &e.parent {
-            if !live_ids.contains(pid) {
-                if let Some(m) = before_world.get(&e.id) {
-                    let (scale, rot, mut tr) = m.to_scale_rotation_translation();
-                    tr.y -= terrain.height(tr.x, tr.z);
-                    e.components.transform = Transform {
-                        translation: tr.to_array(),
-                        rotation: rot.normalize().to_array(),
-                        scale: scale.to_array(),
-                    };
-                }
-                e.parent = None;
+        if let Some(pid) = &e.parent
+            && !live_ids.contains(pid)
+        {
+            if let Some(m) = before_world.get(&e.id) {
+                let (scale, rot, mut tr) = m.to_scale_rotation_translation();
+                tr.y -= terrain.height(tr.x, tr.z);
+                e.components.transform = Transform {
+                    translation: tr.to_array(),
+                    rotation: rot.normalize().to_array(),
+                    scale: scale.to_array(),
+                };
             }
+            e.parent = None;
         }
     }
 }

@@ -40,7 +40,7 @@ mod fbx_scene;
 #[path = "vertex_colors.rs"]
 mod vertex_colors;
 #[path = "variants.rs"]
-pub(crate) mod variants;
+pub mod variants;
 #[path = "lightmap.rs"]
 mod lightmap;
 #[path = "gltf_scene.rs"]

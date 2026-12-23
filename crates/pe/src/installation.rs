@@ -602,6 +602,11 @@ fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
         "crowds",
         "network",
         "cinema",
+        "navigation",
+        "npc",
+        "pcg",
+        "ui",
+        "importers",
     ] {
         newest_source_in(home, &home.join("plugins").join(plugin), &mut all_newest);
     }
@@ -625,6 +630,9 @@ fn checkout_freshness(home: &Path, binary: &Path, player: &Path) -> Value {
         "vehicles",
         "destruction",
         "crowds",
+        "navigation",
+        "npc",
+        "ui",
     ] {
         newest_source_in(home, &home.join("plugins").join(plugin), &mut player_newest);
     }

@@ -4,7 +4,7 @@ use serde_json::{Value,json};
 use std::{io::{Read,Cursor},collections::{BTreeMap,BTreeSet},path::Path,fs};
 use image::{RgbaImage,ImageReader,imageops::FilterType,codecs::jpeg::JpegEncoder};
 use art::material::{self,Layer};
-use crate::{assets,fab,error::{Args,id},project};
+use crate::{assets,provenance as fab,error::{Args,id},project};
 use world::{Project,Asset};
 mod embedded;
 pub(crate) mod leaf_clusters;

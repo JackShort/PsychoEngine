@@ -132,9 +132,13 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
     Ok(run)
 }
 fn resume(db:&Db,s:&Session,id:&str)->Result<Live>{recover(db,s,id,false)}
-pub(crate) fn read_only_take(db:&Db,s:&Session,id:&str)->Result<(String,Run)>{
+pub fn read_only_take(db:&Db,s:&Session,id:&str)->Result<(String,Run)>{
     let live=resume(db,s,id)?;
     Ok((live.revision,live.run))
+}
+pub fn read_only_live(db:&Db,s:&Session,id:&str)->Result<(String,Option<String>,Run)>{
+    let live=resume(db,s,id)?;
+    Ok((live.revision,live.build,live.run))
 }
 fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
     let (rev,old)=saved(db,s,id)?;
@@ -350,16 +354,11 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         return Ok(out)
     }
     if op=="run.inspect"{return Ok(live.info(id))}
-    if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"|"navigation.query"){
+    if matches!(op,"play.inspect"|"play.actors"|"play.why"|"physics.query"){
         let game=run.state.play.as_ref().context("requires a scripted game")?;
         let tick=run.state.tick;
         let stage=run.nav.stage.as_ref().context("missing stage")?;
         if op=="play.why"{return crate::audit::play_why(game,stage,tick,a)}
-        if op=="navigation.query"{
-            let mut view=crate::navigation::live(game,stage,tick,&a["query"])?;
-            view["revision"]=json!(live.revision);view["run"]=json!(id);view["build"]=json!(live.build);
-            return Ok(view)
-        }
         if op=="physics.query"{
             let query:world::physics::PhysicsQuery=serde_json::from_value(a["query"].clone())?;
             return Ok(json!({"tick":tick,"hits":game.query_physics(stage,tick,&query).map_err(anyhow::Error::msg)?}))

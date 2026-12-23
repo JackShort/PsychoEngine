@@ -129,7 +129,7 @@ pub(super) fn inspect(p: &Project, revision: &str, a: &Value) -> Result<Value> {
         rows.push(row);
     }
     let bind = world::fingerprint(&(revision, a.get("id"), a.flag("source")));
-    let mut report = crate::error::page(rows, &bind, a)?;
+    let mut report = engine::error::page(rows, &bind, a)?;
     report["revision"] = json!(revision);
     report["orphans"] = json!(stack.orphans.keys().collect::<Vec<_>>());
     report["missingDependencies"] = json!(missing);
@@ -151,17 +151,23 @@ fn rebuild(p: &mut Project, changes: &Changes) -> Result<Value> {
         } else {
             recipes::generate(p, &json!({"id":name}))?
         };
-        rebuilt.push(
-            json!({"id":name,"changed":data["changed"],"overrides":data["overrides"],
-            "suppressed":data["suppressed"],"bounds":data["bounds"]}),
-        );
+        rebuilt.push(json!({
+            "id": name,
+            "changed": data["changed"],
+            "overrides": data["overrides"],
+            "suppressed": data["suppressed"],
+            "bounds": data["bounds"]
+        }));
     }
     let n = rebuilt.len();
     rebuilt.truncate(128);
-    Ok(
-        json!({"outputs":rebuilt,"affectedOutputs":n,"retainedOutputs":retained,"truncated":n>128,
-        "changes":changes}),
-    )
+    Ok(json!({
+        "outputs": rebuilt,
+        "affectedOutputs": n,
+        "retainedOutputs": retained,
+        "truncated": n > 128,
+        "changes": changes
+    }))
 }
 
 pub(super) fn edit(p: &mut Project, a: &Value) -> Result<Value> {
@@ -192,7 +198,7 @@ pub(super) fn edit(p: &mut Project, a: &Value) -> Result<Value> {
 /// Capture only terrain edits in a project with dependent sources. This hook
 /// keeps terrain.configure, terrain.brush, terrain.path and game.set composable
 /// with geometry.generate in one ordinary scene.patch batch.
-pub fn before(p: &Project, op: &str, a: &Value) -> Option<Terrain> {
+pub fn before(p: &Project, op: &str, a: &Value) -> Option<Value> {
     let field = a.opt("field").unwrap_or("");
     let affects = op.starts_with("terrain.")
         || ((op.starts_with("water.") || op.starts_with("ocean.")) && a.opt("level").is_none())
@@ -208,10 +214,12 @@ pub fn before(p: &Project, op: &str, a: &Value) -> Option<Terrain> {
             .recipes
             .keys()
             .any(|k| k == KEY || k.starts_with(recipes::PREFIX)))
-    .then(|| p.game.terrain().clone())
+    .then(|| serde_json::to_value(p.game.terrain()).ok())
+    .flatten()
 }
 
-pub fn after(p: &mut Project, op: &str, a: &Value, old: Terrain) -> Result<Value> {
+pub fn after(p: &mut Project, op: &str, a: &Value, old: Value) -> Result<Value> {
+    let old: Terrain = decode(&old).context("Invalid terrain snapshot before edit")?;
     let t = p.game.terrain();
     checked(t.validate())?;
     let stack = stack(p)?;

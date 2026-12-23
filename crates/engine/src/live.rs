@@ -1068,7 +1068,7 @@ pub fn dispatch(db: &Db, s: &Session, name: &str, a: &Value) -> Result<Value> {
 }
 /// Privileged development-only updates share one authorization and audit
 /// boundary. Payloads are constructed from validated project data by Rust.
-pub(crate) fn intervene(
+pub fn intervene(
     db: &Db,
     s: &Session,
     op: &str,

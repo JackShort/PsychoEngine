@@ -272,7 +272,7 @@ fn qa_check_catches_disconnected_nav_regions_and_unreachable_spawns() -> Result<
                     "Driver": {},
                     "Body": {"kind": "kinematic", "terrain": false, "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
                 }},
-                {"op": "navigation.configure", "value": {
+                {"op": "game.set", "field": "play.navigation", "value": {
                     "bounds": [-8, -4, 8, 4],
                     "cell": 0.5,
                     "profiles": {"walk": {"terrain": false}}
@@ -320,11 +320,13 @@ function handle(e) {
                     "move": false,
                     "actions": [{"id": "orphan_action", "key": [], "button": null}]
                 }},
-                {"op": "script.set", "id": "game", "source": "function step(f){ const v = f.pressed.undeclared_jump ? 1 : 0; return { state: { v } } }\nreturn { step }"},
-                {"op": "ui.set", "source": {"version": 1, "jsx": dead_jsx, "css": css}}
+                {"op": "script.set", "id": "game", "source": "function step(f){ const v = f.pressed.undeclared_jump ? 1 : 0; return { state: { v } } }\nreturn { step }"}
             ]
         }),
     )?;
+    lab.commit_raw(|p| {
+        p.ui = json!({"version": 1, "jsx": dead_jsx, "css": css});
+    })?;
 
     let report = lab.call("qa.check", json!({}))?;
     assert_eq!(report["verdict"], "fail", "{report}");
@@ -374,11 +376,13 @@ return { step }
             "ops": [
                 {"op": "game.set", "field": "play", "value": {"state": {"pos": 0}, "controls": {"move": true}}},
                 {"op": "create", "id": "hero", "at": [0, 0, 0], "components": {"Driver": {}}},
-                {"op": "script.set", "id": "game", "source": softlock_script},
-                {"op": "ui.set", "source": {}}
+                {"op": "script.set", "id": "game", "source": softlock_script}
             ]
         }),
     )?;
+    lab.commit_raw(|p| {
+        p.ui = Value::Null;
+    })?;
 
     let report = lab.put(
         "qa.playtest",
@@ -436,11 +440,13 @@ return { step }
                     "controls": {"move": true, "actions": [{"id": "explode", "key": "Space"}]}
                 }},
                 {"op": "create", "id": "pawn", "at": [0, 0, 0], "components": {"Driver": {}}},
-                {"op": "script.set", "id": "game", "source": fault_script},
-                {"op": "ui.set", "source": {}}
+                {"op": "script.set", "id": "game", "source": fault_script}
             ]
         }),
     )?;
+    lab.commit_raw(|p| {
+        p.ui = Value::Null;
+    })?;
 
     let report = lab.put(
         "qa.playtest",
@@ -593,11 +599,13 @@ return { step }
                         }
                     }
                 }},
-                {"op": "script.set", "id": "game", "source": script},
-                {"op": "ui.set", "source": {"version": 1, "jsx": jsx, "css": css}}
+                {"op": "script.set", "id": "game", "source": script}
             ]
         }),
     )?;
+    lab.commit_raw(|p| {
+        p.ui = json!({"version": 1, "jsx": jsx, "css": css});
+    })?;
 
     let report = lab.put(
         "qa.playtest",

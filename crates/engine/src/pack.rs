@@ -355,7 +355,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
           files.insert("hack-font-license.txt".into(),include_bytes!("../../../licenses/hack-font.txt").to_vec());
        }
    }
-   let credit=super::fab::credit_text(p);
+   let credit=super::provenance::credit_text(p);
    for (name,asset) in &p.assets{
        if super::assets::users(p,name).is_empty(){continue}
        if asset.format=="wav"{files.insert(format!("audio/{name}.wav"),super::assets::bytes(project_dir,asset)?);}

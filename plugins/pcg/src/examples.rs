@@ -1,7 +1,7 @@
 //! Executable examples used by describe and MCP tool discovery.
 use super::*;
 
-pub(crate) fn apply(name: &str, example: &mut Value) {
+pub fn apply(name: &str, example: &mut Value) {
     let curve =
         json!({"kind":"catmullRom","points":[[-4,0.2,1],[0,0.2,0],[4,0.2,1]],"widths":[1,1.25,1]});
     let sweep =
@@ -37,15 +37,17 @@ pub(crate) fn apply(name: &str, example: &mut Value) {
         }
         "geometry.scatter" => example["items"] = json!([scatter]),
         "geometry.compound" => {
-            let faces=[[0,2,1],[0,1,3],[0,3,2],[1,2,3]];
-            example["items"]=json!([{"shape":{"type":"compound","parts":[
+            let faces = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+            example["items"] = json!([{"shape":{"type":"compound","parts":[
                 {"type":"convex","vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],"triangles":faces},
                 {"type":"convex","vertices":[[0,0,0],[0,1,0],[1,0,0],[0,0,-1]],"triangles":faces}
             ]},"mass":2}]);
         }
-        "geometry.convex" => example["items"] = json!([{"shape":{"type":"convex",
+        "geometry.convex" => {
+            example["items"] = json!([{"shape":{"type":"convex",
             "vertices":[[0,0,0],[1,0,0],[0,1,0],[0,0,1]],
-            "triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]},"mass":2}]),
+            "triangles":[[0,2,1],[0,1,3],[0,3,2],[1,2,3]]},"mass":2}])
+        }
         "geometry.ragdoll" => {
             example["items"] = json!([{"bones":[
                 {"name":"Hips","translation":[0,1,0]},

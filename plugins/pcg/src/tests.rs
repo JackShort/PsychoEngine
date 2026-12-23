@@ -1,5 +1,17 @@
 use super::*;
-use crate::author::patch;
+use engine::author::patch;
+
+/// Register `PcgPlugin` globally once core `engine::registry::COMMANDS` no longer
+/// carries static `geometry.*` rows (safe both pre-wiring and post-wiring).
+fn ensure_registered() {
+    if !engine::registry::COMMANDS
+        .iter()
+        .any(|c| c.name == "geometry.pcg")
+    {
+        crate::register_all();
+    }
+}
+
 fn deck() -> Value {
     json!({"sweep":{"curve":{"points":[[0,0.1,-2],[0,0.1,2]],"conform":true},"segments":8},"collision":true})
 }
@@ -8,7 +20,8 @@ fn hill() -> Value {
 }
 #[test]
 fn direct_terrain_actions_update_bound_outputs_and_preserve_manual_sources() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     patch(
         &mut p,
         "geometry.generate",
@@ -66,7 +79,8 @@ fn direct_terrain_actions_update_bound_outputs_and_preserve_manual_sources() -> 
 
 #[test]
 fn generated_entities_keep_tombstones_and_manual_orphans() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     patch(
         &mut p,
         "scene.patch",
@@ -106,7 +120,8 @@ fn generated_entities_keep_tombstones_and_manual_orphans() -> Result<()> {
 
 #[test]
 fn placements_share_geometry_preserve_user_edits_and_scale_bodies() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     let scatter = json!({"state":{"seed":35,"stream":"forest"},"count":96,
         "bounds":[-20,-20,20,20],"spacing":1,"scale":[1.25,1.25],
         "alignNormal":true,"offset":0.5,"clearance":0.2});
@@ -181,7 +196,8 @@ fn placements_share_geometry_preserve_user_edits_and_scale_bodies() -> Result<()
 }
 #[test]
 fn path_copies_have_world_poses_and_can_change_recipe() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     let report = patch(
         &mut p,
         "scene.patch",
@@ -217,10 +233,11 @@ fn path_copies_have_world_poses_and_can_change_recipe() -> Result<()> {
 
 #[test]
 fn every_published_authoring_example_has_executable_geometry() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     let mut operations = 0;
-    for command in crate::registry::COMMANDS
-        .iter()
+    for command in engine::registry::all_commands()
+        .into_iter()
         .filter(|c| c.name.starts_with("geometry.") && c.name != "geometry.residency")
     {
         let args = &command.describe()["examples"][0];
@@ -246,7 +263,8 @@ fn every_published_authoring_example_has_executable_geometry() -> Result<()> {
 
 #[test]
 fn collision_cooking_follows_scale_parenting_and_reports_stale_sources() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     for value in [
         json!({"id":"base","name":"base","components":{"Transform":{"translation":[2,0,0]}}}),
         json!({"id":"shape","parent":"base","name":"shape","components":{"Transform":{"translation":[4,0,0],"scale":[2,1,1]},
@@ -317,18 +335,21 @@ fn collision_cooking_follows_scale_parenting_and_reports_stale_sources() -> Resu
 }
 #[test]
 fn generated_collision_keeps_private_source_attribution() {
-    let mut p = crate::project::template("blank").unwrap();
+    let mut p = engine::project::template("blank").unwrap();
     p.scene.recipes.insert(recipes::key("sample"),json!({"kind":"collision","version":1,
         "info":{"shapeCount":1,"source":{"assets":[{"id":"private","digest":"old","license":"custom","author":"A","distribute":false}]}}}));
-    assert_eq!(crate::assets::users(&p, "private"), ["collision:sample"]);
-    assert!(crate::assets::check_rights(&p).is_err());
+    assert_eq!(collision_users(&p, "private"), ["collision:sample"]);
+    assert!(check_collision_rights(&p).is_err());
+    assert_eq!(engine::assets::users(&p, "private"), ["collision:sample"]);
+    assert!(engine::assets::check_rights(&p).is_err());
     assert_eq!(stale_fits(&p)[0]["id"], "sample");
     p.scene.recipes.clear();
-    assert!(crate::assets::check_rights(&p).is_ok());
+    assert!(check_collision_rights(&p).is_ok());
+    assert!(engine::assets::check_rights(&p).is_ok());
 }
 #[test]
 fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
-    let p = crate::project::template("blank")?;
+    let p = engine::project::template("blank")?;
     let mut example = json!({});
     examples::apply("geometry.ragdoll", &mut example);
     let report = inspect(&p, "r", "geometry.ragdoll", &example)?;
@@ -339,28 +360,68 @@ fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
     assert_eq!(parts[4]["body"]["shape"]["type"], "capsule");
     let joints: Vec<world::physics::Joint> = serde_json::from_value(row["joints"].clone())?;
     assert_eq!(joints.len(), 5);
-    assert!(matches!(joints[3].kind, world::physics::JointKind::Hinge { limits: Some(_), .. }));
-    world::PhysicsConfig { joints, ..Default::default() }.validate().map_err(anyhow::Error::msg)?;
+    assert!(matches!(
+        joints[3].kind,
+        world::physics::JointKind::Hinge {
+            limits: Some(_),
+            ..
+        }
+    ));
+    world::PhysicsConfig {
+        joints,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(anyhow::Error::msg)?;
     // Parent-relative bones give the same ragdoll.
     let mut local = example.clone();
     local["items"][0]["local"] = json!(true);
-    for (i, at) in [[0., 1., 0.], [0., 0.15, 0.], [0., 0.4, 0.], [0.09, -0.07, 0.], [0., -0.43, 0.], [0., -0.42, 0.]].iter().enumerate() {
+    for (i, at) in [
+        [0., 1., 0.],
+        [0., 0.15, 0.],
+        [0., 0.4, 0.],
+        [0.09, -0.07, 0.],
+        [0., -0.43, 0.],
+        [0., -0.42, 0.],
+    ]
+    .iter()
+    .enumerate()
+    {
         local["items"][0]["bones"][i]["translation"] = json!(at);
     }
     let same = inspect(&p, "r", "geometry.ragdoll", &local)?;
     for (a, b) in same["rows"][0]["parts"].as_array().unwrap().iter().zip(parts) {
         assert_eq!(a["id"], b["id"]);
         for k in 0..3 {
-            assert!((a["translation"][k].as_f64().unwrap() - b["translation"][k].as_f64().unwrap()).abs() < 1e-5);
+            assert!(
+                (a["translation"][k].as_f64().unwrap() - b["translation"][k].as_f64().unwrap())
+                    .abs()
+                    < 1e-5
+            );
         }
     }
     assert!(row.get("link").is_none());
     // Naming the actor adds the link that lets its animation switch over.
     let mut linked = example.clone();
     linked["items"][0]["actor"] = json!("hero");
-    let link: world::physics::ragdoll::Link = serde_json::from_value(inspect(&p, "r", "geometry.ragdoll", &linked)?["rows"][0]["link"].clone())?;
-    assert_eq!((link.actor.as_str(), link.parts.len(), link.parts[0].body.as_str(), link.parts[0].node.as_str()), ("hero", 6, "hero.Hips", "Hips"));
-    world::PhysicsConfig { joints: vec![], ragdolls: vec![link], ..Default::default() }.validate().map_err(anyhow::Error::msg)?;
+    let link: world::physics::ragdoll::Link =
+        serde_json::from_value(inspect(&p, "r", "geometry.ragdoll", &linked)?["rows"][0]["link"].clone())?;
+    assert_eq!(
+        (
+            link.actor.as_str(),
+            link.parts.len(),
+            link.parts[0].body.as_str(),
+            link.parts[0].node.as_str()
+        ),
+        ("hero", 6, "hero.Hips", "Hips")
+    );
+    world::PhysicsConfig {
+        joints: vec![],
+        ragdolls: vec![link],
+        ..Default::default()
+    }
+    .validate()
+    .map_err(anyhow::Error::msg)?;
     // A skeleton with no recognisable bones is refused with a reason.
     let bad = json!({"items":[{"bones":[{"name":"a","translation":[0,0,0]}]}]});
     assert!(inspect(&p, "r", "geometry.ragdoll", &bad).is_err());
@@ -369,7 +430,8 @@ fn ragdoll_rows_assemble_bodies_and_joints_from_bones() -> Result<()> {
 
 #[test]
 fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     patch(
         &mut p,
         "scene.patch",
@@ -413,7 +475,7 @@ fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> 
         &json!({"id":"boulevard","recipe":make_recipe("#ffdd88")}),
     )?;
     let spawned = out["info"]["instances"].as_u64().unwrap() as usize;
-    assert!(spawned >= 4 && spawned <= 10, "{out}");
+    assert!((4..=10).contains(&spawned), "{out}");
     // Determinism: re-running the identical PCG graph produces exact same entities.
     let snap = p.scene.entities.clone();
     patch(&mut p, "geometry.pcg", &json!({"id":"boulevard"}))?;
@@ -430,12 +492,19 @@ fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> 
     for root_id in &roots {
         let root = p.by_id(root_id).unwrap();
         let [x, _, z] = root.components.transform.translation;
-        assert!(!(x >= -12.0 && x <= -4.0 && z >= -12.0 && z <= -4.0), "in excluded region: {x},{z}");
+        assert!(
+            !((-12.0..=-4.0).contains(&x) && (-12.0..=-4.0).contains(&z)),
+            "in excluded region: {x},{z}"
+        );
         assert!(x.hypot(z) >= 3.49, "too close to keepout monument: {x},{z}");
-        let bulb = p.by_id(&format!("{root_id}--bulb")).expect("nested bulb child");
+        let bulb = p
+            .by_id(&format!("{root_id}--bulb"))
+            .expect("nested bulb child");
         assert_eq!(bulb.parent.as_deref(), Some(root_id.as_str()));
         assert_eq!(bulb.components.light.as_ref().unwrap().color, "#ffdd88");
-        let pole = p.by_id(&format!("{root_id}--pole")).expect("nested pole child");
+        let pole = p
+            .by_id(&format!("{root_id}--pole"))
+            .expect("nested pole child");
         assert_eq!(pole.parent.as_deref(), Some(root_id.as_str()));
     }
     // Hand-edit one bulb's lumens and remove a second root (tombstone).
@@ -456,20 +525,39 @@ fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> 
         "geometry.pcg",
         &json!({"id":"boulevard","recipe":make_recipe("#aaccff")}),
     )?;
-    assert!(p.by_id(&drop_root).is_none(), "deleted PCG root should stay suppressed: {regen}");
+    assert!(
+        p.by_id(&drop_root).is_none(),
+        "deleted PCG root should stay suppressed: {regen}"
+    );
     let edited_light = p.by_id(&keep_bulb).unwrap().components.light.as_ref().unwrap();
     assert_eq!(edited_light.lumens, 333.0);
     assert_eq!(edited_light.color, "#aaccff");
     let other_bulb = p.by_id(&format!("{}--bulb", roots[2])).unwrap();
     assert_eq!(other_bulb.components.light.as_ref().unwrap().color, "#aaccff");
     // Inspect and restoreRemoved.
-    let info = inspect(&p, "r1", "geometry.inspect", &json!({"id":"boulevard","source":true}))?;
+    let info = inspect(
+        &p,
+        "r1",
+        "geometry.inspect",
+        &json!({"id":"boulevard","source":true}),
+    )?;
     assert_eq!(info["kind"], "pcg");
-    patch(&mut p, "geometry.pcg", &json!({"id":"boulevard","restoreRemoved":true}))?;
+    patch(
+        &mut p,
+        "geometry.pcg",
+        &json!({"id":"boulevard","restoreRemoved":true}),
+    )?;
     assert!(p.by_id(&drop_root).is_some());
     // Removing the PCG recipe cleans unmodified outputs and retains the hand-edited bulb as orphan.
     let removed = patch(&mut p, "geometry.remove", &json!({"id":"boulevard"}))?;
-    assert!(removed["orphans"]["ids"].as_array().unwrap().iter().any(|v| v == &keep_bulb), "{removed}");
+    assert!(
+        removed["orphans"]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &keep_bulb),
+        "{removed}"
+    );
     assert!(p.by_id(&keep_bulb).is_some());
     assert!(p.by_id(&keep_bulb).unwrap().parent.is_none());
     checked(p.validate())?;
@@ -478,7 +566,8 @@ fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> 
 
 #[test]
 fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     let blueprint = json!({
         "storeyHeight": 3.0,
         "wallThickness": 0.2,
@@ -558,51 +647,71 @@ fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()
     assert_eq!(report["stats"]["doorways"], 3);
     assert_eq!(report["stats"]["windows"], 1);
     assert!(p.scene.prefab_trees.contains_key("manorPrefab"));
-    let lamp = p.by_id("manor_a--fixture_upperLamp").expect("instantiated fixture");
+    let lamp = p
+        .by_id("manor_a--fixture_upperLamp")
+        .expect("instantiated fixture");
     assert_eq!(lamp.components.light.as_ref().unwrap().color, "#ffaa00");
     assert_eq!(lamp.parent.as_deref(), Some("manor_a"));
 
     // Configure 3D navigation with terrain disabled to prove walkability 100% on generated slabs & stairs.
+    let nav_cfg: world::navigation::walk::Config = decode(&json!({
+        "bounds": [-7, -6, 10, 6],
+        "cell": 0.35,
+        "profiles": {
+            "walk": {
+                "radius": 0.35,
+                "height": 1.7,
+                "stepHeight": 0.4,
+                "maxSlopeDegrees": 45,
+                "terrain": false
+            }
+        }
+    }))?;
+    checked(nav_cfg.validate())?;
+    p.game
+        .play
+        .as_mut()
+        .context("navigation meshes require game.play")?
+        .navigation = Some(nav_cfg);
     patch(
         &mut p,
         "scene.patch",
         &json!({"ops":[
-            {"op":"navigation.configure","value":{
-                "bounds":[-7,-6,10,6],
-                "cell":0.35,
-                "profiles":{
-                    "walk":{
-                        "radius":0.35,
-                        "height":1.7,
-                        "stepHeight":0.4,
-                        "maxSlopeDegrees":45,
-                        "terrain":false
-                    }
-                }
-            }},
             {"op":"create","id":"walker","at":[-3.0,0.9,0.0],"components":{
                 "Body":{"kind":"kinematic","shape":{"type":"capsule","radius":0.35,"halfHeight":0.5},"terrain":false}
             }}
         ]}),
     )?;
     checked(p.validate())?;
-    let proof = crate::navigation::authored(
-        &p,
-        "r1",
-        "navigation.prove",
-        &json!({
-            "actor": "walker",
-            "goal": { "profile": "walk", "to": [-2.5, 3.0, 1.5], "speed": 4.0, "acceptance": 0.45 },
-            "ticks": 600,
-            "stride": 20
-        }),
-    )?;
+
+    let cfg = p
+        .game
+        .play
+        .as_ref()
+        .and_then(|play| play.navigation.as_ref())
+        .context("missing navigation config")?;
+    let physics = checked(AuthoredSpace::new(&p))?.physics;
+    let terrain = p.game.terrain();
+    let water_y = p.game.environment.water_y;
+    let nav_mesh = checked(world::navigation::walk::Mesh::bake(
+        cfg, terrain, water_y, &physics,
+    ))?;
+    let proof_req: world::navigation::walk::Proof = decode(&json!({
+        "actor": "walker",
+        "goal": { "profile": "walk", "to": [-2.5, 3.0, 1.5], "speed": 4.0, "acceptance": 0.45 },
+        "ticks": 600,
+        "stride": 20
+    }))?;
+    let proof = checked(nav_mesh.prove(terrain, water_y, &physics, 0, &proof_req))?;
     assert_eq!(proof["controllerVerified"], true, "proof failed: {proof}");
     assert_eq!(proof["arrived"], true, "did not arrive on floor 2: {proof}");
     let start_y = proof["start"][1].as_f64().unwrap();
     let end_y = proof["end"][1].as_f64().unwrap();
     assert!(start_y < 0.25, "expected floor 0 start, got {start_y}");
-    assert!(end_y >= 2.85, "expected floor 1 destination (~3.0 m), got {end_y}");
+    assert!(
+        end_y >= 2.85,
+        "expected floor 1 destination (~3.0 m), got {end_y}"
+    );
     assert_eq!(proof["unsupportedTicks"], 0);
     assert!(
         proof["supports"]
@@ -615,7 +724,12 @@ fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()
     );
 
     // Inspect recipe and instantiate a second rotated copy from the reusable prefab.
-    let info = inspect(&p, "r2", "geometry.inspect", &json!({"id":"manor","source":true}))?;
+    let info = inspect(
+        &p,
+        "r2",
+        "geometry.inspect",
+        &json!({"id":"manor","source":true}),
+    )?;
     assert_eq!(info["kind"], "interior");
     assert_eq!(info["prefab"], "manorPrefab");
     patch(
@@ -625,7 +739,7 @@ fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()
             "prefab": "manorPrefab",
             "id": "manor_b",
             "at": [20, 0, 0],
-            "rotation": [0, 0.70710678, 0, 0.70710678]
+            "rotation": [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2]
         }),
     )?;
     checked(p.validate())?;
@@ -634,6 +748,7 @@ fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()
 
 #[test]
 fn registry_and_sdk_types_expose_scene_graph_pcg_and_interior() -> Result<()> {
+    ensure_registered();
     for name in [
         "geometry.pcg",
         "geometry.interior",
@@ -641,18 +756,28 @@ fn registry_and_sdk_types_expose_scene_graph_pcg_and_interior() -> Result<()> {
         "prefab.instantiate",
         "prefab.pool",
     ] {
-        let cmd = crate::registry::COMMANDS
-            .iter()
-            .find(|c| c.name == name)
+        let cmd = engine::registry::get(name)
             .with_context(|| format!("missing command {name}"))?;
         let desc = cmd.describe();
         assert_eq!(desc["name"], name);
     }
-    let found_pcg = crate::registry::search(&json!({"query": "pcg"}))?;
-    assert!(found_pcg["matches"].as_array().unwrap().iter().any(|m| m["name"] == "geometry.pcg"));
-    let found_interior = crate::registry::search(&json!({"query": "staircase"}))?;
-    assert!(found_interior["matches"].as_array().unwrap().iter().any(|m| m["name"] == "geometry.interior"));
-    let dts = crate::registry::types();
+    let found_pcg = engine::registry::search(&json!({"query": "pcg"}))?;
+    assert!(
+        found_pcg["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "geometry.pcg")
+    );
+    let found_interior = engine::registry::search(&json!({"query": "staircase"}))?;
+    assert!(
+        found_interior["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "geometry.interior")
+    );
+    let dts = engine::registry::types();
     for symbol in [
         "parent(",
         "children(",
@@ -669,7 +794,7 @@ fn registry_and_sdk_types_expose_scene_graph_pcg_and_interior() -> Result<()> {
 
 #[test]
 fn mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    let mut p = engine::project::template("blank")?;
     let entity = json!({
         "id": "bench",
         "name": "bench",
@@ -778,30 +903,58 @@ fn mesh_collision_fit_preserves_sections_surfaces_and_uvs_for_queries() -> Resul
 
 #[test]
 fn landscape_operations_paint_cut_and_report_what_they_need() -> Result<()> {
-    let mut p = crate::project::template("blank")?;
+    ensure_registered();
+    let mut p = engine::project::template("blank")?;
     let error = |r: Result<Value>| r.unwrap_err().to_string();
-    patch(&mut p, "terrain.configure", &json!({"value":{"form":"flat","water":"dry"}}))?;
+    patch(
+        &mut p,
+        "terrain.configure",
+        &json!({"value":{"form":"flat","water":"dry"}}),
+    )?;
     let hole = json!({"value":{"center":[8,0],"size":[4,4]}});
     assert!(error(patch(&mut p.clone(), "terrain.hole", &hole)).contains("terrain.landscape"));
-    patch(&mut p, "terrain.landscape", &json!({"value":{"spacing":1,"cells":64}}))?;
+    patch(
+        &mut p,
+        "terrain.landscape",
+        &json!({"value":{"spacing":1,"cells":64}}),
+    )?;
     // Sampled between the edits, as a preview does: nothing old may remain.
     assert!(!p.game.terrain().hole(8., 0.));
     patch(&mut p, "terrain.hole", &hole)?;
     assert!(p.game.terrain().hole(8., 0.) && !p.game.terrain().hole(12., 0.));
-    patch(&mut p, "terrain.brush", &json!({"value":{"center":[-8,0],"radius":4,"core":0.5,"add":3}}))?;
+    patch(
+        &mut p,
+        "terrain.brush",
+        &json!({"value":{"center":[-8,0],"radius":4,"core":0.5,"add":3}}),
+    )?;
     assert!(p.game.terrain().height(-8., 0.) > 2.9);
     checked(p.validate())?;
-    let layers = json!({"value":{"spacing":1,"cells":64,"layers":[{"id":"rock","material":"rock","meters":4}]}});
+    let layers =
+        json!({"value":{"spacing":1,"cells":64,"layers":[{"id":"rock","material":"rock","meters":4}]}});
     assert!(error(patch(&mut p.clone(), "terrain.landscape", &layers)).contains("terrain.surfaces"));
-    assert!(error(patch(&mut p.clone(), "terrain.landscape", &json!({"value":{"cells":48}}))).contains("cells per side"));
-    p.game.terrain.as_mut().unwrap().surfaces = Some(serde_json::from_value(json!({"ground":{"material":"soil","meters":2}}))?);
+    assert!(
+        error(patch(&mut p.clone(), "terrain.landscape", &json!({"value":{"cells":48}})))
+            .contains("cells per side")
+    );
+    p.game.terrain.as_mut().unwrap().surfaces =
+        Some(serde_json::from_value(json!({"ground":{"material":"soil","meters":2}}))?);
     patch(&mut p, "terrain.landscape", &layers)?;
-    let stroke = |layer: &str| json!({"value":{"layer":layer,"points":[[0,0],[10,0]],"radius":3,"core":0.5}});
+    let stroke = |layer: &str| {
+        json!({"value":{"layer":layer,"points":[[0,0],[10,0]],"radius":3,"core":0.5}})
+    };
     assert!(error(patch(&mut p.clone(), "terrain.paint", &stroke("ice"))).contains("missing layer ice"));
     patch(&mut p, "terrain.paint", &stroke("rock"))?;
-    assert_eq!(p.game.terrain().landscape.as_ref().unwrap().weights(5., 1.)[0], 1.);
+    assert_eq!(
+        p.game.terrain().landscape.as_ref().unwrap().weights(5., 1.)[0],
+        1.
+    );
     // The named surfaces have to exist before the project can be used.
-    assert!(checked(p.validate()).unwrap_err().to_string().contains("terrain surface"));
+    assert!(
+        checked(p.validate())
+            .unwrap_err()
+            .to_string()
+            .contains("terrain surface")
+    );
     patch(&mut p, "terrain.landscape", &json!({"value":null}))?;
     assert!(p.game.terrain().landscape.is_none());
     Ok(())

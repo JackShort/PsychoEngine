@@ -130,7 +130,7 @@ impl Reader {
                         pos
                     } else {
                         let vertex = &g.vertices[j as usize];
-                        let p = part.deformed(g,!self.coarse,j,&pose).0;
+                        let p = part.deformed(g, !self.coarse, j, &pose).0;
                         let point = if let Some(skin) = part.skin {
                             vertex
                                 .joints
@@ -213,7 +213,7 @@ impl Source {
             _ => bail!("Choose one collision source among mesh, entity, asset or visual"),
         };
         checked(visual.validate(p))?;
-        let mut project = crate::project::template("blank")?;
+        let mut project = engine::project::template("blank")?;
         project.scene.entities = vec![single(&visual)];
         project.assets = p
             .assets
@@ -224,12 +224,24 @@ impl Source {
         let mut assets = vec![];
         for (name, asset) in &project.assets {
             if asset.format != "surface" {
-                assets.push(json!({"id":name,"digest":asset.digest,"format":asset.format,"author":asset.author,
-                    "license":asset.license,"distribute":asset.distribute,"credits":crate::fab::collision_credits(asset)}));
+                assets.push(json!({
+                    "id": name,
+                    "digest": asset.digest,
+                    "format": asset.format,
+                    "author": asset.author,
+                    "license": asset.license,
+                    "distribute": asset.distribute,
+                    "credits": engine::provenance::collision_credits(asset)
+                }));
             }
         }
-        let mut info = json!({"type":"visual","visual":world::fingerprint(&visual),
-            "pose":"bind","coarse":self.coarse,"assets":assets});
+        let mut info = json!({
+            "type": "visual",
+            "visual": world::fingerprint(&visual),
+            "pose": "bind",
+            "coarse": self.coarse,
+            "assets": assets
+        });
         if let Some(id) = &self.entity {
             info["type"] = json!("entity");
             info["entity"] = json!(id);
@@ -252,7 +264,7 @@ impl Source {
             (Default::default(), Default::default())
         } else {
             let root = root.context("Regenerate asset collisions with geometry.fit")?;
-            let mut prototypes = crate::assets::meshes(root, &project)?;
+            let mut prototypes = engine::assets::meshes(root, &project)?;
             if self.coarse {
                 for (key, _) in project
                     .assets
@@ -266,7 +278,7 @@ impl Source {
                 }
             }
             (
-                crate::model::pipeline::for_project(root, &project)?.models,
+                engine::model::pipeline::for_project(root, &project)?.models,
                 prototypes,
             )
         };
