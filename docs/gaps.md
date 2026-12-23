@@ -58,8 +58,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ### Smaller rendering items
 
 - **Trails look like separate darts.** *Owner: Claude (Mac), in progress.* Every second segment of a ribbon probably has no length, live as well. Read in `emission.wgsl`, not confirmed. *Small.*
-- **Ribbon and spark length** differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
-- **Mirrors after everything stops** still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
+- **Ribbon and spark length** *Owner: Claude (Mac), in progress.* differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
+- **Mirrors after everything stops** *Owner: Claude (Mac), in progress.* still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
 - **ER-42, the browser's resolution floor.** Automatic resolution stops at 66% in the browser (58% in Compact and Mobile) and at 50% on the desktop, with the same upscaler. The old reason for 66%, more flicker in motion, is gone: in a panned forest at 2560×1440, 10 to 14% of the edge pixels flicker at 66% and 11 to 14% at 50%. What 50% costs is sharpness: 18% of the edges are clearly off from the full-size picture, against 7 to 9%. It takes 15.2 ms instead of 18.4 ms on an M2 Max. Whether the browser should go to 50% too is best decided on a slow graphics card. The constructor in `web/resolution.mjs` takes a `floor`, but `web/platform.mjs` passes none. *Small, optional.*
@@ -148,7 +148,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller film items
 
-- **Noise between runs.** The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. In a small scene, raw frames (EXR) differ now and then in 1 to 10 color values by the smallest steps, near edges against the horizon, also when nothing in it is simulated. Start with the lighting probes. *Small.*
+- **Noise between runs.** *Owner: Claude (Mac), in progress.* The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. In a small scene, raw frames (EXR) differ now and then in 1 to 10 color values by the smallest steps, near edges against the horizon, also when nothing in it is simulated. Start with the lighting probes. *Small.*
 - **Plugin history together with virtual textures** in one film hasn't been tested. *Small.*
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
 - **Detail level across a cut.** *Owner: Claude (Mac), in progress.* `part.high` in `crates/render/src/visual.rs` keeps a margin from the last picture, so a frame rendered by itself near the threshold could differ from the same frame in the whole film. Read in the code; four camera distances didn't show it. *Small.*
