@@ -79,11 +79,11 @@ impl Later{
         Some(Self{module:p.lighting.clone(),ready,stop,first,asked:kinds,thread:Some(thread)})
     }
     fn done(&self)->bool{self.thread.as_ref().is_none_or(|t|t.is_finished())}
-    /// A driver that is inside one pipeline for `time`.
-    #[cfg(all(test,windows))]
-    pub(super) fn slow(p:&Programs,time:std::time::Duration)->Self{
+    /// A driver that is inside one pipeline for as long as `work` takes.
+    #[cfg(test)]
+    pub(super) fn slow(p:&Programs,work:impl FnOnce()+Send+'static)->Self{
         let (_,ready)=std::sync::mpsc::channel();
-        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),asked:Kinds::ALL,thread:Some(std::thread::spawn(move||std::thread::sleep(time)))}
+        Self{module:p.lighting.clone(),ready,stop:Default::default(),first:Default::default(),asked:Kinds::ALL,thread:Some(std::thread::spawn(work))}
     }
 }
 #[cfg(not(target_arch="wasm32"))]
@@ -369,9 +369,10 @@ impl Renderer{
         if !self.live(){return false}
         if what>>GROUP&1!=0&&self.ahead.without(self.known()).firm().any(){return true}
         if self.missing().shared(Kinds::from_bits(what as u8)).is_empty(){return false}
-        // One that failed is left to the frame that needs it.
+        // One that failed is left to the frame that needs it. A thread for
+        // another module is followed by one for this.
         #[cfg(not(target_arch="wasm32"))]
-        return self.behind.is_some()||self.later.as_ref().is_none_or(|l|!l.done());
+        return self.behind.is_some()||self.later.as_ref().is_none_or(|l|!l.done()||l.module!=self.program.lighting);
         #[cfg(target_arch="wasm32")]
         true
     }
@@ -439,8 +440,13 @@ impl Renderer{
     #[cfg(not(target_arch="wasm32"))]
     pub(super) fn compile_later(&mut self)->JsResult<()>{
         if self.film.is_some()||self.frames<3||self.widen_later()?{return Ok(())}
-        // Rebuilt surface pipelines come from another module.
-        if self.later.as_ref().is_some_and(|l|l.module!=self.program.lighting){self.later=None}
+        // Rebuilt surface pipelines come from another module. The thread for
+        // the old one ends with the pipeline it is in, and frames go on until then.
+        if let Some(old)=self.later.as_ref().filter(|l|l.module!=self.program.lighting){
+            old.stop.store(true,std::sync::atomic::Ordering::Relaxed);
+            if !old.done(){return Ok(())}
+            self.later=None;
+        }
         match &self.later{
             None=>{
                 let missing=self.missing();

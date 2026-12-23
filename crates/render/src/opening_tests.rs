@@ -299,7 +299,7 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
                 // Another quality tier takes the window over, while the driver
                 // still compiles for this one.
                 let slow = Duration::from_secs(2);
-                renderer.later = Some(later::Later::slow(&renderer.program, slow));
+                renderer.later = Some(later::Later::slow(&renderer.program, move || std::thread::sleep(slow)));
                 let from = Instant::now();
                 let last = renderer.leave();
                 drop(renderer);

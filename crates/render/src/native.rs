@@ -1065,6 +1065,51 @@ mod headless_tests {
         assert!(renderer.program.lighting == module && renderer.steady.world.land.is_none());
     }
 
+    /// The thread for the old shader may be deep inside the driver when a scene
+    /// brings another one. Frames go on, and the thread for the new one follows.
+    #[test]
+    fn a_rebuild_does_not_wait_for_the_pipelines_of_the_old_shader() {
+        let (game, manifest, base) = test_scene();
+        let level = Level { base: base.clone(), coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        renderer.exact = false;
+        let look = |renderer: &mut Renderer, game: &Game| assert!(renderer.draw(game, r#"{"eye":[0,2,6],"target":[0,1,0],"fov":50}"#).expect("draw"));
+        look(&mut renderer, &game);
+        let every = u32::from(Kinds::ALL.bits());
+        assert!(renderer.compiling(every), "nothing is left to compile");
+        let (end, held) = std::sync::mpsc::channel::<()>();
+        let (inside, gone) = std::sync::mpsc::channel::<()>();
+        renderer.later = Some(later::Later::slow(&renderer.program, move || {
+            let _inside = inside;
+            let _ = held.recv_timeout(std::time::Duration::from_secs(120));
+        }));
+        let running = || matches!(gone.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        let mut project = game.project.clone();
+        project.game.terrain = Some(serde_json::from_value(json!({"form": "flat", "landscape": {"cells": 64, "spacing": 2}})).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let other = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let old = renderer.program.lighting.clone();
+        renderer.replace_scene_now(&other, &manifest, &base, None, None).expect("replace_scene_now");
+        for _ in 0..6 {
+            look(&mut renderer, &other);
+            assert!(running(), "a frame waited for the old thread");
+            assert!(renderer.compiling(every));
+        }
+        assert!(renderer.program.lighting != old);
+        let kinds = renderer.program.held();
+        end.send(()).unwrap();
+        assert!(gone.recv().is_err());
+        // Between its end and the next frame, a level still has to wait.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(renderer.compiling(every));
+        let start = std::time::Instant::now();
+        while renderer.compiling(every) {
+            assert!(start.elapsed().as_secs() < 240, "no thread for the new shader");
+            look(&mut renderer, &other);
+        }
+        assert!(!renderer.program.held().without(kinds).is_empty(), "nothing was compiled for the new shader");
+    }
+
     /// The pipelines know camera screens and landscapes from the start if any
     /// level has one.
     #[test]
