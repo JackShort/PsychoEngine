@@ -300,15 +300,29 @@ fn coarse_layers(t:&world::Terrain,center:[f32;2],[across,layers]:[u32;2],compac
    // Four metres above the highest ground still lie between two layers.
    [base,layer.max((high+4.-base)/(layers-1)as f32)]
 }
+/// Height of the lowest fine probes.
+fn fine_floor(t:&world::Terrain,focus:Vec3,y_step:f32)->f32{
+   let layer=(focus.y/y_step).floor()*y_step;
+   // Beside a hole the grid also reaches below the focus, into the room
+   // there, whose lower walls would otherwise be lit by coarse probes.
+   if t.hole_near(focus.x,focus.z,8.){return layer-(3./y_step).round()*y_step-0.42}
+   // A landscape's grid stands on its ground instead of on height zero.
+   let base=if t.landscape.is_some(){(t.height(focus.x,focus.z)/y_step).floor()*y_step}else{0.};
+   if focus.y-base>3.5||focus.y-base< -1.5{layer-0.42}else{base-0.42}
+}
+/// Taken from the height of a sample whose metre of ground is missing. The
+/// probes add it back (`floor_at` in probes.wgsl), so heights beside a hole
+/// stay true and no slope appears in front of the walls below it.
+const OPEN_GROUND:f32=65536.;
 fn sample_terrain(t:&world::Terrain,water_y:f32,water_field:Option<&dyn world::plugin::services::WaterField>,ox:f32,oz:f32)->Vec<f32>{
    let mut terrain=Vec::with_capacity(if t.surfaces.is_some(){2*129*129}else{129*129});
    let (lo,hi)=(vec2(ox,oz)-64.,vec2(ox,oz)+64.);
    let paint=t.landscape.as_ref().filter(|l|!l.layers.is_empty()).map(|l|l.brushwork(lo,hi));
    let trails=t.landscape.as_ref().map(|_|t.trails_near(lo,hi,4.));
-   // Light falls into a hole and is lost in a pit below it.
-   let pit=|x:f32,z:f32|if t.hole(x,z){40.}else{0.};
+   // A sample also says whether the metre that starts at it lies in a hole.
+   let open=|x:f32,z:f32|if t.hole(x+0.5,z+0.5){OPEN_GROUND}else{0.};
    for z in -64..=64{for x in -64..=64{
-       terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)-pit(ox+x as f32,oz+z as f32)});
+       terrain.push(if t.form==world::Landform::Void{-1000.}else{t.height(ox+x as f32,oz+z as f32)-open(ox+x as f32,oz+z as f32)});
    }}
    if t.surfaces.is_some(){
        // Additional region weights share the height index. Updating a
@@ -521,9 +535,7 @@ impl Transport{
     let center=vec3(focus.x,0.,focus.z);
     let width=self.dims[1][0]as f32;
     let mut org=((center/step).round()-Vec3::splat(width*0.5))*step;
-    // A landscape's grids stand on its ground instead of on height zero.
-    let base=if t.landscape.is_some(){(t.height(focus.x,focus.z)/y_step).floor()*y_step}else{0.};
-    org.y=if focus.y-base>3.5||focus.y-base< -1.5{(focus.y/y_step).floor()*y_step-0.42}else{base-0.42};
+    org.y=fine_floor(t,focus,y_step);
     let [size,_]=coarse_step(self.compact);
     let anchor_step=4.*size;
     let coarse_origin=[(focus.x/anchor_step).round()*anchor_step,(focus.z/anchor_step).round()*anchor_step];
@@ -810,6 +822,33 @@ impl Transport{
     assert_eq!(out[0].min[3],99.);
     assert_eq!(out[99].min[3],198.);
     assert!(out.iter().enumerate().all(|(i,v)|v.min[3]as usize>i&&v.min[3]as usize<=out.len()))
+ }
+ #[test]
+ fn fine_probes_reach_into_a_room_below_a_hole(){
+    let t=serde_json::from_value::<world::Terrain>(serde_json::json!({"form":"flat","elevation":30,"landscape":{"cells":256,"spacing":2.,"holes":[{"center":[24,16],"size":[8,8]}]}})).unwrap();
+    for (step,layers) in [(1.04,8.),(1.36,6.)]{
+        // Whether the camera looks at the rim or the wall halfway down.
+        for y in [30.,28.5,27.5]{
+            let low=fine_floor(&t,vec3(24.,y,12.4),step);
+            assert!(low<y-3.&&low+(layers-1.)*step>y+2.,"{y}: {low}");
+        }
+        assert!((fine_floor(&t,vec3(60.,30.5,16.),step)-29.58).abs()<step,"open ground");
+    }
+    let old=world::Terrain::default();
+    assert_eq!(fine_floor(&old,vec3(0.,1.,0.),1.04),-0.42);
+    assert_eq!(fine_floor(&old,vec3(0.,6.,0.),1.04),5.*1.04-0.42);
+ }
+ #[test]
+ fn ground_samples_mark_holes_and_keep_their_heights(){
+    let terrain=|holes:serde_json::Value|serde_json::from_value::<world::Terrain>(serde_json::json!({"form":"flat","elevation":30,"landscape":{"cells":256,"spacing":2.,"bands":[{"relief":8.,"wavelength":60.}],"holes":holes}})).unwrap();
+    let whole=sample_terrain(&terrain(serde_json::json!([])),0.,None,0.,0.);
+    let cut=sample_terrain(&terrain(serde_json::json!([{"center":[24,16],"size":[8,8]}])),0.,None,0.,0.);
+    for (i,(a,b)) in whole.iter().zip(&cut).take(129*129).enumerate(){
+        let (x,z)=((i%129)as i32-64,(i/129)as i32-64);
+        let open=(20..28).contains(&x)&&(12..20).contains(&z);
+        assert_eq!(*b< -0.5*OPEN_GROUND,open,"{x} {z}");
+        assert!((a-b-if open{OPEN_GROUND}else{0.}).abs()<0.01,"{x} {z}: {a} {b}");
+    }
  }
  #[test]
  fn coarse_probes_span_the_ground_of_a_landscape(){

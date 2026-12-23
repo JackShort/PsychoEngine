@@ -316,7 +316,12 @@ fn strip_dynamic_world(world: &Value) -> Value {
         }
         if let Some(terrain) = game.get_mut("terrain").and_then(Value::as_object_mut) {
             // Surface material bindings are tracked by the `materials` fingerprint.
-            terrain.remove("surfaces");
+            let surfaces = terrain.remove("surfaces");
+            // The renderer grows a landscape's plants itself, so no cooked
+            // file changes with them.
+            if terrain.get("landscape").is_some_and(|v| !v.is_null()) {
+                terrain.insert("cover".into(), surfaces.map_or(Value::Null, |v| v["cover"].clone()));
+            }
         }
         if let Some(play) = game.get_mut("play").and_then(Value::as_object_mut) {
             play.remove("state");
@@ -2577,6 +2582,16 @@ mod tests {
             ]}
         });
         assert_eq!(strip_dynamic_world(&a), strip_dynamic_world(&b));
+        // A landscape and the plants on it change it too -> Scene tier
+        let mut land = a.clone();
+        land["game"]["terrain"]["landscape"] = json!({"cells": 64});
+        assert_ne!(strip_dynamic_world(&a), strip_dynamic_world(&land));
+        let mut ground = land.clone();
+        ground["game"]["terrain"]["surfaces"]["ground"] = json!("stone");
+        assert_eq!(strip_dynamic_world(&land), strip_dynamic_world(&ground));
+        let mut plants = land.clone();
+        plants["game"]["terrain"]["surfaces"]["cover"] = json!([{"material": "blades", "density": 2}]);
+        assert_ne!(strip_dynamic_world(&land), strip_dynamic_world(&plants));
         // Static entity transform changes structural world hash -> Scene tier
         let mut c = b.clone();
         c["scene"]["entities"][2]["components"]["Transform"]["translation"] = json!([1, 2, 3]);

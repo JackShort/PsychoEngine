@@ -6,11 +6,21 @@
 // `inside` marks a ray that met the back of a closed traced surface and
 // `mesh` any traced triangle hit.
 struct Hit{d:f32,n:vec3f,albedo:vec3f,emission:f32,inside:bool,mesh:bool}
+// A sample 65536 below its height starts a metre of ground that is missing
+// (OPEN_GROUND in lighting.rs).
+fn floor_sample(i:u32)->f32{
+    let y=floor_samples[i];
+    return select(y,y+65536.,y<-32768.);
+}
 fn floor_at(p:vec2f)->f32{
     let uv=clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999));
     let u=vec2u(floor(uv));let w=fract(uv);
     let i=u.x+u.y*129u;
-    return mix(mix(floor_samples[i],floor_samples[i+1u],w.x),mix(floor_samples[i+129u],floor_samples[i+130u],w.x),w.y);
+    return mix(mix(floor_sample(i),floor_sample(i+1u),w.x),mix(floor_sample(i+129u),floor_sample(i+130u),w.x),w.y);
+}
+fn floor_open(p:vec2f)->bool{
+    let u=vec2u(clamp(p-f.domain.zw+64.,vec2f(0.),vec2f(127.9999)));
+    return floor_samples[u.x+u.y*129u]<-32768.;
 }
 fn ground_reflectance(xz:vec2f)->vec3f{
     let u=vec2u(clamp(round(xz-f.domain.zw)+64.,vec2f(0.),vec2f(128.)));
@@ -41,7 +51,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
     if f.trail.w<.5&&d.y<-.003{
         let t=(floor_at(o.xz)-o.y)/d.y;
         let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
-        if t2>.012&&t2<h.d{
+        if t2>.012&&t2<h.d&&!floor_open(o.xz+d.xz*t2){
            h.d=t2;h.albedo=select(f.land.rgb,vec3f(.279,.375,.071),f.land.w>.5)*(1.-.27*f.weather.z);
            if f.ground_layers[0].x!=0u{
                let pos=o.xz+d.xz*t2;
@@ -90,7 +100,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32)->Hit{
 }
 fn relocate(p:vec3f,step_size:f32)->vec4f{
     var q=p;
-    q.y=max(p.y,floor_at(p.xz)+.191);
+    if !floor_open(p.xz){q.y=max(p.y,floor_at(p.xz)+.191);}
     var i=0u;var valid=1.;
     let traced=mesh_enabled(MESH_PROBES);
     loop{

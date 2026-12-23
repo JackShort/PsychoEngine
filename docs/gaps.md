@@ -71,6 +71,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 *Medium. Older than landscapes, which only make it easier to see.*
 
 - **Mottled walls.** A wall thinner than the 1.22 m between light probes shows soft dark spots, and sometimes small dark specks with hard edges. Seen on the room under the larger hole of `tests/fixtures/highland.psy`, and on the same room standing on plain flat ground. Leaving out the probes that stand below the ground makes no difference.
+- **Rooms beyond the fine probes.** Walls and floors more than about a metre below or above the fine grid read the coarse probes, 4.9 m apart. Those that stand almost in a wall leave a large dark spot, and some a patch with jagged edges. Near a hole in a landscape the fine grid reaches at least 3 m below the camera's target, so deeper shafts still show it.
 - **Darker middle.** Ground lit by probes is slightly darker than ground lit by sky light alone. From far away this shows as a faint dark spot around the camera's target.
 - **Where.** `relocate` in `crates/render/src/shaders/probes.wgsl`, `grid_gather` in `light.wgsl`, and `outside` in `main.wgsl`.
 - **Check.** Capture highland from `eye:[31,2,27], target:[23,-8,15]` and from `eye:[500,160,200], target:[900,220,-300]`.
@@ -241,10 +242,10 @@ What a solution needs, read from the code and not tried:
 
 ### Rooms under a landscape for films and boats
 
-*Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). Two places still compare with the height of the missing ground:
+*Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). These places still compare with the height of the missing ground:
 
 - **Film cameras.** `terrain` and `crosses` in `crates/engine/src/cinema/clearance.rs` count a camera in a room under a hole as buried, and a shot with `clearance` lifts it out (`crates/engine/src/cinema/clock.rs`).
-- **Boats.** `waterline` in `crates/world/src/physics/fluid.rs` finds no water where the ground is higher, so nothing floats in a pool under a hole.
+- **Boats.** `waterline` in `crates/world/src/physics/fluid.rs` finds no water where the ground is higher, so nothing floats in a pool under a hole. The `water` query in `crates/world/src/plugin.rs` compares the same way.
 
 Ask `Terrain::hole` first, as `crates/interface/src/pick.rs` does. Check with a shot and a floating box in the hall of `tests/fixtures/highland.psy`.
 

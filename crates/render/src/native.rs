@@ -945,6 +945,43 @@ mod headless_tests {
     }
 
     #[test]
+    fn a_replaced_scene_shows_its_own_landscape() {
+        let (game, manifest, base) = test_scene();
+        let with = |turf: &str| {
+            let mut project = game.project.clone();
+            project.game.terrain = Some(serde_json::from_value(json!({
+                "form": "flat", "turf": turf, "landscape": {"cells": 64, "spacing": 2}
+            })).unwrap());
+            let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+            Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap()
+        };
+        let level = Level { base: base.clone(), coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 64, 48, 1.0, false, None, None, None, level).expect("open_headless");
+        // The mean of the ground at the bottom of the picture.
+        let mut look = |game: &Game, replace: bool| {
+            if replace {
+                renderer.replace_scene_now(game, &manifest, &base, None, None).expect("replace_scene_now");
+            }
+            for _ in 0..4 {
+                renderer.request_capture();
+                assert!(renderer.draw(game, r#"{"eye":[0,2,6],"target":[0,0,0],"fov":50}"#).expect("draw"));
+            }
+            let image = renderer.take_capture().expect("take_capture").expect("image");
+            let mut sum = [0u32; 3];
+            for px in image.rgba[64 * 4 * 42..].chunks_exact(4) {
+                (0..3).for_each(|k| sum[k] += u32::from(px[k]));
+            }
+            (renderer.steady.world.land.is_some(), sum)
+        };
+        assert!(!look(&game, false).0);
+        let (land, [r, _, b]) = look(&with("#c02020"), true);
+        assert!(land && r > 2 * b, "red ground: {r} {b}");
+        let (land, [r, _, b]) = look(&with("#2020c0"), true);
+        assert!(land && b > 2 * r, "blue ground: {r} {b}");
+        assert!(!look(&game, true).0);
+    }
+
+    #[test]
     fn headless_hdr_output_captures_extended_values() {
         let (game, manifest_text, base) = test_scene();
         let mut renderer = Renderer::open_headless(

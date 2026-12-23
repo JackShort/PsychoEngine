@@ -146,6 +146,9 @@ impl Hole {
     fn half(&self) -> Vec2 {
         self.radius.map_or(Vec2::from(self.size.unwrap_or([0.; 2])) * 0.5, Vec2::splat)
     }
+    pub(crate) fn near(&self, p: Vec2, reach: f32) -> bool {
+        ((p - Vec2::from(self.center)).abs() - self.half()).max(Vec2::ZERO).length_squared() <= reach * reach
+    }
     fn contains(&self, p: Vec2) -> bool {
         let d = p - Vec2::from(self.center);
         self.radius.map_or_else(|| d.abs().cmple(self.half()).all(), |r| d.length_squared() <= r * r)
@@ -585,6 +588,7 @@ mod tests {
         let whole = terrain(json!({"cells":64,"spacing":1.}));
         let t = terrain(json!({"cells":64,"spacing":1.,"holes":[{"center":[4.,4.],"size":[4.,2.]},{"center":[-9.,0.],"radius":2.}]}));
         assert!(t.hole(4., 4.) && t.hole(2.1, 3.1) && !t.hole(1.9, 4.) && !t.hole(4., 5.1));
+        assert!(t.hole_near(4., 8., 3.1) && !t.hole_near(4., 8., 2.9) && !whole.hole_near(4., 4., 9.));
         assert!(t.hole(-9., 0.) && !t.hole(-9., 2.6) && !t.hole(500., 0.));
         assert_eq!(t.height(4., 4.), whole.height(4., 4.));
         assert_eq!(t.floor(4., 4.), f32::NEG_INFINITY);

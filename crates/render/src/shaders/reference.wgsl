@@ -60,7 +60,7 @@ fn reference_hit(o:vec3f,d:vec3f,range:f32,skin:f32)->ReferenceHit{
     if f.trail.w<.5&&d.y<-.003{
         let t=(floor_at(o.xz)-o.y)/d.y;
         let t2=(floor_at(o.xz+d.xz*min(range,t))-o.y)/d.y;
-        if t2>.012&&t2<h.t{
+        if t2>.012&&t2<h.t&&!floor_open(o.xz+d.xz*t2){
            h.t=t2;h.albedo=select(f.land.rgb,vec3f(.279,.375,.071),f.land.w>.5)*(1.-.27*f.weather.z);
            if f.ground_layers[0].x!=0u{
                let pos=o.xz+d.xz*t2;

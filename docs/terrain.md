@@ -55,7 +55,7 @@ This is the continuous distance-dependent method known as CDLOD. Nested rings ar
 
 - **Motion.** The slide belongs to the camera, not the ground, so motion vectors hold only the camera’s movement and the temporal filter keeps its history.
 - **Shadows.** Every sun cascade and shadowed lamp selects its own patches. The sun’s come from the same rings as the view, so a coarse hill never lies in the shadow of its own finer shape. Cascades stay cached while their selection does not change. Lamps always see the finest cells.
-- **Bounce light.** Light probes span the ground around the camera’s target, give way to plain sky light over about 45 m, and read the ground within 64 m, with the painted layers’ mean colours. A hole counts as a deep pit.
+- **Bounce light.** Light probes span the ground around the camera’s target, give way to plain sky light over about 45 m, and read the ground within 64 m, with the painted layers’ mean colours. Near a hole the fine probes also reach into the room below it.
 - **Plants.** Cover grows in 16 m tiles in a ring around the camera, at most one new tile a frame.
 - **Far plane.** A camera on a landscape sees 1.5 times its side, up to 10 km, unless it sets `farMeters`.
 
@@ -65,6 +65,7 @@ A lattice of 2,048 cells takes 17 MB on the GPU, one of 4,096 takes 67 MB, and t
 
 - One landscape per level, on a flat, hills or island form, and not together with [streamed cells](cells.md).
 - Ground friction is one value for the whole level.
+- A custom WGSL material named in `surfaces.ground` does not run its own code on a landscape.
 - Sun shadows reach as far as the [sun cascades](lighting-depth.md).
 - The height map and masks are part of the scene. A 1,025 × 1,025 map adds 2.8 MB of text to it.
 
