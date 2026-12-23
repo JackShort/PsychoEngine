@@ -5,16 +5,178 @@
 //!    orbital 100 km) + true 3D depth occlusion without silhouette haloing.
 //! 4. Volumetric cloud shadow map projection & `inject_medium` god-ray modulation.
 //! 5. Procedural sky dome & 9-band SH coupling + temporal convergence + cut reset parity.
+//! 6. Reverse-Z thin marking resolution, temporal silhouette coverage, and compose lightning isolation.
+//! 7. `CloudHost` / `CloudPipelinesHandle` / `CloudSystemHandle` / `CloudTargetsHandle` trait contract.
+
 use super::*;
-use crate::dome::Dome;
+use ::render::dome::Dome;
+use ::render::gpu::{
+    DEPTH, attach, empty, quad, screen, shader_f16, shader_source, tile_sampler, z_attach_scene,
+    z_attach_shadow,
+};
 use glam::{Mat4, Vec2, Vec3, vec3};
 use std::{
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Poll, Waker},
     time::Duration,
 };
 use world::climate::{Atmosphere, CloudShadows, Clouds, Weather};
+
+/// Local lazy holder mirroring core `render::clouds::CloudPrograms`.
+struct CloudPrograms {
+    device: Device,
+    made: OnceLock<CloudPipelines>,
+}
+
+impl CloudPrograms {
+    fn new(d: &Device, at_once: bool) -> Self {
+        let programs = Self {
+            device: d.clone(),
+            made: OnceLock::new(),
+        };
+        if at_once {
+            let _ = programs.made.set(CloudPipelines::new(d));
+        }
+        programs
+    }
+
+    fn ready(&self) -> bool {
+        self.made.get().is_some()
+    }
+
+    fn get_or_init(&self) -> &CloudPipelines {
+        self.made.get_or_init(|| {
+            ::render::pipeline_batch::together(&self.device, || CloudPipelines::new(&self.device))
+        })
+    }
+}
+
+impl std::ops::Deref for CloudPrograms {
+    type Target = CloudPipelines;
+    fn deref(&self) -> &CloudPipelines {
+        self.get_or_init()
+    }
+}
+
+/// Exact IEEE-754 binary16 -> f32 conversion (no external `half` dependency needed).
+#[inline]
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = (u32::from(bits) & 0x8000) << 16;
+    let exp = (bits >> 10) & 0x1F;
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << shift) & 0x03FF;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (mant << 13)
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+/// Exact IEEE-754 f32 -> binary16 conversion with round-to-nearest-even.
+#[inline]
+fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1F {
+        return sign | 0x7C00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let half_mant = m >> shift;
+        let rem_mask = (1u32 << shift) - 1;
+        let rem = m & rem_mask;
+        let half_way = 1u32 << (shift - 1);
+        let round = u32::from(rem > half_way || (rem == half_way && (half_mant & 1) != 0));
+        return sign | ((half_mant + round) as u16);
+    }
+    let half_mant = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
+    let packed = ((half_exp as u32) << 10) + half_mant + round;
+    sign | (packed as u16)
+}
+
+/// Right-handed WebGPU Reverse-Z perspective matrix mapping `[near, far]` to `[1, 0]`.
+fn perspective_reverse_z(fov: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = (0.5 * fov).tan().recip();
+    let inv = (far - near).recip();
+    Mat4::from_cols(
+        vec4(f / aspect, 0., 0., 0.),
+        vec4(0., f, 0., 0.),
+        vec4(0., 0., near * inv, -1.),
+        vec4(0., 0., near * far * inv, 0.),
+    )
+}
+
+/// Exact analytic inverse of `T(jitter) * proj * view` for Reverse-Z, plus the
+/// unit-axial view-center ray direction.
+fn inverse_clip_reverse_z(
+    view: Mat4,
+    proj: Mat4,
+    jitter: Vec2,
+    eye: Vec3,
+    near: f32,
+    far: f32,
+) -> (Mat4, Vec3) {
+    let right = view.row(0).truncate() / proj.x_axis.x;
+    let up = view.row(1).truncate() / proj.y_axis.y;
+    let direction =
+        -view.row(2).truncate() + right * (proj.z_axis.x - jitter.x) + up * (proj.z_axis.y - jitter.y);
+    let origin = eye.extend(1.);
+    let inv_clip = Mat4::from_cols(
+        right.extend(0.),
+        up.extend(0.),
+        origin * (near.recip() - far.recip()),
+        direction.extend(0.) + origin * far.recip(),
+    );
+    (inv_clip, direction)
+}
+
+#[test]
+fn f16_bit_conversion_is_exact_across_all_non_nan_encodings() {
+    assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+    assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+    assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
+    assert_eq!(f16_bits_to_f32(f32_to_f16_bits(10.0 + 1.0 / 128.0)), 10.0 + 1.0 / 128.0);
+    for bits in 0u16..=u16::MAX {
+        let exp = (bits >> 10) & 0x1F;
+        let mant = bits & 0x03FF;
+        if exp == 31 && mant != 0 {
+            assert!(f16_bits_to_f32(bits).is_nan());
+            continue;
+        }
+        let f = f16_bits_to_f32(bits);
+        assert_eq!(
+            f32_to_f16_bits(f),
+            bits,
+            "f16 roundtrip mismatch for 0x{bits:04x} (f32={f:?})"
+        );
+    }
+}
 
 fn wait<F: Future>(device: Option<&Device>, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
@@ -71,10 +233,13 @@ fn read_buffer(d: &Device, buf: &Buffer) -> Vec<u8> {
     buf.map_async(w::MapMode::Read, .., move |r| {
         *slot.lock().unwrap() = Some(r);
     });
-    wait(Some(d), std::future::poll_fn(|_| match state.lock().unwrap().take() {
-        Some(r) => Poll::Ready(r),
-        None => Poll::Pending,
-    }))
+    wait(
+        Some(d),
+        std::future::poll_fn(|_| match state.lock().unwrap().take() {
+            Some(r) => Poll::Ready(r),
+            None => Poll::Pending,
+        }),
+    )
     .expect("map staging buffer");
     let bytes = buf.slice(..).get_mapped_range().expect("mapped range").to_vec();
     buf.unmap();
@@ -83,7 +248,12 @@ fn read_buffer(d: &Device, buf: &Buffer) -> Vec<u8> {
 
 fn read_tex_2d_hdr(d: &Device, q: &Queue, tex: &w::Texture, w_px: u32, h_px: u32) -> Vec<[f32; 4]> {
     let pitch = (w_px * 8).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
-    let staging = empty(d, "read2d hdr", w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ, (pitch * h_px) as usize);
+    let staging = empty(
+        d,
+        "read2d hdr",
+        w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+        (pitch * h_px) as usize,
+    );
     let mut cmd = d.create_command_encoder(&Default::default());
     cmd.copy_texture_to_buffer(
         w::TexelCopyTextureInfo {
@@ -112,10 +282,10 @@ fn read_tex_2d_hdr(d: &Device, q: &Queue, tex: &w::Texture, w_px: u32, h_px: u32
     for row in raw.chunks_exact(pitch as usize).take(h_px as usize) {
         for px in row[..(w_px * 8) as usize].chunks_exact(8) {
             out.push([
-                half::f16::from_le_bytes([px[0], px[1]]).to_f32(),
-                half::f16::from_le_bytes([px[2], px[3]]).to_f32(),
-                half::f16::from_le_bytes([px[4], px[5]]).to_f32(),
-                half::f16::from_le_bytes([px[6], px[7]]).to_f32(),
+                f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])),
             ]);
         }
     }
@@ -250,10 +420,10 @@ fn read_tex_3d_hdr(d: &Device, q: &Queue, tex: &w::Texture, size: [u32; 3]) -> V
             let row = &slice[y * pitch as usize..y * pitch as usize + (sx * 8) as usize];
             for px in row.chunks_exact(8) {
                 out.push([
-                    half::f16::from_le_bytes([px[0], px[1]]).to_f32(),
-                    half::f16::from_le_bytes([px[2], px[3]]).to_f32(),
-                    half::f16::from_le_bytes([px[4], px[5]]).to_f32(),
-                    half::f16::from_le_bytes([px[6], px[7]]).to_f32(),
+                    f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]])),
+                    f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]])),
+                    f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]])),
+                    f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]])),
                 ]);
             }
         }
@@ -289,7 +459,14 @@ fn samplers(d: &Device) -> (w::Sampler, w::Sampler, w::Sampler) {
 
 /// Write a Depth32Float buffer via a portable render pass:
 /// `left_z` for pixels with `x < split_x`, `right_z` for pixels with `x >= split_x`.
-fn write_depth_split(d: &Device, q: &Queue, depth: &Image, split_x: f32, left_z: f32, right_z: f32) {
+fn write_depth_split(
+    d: &Device,
+    q: &Queue,
+    depth: &Image,
+    split_x: f32,
+    left_z: f32,
+    right_z: f32,
+) {
     let wgsl = format!(
         r#"
 struct Out {{ @builtin(position) pos: vec4f }}
@@ -399,12 +576,16 @@ fn build_frame(
     shadow_res: u32,
 ) -> (Frame, ResolvedClouds) {
     let dir = (target - eye).normalize_or(Vec3::NEG_Z);
-    let up = if dir.y.abs() > 0.999 { Vec3::NEG_Z } else { Vec3::Y };
+    let up = if dir.y.abs() > 0.999 {
+        Vec3::NEG_Z
+    } else {
+        Vec3::Y
+    };
     let view = Mat4::look_to_rh(eye, dir, up);
     let (near, far) = (0.1f32, 2000.0f32);
-    let proj = crate::lens::perspective_reverse_z(55.0f32.to_radians(), width as f32 / height as f32, near, far);
+    let proj = perspective_reverse_z(55.0f32.to_radians(), width as f32 / height as f32, near, far);
     let clip = proj * view;
-    let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(view, proj, Vec2::ZERO, eye, near, far);
+    let (inv_clip, camera_dir) = inverse_clip_reverse_z(view, proj, Vec2::ZERO, eye, near, far);
     let sky = dome.illuminate(q, env, weather, None, eye, frame_idx as f32 * 0.05, false);
     let mut f = Frame {
         clip,
@@ -428,10 +609,20 @@ fn build_frame(
     };
     sky.bind(&mut f);
     f.atmosphere(env, weather, None);
-    let rc = CloudSystem::setup_frame(&mut f, env, weather, target, sky.sun.truncate(), frame_idx, false, shadow_res);
+    let rc = CloudSystem::setup_frame(
+        &mut f,
+        env,
+        weather,
+        target,
+        sky.sun.truncate(),
+        frame_idx,
+        false,
+        shadow_res,
+    );
     (f, rc)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_diagnostic(
     d: &Device,
     q: &Queue,
@@ -443,7 +634,14 @@ fn run_diagnostic(
     width: u32,
     height: u32,
 ) -> Vec<[f32; 4]> {
-    let out = Image::with_usage(d, "test cloud diag", width, height, HDR, w::TextureUsages::STORAGE_BINDING);
+    let out = Image::with_usage(
+        d,
+        "test cloud diag",
+        width,
+        height,
+        HDR,
+        w::TextureUsages::STORAGE_BINDING,
+    );
     let bg = group(
         d,
         &programs.diagnostic,
@@ -476,16 +674,35 @@ fn clear_sky_zero_cost_and_compact_budget() {
     let programs = CloudPrograms::new(&d, false);
     let (clamp, repeat, _) = samplers(&d);
 
-    // 1. Clear-sky scene stays 100% dormant (0 bytes, 0 dispatches).
+    // 1. Clear-sky scene stays 100% dormant (0 bytes, 0 dispatches, 0 shader compiles).
     let mut clear_game = world::fixtures::example().game;
     clear_game.environment.sky = None;
     clear_game.environment.clouds = 0.0;
     clear_game.environment.atmosphere = None;
     let mut dome = Dome::new(&d, &clear_game, false);
     let clouds = CloudSystem::new(&d, &q, Tier::Standard);
-    let u = empty(&d, "clear frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let u = empty(
+        &d,
+        "clear frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
     let mut weather: Weather = (&clear_game.environment).into();
-    let (f, rc) = build_frame(&q, &mut dome, &clear_game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 60.0, -100.0), None, 64, 64, 0, true, false, clouds.shadow_size);
+    let (f, rc) = build_frame(
+        &q,
+        &mut dome,
+        &clear_game.environment,
+        &mut weather,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 60.0, -100.0),
+        None,
+        64,
+        64,
+        0,
+        true,
+        false,
+        clouds.shadow_size,
+    );
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
 
     assert!(!rc.active);
@@ -494,10 +711,11 @@ fn clear_sky_zero_cost_and_compact_budget() {
     assert_eq!([f.cloud_ctrl[0], f.cloud_ctrl[1], f.cloud_ctrl[3]], [0, 0, 0]);
     let depth = Image::new(&d, "clear depth", 64, 64, DEPTH);
     write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
-    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, 64, 64, &depth);
+    let targets = CloudTargets::new(&d, None, &clouds, &dome, &u, &clamp, &repeat, 64, 64, &depth);
+    assert!(!programs.ready(), "dormant clear sky must not compile cloud pipelines");
     assert!(!targets.active);
     assert_eq!(targets.bytes, 0);
-    let rep = clouds.report(&f, &targets, &dome, None);
+    let rep = clouds.report(&f, Some(&targets), &dome, None);
     assert_eq!(rep["active"], false);
     assert_eq!(rep["bytes"], 0);
     assert_eq!(rep["resolution"], json!([0, 0]));
@@ -514,24 +732,177 @@ fn clear_sky_zero_cost_and_compact_budget() {
     let mut dome_c = Dome::new(&d, &game_c, true);
     let mut clouds_c = CloudSystem::new(&d, &q, Tier::Compact);
     let mut w_c: Weather = (&game_c.environment).into();
-    let (fc, rc_c) = build_frame(&q, &mut dome_c, &game_c.environment, &mut w_c, vec3(0.0, 10.0, 0.0), vec3(0.0, 45.0, -100.0), None, 64, 64, 0, true, true, clouds_c.shadow_size);
+    let (fc, rc_c) = build_frame(
+        &q,
+        &mut dome_c,
+        &game_c.environment,
+        &mut w_c,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 45.0, -100.0),
+        None,
+        64,
+        64,
+        0,
+        true,
+        true,
+        clouds_c.shadow_size,
+    );
     q.write_buffer(&u, 0, bytemuck::bytes_of(&fc));
     assert!(rc_c.active);
-    assert!(clouds_c.ensure_active(&d, &q, &programs, &u, &mut dome_c, &repeat, rc_c.seed, rc_c.sky_coupled));
+    assert!(clouds_c.ensure_active(
+        &d,
+        &q,
+        &programs,
+        &u,
+        &mut dome_c,
+        &repeat,
+        rc_c.seed,
+        rc_c.sky_coupled
+    ));
     assert_eq!(clouds_c.shape_size, 64);
     assert_eq!(clouds_c.weather_size, 128);
     assert_eq!(clouds_c.shadow_size, 128);
     assert_eq!(dome_c.cloud_sky_dims(), [64, 32]);
     let shared_bytes = clouds_c.bytes() + dome_c.cloud_sky_bytes();
-    assert!(shared_bytes < 1_500_000, "compact shared cloud VRAM {shared_bytes} exceeds 1.5 MiB");
-    let targets_c = CloudTargets::new(&d, &programs, &clouds_c, &dome_c, &u, &clamp, &repeat, 64, 64, &depth);
+    assert!(
+        shared_bytes < 1_500_000,
+        "compact shared cloud VRAM {shared_bytes} exceeds 1.5 MiB"
+    );
+    let targets_c = CloudTargets::new(
+        &d,
+        Some(&programs),
+        &clouds_c,
+        &dome_c,
+        &u,
+        &clamp,
+        &repeat,
+        64,
+        64,
+        &depth,
+    );
     let mut cmd = d.create_command_encoder(&Default::default());
     clouds_c.record_shared(&mut cmd, &programs, &fc, &dome_c, None);
     targets_c.record(&mut cmd, &programs, 0, None);
     q.submit([cmd.finish()]);
     let diag_c = run_diagnostic(&d, &q, &programs, &u, &depth, &targets_c, 0, 64, 64);
     assert!(diag_c.iter().all(|p| p.iter().all(|v| v.is_finite())));
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
+}
+
+#[test]
+fn cloud_host_trait_contract_matches_direct_lifecycle() {
+    let Some((d, q)) = gpu() else { return };
+    let scope = d.push_error_scope(w::ErrorFilter::Validation);
+    let (clamp, repeat, _) = samplers(&d);
+    let host = AtmosphereCloudHost;
+
+    let game = cloudy_game(0.70, 0.35, 13);
+    let mut dome = Dome::new(&d, &game, true);
+    let mut sys = host.create_system(&d, &q, Tier::Compact);
+    let u = empty(
+        &d,
+        "host contract frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
+    let depth = Image::new(&d, "host depth", 64, 64, DEPTH);
+    write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
+
+    // Dormant create_targets accepts programs = None cleanly.
+    let mut targets = host.create_targets(
+        &d,
+        None,
+        sys.as_ref(),
+        &dome,
+        &u,
+        &clamp,
+        &repeat,
+        64,
+        64,
+        &depth,
+    );
+    assert!(!targets.active());
+    assert_eq!(targets.bytes(), 0);
+
+    let mut weather: Weather = (&game.environment).into();
+    let (mut f, _) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut weather,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 50.0, -100.0),
+        None,
+        64,
+        64,
+        0,
+        true,
+        true,
+        sys.shadow_size(),
+    );
+    let sun_dir = f.sun.truncate();
+    let rc = host.setup_frame(
+        &mut f,
+        &game.environment,
+        &weather,
+        vec3(0.0, 50.0, -100.0),
+        sun_dir,
+        0,
+        false,
+        sys.shadow_size(),
+    );
+    q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
+    assert!(rc.active);
+
+    let pipes = host.create_pipelines(&d);
+    let _diag_pipe = pipes.diagnostic();
+    assert!(sys.ensure_active(
+        &d,
+        &q,
+        pipes.as_ref(),
+        &u,
+        &mut dome,
+        &repeat,
+        rc.seed,
+        rc.sky_coupled
+    ));
+    assert!(sys.is_allocated());
+    assert!(sys.sky_coupled());
+    assert!(sys.bytes() > 0);
+
+    targets.rebind(
+        &d,
+        pipes.as_ref(),
+        sys.as_ref(),
+        &dome,
+        &u,
+        &clamp,
+        &repeat,
+        64,
+        64,
+        &depth,
+    );
+    assert!(targets.active());
+    assert!(targets.bytes() > 0);
+    let _ = (targets.hist_image(0), targets.meta_image(0), targets.hist_view(0), targets.meta_view(0));
+
+    let mut cmd = d.create_command_encoder(&Default::default());
+    sys.record_shared(&mut cmd, pipes.as_ref(), &f, &dome, None);
+    targets.record(&mut cmd, pipes.as_ref(), 0, None);
+    q.submit([cmd.finish()]);
+
+    let rep = sys.report(&f, Some(targets.as_ref()), &dome, None);
+    assert_eq!(rep["active"], true);
+    assert_eq!(rep["resolution"], json!([32, 32]));
+    assert_eq!(rep["shadowMapSize"], json!([128, 128]));
+    assert_eq!(rep["targetBytes"], json!(targets.bytes()));
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 #[test]
@@ -541,7 +912,12 @@ fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
     let programs = CloudPrograms::new(&d, false);
     let (_, repeat, _) = samplers(&d);
     let game = cloudy_game(0.6, 0.4, 42);
-    let u = empty(&d, "lut frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let u = empty(
+        &d,
+        "lut frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
 
     let mut dome_a = Dome::new(&d, &game, true);
     let mut a = CloudSystem::new(&d, &q, Tier::Compact);
@@ -556,13 +932,23 @@ fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
         for ch in 0..4 {
             let n = data.len() as f64;
             let mean = data.iter().map(|p| p[ch] as f64 / 255.0).sum::<f64>() / n;
-            let var = data.iter().map(|p| {
-                let x = p[ch] as f64 / 255.0 - mean;
-                x * x
-            }).sum::<f64>() / n;
+            let var = data
+                .iter()
+                .map(|p| {
+                    let x = p[ch] as f64 / 255.0 - mean;
+                    x * x
+                })
+                .sum::<f64>()
+                / n;
             let std = var.sqrt();
-            assert!(std > 0.035, "{name} ch{ch} too flat: mean={mean:.4} std={std:.4}");
-            assert!(mean > 0.05 && mean < 0.95, "{name} ch{ch} degenerate mean={mean:.4}");
+            assert!(
+                std > 0.035,
+                "{name} ch{ch} too flat: mean={mean:.4} std={std:.4}"
+            );
+            assert!(
+                mean > 0.05 && mean < 0.95,
+                "{name} ch{ch} degenerate mean={mean:.4}"
+            );
         }
     }
 
@@ -574,8 +960,11 @@ fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
     let mut samples = 0usize;
     for z in 0..edge {
         for y in 0..edge {
-            wrap_diff += (shape_a[idx3(0, y, z)][0] as f64 - shape_a[idx3(edge - 1, y, z)][0] as f64).abs();
-            interior_diff += (shape_a[idx3(1, y, z)][0] as f64 - shape_a[idx3(0, y, z)][0] as f64).abs();
+            wrap_diff += (shape_a[idx3(0, y, z)][0] as f64
+                - shape_a[idx3(edge - 1, y, z)][0] as f64)
+                .abs();
+            interior_diff +=
+                (shape_a[idx3(1, y, z)][0] as f64 - shape_a[idx3(0, y, z)][0] as f64).abs();
             samples += 1;
         }
     }
@@ -590,15 +979,27 @@ fn procedural_luts_are_deterministic_seamless_and_non_degenerate() {
     let mut dome_b = Dome::new(&d, &game, true);
     let mut b = CloudSystem::new(&d, &q, Tier::Compact);
     assert!(b.ensure_active(&d, &q, &programs, &u, &mut dome_b, &repeat, 42, true));
-    assert_eq!(shape_a, read_tex_3d_rgba8(&d, &q, b._shape_tex.as_ref().unwrap(), b.shape_size));
-    assert_eq!(detail_a, read_tex_3d_rgba8(&d, &q, b._detail_tex.as_ref().unwrap(), b.detail_size));
-    assert_eq!(weather_a, read_tex_2d_rgba8(&d, &q, b._weather_tex.as_ref().unwrap(), b.weather_size));
+    assert_eq!(
+        shape_a,
+        read_tex_3d_rgba8(&d, &q, b._shape_tex.as_ref().unwrap(), b.shape_size)
+    );
+    assert_eq!(
+        detail_a,
+        read_tex_3d_rgba8(&d, &q, b._detail_tex.as_ref().unwrap(), b.detail_size)
+    );
+    assert_eq!(
+        weather_a,
+        read_tex_2d_rgba8(&d, &q, b._weather_tex.as_ref().unwrap(), b.weather_size)
+    );
 
     // Seed sensitivity: changing seed rebakes a distinct weather map.
     b.ensure_active(&d, &q, &programs, &u, &mut dome_b, &repeat, 1337, true);
     let weather_diff = read_tex_2d_rgba8(&d, &q, b._weather_tex.as_ref().unwrap(), b.weather_size);
     assert_ne!(weather_a, weather_diff, "seed change must change weather LUT");
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 #[test]
@@ -610,15 +1011,54 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     let game = cloudy_game(0.78, 0.55, 19);
     let mut dome = Dome::new(&d, &game, true);
     let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
-    let u = empty(&d, "alt frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let u = empty(
+        &d,
+        "alt frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
     let (w_px, h_px) = (96u32, 64u32);
     let depth = Image::new(&d, "alt depth", w_px, h_px, DEPTH);
     write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
 
     let mut weather: Weather = (&game.environment).into();
-    let (_, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 60.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
-    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
-    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, w_px, h_px, &depth);
+    let (_, rc) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut weather,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 60.0, -100.0),
+        None,
+        w_px,
+        h_px,
+        0,
+        true,
+        true,
+        clouds.shadow_size,
+    );
+    assert!(clouds.ensure_active(
+        &d,
+        &q,
+        &programs,
+        &u,
+        &mut dome,
+        &repeat,
+        rc.seed,
+        rc.sky_coupled
+    ));
+    let targets = CloudTargets::new(
+        &d,
+        Some(&programs),
+        &clouds,
+        &dome,
+        &u,
+        &clamp,
+        &repeat,
+        w_px,
+        h_px,
+        &depth,
+    );
 
     // Evaluate all 4 altitude regimes: ground, inside-cloud fly-through, above-cloud, orbital 100 km.
     let regimes = [
@@ -630,19 +1070,45 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
 
     for (idx, (label, eye, target, min_depth_km, max_depth_km)) in regimes.iter().enumerate() {
         let mut w_cur = weather.clone();
-        let (f, _) = build_frame(&q, &mut dome, &game.environment, &mut w_cur, *eye, *target, None, w_px, h_px, idx as u32, true, true, clouds.shadow_size);
+        let (f, _) = build_frame(
+            &q,
+            &mut dome,
+            &game.environment,
+            &mut w_cur,
+            *eye,
+            *target,
+            None,
+            w_px,
+            h_px,
+            idx as u32,
+            true,
+            true,
+            clouds.shadow_size,
+        );
         q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
         let mut cmd = d.create_command_encoder(&Default::default());
         targets.record(&mut cmd, &programs, 0, None);
         q.submit([cmd.finish()]);
         let diag = run_diagnostic(&d, &q, &programs, &u, &depth, &targets, 0, w_px, h_px);
-        assert!(diag.iter().all(|p| p.iter().all(|v| v.is_finite())), "{label}: non-finite output");
+        assert!(
+            diag.iter().all(|p| p.iter().all(|v| v.is_finite())),
+            "{label}: non-finite output"
+        );
         let max_opacity = diag.iter().map(|p| p[3]).fold(0.0f32, f32::max);
         let max_luma = diag.iter().map(|p| p[0]).fold(0.0f32, f32::max);
         let cloudy_depths: Vec<f32> = diag.iter().filter(|p| p[3] > 0.15).map(|p| p[2]).collect();
-        assert!(max_opacity > 0.25, "{label}: expected visible clouds, max_opacity={max_opacity}");
-        assert!(max_luma > 0.05, "{label}: expected lit clouds, max_luma={max_luma}");
-        assert!(!cloudy_depths.is_empty(), "{label}: no cloudy pixels with opacity > 0.15");
+        assert!(
+            max_opacity > 0.25,
+            "{label}: expected visible clouds, max_opacity={max_opacity}"
+        );
+        assert!(
+            max_luma > 0.05,
+            "{label}: expected lit clouds, max_luma={max_luma}"
+        );
+        assert!(
+            !cloudy_depths.is_empty(),
+            "{label}: no cloudy pixels with opacity > 0.15"
+        );
         let mean_depth = cloudy_depths.iter().sum::<f32>() / cloudy_depths.len() as f32;
         assert!(
             mean_depth >= *min_depth_km && mean_depth <= *max_depth_km,
@@ -657,7 +1123,21 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     let z_250m = (near * (far - 250.0)) / (250.0 * (far - near));
     write_depth_split(&d, &q, &depth, (w_px / 2) as f32, z_250m, 0.0);
     let mut w_occ = weather.clone();
-    let (f_occ, _) = build_frame(&q, &mut dome, &game.environment, &mut w_occ, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 10, true, true, clouds.shadow_size);
+    let (f_occ, _) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut w_occ,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 55.0, -100.0),
+        None,
+        w_px,
+        h_px,
+        10,
+        true,
+        true,
+        clouds.shadow_size,
+    );
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f_occ));
     let mut cmd = d.create_command_encoder(&Default::default());
     targets.record(&mut cmd, &programs, 0, None);
@@ -687,7 +1167,21 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     );
 
     // Inside-cloud geometry piercing: object at d = 250 m inside cloud deck shows partial foreground cloud (< sky half).
-    let (f_pierce, _) = build_frame(&q, &mut dome, &game.environment, &mut w_occ, vec3(0.0, 2100.0, 0.0), vec3(0.0, 2110.0, -100.0), None, w_px, h_px, 11, true, true, clouds.shadow_size);
+    let (f_pierce, _) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut w_occ,
+        vec3(0.0, 2100.0, 0.0),
+        vec3(0.0, 2110.0, -100.0),
+        None,
+        w_px,
+        h_px,
+        11,
+        true,
+        true,
+        clouds.shadow_size,
+    );
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f_pierce));
     let mut cmd = d.create_command_encoder(&Default::default());
     targets.record(&mut cmd, &programs, 0, None);
@@ -699,7 +1193,11 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
     for y in 0..h_px {
         for x in 0..w_px {
             let op = diag_pierce[(y * w_px + x) as usize][3];
-            if x < w_px / 2 { left_sum += op; } else { right_sum += op; }
+            if x < w_px / 2 {
+                left_sum += op;
+            } else {
+                right_sum += op;
+            }
         }
     }
     let left_mean = left_sum / half_px;
@@ -708,7 +1206,10 @@ fn all_altitudes_and_3d_depth_occlusion_without_haloing() {
         right_mean > left_mean + 0.05,
         "inside-cloud occlusion must integrate only up to solid geometry: left={left_mean:.3} right={right_mean:.3}"
     );
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 #[test]
@@ -720,31 +1221,75 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let game = cloudy_game(0.74, 0.0, 31);
     let mut dome = Dome::new(&d, &game, true);
     let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
-    let u = empty(&d, "shadow frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let u = empty(
+        &d,
+        "shadow frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
 
     let mut weather: Weather = (&game.environment).into();
     weather.fog = 0.65;
-    let (mut f, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 20.0, 0.0), vec3(0.0, 20.0, -80.0), None, 64, 64, 0, true, true, clouds.shadow_size);
+    let (mut f, rc) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut weather,
+        vec3(0.0, 20.0, 0.0),
+        vec3(0.0, 20.0, -80.0),
+        None,
+        64,
+        64,
+        0,
+        true,
+        true,
+        clouds.shadow_size,
+    );
     // Ensure sunlit hazy volume grid is active.
     f.aerial = vec4(0.003, 0.0005, 0.0, 0.0025);
     f.air_counts = [0, 0, 160, 1];
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
-    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
+    assert!(clouds.ensure_active(
+        &d,
+        &q,
+        &programs,
+        &u,
+        &mut dome,
+        &repeat,
+        rc.seed,
+        rc.sky_coupled
+    ));
 
     let mut cmd = d.create_command_encoder(&Default::default());
     clouds.record_shared(&mut cmd, &programs, &f, &dome, None);
     q.submit([cmd.finish()]);
 
     // Verify 2D volumetric cloud shadow map has spatially varying transmittance & valid altitudes.
-    let s_px = read_tex_2d_hdr(&d, &q, &clouds.shadow_image.texture, clouds.shadow_size, clouds.shadow_size);
+    let s_px = read_tex_2d_hdr(
+        &d,
+        &q,
+        &clouds.shadow_image.texture,
+        clouds.shadow_size,
+        clouds.shadow_size,
+    );
     assert!(s_px.iter().all(|p| p.iter().all(|v| v.is_finite())));
     let min_t = s_px.iter().map(|p| p[0]).fold(1.0f32, f32::min);
     let max_t = s_px.iter().map(|p| p[0]).fold(0.0f32, f32::max);
     let hits = s_px.iter().filter(|p| p[3] > 0.01).count();
-    assert!(hits > 100, "expected substantial cloud shadow coverage, got {hits} hits");
-    assert!(min_t < 0.72 && max_t > 0.85, "expected spatially varying shadow map, min={min_t:.3} max={max_t:.3}");
+    assert!(
+        hits > 100,
+        "expected substantial cloud shadow coverage, got {hits} hits"
+    );
+    assert!(
+        min_t < 0.72 && max_t > 0.85,
+        "expected spatially varying shadow map, min={min_t:.3} max={max_t:.3}"
+    );
     for p in s_px.iter().filter(|p| p[3] > 0.05) {
-        assert!(p[1] >= 1150.0 && p[2] <= 3450.0 && p[2] >= p[1] - 1.0, "bad shadow altitude bounds: {:?}", p);
+        assert!(
+            p[1] >= 1150.0 && p[2] <= 3450.0 && p[2] >= p[1] - 1.0,
+            "bad shadow altitude bounds: {:?}",
+            p
+        );
     }
 
     // Now run the REAL `inject_medium` compute shader from `air.wgsl` with and without cloud shadows!
@@ -754,12 +1299,18 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let make_3d = |label: &'static str| {
         d.create_texture(&w::TextureDescriptor {
             label: Some(label),
-            size: w::Extent3d { width: grid_size[0], height: grid_size[1], depth_or_array_layers: grid_size[2] },
+            size: w::Extent3d {
+                width: grid_size[0],
+                height: grid_size[1],
+                depth_or_array_layers: grid_size[2],
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D3,
             format: HDR,
-            usage: w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_SRC,
+            usage: w::TextureUsages::STORAGE_BINDING
+                | w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
         })
@@ -768,7 +1319,11 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let scatter_prev = make_3d("test scatter prev");
     let sun_pair = d.create_texture(&w::TextureDescriptor {
         label: Some("dummy sun pair"),
-        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 2 },
+        size: w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 2,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: w::TextureDimension::D2,
@@ -779,7 +1334,11 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     });
     let local_depth = d.create_texture(&w::TextureDescriptor {
         label: Some("dummy local depth"),
-        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        size: w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: w::TextureDimension::D2,
@@ -822,7 +1381,11 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
 
     let profiles = d.create_texture(&w::TextureDescriptor {
         label: Some("dummy profiles"),
-        size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        size: w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: w::TextureDimension::D2,
@@ -837,9 +1400,18 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let lamp_book = empty(&d, "dummy lamp book", w::BufferUsages::UNIFORM, 44032);
     let lamp_tables = empty(&d, "dummy lamp tables", w::BufferUsages::UNIFORM, 9344);
 
-    let sun_pair_v = sun_pair.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
-    let local_depth_v = local_depth.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
-    let profiles_v = profiles.create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::D2Array), ..Default::default() });
+    let sun_pair_v = sun_pair.create_view(&w::TextureViewDescriptor {
+        dimension: Some(w::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let local_depth_v = local_depth.create_view(&w::TextureViewDescriptor {
+        dimension: Some(w::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let profiles_v = profiles.create_view(&w::TextureViewDescriptor {
+        dimension: Some(w::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
     let out_v = scatter_out.create_view(&Default::default());
     let prev_v = scatter_prev.create_view(&Default::default());
 
@@ -869,7 +1441,16 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     f.cloud_ctrl[1] = 0;
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
     let mut cmd = d.create_command_encoder(&Default::default());
-    dispatch_3d(&mut cmd, "inject clear", &inject, &bg, grid_size[0] / 4, grid_size[1] / 4, grid_size[2] / 4, None);
+    dispatch_3d(
+        &mut cmd,
+        "inject clear",
+        &inject,
+        &bg,
+        grid_size[0] / 4,
+        grid_size[1] / 4,
+        grid_size[2] / 4,
+        None,
+    );
     q.submit([cmd.finish()]);
     let froxels_unshadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
 
@@ -893,10 +1474,10 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let dark_target = dark_eye + vec3(0.0, 0.0, -80.0);
     let view = Mat4::look_to_rh(dark_eye, vec3(0.0, 0.0, -1.0), Vec3::Y);
     let (near, far) = (0.1f32, 2000.0f32);
-    let proj = crate::lens::perspective_reverse_z(55.0f32.to_radians(), 1.0, near, far);
+    let proj = perspective_reverse_z(55.0f32.to_radians(), 1.0, near, far);
     f.clip = proj * view;
     f.previous = f.clip;
-    let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(view, proj, Vec2::ZERO, dark_eye, near, far);
+    let (inv_clip, camera_dir) = inverse_clip_reverse_z(view, proj, Vec2::ZERO, dark_eye, near, far);
     f.inv_clip = inv_clip;
     f.clip_planes = vec4(near, far, near.recip(), far.recip());
     f.camera_dir = camera_dir.extend(0.0);
@@ -905,12 +1486,24 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     f.cloud_ctrl[1] = 1;
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f));
     let mut cmd = d.create_command_encoder(&Default::default());
-    dispatch_3d(&mut cmd, "inject cloud shadow", &inject, &bg, grid_size[0] / 4, grid_size[1] / 4, grid_size[2] / 4, None);
+    dispatch_3d(
+        &mut cmd,
+        "inject cloud shadow",
+        &inject,
+        &bg,
+        grid_size[0] / 4,
+        grid_size[1] / 4,
+        grid_size[2] / 4,
+        None,
+    );
     q.submit([cmd.finish()]);
     let froxels_shadowed = read_tex_3d_hdr(&d, &q, &scatter_out, grid_size);
 
     let luma_sum = |v: &[[f32; 4]]| {
-        v.iter().map(|p| p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722).sum::<f32>() / v.len() as f32
+        v.iter()
+            .map(|p| p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722)
+            .sum::<f32>()
+            / v.len() as f32
     };
     let mean_unshadowed = luma_sum(&froxels_unshadowed);
     let mean_shadowed = luma_sum(&froxels_shadowed);
@@ -918,7 +1511,10 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
         mean_unshadowed > 0.0001 && mean_shadowed < mean_unshadowed * 0.94,
         "volumetric cloud shadows must darken inject_medium sun shafts: unshadowed={mean_unshadowed:.6} shadowed={mean_shadowed:.6}"
     );
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 #[test]
@@ -930,7 +1526,12 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     let game = cloudy_game(0.80, 0.45, 55);
     let mut dome = Dome::new(&d, &game, true);
     let mut clouds = CloudSystem::new(&d, &q, Tier::Compact);
-    let u = empty(&d, "sky temp frame", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Frame>());
+    let u = empty(
+        &d,
+        "sky temp frame",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Frame>(),
+    );
 
     // 1. Verify diffuse SH coupling on overcast clouds vs clear sky.
     let mut clear_game = game.clone();
@@ -938,18 +1539,57 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     clear_game.environment.atmosphere = None;
     let mut clear_dome = Dome::new(&d, &clear_game, true);
     let mut clear_w: Weather = (&clear_game.environment).into();
-    let _ = clear_dome.illuminate(&q, &clear_game.environment, &mut clear_w, None, vec3(0.0, 10.0, 0.0), 0.0, false);
-    assert_eq!(clear_dome.diffuse, [Vec4::ZERO; 9], "clear procedural sky keeps legacy SH path");
+    let _ = clear_dome.illuminate(
+        &q,
+        &clear_game.environment,
+        &mut clear_w,
+        None,
+        vec3(0.0, 10.0, 0.0),
+        0.0,
+        false,
+    );
+    assert_eq!(
+        clear_dome.diffuse,
+        [Vec4::ZERO; 9],
+        "clear procedural sky keeps legacy SH path"
+    );
 
     let (w_px, h_px) = (64u32, 64u32);
     let depth = Image::new(&d, "sky depth", w_px, h_px, DEPTH);
     write_depth_split(&d, &q, &depth, 0.0, 0.0, 0.0);
     let mut weather: Weather = (&game.environment).into();
-    let (f0, rc) = build_frame(&q, &mut dome, &game.environment, &mut weather, vec3(0.0, 10.0, 0.0), vec3(0.0, 55.0, -100.0), None, w_px, h_px, 0, true, true, clouds.shadow_size);
-    assert!(dome.diffuse[0].truncate().length() > 0.05, "overcast cloud SH L0 must be positive: {:?}", dome.diffuse[0]);
+    let (f0, rc) = build_frame(
+        &q,
+        &mut dome,
+        &game.environment,
+        &mut weather,
+        vec3(0.0, 10.0, 0.0),
+        vec3(0.0, 55.0, -100.0),
+        None,
+        w_px,
+        h_px,
+        0,
+        true,
+        true,
+        clouds.shadow_size,
+    );
+    assert!(
+        dome.diffuse[0].truncate().length() > 0.05,
+        "overcast cloud SH L0 must be positive: {:?}",
+        dome.diffuse[0]
+    );
     assert!(dome.diffuse.iter().all(|v| v.is_finite()));
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f0));
-    assert!(clouds.ensure_active(&d, &q, &programs, &u, &mut dome, &repeat, rc.seed, rc.sky_coupled));
+    assert!(clouds.ensure_active(
+        &d,
+        &q,
+        &programs,
+        &u,
+        &mut dome,
+        &repeat,
+        rc.seed,
+        rc.sky_coupled
+    ));
 
     // Bake cloud-coupled equirectangular reflection sky dome and verify clouds appear in upper hemisphere.
     let mut cmd = d.create_command_encoder(&Default::default());
@@ -960,12 +1600,32 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     assert!(sky_px.iter().all(|p| p.iter().all(|v| v.is_finite())));
     let upper = &sky_px[..(sw * (sh / 2)) as usize];
     let min_sky_trans = upper.iter().map(|p| p[3]).fold(1.0f32, f32::min);
-    let max_sky_rad = upper.iter().map(|p| p[0].max(p[1]).max(p[2])).fold(0.0f32, f32::max);
-    assert!(min_sky_trans < 0.75, "cloud sky dome must attenuate upper hemisphere: min_trans={min_sky_trans}");
-    assert!(max_sky_rad > 0.1, "cloud sky dome must carry lit cloud radiance: max_rad={max_sky_rad}");
+    let max_sky_rad = upper
+        .iter()
+        .map(|p| p[0].max(p[1]).max(p[2]))
+        .fold(0.0f32, f32::max);
+    assert!(
+        min_sky_trans < 0.75,
+        "cloud sky dome must attenuate upper hemisphere: min_trans={min_sky_trans}"
+    );
+    assert!(
+        max_sky_rad > 0.1,
+        "cloud sky dome must carry lit cloud radiance: max_rad={max_sky_rad}"
+    );
 
     // 2. Temporal convergence across 8 frames + exact camera-cut reset parity.
-    let targets = CloudTargets::new(&d, &programs, &clouds, &dome, &u, &clamp, &repeat, w_px, h_px, &depth);
+    let targets = CloudTargets::new(
+        &d,
+        Some(&programs),
+        &clouds,
+        &dome,
+        &u,
+        &clamp,
+        &repeat,
+        w_px,
+        h_px,
+        &depth,
+    );
     let mut cmd = d.create_command_encoder(&Default::default());
     targets.record(&mut cmd, &programs, 0, None);
     q.submit([cmd.finish()]);
@@ -976,23 +1636,46 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
         let idx = (step % 2) as usize;
         let pan = step as f32 * 0.4;
         let mut w_step = weather.clone();
-        let (fs, _) = build_frame(&q, &mut dome, &game.environment, &mut w_step, vec3(pan, 10.0, 0.0), vec3(pan, 55.0, -100.0), Some(prev_clip), w_px, h_px, step, false, true, clouds.shadow_size);
+        let (fs, _) = build_frame(
+            &q,
+            &mut dome,
+            &game.environment,
+            &mut w_step,
+            vec3(pan, 10.0, 0.0),
+            vec3(pan, 55.0, -100.0),
+            Some(prev_clip),
+            w_px,
+            h_px,
+            step,
+            false,
+            true,
+            clouds.shadow_size,
+        );
         q.write_buffer(&u, 0, bytemuck::bytes_of(&fs));
         let mut cmd = d.create_command_encoder(&Default::default());
         targets.record(&mut cmd, &programs, idx, None);
         q.submit([cmd.finish()]);
-        let cur = read_tex_2d_hdr(&d, &q, &targets.hist[idx].texture, targets.width, targets.height);
-        assert!(cur.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)), "temporal frame {step} non-finite/negative");
+        let cur = read_tex_2d_hdr(
+            &d,
+            &q,
+            &targets.hist[idx].texture,
+            targets.width,
+            targets.height,
+        );
+        assert!(
+            cur.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)),
+            "temporal frame {step} non-finite/negative"
+        );
         prev_clip = fs.clip;
     }
 
     // Poison both history buffers with extreme magenta garbage, then submit a camera-cut frame (`reset = true`)
     // matching `f0`. The output MUST match `ref_cut` bit-for-bit!
     let poison_px: [u16; 4] = [
-        half::f16::from_f32(100.0).to_bits(),
-        half::f16::from_f32(0.0).to_bits(),
-        half::f16::from_f32(100.0).to_bits(),
-        half::f16::from_f32(0.0).to_bits(),
+        f32_to_f16_bits(100.0),
+        f32_to_f16_bits(0.0),
+        f32_to_f16_bits(100.0),
+        f32_to_f16_bits(0.0),
     ];
     let poison_row = vec![poison_px; targets.width as usize];
     let poison_img: Vec<u8> = (0..targets.height)
@@ -1007,7 +1690,11 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
                 bytes_per_row: Some(targets.width * 8),
                 rows_per_image: Some(targets.height),
             },
-            w::Extent3d { width: targets.width, height: targets.height, depth_or_array_layers: 1 },
+            w::Extent3d {
+                width: targets.width,
+                height: targets.height,
+                depth_or_array_layers: 1,
+            },
         );
     }
     q.write_buffer(&u, 0, bytemuck::bytes_of(&f0));
@@ -1015,8 +1702,14 @@ fn sky_dome_coupling_temporal_convergence_and_cut_reset_parity() {
     targets.record(&mut cmd, &programs, 0, None);
     q.submit([cmd.finish()]);
     let after_cut = read_tex_2d_hdr(&d, &q, &targets.hist[0].texture, targets.width, targets.height);
-    assert_eq!(ref_cut, after_cut, "camera-cut reset must discard poisoned temporal history bit-for-bit");
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert_eq!(
+        ref_cut, after_cut,
+        "camera-cut reset must discard poisoned temporal history bit-for-bit"
+    );
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 #[test]
@@ -1055,7 +1748,12 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     let pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("reverse-z precision pipe"),
         layout: None,
-        vertex: w::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        vertex: w::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
             format: DEPTH,
@@ -1069,25 +1767,44 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
             module: &module,
             entry_point: Some("fs"),
             compilation_options: Default::default(),
-            targets: &[Some(w::ColorTargetState { format: HDR, blend: None, write_mask: w::ColorWrites::ALL })],
+            targets: &[Some(w::ColorTargetState {
+                format: HDR,
+                blend: None,
+                write_mask: w::ColorWrites::ALL,
+            })],
         }),
         multiview_mask: None,
         cache: None,
     });
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Params { clip: [f32; 16], top: [f32; 4], base: [f32; 4], quad: [f32; 4], sep: [f32; 4] }
+    struct Params {
+        clip: [f32; 16],
+        top: [f32; 4],
+        base: [f32; 4],
+        quad: [f32; 4],
+        sep: [f32; 4],
+    }
     // At 64 px the oblique plane is only 14 rows tall in the first case.
     // Use enough resolution for the full 24 x 24 patch even on the far edge
     // of the most foreshortened case (14 px from center before jitter).
     let (w_px, h_px) = (192u32, 192u32);
     let color = Image::new(&d, "rz color", w_px, h_px, HDR);
     let depth = Image::new(&d, "rz depth", w_px, h_px, DEPTH);
-    let u = empty(&d, "rz params", w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, std::mem::size_of::<Params>());
+    let u = empty(
+        &d,
+        "rz params",
+        w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        std::mem::size_of::<Params>(),
+    );
     let bg = group(&d, &pipe, &[buf(0, &u)]);
     let halton = |mut i: u32, base: u32| -> f32 {
         let (mut f, mut r) = (1.0f32, 0.0f32);
-        while i > 0 { f /= base as f32; r += f * (i % base) as f32; i /= base; }
+        while i > 0 {
+            f /= base as f32;
+            r += f * (i % base) as f32;
+            i /= base;
+        }
         r - 0.5
     };
     // Test ER-01 (19 mm at 230 & 300 m), ER-02 (46.5 mm at 300 m across 8 Halton jitter phases),
@@ -1101,7 +1818,7 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
     for (label, near, far, dist, sep, half) in cases {
         let eye = vec3(0.0, dist * 0.6, dist * 0.8);
         let view = Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
-        let proj = crate::lens::perspective_reverse_z(32.0f32.to_radians(), 1.0, near, far);
+        let proj = perspective_reverse_z(32.0f32.to_radians(), 1.0, near, far);
         for phase in 1..=8u32 {
             let jx = halton(phase, 2) * 2.0 / w_px as f32;
             let jy = halton(phase, 3) * 2.0 / h_px as f32;
@@ -1142,8 +1859,12 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
                 for y in (h_px / 2 - 12)..(h_px / 2 + 12) {
                     for x in (w_px / 2 - 12)..(w_px / 2 + 12) {
                         let p = px[(y * w_px + x) as usize];
-                        if p[1] > 0.5 && p[0] < 0.1 { green += 1; }
-                        if p[0] > 0.5 && p[1] < 0.1 { red += 1; }
+                        if p[1] > 0.5 && p[0] < 0.1 {
+                            green += 1;
+                        }
+                        if p[0] > 0.5 && p[1] < 0.1 {
+                            red += 1;
+                        }
                     }
                 }
                 assert!(
@@ -1153,7 +1874,10 @@ struct Out { @builtin(position) pos: vec4f, @location(0) color: vec4f }
             }
         }
     }
-    assert!(wait(Some(&d), scope.pop()).is_none(), "unexpected wgpu validation error");
+    assert!(
+        wait(Some(&d), scope.pop()).is_none(),
+        "unexpected wgpu validation error"
+    );
 }
 
 // Probe the shipped temporal pass at (0, 0). Each pixel describes the HDR
@@ -1164,7 +1888,12 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
     const W: u32 = 64;
     const H: u32 = 8;
     const X: u32 = W / 2;
-    let module = shader_f16(&d, "temporal coverage", &shader_source::image_formation(), false);
+    let module = shader_f16(
+        &d,
+        "temporal coverage",
+        &shader_source::image_formation(),
+        false,
+    );
     let pipe = screen(&d, &module, "temporal", HDR);
     let sampler = d.create_sampler(&w::SamplerDescriptor {
         mag_filter: w::FilterMode::Linear,
@@ -1175,42 +1904,70 @@ fn temporal_probe() -> Option<impl Fn(f32, bool, &dyn Fn(i32, i32) -> TemporalPi
     let vectors = Image::with_usage(&d, "motion", W, H, HDR, w::TextureUsages::COPY_DST);
     let history = Image::with_usage(&d, "previous", W, H, HDR, w::TextureUsages::COPY_DST);
     let result = Image::new(&d, "resolved", W, H, HDR);
-    Some(move |phase: f32, cut: bool, pixel: &dyn Fn(i32, i32) -> TemporalPixel| {
-        for (slot, image) in [&source, &vectors, &history].into_iter().enumerate() {
-            let pixels: Vec<_> = (0..W * H).map(|i| {
-                let mut p = pixel((i % W) as i32 - X as i32, (i / W) as i32 - (H / 2) as i32)[slot];
-                if slot == 1 { p[0] = (p[0] + phase) / W as f32; }
-                p.map(|v| half::f16::from_f32(v).to_bits())
-            }).collect();
-            q.write_texture(
-                image.texture.as_image_copy(), bytemuck::cast_slice(&pixels),
-                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
-                w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+    Some(
+        move |phase: f32, cut: bool, pixel: &dyn Fn(i32, i32) -> TemporalPixel| {
+            for (slot, image) in [&source, &vectors, &history].into_iter().enumerate() {
+                let pixels: Vec<_> = (0..W * H)
+                    .map(|i| {
+                        let mut p =
+                            pixel((i % W) as i32 - X as i32, (i / W) as i32 - (H / 2) as i32)[slot];
+                        if slot == 1 {
+                            p[0] = (p[0] + phase) / W as f32;
+                        }
+                        p.map(f32_to_f16_bits)
+                    })
+                    .collect();
+                q.write_texture(
+                    image.texture.as_image_copy(),
+                    bytemuck::cast_slice(&pixels),
+                    w::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * 8),
+                        rows_per_image: None,
+                    },
+                    w::Extent3d {
+                        width: W,
+                        height: H,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let mut f = Frame::default();
+            f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
+            f.lens = vec4(1., 2. * phase / W as f32, 0., 1.);
+            // Match the velocity from jitter so own_motion sees a stationary
+            // surface. A zero projection would flag every tap as moving.
+            f.previous = perspective_reverse_z(1., W as f32 / H as f32, 0.1, 100.);
+            let (inverse, direction) = inverse_clip_reverse_z(
+                Mat4::IDENTITY,
+                f.previous,
+                Vec2::new(f.lens.y, 0.),
+                Vec3::ZERO,
+                0.1,
+                100.,
             );
-        }
-        let mut f = Frame::default();
-        f.screen = vec4(W as f32, H as f32, W as f32, H as f32);
-        f.lens = vec4(1., 2. * phase / W as f32, 0., 1.);
-        // Match the velocity from jitter so own_motion sees a stationary
-        // surface. A zero projection would flag every tap as moving.
-        f.previous = crate::lens::perspective_reverse_z(1., W as f32 / H as f32, 0.1, 100.);
-        let (inverse, direction) = crate::lens::inverse_clip_reverse_z(
-            Mat4::IDENTITY, f.previous, Vec2::new(f.lens.y, 0.), Vec3::ZERO, 0.1, 100.,
-        );
-        f.inv_clip = inverse;
-        f.camera_dir = direction.extend(0.);
-        f.settings[1] = u32::from(cut);
-        let params = upload(&d, "temporal frame", w::BufferUsages::UNIFORM, &[f]);
-        let bind = group(&d, &pipe, &[
-            buf(0, &params), tex(1, &source.view), tex(2, &vectors.view),
-            sample(4, &sampler), tex(5, &history.view),
-        ]);
-        let mut cmd = d.create_command_encoder(&Default::default());
-        quad(&mut cmd, "silhouette", &pipe, &bind, &result.view, None);
-        q.submit([cmd.finish()]);
-        let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
-        pixels[(W * (H / 2) + X) as usize][0]
-    })
+            f.inv_clip = inverse;
+            f.camera_dir = direction.extend(0.);
+            f.settings[1] = u32::from(cut);
+            let params = upload(&d, "temporal frame", w::BufferUsages::UNIFORM, &[f]);
+            let bind = group(
+                &d,
+                &pipe,
+                &[
+                    buf(0, &params),
+                    tex(1, &source.view),
+                    tex(2, &vectors.view),
+                    sample(4, &sampler),
+                    tex(5, &history.view),
+                ],
+            );
+            let mut cmd = d.create_command_encoder(&Default::default());
+            quad(&mut cmd, "silhouette", &pipe, &bind, &result.view, None);
+            q.submit([cmd.finish()]);
+            let pixels = read_tex_2d_hdr(&d, &q, &result.texture, W, H);
+            pixels[(W * (H / 2) + X) as usize][0]
+        },
+    )
 }
 
 // A tower covers half a pixel against bright distant clouds. Both jitter
@@ -1228,7 +1985,11 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
                 std::cmp::Ordering::Equal => [0.5, 0.5, 0.5, depth],
                 std::cmp::Ordering::Greater => wall,
             };
-            [if near { wall } else { sky }, [if near { 3. } else { sky_motion }, 0., reactive, 0.], history]
+            [
+                if near { wall } else { sky },
+                [if near { 3. } else { sky_motion }, 0., reactive, 0.],
+                history,
+            ]
         })
     };
     for phase in [-0.0625, 0.0625] {
@@ -1237,10 +1998,16 @@ fn moving_silhouette_keeps_coverage_only_when_both_layers_reproject() {
         let separated = resolve(phase, 0., 55., false, 0.);
         let stale = resolve(phase, 3., 900., false, 0.);
         let reactive = resolve(phase, 3., 55., false, 1.);
-        assert!((reactive - cut).abs() < 0.01, "reactive trail {reactive} vs {cut}");
+        assert!(
+            (reactive - cut).abs() < 0.01,
+            "reactive trail {reactive} vs {cut}"
+        );
         assert!((pan - 0.5).abs() < 0.08, "unstable coverage {phase} {pan}");
         assert!((cut - 0.5).abs() > 0.35, "cut kept old coverage {cut}");
-        assert!((separated - cut).abs() < 0.01, "motion trail {separated} vs {cut}");
+        assert!(
+            (separated - cut).abs() < 0.01,
+            "motion trail {separated} vs {cut}"
+        );
         assert!((stale - cut).abs() < 0.01, "stale depth {stale} vs {cut}");
     }
 }
@@ -1254,7 +2021,11 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     for phase in [-0.375, 0.125] {
         let missed = |depth, cut, reactive, broad, speed| {
             probe(phase, cut, &|x, _| {
-                let prev = if x == -(speed as i32) || broad { [0.35, 0.35, 0.35, depth] } else { wall };
+                let prev = if x == -(speed as i32) || broad {
+                    [0.35, 0.35, 0.35, depth]
+                } else {
+                    wall
+                };
                 [wall, [speed, 0., reactive, 0.], prev]
             })
         };
@@ -1264,7 +2035,11 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
         // shadow leaves several changed pixels in the same neighbourhood.
         let flagged = |two: bool| {
             probe(phase, false, &|x, y| {
-                let mut old = if x == 0 { [0.35, 0.35, 0.35, 10.] } else { wall };
+                let mut old = if x == 0 {
+                    [0.35, 0.35, 0.35, 10.]
+                } else {
+                    wall
+                };
                 if x == 1 && (y == 1 || (two && y == -1)) {
                     old[3] += 1. / 128.; // Low bit of the f16 depth at 10.
                 }
@@ -1279,7 +2054,9 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
         let reveal = |edge: bool| {
             probe(phase, false, &|x, _| {
                 let mut now = wall;
-                if edge && x > 0 { now[3] = 10.18; }
+                if edge && x > 0 {
+                    now[3] = 10.18;
+                }
                 let l = if x == 0 { 0.35 } else { wall[0] };
                 [now, [0.; 4], [l, l, l, 9.875]] // Unmarked history depth.
             })
@@ -1307,8 +2084,16 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     // independent motion or when a different surface covers the patch.
     let sliver = |far_speed, prior_background: bool| {
         probe(-0.375, false, &|x, _| {
-            let now = if x > 0 { [0.05, 0.05, 0.05, 11.] } else { wall };
-            let prev = if x == 0 || !prior_background { [0.35, 0.35, 0.35, 8.] } else { wall };
+            let now = if x > 0 {
+                [0.05, 0.05, 0.05, 11.]
+            } else {
+                wall
+            };
+            let prev = if x == 0 || !prior_background {
+                [0.35, 0.35, 0.35, 8.]
+            } else {
+                wall
+            };
             [now, [if x > 0 { far_speed } else { 0. }, 0., 0., 0.], prev]
         })
     };
@@ -1320,8 +2105,16 @@ fn parked_subpixel_strip_survives_a_missed_phase_without_holding_a_scene_change(
     // the same pan over a flat reveal must still erase the previous line.
     let panning = |level| {
         probe(0.125, false, &|x, _| {
-            let now = if x > 0 { [level, level, level, 10.] } else { wall };
-            let prev = if x == -3 { [0.35, 0.35, 0.35, 10.] } else { wall };
+            let now = if x > 0 {
+                [level, level, level, 10.]
+            } else {
+                wall
+            };
+            let prev = if x == -3 {
+                [0.35, 0.35, 0.35, 10.]
+            } else {
+                wall
+            };
             [now, [3., 0., 0., 0.], prev]
         })
     };
@@ -1338,7 +2131,12 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
     let Some((d, q)) = gpu() else { return };
     const W: u32 = 8;
     const H: u32 = 8;
-    let module = shader_f16(&d, "compose lightning", &shader_source::image_formation(), false);
+    let module = shader_f16(
+        &d,
+        "compose lightning",
+        &shader_source::image_formation(),
+        false,
+    );
     let pipe = screen(&d, &module, "compose", HDR);
 
     let clamp_sampler = d.create_sampler(&w::SamplerDescriptor {
@@ -1359,28 +2157,77 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
     let contact = Image::new(&d, "compose contact", W, H, w::TextureFormat::R32Uint);
     let result = Image::new(&d, "compose out", W, H, HDR);
     let cloud_hist = Image::with_usage(&d, "cloud hist", W, H, HDR, w::TextureUsages::COPY_DST);
-    let cloud_meta = Image::with_usage(&d, "cloud meta", W, H, w::TextureFormat::Rg16Float, w::TextureUsages::COPY_DST);
+    let cloud_meta = Image::with_usage(
+        &d,
+        "cloud meta",
+        W,
+        H,
+        w::TextureFormat::Rg16Float,
+        w::TextureUsages::COPY_DST,
+    );
 
-    let make_view = |fmt: w::TextureFormat, dim: w::TextureDimension, depth_or_layers: u32, view_dim: w::TextureViewDimension| {
+    let make_view = |fmt: w::TextureFormat,
+                     dim: w::TextureDimension,
+                     depth_or_layers: u32,
+                     view_dim: w::TextureViewDimension| {
         let t = d.create_texture(&w::TextureDescriptor {
             label: None,
-            size: w::Extent3d { width: 1, height: 1, depth_or_array_layers: depth_or_layers },
+            size: w::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: depth_or_layers,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: dim,
             format: fmt,
-            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::RENDER_ATTACHMENT,
+            usage: w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::COPY_DST
+                | w::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        t.create_view(&w::TextureViewDescriptor { dimension: Some(view_dim), ..Default::default() })
+        t.create_view(&w::TextureViewDescriptor {
+            dimension: Some(view_dim),
+            ..Default::default()
+        })
     };
-    let sun_shadows = make_view(w::TextureFormat::Depth32Float, w::TextureDimension::D2, 4, w::TextureViewDimension::D2Array);
-    let local_depth = make_view(w::TextureFormat::Depth32Float, w::TextureDimension::D2, 2, w::TextureViewDimension::D2Array);
-    let sky_view = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 1, w::TextureViewDimension::D2);
-    let medium_view = make_view(w::TextureFormat::Rgba16Float, w::TextureDimension::D3, 1, w::TextureViewDimension::D3);
-    let light_profiles = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 2, w::TextureViewDimension::D2Array);
-    let cloud_shadow = make_view(w::TextureFormat::Rgba8Unorm, w::TextureDimension::D2, 1, w::TextureViewDimension::D2);
+    let sun_shadows = make_view(
+        w::TextureFormat::Depth32Float,
+        w::TextureDimension::D2,
+        4,
+        w::TextureViewDimension::D2Array,
+    );
+    let local_depth = make_view(
+        w::TextureFormat::Depth32Float,
+        w::TextureDimension::D2,
+        2,
+        w::TextureViewDimension::D2Array,
+    );
+    let sky_view = make_view(
+        w::TextureFormat::Rgba8Unorm,
+        w::TextureDimension::D2,
+        1,
+        w::TextureViewDimension::D2,
+    );
+    let medium_view = make_view(
+        w::TextureFormat::Rgba16Float,
+        w::TextureDimension::D3,
+        1,
+        w::TextureViewDimension::D3,
+    );
+    let light_profiles = make_view(
+        w::TextureFormat::Rgba8Unorm,
+        w::TextureDimension::D2,
+        2,
+        w::TextureViewDimension::D2Array,
+    );
+    let cloud_shadow = make_view(
+        w::TextureFormat::Rgba8Unorm,
+        w::TextureDimension::D2,
+        1,
+        w::TextureViewDimension::D2,
+    );
 
     let zero_storage = |n: usize| empty(&d, "zero storage", w::BufferUsages::STORAGE, n);
     let zero_uniform = |n: usize| empty(&d, "zero uniform", w::BufferUsages::UNIFORM, n);
@@ -1392,21 +2239,37 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
     let lamp_tables = zero_uniform(576 * 16 + 8 * 16);
 
     let write_hdr = |image: &Image, px: [f32; 4]| {
-        let data: Vec<[u16; 4]> = vec![px.map(|v| half::f16::from_f32(v).to_bits()); (W * H) as usize];
+        let data: Vec<[u16; 4]> = vec![px.map(f32_to_f16_bits); (W * H) as usize];
         q.write_texture(
             image.texture.as_image_copy(),
             bytemuck::cast_slice(&data),
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: None },
-            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 8),
+                rows_per_image: None,
+            },
+            w::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
         );
     };
     let write_rg16 = |image: &Image, px: [f32; 2]| {
-        let data: Vec<[u16; 2]> = vec![px.map(|v| half::f16::from_f32(v).to_bits()); (W * H) as usize];
+        let data: Vec<[u16; 2]> = vec![px.map(f32_to_f16_bits); (W * H) as usize];
         q.write_texture(
             image.texture.as_image_copy(),
             bytemuck::cast_slice(&data),
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 4), rows_per_image: None },
-            w::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(W * 4),
+                rows_per_image: None,
+            },
+            w::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1,
+            },
         );
     };
 
@@ -1470,7 +2333,10 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
                 color_attachments: &[],
                 depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                     view: &depth.view,
-                    depth_ops: Some(w::Operations { load: w::LoadOp::Clear(depth_z), store: w::StoreOp::Store }),
+                    depth_ops: Some(w::Operations {
+                        load: w::LoadOp::Clear(depth_z),
+                        store: w::StoreOp::Store,
+                    }),
                     stencil_ops: None,
                 }),
                 ..Default::default()

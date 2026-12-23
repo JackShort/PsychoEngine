@@ -24,6 +24,9 @@ pub mod wardrobe;
 #[cfg(feature = "render")]
 pub mod render;
 
+#[cfg(feature = "render")]
+pub mod xpbd;
+
 #[cfg(feature = "author")]
 pub mod author;
 
@@ -40,10 +43,13 @@ pub fn register_sim() {
     world::plugin::register_global_sim_plugin(ClothPlugin);
 }
 
-/// Register `ClothPlugin` globally as a `render::plugin::RenderPlugin`.
+/// Register `ClothPlugin` globally as a `render::plugin::RenderPlugin` and register
+/// `xpbd::ClothPresentationSimHost` as the compiled presentation-only XPBD cloth &
+/// hair-strand groom simulation host.
 #[cfg(feature = "render")]
 pub fn register_render() {
     ::render::plugin::register_global_render_plugin(ClothPlugin);
+    ::render::gpu_sim::register_presentation_sim_host(crate::xpbd::ClothPresentationSimHost);
 }
 
 /// Register `ClothPlugin` globally as an `engine::plugin::AuthorPlugin`.

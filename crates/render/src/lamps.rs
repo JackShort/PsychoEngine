@@ -11,7 +11,7 @@ use world::{Entity, Presentation, Project, State};
 mod film;
 pub(crate) use film::Cue;
 
-pub(crate) struct Mount {
+pub struct Mount {
     pub root: String,
     pub direct: bool,
     local: Mat4,

@@ -246,7 +246,7 @@ impl Default for ExtraScreenPasses {
         Self([None; EXTRA_SCREEN_PASS_PAIRS])
     }
 }
-pub(crate) struct Timer {
+pub struct Timer {
     set: QuerySet,
     range: Buffer,
     count: u32,

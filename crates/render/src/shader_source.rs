@@ -65,14 +65,6 @@ pub fn link_ray_query_custom(src: &str, disable_derivative_uniformity: bool) -> 
     ["enable wgpu_ray_query;", &code.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("shaders/trace_native.wgsl")].join("\n")
 }
 
-/// particles.wgsl for a scene with an emitter lit by the scene, whose particles read the lamps.
-pub fn scene_lit_particles() -> String {
-    let none = "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}";
-    let src = include_str!("shaders/particles.wgsl");
-    assert_eq!(src.matches(none).count(), 1, "one lamp function to replace");
-    link(&src.replace(none, include_str!("shaders/particle_lamps.wgsl")), true)
-}
-
 pub fn image_formation() -> String {
     let screen = include_str!("shaders/screen.wgsl");
     #[cfg(fault = "lightning_solid_wash")]
@@ -134,10 +126,6 @@ mod live_shader_tests {
     fn all_reverse_z_scene_shaders_parse_and_validate() {
         validate_wgsl("main.wgsl", &link(include_str!("shaders/main.wgsl"), true));
         validate_wgsl("image_formation", &link(&image_formation(), false));
-        validate_wgsl("particles.wgsl", &link(include_str!("shaders/particles.wgsl"), false));
-        validate_wgsl("particles.wgsl with lamps", &scene_lit_particles());
-        validate_wgsl("emission.wgsl", &link(include_str!("shaders/emission.wgsl"), false));
-        validate_wgsl("clouds.wgsl", &link(include_str!("shaders/clouds.wgsl"), false));
         validate_wgsl("visibility.wgsl", &link(include_str!("shaders/visibility.wgsl"), false));
         validate_wgsl("refinement.wgsl", &link(include_str!("shaders/refinement.wgsl"), false));
         validate_wgsl("vis_raster.wgsl", &link(include_str!("shaders/vis_raster.wgsl"), false));

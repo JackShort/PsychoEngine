@@ -44,7 +44,7 @@ impl Sub{
     /// Images, fog history and adaptation state this view adds.
     pub(super) fn bytes(&self)->usize{
         let t=&self.targets;
-        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.particles.iter().flat_map(|v|v.images())).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes+t.vis.as_ref().map_or(0,|v|v.bytes)+t.custom_gbuf.as_ref().map_or(0,|c|c.bytes)+self.medium.bytes+self.exposure.size()as usize
+        t.allocations().into_iter().chain(t.viewmodel_depth.iter()).chain(t.particles.iter().flat_map(|v|v.images())).chain(t.signals.iter()).chain(&t.custom.images).map(|i|i.bytes).sum::<usize>()+t.clouds.bytes()+t.vis.as_ref().map_or(0,|v|v.bytes)+t.custom_gbuf.as_ref().map_or(0,|c|c.bytes)+self.medium.bytes+self.exposure.size()as usize
     }
 }
 pub(super) fn exposure_buffer(d:&Device)->Buffer{
@@ -203,8 +203,7 @@ impl Renderer{
             let r=&mut self.steady;
             // Weather sprites wrap around each eye and sort toward it.
             let view=View{eye,clip,px:optic.px,compact:self.compact};
-            r.fx.prepare(&self.queue,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects);
-            r.fx.simulation.prepare(&self.queue,&game.run.state,camera.seconds,alpha,shared.effects,r.fx.count);
+            r.fx.prepare(&self.queue,&game.run.state,view,camera.seconds,alpha,shared.weather.x,shared.weather.z,f.storm.x,shared.effects,true);
             if self.quality.anti_aliasing.temporal()&&r.fx.airborne(){sub.targets.ensure_particles(&self.device,&self.program,&r.uniform);}
             r.world.rewind(&self.queue);
             self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));

@@ -167,7 +167,7 @@ impl Renderer {
         base: BaseReconcile,
         custom: custom_pipelines::CustomReconcileOutcome,
         staged_bind: Option<SteadyBindings>,
-        staged_targets: Option<(scene_order::Selection, ParticleGroups)>,
+        staged_targets: Option<(scene_order::Selection, Option<ParticleGroups>)>,
         traced_grown: bool,
     ) -> ReconcileOutcome {
         let plan = base.plan;
@@ -237,7 +237,7 @@ impl Renderer {
         &mut self,
         project: &world::Project,
         staged_bind: Option<SteadyBindings>,
-        staged_targets: Option<(scene_order::Selection, ParticleGroups)>,
+        staged_targets: Option<(scene_order::Selection, Option<ParticleGroups>)>,
         traced_grown: bool,
     ) -> Result<ReconcileOutcome, String> {
         let base = self.prepare_surface_reconcile(project)?;
@@ -257,7 +257,7 @@ impl Renderer {
         &mut self,
         project: &world::Project,
         staged_bind: Option<SteadyBindings>,
-        staged_targets: Option<(scene_order::Selection, ParticleGroups)>,
+        staged_targets: Option<(scene_order::Selection, Option<ParticleGroups>)>,
         traced_grown: bool,
     ) -> Result<ReconcileOutcome, String> {
         let base = self.prepare_surface_reconcile(project)?;
@@ -634,7 +634,7 @@ impl Renderer {
         let memory = self.device.push_error_scope(w::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(w::ErrorFilter::Validation);
         let next_gen = self.steady.world.model_generation.saturating_add(1);
-        let staged = (|| -> Result<(Box<Persistent>, SteadyBindings, scene_order::Selection, ParticleGroups, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
+        let staged = (|| -> Result<(Box<Persistent>, SteadyBindings, scene_order::Selection, Option<ParticleGroups>, Vec<Box<dyn crate::plugin::RenderPluginInstance>>), String> {
             check_manifest(&manifest, game.project.budgets().is_native())?;
             let d = &self.device;
             let q = &self.queue;
@@ -670,7 +670,7 @@ impl Renderer {
                 transport.ingest_material_albedo(q, coarse);
             }
             world.model_generation = next_gen;
-            let fx = crate::effects::Effects::new(d, &game.project, self.compact);
+            let fx = crate::particles::Effects::new(d, &game.project, self.compact);
             let custom_materials = crate::materials::CustomMaterials::new(d, &game.project);
             let steady = Box::new(Persistent {
                 local: local_shadow::Atlas::new_with_edge(d, &game.project, self.tier, self.render_budgets.local_shadow_atlas, &p.blits),

@@ -1,7 +1,7 @@
 //! The fine cloth mesh against its coarse one, on the CPU and the GPU.
 use super::tests::{read_buf, gpu};
 use super::*;
-use crate::cloth_wrap::{Reserved, Wrap, scale};
+use super::cloth_wrap::{Reserved, Wrap, scale};
 use art::visual::{ModelVertex, Stream};
 
 /// A panel of `n` by `n` quads, 1 m wide, that hangs from y = 0. `lift`

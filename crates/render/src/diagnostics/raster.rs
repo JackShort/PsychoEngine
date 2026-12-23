@@ -612,30 +612,32 @@ pub(super) async fn capture(
             HDR,
             w::TextureUsages::STORAGE_BINDING,
         );
-        let last = ((r.frames - 1) % 2) as usize;
-        let depth_src = if options.isolate { &depth } else { &r.targets.depth };
-        let bg = group(
-            d,
-            &r.program.clouds.diagnostic,
-            &[
-                buf(0, &r.steady.uniform),
-                tex(5, &depth_src.view),
-                tex(8, r.targets.clouds.hist_view(last)),
-                tex(9, r.targets.clouds.meta_view(last)),
-                tex(10, &target.view),
-            ],
-        );
-        let mut e = d.create_command_encoder(&Default::default());
-        dispatch(
-            &mut e,
-            "volumetric cloud diagnostic",
-            &r.program.clouds.diagnostic,
-            &bg,
-            width.div_ceil(8),
-            height.div_ceil(8),
-            None,
-        );
-        r.queue.submit([e.finish()]);
+        if let Some(diag) = r.program.clouds.diagnostic() {
+            let last = ((r.frames - 1) % 2) as usize;
+            let depth_src = if options.isolate { &depth } else { &r.targets.depth };
+            let bg = group(
+                d,
+                diag,
+                &[
+                    buf(0, &r.steady.uniform),
+                    tex(5, &depth_src.view),
+                    tex(8, r.targets.clouds.hist_view(last)),
+                    tex(9, r.targets.clouds.meta_view(last)),
+                    tex(10, &target.view),
+                ],
+            );
+            let mut e = d.create_command_encoder(&Default::default());
+            dispatch(
+                &mut e,
+                "volumetric cloud diagnostic",
+                diag,
+                &bg,
+                width.div_ceil(8),
+                height.div_ceil(8),
+                None,
+            );
+            r.queue.submit([e.finish()]);
+        }
         result.insert("cloud".into(), pixels(r, &target, 8).await?);
     }
     let requested = CHANNELS

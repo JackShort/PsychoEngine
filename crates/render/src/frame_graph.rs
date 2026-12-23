@@ -188,7 +188,7 @@ impl Renderer {
             "shadows":{"direction":f.sun.truncate().to_array(),"clouds":f.weather.y,
                 "cloudShadowActive":f.cloud_ctrl[1]!=0,
                 "nearPitchM":f.grade.z,"farPitchM":f.grade.w},
-            "history":{"sharedBytes":bytes,"reset":f.settings[1]!=0,"dedicatedBytes":self.targets.clouds.bytes},
+            "history":{"sharedBytes":bytes,"reset":f.settings[1]!=0,"dedicatedBytes":self.targets.clouds.bytes()},
             "timing":timing,
             "timingScope":"Whole shared passes. Unavailable before the first completed batch, on unsupported devices or after draining timings."
         })
@@ -225,15 +225,15 @@ impl Renderer {
             out.image("localShadows", &self.steady.local.image, true);
             illumination.push("localShadows");
         }
-        let cloud_active = self.frame.cloud_ctrl[0] != 0 && t.clouds.active;
+        let cloud_active = self.frame.cloud_ctrl[0] != 0 && t.clouds.active();
         let cloud_shadow = cloud_active && self.frame.cloud_ctrl[1] != 0;
         if cloud_shadow {
-            out.image("cloudShadow", &self.steady.clouds.shadow_image, true);
+            out.image("cloudShadow", self.steady.clouds.shadow_image(), true);
             illumination.push("cloudShadow");
         }
         if cloud_active {
-            out.image("cloudHistory", &t.clouds.hist[i], true);
-            out.image("cloudMeta", &t.clouds.meta[i], true);
+            out.image("cloudHistory", t.clouds.hist_image(i), true);
+            out.image("cloudMeta", t.clouds.meta_image(i), true);
         }
         let local = self.frame.reflection_counts[0] > 0 && self.frame.settings[3] != 3;
         if local {

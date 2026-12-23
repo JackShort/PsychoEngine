@@ -13,6 +13,8 @@ pub mod sim;
 pub mod travel;
 
 #[cfg(feature = "render")]
+pub mod clouds;
+#[cfg(feature = "render")]
 pub mod render;
 
 #[cfg(feature = "author")]
@@ -31,10 +33,12 @@ pub fn register_sim() {
     world::plugin::register_global_sim_plugin(AtmospherePlugin);
 }
 
-/// Register `AtmospherePlugin` globally as a `render::plugin::RenderPlugin`.
+/// Register `AtmospherePlugin` globally as a `render::plugin::RenderPlugin`
+/// and register `AtmosphereCloudHost` as the compiled volumetric cloud host.
 #[cfg(feature = "render")]
 pub fn register_render() {
     ::render::plugin::register_global_render_plugin(AtmospherePlugin);
+    ::render::clouds::register_cloud_host(crate::clouds::AtmosphereCloudHost);
 }
 
 /// Register `AtmospherePlugin` globally as an `engine::plugin::AuthorPlugin`.

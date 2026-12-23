@@ -18,6 +18,8 @@ pub mod sim;
 pub(crate) use modules::runtime as ir;
 
 #[cfg(feature = "render")]
+pub mod particles;
+#[cfg(feature = "render")]
 pub mod render;
 
 #[cfg(feature = "author")]
@@ -42,10 +44,12 @@ pub fn register_sim() {
     world::plugin::register_global_sim_plugin(VfxPlugin);
 }
 
-/// Register `VfxPlugin` into PsychoEngine's global GPU render plugin registry.
+/// Register `VfxPlugin` into PsychoEngine's global GPU render plugin registry
+/// and register the compiled GPU particle emitter & stateful simulation host.
 #[cfg(feature = "render")]
 pub fn register_render() {
     ::render::plugin::register_global_render_plugin(VfxPlugin);
+    ::render::particles::register_particle_host(crate::particles::VfxParticleHost);
 }
 
 /// Register `VfxPlugin` into PsychoEngine's global authoring & cooker plugin registry.

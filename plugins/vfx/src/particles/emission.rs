@@ -3,16 +3,31 @@
 //! Opt-in simulated emitters (`gpuSim`, `turbulence`, `collideScene`, `attractor`, `ribbon`,
 //! `subEmitter`) run a deterministic ping-pong compute pass reading the scene `BoxProxy` BVH and
 //! Reverse-Z depth buffer, writing into the same shared billboard/spark/ribbon sprite buffer.
-use crate::shared::Shared;
-use crate::{gpu, timing::Timer};
+use ::render::shared::Shared;
+use ::render::{gpu, lamps::Mount, timing::Timer};
 use art::*;
 use bytemuck::{Pod, Zeroable};
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 use world::particles::{BirthRun, RateLog, Window};
+
+fn encode_recorded(v: Option<bool>) -> u8 {
+    match v {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+fn decode_recorded(v: u8) -> Option<bool> {
+    match v {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
 
 const SIM_FLAG_ENABLED: u32 = 1;
 const SIM_FLAG_COLLIDE_SCENE: u32 = 2;
@@ -107,7 +122,7 @@ struct SimStepParamsGpu {
 struct Site {
     id: String,
     source: world::Emitter,
-    mount: crate::lamps::Mount,
+    mount: Mount,
     position: Vec3,
     seed: u32,
     window: Window,
@@ -342,7 +357,7 @@ impl Births {
 
 /// Shared explicit bind-group layout and compute pipelines for the stateful GPU
 /// particle passes (`simulate_sub_particles` and `simulate_particles`).
-pub(super) struct StatefulPipelines {
+pub struct StatefulPipelines {
     pub layout: w::BindGroupLayout,
     pub sub_step: w::ComputePipeline,
     pub main_step: w::ComputePipeline,
@@ -400,7 +415,7 @@ impl StatefulPipelines {
         });
         let make = |entry: &'static str| {
             let pipeline_layout = pipeline_layout.clone();
-            crate::gpu::compute(d, module, entry.into(), move |d, module| d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            gpu::compute(d, module, entry.into(), move |d, module| d.create_compute_pipeline(&w::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&pipeline_layout),
                 module,
@@ -424,7 +439,7 @@ struct CachedStatefulBindings {
     groups: [w::BindGroup; 2],
 }
 
-pub(super) struct Simulation {
+pub struct Simulation {
     sites: Vec<Site>,
     packed: Vec<Block>,
     packed_trails: Vec<TrailSampleGpu>,
@@ -437,8 +452,8 @@ pub(super) struct Simulation {
     sim_emitters_buf: Buffer,
     sim_params_buf: Buffer,
     state_ping: [Buffer; 2],
-    stateful_cache: RefCell<Option<CachedStatefulBindings>>,
-    ping: Cell<usize>,
+    stateful_cache: Shared<Option<CachedStatefulBindings>>,
+    ping: AtomicUsize,
     primary_slots: u32,
     sub_offset: u32,
     sub_capacity: u32,
@@ -455,9 +470,9 @@ pub(super) struct Simulation {
     /// Kernel time at `stepped_seconds`, and the step now prepared.
     clock: f64,
     step: f32,
-    reset_pending: Cell<bool>,
+    reset_pending: AtomicBool,
     /// The prepared step was recorded, and whether it reset the state.
-    recorded: Cell<Option<bool>>,
+    recorded: AtomicU8,
     fresh: Vec<Birth>,
     born: Vec<ParticleStateGpu>,
     frame_seq: u32,
@@ -471,7 +486,7 @@ pub(super) struct Simulation {
     observed: Shared<Option<Value>>,
 }
 /// All stateful particles at one tick of a film.
-pub(super) struct Held {
+pub struct Held {
     /// Births, and where the emitter was in the last step.
     sites: Vec<(Births, Option<Vec3>, Vec3)>,
     seconds: [f32; 2],
@@ -514,7 +529,7 @@ impl Simulation {
             let Some(config) = src.simulation.as_ref() else {
                 continue;
             };
-            let mount = crate::lamps::Mount::new(p, entity);
+            let mount = Mount::new(p, entity);
             let matrix = scene::entity_matrix(p, entity);
             let position = matrix.w_axis.truncate();
             let seed = entity
@@ -689,8 +704,8 @@ impl Simulation {
             sim_emitters_buf,
             sim_params_buf,
             state_ping,
-            stateful_cache: RefCell::new(None),
-            ping: Cell::new(0),
+            stateful_cache: Shared::default(),
+            ping: AtomicUsize::new(0),
             primary_slots,
             sub_offset,
             sub_capacity,
@@ -704,8 +719,8 @@ impl Simulation {
             world: 0,
             clock: 0.,
             step: 0.,
-            reset_pending: Cell::new(true),
-            recorded: Cell::new(None),
+            reset_pending: AtomicBool::new(true),
+            recorded: AtomicU8::new(0),
             fresh: Vec::new(),
             born: Vec::new(),
             frame_seq: 0,
@@ -755,10 +770,10 @@ impl Simulation {
             tick: self.tick,
             clock: self.clock,
             step: self.step,
-            reset_pending: self.reset_pending.get(),
-            recorded: self.recorded.get(),
+            reset_pending: self.reset_pending.load(Ordering::Relaxed),
+            recorded: decode_recorded(self.recorded.load(Ordering::Relaxed)),
             frame_seq: self.frame_seq,
-            states: copy(e, &self.state_ping[self.ping.get()]),
+            states: copy(e, &self.state_ping[self.ping.load(Ordering::Relaxed)]),
             stats: copy(e, &self.stats),
         }
     }
@@ -776,10 +791,17 @@ impl Simulation {
         self.tick = held.tick;
         self.clock = held.clock;
         self.step = held.step;
-        self.reset_pending.set(held.reset_pending);
-        self.recorded.set(held.recorded);
+        self.reset_pending.store(held.reset_pending, Ordering::Relaxed);
+        self.recorded
+            .store(encode_recorded(held.recorded), Ordering::Relaxed);
         self.frame_seq = held.frame_seq;
-        e.copy_buffer_to_buffer(&held.states, 0, &self.state_ping[self.ping.get()], 0, held.states.size());
+        e.copy_buffer_to_buffer(
+            &held.states,
+            0,
+            &self.state_ping[self.ping.load(Ordering::Relaxed)],
+            0,
+            held.states.size(),
+        );
         e.copy_buffer_to_buffer(&held.stats, 0, &self.stats, 0, held.stats.size());
     }
     pub fn has_stateful(&self) -> bool {
@@ -1030,7 +1052,7 @@ impl Simulation {
 
         // 2. Opt-in stateful ping-pong GPU compute emitters.
         if !self.stateful_sites.is_empty() {
-            if let Some(reset) = self.recorded.take() {
+            if let Some(reset) = decode_recorded(self.recorded.swap(0, Ordering::Relaxed)) {
                 self.clock += f64::from(self.step);
                 self.stepped_seconds = self.last_seconds.unwrap_or(clamped_seconds);
                 for s in &mut self.stateful_sites {
@@ -1046,7 +1068,7 @@ impl Simulation {
             self.tick = state.tick;
             if time_reset {
                 // Nothing of what was drawn before may show, not even in the droplets' seeds.
-                self.reset_pending.set(true);
+                self.reset_pending.store(true, Ordering::Relaxed);
                 self.clock = 0.;
                 self.frame_seq = 0;
                 self.stepped_seconds = clamped_seconds;
@@ -1073,7 +1095,7 @@ impl Simulation {
             let squeeze = f64::from(if elapsed > dt { dt / elapsed } else { 1. });
             let kernel_now = self.clock + f64::from(dt);
             let mut fresh = std::mem::take(&mut self.fresh);
-            let do_reset = self.reset_pending.get();
+            let do_reset = self.reset_pending.load(Ordering::Relaxed);
             self.packed_stateful.clear();
             let mut running_sprite = offset.saturating_add(self.analytic_count);
             for s in &mut self.stateful_sites {
@@ -1181,7 +1203,7 @@ impl Simulation {
                 for run in self.born.chunk_by(|a, b| a.meta[3] + 1 == b.meta[3]) {
                     let slot = u64::from(s.first_primary + run[0].meta[3]);
                     q.write_buffer(
-                        &self.state_ping[self.ping.get()],
+                        &self.state_ping[self.ping.load(Ordering::Relaxed)],
                         slot * std::mem::size_of::<ParticleStateGpu>() as u64,
                         bytemuck::cast_slice(run),
                     );
@@ -1441,7 +1463,7 @@ impl Simulation {
         if !advance || self.stateful_count == 0 || self.primary_slots == 0 {
             return;
         }
-        let full_reset = self.reset_pending.get();
+        let full_reset = self.reset_pending.load(Ordering::Relaxed);
         if self.analytic_count == 0 {
             let clear_len = if full_reset {
                 STATS_BYTES
@@ -1474,7 +1496,7 @@ impl Simulation {
                 groups,
             });
         }
-        let p = self.ping.get();
+        let p = self.ping.load(Ordering::Relaxed);
         let bg = &cache.as_ref().unwrap().groups[p];
 
         if self.sub_capacity > 0 {
@@ -1502,9 +1524,10 @@ impl Simulation {
             1,
             timer_write,
         );
-        self.ping.set(1 - p);
-        self.reset_pending.set(false);
-        self.recorded.set(Some(full_reset));
+        self.ping.store(1 - p, Ordering::Relaxed);
+        self.reset_pending.store(false, Ordering::Relaxed);
+        self.recorded
+            .store(encode_recorded(Some(full_reset)), Ordering::Relaxed);
         self.schedule_readback(d, e, frame, offline);
     }
     pub fn report(&self, clock: Option<&Timer>) -> Value {
@@ -1703,7 +1726,7 @@ mod tests {
         let mut run =
             world::Run::new(&project, &world::cook_rules(script).unwrap(), 119, 0).unwrap();
 
-        let source = crate::gpu::shader_source::link(include_str!("shaders/emission.wgsl"), false);
+        let source = ::render::gpu::shader_source::link(crate::particles::EMISSION_WGSL, false);
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("emission test shader"),
             source: w::ShaderSource::Wgsl(source.into()),
@@ -1732,7 +1755,7 @@ mod tests {
         let near = 0.5_f32;
         let far = 500.0_f32;
         let proj = Mat4::perspective_infinite_reverse_rh(60_f32.to_radians(), 1.0, near);
-        let mut frame = crate::lighting::Frame::zeroed();
+        let mut frame = ::render::lighting::Frame::zeroed();
         frame.clip = proj * view;
         frame.eye = eye.extend(1.0);
         frame.screen = vec4(1024., 1024., 1024., 1024.);
@@ -1742,7 +1765,7 @@ mod tests {
             &d,
             "test frame uniform",
             Usage::UNIFORM | Usage::COPY_DST,
-            std::mem::size_of::<crate::lighting::Frame>(),
+            std::mem::size_of::<::render::lighting::Frame>(),
         );
         q.write_buffer(&uniform, 0, bytemuck::bytes_of(&frame));
         let bind = sim.bindings(&d, &pipeline, &uniform, &sprites, &water);
@@ -2007,7 +2030,7 @@ mod tests {
         project.scripts.insert(project.game.rules.clone(), script.into());
         let run = world::Run::new(&project, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
 
-        let source = crate::gpu::shader_source::link(include_str!("shaders/emission.wgsl"), false);
+        let source = ::render::gpu::shader_source::link(crate::particles::EMISSION_WGSL, false);
         let module = d.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("stateful emission test shader"),
             source: w::ShaderSource::Wgsl(source.into()),
@@ -2046,7 +2069,7 @@ mod tests {
         let near = 0.2_f32;
         let far = 200.0_f32;
         let proj = Mat4::perspective_infinite_reverse_rh(55_f32.to_radians(), 1.0, near);
-        let mut frame = crate::lighting::Frame::zeroed();
+        let mut frame = ::render::lighting::Frame::zeroed();
         frame.clip = proj * view;
         frame.inv_clip = frame.clip.inverse();
         frame.eye = eye.extend(0.0);
@@ -2058,7 +2081,7 @@ mod tests {
             &d,
             "stateful frame uniform",
             Usage::UNIFORM | Usage::COPY_DST,
-            std::mem::size_of::<crate::lighting::Frame>(),
+            std::mem::size_of::<::render::lighting::Frame>(),
         );
 
         let mut run_frames = |sim: &mut Simulation, state: &world::State, frames: std::ops::Range<u32>, cut: bool| -> (Vec<u32>, Vec<ParticleStateGpu>, Vec<SpriteOut>) {
@@ -2094,7 +2117,7 @@ mod tests {
             let states = read_buf::<ParticleStateGpu>(
                 &d,
                 &q,
-                &sim.state_ping[sim.ping.get()],
+                &sim.state_ping[sim.ping.load(Ordering::Relaxed)],
                 sim.primary_slots as usize,
             );
             let out_sprites = read_buf::<SpriteOut>(&d, &q, &sprites, sim.count as usize);

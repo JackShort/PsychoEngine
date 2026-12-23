@@ -11,9 +11,6 @@ fn validate_shaders() {
         "probes",
         "main",
         "screen",
-        "clouds",
-        "particles",
-        "emission",
         "survey",
     ] {
         let src = match file {
@@ -53,7 +50,7 @@ fn validate_shaders() {
         .validate(&module)
         .unwrap_or_else(|e| panic!("local_blit\n{}\n{e:?}", e.emit_to_string(&code)));
     // Compiled on its own, without the shared prelude.
-    for standalone in ["relocate", "sim_xpbd"] {
+    for standalone in ["relocate"] {
         let code = shader(standalone);
         let module = naga::front::wgsl::parse_str(&code).unwrap_or_else(|e| panic!("{standalone}\n{}", e.emit_to_string(&code)));
         Validator::new(ValidationFlags::all(), Capabilities::empty())

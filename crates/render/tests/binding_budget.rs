@@ -36,14 +36,6 @@ fn image_formation() -> String {
     ]
     .join("\n")
 }
-fn clouds() -> String {
-    [
-        PRECISION,
-        include_str!("../src/shaders/global.wgsl"),
-        include_str!("../src/shaders/clouds.wgsl"),
-    ]
-    .join("\n")
-}
 fn linked_global(src: &str) -> String {
     [PRECISION, include_str!("../src/shaders/global.wgsl"), src].join("\n")
 }
@@ -130,18 +122,6 @@ fn all() -> BTreeMap<String, (Counts, Vec<(u32, String)>)> {
     let fwd_traced = ["enable wgpu_ray_query;", &fwd_tiles.replace(walk, "fn mesh_trace_walk(o:vec3f"), include_str!("../src/shaders/trace_native.wgsl")].join("\n");
     out.extend(survey("forward+tiles+rays", &fwd_traced));
     out.extend(survey("image", &image_formation()));
-    out.extend(survey("clouds", &clouds()));
-    out.extend(survey(
-        "emission",
-        &linked_global(include_str!("../src/shaders/emission.wgsl")),
-    ));
-    out.extend(survey("particles", &linked_global(include_str!("../src/shaders/particles.wgsl"))));
-    // A scene with a `sceneLight` emitter (shader_source::scene_lit_particles).
-    let no_lamps = "fn dust_lamps(p:vec3f)->vec3f{return vec3f(0.);}";
-    let particles = include_str!("../src/shaders/particles.wgsl");
-    assert_eq!(particles.matches(no_lamps).count(), 1);
-    out.extend(survey("particles+lamps", &lit(&particles.replace(no_lamps, include_str!("../src/shaders/particle_lamps.wgsl")))));
-    out.extend(survey("sim_xpbd", include_str!("../src/shaders/sim_xpbd.wgsl")));
     out.extend(survey("refinement", &linked_global(include_str!("../src/shaders/refinement.wgsl"))));
     out.extend(survey("vis_raster", &linked_global(include_str!("../src/shaders/vis_raster.wgsl"))));
     out.extend(survey(

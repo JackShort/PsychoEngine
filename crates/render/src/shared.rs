@@ -4,7 +4,7 @@
 //! player uses locked equivalents with the same accessors.
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    pub(crate) type Shared<T> = std::rc::Rc<std::cell::RefCell<T>>;
+    pub type Shared<T> = std::rc::Rc<std::cell::RefCell<T>>;
     pub(crate) use js_sys::Uint8Array as Packet;
     pub(crate) fn same(a: &Packet, b: &Packet) -> bool {
         js_sys::Object::is(a, b)
@@ -13,7 +13,7 @@ mod imp {
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    pub(crate) struct Shared<T>(Arc<Mutex<T>>);
+    pub struct Shared<T>(Arc<Mutex<T>>);
     impl<T> Clone for Shared<T> {
         fn clone(&self) -> Self {
             Self(self.0.clone())
@@ -25,10 +25,10 @@ mod imp {
         }
     }
     impl<T> Shared<T> {
-        pub(crate) fn borrow(&self) -> MutexGuard<'_, T> {
+        pub fn borrow(&self) -> MutexGuard<'_, T> {
             self.0.lock().unwrap_or_else(PoisonError::into_inner)
         }
-        pub(crate) fn borrow_mut(&self) -> MutexGuard<'_, T> {
+        pub fn borrow_mut(&self) -> MutexGuard<'_, T> {
             self.borrow()
         }
     }
@@ -63,7 +63,8 @@ mod imp {
         Arc::ptr_eq(&a.0, &b.0)
     }
 }
-pub(crate) use imp::{Shared, same};
+pub use imp::Shared;
+pub(crate) use imp::same;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use imp::Packet;
 #[cfg(not(target_arch = "wasm32"))]

@@ -7,7 +7,7 @@ pub const DEPTH:F=F::Depth32Float;
 pub const HDR:F=F::Rgba16Float;
 /// Cloud density and erosion use the same sampler as 2D tiles. Their third
 /// coordinate is world Z, which runs through negative and positive periods.
-pub(crate) fn tile_sampler() -> w::SamplerDescriptor<'static> {
+pub fn tile_sampler() -> w::SamplerDescriptor<'static> {
     w::SamplerDescriptor {
         label: Some("tile"),
         mag_filter: w::FilterMode::Linear,
@@ -99,7 +99,7 @@ pub fn grain_map(d:&Device,queue:&w::Queue)->TextureView{
     }
     texture.create_view(&Default::default())
 }
-#[path="shader_source.rs"] pub(crate) mod shader_source;
+#[path="shader_source.rs"] pub mod shader_source;
 #[cfg(not(target_arch="wasm32"))]
 pub use crate::pipeline_batch::{CompileRecord,compute,module,module_timed,render,render_timed};
 /// The browser's own calls group its pipelines, so nothing is grouped here.

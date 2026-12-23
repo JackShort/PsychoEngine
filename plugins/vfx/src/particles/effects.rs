@@ -3,7 +3,8 @@
 use art::*;
 use bytemuck::{Pod,Zeroable};
 use serde_json::{json,Value};
-use super::{gpu,rig::View};
+use ::render::{gpu,lamps::Mount,rig::View,timing::Timer};
+use super::emission;
 use wgpu::{Buffer,BufferUsages as Usage,Device,Queue};
 
 const VAPOR:u32=0;
@@ -26,9 +27,9 @@ struct Source{
 struct Instance{pos:Vec4,color:Vec4,shape:Vec4}
 pub struct Effects{
     pub buffer:Buffer,
-    pub simulation:crate::emission::Simulation,
+    pub simulation:emission::Simulation,
     pub count:u32,
-    sources:Vec<Source>,mounts:Vec<crate::lamps::Mount>,
+    sources:Vec<Source>,mounts:Vec<Mount>,
     data:Vec<Instance>,
     dropped:usize,
     emitted:usize,
@@ -45,11 +46,11 @@ impl Effects{
             };
             let pos=scene::entity_matrix(p,e).w_axis.truncate();
             let seed=e.id.bytes().fold(43u32,|n,c|world::mix(n^(c as u32)));
-            mounts.push(crate::lamps::Mount::new(p,e));
+            mounts.push(Mount::new(p,e));
             Some(Source{kind,pos,color:linear(to_rgb(&info.color)),rate:info.rate,spread:e.components.transform.scale[0],seed})
         }).collect();
         let capacity=if compact{1536}else{CAPACITY};
-        let simulation=crate::emission::Simulation::new(d,p);
+        let simulation=emission::Simulation::new(d,p);
         let max_slots=(d.limits().max_storage_buffer_binding_size as usize/std::mem::size_of::<Instance>()).max(capacity);
         let total_slots=(capacity+simulation.capacity as usize).min(max_slots);
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
@@ -60,7 +61,7 @@ impl Effects{
     pub fn sprites(&self)->u32{self.count+self.simulation.count}
     pub fn airborne(&self)->bool{self.sprites()>self.marks()}
     pub fn bytes(&self)->usize{self.buffer.size()as usize+self.simulation.bytes()}
-    pub fn report(&self,clock:Option<&crate::timing::Timer>)->Value{
+    pub fn report(&self,clock:Option<&Timer>)->Value{
         json!({"active":self.count,"budget":self.capacity,"culled":self.emitted-self.data.len()-self.dropped,"drops":self.dropped,
             "sources":self.sources.len(),"bytes":self.bytes(),"simulation":self.simulation.report(clock)})
     }

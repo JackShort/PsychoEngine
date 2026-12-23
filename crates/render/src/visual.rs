@@ -2945,7 +2945,7 @@ impl Relocation {
 }
 
 pub struct Visuals {
-    pub cuts:Option<Cuts>,
+    pub(crate) cuts:Option<Cuts>,
     /// Model trees of the parts that the traced scene holds.
     pub traced: crate::traced::Library,
     /// Bounded pool for hierarchy pages behind the fixed region.
@@ -3384,8 +3384,24 @@ impl Visuals {
         self.planner.refresh_materials(project, manifest)
     }
 
+    /// Update visual instances and presentation simulation without custom material overrides.
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub fn update_scene(
+        &mut self,
+        q: &Queue,
+        catalog: &Catalog,
+        state: &world::State,
+        sight: Sight<'_>,
+        alpha: f32,
+        reset: bool,
+        audit: bool,
+        limit: usize,
+    ) {
+        self.update(q, catalog, state, sight, alpha, reset, audit, limit, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update(
         &mut self,
         q: &Queue,
         catalog: &Catalog,
@@ -3503,8 +3519,7 @@ impl Visuals {
     pub fn presentation_sim_report(&self) -> Value {
         self.planner.pres_sim.report()
     }
-    #[cfg(test)]
-    pub(crate) fn presentation_sim_bank_range(
+    pub fn presentation_sim_bank_range(
         &self,
         key: crate::gpu_sim::SimPieceKey,
     ) -> Option<(u32, u32)> {
@@ -3551,57 +3566,18 @@ impl Visuals {
         self.bytes += self.planner.pres_sim.gpu_bytes().saturating_sub(old_sim_gpu);
         Ok(true)
     }
-    /// Explicitly register a live XPBD cloth simulation on a placed piece.
-    /// Returns `Ok(true)` when `Visuals::deltas` was reallocated and bind groups should refresh.
+    /// Mutate the active `PresentationSim` handle (if registered by a compiled
+    /// plugin such as `pe-cloth`) and repack `Visuals::deltas` when new banks
+    /// were added. Returns `Ok((result, reallocated))`.
     #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_cloth(
+    pub fn update_presentation_sim<R>(
         &mut self,
         q: &Queue,
-        key: crate::gpu_sim::SimPieceKey,
-        vertices: &[ModelVertex],
-        indices: &[u32],
-        params: art::cloth::ClothParams,
-        local_colliders: Vec<art::cloth::ClothCollider>,
-        pinned: Option<&[bool]>,
-        dominant_bone: Option<(usize, usize)>,
-    ) -> Result<bool, String> {
-        self.planner.pres_sim.register_cloth(
-            key,
-            vertices,
-            indices,
-            params,
-            local_colliders,
-            pinned,
-            dominant_bone,
-        )?;
-        self.repack_deltas_for_dynamic_sim(q)
-    }
-    /// Explicitly register a live Verlet/FTL hair-strand groom simulation on a placed piece.
-    /// Returns `Ok(true)` when `Visuals::deltas` was reallocated and bind groups should refresh.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_groom(
-        &mut self,
-        q: &Queue,
-        key: crate::gpu_sim::SimPieceKey,
-        vertices: &[ModelVertex],
-        indices: &[u32],
-        guides: Option<Vec<crate::gpu_sim::GuideStrandInput>>,
-        params: crate::gpu_sim::HairSimParams,
-        local_colliders: Vec<art::cloth::ClothCollider>,
-        dominant_bone: Option<(usize, usize)>,
-    ) -> Result<bool, String> {
-        self.planner.pres_sim.register_groom(
-            key,
-            vertices,
-            indices,
-            guides,
-            params,
-            local_colliders,
-            dominant_bone,
-        )?;
-        self.repack_deltas_for_dynamic_sim(q)
+        f: impl FnOnce(&mut crate::gpu_sim::PresentationSim) -> Result<R, String>,
+    ) -> Result<(R, bool), String> {
+        let out = f(&mut self.planner.pres_sim)?;
+        let reallocated = self.repack_deltas_for_dynamic_sim(q)?;
+        Ok((out, reallocated))
     }
     /// Configure the active first-person viewmodel frustums for the next `update`.
     /// Passing an empty slice hides viewmodels across all views.

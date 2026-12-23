@@ -7,8 +7,10 @@ mod materials;
 /// Headless GPU baker for programmable `MaterialAsset` and `MaterialInstance` assets.
 pub mod material_bake;
 mod audio;
-mod dome;
-mod clouds;
+#[doc(hidden)]
+pub mod dome;
+/// Volumetric cloud render-host contract and dormant 1x1 stand-in.
+pub mod clouds;
 /// Secondary Wasm instance on the streaming worker. No GPU resource ownership.
 /// `format` is the renderer's block format (`Renderer.virtualFormat`), so
 /// that the presenting thread only copies the blocks. `edge` leaves out finer
@@ -53,12 +55,14 @@ mod refinement;
 mod visbuffer;
 pub(crate) mod custom_gbuf;
 mod residency;
-mod visual;
+#[doc(hidden)]
+pub mod visual;
 mod surfaces;
 mod stream;
 mod levels;
 mod camera_arm;
-mod tier;
+#[doc(hidden)]
+pub mod tier;
 mod pools;
 #[cfg(not(target_arch="wasm32"))]mod card;
 mod output;
@@ -66,12 +70,14 @@ mod render;
 #[cfg(not(target_arch="wasm32"))]mod loading;
 #[cfg(not(target_arch="wasm32"))]pub use loading::{Brand,Loading};
 mod ui;
-mod effects;
-mod emission;
-mod cloth_wrap;
-mod gpu_sim;
-mod timing;
-mod shared;
+/// GPU particle emitter & stateful simulation render-host contract.
+pub mod particles;
+/// Presentation-only XPBD cloth & hair-strand groom simulation host contract.
+pub mod gpu_sim;
+#[doc(hidden)]
+pub mod timing;
+#[doc(hidden)]
+pub mod shared;
 pub use render::diagnostics::{DiagnosticOutput, ReferenceOutput};
 #[cfg(not(target_arch="wasm32"))]
 pub use {render::{Renderer,PreparedLevel,planar::{Flat,PlanarRenderer},native::{Canvas,Connecting,Handoff,Image8,Level,Opening,Prepared,Screen,BESIDE}},output::highlights,camera_arm::CameraController,audio::{SoundBank,SoundProbe},shared::Packet};
@@ -83,23 +89,35 @@ pub fn timestamp()->f64{
     static ORIGIN:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
     ORIGIN.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()*1000.
 }
-mod gpu;mod lighting;mod traced;
+#[doc(hidden)]
+pub mod gpu;
+#[doc(hidden)]
+pub mod lighting;
+mod traced;
 #[cfg(not(target_arch="wasm32"))]mod ray_query;
-#[cfg(not(target_arch="wasm32"))]mod pipeline_batch;
+#[cfg(not(target_arch="wasm32"))]
+#[doc(hidden)]
+pub mod pipeline_batch;
 #[cfg(not(target_arch="wasm32"))]mod backend;
 #[cfg(not(target_arch="wasm32"))]pub use backend::GAVE_OUT;
 #[cfg(windows)]mod dxil_cache;
 mod debug_draw;
-mod lamps;
+#[doc(hidden)]
+pub mod lamps;
 mod light_profiles;
 mod sun_pair;
 mod shadow_attribution;
 mod shadow_cache;
-mod quality;mod cascades;mod decals;mod bends;
+mod quality;mod cascades;mod decals;
+#[doc(hidden)]
+pub mod bends;
 mod skin;
 mod shadows;
-mod rig;
-#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod lens;
+#[doc(hidden)]
+pub mod rig;
+#[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]
+#[doc(hidden)]
+pub mod lens;
 #[cfg_attr(not(target_arch="wasm32"),allow(dead_code))]mod stereo;
 use wasm_bindgen::prelude::*;
 use world::{Command,Project,Run,Recording,PLAYER_NONE};

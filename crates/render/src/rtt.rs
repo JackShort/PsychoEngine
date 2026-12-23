@@ -301,7 +301,7 @@ pub(super) struct RttSlot {
     pub indirect_fallback: Option<Image>,
     pub ssgi_dummy: Image,
     pub compose_indirect: BindGroup,
-    pub dust: ParticleGroups,
+    pub dust: Option<ParticleGroups>,
     pub particles: Option<ParticleLayer>,
     pub history: Option<[Image; 2]>,
     pub taa: Option<[BindGroup; 2]>,
@@ -647,7 +647,7 @@ impl RttSlot {
         .chain(self.particles.iter().flat_map(|v| v.images()))
         .map(|i| i.bytes)
         .sum();
-        base + self.clouds.bytes + self.custom_gbuf.as_ref().map_or(0, |c| c.bytes)
+        base + self.clouds.bytes() + self.custom_gbuf.as_ref().map_or(0, |c| c.bytes)
     }
 }
 
@@ -856,7 +856,7 @@ impl Renderer {
             } else if let Some(s) = slot.as_mut()
                 && (s.stamp != stamp
                     || s.custom_generation != self.program.custom.generation()
-                    || s.clouds.active != self.steady.clouds.is_allocated())
+                    || s.clouds.active() != self.steady.clouds.is_allocated())
             {
                 s.rebind_steady(&self.device, &self.program, &self.steady, stamp.clone());
             }
@@ -987,9 +987,8 @@ impl Renderer {
                     weather.z,
                     f.storm.x,
                     effects,
+                    camera.film_run.is_none(),
                 );
-                r.fx.simulation
-                    .prepare_with_depth_flag(&self.queue, posed, camera.seconds, alpha, effects, r.fx.count, camera.film_run.is_none());
                 if r.fx.airborne()
                     && slot.particles.is_none()
                     && let Some(history) = &slot.history
@@ -1255,11 +1254,11 @@ impl Renderer {
             );
         }
         // Particle trajectories remain read-only for RTT passes so they never advance simulation twice.
-        r.fx.simulation.record(
+        r.fx.record_analytic(
             &self.device,
             e,
-            &p.simulate,
-            &b.simulate,
+            &p.particles,
+            b.simulate.as_ref(),
             None,
             self.frames.wrapping_add(1),
             true,
@@ -1293,9 +1292,12 @@ impl Renderer {
             pass.set_bind_group(1, &slot.compose_indirect, &[]);
             pass.draw(0..3, 0..1);
             let sprites = if layer.is_some() { r.fx.marks() } else { r.fx.sprites() };
-            if sprites > 0 {
-                pass.set_pipeline(&p.particles(&self.device, r).scene);
-                pass.set_bind_group(0, &slot.dust.scene, &[]);
+            if sprites > 0
+                && let (Some(dust), Some(scene_pipe)) =
+                    (slot.dust.as_ref(), p.particles.scene_pipeline(&self.device, r.fx.scene_lit()))
+            {
+                pass.set_pipeline(scene_pipe);
+                pass.set_bind_group(0, &dust.scene, &[]);
                 pass.draw(0..6, 0..sprites);
             }
         }
@@ -1347,7 +1349,7 @@ impl Renderer {
             let h = slot.history_idx;
             quad(e, "rtt temporal", &p.temporal, &taa[h], &history[h].view, None);
             let shown = layer.map_or(h, |layer| {
-                layer.record(e, &self.device, p, r, &slot.dust, history, h)
+                layer.record(e, &self.device, p, r, slot.dust.as_ref(), history, h)
             });
             quad(
                 e,

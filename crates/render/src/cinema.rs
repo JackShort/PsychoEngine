@@ -2,7 +2,7 @@
 //! upstream player passes. Readback stripes have no optical seams because the
 //! lens, lighting and screen-space effects are evaluated on the entire image.
 use super::*;
-use crate::{emission, gpu_sim};
+use crate::{gpu_sim, particles};
 use std::sync::Arc;
 use wgpu::BufferUsages as B;
 
@@ -34,11 +34,11 @@ struct Moment {
     tick: u32,
     used: u32,
     models: Arc<gpu_sim::Held>,
-    particles: Option<emission::Held>,
+    particles: Option<particles::ParticleHeld>,
 }
 impl Moment {
     fn bytes(&self) -> usize {
-        self.models.bytes() + self.particles.as_ref().map_or(0, emission::Held::bytes)
+        self.models.bytes() + self.particles.as_ref().map_or(0, particles::ParticleHeld::bytes)
     }
 }
 /// Memory for moments beyond those the exposure at hand needs.
@@ -134,7 +134,7 @@ impl Renderer {
     /// particles leave on impact.
     #[wasm_bindgen(js_name = filmSimulates)]
     pub fn film_simulates(&self) -> bool {
-        self.steady.fx.simulation.remembers()
+        self.steady.fx.remembers()
             || self.steady.world.visuals.as_ref().is_some_and(|v| v.uses_presentation_sim())
     }
 
@@ -173,13 +173,14 @@ impl Renderer {
         if !keep && (tick - run.1) % LEAD_STRIDE != 0 {
             return Ok(());
         }
-        let simulation = &self.steady.fx.simulation;
-        let particles = simulation.has_stateful().then(|| {
+        let particles = if self.steady.fx.has_stateful() {
             let mut commands = self.device.create_command_encoder(&Default::default());
-            let held = simulation.hold(&self.device, &mut commands);
+            let held = self.steady.fx.hold(&self.device, &mut commands);
             self.queue.submit([commands.finish()]);
             held
-        });
+        } else {
+            None
+        };
         let lead = &mut film.lead;
         lead.held.retain(|m| m.run != run || m.tick != tick);
         // Only what this exposure needs must stay.
@@ -277,7 +278,7 @@ impl Renderer {
         motion.from = Some(held.models.clone());
         if let Some(particles) = &held.particles {
             let mut commands = self.device.create_command_encoder(&Default::default());
-            self.steady.fx.simulation.resume(game.renderer_epoch, particles, &mut commands);
+            self.steady.fx.resume(game.renderer_epoch, particles, &mut commands);
             self.queue.submit([commands.finish()]);
         }
         Ok(motion)
@@ -294,8 +295,8 @@ impl Renderer {
             let budget = 4096usize.saturating_sub(r.world.manifest.proxies.len() + camera.boxes.len());
             v.update(&self.queue, &r.world.manifest.visuals, state, sight, camera.alpha, true, false, budget, None);
         }
-        if r.fx.simulation.has_stateful() {
-            if r.fx.simulation.collides() {
+        if r.fx.has_stateful() {
+            if r.fx.collides() {
                 let moving = r.world.visuals.as_ref().map(|models| models.proxies()).unwrap_or(&[]);
                 let planes = r.world.visuals.as_ref().map(|m| m.planes()).unwrap_or_default();
                 r.transport.update(&self.queue, &mut f, center, game.project.game.terrain(), game.project.game.environment.water_y,
@@ -304,7 +305,7 @@ impl Renderer {
             self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
             let mut commands = self.device.create_command_encoder(&Default::default());
             let water = Self::resolve_water_records(&self.native_plugins, &self.water_records_fallback);
-            r.fx.simulation.record_stateful(&self.device, &mut commands, &self.program.simulate_stateful, &r.uniform, &r.fx.buffer,
+            r.fx.record_stateful(&self.device, &mut commands, &self.program.particles, &r.uniform,
                 &r.transport.acceleration, &self.targets.depth.view, water, None, self.frames, true, true);
             self.queue.submit([commands.finish()]);
         }

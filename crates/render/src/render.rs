@@ -199,12 +199,9 @@ struct Programs{
     graph:graphics::Modules,
     clouds:crate::clouds::CloudPrograms,blits:local_shadow::Blits,
     vis:crate::visbuffer::VisPrograms,
-    medium:ComputePipeline,medium_integrate:ComputePipeline,simulate:ComputePipeline,simulate_stateful:crate::emission::StatefulPipelines,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
+    medium:ComputePipeline,medium_integrate:ComputePipeline,particles:crate::particles::ParticlePrograms,select:scene_order::Stages,update:ComputePipeline,pyramid:ComputePipeline,reduce:ComputePipeline,
     contact_half:ComputePipeline,contact_filter:ComputePipeline,ssgi_half:ComputePipeline,ssgi_filter:ComputePipeline,bloom_prefilter:ComputePipeline,bloom_down:ComputePipeline,bloom_up:ComputePipeline,hist_build:ComputePipeline,hist_adapt:ComputePipeline,
     vel_tile:ComputePipeline,vel_neighbor:ComputePipeline,dof_dilate:ComputePipeline,
-    dust:ParticlePrograms,
-    /// The same passes with lamps, built for the first scene that lights particles.
-    dust_lit:std::sync::OnceLock<ParticlePrograms>,
     particle_overlay:RenderPipeline,
     compose:RenderPipeline,temporal:RenderPipeline,spatial:RenderPipeline,motion_blur:RenderPipeline,dof_prefilter:RenderPipeline,dof_bokeh:RenderPipeline,present:RenderPipeline,scene_mip:RenderPipeline,rtt_blit:RenderPipeline,
     /// Spreads diffuse light under skin. Present with its attachment.
@@ -230,8 +227,6 @@ impl Programs{
     let culling=shader(d,"visibility",include_str!("shaders/visibility.wgsl"),false);
     #[cfg(not(target_arch="wasm32"))]let update=crate::ray_query::probe_pipeline(d);
     #[cfg(target_arch="wasm32")]let update=cs(d,&shader(d,"probe traversal",include_str!("shaders/probes.wgsl"),true),"update_probes");
-    let fx=shader(d,"eye and ground particles",include_str!("shaders/particles.wgsl"),false);
-    let emission_mod=shader(d,"particle trajectories",include_str!("shaders/emission.wgsl"),false);
     let post=shader_f16(d,"image formation",&shader_source::image_formation(),false);
     let sampler=d.create_sampler(&w::SamplerDescriptor{label:Some("linear clamp"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,..Default::default()});
     let shadow_filter=d.create_sampler(&w::SamplerDescriptor{label:Some("PCF comparison"),mag_filter:w::FilterMode::Linear,min_filter:w::FilterMode::Linear,compare:Some(w::CompareFunction::LessEqual),..Default::default()});
@@ -242,13 +237,13 @@ impl Programs{
     Box::new(Self{
        surface,custom,
        forward,signals,graph:graphics::Modules::new(d,spec),clouds:crate::clouds::CloudPrograms::new(d,wanted.has(Kind::Clouds)),blits:local_shadow::Blits::new(d),vis:crate::visbuffer::VisPrograms::new(d),medium:cs(d,&post,"inject_medium"),medium_integrate:cs(d,&post,"integrate_medium"),
-       simulate:cs(d,&emission_mod,"emit_particles"),simulate_stateful:crate::emission::StatefulPipelines::new(d,&emission_mod),
+       particles:crate::particles::ParticlePrograms::new(d),
        select:scene_order::Stages::new(d,&culling),update,pyramid:cs(d,&culling,"depth_mip"),reduce:cs(d,&culling,"depth_wide"),
        contact_half:cs(d,&post,"contact_half"),contact_filter:cs(d,&post,"contact_filter"),ssgi_half:cs(d,&post,"ssgi_half"),ssgi_filter:cs(d,&post,"ssgi_filter"),bloom_prefilter:cs(d,&post,"bloom_prefilter_down"),bloom_down:cs(d,&post,"bloom_down_chain"),bloom_up:cs(d,&post,"bloom_up_fuse"),
        hist_build:cs(d,&post,"histogram_build"),hist_adapt:cs(d,&post,"histogram_adapt"),
        vel_tile:cs(d,&post,"vel_tile_max"),vel_neighbor:cs(d,&post,"vel_neighbor_max"),dof_dilate:cs(d,&post,"dof_near_dilate"),
        skin:signals.scatter.then(||crate::skin::pipeline(d)),
-       dust:ParticlePrograms::new(d,&fx),particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),dust_lit:Default::default(),
+       particle_overlay:raster(d,&post,"fullscreen",Some("particle_overlay"),&[HDR,TextureFormat::R8Unorm],false),
        compose:screen(d,&post,"compose_lit",HDR),temporal:screen(d,&post,"temporal",HDR),spatial:screen(d,&post,"spatial_resolve",HDR),scene_mip:screen(d,&post,"scene_mip",HDR),rtt_blit:screen(d,&post,"rtt_blit",HDR),
        motion_blur:screen(d,&post,"motion_blur",HDR),dof_prefilter:screen(d,&post,"dof_prefilter",HDR),
        dof_bokeh:raster(d,&post,"fullscreen",Some("dof_bokeh"),&[HDR,HDR],false),
@@ -259,24 +254,7 @@ impl Programs{
  }
 }
 
-impl Programs{
- /// The particle pass for a scene. Its bind group comes from Targets::dust_group.
- fn particles(&self,d:&Device,r:&Persistent)->&ParticlePrograms{
-    if !r.fx.simulation.scene_lit{return &self.dust}
-    self.dust_lit.get_or_init(||{
-        let module=d.create_shader_module(w::ShaderModuleDescriptor{label:Some("scene-lit particles"),source:w::ShaderSource::Wgsl(shader_source::scene_lit_particles().into())});
-        ParticlePrograms::new(d,&module)
-    })
- }
-}
-/// Particles drawn into the scene before it is resolved, or into a layer laid over it after.
-struct ParticlePrograms{scene:RenderPipeline,layer:RenderPipeline}
-impl ParticlePrograms{
- fn new(d:&Device,module:&w::ShaderModule)->Self{
-    Self{scene:raster(d,module,"particle",Some("dust"),&[HDR],false),layer:raster(d,module,"particle_layer",Some("dust_layer"),&[HDR,TextureFormat::R8Unorm],false)}
- }
-}
-struct ParticleGroups{scene:BindGroup,layer:BindGroup}
+use crate::particles::ParticleGroups;
 /// Airborne particles at render scale, kept out of the temporal history. They have no
 /// motion of their own there, so the history of what is behind them would repeat them.
 struct ParticleLayer{
@@ -307,7 +285,8 @@ impl ParticleLayer{
  /// Lay the particles over the resolved `history[i]`. The result replaces the other
  /// history image, which this frame has finished reading and the next one overwrites.
  #[allow(clippy::too_many_arguments)]
- fn record(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:&ParticleGroups,history:&[Image;2],i:usize)->usize{
+ fn record(&self,e:&mut w::CommandEncoder,d:&Device,p:&Programs,r:&Persistent,groups:Option<&ParticleGroups>,history:&[Image;2],i:usize)->usize{
+    let (Some(groups),Some(layer_pipe))=(groups,p.particles.layer_pipeline(d,r.fx.scene_lit()))else{return i};
     let clear=|view,color|Some(w::RenderPassColorAttachment{view,depth_slice:None,resolve_target:None,
         ops:w::Operations{load:w::LoadOp::Clear(color),store:w::StoreOp::Store}});
     if self.idle.take(){
@@ -317,7 +296,7 @@ impl ParticleLayer{
     {
         let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle layer"),
             color_attachments:&[clear(&self.image.view,w::Color::BLACK),clear(&self.hidden.view,w::Color::TRANSPARENT)],..Default::default()});
-        pass.set_pipeline(&p.particles(d,r).layer);pass.set_bind_group(0,&groups.layer,&[]);
+        pass.set_pipeline(layer_pipe);pass.set_bind_group(0,&groups.layer,&[]);
         pass.draw(0..6,r.fx.marks()..r.fx.sprites());
     }
     let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("particle overlay"),
@@ -341,7 +320,7 @@ struct Persistent{
     lamps:crate::lamps::Lamps,medium:medium::Grid,clouds:crate::clouds::CloudSystem,local:local_shadow::Atlas,distant:distant_shadow::Distant,
     decals:crate::decals::Decals,bends:Vec<world::BendSample>,rtt:rtt::RttAtlas,
     dome:super::dome::Dome,exposure:Buffer,
-    fx:super::effects::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
+    fx:crate::particles::Effects,materials:Box<super::materials::Materials>,custom_materials:super::materials::CustomMaterials,shadow:crate::sun_pair::SunPair,uniform:Buffer,noise:w::TextureView,transport:Transport,world:Resources,
 }
 struct CustomViewmodelBindings{
     solid_coverage:Option<BindGroup>,
@@ -378,7 +357,7 @@ struct VisualBindings{
     pub(super) viewmodel:Option<Box<ViewmodelBindings>>,
 }
 struct SteadyBindings{
-    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:BindGroup,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
+    medium:[BindGroup;2],medium_integrate:[BindGroup;2],simulate:Option<BindGroup>,local:Vec<local_shadow::Binding>,distant:Vec<local_shadow::Binding>,
     visuals:Option<VisualBindings>,
     fixed:[BindGroup;2],sky:BindGroup,coverage:[BindGroup;2],gi:[BindGroup;2],
     scenery:[BindGroup;2],
@@ -547,7 +526,7 @@ impl SteadyBindings{
             })
         }else{None}
     };
-    let simulate=r.fx.simulation.bindings(d,&p.simulate,u,&r.fx.buffer,water_records);
+    let simulate=r.fx.create_simulate_bindings(d,&p.particles,u,water_records);
     let plugin_frame=std::array::from_fn(|i|{
         d.create_bind_group(&w::BindGroupDescriptor{
             label:Some("plugin frame"),
@@ -656,7 +635,7 @@ struct Targets{
     bloom:Image,bloom_up1:Image,_bloom_mips:[Image;4],
     bloom_down:BindGroup,bloom_up:BindGroup,
     select:scene_order::Selection,pyramid:BindGroup,contact_pass:BindGroup,contact_filter:BindGroup,ssgi_pass:[BindGroup;2],ssgi_filter:BindGroup,
-    compose:[BindGroup;2],compose_indirect:BindGroup,dust:ParticleGroups,
+    compose:[BindGroup;2],compose_indirect:BindGroup,dust:Option<ParticleGroups>,
     /// Allocated for the first frame with airborne particles and temporal filtering.
     particles:Option<ParticleLayer>,
     /// Which history image the last frame went on to display.
@@ -684,14 +663,24 @@ impl Targets{
         buf(13,&r.transport.acceleration),tex(31,&r.medium.view),tex(33,&r.local.image.view),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables),tex(47,r.clouds.shadow_view()),tex(48,clouds.hist_view(i)),tex(49,clouds.meta_view(i)),sample(34,&p.shadow_filter)
     ]))
  }
- pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image)->ParticleGroups{
-    let mut list=vec![buf(0,&r.uniform),buf(1,&r.fx.buffer),tex(3,&r.noise),sample(4,&p.tile),tex(22,r.dome.reflection_view(r.clouds.sky_coupled())),sample(23,&p.tile)];
-    if r.fx.simulation.scene_lit{
-        list.extend([buf(13,&r.transport.acceleration),buf(28,&r.transport.lights),buf(29,&r.transport.cluster_words),
-            tex(33,&r.local.image.view),sample(34,&p.shadow_filter),buf(44,&r.local.book),tex(45,&r.local.profiles.view),buf(46,&r.local.tables)]);
-    }
-    let programs=p.particles(d,r);
-    ParticleGroups{scene:group(d,&programs.scene,&[&list[..],&[tex(2,&depth.view)]].concat()),layer:group(d,&programs.layer,&[&list[..],&[tex(2,&depth.view),tex(5,&water.view)]].concat())}
+ pub(super) fn dust_group(d:&Device,p:&Programs,r:&Persistent,depth:&Image,water:&Image)->Option<ParticleGroups>{
+    let ctx=crate::particles::DustBindCtx{
+        uniform:&r.uniform,
+        noise:&r.noise,
+        tile_sampler:&p.tile,
+        sky_refl:r.dome.reflection_view(r.clouds.sky_coupled()),
+        acceleration:&r.transport.acceleration,
+        lights:&r.transport.lights,
+        cluster_words:&r.transport.cluster_words,
+        local_shadow:&r.local.image.view,
+        shadow_filter:&p.shadow_filter,
+        local_book:&r.local.book,
+        local_profiles:&r.local.profiles.view,
+        local_tables:&r.local.tables,
+        depth:&depth.view,
+        water:&water.view,
+    };
+    r.fx.create_dust_groups(d,&p.particles,&ctx)
  }
  pub(super) fn vis_resolve_groups(d:&Device,p:&Programs,r:&Persistent,gbuf0:&Image,gbuf1:&Image)->Option<[BindGroup;2]>{
     let (program,models)=p.kind(Kind::Resolve).zip(r.world.visuals.as_ref())?;
@@ -1538,7 +1527,7 @@ impl Plan{
       let Contents{materials,world,mut transport}=*contents;
       #[cfg(not(target_arch="wasm32"))]
       settle_ray_queries(&device,&mut program,&mut transport);
-      let fx=super::effects::Effects::new(&device,&game.project,compact);
+      let fx=crate::particles::Effects::new(&device,&game.project,compact);
       let dome=super::dome::Dome::new(&device,&game.project.game,compact);
       let water_records_fallback=empty(&device,"water records fallback",w::BufferUsages::STORAGE|w::BufferUsages::COPY_DST,WATER_RECORDS_FALLBACK_BYTES);
       let exposure=views::exposure_buffer(&device);
@@ -2021,7 +2010,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       };
       sky.bind(&mut f);
       f.atmosphere(env,&weather_state,None);
-      let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size);
+      let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size());
       let clouds_changed=if cloud_spec.active{
           #[cfg(not(target_arch="wasm32"))]
           self.admit_clouds()?;
@@ -2029,7 +2018,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }else{
           self.steady.clouds.sync_sky_coupling(false)
       };
-      if clouds_changed||(cloud_spec.active&&!self.targets.clouds.active){
+      if clouds_changed||(cloud_spec.active&&!self.targets.clouds.active()){
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
           self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
           self.rebind_subs();
@@ -2082,16 +2071,15 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let layered=if offline&&!camera.film_actors.is_empty(){
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
-      r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects);
       let rest=motion.as_ref().map_or(camera.clear_gi&&!camera.live,|m|m.from.is_none());
-      let entered=r.fx.simulation.enter(game.renderer_epoch,rest);
+      let entered=r.fx.enter(game.renderer_epoch,rest);
       // Cloth and hair follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       // The depth on screen is from the last draw, which can be of any other moment of a film.
-      r.fx.simulation.prepare_with_depth_flag(&self.queue,layered.as_ref().unwrap_or(&game.run.state),camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
+      r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects,run.is_none());
       crate::bends::load(&mut f,layered.as_ref().unwrap_or(&game.run.state),&r.bends,alpha);
       crate::bends::carry(&mut f,&last,reset);
-      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.simulation.collides(),self.film.is_some());}
+      if let Some(v)=&mut r.world.visuals{v.set_film_motion(motion,r.fx.collides(),self.film.is_some());}
       if advance{
           let state=layered.as_ref().unwrap_or(&game.run.state);
           return self.advance_film(game,state,f,&camera,sight,sim_dt,center,weather).map(|_|true);
@@ -2306,8 +2294,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          let populated_mask=self.render_rtt_views(game,&camera,posed,&due_rtt,&base_frame,i,alpha,weather,cut,camera.debug==0&&camera.effects,camera.cluster_depth&&!offline,&mut journal);
          self.frame.rtt=[0,populated_mask,0,0];
          let r=&mut self.steady;
-         r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects);
-         r.fx.simulation.prepare_with_depth_flag(&self.queue,posed,camera.seconds,alpha,camera.debug==0&&camera.effects,r.fx.count,run.is_none());
+         r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects,run.is_none());
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
          if let Some(l)=&mut r.world.land{l.view(&self.queue,&self.frame)}
@@ -2454,7 +2441,7 @@ impl Renderer{
   /// their own headroom. The draw path never serializes a report.
   fn non_cache_bytes(&self, mut list: Option<&mut Vec<Value>>) -> usize {
       let r=&self.steady;
-      let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes+r.dome.cloud_sky_bytes();
+      let cloud_bytes=r.clouds.bytes()+self.targets.clouds.bytes()+r.dome.cloud_sky_bytes();
       let mut bytes=(if self.clock.is_some(){32768}else{0})+r.medium.bytes+cloud_bytes+r.local.bytes()
           +r.distant.live_bytes()+r.dome.bytes+r.materials.bytes+r.world.gpu_bytes()+r.transport.bytes
           +if r.custom_materials.enabled{r.custom_materials.buffer.size()as usize}else{0}
@@ -3279,10 +3266,10 @@ impl Renderer{
     }
     if !depth_cut{journal.add(Pass::Pyramid);encoded|=1<<5;dispatch(e,"occlusion history",&p.pyramid,&v.pyramid,v.hiz.width.div_ceil(8),v.hiz.height.div_ceil(8),compute(5));}
     if self.frame.settings[2]==0{
-        if r.fx.simulation.count>0{journal.add(Pass::Particles)}
-        r.fx.simulation.record(&self.device,e,&p.simulate,&b.simulate,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
+        if r.fx.sim_count()>0{journal.add(Pass::Particles)}
+        r.fx.record_analytic(&self.device,e,&p.particles,b.simulate.as_ref(),timer,self.frames.wrapping_add(1),self.film.is_some()||k>0);
         let water_records=Self::resolve_water_records(&self.native_plugins,&self.water_records_fallback);
-        r.fx.simulation.record_stateful(&self.device,e,&p.simulate_stateful,&r.uniform,&r.fx.buffer,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
+        r.fx.record_stateful(&self.device,e,&p.particles,&r.uniform,&r.transport.acceleration,&v.depth.view,water_records,timer,self.frames.wrapping_add(1),self.film.is_some()||k>0,k==0);
         if self.film.is_none(){
             // The filter samples what the trace stored. Separate passes keep
             // that order explicit and give each its own timer pair.
@@ -3310,8 +3297,8 @@ impl Renderer{
                 color_attachments:&[attach(&v.water.view,false)],..Default::default()});
             pass.set_pipeline(&p.compose);pass.set_bind_group(0,&v.compose[i],&[]);pass.set_bind_group(1,&v.compose_indirect,&[]);pass.draw(0..3,0..1);
             let sprites=if layer.is_some(){r.fx.marks()}else{r.fx.sprites()};
-            if sprites>0{
-                pass.set_pipeline(&p.particles(&self.device,r).scene);pass.set_bind_group(0,&v.dust.scene,&[]);pass.draw(0..6,0..sprites);
+            if sprites>0 && let (Some(dust),Some(scene_pipe))=(v.dust.as_ref(),p.particles.scene_pipeline(&self.device,r.fx.scene_lit())){
+                pass.set_pipeline(scene_pipe);pass.set_bind_group(0,&dust.scene,&[]);pass.draw(0..6,0..sprites);
             }
         }
         encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::SkyAndAtmosphere,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.water,&b.plugin_frame[i],Some(journal));
@@ -3334,7 +3321,7 @@ impl Renderer{
         }
         let shown=layer.map_or(i,|layer|{
             journal.add(Pass::ParticleLayer);
-            layer.record(e,&self.device,p,r,&v.dust,&v.history,i)
+            layer.record(e,&self.device,p,r,v.dust.as_ref(),&v.history,i)
         });
         v.shown.set(shown);
         let src_idx=if self.frame.motion_blur(){

@@ -28,7 +28,7 @@ fn modules() -> Vec<Module> {
     let both: &'static [M] = &[M::V5_1, M::V6_0];
     let module = |name: &str, code: String| Module { name: name.into(), code, capabilities: Capabilities::CUBE_ARRAY_TEXTURES, hlsl: both, spirv: (1, 0) };
     let mut list = vec![];
-    for file in ["visibility", "refinement", "vis_raster", "probes", "main", "screen", "clouds", "particles", "emission", "survey"] {
+    for file in ["visibility", "refinement", "vis_raster", "probes", "main", "screen", "survey"] {
         let src = match file {
             "screen" => shader_source::image_formation(),
             _ => shader(file),
@@ -43,7 +43,7 @@ fn modules() -> Vec<Module> {
     list.push(module("custom_gbuf", shader_source::link_custom_gbuf(&custom_gbuf, false)));
     let custom_gbuf_dt = materials::link_virtual(materials::link(custom_gbuf, true), true).replace("/*OE_COVERAGE_ID*/", "_=virtual_request(v);");
     list.push(module("custom_gbuf (detail and virtual tiles)", shader_source::link_custom_gbuf(&custom_gbuf_dt, false)));
-    for file in ["local_blit", "relocate", "ui", "debug_draw", "virtual_gather", "sim_xpbd"] {
+    for file in ["local_blit", "relocate", "ui", "debug_draw", "virtual_gather"] {
         list.push(module(file, shader(file)));
     }
     // Half precision needs DXC's shader model 6.2 and a Vulkan device

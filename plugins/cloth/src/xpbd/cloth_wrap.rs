@@ -12,8 +12,8 @@
 //! bent by 90 degrees over nine quads the creases went from 9.0 to 2.8 degrees
 //! and the mean error from 1.2 to 0.7 mm, for one triangle per vertex instead
 //! of four.
-use crate::gpu;
-use crate::gpu_sim::XpbdClothSim;
+use ::render::gpu;
+use super::XpbdClothSim;
 use art::visual::ModelVertex;
 use art::*;
 use bytemuck::{Pod, Zeroable};
@@ -23,7 +23,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
 
-const WGSL: &str = include_str!("shaders/cloth_wrap.wgsl");
+pub const WGSL: &str = include_str!("../../shaders/cloth_wrap.wgsl");
 /// How much the corner normals round a triangle, as usual for Phong tessellation.
 const ROUND: f32 = 0.75;
 /// Bytes that a vertex takes in one bank: an offset and a normal.
@@ -585,7 +585,6 @@ impl Surface {
     pub fn vertices(&self) -> usize {
         if self.submitted { self.wrap.seats.iter().filter(|s| s.triangle != NONE).count() } else { 0 }
     }
-    #[cfg(test)]
     pub fn now_range(&self) -> (u32, u32) {
         (self.now, self.bank())
     }
@@ -610,7 +609,6 @@ impl Surface {
         bytes
     }
     /// Lets go of the old delta buffer. Returns the bytes that `attach` adds again.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn detach(&mut self) -> usize {
         self.binding.take().map_or(0, |b| b.bytes())
     }

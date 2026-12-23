@@ -144,8 +144,7 @@ impl Dome {
     pub fn cloud_sky_bytes(&self) -> usize {
         self.cloud_sky_bytes
     }
-    #[cfg(test)]
-    pub(crate) fn cloud_sky_texture(&self) -> Option<&w::Texture> {
+    pub fn cloud_sky_texture(&self) -> Option<&w::Texture> {
         self.cloud_sky.as_ref()
     }
     pub fn install(&mut self, q: &w::Queue, file: &[u8]) -> Result<(), String> {

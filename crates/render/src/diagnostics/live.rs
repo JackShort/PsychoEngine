@@ -994,27 +994,29 @@ impl Renderer {
 
         // 2. Render shaded diagnostic channel when needed (including presented+isolate).
         if effective_channel == Some(25) {
-            let cur = (self.frames % 2) as usize;
-            let bg = group(
-                &self.device,
-                &self.program.clouds.diagnostic,
-                &[
-                    buf(0, &self.steady.uniform),
-                    tex(5, &self.targets.depth.view),
-                    tex(8, self.targets.clouds.hist_view(cur)),
-                    tex(9, self.targets.clouds.meta_view(cur)),
-                    tex(10, &live.shaded.view),
-                ],
-            );
-            dispatch(
-                e,
-                "live cloud diagnostic",
-                &self.program.clouds.diagnostic,
-                &bg,
-                w.div_ceil(8),
-                h.div_ceil(8),
-                None,
-            );
+            if let Some(diag) = self.program.clouds.diagnostic() {
+                let cur = (self.frames % 2) as usize;
+                let bg = group(
+                    &self.device,
+                    diag,
+                    &[
+                        buf(0, &self.steady.uniform),
+                        tex(5, &self.targets.depth.view),
+                        tex(8, self.targets.clouds.hist_view(cur)),
+                        tex(9, self.targets.clouds.meta_view(cur)),
+                        tex(10, &live.shaded.view),
+                    ],
+                );
+                dispatch(
+                    e,
+                    "live cloud diagnostic",
+                    diag,
+                    &bg,
+                    w.div_ceil(8),
+                    h.div_ceil(8),
+                    None,
+                );
+            }
         } else if let Some(pipes) = shade_pipes.as_ref().filter(|_| ready) {
             live.draw_geometry(e, self, pipes, 1, &live.shaded, true, None);
         }

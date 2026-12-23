@@ -19,7 +19,7 @@ pub struct PreparedLevel {
     custom_plan: custom_pipelines::CustomProjectPlan,
     select: scene_order::Selection,
     compose: [BindGroup; 2],
-    dust: ParticleGroups,
+    dust: Option<ParticleGroups>,
 }
 
 impl Renderer {
@@ -68,7 +68,7 @@ impl Renderer {
         if !coarse.is_empty() {
             transport.ingest_material_albedo(q, coarse);
         }
-        let fx = crate::effects::Effects::new(d, project, self.compact);
+        let fx = crate::particles::Effects::new(d, project, self.compact);
         let custom_materials = crate::materials::CustomMaterials::new(d, project);
         let custom_plan = custom_pipelines::CustomProjectPlan::from_project(project)?;
         let steady = Box::new(Persistent {
@@ -267,7 +267,7 @@ impl Renderer {
                 SteadyBindings::new(&self.device, &self.program, &self.steady, self.water_records_buffer())
             };
             self.targets.select = level.select;
-            if bind_matches && self.targets.clouds.active == self.steady.clouds.is_allocated() {
+            if bind_matches && self.targets.clouds.active() == self.steady.clouds.is_allocated() {
                 self.targets.compose = level.compose;
                 self.targets.dust = level.dust;
                 self.targets.custom_gbuf = None;
