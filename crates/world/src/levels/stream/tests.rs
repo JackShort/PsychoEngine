@@ -957,8 +957,7 @@ fn a_run_resumes_from_the_state_that_a_digest_covered() {
         if tick > 0 {
             whole.step().unwrap()
         }
-        let state = serde_json::to_vec(&whole.state).unwrap();
-        rows.push((state, rooms.tick(&whole, tick), whole.frame_shift(), whole.events.len()));
+        rows.push((whole.saved().unwrap(), rooms.tick(&whole, tick), whole.frame_shift(), whole.events.len()));
     }
     let fades = (1..560).filter(|&t| rows[t].1.first().is_some_and(|r| r.level < 1.)).collect::<Vec<_>>();
     assert!(fades.len() > 10 && rows[100].2 != rows[300].2);
@@ -970,14 +969,15 @@ fn a_run_resumes_from_the_state_that_a_digest_covered() {
         rooms.resume(&r, &rows[from].1);
         for tick in from + 1..(from + 90).min(561) {
             r.step().unwrap();
-            assert_eq!(r.state.digest(), crate::digest(&rows[tick].0), "{from} {tick}");
+            assert_eq!(r.saved().unwrap(), rows[tick].0, "{from} {tick}");
             assert_eq!((rooms.tick(&r, tick as u32), r.frame_shift()), (rows[tick].1.clone(), rows[tick].2), "{from} {tick}");
             assert_eq!(r.events.len(), rows[tick].3 - rows[from].3, "{from} {tick}");
         }
     }
     // Bytes that this engine would not write itself are refused.
     let mut spaced = rows[200].0.clone();
-    spaced.push(b' ');
+    let end = spaced.iter().position(|b| *b == b'\n').unwrap();
+    spaced.insert(end, b' ');
     assert!(r.resume(&spaced).is_err());
     assert!(r.resume(&rows[200].0[..900]).is_err());
 }

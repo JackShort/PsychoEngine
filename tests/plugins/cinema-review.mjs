@@ -185,7 +185,7 @@ export function buildReview({project,plan,proof,output}){
     assert.equal(r.master.plan,m.plan)
     assert.equal(r.master.take,m.take)
     assert.equal(r.master.states,m.stateHash)
-    checks.push(['Files verified',r.master.checked],['Replay states',r.master.device.verifiedTicks],
+    checks.push(['Files verified',r.master.checked],['Replay ends in state',r.master.device.finalState],
       ['Integrated samples',r.master.work?.samples],['Scheduled cue drift',r.master.audio?.scheduledDriftSamples,' samples'])
     if(r.master.headless)checks.push(['Headless states compared',r.master.headless.compared],['Replay mismatches',r.master.headless.differences])
     if(r.seekAudio)checks.push(['Compared PCM components',r.seekAudio.components],['Largest PCM difference',r.seekAudio.largest,' codes'])

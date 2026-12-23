@@ -14,7 +14,8 @@ use std::{
 const STALL: Duration = Duration::from_secs(1800);
 
 /// Only validated replay progress during startup can renew the worker's
-/// inactivity deadline. Each new browser verifies the whole take.
+/// inactivity deadline. A browser that goes on from the native states replays
+/// too little to send any.
 fn verification(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
     let Some(value) = data.get("verifiedTick") else {
         return Ok(None);
@@ -74,8 +75,8 @@ impl Worker {
         store::private_dir(&work)?;
         // Playwright retains every request of its protocol session, one for
         // each stripe sent to the private readback endpoint. Reopen Chromium
-        // at a bounded byte interval, re-attesting the complete simulation and
-        // device. Never reset within a pass, camera exposure or PCM operation.
+        // at a bounded byte interval, checking the end of the take and the device
+        // again. Never reset within a pass, camera exposure or PCM operation.
         let mib = std::env::var("ENGINE_CINEMA_BROWSER_MIB")
             .ok()
             .map(|s| s.parse::<u64>())
@@ -126,6 +127,17 @@ impl Worker {
             }
         });
         Ok((process, results))
+    }
+    /// Lay out the states of `take` for the browser, which goes on from them instead of
+    /// replaying the ticks before. Returns how many there are.
+    pub fn lay_out(&self, take: &clock::Take) -> Result<usize> {
+        let folder = self.work.join("states");
+        store::private_dir(&folder)?;
+        let states = take.states();
+        for (index, state) in states.iter().enumerate() {
+            fs::write(folder.join((index + 1).to_string()), state.bytes())?;
+        }
+        Ok(states.len())
     }
     /// Draw `frame`. A worker that has to simulate its way there says so, and
     /// gets the ticks to go through.

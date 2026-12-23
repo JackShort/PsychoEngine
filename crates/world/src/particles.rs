@@ -919,7 +919,7 @@ impl EmitterTrail {
 pub const MAX_RATE_STEPS: usize = MAX_TRAIL_SAMPLES / 2;
 
 /// A stretch of constant emission. Times are in ticks on the clock of [`trail_seconds`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct RateStep {
     from: f64,
     /// Cumulative births at `from`. Ordinal `n` is born when this passes `n + 1`.
@@ -942,7 +942,7 @@ pub struct BirthRun {
 
 /// Births of one local emitter whose rate has changed. A steady emitter needs none, because
 /// [`Config::window`] follows from its rate and the time alone.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct RateLog {
     steps: Vec<RateStep>,
     /// Births before the first step.
@@ -1114,12 +1114,12 @@ impl RateLog {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum History {
     Local(RateLog),
     World(EmitterTrail),
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     history: History,
     /// Counts how often the actor was destroyed. Particles do not outlive it.
@@ -1129,9 +1129,9 @@ struct Entry {
 
 /// What the renderer needs to know about emission beyond the gameplay state: births of local
 /// emitters whose rate has changed, and births of world emitters that hidden or destroyed actors
-/// make differ from [`EmitterTrail`]. It is rebuilt by simulating, and never serialized, hashed
-/// or compared.
-#[derive(Debug, Clone, Default)]
+/// make differ from [`EmitterTrail`]. It is rebuilt by simulating, and never hashed or compared.
+/// Only a state saved to go on from keeps it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Ledger {
     entries: std::collections::BTreeMap<String, Entry>,
     /// The last tick recorded, `None` for a state that was just decoded.
@@ -1734,6 +1734,17 @@ mod tests {
         run.seek(35).unwrap();
         run.advance(95).unwrap();
         assert_eq!(run.state.play.as_ref().unwrap().emission.rates("mover"), Some(&log));
+        // Also when it goes on from a saved state, and then back to a tick after it.
+        run.seek(45).unwrap();
+        let mut late = world_trail_run(src, json!({"kind":"embers","rate":0.0,"color":"#ff8844","simulation":pulses}), vec![]);
+        late.resume(&run.saved().unwrap()).unwrap();
+        assert_eq!((late.nearest(60), late.nearest(44)), (45, 0));
+        late.advance(85).unwrap();
+        assert_eq!(late.state.play.as_ref().unwrap().emission.rates("mover"), Some(&log));
+        assert_eq!(late.nearest(60), 45);
+        late.seek(60).unwrap();
+        late.advance(70).unwrap();
+        assert_eq!(late.state.play.as_ref().unwrap().emission.rates("mover"), Some(&log));
 
         // 6. Up to its first change, the log agrees with the steady window it takes over from.
         for (rate, start) in [(7.3f32, 0.), (60., 0.4), (490., 0.)] {

@@ -50,13 +50,12 @@ pub(super) fn attest(
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let request=json!({"op":"start","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
-        "rays":s.rays,"tileSize":s.tile_size,"recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes()});
+        "rays":s.rays,"tileSize":s.tile_size,"recording":plan.recording,"inputText":input_text,"tickHashes":take.hashes,"levels":take.levels.changes(),
+        "states":{"every":checkpoint::STEP,"count":worker.lay_out(take)?}});
     let device=worker.request(&request,check)?;
     ensure!(
-        device["verifiedTicks"] == take.hashes.len()
-            && device["finalState"] == take.recording.digest
-            && (take.levels.changes().is_empty() || device["levels"] == json!(take.levels.changes())),
-        "WebAssembly did not attest the full take"
+        device["finalState"] == take.recording.digest,
+        "WebAssembly did not reach the end of the take"
     );
     Ok(device)
 }

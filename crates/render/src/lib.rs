@@ -393,6 +393,10 @@ impl Game{
     pub fn horizon(&self)->u32{self.run.horizon}
     pub fn ended(&self)->bool{self.run.state.result.is_some()}
     pub fn seat(&self)->u8{self.run.state.player}
+    /// Go on from what another run of the same recording had saved. See `Run::resume`.
+    pub fn resume(&mut self,saved:&[u8])->JsResult<()>{self.run.resume(saved).map_err(err)?;self.sync_level()}
+    /// The tick that `seek` would replay from to reach `tick`.
+    pub fn nearest(&self,tick:u32)->u32{self.run.nearest(tick)}
     pub fn seek(&mut self,tick:u32)->JsResult<u32>{let tick=self.run.seek(tick).map_err(err)?;self.sync_level()?;Ok(tick)}
     pub fn restore(&mut self,text:&str)->JsResult<()>{
         let r:Recording=world::parse_json(text).map_err(err)?;

@@ -315,15 +315,15 @@ impl Run{
     if fresh.recording()!=*r{return Err("recording_mismatch".into())}
     *self=fresh; Ok(())
  }
- /// Restore without a replay, from what an earlier run had at the last tick of `r`: the JSON
- /// that its digest covers, its events and its receipts. What a state leaves out, such as
- /// particles and debug drawing, is not there until the next tick.
- pub fn restore_from(&mut self,r:&Recording,state:&[u8],events:Vec<Event>,receipts:Vec<Receipt>)->Result<()>{
+ /// Restore without a replay, from what an earlier run had at the last tick of `r`: what it
+ /// `saved`, its events and its receipts. Debug drawing is not there until the next tick.
+ pub fn restore_from(&mut self,r:&Recording,saved:&[u8],events:Vec<Event>,receipts:Vec<Receipt>)->Result<()>{
     let r=&*r.as_written();
     let mut fresh=self.loaded(r)?;
-    fresh.resume(state)?;
+    fresh.resume(saved)?;
     if fresh.recording()!=*r{return Err("recording_mismatch".into())}
     fresh.events=events;fresh.receipts=receipts;
+    if let Some(snap)=fresh.cache.back_mut(){(snap.event_count,snap.receipt_count)=(fresh.events.len(),fresh.receipts.len());}
     *self=fresh; Ok(())
  }
  /// A run at tick 0 with all inputs of `r`.
@@ -338,11 +338,22 @@ impl Run{
     for cmd in &r.inputs{fresh.enqueue(cmd.clone())?;}
     Ok(fresh)
  }
- /// Go on from `state`, the JSON that the digest of an earlier run covered. That run must have
- /// had the same build, project, code, seed and seat, and the same inputs up to its tick.
- /// Its events don't come back. After an error only `reset` makes this run usable again.
- pub fn resume(&mut self,state:&[u8])->Result<()>{
+ /// What `resume` needs to go on from here: the JSON that the digest covers, and after a line
+ /// break the births of particles, which it leaves out.
+ pub fn saved(&self)->Result<Vec<u8>>{
+    let mut out=serde_json::to_vec(&self.state).map_err(|e|e.to_string())?;
+    out.push(b'\n');
+    if let Some(play)=&self.state.play{serde_json::to_writer(&mut out,&play.emission).map_err(|e|e.to_string())?;}
+    Ok(out)
+ }
+ /// Go on from what an earlier run had `saved`. That run must have had the same build, project,
+ /// code, seed and seat, and the same inputs up to its tick. Its events and debug drawing don't
+ /// come back. After an error only `reset` makes this run usable again.
+ pub fn resume(&mut self,saved:&[u8])->Result<()>{
     if !self.transitions.is_empty()||!self.edits.is_empty(){return Err("a run with live edits cannot resume".into())}
+    // JSON written without spacing has no line breaks.
+    let cut=saved.iter().position(|b|*b==b'\n').ok_or("the state is cut off")?;
+    let (state,emission)=(&saved[..cut],&saved[cut+1..]);
     let mut next:State=serde_json::from_slice(state).map_err(|e|e.to_string())?;
     // Plugin states decode to plain bytes. Live ones take them in.
     if let (Some(play),Some(opening))=(&mut next.play,&self.initial.play){
@@ -350,12 +361,21 @@ impl Run{
         live.restore_from_snapshots(&play.native_states.snapshot_map())?;
         play.native_states=live;
     }
+    if let Some(play)=&mut next.play{play.emission=serde_json::from_slice(emission).map_err(|e|e.to_string())?;}
     next.invariant()?;
     if serde_json::to_vec(&next).map_err(|e|e.to_string())?!=state{return Err("the state does not survive a round trip".into())}
     self.rewind_rules(None)?;
     self.horizon=self.horizon.max(next.tick);self.state=next;
     self.loading=None;self.cache.clear();self.events.clear();self.receipts.clear();self.paused_error=None;
-    self.sync_level()
+    self.sync_level()?;
+    // So going back to a tick soon after this one does not need the state again.
+    self.cache.push_back(Snapshot{state:self.state.clone(),event_count:0,receipt_count:0});
+    Ok(())
+ }
+ /// The tick that `seek` would replay from to reach `tick`.
+ pub fn nearest(&self,tick:u32)->u32{
+    if self.state.tick<=tick&&self.paused_error.is_none(){return self.state.tick}
+    self.cache.iter().rev().map(|s|s.state.tick).find(|at|*at<=tick).unwrap_or(0)
  }
  fn fork_empty(&self)->Result<Self>{
     Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),

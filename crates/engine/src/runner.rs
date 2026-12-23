@@ -147,7 +147,7 @@ fn restore(programs:&Loader,revision:&str,pin:Option<&str>,base:Option<&str>,r:&
     let mut run=load(r.epochs.first().map_or(revision,|e|&e.from),base.or(pin.filter(|_|r.epochs.is_empty())))?;
     // Anything in it that doesn't fit the recording costs only the replay.
     if let Some(Mark{ledger:(events,receipts),state})=ended
-        &&state.json().is_ok_and(|state|run.restore_from(r,&state,events,receipts).is_ok()){return Ok(run)}
+        &&state.saved().is_ok_and(|state|run.restore_from(r,&state,events,receipts).is_ok()){return Ok(run)}
     if let Some(last)=r.epochs.last(){
         let active=load(revision,pin)?;
         ensure!(last.target==active.simulation,"recording targets a different revision");

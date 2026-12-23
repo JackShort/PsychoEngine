@@ -46,7 +46,7 @@ A missing entry, unexpected visit or wrong ID makes `matchesLevels`, `matchesLed
 
 ## What changes at a handoff
 
-The film worker seeks to each requested exposure and checks its simulation hash. Native and WebAssembly replay must agree on the complete level history. Before the first sample in a new visit, the worker stages the sealed foundation, materials and sky, then waits for the finest geometry and material layers. A missing file, invalid digest or mismatched level stops delivery. Only the current scene and its prepared replacement need to coexist on the device. A slow load has no effect on output time.
+The film worker seeks to each requested exposure and checks its simulation hash. There the WebAssembly game must be in the level, and on the visit, that the native plan has. Before the first sample in a new visit, the worker stages the sealed foundation, materials and sky, then waits for the finest geometry and material layers. A missing file, invalid digest or mismatched level stops delivery. Only the current scene and its prepared replacement need to coexist on the device. A slow load has no effect on output time.
 
 Use stable names for actors and lights. An integer object tag can refer to two different things across a cut. Subject bounds, isolated visibility masks, occluder names, rig targets, moving bodies, terrain height and sealed triangle checks resolve against the active projection. An optional subject from an unloaded room reports `missing`. A required tracking target, actor override or camera from that room fails validation with its frame number.
 

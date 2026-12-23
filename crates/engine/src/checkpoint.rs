@@ -23,19 +23,22 @@ pub struct Mark<L> {
     pub ledger: L,
     pub state: State,
 }
-/// The compressed JSON that the digest of a state covers.
+/// What `Run::resume` takes, compressed as zlib.
 pub struct State(Vec<u8>);
 impl State {
     pub fn of(run: &Run) -> Result<Self> {
-        Ok(Self(pack(&run.state)?))
+        Ok(Self(pack(&run.saved().map_err(anyhow::Error::msg)?)?))
     }
-    pub fn json(&self) -> Result<Vec<u8>> {
+    pub fn saved(&self) -> Result<Vec<u8>> {
         unpack(&self.0)
     }
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
-fn pack(value: &impl Serialize) -> Result<Vec<u8>> {
+fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
     let mut out = ZlibEncoder::new(Vec::new(), Compression::fast());
-    out.write_all(&serde_json::to_vec(value)?)?;
+    out.write_all(bytes)?;
     Ok(out.finish()?)
 }
 fn unpack(bytes: &[u8]) -> Result<Vec<u8>> {
@@ -68,7 +71,7 @@ impl<L: Serialize> Mark<L> {
         if let Some(folder) = path.parent() {
             store::private_dir(folder)?;
         }
-        let ledger = pack(&self.ledger)?;
+        let ledger = pack(&serde_json::to_vec(&self.ledger)?)?;
         let body = [&u32::try_from(ledger.len())?.to_le_bytes(), &ledger[..], &self.state.0].concat();
         let part = path.with_extension(format!("{}.part", std::process::id()));
         let done = fs::write(&part, [seal(path, &body).as_bytes(), &body[..]].concat())

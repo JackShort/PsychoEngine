@@ -85,11 +85,15 @@ const server=http.createServer(async(req,res)=>{
       res.end('<!doctype html><meta charset="UTF-8"><link rel="icon" href="data:,">')
       return
     }
-    const file=files.get(name)
+    // The caller writes the states of the take here before it asks for a start.
+    const state=/^states\/[1-9]\d{0,6}$/.test(name)
+    const file=state?[path.join(work,name)]:files.get(name)
     if(!file)return fail()
     const raw=await fs.promises.readFile(file[0])
     if(file[1]&&createHash('sha256').update(raw).digest('hex')!==file[1])throw Error('build hash mismatch: '+name)
     res.setHeader('Content-Type',/\.m?js$/.test(name)?'text/javascript':name.endsWith('.wasm')?'application/wasm':'application/octet-stream')
+    // They are stored as zlib, which HTTP calls deflate.
+    if(state)res.setHeader('Content-Encoding','deflate')
     res.setHeader('Content-Length',raw.length);res.end(raw)
   }catch(e){res.writeHead(500);res.end(String(e.message))}
 })

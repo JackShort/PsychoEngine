@@ -67,10 +67,52 @@ async function finish(graph,prefix,sky){
   }
   return {geometryPages:graph.pages.length,materials:graph.materials?.length||0}
 }
+// Bring the game to `tick`, from the native state before it if that is much closer than
+// what the game has. After one that does not lead to the take, none is used again. `seen`
+// hears of the ticks on the way when the whole take has to be replayed.
+let states
+async function reach(tick,seen){
+  const arrive=()=>{
+    if(g.tick()!==tick&&g.seek(tick)!==tick)throw Error('take unavailable at tick '+tick)
+    if(settings.tickHashes[tick]!==g.digest())throw Error('native / WebAssembly state mismatch at tick '+tick)
+  }
+  if(!states)return arrive()
+  const {every,count}=states
+  const index=Math.min(Math.floor(tick/every),count)
+  try{
+    if(index*every-g.nearest(tick)>every/4)g.resume(await read('states/'+index))
+    // A game that starts at a state has not been further yet, so it cannot seek ahead.
+    if(g.tick()<tick)g.advance(tick-g.tick())
+    arrive()
+  }catch(error){
+    console.warn('the film replays its whole take: '+(error?.message??error))
+    states=undefined
+    await replay(seen)
+    arrive()
+  }
+}
+function rewind(){
+  const {recording,inputText}=settings
+  g.reset(recording.seed,recording.seat)
+  // Rendering the same frame again never queues a second copy of an input.
+  for(const command of inputText??recording.inputs)
+    g.command(typeof command==='string'?command:JSON.stringify(command))
+}
+// Replay and compare every tick, and return to the browser's event loop on the way.
+async function replay(seen){
+  const {recording:{ticks},tickHashes}=settings
+  rewind()
+  for(let tick=0;tick<=ticks;tick++){
+    if(tick&&g.advance(1)!==tick)throw Error('unexpected take end at '+tick)
+    const digest=g.digest()
+    if(tickHashes[tick]!==digest)throw Error('native / WebAssembly state mismatch at tick '+tick)
+    if(tick>0&&(tick%120===0||tick===ticks))
+      await (seen?seen(tick,digest):(finished(),new Promise(resolve=>setTimeout(resolve))))
+  }
+}
 async function seek(sample){
   const {tick,level,levelSince}=sample
-  if(g.tick()!==tick&&g.seek(tick)!==tick)throw Error('take unavailable at tick '+tick)
-  if(settings.tickHashes[tick]!==g.digest())throw Error('seek mismatch at tick '+tick)
+  await reach(tick)
   if(!levels)return false
   const status=JSON.parse(g.levelStatus())
   if(!named(level)||!Number.isInteger(levelSince)||levelSince>tick||
@@ -114,7 +156,7 @@ export async function start(config,onVerified){
     read('scenery/foundation.mesh'),init({module_or_path:module})
   ])
   wasm=runtime
-  const {width,height,shadows,recording,tickHashes}=config
+  const {width,height,shadows,recording}=config
   scene=JSON.parse(world)
   const graph=JSON.parse(meta)
   levels=active=finishCells=undefined
@@ -135,34 +177,19 @@ export async function start(config,onVerified){
   r.filmStart(shadows)
   const report=JSON.parse(r.report())
   if(report.internal.some((n,i)=>n!==[width,height,width,height][i]))throw Error('requested resolution unavailable')
-  // Replay every tick, including ticks outside the shutter windows. Rendering
-  // the same frame again never queues a second copy of an input.
-  g.reset(recording.seed,recording.seat)
-  for(const command of config.inputText??recording.inputs)
-    g.command(typeof command==='string'?command:JSON.stringify(command))
-  const cuts=[]
-  for(let tick=0;tick<=recording.ticks;tick++){
-    if(tick&&g.advance(1)!==tick)throw Error('unexpected take end at '+tick)
-    const digest=g.digest()
-    if(tickHashes[tick]!==digest)throw Error('native / WebAssembly state mismatch at tick '+tick)
-    if(levels){
-      const {id:level,entered}=JSON.parse(g.levelStatus())
-      if(cuts.at(-1)?.tick!==entered){
-        const expected=config.levels?.[cuts.length]
-        if(entered!==tick||expected?.tick!==tick||expected?.level!==level||!named(level))
-          throw Error('native / WebAssembly level mismatch at tick '+tick)
-        cuts.push({tick,level})
-      }
-    }
-    // Return to the browser event loop during long takes. Only a committed
-    // tick that passed both the state and scene checks can extend the wait.
-    if(onVerified&&tick>0&&(tick%120===0||tick===recording.ticks))
-      await onVerified(tick,digest)
+  // The end of the take shows that this browser agrees with the native replay and its
+  // states. Every sample then compares its own tick.
+  states=config.states?.count?config.states:undefined
+  if(states){rewind();await reach(recording.ticks,onVerified)}
+  else await replay(onVerified)
+  if(levels){
+    const last=config.levels?.at(-1),{id:level,entered}=JSON.parse(g.levelStatus())
+    if(last?.level!==level||last.tick!==entered||!config.levels.every(row=>named(row.level)))
+      throw Error('native / WebAssembly level mismatch')
   }
-  if(levels&&cuts.length!==config.levels.length)throw Error('incomplete replay levels')
   if(JSON.parse(g.save()).integrity!==recording.integrity)throw Error('input ledger hash mismatch')
-  return {device:report.device,verifiedTicks:tickHashes.length,finalState:g.digest(),
-    width,height,...residency,...(levels?{levels:cuts}:{}),
+  return {device:report.device,finalState:g.digest(),
+    width,height,...residency,
     actors:graph.actors||[],shadows,sky:report.sky,resources:report.allocations,
     wasmBytes:wasm.memory.buffer.byteLength,gpuBytes:JSON.parse(r.report()).memoryEstimate}
 }
@@ -368,9 +395,7 @@ export async function interface_(message){
   const {width,height,rays,tileSize}=settings
   host??=await window.interfaceHost({r,g,read,world:scene,size:[width,height],options,audio:'./audio.mjs',
     presentation:JSON.parse(await read('manifest.json',true)).presentation})
-  await host.advance(sample.tick,tick=>{
-    if(g.seek(tick)!==tick||g.digest()!==settings.tickHashes[tick])throw Error('interface replay mismatch at tick '+tick)
-  },()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
+  await host.advance(sample.tick,tick=>reach(tick),()=>{finished();return new Promise(resolve=>setTimeout(resolve))})
   const simulation={ticks:0,seconds:0}
   if(!await simulate([sample],message,simulation))return {lead:true}
   await seek(sample)

@@ -148,7 +148,7 @@ fn reach(run: &mut world::Run, states: &[checkpoint::State], tick: u32) -> Resul
     if let Some(state) = states[..index.min(states.len())].last()
         && (run.state.tick > tick || run.state.tick < index as u32 * STEP)
     {
-        run.resume(&state.json()?).map_err(anyhow::Error::msg)?;
+        run.resume(&state.saved()?).map_err(anyhow::Error::msg)?;
     }
     ensure!(run.state.tick <= tick, "the take is past tick {tick}");
     let at = run.advance(tick - run.state.tick).map_err(anyhow::Error::msg)?;
@@ -177,6 +177,10 @@ impl Take {
             go(&[], !self.doubt.replace(true))?;
         }
         see(&run)
+    }
+    /// The state at the end of each stretch of `STEP` ticks, unless one has let this take down.
+    pub(super) fn states(&self) -> &[checkpoint::State] {
+        if self.doubt.get() { &[] } else { &self.states }
     }
     fn restart(&self, run: &mut world::Run) -> Result<()> {
         run.reset(self.recording.seed, self.recording.seat).map_err(anyhow::Error::msg)?;
