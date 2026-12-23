@@ -140,6 +140,8 @@ struct HydroHit {
     wake: f32,
     variance: f32,
     coherence: f32,
+    // Share of the shoreline foam that this body draws.
+    shore: f32,
 }
 
 struct HydroShape {
@@ -231,7 +233,7 @@ fn hydro_profile(q: vec2f, header: vec4f, span: vec4f, params: vec4f, gain: vec4
         let u = dot(v, span.zw) * params.w;
         let x = clamp(u, 0.0, 1.0);
         result.edge = params.z - length(v - x * span.zw);
-        let ends = u32(header.w) >> 5u;
+        let ends = (u32(header.w) >> 5u) & 3u;
         if ((ends & 1u) != 0u) { result.edge = min(result.edge, u * length(span.zw)); }
         if ((ends & 2u) != 0u) { result.edge = min(result.edge, (1.0 - u) * length(span.zw)); }
         result.height += params.y * x;
@@ -274,6 +276,7 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
         let farT = min(hit.distance, min(h.x, min(h.y, h.z)) + 0.001);
         if (nearT > farT) { continue; }
 
+        let shore = 1.0 - f32(u32(header.w) >> 7u) / 255.0;
         if (header.x == 4.0) {
             let n = normalize(vec3f(-span.w, 0.0, span.z));
             let side = dot(ray, n);
@@ -286,7 +289,7 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
             let nFace = select(n, -n, side > 0.0);
             let edge = min(u, 1.0 - u) * length(span.zw);
             let foam = 0.35 + 0.65 * (1.0 - smoothstep(0.0, 1.0, p.y - low));
-            hit = HydroHit(4u, t, p, nFace, flow.xyz, edge, foam, 0.0, 0.0, 1.0);
+            hit = HydroHit(4u, t, p, nFace, flow.xyz, edge, foam, 0.0, 0.0, 1.0, shore);
             continue;
         }
 
@@ -343,7 +346,7 @@ fn hydro_trace_window(origin: vec3f, ray: vec3f, limit: f32, pixel_angle: f32, f
         let wake = hydro_wake(p.xz, f32(u32(header.w) & 31u));
         let foam = max(wake, min(1.0, (1.0 - smoothstep(0.0, 0.85, shape.edge)) * 0.7 + crest * 0.3));
         let coherence = sqrt(clamp(1.0 - band.spread / max(1e-12, band.resolved), 0.0, 1.0));
-        hit = HydroHit(u32(header.x), t, p, n, velocity, shape.edge, foam, wake, band.variance + band.spread, coherence);
+        hit = HydroHit(u32(header.x), t, p, n, velocity, shape.edge, foam, wake, band.variance + band.spread, coherence, shore);
     }
     return hit;
 }
@@ -493,7 +496,7 @@ fn shade_water(hit: HydroHit, dir: vec3f, d: f32, opaque: vec3f, uv: vec2f, imme
     let activity = max(hit.wake, select(smoothstep(0.24, 1.35, motion), 1.0, sheet));
     let cells = foam_cells(q, flow);
     let surge = smoothstep(0.28, 0.92, sin(col_depth * 15.0 - f.eye.w * 2.3 + cells * 4.2) * 0.5 + 0.5);
-    let shore_foam = shallows * (0.40 + 0.60 * surge) * smoothstep(0.22, 0.76, cells + 0.22 * shallows)
+    let shore_foam = hit.shore * shallows * (0.40 + 0.60 * surge) * smoothstep(0.22, 0.76, cells + 0.22 * shallows)
         * select(1.0, 0.0, open && pixel > 1.2);
     let turbulence = max(hit.foam, select(shallows * 0.73, 0.55, sheet));
     let trail = smoothstep(0.49, 1.27, turbulence * activity + (0.55 * ripple.z + 0.45 * ripple.y) * 0.69);

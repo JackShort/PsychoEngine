@@ -102,9 +102,17 @@ pub struct Patch {
     pub amplitude: f32,
     pub drag: f32,
     pub density: f32,
+    pub shore_foam: f32,
 }
 
 impl Patch {
+    /// The last word of the GPU record: body, flat ends, and what the shoreline
+    /// foam lacks from full in steps of 1/255.
+    fn tag(&self) -> f32 {
+        let lacking = ((1.0 - self.shore_foam) * 255.0).round() as usize;
+        (self.body | usize::from(self.ends) << 5 | lacking << 7) as f32
+    }
+
     fn segment(mut self, a: Vec2, b: Vec2, h: f32, rise: f32, width: f32) -> Self {
         self.a = a;
         self.d = b - a;
@@ -339,6 +347,7 @@ impl CompiledHydrology {
             hi: Vec2::splat(1.0e6),
             density: b.density,
             drag: b.drag,
+            shore_foam: b.shore_foam,
         };
         match &b.shape {
             WaterShape::Ocean { height } => patch.h = height.unwrap_or(self.level),
@@ -764,7 +773,7 @@ impl CompiledHydrology {
                 t.kind as u8 as f32,
                 t.first as f32,
                 t.count as f32,
-                (t.body | (usize::from(t.ends) << 5)) as f32,
+                t.tag(),
             ];
             output[k + 1] = [t.a.x, t.a.y, t.d.x, t.d.y];
             output[k + 2] = [t.h, t.rise, t.aux.x, t.aux.y];

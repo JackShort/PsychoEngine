@@ -68,7 +68,7 @@ Each water request accepts 1–256 `[x,y,z]` world points within ±10,000 m. Res
 
 ## Surface definitions
 
-Each body has a unique `id`. All sizes use metres and all speeds use metres per second. `flow` is an additional constant `[x,z]` velocity, default `[0,0]`. `density` scales lift, default 1. `drag` damps motion relative to the liquid, default 2.5 per second. Increase drag to reduce the first rebound of a floating object.
+Each body has a unique `id`. All sizes use metres and all speeds use metres per second. `flow` is an additional constant `[x,z]` velocity, default `[0,0]`. `density` scales lift, default 1. `drag` damps motion relative to the liquid, default 2.5 per second. Increase drag to reduce the first rebound of a floating object. `shoreFoam` sets how much foam the shoreline draws where the water is less than about 24 cm deep, from 0 to 1, default 1. That foam comes without any motion, so set it to 0 for a puddle or a still pond. Foam from wakes and currents stays, and queries do not change.
 
 | `kind` | Shape and movement |
 | --- | --- |

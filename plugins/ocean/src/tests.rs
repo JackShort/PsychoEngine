@@ -104,6 +104,7 @@ fn decoded_fields_enforce_geometry_ranges_and_budgets() {
         json!({"bodies":[{"kind":"ocean","id":"sea","waves":[{"amplitude":2,"wavelength":2,"direction":[0,1]}]}]}),
         json!({"bodies":[{"kind":"ocean","id":"a"},{"kind":"lake","id":"a","radius":[2,2],"center":[0,0]}]}),
         json!({"bodies":[{"kind":"ocean","id":"a","oops":1}]}),
+        json!({"bodies":[{"kind":"ocean","id":"a","shoreFoam":1.5}]}),
         json!({"bodies":[{"kind":"ocean","id":"a"}],"dry":[{"center":[0,0,0],"size":[1,-1,1]}]}),
     ] {
         if let Ok(c) = serde_json::from_value::<OceanConfig>(value.clone()) {
@@ -179,6 +180,23 @@ fn rotated_lakes_sloped_channels_and_vertical_sheets() {
         .unwrap();
     assert!(body_sample.is_waterfall);
     assert_eq!(body_sample.velocity, vec3(0.0, -6.0, 0.0));
+
+    // Less foam on one shore changes that body's drawing record and nothing else.
+    let tags = |h: &CompiledHydrology| {
+        let words = h.pack_gpu(&t, 0.0, [0.0; 3]);
+        (0..h.patches.len()).map(|i| words[crate::hydrology::PATCH_OFFSET + i * 5][3] as u32).collect::<Vec<_>>()
+    };
+    let mut calm = state.config.clone();
+    calm.bodies[0].shore_foam = 0.0;
+    calm.bodies[1].shore_foam = 0.6;
+    let still = OceanState::from_project(&p, calm, 0, None).unwrap();
+    let still = &still.compiled_hydrology;
+    let (before, after) = (tags(hydro), tags(still));
+    assert!(before.iter().all(|tag| tag >> 7 == 0));
+    assert_eq!(after.iter().map(|tag| tag >> 7).collect::<Vec<_>>(), [255, 102, 102, 0]);
+    assert!(before.iter().zip(&after).all(|(a, b)| a & 127 == b & 127));
+    let pool = |h: &CompiledHydrology| format!("{:?}", h.sample(&t, [0.0, 0.0, 2.0], 0.0));
+    assert_eq!(pool(still), pool(hydro));
 }
 
 #[test]

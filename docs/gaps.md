@@ -39,14 +39,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - Then compare with the same sun path and camera: simpler distant casters, wind that fades out in distant shadows, and the scene as it is.
 - Look at canopy gaps, slow pans, walking back, the near shadow under a moving branch, and cache reuse. Don't turn distant shade off for the whole map.
 
-### ER-65 · Foam on shallow, calm water
-
-*Owner: Claude (gaps-work), in progress.* *Small, optional.* A few centimetres of nearly still water turn white. The shoreline term `shore_foam` in `crates/render/src/shaders/water.wgsl` adds foam by depth (1 to 24 cm) without any motion.
-
-- Measure foam against reflection first, then add a foam gain per water body or a calm preset.
-- **See it.** A lake over an uneven bed, 0.03 m deep, flow `[0.012, -0.004]` m/s, no rain, no wake, seen from above in daylight.
-- **Check.** Calm, wind and wake side by side. Defaults of sea, river and waterfall and all water queries stay unchanged.
-
 ### Bounce light on thin walls and at the edge of its range
 
 **Nearly done on the Windows PC, please leave it there.** *Owner: Claude (Windows).* A branch from 22 December, not on `origin` yet, rewrites how the probes update: `lighting.rs`, `probes.wgsl`, `light.wgsl`, the probe part of `main.wgsl` and its calls in `render.rs`. All grids follow the camera in height, a third one covers 400 m, and probes at rest stop tracing. Mottled walls and rooms beyond the fine grid are fixed there, and closed rooms no longer get light from the sky. Still open are the darker middle, seen as an edge across a distant meadow, and a limit on rays per frame. If you have started, write here what you changed, so that it can be taken over.

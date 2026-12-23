@@ -166,6 +166,10 @@ pub struct WaterBody {
     pub density: f32,
     #[serde(default = "default_drag")]
     pub drag: f32,
+    /// How much foam the shoreline draws where the water is shallow: 1 as
+    /// usual, 0 none. Wakes and breaking crests keep theirs.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub shore_foam: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waves: Vec<HarmonicWave>,
     #[serde(flatten)]
@@ -232,6 +236,9 @@ pub struct DryDeck {
 
 fn one() -> f32 {
     1.0
+}
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
 }
 fn default_drag() -> f32 {
     2.5
@@ -310,9 +317,10 @@ impl OceanConfig {
                 || !(0.01..=10.0).contains(&b.density)
                 || !b.drag.is_finite()
                 || !(0.0..=100.0).contains(&b.drag)
+                || !(0.0..=1.0).contains(&b.shore_foam)
             {
                 return Err(format!(
-                    "water {id}: expected unique ID, flow within ±100 m/s, density 0.01–10 and drag 0–100"
+                    "water {id}: expected unique ID, flow within ±100 m/s, density 0.01–10, drag 0–100 and shoreFoam 0–1"
                 ));
             }
             let valid = match &b.shape {
