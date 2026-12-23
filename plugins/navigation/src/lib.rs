@@ -3,6 +3,7 @@
 //! authoring plugin crate (`navigation.*`).
 
 pub mod sim;
+pub mod walk;
 
 #[cfg(feature = "author")]
 pub mod author;
@@ -14,6 +15,7 @@ pub struct NavigationPlugin;
 
 /// Register `NavigationPlugin` globally as a `world::plugin::SimPlugin`.
 pub fn register_sim() {
+    world::navigation::walk::register_walk_nav_host(&walk::HOST);
     world::plugin::register_global_sim_plugin(NavigationPlugin);
 }
 

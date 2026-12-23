@@ -2,6 +2,7 @@
 //! composable scored-point spatial queries (`npc.policy.*`, `npc.spots`).
 
 use crate::NpcPlugin;
+use crate::runtime::policy::{Policy, PolicyBinding};
 use anyhow::{Context, Result, bail, ensure};
 use engine::error::{Args, id};
 use engine::levels::scope;
@@ -11,10 +12,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use world::plugin::PluginId;
-use world::{
-    Project, Run,
-    npc::{Config, Policy},
-};
+use world::{Project, Run, npc::Config};
 
 pub const GUIDE: &str = "Configure shared senses in game.play.npc or attach Policy and Spot components directly to entities for self-contained NPC prefabs. Author named declarative state/utility policies with npc.policy.set {base,id,value:{entry,modes,transitions}} and verify them with npc.policy.inspect. On every decideEvery tick the engine evaluates the policy against frozen Observation + facts, updates f.npc.agents.<id>.policy (SDK c.npc.policy) and automatically emits npc::Trace records. Attach Spot components in local space (inheriting live or static entity world transforms, optional snapToNav) or declare play.npc.spots, then reserve them deterministically with npc.claims/npc.releases or SDK c.claimSpot/c.releaseSpot. Run composable scored-point queries via f.request/c.request/c.scene ({type:'spots',from,criteria}) or inspect offline/live with npc.spots. See docs/npc.md and docs/scene-queries.md.";
 
@@ -81,14 +79,20 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                 .map(|c| c.facts.keys().map(String::as_str).collect())
                 .unwrap_or_default();
             let summary = describe(name, &policy, &declared_facts, &[]);
+            let encoded = serde_json::to_value(&policy).context("serialize NPC policy")?;
             let cfg = play.npc.get_or_insert_with(Config::default);
-            let previous = cfg.policies.insert(name.to_string(), policy);
+            let previous = cfg.policies.insert(name.to_string(), encoded);
+            let previous_digest = previous.as_ref().map(|v| {
+                serde_json::from_value::<Policy>(v.clone())
+                    .map(|p| world::fingerprint(&p))
+                    .unwrap_or_else(|_| world::fingerprint(v))
+            });
             Ok(json!({
                 "op": op,
                 "id": name,
                 "policies": cfg.policies.len(),
                 "policy": summary,
-                "previous": previous.as_ref().map(world::fingerprint)
+                "previous": previous_digest
             }))
         }
         "npc.policy.remove" => {
@@ -100,12 +104,15 @@ pub fn edit(p: &mut Project, op: &str, a: &Value) -> Result<Value> {
                 .policies
                 .remove(name)
                 .with_context(|| format!("missing NPC policy {name}"))?;
+            let previous_digest = serde_json::from_value::<Policy>(previous.clone())
+                .map(|p| world::fingerprint(&p))
+                .unwrap_or_else(|_| world::fingerprint(&previous));
             let count = cfg.policies.len();
             Ok(json!({
                 "op": op,
                 "id": name,
                 "policies": count,
-                "previous": world::fingerprint(&previous)
+                "previous": previous_digest
             }))
         }
         _ => bail!("unknown NPC edit {op}"),
@@ -182,15 +189,14 @@ pub fn policy_inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
         }
     }
     for e in &p.scene.entities {
-        if let Some(pol) = e
-            .components
-            .policy
-            .as_ref()
-            .and_then(|b| b.policy.as_ref())
-        {
-            let list = bindings.entry(pol.clone()).or_default();
-            if !list.contains(&e.id) {
-                list.push(e.id.clone());
+        if let Some(raw) = &e.components.policy {
+            let binding: PolicyBinding = serde_json::from_value(raw.0.clone())
+                .with_context(|| format!("invalid Policy component on {}", e.id))?;
+            if let Some(pol) = binding.policy {
+                let list = bindings.entry(pol).or_default();
+                if !list.contains(&e.id) {
+                    list.push(e.id.clone());
+                }
             }
         }
     }
@@ -212,29 +218,30 @@ pub fn policy_inspect(p: &Project, rev: &str, a: &Value) -> Result<Value> {
                 "unknown NPC policy {key}"
             );
         }
-        for (key, policy) in stored.into_iter().flatten() {
+        for (key, raw_policy) in stored.into_iter().flatten() {
             if named.is_none_or(|want| want == key) {
+                let policy: Policy = serde_json::from_value(raw_policy.clone())
+                    .with_context(|| format!("invalid NPC policy {key}"))?;
                 policy.validate().map_err(anyhow::Error::msg)?;
                 let agents = bindings.get(key).map_or(&[][..], Vec::as_slice);
-                rows.push(describe(key, policy, &declared_facts, agents));
+                rows.push(describe(key, &policy, &declared_facts, agents));
             }
         }
         if named.is_none() {
             for e in &p.scene.entities {
-                if let Some(inline) = e
-                    .components
-                    .policy
-                    .as_ref()
-                    .and_then(|b| b.inline.as_ref())
-                {
-                    inline.validate().map_err(anyhow::Error::msg)?;
-                    let label = format!("entity:{}", e.id);
-                    rows.push(describe(
-                        &label,
-                        inline,
-                        &declared_facts,
-                        std::slice::from_ref(&e.id),
-                    ));
+                if let Some(raw) = &e.components.policy {
+                    let binding: PolicyBinding = serde_json::from_value(raw.0.clone())
+                        .with_context(|| format!("invalid Policy component on {}", e.id))?;
+                    if let Some(inline) = binding.inline {
+                        inline.validate().map_err(anyhow::Error::msg)?;
+                        let label = format!("entity:{}", e.id);
+                        rows.push(describe(
+                            &label,
+                            &inline,
+                            &declared_facts,
+                            std::slice::from_ref(&e.id),
+                        ));
+                    }
                 }
             }
         }
@@ -289,7 +296,7 @@ pub fn spots(p: &Project, rev: &str, a: &Value, run: Option<Run>) -> Result<Valu
         Ok(out)
     } else {
         let scoped = scope(p, a)?;
-        let mut out = world::npc::spots::evaluate_project(&scoped, query)
+        let mut out = crate::runtime::spots::evaluate_project(&scoped, query)
             .map_err(anyhow::Error::msg)?;
         out["revision"] = json!(rev);
         out["tick"] = json!(0);
@@ -432,6 +439,7 @@ mod tests {
 
     #[test]
     fn policies_are_set_inspected_and_removed() {
+        crate::register_sim();
         let mut p = project_with_play();
         let mut req = json!({});
         example("npc.policy.set", &mut req);
@@ -478,8 +486,7 @@ mod tests {
                 .npc
                 .as_ref()
                 .unwrap()
-                .policies["sentry"]
-                .entry,
+                .policies["sentry"]["entry"],
             "patrol"
         );
 
@@ -617,6 +624,8 @@ mod tests {
 
     #[test]
     fn direct_command_handlers_cover_policy_crud_and_offline_live_spots() {
+        crate::register_sim();
+        pe_navigation::register_sim();
         let dir = std::env::temp_dir().join(format!(
             "pe-npc-handlers-test-{}-{}",
             std::process::id(),
@@ -808,6 +817,8 @@ mod tests {
 
     #[test]
     fn cli_service_and_mcp_author_inspect_policy_and_query_spots_offline_and_live() {
+        crate::register_sim();
+        pe_navigation::register_sim();
         ensure_npc_commands_available();
 
         let dir = std::env::temp_dir().join(format!(

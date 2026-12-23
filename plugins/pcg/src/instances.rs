@@ -3,7 +3,7 @@
 use super::*;
 use glam::{Quat, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
-use world::geometry::{Bounds, Footprint, Placement, Scatter, ScatterResult};
+use crate::geometry::{Bounds, Footprint, Placement, Scatter, ScatterResult};
 use world::{Body, Components, Entity, Shape, Transform, Visual};
 
 #[derive(Deserialize)]

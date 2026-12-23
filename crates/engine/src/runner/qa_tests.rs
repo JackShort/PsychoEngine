@@ -248,52 +248,6 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
 }
 
 #[test]
-fn qa_check_catches_disconnected_nav_regions_and_unreachable_spawns() -> Result<()> {
-    let lab = QaLab::new()?;
-    let base = lab.head()?;
-    // Void terrain + two separate floor islands separated by a wide gap + actor off the mesh.
-    lab.put(
-        "scene.patch",
-        json!({
-            "base": base,
-            "ops": [
-                {"op": "terrain.configure", "value": {"form": "void", "water": "dry"}},
-                {"op": "create", "id": "island_a", "at": [-5, 0, 0], "components": {
-                    "Body": {"kind": "static", "terrain": false, "shape": {"type": "box", "halfExtents": [2.0, 0.25, 2.0]}}
-                }},
-                {"op": "create", "id": "island_b", "at": [5, 0, 0], "components": {
-                    "Body": {"kind": "static", "terrain": false, "shape": {"type": "box", "halfExtents": [2.0, 0.25, 2.0]}}
-                }},
-                {"op": "create", "id": "walker_ok", "at": [-5, 1.15, 0], "components": {
-                    "Driver": {},
-                    "Body": {"kind": "kinematic", "terrain": false, "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
-                }},
-                {"op": "create", "id": "walker_void", "at": [0, 1.15, 0], "components": {
-                    "Driver": {},
-                    "Body": {"kind": "kinematic", "terrain": false, "shape": {"type": "capsule", "radius": 0.3, "halfHeight": 0.6}}
-                }},
-                {"op": "game.set", "field": "play.navigation", "value": {
-                    "bounds": [-8, -4, 8, 4],
-                    "cell": 0.5,
-                    "profiles": {"walk": {"terrain": false}}
-                }}
-            ]
-        }),
-    )?;
-
-    let report = lab.call("qa.check", json!({}))?;
-    assert_eq!(report["verdict"], "fail", "{report}");
-    let issues = report["issues"].as_array().unwrap();
-    let has_disconnected = issues.iter().any(|i| i["kind"] == "disconnected_nav_region");
-    let has_unreachable = issues
-        .iter()
-        .any(|i| i["kind"] == "unreachable_spawn" && i["target"] == "entity/walker_void");
-    assert!(has_disconnected, "expected disconnected_nav_region: {issues:?}");
-    assert!(has_unreachable, "expected unreachable_spawn for walker_void: {issues:?}");
-    Ok(())
-}
-
-#[test]
 fn qa_check_catches_dead_ui_unfocusable_nodes_and_unmapped_controls() -> Result<()> {
     let lab = QaLab::new()?;
     let base = lab.head()?;

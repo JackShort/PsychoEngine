@@ -90,7 +90,7 @@ impl Catalog {
             return None;
         }
         // Deserialize directly to f32 on both targets, including negative zero.
-        let tile: Tile = serde_json::from_slice(&raw).ok()?;
+        let tile = Tile::from_json_bytes(&raw).ok()?;
         tile.valid_cache(cfg, size).then_some(tile)
     }
 }
@@ -125,7 +125,7 @@ pub fn bake(p: &Project) -> Result<Option<Vec<u8>>> {
             let Some(tile) = w.tile(c)? else {
                 return Ok(None);
             };
-            let raw = serde_json::to_vec(&*tile).map_err(|e| e.to_string())?;
+            let raw = tile.to_json_bytes()?;
             if raw.len() > limit || raw.len() > u32::MAX as usize {
                 return Ok(None);
             }

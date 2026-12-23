@@ -651,10 +651,11 @@ impl NavPluginState {
                 let q = safe_quat(entity.components.transform.rotation).to_array();
                 physics.insert(&entity.id, body, at, q)?;
             }
+            world::navigation::walk::register_walk_nav_host(&crate::walk::HOST);
             let water = static_water_field(project, Some(&physics));
             let mesh =
                 Mesh::bake_with_water(cfg, &terrain, water_y, &physics, Some(water.as_ref()))?;
-            mesh_revision = Some(mesh.revision.clone());
+            mesh_revision = Some(mesh.revision().to_string());
             grid = Some(WalkabilityGrid::from_mesh(
                 &mesh,
                 &terrain,
@@ -1368,6 +1369,7 @@ mod tests {
 
     #[test]
     fn sim_init_nav_provider_and_baked_wall_walkability() {
+        crate::register_sim();
         let mut p = blank_project();
         p.game.play.as_mut().unwrap().navigation = Some(WalkConfig {
             bounds: [-6.0, -6.0, 6.0, 6.0],
@@ -1452,6 +1454,7 @@ mod tests {
 
     #[test]
     fn snapshot_restore_roundtrip_is_bit_exact() {
+        crate::register_sim();
         let mut p = blank_project();
         p.game.play.as_mut().unwrap().navigation = Some(WalkConfig {
             bounds: [-4.0, -4.0, 4.0, 4.0],

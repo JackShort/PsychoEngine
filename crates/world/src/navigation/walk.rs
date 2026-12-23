@@ -1,59 +1,26 @@
-//! Agent-specific walkable surfaces for scripted three-dimensional worlds.
-//! The immutable bake joins stacked floor spans into coplanar polygons.
-//! Navigation refines individual portals at runtime against moving bodies.
-//! A route is always a proposal. Locomotion uses the physical controller.
-use crate::physics::{CharacterMove, GROUND_ID, Hit, PhysicsQuery, QueryFilter, QueryIndex};
-use crate::{BodyKind, Landform, Physics, Project, Result, Shape, Terrain, Water, valid_id};
-use glam::{Vec2, Vec3, vec2, vec3};
+//! Lean 3D walk-navigation schema DTOs and runtime host seam (`WalkNavHost`).
+//!
+//! All floor baking, stacked-span polygon merging, incremental A*, local
+//! velocity-obstacle avoidance, jump/drop/climb/volume traversal, runtime
+//! rebaking, and tiled streaming assembly live in the Tier-1 `pe-navigation`
+//! plugin crate (`plugins/navigation`), which registers its runtime via
+//! [`register_walk_nav_host`] inside `pe_navigation::register_sim()`.
+use crate::levels::cells;
+use crate::physics::CharacterMove;
+use crate::typed_json::TypedJson;
+use crate::{BodyAction, Physics, Project, Result, Terrain, valid_id};
+use glam::{Vec2, Vec3, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::any::Any;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
-mod avoid;
-mod bake;
-mod cross;
-mod drive;
-mod graph;
-mod hop;
-mod live;
-mod overlay;
-pub use overlay::{Mark, Preview};
-#[cfg(any(test, feature = "compiler"))]
-mod proof;
-mod rebake;
-#[cfg(any(test, feature = "compiler"))]
-mod regions;
-mod search;
-pub mod tiles;
-mod volume;
-#[cfg(any(test, feature = "compiler"))]
-pub use proof::{Action, Proof};
-#[cfg(test)]
-mod tests;
-pub use avoid::Avoidance;
-pub use cross::Frame;
-pub use hop::Traversal;
-pub use volume::{Medium, Volume};
-pub use bake::Mesh;
-pub use drive::{Agents, Goal};
-pub(crate) use search::NavProbe;
-pub use search::{Check, Request, Ticket};
+const MISSING_HOST: &str = "navigation requires the pe-navigation plugin to be registered";
 
-type Point = [f32; 3];
-type Cell = u32;
+pub type Point = [f32; 3];
+pub type Cell = u32;
 pub const MAX_EXPANSIONS: usize = usize::MAX / 2;
-const MAX_CELLS: usize = usize::MAX / 2;
-const MAX_PROFILES: usize = usize::MAX;
-const MAX_LINKS: usize = usize::MAX;
-const MAX_ROUTE: usize = usize::MAX / 2;
-const MAX_SEARCH: usize = usize::MAX / 2;
-/// Why a search with a limit ended without an answer.
-const EXHAUSTED: &str = "expansionLimit";
-const MAX_FOLLOWERS: usize = usize::MAX;
-const UNIT: [f32; 4] = [0., 0., 0., 1.];
 
 fn horizontal(p: Point) -> Vec2 {
     vec2(p[0], p[2])
@@ -88,11 +55,171 @@ fn standard(n: &usize) -> bool {
 fn profiles() -> BTreeMap<String, Profile> {
     BTreeMap::from([("walk".into(), Profile::default())])
 }
+fn profile_default() -> String {
+    "walk".into()
+}
+fn speed() -> f32 {
+    3.
+}
+fn acceptance() -> f32 {
+    0.04
+}
+fn priority() -> f32 {
+    1.
+}
+fn standard_f32(v: &f32) -> bool {
+    *v == 1.
+}
+fn proof_ticks() -> u32 {
+    360
+}
+fn proof_stride() -> u32 {
+    20
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Avoidance {
+    pub enabled: bool,
+    pub horizon: f32,
+    pub range: f32,
+    pub neighbors: usize,
+}
+impl Default for Avoidance {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            horizon: 1.,
+            range: 3.,
+            neighbors: 8,
+        }
+    }
+}
+impl Avoidance {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !(0.1..=5.).contains(&self.horizon)
+            || !(0.25..=20.).contains(&self.range)
+            || !(1..=16).contains(&self.neighbors)
+        {
+            return Err(
+                "avoidance expects horizon 0.1–5 s, range 0.25–20 m and 1–16 neighbors".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Traversal {
+    pub jump_distance: f32,
+    pub jump_height: f32,
+    pub drop_height: f32,
+    pub climb_height: f32,
+    pub air_speed: f32,
+    pub climb_speed: f32,
+    pub gravity: f32,
+    pub jump_cost: f32,
+    pub drop_cost: f32,
+    pub climb_cost: f32,
+}
+impl Default for Traversal {
+    fn default() -> Self {
+        Self {
+            jump_distance: 0.,
+            jump_height: 0.,
+            drop_height: 0.,
+            climb_height: 0.,
+            air_speed: 4.,
+            climb_speed: 1.5,
+            gravity: 9.81,
+            jump_cost: 1.,
+            drop_cost: 0.5,
+            climb_cost: 2.,
+        }
+    }
+}
+impl Traversal {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0..=12.).contains(&self.jump_distance)
+            || !(0.0..=4.).contains(&self.jump_height)
+            || !(0.0..=8.).contains(&self.drop_height)
+            || !(0.0..=8.).contains(&self.climb_height)
+            || !(0.5..=18.).contains(&self.air_speed)
+            || !(0.1..=6.).contains(&self.climb_speed)
+            || !(1.0..=60.).contains(&self.gravity)
+            || [self.jump_cost, self.drop_cost, self.climb_cost]
+                .iter()
+                .any(|c| !(0.0..=1000.).contains(c))
+        {
+            return Err("traversal expects jumpDistance 0–12 m, jumpHeight 0–4 m, dropHeight and climbHeight 0–8 m, airSpeed 0.5–18 m/s, climbSpeed 0.1–6 m/s, gravity 1–60 m/s² and costs 0–1000 m".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Medium {
+    #[default]
+    Walk,
+    Fly,
+    Swim,
+}
+impl Medium {
+    pub fn is_walk(&self) -> bool {
+        *self == Self::Walk
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct Volume {
+    pub cell: f32,
+    pub floor: f32,
+    pub ceiling: f32,
+    pub clearance: f32,
+}
+impl Default for Volume {
+    fn default() -> Self {
+        Self {
+            cell: 1.,
+            floor: 0.,
+            ceiling: 8.,
+            clearance: 0.1,
+        }
+    }
+}
+impl Volume {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn levels(&self) -> usize {
+        ((self.ceiling - self.floor) / self.cell).ceil().max(1.) as usize
+    }
+    pub fn validate(&self) -> Result<()> {
+        if !(0.25..=8.).contains(&self.cell)
+            || !(-10000.0..=10000.).contains(&self.floor)
+            || !(-10000.0..=10000.).contains(&self.ceiling)
+            || self.ceiling - self.floor < self.cell * 0.5
+            || self.levels() > 64
+            || !(0.0..=10.).contains(&self.clearance)
+        {
+            return Err("volume expects cell 0.25–8 m, floor below ceiling, at most 64 levels and clearance 0–10 m".into());
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
-    /// [minX,minZ,maxX,maxZ], metres. The grid fills these exact bounds.
     pub bounds: [f32; 4],
     #[serde(default = "cell")]
     pub cell: f32,
@@ -100,16 +227,12 @@ pub struct Config {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub links: Vec<Link>,
-    /// Additional static bodies that may move or toggle during play.
     #[serde(default)]
     pub blockers: Vec<String>,
     #[serde(default = "budget")]
     pub expansions_per_tick: usize,
-    /// Steering between followers and around other round moving bodies.
     #[serde(default, skip_serializing_if = "Avoidance::is_default")]
     pub avoidance: Avoidance,
-    /// Grid columns rebuilt per tick after a baked body moves or is
-    /// disabled. Zero refuses such a change, as a full bake would.
     #[serde(default = "columns", skip_serializing_if = "standard")]
     pub rebake_per_tick: usize,
 }
@@ -122,17 +245,13 @@ pub struct Profile {
     pub step_height: f32,
     pub max_slope_degrees: f32,
     pub padding: f32,
-    /// Minimum width of supported footing around a point on a static body.
-    /// Defaults to half the body radius. Zero allows balancing on a rail.
     pub support_radius: Option<f32>,
     pub wade_depth: Option<f32>,
     pub terrain: bool,
     pub layer: u32,
     pub mask: u32,
-    /// Jumps, drops and climbs this agent can make, and which are generated.
     #[serde(skip_serializing_if = "Traversal::is_default")]
     pub traversal: Traversal,
-    /// Walk on floors, or move through a volume of air or water.
     #[serde(skip_serializing_if = "Medium::is_walk")]
     pub medium: Medium,
     #[serde(skip_serializing_if = "Volume::is_default")]
@@ -177,20 +296,6 @@ impl Profile {
         }
         self.traversal.validate()
     }
-    fn filter(&self, ignore: Option<&str>) -> QueryFilter {
-        QueryFilter {
-            terrain: false,
-            sensors: false,
-            ignore: ignore.map(str::to_string),
-            limit: 1,
-            layer: self.layer,
-            mask: self.mask,
-            hit_regions: false,
-        }
-    }
-    fn floor_normal(&self) -> f32 {
-        Vec2::from_angle(self.max_slope_degrees.to_radians()).x
-    }
     pub fn controller(&self, displacement: Point) -> CharacterMove {
         CharacterMove {
             displacement,
@@ -201,62 +306,6 @@ impl Profile {
             ..Default::default()
         }
     }
-    /// Reserve the torso and crown above the step band. A short riser is
-    /// tested against the step limit at every portal, not treated as a wall.
-    fn shape(&self) -> (Shape, f32) {
-        let radius = self.radius + self.padding;
-        // A body in a volume has no feet to lift over a step.
-        let step = if self.medium.is_walk() {
-            self.step_height.min((self.height - 2. * radius).max(0.))
-        } else {
-            0.
-        };
-        let half_height = ((self.height + self.padding - step) * 0.5 - radius).max(0.);
-        (
-            Shape::Capsule {
-                radius,
-                half_height,
-            },
-            step + radius + half_height + 0.003,
-        )
-    }
-    fn check_actor(&self, physics: &Physics, id: &str) -> Result<Point> {
-        let b = physics
-            .body(id)
-            .ok_or_else(|| format!("unknown navigation actor {id}"))?;
-        let p = physics.pose(id).unwrap();
-        if b.kind != BodyKind::Kinematic || b.sensor || !p.enabled {
-            return Err(format!(
-                "{id}: navigation requires an enabled solid kinematic body"
-            ));
-        }
-        let (radius, height) = match &b.shape {
-            Shape::Capsule {
-                radius,
-                half_height,
-            } => (*radius, 2. * (radius + half_height)),
-            Shape::Sphere { radius } => (*radius, 2. * radius),
-            _ => {
-                return Err(format!(
-                    "{id}: use an upright capsule or sphere for navigation"
-                ));
-            }
-        };
-        if (radius - self.radius).abs() > 0.0001
-            || (height - self.height).abs() > 0.0001
-            || b.layer != self.layer
-            || b.mask != self.mask
-            || b.terrain != self.terrain
-            || (height > 2. * radius && (p.rotation[0].abs() + p.rotation[2].abs() > 0.0001))
-        {
-            return Err(format!(
-                "{id}: navigation profile must match Body height, radius, layer, mask, terrain and upright orientation"
-            ));
-        }
-        let mut at = p.translation;
-        at[1] -= height * 0.5;
-        Ok(at)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -266,26 +315,26 @@ pub enum Kind {
     Passage,
     Door,
     Platform,
-    /// A ballistic arc between two landings.
     Jump,
-    /// Off an edge and down under gravity. One way.
     Drop,
-    /// Up or down a face between two landings.
     Climb,
-    /// A climb along an authored ladder.
     Ladder,
+}
+impl Kind {
+    pub fn hop(self) -> bool {
+        matches!(self, Self::Jump | Self::Drop | Self::Climb | Self::Ladder)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Ride {
-    /// Deck positions in world space at the two landings. A platform without
-    /// a ride is a moving bridge which must span both landings simultaneously.
     pub board: Point,
     pub exit: Point,
     #[serde(default = "tolerance")]
     pub tolerance: f32,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Link {
@@ -319,36 +368,34 @@ impl Config {
             return Err("navigation needs finite [minX,minZ,maxX,maxZ] bounds, cell 0.05–64 m, at least 1 profile, and expansionsPerTick >= 1".into());
         }
         self.avoidance.validate()?;
-        // A volume sizes its own lattice, so check it before counting cells.
         for (name, profile) in &self.profiles {
             if !valid_id(name) {
                 return Err(format!("invalid navigation profile {name}"));
             }
             profile.validate().map_err(|e| format!("{name}: {e}"))?;
         }
-        let grid = bake::Grid::new(self);
-        let _ = (MAX_PROFILES, MAX_LINKS);
+        let in_bounds = |p: Point| p[0] >= x && p[0] <= r && p[2] >= z && p[2] <= b;
         let mut ids = BTreeSet::new();
         for l in &self.links {
             if !valid_id(&l.id)
                 || !ids.insert(&l.id)
                 || !finite(l.from)
                 || !finite(l.to)
-                || grid.column(l.from).is_none()
-                || grid.column(l.to).is_none()
+                || !in_bounds(l.from)
+                || !in_bounds(l.to)
                 || (Vec3::from(l.from) - Vec3::from(l.to)).length() < 0.05
                 || !(0.05..=30.).contains(&l.width)
                 || !(0.0..=1000.).contains(&l.extra_cost)
                 || matches!(l.kind, Kind::Door | Kind::Platform) != l.body.is_some()
                 || l.kind == Kind::Drop && l.bidirectional
                 || l.body.as_ref().is_some_and(|id| !valid_id(id))
-                || l.ride.as_ref().is_some_and(|r| {
+                || l.ride.as_ref().is_some_and(|rd| {
                     l.kind != Kind::Platform
-                        || !finite(r.board)
-                        || !finite(r.exit)
-                        || !(0.01..=1.).contains(&r.tolerance)
-                        || dist(r.board, l.from) > 5.
-                        || dist(r.exit, l.to) > 5.
+                        || !finite(rd.board)
+                        || !finite(rd.exit)
+                        || !(0.01..=1.).contains(&rd.tolerance)
+                        || dist(rd.board, l.from) > 5.
+                        || dist(rd.exit, l.to) > 5.
                 })
                 || l.ride.is_none()
                     && (!(0.05..=32.).contains(&dist(l.from, l.to))
@@ -369,6 +416,756 @@ impl Config {
             return Err("blockers need unique body IDs".into());
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Clear,
+    Blocked,
+    Edge,
+    Portal,
+    Link,
+    Closed,
+    Path,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Preview {
+    pub profile: String,
+    pub actor: Option<String>,
+    pub from: Option<Point>,
+    pub to: Option<Point>,
+    pub budget: Option<usize>,
+    pub ceiling: Option<f32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    #[serde(default = "profile_default")]
+    pub profile: String,
+    #[serde(default)]
+    pub from: Option<Point>,
+    #[serde(default)]
+    pub actor: Option<String>,
+    pub to: Point,
+    #[serde(default)]
+    pub budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Point>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Ticket {
+    pub mesh_revision: String,
+    pub navigation_revision: String,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    pub cells: Vec<Cell>,
+    pub links: BTreeMap<usize, u16>,
+    pub to: Point,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Check {
+    pub ticket: Ticket,
+    #[serde(default)]
+    pub from_index: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Goal {
+    #[serde(default = "profile_default")]
+    pub profile: String,
+    pub to: Point,
+    #[serde(default = "speed")]
+    pub speed: f32,
+    #[serde(default = "acceptance")]
+    pub acceptance: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[i32; 3]>,
+    #[serde(default = "enabled", skip_serializing_if = "Clone::clone")]
+    pub avoid: bool,
+    #[serde(default = "priority", skip_serializing_if = "standard_f32")]
+    pub priority: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<Point>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Action {
+    pub tick: u32,
+    pub id: String,
+    pub action: BodyAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Proof {
+    pub actor: String,
+    pub goal: Goal,
+    #[serde(default = "proof_ticks")]
+    pub ticks: u32,
+    #[serde(default = "proof_stride")]
+    pub stride: u32,
+    #[serde(default)]
+    pub changes: Vec<Action>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Frame<'a> {
+    pub level: Option<&'a str>,
+    pub grid: Option<&'a cells::Grid>,
+}
+
+const SIDE_NAMES: [&str; 4] = ["-x", "-z", "+x", "+z"];
+const SIDE_STEPS: [(usize, i32); 4] = [(0, -1), (2, -1), (0, 1), (2, 1)];
+
+fn beside(grid: &cells::Grid, origin: cells::Cell, axis: usize, step: i32) -> Option<&str> {
+    let mut next = origin;
+    next[axis] = origin[axis].checked_add(step)?;
+    grid.origins
+        .iter()
+        .find(|(_, cell)| **cell == next)
+        .map(|(id, _)| id.as_str())
+}
+
+impl<'a> Frame<'a> {
+    pub fn of(stage: &'a crate::Stage) -> Self {
+        let level = stage.level.as_ref();
+        Self {
+            level: level.map(|c| c.id.as_str()),
+            grid: level.and_then(|c| c.cells.as_ref()).map(|plan| &plan.grid),
+        }
+    }
+    pub fn exits(&self) -> Option<Value> {
+        let (grid, origin) = (self.grid?, *self.grid?.origins.get(self.level?)?);
+        let mut out = serde_json::Map::new();
+        for (slot, (axis, step)) in SIDE_STEPS.into_iter().enumerate() {
+            out.insert(
+                SIDE_NAMES[slot].into(),
+                json!(beside(grid, origin, axis, step)),
+            );
+        }
+        Some(json!({"level":self.level,"size":grid.size,"sides":out}))
+    }
+}
+
+pub trait WalkNavProbeHandle<'a> {
+    fn path_cost(&self, to: Point, budget: usize) -> Result<(Option<f32>, usize, bool)>;
+}
+
+pub trait WalkMeshHandle: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn Any;
+    fn config(&self) -> &Config;
+    fn revision(&self) -> &str;
+    fn snap(&self, profile: &str, point: Point, max_radius: f32) -> Result<Option<Point>>;
+    fn new_probe<'a>(
+        &'a self,
+        terrain: &'a Terrain,
+        physics: &'a Physics,
+        profile: &str,
+        actor: Option<&str>,
+        from: Option<Point>,
+    ) -> Result<Box<dyn WalkNavProbeHandle<'a> + 'a>>;
+    fn route(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        request: &Request,
+        limit: usize,
+    ) -> Result<Value>;
+    fn route_in(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        request: &Request,
+        limit: usize,
+        frame: &Frame<'_>,
+    ) -> Result<Value>;
+    fn check(&self, terrain: &Terrain, physics: &Physics, check: &Check) -> Result<Value>;
+    fn prove(
+        &self,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        clock: u32,
+        proof: &Proof,
+    ) -> Result<Value>;
+    fn overlay(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        q: &Preview,
+        line: &mut dyn FnMut(Mark, Point, Point),
+    ) -> Result<Value>;
+    fn regions(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        from: Option<Point>,
+        window: (usize, usize),
+    ) -> Result<Value>;
+    fn page(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        table: &str,
+        window: (usize, usize),
+    ) -> Result<Value>;
+    fn inspect(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        source: bool,
+    ) -> Result<Value>;
+}
+
+pub trait WalkAgentsHandle: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn Any;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn clone_box(&self) -> Box<dyn WalkAgentsHandle>;
+    fn eq_handle(&self, other: &dyn WalkAgentsHandle) -> bool;
+    fn to_typed_json(&self) -> Result<TypedJson>;
+    fn report(&self, id: &str) -> Option<Value>;
+    fn inspect(&self, id: &str) -> Option<Value>;
+    fn details(
+        &self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        id: &str,
+    ) -> Result<Option<Value>>;
+    fn summary(&self) -> Value;
+    fn mesh<'a>(&'a self, base: &'a Mesh) -> &'a Mesh;
+    fn shift(&mut self, delta: Point);
+    fn forget(&mut self, id: &str);
+    fn query_with_water(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        query: &Value,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Value>;
+    fn travel_with_water(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        goals: &BTreeMap<String, Goal>,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<BTreeMap<String, CharacterMove>>;
+}
+
+pub trait WalkTileHandle: Send + Sync + std::fmt::Debug {
+    fn as_any(&self) -> &dyn Any;
+    fn side(&self) -> u32;
+    fn digest(&self) -> &str;
+    fn spans(&self) -> usize;
+    fn bytes(&self) -> usize;
+    fn seams(&self) -> usize;
+    fn valid_cache(&self, config: &Config, size: u32) -> bool;
+    fn to_json_bytes(&self) -> Result<Vec<u8>>;
+}
+
+pub trait WalkNavHost: Send + Sync {
+    fn bake_with_water(
+        &self,
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Box<dyn WalkMeshHandle>>;
+    fn from_project_with_plugins(
+        &self,
+        p: &Project,
+        plugins: &crate::plugin::PluginRegistry,
+    ) -> Result<Option<Arc<Mesh>>>;
+    fn new_agents(&self) -> Box<dyn WalkAgentsHandle>;
+    fn deserialize_agents(&self, value: Value) -> Result<Box<dyn WalkAgentsHandle>>;
+    fn bake_tile(
+        &self,
+        config: &Config,
+        size: u32,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        y_range: [f32; 2],
+    ) -> Result<Box<dyn WalkTileHandle>>;
+    fn deserialize_tile(&self, bytes: &[u8]) -> Result<Box<dyn WalkTileHandle>>;
+    fn assemble_tiles(
+        &self,
+        config: &Config,
+        size: u32,
+        origin: [i32; 3],
+        initial: [i32; 3],
+        water_y: f32,
+        terrain: Option<&Terrain>,
+        tiles: &[([i32; 3], Arc<tiles::Tile>)],
+        exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
+    ) -> Result<Box<dyn WalkMeshHandle>>;
+    fn update_tiles(
+        &self,
+        prev: &Mesh,
+        config: &Config,
+        size: u32,
+        origin: [i32; 3],
+        initial: [i32; 3],
+        water_y: f32,
+        terrain: Option<&Terrain>,
+        tiles: &[([i32; 3], Arc<tiles::Tile>)],
+        exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
+    ) -> Result<Box<dyn WalkMeshHandle>>;
+}
+
+static WALK_NAV_HOST: OnceLock<&'static dyn WalkNavHost> = OnceLock::new();
+
+pub fn register_walk_nav_host(host: &'static dyn WalkNavHost) {
+    let _ = WALK_NAV_HOST.set(host);
+}
+
+pub fn walk_nav_host() -> Option<&'static dyn WalkNavHost> {
+    WALK_NAV_HOST.get().copied()
+}
+
+pub struct NavProbe<'a>(Box<dyn WalkNavProbeHandle<'a> + 'a>);
+
+impl<'a> NavProbe<'a> {
+    pub fn new(
+        mesh: &'a Mesh,
+        terrain: &'a Terrain,
+        physics: &'a Physics,
+        profile: &str,
+        actor: Option<&str>,
+        from: Option<Point>,
+    ) -> Result<Self> {
+        mesh.0
+            .new_probe(terrain, physics, profile, actor, from)
+            .map(Self)
+    }
+    pub fn path_cost(&self, to: Point, budget: usize) -> Result<(Option<f32>, usize, bool)> {
+        self.0.path_cost(to, budget)
+    }
+}
+
+#[derive(Debug)]
+pub struct Mesh(Box<dyn WalkMeshHandle>);
+
+impl Mesh {
+    pub fn from_handle(handle: Box<dyn WalkMeshHandle>) -> Self {
+        Self(handle)
+    }
+    pub fn handle(&self) -> &dyn WalkMeshHandle {
+        self.0.as_ref()
+    }
+    pub fn config(&self) -> &Config {
+        self.0.config()
+    }
+    pub fn revision(&self) -> &str {
+        self.0.revision()
+    }
+    pub fn from_project(p: &Project) -> Result<Option<Arc<Self>>> {
+        Self::from_project_with_plugins(p, &crate::plugin::global_sim_registry())
+    }
+    pub fn from_project_with_plugins(
+        p: &Project,
+        plugins: &crate::plugin::PluginRegistry,
+    ) -> Result<Option<Arc<Self>>> {
+        if p.game
+            .play
+            .as_ref()
+            .and_then(|v| v.navigation.as_ref())
+            .is_none()
+        {
+            return Ok(None);
+        }
+        walk_nav_host()
+            .ok_or_else(|| MISSING_HOST.to_string())?
+            .from_project_with_plugins(p, plugins)
+    }
+    pub fn bake(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+    ) -> Result<Self> {
+        Self::bake_with_water(config, terrain, water_y, physics, None)
+    }
+    pub fn bake_with_water(
+        config: &Config,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Self> {
+        walk_nav_host()
+            .ok_or_else(|| MISSING_HOST.to_string())?
+            .bake_with_water(config, terrain, water_y, physics, water)
+            .map(Self)
+    }
+    pub fn snap(&self, profile: &str, point: Point, max_radius: f32) -> Result<Option<Point>> {
+        self.0.snap(profile, point, max_radius)
+    }
+    pub fn route(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        request: &Request,
+        limit: usize,
+    ) -> Result<Value> {
+        self.0.route(terrain, physics, request, limit)
+    }
+    pub fn route_in(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        request: &Request,
+        limit: usize,
+        frame: &Frame<'_>,
+    ) -> Result<Value> {
+        self.0.route_in(terrain, physics, request, limit, frame)
+    }
+    pub fn check(&self, terrain: &Terrain, physics: &Physics, check: &Check) -> Result<Value> {
+        self.0.check(terrain, physics, check)
+    }
+    pub fn prove(
+        &self,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        clock: u32,
+        proof: &Proof,
+    ) -> Result<Value> {
+        self.0.prove(terrain, water_y, physics, clock, proof)
+    }
+    pub fn overlay(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        q: &Preview,
+        mut line: impl FnMut(Mark, Point, Point),
+    ) -> Result<Value> {
+        self.0.overlay(terrain, physics, q, &mut line)
+    }
+    pub fn regions(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        from: Option<Point>,
+        window: (usize, usize),
+    ) -> Result<Value> {
+        self.0.regions(terrain, physics, profile, actor, from, window)
+    }
+    pub fn page(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        table: &str,
+        window: (usize, usize),
+    ) -> Result<Value> {
+        self.0.page(terrain, physics, profile, actor, table, window)
+    }
+    pub fn inspect(
+        &self,
+        terrain: &Terrain,
+        physics: &Physics,
+        profile: &str,
+        actor: Option<&str>,
+        source: bool,
+    ) -> Result<Value> {
+        self.0.inspect(terrain, physics, profile, actor, source)
+    }
+}
+
+#[derive(Debug)]
+pub struct Agents(Option<Box<dyn WalkAgentsHandle>>);
+
+impl Default for Agents {
+    fn default() -> Self {
+        Self(walk_nav_host().map(WalkNavHost::new_agents))
+    }
+}
+
+impl Clone for Agents {
+    fn clone(&self) -> Self {
+        Self(self.0.as_ref().map(|h| h.clone_box()))
+    }
+}
+
+impl PartialEq for Agents {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_handle(b.as_ref()),
+            _ => false,
+        }
+    }
+}
+
+impl Serialize for Agents {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match &self.0 {
+            Some(handle) => {
+                let typed = handle
+                    .to_typed_json()
+                    .map_err(serde::ser::Error::custom)?;
+                typed.serialize(serializer)
+            }
+            None => TypedJson::Object(Vec::new()).serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Agents {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let host = walk_nav_host().ok_or_else(|| serde::de::Error::custom(MISSING_HOST))?;
+        host.deserialize_agents(value)
+            .map(|h| Self(Some(h)))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl Agents {
+    pub fn from_handle(handle: Box<dyn WalkAgentsHandle>) -> Self {
+        Self(Some(handle))
+    }
+    pub fn handle(&self) -> Option<&(dyn WalkAgentsHandle + 'static)> {
+        self.0.as_deref()
+    }
+    pub fn handle_mut(&mut self) -> Option<&mut (dyn WalkAgentsHandle + 'static)> {
+        self.0.as_deref_mut()
+    }
+    fn inner(&self) -> Result<&(dyn WalkAgentsHandle + 'static)> {
+        self.0.as_deref().ok_or_else(|| MISSING_HOST.to_string())
+    }
+    fn inner_mut(&mut self) -> Result<&mut (dyn WalkAgentsHandle + 'static)> {
+        self.0.as_deref_mut().ok_or_else(|| MISSING_HOST.to_string())
+    }
+    pub fn shift(&mut self, delta: Point) {
+        if let Some(h) = self.0.as_deref_mut() {
+            h.shift(delta);
+        }
+    }
+    pub fn forget(&mut self, id: &str) {
+        if let Some(h) = self.0.as_deref_mut() {
+            h.forget(id);
+        }
+    }
+    pub fn report(&self, id: &str) -> Option<Value> {
+        self.0.as_deref()?.report(id)
+    }
+    pub fn inspect(&self, id: &str) -> Option<Value> {
+        self.0.as_deref()?.inspect(id)
+    }
+    pub fn details(
+        &self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        id: &str,
+    ) -> Result<Option<Value>> {
+        self.inner()?.details(mesh, terrain, physics, id)
+    }
+    pub fn summary(&self) -> Value {
+        self.0
+            .as_deref()
+            .map(WalkAgentsHandle::summary)
+            .unwrap_or_else(|| json!({}))
+    }
+    pub fn mesh<'a>(&'a self, base: &'a Mesh) -> &'a Mesh {
+        self.0.as_deref().map_or(base, |h| h.mesh(base))
+    }
+    pub fn query(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        query: &Value,
+    ) -> Result<Value> {
+        self.query_with_water(mesh, terrain, physics, tick, query, &Frame::default(), None)
+    }
+    pub fn query_with_water(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        query: &Value,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<Value> {
+        self.inner_mut()?
+            .query_with_water(mesh, terrain, physics, tick, query, frame, water)
+    }
+    pub fn travel(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        goals: &BTreeMap<String, Goal>,
+    ) -> Result<BTreeMap<String, CharacterMove>> {
+        self.travel_with_water(mesh, terrain, physics, tick, goals, &Frame::default(), None)
+    }
+    pub fn travel_with_water(
+        &mut self,
+        mesh: &Mesh,
+        terrain: &Terrain,
+        physics: &Physics,
+        tick: u32,
+        goals: &BTreeMap<String, Goal>,
+        frame: &Frame<'_>,
+        water: Option<&dyn crate::plugin::services::WaterField>,
+    ) -> Result<BTreeMap<String, CharacterMove>> {
+        self.inner_mut()?
+            .travel_with_water(mesh, terrain, physics, tick, goals, frame, water)
+    }
+}
+
+pub mod tiles {
+    use super::*;
+
+    #[derive(Debug)]
+    pub struct Tile(Box<dyn WalkTileHandle>);
+
+    impl Tile {
+        pub fn from_handle(handle: Box<dyn WalkTileHandle>) -> Self {
+            Self(handle)
+        }
+        pub fn handle(&self) -> &dyn WalkTileHandle {
+            self.0.as_ref()
+        }
+        pub fn side(&self) -> u32 {
+            self.0.side()
+        }
+        pub fn digest(&self) -> &str {
+            self.0.digest()
+        }
+        pub fn spans(&self) -> usize {
+            self.0.spans()
+        }
+        pub fn bytes(&self) -> usize {
+            self.0.bytes()
+        }
+        pub fn seams(&self) -> usize {
+            self.0.seams()
+        }
+        pub fn valid_cache(&self, config: &Config, size: u32) -> bool {
+            self.0.valid_cache(config, size)
+        }
+        pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+            self.0.to_json_bytes()
+        }
+        pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+            walk_nav_host()
+                .ok_or_else(|| MISSING_HOST.to_string())?
+                .deserialize_tile(bytes)
+                .map(Self)
+        }
+    }
+
+    pub fn side(config: &Config, size: u32) -> Result<(u32, u32)> {
+        let k = f64::from(size) / f64::from(config.cell);
+        if k.fract().abs() > 1e-6 || !(4. ..=256.).contains(&k) {
+            return Err(format!(
+                "streamed navigation needs a cell size that divides {size} m into 4–256 columns"
+            ));
+        }
+        let reach = config
+            .profiles
+            .values()
+            .map(|p| p.radius + p.padding)
+            .fold(0f32, f32::max);
+        Ok((k as u32, (reach / config.cell).ceil() as u32 + 2))
+    }
+
+    pub fn bake_in(
+        config: &Config,
+        size: u32,
+        terrain: &Terrain,
+        water_y: f32,
+        physics: &Physics,
+        y_range: [f32; 2],
+    ) -> Result<Tile> {
+        walk_nav_host()
+            .ok_or_else(|| MISSING_HOST.to_string())?
+            .bake_tile(config, size, terrain, water_y, physics, y_range)
+            .map(Tile)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_in(
+        config: &Config,
+        size: u32,
+        origin: [i32; 3],
+        initial: [i32; 3],
+        water_y: f32,
+        terrain: Option<&Terrain>,
+        tiles: &[([i32; 3], Arc<Tile>)],
+        exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
+    ) -> Result<Mesh> {
+        walk_nav_host()
+            .ok_or_else(|| MISSING_HOST.to_string())?
+            .assemble_tiles(
+                config, size, origin, initial, water_y, terrain, tiles, exists,
+            )
+            .map(Mesh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_in(
+        prev: &Mesh,
+        config: &Config,
+        size: u32,
+        origin: [i32; 3],
+        initial: [i32; 3],
+        water_y: f32,
+        terrain: Option<&Terrain>,
+        tiles: &[([i32; 3], Arc<Tile>)],
+        exists: Arc<dyn Fn([i32; 3]) -> bool + Send + Sync>,
+    ) -> Result<Mesh> {
+        walk_nav_host()
+            .ok_or_else(|| MISSING_HOST.to_string())?
+            .update_tiles(
+                prev, config, size, origin, initial, water_y, terrain, tiles, exists,
+            )
+            .map(Mesh)
     }
 }
 

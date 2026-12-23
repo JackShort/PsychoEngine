@@ -1,6 +1,7 @@
 //! `pe-npc` — Tier-1 compiled PsychoEngine NPC policy, scored-point spatial query,
 //! and navigation-coupled runtime probe plugin crate.
 
+pub mod runtime;
 pub mod sim;
 
 #[cfg(feature = "author")]
@@ -11,8 +12,10 @@ pub mod author;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NpcPlugin;
 
-/// Register `NpcPlugin` globally as a `world::plugin::SimPlugin`.
+/// Register `NpcPlugin` globally as a `world::plugin::SimPlugin` and wire the
+/// NPC runtime host into `world::npc`.
 pub fn register_sim() {
+    world::npc::register_npc_host(&runtime::HOST);
     world::plugin::register_global_sim_plugin(NpcPlugin);
 }
 

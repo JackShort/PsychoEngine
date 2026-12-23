@@ -151,17 +151,7 @@ impl Arcade {
         }
         if let Some(plan) = &stage.npc {
             let mut next = crate::npc::Storage::start(plan, self, &stage.terrain)?;
-            next.tick = tick.saturating_sub(1);
-            for id in &carry.entities {
-                if let (Some(agent), Some(before)) = (
-                    next.agents.get_mut(id),
-                    old.npc.as_ref().and_then(|s| s.agents.get(id)),
-                ) {
-                    // Perception and queued sounds belong to the old space. Typed
-                    // memories are pruned against fresh handles before dispatch.
-                    agent.view.facts.clone_from(&before.view.facts);
-                }
-            }
+            next.carry_from(old.npc.as_ref(), &carry.entities, tick);
             self.npc = Some(next)
         }
         self.center_cells(stage)?;

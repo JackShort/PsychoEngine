@@ -1,7 +1,7 @@
 //! 2D blueprint to 1:1 walkable 3D multi-storey interior generator packaged as
 //! a reusable nested Scene Graph prefab.
 use super::*;
-use world::geometry::InteriorBlueprint;
+use crate::geometry::InteriorBlueprint;
 
 pub(super) fn generate(p: &mut Project, a: &Value) -> Result<Value> {
     let name = id(a.text("id")?)?;

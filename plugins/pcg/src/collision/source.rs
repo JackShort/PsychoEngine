@@ -4,7 +4,7 @@ use super::*;
 use art::visual::{Catalog, Pose, Stream};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::BTreeMap;
-use world::geometry::{MAX_INDICES, MAX_VERTICES};
+use crate::geometry::{MAX_INDICES, MAX_VERTICES};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

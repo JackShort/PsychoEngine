@@ -127,7 +127,7 @@ impl QueryIndex<'_> {
             root.visit(&self.items, region, &mut |&(id, body)| f(id, body));
         }
     }
-    pub(crate) fn vertical_faces(
+    pub fn vertical_faces(
         &self,
         x: f32,
         z: f32,

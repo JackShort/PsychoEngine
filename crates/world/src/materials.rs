@@ -1852,45 +1852,6 @@ mod tests {
         .unwrap();
         assert!(bad_cover.check_assets(&p).is_err());
 
-        // Interior SurfaceStyle wires shading, opacity, and emission into styled_box().
-        #[cfg(feature = "compiler")]
-        {
-            let blueprint: crate::geometry::InteriorBlueprint = serde_json::from_value(json!({
-                "materials": {
-                    "floor": {
-                        "material": "opaque_mat",
-                        "opacity": 0.9,
-                        "emission": 1.25,
-                        "shading": { "family": "clearcoat", "weight": 0.6, "roughness": 0.15 }
-                    }
-                },
-                "floors": [{
-                    "rooms": [{ "id": "main", "bounds": [-4.0, -4.0, 4.0, 4.0] }]
-                }]
-            }))
-            .unwrap();
-            let built = blueprint.build("test_hall").unwrap();
-            let floor_node = built
-                .tree
-                .children
-                .get("f0_floor_main_0")
-                .expect("floor node");
-            let floor_vis = floor_node
-                .components
-                .as_ref()
-                .unwrap()
-                .visual
-                .as_ref()
-                .unwrap();
-            assert_eq!(floor_vis.material.as_deref(), Some("opaque_mat"));
-            assert_eq!(floor_vis.opacity, 0.9);
-            assert_eq!(floor_vis.emission, 1.25);
-            assert_eq!(
-                floor_vis.shading.unwrap().family,
-                crate::shading::Family::Clearcoat
-            );
-        }
-
         // MaterialOverride.params patch, interpolation, validation, and null clearing.
         let mut slots = BTreeMap::new();
         let edits: BTreeMap<String, Option<crate::visual::MaterialOverridePatch>> =

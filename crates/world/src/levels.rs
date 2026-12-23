@@ -396,12 +396,6 @@ pub(crate) fn scoped_with_plugins(
     Arc::make_mut(stage).level = Some(layout.context(p, config, id)?);
     Ok((active, nav))
 }
-#[cfg(test)]
-pub(crate) fn start(
-    p: &Arc<Project>, seed: u32, seat: u8, source: Option<Arc<stream::World>>,
-) -> Result<(State, Navigation)> {
-    start_with_plugins(p, seed, seat, source, Arc::new(crate::plugin::global_sim_registry()))
-}
 pub(crate) fn start_with_plugins(
     p: &Arc<Project>,
     seed: u32,

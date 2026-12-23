@@ -1,9 +1,7 @@
 use super::*;
 use std::collections::BTreeSet;
-use world::{
-    Body, BodyKind, Components, Entity, Transform, Visual,
-    geometry::{Bounds, Junction, Polygon, Repeat},
-};
+use crate::geometry::{Bounds, Junction, Polygon, Repeat};
+use world::{Body, BodyKind, Components, Entity, Transform, Visual};
 
 pub(super) const PREFIX: &str = "geometry.output.";
 

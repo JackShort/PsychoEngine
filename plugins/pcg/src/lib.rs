@@ -7,12 +7,14 @@ use anyhow::{Context, Result, bail, ensure};
 use engine::error::{Args, id};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use world::geometry::{AuthoredSpace, Curve, Mesh, Sampling, Sweep};
+use crate::geometry::{AuthoredSpace, Curve, Mesh, Sampling, Sweep};
 use world::{Project, Terrain};
 
 pub mod author;
 mod collision;
 mod examples;
+pub mod r#gen;
+pub use r#gen as geometry;
 mod instances;
 mod interior;
 mod layers;
@@ -113,7 +115,7 @@ fn evaluate(p: &Project, name: &str, item: &Value, args: &Value) -> Result<Value
     let t = p.game.terrain();
     match name {
         "geometry.random" => {
-            let request: world::geometry::RandomRequest = decode(item)?;
+            let request: crate::geometry::RandomRequest = decode(item)?;
             Ok(json!(checked(request.draw())?))
         }
         "geometry.curve" => {
@@ -127,7 +129,7 @@ fn evaluate(p: &Project, name: &str, item: &Value, args: &Value) -> Result<Value
             mesh_report(&Product::sweep(&input, t)?, args)
         }
         "geometry.polygon" => {
-            let input: world::geometry::Polygon = decode(item)?;
+            let input: crate::geometry::Polygon = decode(item)?;
             let result = checked(input.build(t))?;
             let mut report = json!({"area":result.area(),"regions":result.regions,"paths":result.paths,
                 "collapsed":result.collapsed,"holes":result.regions.iter().map(|r|r.holes.len()).sum::<usize>()});

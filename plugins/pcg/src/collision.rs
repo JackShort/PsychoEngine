@@ -2,7 +2,7 @@
 //! assets or mutate render meshes. Generated bodies occupy their own roots.
 use super::*;
 use std::path::Path;
-use world::geometry::{CollisionFit, FitSettings};
+use crate::geometry::{CollisionFit, FitKind, FitSettings};
 use world::{Body, BodyKind, Components, Entity, Shape, Transform, Visual};
 mod source;
 use source::Source;
@@ -23,7 +23,7 @@ fn extract_mesh_meta(
 ) -> Result<MeshMeta> {
     if !source.section_surfaces.is_empty() {
         ensure!(
-            source.settings.kind == world::geometry::FitKind::Mesh,
+            source.settings.kind == FitKind::Mesh,
             "sectionSurfaces requires settings.kind \"mesh\""
         );
         for (&sec, name) in &source.section_surfaces {
@@ -33,7 +33,7 @@ fn extract_mesh_meta(
             );
         }
     }
-    if fit.info.kind != world::geometry::FitKind::Mesh {
+    if fit.info.kind != FitKind::Mesh {
         return Ok(MeshMeta::default());
     }
     let Some(Shape::Mesh {
@@ -160,7 +160,7 @@ pub(super) fn preview(root: Option<&Path>, p: &Project, item: &Value, a: &Value)
             shape => json!(shape),
         };
         let mut row = json!({"translation":s.translation,"rotation":s.rotation,"volume":s.volume,"shape":shape});
-        if i == 0 && fit.info.kind == world::geometry::FitKind::Mesh {
+        if i == 0 && fit.info.kind == FitKind::Mesh {
             if summary {
                 if !meta.uvs.is_empty() {
                     row["uvCount"] = json!(meta.uvs.len());
@@ -222,7 +222,7 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
         template.kind == BodyKind::Static
             || matches!(
                 fit.info.kind,
-                world::geometry::FitKind::Convex | world::geometry::FitKind::Compound
+                FitKind::Convex | FitKind::Compound
             ),
         "Fitted roots are static unless settings.kind is convex or compound. A returned primitive can also be assigned to a moving Body"
     );
@@ -255,7 +255,7 @@ pub(super) fn generate(root: Option<&Path>, p: &mut Project, a: &Value) -> Resul
             shape: c.shape,
             ..template.clone()
         };
-        if i == 0 && fit.info.kind == world::geometry::FitKind::Mesh {
+        if i == 0 && fit.info.kind == FitKind::Mesh {
             if body.uvs.is_empty() {
                 body.uvs = meta.uvs.clone();
             }

@@ -2,7 +2,7 @@
 //! prefab instances with 3-way override preservation and tombstones.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
-use world::geometry::PcgGraph;
+use crate::geometry::PcgGraph;
 use world::{Entity, Instance, PrefabNodeOriginal, Transform, apply_component_override};
 
 fn pcg_node_entity_id(root_id: &str, path: &str) -> Result<String> {

@@ -99,7 +99,7 @@ impl View<'_> {
             "navigation.inspect" => {
                 let name = a
                     .opt("profile")
-                    .unwrap_or_else(|| mesh.config.profiles.keys().next().unwrap().as_str());
+                    .unwrap_or_else(|| mesh.config().profiles.keys().next().unwrap().as_str());
                 let actor = a.opt("actor");
                 let table = a.opt("table");
                 ensure!(
@@ -677,6 +677,7 @@ mod tests {
 
     #[test]
     fn patch_op_value_configure_clear_and_authored_inspect_route_prove() {
+        crate::register_sim();
         let mut project = engine::project::template("blank").expect("blank project");
         project.scene.entities.push(Entity {
             id: "walker".into(),

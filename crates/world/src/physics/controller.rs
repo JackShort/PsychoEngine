@@ -657,7 +657,7 @@ impl QueryIndex<'_> {
     /// to a step can't stand on one, so the walk starts in front of a step
     /// that lies ahead, and otherwise on its edge. It may also end in front of
     /// the step when the body doesn't get onto it.
-    pub(crate) fn walk(
+    pub fn walk(
         &self,
         terrain: &Terrain,
         body: &Body,

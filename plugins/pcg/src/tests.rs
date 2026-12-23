@@ -567,6 +567,7 @@ fn pcg_graph_scatters_nested_prefabs_with_filters_overrides_and_tombstones() -> 
 #[test]
 fn interior_multi_storey_walkability_proven_with_navigation_prove() -> Result<()> {
     ensure_registered();
+    pe_navigation::register_sim();
     let mut p = engine::project::template("blank")?;
     let blueprint = json!({
         "storeyHeight": 3.0,
@@ -991,4 +992,43 @@ fn landscape_operations_paint_cut_and_report_what_they_need() -> Result<()> {
     patch(&mut p, "terrain.landscape", &json!({"value":null}))?;
     assert!(p.game.terrain().landscape.is_none());
     Ok(())
+}
+
+#[test]
+fn interior_surface_style_wires_shading_opacity_and_emission() {
+    // Interior SurfaceStyle wires shading, opacity, and emission into styled_box().
+    let blueprint: crate::geometry::InteriorBlueprint = serde_json::from_value(json!({
+        "materials": {
+            "floor": {
+                "material": "opaque_mat",
+                "opacity": 0.9,
+                "emission": 1.25,
+                "shading": { "family": "clearcoat", "weight": 0.6, "roughness": 0.15 }
+            }
+        },
+        "floors": [{
+            "rooms": [{ "id": "main", "bounds": [-4.0, -4.0, 4.0, 4.0] }]
+        }]
+    }))
+    .unwrap();
+    let built = blueprint.build("test_hall").unwrap();
+    let floor_node = built
+        .tree
+        .children
+        .get("f0_floor_main_0")
+        .expect("floor node");
+    let floor_vis = floor_node
+        .components
+        .as_ref()
+        .unwrap()
+        .visual
+        .as_ref()
+        .unwrap();
+    assert_eq!(floor_vis.material.as_deref(), Some("opaque_mat"));
+    assert_eq!(floor_vis.opacity, 0.9);
+    assert_eq!(floor_vis.emission, 1.25);
+    assert_eq!(
+        floor_vis.shading.unwrap().family,
+        world::shading::Family::Clearcoat
+    );
 }

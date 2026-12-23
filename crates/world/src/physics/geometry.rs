@@ -1208,7 +1208,7 @@ fn ray_curved(a: Motion, b: Motion) -> Option<Cast> {
 /// nodes along the ray and stops past its nearest hit.
 #[cfg(feature = "compiler")]
 impl Physics {
-    pub(crate) fn ray_candidates(&self, start: V, end: V) -> (usize, usize) {
+    pub fn ray_candidates(&self, start: V, end: V) -> (usize, usize) {
         let bounds = Bounds::point(start).with(end).grow(CAST_EPS);
         let mut bodies = 0;
         let mut count = 0;

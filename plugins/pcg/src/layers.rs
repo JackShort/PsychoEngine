@@ -1,7 +1,7 @@
 //! A layer edit stages its compiled terrain and every affected generated
 //! entity in the caller's revision transaction.
 use super::*;
-use world::geometry::{Changes, Footprint, LayerAction, LayerEdit, LayerInput, TerrainStack};
+use crate::geometry::{Changes, Footprint, LayerAction, LayerEdit, LayerInput, TerrainStack};
 
 const KEY: &str = "geometry.terrain";
 

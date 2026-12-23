@@ -619,6 +619,7 @@ fn flow_field_reroutes_on_link_closure() {
 
 #[test]
 fn surface_imports_engine_walk_mesh_and_refuses_manual_link_edit() {
+    pe_navigation::register_sim();
     let mut p = flat_project(Some(json!({})));
     p.game.play.get_or_insert_default().navigation = Some(
         serde_json::from_value(json!({

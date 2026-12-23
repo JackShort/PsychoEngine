@@ -18,8 +18,6 @@ fn world(script: &str, behavior: &str, batch: bool) -> Project {
         .unwrap();
     motion.read.insert("Body".into());
     motion.write.insert("Body".into());
-    play.navigation =
-        Some(serde_json::from_value(json!({"bounds":[-3,-1,6,1],"cell":0.5})).unwrap());
     for (id, x, shape) in [
         (
             "a",
@@ -48,17 +46,16 @@ fn immediate_queries_use_one_committed_image_for_world_hooks_and_batches() {
     let source = r#"return {step(f){
        const q=RAY
        if(f.tick===1)f.change("b",{enabled:false})
-       const [ray,overlap,sweep,floor,move,route,water]=f.scene([
+       const [ray,overlap,sweep,floor,move,water]=f.scene([
          q,
          {type:"overlap",translation:[1,.9,.25],shape:{type:"sphere",radius:.05},filter:{sensors:true,mask:4}},
          {type:"sweep",translation:[0,.9,.25],shape:{type:"sphere",radius:.15},displacement:[4,0,0],filter:{ignore:"a"}},
          {type:"terrain",point:[1.25,.3]},
          {type:"previewMove",actor:f.ref("a"),value:{displacement:[3,0,0]}},
-         {type:"route",actor:f.ref("a"),to:[4.25,0,.25]},
          {type:"water",point:[0,0,0]}
        ])
        const shut=f.tick===1
-       if(move.blocked!==shut||route.reachable===shut||ray.length!==(shut?1:0)||sweep.length!==ray.length)throw new Error("bad barrier")
+       if(move.blocked!==shut||ray.length!==(shut?1:0)||sweep.length!==ray.length)throw new Error("bad barrier")
        if(overlap.length!==1||overlap[0].id!=="pad0"||!overlap[0].sensor)throw new Error("missing sensor")
        if(floor.height!==0||!floor.ground||floor.normal[1]!==1||water!==null)throw new Error("bad terrain")
        if(shut){
@@ -67,7 +64,7 @@ fn immediate_queries_use_one_committed_image_for_world_hooks_and_batches() {
          f.request("delayed",q)
        }
        if(f.tick===2&&f.results.delayed[0].id!=="b")throw new Error("deferred request drift")
-       f.state={block:move.blocked,route:route.reachable}
+       f.state={block:move.blocked}
        return {}
     }}"#;
     let behavior = r#"function act(c){
@@ -86,7 +83,7 @@ fn immediate_queries_use_one_committed_image_for_world_hooks_and_batches() {
         r.capture_profiles(|| 12.5);
         r.step().unwrap();
         let game = r.state.play.as_ref().unwrap();
-        assert_eq!(game.state, json!({"block":true,"route":false}));
+        assert_eq!(game.state, json!({"block":true}));
         assert!(!game.physics.pose("b").unwrap().enabled);
         assert_eq!(game.physics.pose("a").unwrap().translation[0], 0.);
         assert_eq!(
@@ -97,7 +94,7 @@ fn immediate_queries_use_one_committed_image_for_world_hooks_and_batches() {
         let rows = stats["rows"].as_array().unwrap();
         let w = &rows.iter().find(|v| v["module"] == "world").unwrap()["scene"];
         assert_eq!(w["calls"], 1);
-        assert_eq!(w["items"], 7);
+        assert_eq!(w["items"], 6);
         assert_eq!(w["previews"], 1);
         assert_eq!(w["builds"], 1);
         assert!(w["candidates"].as_u64().unwrap() * 4 < w["fullScan"].as_u64().unwrap());
@@ -107,7 +104,7 @@ fn immediate_queries_use_one_committed_image_for_world_hooks_and_batches() {
         );
         r.step().unwrap();
         let game = r.state.play.as_ref().unwrap();
-        assert_eq!(game.state, json!({"block":false,"route":true}));
+        assert_eq!(game.state, json!({"block":false}));
         assert_eq!(
             game.sdk.as_ref().unwrap().members["a"].bindings["move"].state["n"],
             0
@@ -196,32 +193,6 @@ fn speculative_controller_does_not_commit_and_handles_check_generation() {
 
 #[test]
 fn scene_permissions_do_not_widen_body_reads_or_actor_aggregates() {
-    let root = "return {step(f){return {actors:{a:{navigate:{to:[1,0,.25]}}}}}}";
-    let behavior = r#"return {onTick(c){
-      const q=c.query({has:["Body"],columns:["Body"],aggregate:{speed:["Body","velocity",0]}})
-      if(q.aggregate.speed.samples!==2||q.rows.some(x=>x.Body.navigation))throw new Error("aggregate changed")
-      if(c.read("a","Body").navigation)throw new Error("hidden route")
-    }}"#;
-    let mut p = world(root, behavior, false);
-    p.game
-        .play
-        .as_mut()
-        .unwrap()
-        .sdk
-        .as_mut()
-        .unwrap()
-        .behaviors
-        .get_mut("motion")
-        .unwrap()
-        .read
-        .remove("Transform");
-    let mut live = run(&p);
-    live.advance(3).unwrap();
-    assert_eq!(
-        live.state.play.unwrap().actor("a").unwrap()["navigation"]["status"],
-        "moving"
-    );
-
     let mut p = world(
         "return {step(f){return {}}}",
         r#"return {onTick(c){

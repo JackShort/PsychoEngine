@@ -516,7 +516,7 @@ pub fn package(w: &World, c: Cell) -> Result<Value> {
             (id.clone(), [t.translation[0], y, t.translation[2], q.x, q.y, q.z, q.w].map(round))
         })
         .collect::<Map<_, _>>();
-    let tile = w.tile(c)?.map(|t| json!({"digest":t.digest,"spans":t.spans(),"seams":t.seams()}));
+    let tile = w.tile(c)?.map(|t| json!({"digest":t.digest(),"spans":t.spans(),"seams":t.seams()}));
     Ok(json!({
         "cell": c,
         "name": content.name,

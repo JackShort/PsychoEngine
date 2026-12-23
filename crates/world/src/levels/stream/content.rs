@@ -147,16 +147,6 @@ impl World {
     }
 }
 
-/// The walk mesh of a live region, joined from the tiles of all live cells across all strata.
-#[cfg(test)]
-pub(super) fn assemble(
-    w: &Arc<World>,
-    live: &Live,
-    config: &walk::Config,
-) -> Result<Option<Arc<Mesh>>> {
-    assemble_with_terrain(w, live, config, None)
-}
-
 pub(super) fn assemble_with_terrain(
     w: &Arc<World>,
     live: &Live,

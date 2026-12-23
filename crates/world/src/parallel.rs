@@ -1658,106 +1658,6 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
         let phys_ticks = 150;
         let (phys_template, phys_terrain) = build_multi_island_physics(phys_islands);
 
-        // 2. Heavy NPC perception: 96 agents × 24 targets × 16 occluders + sun + 4 shadow lights + 8 sounds
-        let mut p = crate::fixtures::example();
-        p.kits.clear();
-        p.game.requirements.clear();
-        p.game.terrain = Some(crate::Terrain::default());
-        let mut entities = vec![json!({
-            "id": "camera",
-            "name": "Opening",
-            "components": {
-                "Transform": {"translation": [0, 10, 20]},
-                "Camera": {"target": [0, 0, 0], "fov": 45}
-            }
-        })];
-        let mut targets = Vec::new();
-        for t in 0..24 {
-            let id = format!("target_{t:02}");
-            let a = (t as f32) * std::f32::consts::TAU / 24.0;
-            let r = 3.0 + (t % 4) as f32 * 1.4;
-            entities.push(json!({
-                "id": id,
-                "name": format!("Target {t}"),
-                "components": {
-                    "Transform": {"translation": [a.cos() * r, 1.0, a.sin() * r]},
-                    "Driver": {},
-                    "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.3}}
-                }
-            }));
-            targets.push(id);
-        }
-        for w in 0..16 {
-            let a = (w as f32) * std::f32::consts::TAU / 16.0 + 0.12;
-            entities.push(json!({
-                "id": format!("wall_{w:02}"),
-                "name": format!("Wall {w}"),
-                "components": {
-                    "Transform": {"translation": [a.cos() * 6.0, 1.0, a.sin() * 6.0]},
-                    "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [0.4, 1.5, 1.2]}}
-                }
-            }));
-        }
-        let mut agents = serde_json::Map::new();
-        for a in 0..96 {
-            let id = format!("npc_{a:03}");
-            let ang = (a as f32) * std::f32::consts::TAU / 96.0;
-            let r = 9.0 + (a % 5) as f32 * 1.2;
-            let yaw = (-ang.cos()).atan2(-ang.sin());
-            let q = glam::Quat::from_rotation_y(yaw).to_array();
-            entities.push(json!({
-                "id": id,
-                "name": format!("Npc {a}"),
-                "components": {
-                    "Transform": {"translation": [ang.cos() * r, 1.0, ang.sin() * r], "rotation": q},
-                    "Driver": {},
-                    "Body": {"kind": "kinematic", "shape": {"type": "sphere", "radius": 0.25}}
-                }
-            }));
-            agents.insert(
-                id,
-                json!({
-                    "profile": "guard",
-                    "targets": targets,
-                    "team": if a % 2 == 0 { "north" } else { "south" }
-                }),
-            );
-        }
-        let npc_cfg = json!({
-            "ambient": 0.15,
-            "sun": {"direction": [0.4, 1.0, 0.3], "intensity": 0.9, "distance": 30.0},
-            "lights": {
-                "l0": {"origin": [3.0, 3.0, 3.0], "intensity": 1.2, "radius": 14.0, "shadows": true},
-                "l1": {"origin": [-3.0, 3.0, -3.0], "intensity": 1.2, "radius": 14.0, "shadows": true},
-                "l2": {"origin": [3.0, 3.0, -3.0], "intensity": 1.0, "radius": 14.0, "shadows": true},
-                "l3": {"origin": [-3.0, 3.0, 3.0], "intensity": 1.0, "radius": 14.0, "shadows": true}
-            },
-            "profiles": {
-                "guard": {
-                    "forward": [0.0, 0.0, 1.0],
-                    "range": 25.0,
-                    "fov": 160.0,
-                    "hearing": 26.0,
-                    "obstruction": 0.35,
-                    "proximity": 4.0,
-                    "occlusion": true,
-                    "minExposure": 0.05
-                }
-            },
-            "agents": agents
-        });
-        p.game.play = Some(serde_json::from_value(json!({"npc": npc_cfg})).unwrap());
-        p.scene = serde_json::from_value(json!({
-            "schema": 1,
-            "scene": p.game.scene,
-            "entities": entities
-        }))
-        .unwrap();
-        p.validate().unwrap();
-        let npc_stage = crate::Stage::from_project(&p);
-        let npc_template = crate::Arcade::start(&p, &npc_stage, p.game.play.as_ref().unwrap()).unwrap();
-        let npc_ticks = 60u32;
-
         // 3. Heavy animation rig evaluation: 128 articulated actors with IK, FBIK, constraints, expressions, inertialize
         let (rig, keys) = build_articulated_rig();
         let anim_actors = 128;
@@ -1767,8 +1667,8 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
         // Warm up the thread pool once before timing.
         let _ = with_threads(8, || par_map_indexed(&(0..64).collect::<Vec<_>>(), 2, |i, &x| i + x));
 
-        let mut base_digests: Option<(String, String, String)> = None;
-        let mut base_times: Option<(f64, f64, f64, f64)> = None;
+        let mut base_digests: Option<(String, String)> = None;
+        let mut base_times: Option<(f64, f64, f64)> = None;
         let mut rows = Vec::new();
 
         for threads in [1usize, 2, 4, 8] {
@@ -1778,34 +1678,6 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
                 let digests = step_multi_island(&mut w, &phys_terrain, phys_islands, phys_ticks);
                 let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 (elapsed, digests.last().cloned().unwrap())
-            });
-
-            let (npc_ms, npc_digest) = with_threads(threads, || {
-                let mut g = npc_template.clone();
-                let t0 = Instant::now();
-                for tick in 1..=npc_ticks {
-                    g.sense_npc(&npc_stage, tick).unwrap();
-                    let sounds: Vec<crate::npc::Sound> = (0..8)
-                        .map(|s| crate::npc::Sound {
-                            category: "step".into(),
-                            source: Some(format!("target_{:02}", (tick as usize + s) % 24)),
-                            origin: None,
-                            intensity: 0.95,
-                            range: Some(22.0),
-                        })
-                        .collect();
-                    g.commit_npc(
-                        &npc_stage,
-                        Some(crate::npc::Changes {
-                            sounds,
-                            ..Default::default()
-                        }),
-                    )
-                    .unwrap();
-                }
-                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
-                let digest = crate::fingerprint(g.npc.as_ref().unwrap());
-                (elapsed, digest)
             });
 
             let (anim_ms, anim_digest) = with_threads(threads, || {
@@ -1836,22 +1708,19 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
                 (elapsed, pose_digest(&poses, &last_stats))
             });
 
-            let total_ms = phys_ms + npc_ms + anim_ms;
-            let digests = (phys_digest, npc_digest, anim_digest);
+            let total_ms = phys_ms + anim_ms;
+            let digests = (phys_digest, anim_digest);
             if let Some(ref expected) = base_digests {
                 assert_eq!(digests.0, expected.0, "physics digest diverged at {threads} threads");
-                assert_eq!(digests.1, expected.1, "NPC digest diverged at {threads} threads");
-                assert_eq!(digests.2, expected.2, "animation digest diverged at {threads} threads");
+                assert_eq!(digests.1, expected.1, "animation digest diverged at {threads} threads");
             } else {
                 base_digests = Some(digests);
             }
-            let (b_phys, b_npc, b_anim, b_tot) = *base_times.get_or_insert((phys_ms, npc_ms, anim_ms, total_ms));
+            let (b_phys, b_anim, b_tot) = *base_times.get_or_insert((phys_ms, anim_ms, total_ms));
             rows.push(json!({
                 "threads": threads,
                 "physicsMs": (phys_ms * 100.0).round() / 100.0,
                 "physicsSpeedup": ((b_phys / phys_ms) * 100.0).round() / 100.0,
-                "npcMs": (npc_ms * 100.0).round() / 100.0,
-                "npcSpeedup": ((b_npc / npc_ms) * 100.0).round() / 100.0,
                 "animationMs": (anim_ms * 100.0).round() / 100.0,
                 "animationSpeedup": ((b_anim / anim_ms) * 100.0).round() / 100.0,
                 "totalMs": (total_ms * 100.0).round() / 100.0,
@@ -1864,9 +1733,6 @@ return { onTick: update, onBatch(ctx, rows) { for (const r of rows) update(r); }
                 "physicsIslands": phys_islands,
                 "physicsBodies": phys_template.len(),
                 "physicsTicks": phys_ticks,
-                "npcAgents": 96,
-                "npcTargets": 24,
-                "npcTicks": npc_ticks,
                 "animationActors": anim_actors,
                 "animationFrames": anim_frames
             },

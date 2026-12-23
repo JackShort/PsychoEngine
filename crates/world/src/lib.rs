@@ -1,5 +1,6 @@
 //! Authoritative, platform-independent game data. No platform clock or renderer lives here.
 pub mod parallel;
+pub mod typed_json;
 pub mod controls;
 pub mod schema;
 pub mod budgets;

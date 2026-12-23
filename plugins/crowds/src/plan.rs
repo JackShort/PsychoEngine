@@ -432,7 +432,7 @@ impl Planner {
         let Some(mesh) = stage.walk.as_ref().ok().and_then(|o| o.as_deref()) else {
             return Err((17, index as u32));
         };
-        let Some((profile_name, profile_cfg)) = mesh.config.profiles.iter().nth(index) else {
+        let Some((profile_name, profile_cfg)) = mesh.config().profiles.iter().nth(index) else {
             return Err((17, index as u32));
         };
         let token = fnv1a_key(profile_name);
