@@ -48,6 +48,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Bounce light on thin walls and at the edge of its range
 
+**Nearly done on the Windows PC, please leave it there.** *Owner: Claude (Windows).* A branch from 22 December, not on `origin` yet, rewrites how the probes update: `lighting.rs`, `probes.wgsl`, `light.wgsl`, the probe part of `main.wgsl` and its calls in `render.rs`. All grids follow the camera in height, a third one covers 400 m, and probes at rest stop tracing. Mottled walls and rooms beyond the fine grid are fixed there, and closed rooms no longer get light from the sky. Still open are the darker middle, seen as an edge across a distant meadow, and a limit on rays per frame. If you have started, write here what you changed, so that it can be taken over.
+
 *Owner: Claude (Mac), in progress.* *Medium. Older than landscapes, which only make it easier to see.*
 
 - **Mottled walls.** A wall thinner than the 1.22 m between light probes shows soft dark spots, and sometimes small dark specks with hard edges. Seen on the room under the larger hole of `tests/fixtures/highland.psy`, and on the same room standing on plain flat ground. Leaving out the probes that stand below the ground makes no difference.
