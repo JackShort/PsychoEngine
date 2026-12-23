@@ -182,6 +182,10 @@ What a solution needs, read from the code and not tried:
 
 - **Every saved step keeps the whole project again.** *Owner: Claude (Mac), in progress.* `tree_id` in `crates/engine/src/store.rs` writes the project as one piece of JSON for each revision. In Dreadnaught that is 81 MB, 65 of them entities and 14 assets, and 365 steps fill 3.6 GB in `.engine/journal.sqlite`. Near the end each `scene.patch` was saved 4 to 5 s after the step before it, and `kit.apply` and `ui.set` 21 to 28 s. That includes what the build script did between them. Store only what a step changes, and find out where the seconds go. Old revisions, branches and existing journals must stay readable. *Medium.*
 
+## Custom builds
+
+- **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
+
 ## Live changes
 
 - **No command schedules a hot patch.** *Owner: Claude (gaps-work), in progress.* [Network rooms](network-rooms.md) describe `network.hotpatch`, and `Room::apply` in `plugins/network/src/room.rs` handles it with its rollback, but `author.rs` there registers no such command. Only tests reach it. *Small.*
