@@ -208,7 +208,7 @@ def tension(client, folder):
         rise = [(a / b)**.5 for a, b in zip(beds["tense", kind], beds["calm", kind])]
         print(kind, "crowd before, during and after the tension", rise)
         want = late if kind == "late film" else whole
-        assert all(abs(a - b) < .05 for a, b in zip(rise, want, strict=True)), (kind, rise, want)
+        assert len(rise) == len(want) and all(abs(a - b) < .05 for a, b in zip(rise, want)), (kind, rise, want)
 
 
 TRIP = """
