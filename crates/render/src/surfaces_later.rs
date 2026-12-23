@@ -104,13 +104,13 @@ pub(super) struct Needs{
     /// Materials that stream tiles, and those with 1K and 2K maps. Without
     /// these the 512 array stands in.
     tiles:bool,detail:bool,
-    /// Cameras that draw into a texture, a landscape, and simulated cloth and
+    /// Cameras that draw into a texture, and simulated cloth and
     /// hair. Without these a picture is wrong.
-    rtt:bool,land:bool,sim:bool,
+    rtt:bool,sim:bool,
 }
 impl Needs{
-    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,land:self.land||o.land,sim:self.sim||o.sim}}
-    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,land:self.land&&!o.land,sim:self.sim&&!o.sim}}
+    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,sim:self.sim||o.sim}}
+    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,sim:self.sim&&!o.sim}}
     fn any(self)->bool{self!=Self::default()}
     /// Those that no picture can do without.
     fn firm(self)->Self{Self{tiles:false,detail:false,..self}}
@@ -118,7 +118,7 @@ impl Needs{
     fn of(manifest:&Manifest,project:&world::Project,compact:bool)->Self{
         let any=|f:fn(&art::material::Layer)->bool|!compact&&manifest.materials.iter().any(f);
         Self{tiles:any(|m|m.virtual_edge.is_some()),detail:any(|m|m.detail_edge.is_some()),rtt:rtt::has_render_targets(project),
-            land:project.game.terrain().landscape.is_some(),sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project)}
+            sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project)}
     }
 }
 /// How a surface group is specialized for them.
@@ -213,12 +213,12 @@ impl Renderer{
     /// What the surface group knows.
     fn known(&self)->Needs{
         let p=&self.program;
-        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,land:p.signals.land,sim:p.signals.presentation_sim}
+        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,sim:p.signals.presentation_sim}
     }
     /// What this world has and the surface group lacks.
     fn lacking(&self)->Needs{
         let r=&self.steady;
-        Needs{tiles:!self.compact&&r.materials.tiles.active(),detail:!self.compact&&r.materials.has_detail(),rtt:r.rtt.has_targets(),land:r.world.land.is_some(),
+        Needs{tiles:!self.compact&&r.materials.tiles.active(),detail:!self.compact&&r.materials.has_detail(),rtt:r.rtt.has_targets(),
             sim:r.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim())}.without(self.known())
     }
     /// The surface group for this world and the next level, if this one is not
@@ -228,7 +228,6 @@ impl Renderer{
         if !more.any(){return None}
         let p=&self.program;
         let mut signals=p.signals.with_glossy(false).with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact).with_glossy(p.signals.glossy);
-        signals.land|=more.land;
         signals.presentation_sim|=more.sim;
         let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt};
         (next!=Shape{signals:p.signals,detail:p.detail,rtt:p.rtt}).then_some(next)

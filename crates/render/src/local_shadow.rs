@@ -104,7 +104,6 @@ pub(super) struct Binding {
     models: Option<BindGroup>,
     custom_opaque: std::collections::BTreeMap<u32, BindGroup>,
     custom_cutout: std::collections::BTreeMap<u32, BindGroup>,
-    land: Option<crate::land::Shade>,
 }
 impl Binding {
     /// Groups for the near sun depth pipelines, which take their light
@@ -156,7 +155,6 @@ impl Binding {
             }
         }
         Self {
-            land: p.land.as_ref().zip(r.world.land.as_ref()).map(|(p, l)| crate::land::Shade::new(d, p, l, u, 0)),
             fixed: super::material_group(
                 d,p,maps,
                 &p.fixed[0],
@@ -223,7 +221,6 @@ impl Binding {
             pass.draw_indexed(0..geo.shadow_count, 0, 0..1);
         }
         geo.instances.draw(pass, &geo.source, true);
-        self.draw_land(pass, geo, p, crate::land::LAMPS);
         if let Some(((v, program), binding)) = geo.visuals.as_ref().zip(p.visuals.as_ref()).zip(self.models.as_ref()) {
             let builtin = v.builtin_shadow_draws();
             if !builtin.is_empty() {
@@ -234,14 +231,8 @@ impl Binding {
             self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges(), Some(volume));
         }
     }
-    fn draw_land(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, list: usize) {
-        if let (Some(shade), Some(land), Some(p)) = (&self.land, &geo.land, &p.land) {
-            shade.draw(pass, land, p, 0, list);
-        }
-    }
     /// Static casters of one frustum-culled sun cascade (distant or detail).
     pub fn draw_cascade_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, cascade: usize, wind: bool) {
-        self.draw_land(pass, geo, p, crate::land::SUN + cascade);
         if !wind && (geo.shadow_count > 0 || geo.instances.count > 0) {
             pass.set_pipeline(&p.fixed[0]);
             pass.set_bind_group(0, &self.fixed, &[]);
@@ -301,7 +292,6 @@ impl Binding {
         p: &Programs,
         cascade: usize,
     ) {
-        self.draw_land(pass, geo, p, crate::land::SUN + cascade);
         if geo.shadow_count > 0 || geo.instances.count > 0 {
             pass.set_pipeline(&p.fixed[0]);
             pass.set_bind_group(0, &self.fixed, &[]);

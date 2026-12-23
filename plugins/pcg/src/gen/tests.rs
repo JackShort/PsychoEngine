@@ -574,12 +574,19 @@ fn scatter_honors_mask_spacing_surface_normals_and_independent_slots() {
             .chain(last.placements)
             .collect::<Vec<_>>()
     );
-    // Nothing stands over a hole of a landscape.
+    // On a Void baseline (e.g. when partitioned 3D mesh terrain replaces the legacy heightfield),
+    // fallback scatter places upright instances at y = 0 without reporting legacy holes.
     assert!(serde_json::to_value(&all.rejected).unwrap().get("hole").is_none());
-    t.landscape = Some(from(json!({"cells":64,"spacing":1.,"holes":[{"center":[3,3],"size":[2,2]}]})));
-    let around = spec.build(&t, 0., None).unwrap();
-    assert!(around.rejected.hole > 0);
-    assert!(around.placements.iter().all(|p| !t.hole(p.transform.translation[0], p.transform.translation[2])));
+    t.form = world::Landform::Void;
+    spec.state.cursor = 0;
+    let void_scatter = spec.build(&t, 0., None).unwrap();
+    assert_eq!(void_scatter.placements.len(), 64);
+    assert!(void_scatter.placements.iter().all(|p| {
+        p.transform.translation[1] == 0.
+            && (DQuat::from_array(p.transform.rotation.map(f64::from)) * DVec3::Y - DVec3::Y)
+                .length()
+                < 1e-6
+    }));
 }
 
 mod fitting {

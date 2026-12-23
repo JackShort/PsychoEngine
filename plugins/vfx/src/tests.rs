@@ -72,9 +72,10 @@ fn native_light_effect_doc() -> Value {
 }
 
 #[test]
-fn particles_fall_through_a_hole_and_stay_in_the_room_below() {
-    // Place, start and gravity of a drop, and the height where it ends on ground
-    // at 3 m with a hole. Slow smoke slides along the ground from below.
+fn particles_fall_through_a_3d_opening_and_collide_with_slab_below() {
+    // Place, start and gravity of a drop, and the height where it ends against a
+    // 3D floor/ceiling slab (y in [2.9, 3.0], x in [4, 14]) leaving an open shaft at x = 0.
+    // Slow smoke slides along the underside of the slab.
     let cases = [
         (0.0, 5.0, -9.8, None),
         (0.0, 1.0, -9.8, None),
@@ -90,7 +91,7 @@ fn particles_fall_through_a_hole_and_stay_in_the_room_below() {
             json!({"id": format!("e{i}"), "capacity": 4, "spawn": {"rate": 0, "bursts": [{"time": 0.0, "count": 1}]},
                 "shape": {"type": "point", "at": [x, y, 0.0]}, "init": {"life": 9.0, "width": 0.1},
                 "update": [{"id": "fall", "type": "gravity", "value": [0, g, 0]},
-                    {"id": "hit", "type": "collide", "surface": "terrain", "response": response, "radius": 0.02}],
+                    {"id": "hit", "type": "collide", "surface": "scene", "response": response, "radius": 0.02}],
                 "render": [{"type": "sprite"}]})
         })
         .collect();
@@ -101,15 +102,27 @@ fn particles_fall_through_a_hole_and_stay_in_the_room_below() {
         ..Default::default()
     });
     proj.game.terrain = Some(
-        serde_json::from_value(json!({"form": "flat", "elevation": 3,
-            "landscape": {"cells": 64, "spacing": 1.0, "holes": [{"center": [0, 0], "size": [8, 8]}]}}))
-        .unwrap(),
+        serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap(),
     );
     let mut state = VfxPlugin
         .init(&InitCtx { project: &proj, config: &proj.game.plugin_configs["vfx"], seed: 1 })
         .unwrap();
     let stage = Stage::from_project(&proj);
     let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    physics
+        .insert(
+            "upper_slab",
+            &world::Body {
+                kind: world::BodyKind::Static,
+                shape: world::physics::Shape::Box {
+                    half_extents: [5.0, 0.05, 5.0],
+                },
+                ..world::Body::default()
+            },
+            [9.0, 2.95, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
     let (mut poses, other_states, registry) = (BTreeMap::new(), BTreeMap::new(), PluginRegistry::new());
     for tick in 1..=90 {
         let mut ctx = TickCtx {

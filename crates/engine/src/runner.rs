@@ -504,7 +504,7 @@ pub fn terrain(p:&Project,a:&Value)->Result<Value>{
     let field=world::plugin::services::static_water_field(p,poses.as_ref().map(|s|&s.physics));
     let seconds=tick as f32/world::HZ as f32;
     let mut rows=Vec::with_capacity(points.len());
-    let limit=t.landscape.as_ref().map_or(256.,|_|world::landscape::REACH);
+    let limit=16384.0f32;
     for [x,z] in points{
         ensure!(x.abs()<=limit&&z.abs()<=limit,"samples limited to ±{limit} m");
         let pos=Pos::metres(x,z);

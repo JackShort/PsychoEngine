@@ -1219,16 +1219,17 @@ fn water_lifts_only_in_submerged_regions() {
 }
 
 #[test]
-fn bodies_float_in_a_pool_below_a_hole() {
-    let sea: Terrain = serde_json::from_value(serde_json::json!({
-        "form": "flat", "elevation": 3, "water": "sea",
-        "landscape": {"cells": 64, "spacing": 1., "holes": [{"center": [0, 0], "size": [8, 8]}]},
-    }))
-    .unwrap();
+fn bodies_float_in_a_pool_below_a_deck_opening() {
+    let sea = Terrain {
+        form: Landform::Void,
+        water: crate::Water::Sea,
+        ..Default::default()
+    };
     let field = crate::plugin::services::TerrainWaterFallback { terrain: sea.clone(), water_y: 0. };
     // The level's own water, then the same water as a plugin offers it.
     for native in [None, Some(&field as &dyn crate::plugin::services::WaterField)] {
         let mut w = Physics::default();
+        put(&mut w, "deck", solid(cube(5., 0.25, 5.)), [9., 3., 0.]);
         put(&mut w, "float", Body { buoyancy: 2., ..body(sphere(0.5)) }, [0., -2., 0.]);
         for tick in 1..=600 {
             w.step_at_with_water(&sea, 0., tick, native).unwrap();
@@ -1236,15 +1237,18 @@ fn bodies_float_in_a_pool_below_a_hole() {
         let y = w.pose("float").unwrap().translation[1];
         assert!(y.abs() < 0.02, "native {}: {y}", native.is_some());
     }
-    // The room is wider than its hole. The ground above it is no bank.
+    // The room below extends under the static deck. The deck above it is no bank.
     for native in [None, Some(&field as &dyn crate::plugin::services::WaterField)] {
         let mut w = Physics::default();
+        put(&mut w, "deck", solid(cube(5., 0.25, 5.)), [9., 3., 0.]);
         put(&mut w, "float", Body { buoyancy: 2., ..body(cube(0.5, 0.25, 0.5)) }, [9., -2., 0.]);
+        put(&mut w, "top", body(cube(0.5, 0.5, 0.5)), [9., 4., 0.]);
         for tick in 1..=600 {
             w.step_at_with_water(&sea, 0., tick, native).unwrap();
         }
         let y = w.pose("float").unwrap().translation[1];
-        assert!(y.abs() < 0.02, "beside the hole, native {}: {y}", native.is_some());
+        assert!(y.abs() < 0.02, "under the deck, native {}: {y}", native.is_some());
+        near(w.pose("top").unwrap().translation[1], 3.75, 0.02);
     }
 }
 

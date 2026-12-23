@@ -269,29 +269,45 @@ fn shot_param_tracks_validate_and_match_realtime_sequence() {
     assert_eq!(rt_sample.params["fuse.progress"], world::ParamValue::Number(0.5));
 }
 #[test]
-fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
-    let mut p = project::template("blank").unwrap();
-    p.game.terrain = Some(
-        serde_json::from_value(json!({"form":"flat","elevation":3,
-            "landscape":{"cells":64,"spacing":1.,"holes":[{"center":[0,0],"size":[8,8]}]}}))
-        .unwrap(),
-    );
-    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
-    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
-    // Beside the hole the room goes on, unless the camera looks out of the soil.
-    for (x, look, height) in [(0., -1., -1.), (10., -1., -1.), (10., 6., 4.)] {
+fn clearance_lifts_a_camera_from_flat_ground_but_not_in_void_3d_rooms() {
+    let sample_eye_y = |p: &world::Project, x: f64, y: f64, look: f64| -> f64 {
+        let code = world::cook_rules(&engine::kit::program(p).unwrap()).unwrap();
+        let run = world::Run::new(p, &code, p.game.seed, 0).unwrap();
         let seq: timeline::Sequence = serde_json::from_value(json!({
-            "version": 1, "title": "Sunken room", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
+            "version": 1, "title": "Clearance", "fps": [24, 1], "sensorMm": 36, "aspect": [16, 9],
             "shots": [{"id": "hold", "range": [0, 24], "startTick": 0, "speed": 0, "muteEvents": true,
-                "tracks": {"eye": [x, -1, 0], "target": [x, look, -3], "clearance": 1}}]
+                "tracks": {"eye": [x, y, 0], "target": [x, look, -3], "clearance": 1}}]
         }))
         .unwrap();
-        seq.validate(&p).unwrap();
-        let take = clock::Take::record(&p, &code, &seq, &p, &json!({"recording": run.recording()}), None, None).unwrap();
-        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        seq.validate(p).unwrap();
+        let take = clock::Take::record(p, &code, &seq, p, &json!({"recording": run.recording()}), None, None).unwrap();
+        let director = clock::Director { p, seq: &seq, take: &take, width: 1280, height: 720 };
         let sample = director.describe(12).unwrap();
-        let eye = sample["views"][0]["camera"]["eye"][1].as_f64().unwrap();
-        assert!((eye - height).abs() < 1e-3, "{x} {look}: {eye}");
+        sample["views"][0]["camera"]["eye"][1].as_f64().unwrap()
+    };
+
+    // Flat heightfield at y = 3 lifts a buried camera to elevation + clearance = 4, leaving elevated cameras alone.
+    let mut flat = project::template("blank").unwrap();
+    flat.game.terrain = Some(serde_json::from_value(json!({"form":"flat","elevation":3})).unwrap());
+    assert!((sample_eye_y(&flat, 10., -1., 6.) - 4.).abs() < 1e-3);
+    assert!((sample_eye_y(&flat, 10., 6., 6.) - 6.).abs() < 1e-3);
+
+    // On a Void baseline with 3D floor/ceiling slabs, a camera inside an underground room at y = -1 is not falsely lifted.
+    let mut room = project::template("blank").unwrap();
+    room.game.terrain = Some(serde_json::from_value(json!({"form":"void","water":"dry"})).unwrap());
+    for (id, y) in [("lower_floor", -2.5), ("upper_slab", 3.0)] {
+        room.scene.entities.push(serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "components": {
+                "Transform": {"translation": [10.0, y, 0.0]},
+                "Body": {"kind": "static", "shape": {"type": "box", "halfExtents": [10.0, 0.25, 10.0]}}
+            }
+        })).unwrap());
+    }
+    for x in [0., 10.] {
+        let eye = sample_eye_y(&room, x, -1., -1.);
+        assert!((eye - -1.).abs() < 1e-3, "void 3D room lifted camera at x={x}: {eye}");
     }
 }
 

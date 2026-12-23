@@ -1048,45 +1048,68 @@ fn indexed_airflow_and_crease_material_overrides() {
 // ============================================================================
 
 #[test]
-fn ground_with_holes_carries_cloth_from_above_and_covers_it_from_below() {
-    use crate::contact::{Environment, GroundSample};
-    let of = |holes: Value| -> world::Terrain {
-        serde_json::from_value(json!({"form": "flat", "elevation": 3,
-            "landscape": {"cells": 64, "spacing": 1.0, "holes": holes}}))
-        .unwrap()
-    };
-    let land = of(json!([{"center": [0, 0], "size": [8, 8]}]));
-    let physics = Physics::new(PhysicsConfig::default()).unwrap();
+fn ground_and_3d_slab_colliders_carry_cloth_from_above_and_below() {
+    use crate::contact::{Environment, GroundSample, Obstacle};
+    let flat: world::Terrain =
+        serde_json::from_value(json!({"form": "flat", "elevation": 3})).unwrap();
+    let void_land: world::Terrain =
+        serde_json::from_value(json!({"form": "void", "water": "dry"})).unwrap();
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    physics
+        .insert(
+            "upper_slab",
+            &world::Body {
+                kind: world::BodyKind::Static,
+                shape: world::physics::Shape::Box {
+                    half_extents: [5.0, 0.05, 5.0],
+                },
+                ..world::Body::default()
+            },
+            [9.0, 2.95, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+    let slab = Obstacle::read(&physics, Some("upper_slab"));
     let fabric = crate::schema::PanelFabric::from(&FabricComponent {
         terrain: true,
         ..Default::default()
     });
     let clear = fabric.clearance;
-    // Start and end of a point's tick, then where the ground leaves it.
-    for (x, from, to, rest) in [
-        (9.0, 3.2, 2.0, 3.0 + clear),
-        (9.0, 2.95, 2.9, 3.0 + clear),
-        (9.0, 1.0, 0.5, 0.5),
-        (9.0, 1.0, 3.5, 2.9 - clear),
-        (9.0, 2.9 - clear, 2.93, 2.9 - clear),
-        (0.0, 3.2, 2.0, 2.0),
+
+    // On flat heightfield ground, cloth settles above elevation = 3.
+    let at = [Vec3::new(9.0, 3.2, 0.0); crate::pattern::N];
+    let env = Environment::load(&fabric, "sheet", &at, &physics, &flat, &[]);
+    let mut q = Vec3::new(9.0, 2.0, 0.0);
+    env.project(&mut q, 0, &fabric);
+    assert!((q.y - (3.0 + clear)).abs() < 1e-5, "flat ground: {}", q.y);
+
+    // On a Void baseline with a 3D static upper slab (y in [2.9, 3.0], x in [4, 14]),
+    // cloth collides from above and below the slab while falling freely through the open shaft at x = 0.
+    for (x, to, rest) in [
+        (9.0, 2.97, 3.0 + clear),
+        (9.0, 0.5, 0.5),
+        (9.0, 2.92, 2.9 - clear),
+        (0.0, 2.0, 2.0),
     ] {
-        let at = [Vec3::new(x, from, 0.0); crate::pattern::N];
-        let env = Environment::load(&fabric, "sheet", &at, &physics, &land, &[]);
+        let at = [Vec3::new(x, to, 0.0); crate::pattern::N];
+        let env = Environment::load(&fabric, "sheet", &at, &physics, &void_land, &[slab]);
         let mut q = Vec3::new(x, to, 0.0);
         env.project(&mut q, 0, &fabric);
-        assert_eq!(q.y, rest, "{x} {from} {to}");
+        assert!((q.y - rest).abs() < 1e-5, "{x} {to}: got {}, want {rest}", q.y);
     }
-    // Cloth can hang on an entity that never moves. Its height counts from the ground too.
+
+    // Cloth can hang on an entity that never moves. Its height counts from flat ground too.
     let mut proj = blank_project();
-    proj.game.terrain = Some(land);
+    proj.game.terrain = Some(flat.clone());
     proj.scene.entities.push(make_entity("post", [9.0, 2.0, 0.0], None));
     let state = ClothState::from_project(&proj, ClothConfig::default(), 1).unwrap();
     assert_eq!(state.entity_poses["post"].translation, Vec3::new(9.0, 5.0, 0.0));
-    // Without holes everything under the ground has sunk into it.
+
+    // Flat ground has ground without legacy below-sheet ceilings; Void has no heightfield ground.
     let deep = Vec3::new(9.0, -9.0, 0.0);
-    let ground = GroundSample::sample(&of(json!([])), deep, deep);
+    let ground = GroundSample::sample(&flat, deep, deep);
     assert!(ground.has_ground && !ground.below);
+    assert!(!GroundSample::sample(&void_land, deep, deep).has_ground);
 }
 
 #[test]

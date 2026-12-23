@@ -849,8 +849,9 @@ impl Director<'_> {
         let aim = shot.tracks.get("rotation").map(|curve| DQuat::from_array(curve.value(frame).to_array()).normalize());
         let focus = || shot.number("focusMeters", frame, 10.);
         let at = aim.map_or(target, |q| eye + q * DVec3::NEG_Z * focus());
-        // Not from a room below a landscape with holes, only out of its ground.
+        // Lift out of legacy heightfield ground only when a heightfield is active.
         if clearance > 0.
+            && ground.has_ground()
             && !ground.hole(eye.x as f32, eye.z as f32)
             && !ground.under_facing(eye.as_vec3(), at.as_vec3())
         {

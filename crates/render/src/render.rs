@@ -131,7 +131,6 @@ struct SurfacePrograms{
     visuals:Option<VisualPrograms>,
     fixed:[RenderPipeline;2],
     coverage:[RenderPipeline;2],sky:RenderPipeline,scenery:RenderPipeline,
-    land:Option<crate::land::Programs>,
     /// Collects the virtual tiles that the coverage pass asked for.
     pub(crate) gather:Option<ComputePipeline>,
     /// The module of every pipeline here, for the kinds compiled later and lazy `custom_resolve`.
@@ -162,20 +161,19 @@ impl SurfacePrograms{
           std::array::from_fn(|i|raster(d,lighting,"scenery",Some(if i==1{"id_coverage"}else{"coverage"}),attachments,true)),
           raster(d,lighting,"fullscreen",Some("sky"),attachments,true),
           forward_surface(d,lighting,"scenery","surface",attachments,forward),
-          signals.land.then(||crate::land::Programs::new(d,lighting,attachments,coverage_writes,forward)),
           lighting.clone(),
           Kind::ALL.map(|kind|(wanted.has(kind)&&!matches!(kind,Kind::Clouds|Kind::LitGround|Kind::Cloth)&&(models||!Kinds::MODELS.has(kind))).then(||kind_pipeline(d,lighting,kind,attachments,forward))),
           want_custom_resolve.then(||forward_surface(d,lighting,"fullscreen","custom_resolve",attachments,forward)),
        )
     };
     #[cfg(not(target_arch="wasm32"))]
-    let ((visuals,fixed,coverage,sky,scenery,land,lighting,kinds,initial_custom_resolve),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
+    let ((visuals,fixed,coverage,sky,scenery,lighting,kinds,initial_custom_resolve),ray_queries)=crate::pipeline_batch::together(d,||crate::ray_query::forward_module_and_build(d,&src,&build));
     #[cfg(target_arch="wasm32")]
-    let ((visuals,fixed,coverage,sky,scenery,land,lighting,kinds,initial_custom_resolve),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
+    let ((visuals,fixed,coverage,sky,scenery,lighting,kinds,initial_custom_resolve),ray_queries)=(build(&shader(d,"forward lighting",&src,true)),false);
     let custom_resolve=std::sync::OnceLock::new();
     if let Some(pipe)=initial_custom_resolve{let _=custom_resolve.set(pipe);}
     let gather=signals.feedback.then(||crate::materials::tiles::gather(d));
-    Self{detail,rtt,ray_queries,signals,forward,custom_resolve,visuals,fixed,coverage,sky,scenery,land,lighting,kinds,gather}
+    Self{detail,rtt,ray_queries,signals,forward,custom_resolve,visuals,fixed,coverage,sky,scenery,lighting,kinds,gather}
  }
  pub(super) fn custom_resolve(&self,d:&Device)->&RenderPipeline{
     self.custom_resolve.get_or_init(||forward_surface(d,&self.lighting,"fullscreen","custom_resolve",self.signals.formats(),self.forward))
@@ -372,7 +370,6 @@ struct SteadyBindings{
     scenery:[BindGroup;2],
     plugin_frame:[BindGroup;2],
     custom_terrain:Option<(u32,[BindGroup;2])>,
-    land:Option<crate::land::Bindings>,
 }
 fn material_group<'a>(d:&Device,p:&Programs,maps:&'a crate::materials::Materials,pass:&RenderPipeline,entries:&[w::BindGroupEntry<'a>])->BindGroup {
     if !p.detail&&!p.signals.feedback{return group(d,pass,entries)}
@@ -421,7 +418,6 @@ impl SteadyBindings{
                 list.push(buf(15,&m.instances));
                 list.push(buf(26,&m.deltas));
             }
-            if slot==54{list.push(tex(55,&r.world.land.as_ref().unwrap().maps));}
         }
         if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
         if p.rtt{list.extend([tex(52,r.rtt.view()),sample(53,r.rtt.sampler())]);}
@@ -560,16 +556,7 @@ impl SteadyBindings{
             ],
         })
     });
-    let land=p.land.as_ref().zip(r.world.land.as_ref()).map(|(programs,land)|{
-        let inputs=crate::land::Inputs{uniform:u,tile:&p.tile,writes:p.signals.ids||p.signals.material_ids||p.signals.feedback,
-            feedback:p.signals.feedback.then(||[&t.cluster_words,&maps.tiles.table])};
-        crate::land::Bindings::new(d,programs,land,&inputs,std::array::from_fn(|i|forward(i,u,&programs.surface,Some((54,&land.corners)),false,p.surface.ray_queries)),|pass|{
-            let mut list=vec![buf(0,u),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings)];
-            list.extend(decals.clone());
-            material_group(d,p,maps,pass,&list)
-        })
-    });
-    Self{land,local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
+    Self{local:r.local.bind(d,p,r,maps,models),distant:r.distant.bind(d,p,r,maps,models),
          medium:r.medium.bind_inject(d,&p.medium,u,t,&r.shadow,&r.local,r.clouds.shadow_view(),&p.shadow_filter,&p.sampler,&p.tile),
          medium_integrate:r.medium.bind_integrate(d,&p.medium_integrate,u),
          simulate,visuals,gi,coverage,sky:Self::sky_group(d,p,r),
@@ -1470,20 +1457,20 @@ struct Plan{context:Context,choice:Choice,resolve:Option<[u32;2]>,scale:f32,rtt:
 struct Basis<'a>{project:&'a world::Project,
    /// Whether the game changes levels.
    switching:bool,
-   /// Whether a camera draws into a texture in any of them, and whether any
-   /// ground is a landscape. The surface pipelines know it from the start.
-   rtt:bool,land:bool,
+   /// Whether a camera draws into a texture in any of them. The surface
+   /// pipelines know it from the start.
+   rtt:bool,
    /// Whether a lamp can stand on streamed ground.
    lamps:bool}
 impl<'a> Basis<'a>{
    fn new(game:&'a Game)->Self{
       let any=|f:fn(&world::Project)->bool|f(&game.project)||f(game.run.whole_project());
-      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),land:any(opaque::Demand::holds_land),lamps:lit_ground(&game.project,&game.run)}
+      Self{project:&game.project,switching:game.run.active_level().is_some(),rtt:any(rtt::has_render_targets),lamps:lit_ground(&game.project,&game.run)}
    }
 }
 impl Plan{
    #[allow(clippy::too_many_arguments)]
-   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,land,lamps}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
+   async fn new(canvas:Option<Canvas>,Basis{project,switching,rtt,lamps}:Basis<'_>,manifest_text:String,compact:bool,w:u32,h:u32,scale:f32,resolve:Option<[u32;2]>,options:Option<String>,#[cfg(not(target_arch="wasm32"))]attempt:&crate::backend::Attempt)->JsResult<(Self,Recipe,Manifest)>{
       let options=ConnectOptions::parse(options)?;
       use crate::{pools,tier::Tier};
       let named=match options.tier.as_deref(){
@@ -1528,7 +1515,7 @@ impl Plan{
       // The compact profile never spreads light on screen, so it holds no target for it.
       let demand=opaque::Demand::default().with_presentation_sim(has_pres_sim||has_native_deform).with_skin(!compact&&opaque::holds_skin(&manifest.visuals,project))
          .with_feedback(!compact&&manifest.materials.iter().any(|m|m.virtual_edge.is_some()))
-         .with_indirect(!compact).with_glossy(!compact&&crate::glossy::pays(&context.device)).with_land(land);
+         .with_indirect(!compact).with_glossy(!compact&&crate::glossy::pays(&context.device));
       let custom=custom_pipelines::CustomProjectPlan::from_project(project).map_err(err)?;
       let mut wanted=crate::surfaces::opening(&manifest,project);
       wanted.add(Kind::Clouds,cloudy(project,false));
@@ -1655,19 +1642,6 @@ impl Renderer{
       self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
       self.targets.rebind_steady(&self.device,&self.program,&self.steady,self.bind.viewmodel_uniform());
       self.invalidate_live_inspector();
-   }
-   /// Shade the landscape and its plants over their finished depth.
-   fn draw_land(&self,pass:&mut w::RenderPass<'_>,i:usize){
-      let Some((land,programs,bind))=self.land() else{return};
-      bind.draw_surface(pass,land,programs,i);
-      if land.has_cover(){
-          pass.set_pipeline(&self.program.scenery);pass.set_bind_group(0,&self.bind.scenery[i],&[]);
-          pass.set_vertex_buffer(1,self.steady.world.instances.buffer.slice(..));
-          land.draw_cover(pass);
-      }
-   }
-   fn land(&self)->Option<(&crate::land::Land,&crate::land::Programs,&crate::land::Bindings)>{
-      Some((self.steady.world.land.as_ref()?,self.program.land.as_ref()?,self.bind.land.as_ref()?))
    }
    fn virtual_report(&self)->Value{
       let mut report=self.steady.materials.tiles.report();
@@ -1854,10 +1828,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (Some(rig),lenses)
       }else{(None,std::mem::take(&mut camera.views))};
       world::validate_viewmodel(camera.viewmodel_fov,camera.viewmodel_near_meters).map_err(err)?;
-      // A camera on a landscape sees to its far side unless told otherwise.
-      if camera.far_meters.is_none()&&let Some(l)=&game.project.game.terrain().landscape{
-          camera.far_meters=Some((l.size()*1.5).clamp(world::DEFAULT_FAR_METERS,10000.));
-      }
       for lens in &mut lenses{
           if lens.near_meters.is_none(){lens.near_meters=camera.near_meters;}
           if lens.far_meters.is_none(){lens.far_meters=camera.far_meters;}
@@ -1975,7 +1945,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // Sun cascades and probes are drawn once for every view.
       let (anchor,near_size)=crate::lens::anchor(focus,(eye.distance(focus)*0.895).clamp(18.,56.),&lenses);
       let shadows=self.steady.shadow[0].width;
-      let center=vec3(anchor.x,if t.landscape.is_some(){anchor.y}else{anchor.y.clamp(-128.,256.)},anchor.z);
+      let center=vec3(anchor.x,anchor.y.clamp(-128.,256.),anchor.z);
       let weather=vec4(weather_state.wind,weather_state.clouds,weather_state.rain,env.water_y+origin.y);
       let quality=quality::Quality::new(self.compact,offline,&camera.shading,height).with_anti_aliasing(self.anti_aliasing);
       self.steady.transport.layout=crate::lighting::clusters::Layout::new(self.compact,quality.has(quality::LIGHT_CLUSTERS));
@@ -2233,12 +2203,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
       let wind=sways&&f.weather.x!=0.;
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
-      if let Some(l)=&mut r.world.land{
-          l.slots(&self.queue,t,|id|r.materials.surface(id),&r.transport.heights);
-          l.plant(&self.queue,&game.project,eye,reset||offline,self.compact);
-          let lamps=if r.local.plan.faces>0{lights}else{&[]};
-          l.shadows(&self.queue,&f,&frustums,lamps.iter().map(|l|(Vec4::from(l.pos_radius).truncate(),l.pos_radius[3])));
-      }
       let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
@@ -2290,7 +2254,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
-      if let Some(l)=&mut r.world.land{l.view(&self.queue,&f)}
       *self.frame=f;
       self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,offline);
       self.prepare_cells(game,alpha);
@@ -2328,7 +2291,6 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          r.fx.prepare(&self.queue,posed,view,camera.seconds,alpha,weather.x,weather.z,self.frame.storm.x,camera.debug==0&&camera.effects,run.is_none());
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
-         if let Some(l)=&mut r.world.land{l.view(&self.queue,&self.frame)}
          if !self.native_plugins.is_empty(){
              self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,offline);
          }
@@ -2948,7 +2910,6 @@ impl Renderer{
                 }
             }
         }
-        if let Some((land,programs,bind))=self.land(){bind.draw_coverage(pass,land,programs,ids,&geo.instances.buffer);}
   }
   pub(super) fn resize_native_plugins(&mut self){
         if self.native_plugins.is_empty(){return}
@@ -3028,9 +2989,6 @@ impl Renderer{
     // shading. Restore GI from cold probes on the next radiance sample.
     if tiles_only||self.film.is_some()&&matches!(self.frame.settings[2],4|12){return encoded}
     encode_native_plugins(&mut self.native_plugins,crate::plugin::RenderStage::PreShadow,e,&self.device,&self.queue,p,r,&v.depth,&v.motion,&v.color,&b.plugin_frame[i],Some(journal));
-    let draw_land=|pass:&mut w::RenderPass<'_>,level:usize|if let Some((land,programs,bind))=self.land(){
-        bind.shadow[level].draw(pass,land,programs,level,crate::land::SUN+level);
-    };
     let draw_models_cascade=|pass:&mut w::RenderPass<'_>,level:usize,dynamic:bool|{
         if let Some(((v,program),bind))=models{
             let builtin=v.builtin_cascade_draws(level,dynamic);
@@ -3059,7 +3017,6 @@ impl Renderer{
         }
     };
     let draw_pair_static=|pass:&mut w::RenderPass<'_>,level:usize|{
-        draw_land(pass,level);
         if !r.distant.wind[level]&&(geo.shadow_count>0||geo.instances.count>0){
             pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
             pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
@@ -3086,7 +3043,6 @@ impl Renderer{
                 encoded|=1<<(1+level);
                 let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{label:Some("sun cascade"),timestamp_writes:render(1+level as u32),color_attachments:&[],
                   depth_stencil_attachment:z_attach_shadow(&r.shadow[level].view),..Default::default()});
-                draw_land(&mut pass,level);
                 if geo.shadow_count>0||geo.instances.count>0{
                     pass.set_pipeline(&p.fixed[level]);pass.set_bind_group(0,&b.fixed[level],&[]);
                     pass.set_vertex_buffer(0,geo.fixed.slice(..));pass.set_vertex_buffer(1,geo.instances.buffer.slice(..));
@@ -3242,7 +3198,6 @@ impl Renderer{
             pass.set_bind_group(0,&cg.resolve_groups[i],&[]);
             pass.draw(0..3,0..1);
         }
-        self.draw_land(&mut pass,i);
         if vis_active
             && let (Some(vis),Some(program))=(&v.vis,p.kind(Kind::Resolve))
         {

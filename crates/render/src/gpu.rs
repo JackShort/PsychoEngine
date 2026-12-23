@@ -148,7 +148,6 @@ const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float3
 // INDIRECT_FIRST_INSTANCE).
 const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
 const MODEL_INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
-const LAND_NODE:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32x4];
 pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{
  raster_with_constants(d,module,vs,fs,formats,depth,&[])
 }
@@ -215,17 +214,16 @@ fn raster_with_constants_timed(d:&Device,module:&ShaderModule,vs:&str,fs:Option<
  render_timed(d,module,recipe,move|d,m|raster_now(d,m,&vs,fs.as_deref(),&formats,depth,&constants))
 }
 fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool,constants:&[(&str,f64)])->w::RenderPipeline{
- let shadow=matches!(vs,"terrain_near"|"terrain_far"|"visual_near"|"visual_far"|"land_near"|"land_far");let sky=fs==Some("sky");
+ let shadow=matches!(vs,"terrain_near"|"terrain_far"|"visual_near"|"visual_far");let sky=fs==Some("sky");
  let layer=fs==Some("dust_layer");let particles=layer||fs==Some("dust");
  let depth_only=fs==Some("solid_depth");
  let vis_resolve=fs==Some("vis_resolve");
  let custom_resolve=fs==Some("custom_resolve");
  let custom_gbuf=fs==Some("custom_gbuf_model");
- let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"|"land_solid"|"land_coverage"|"land_cover"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"|"land_surface"));let transparent=fs==Some("transparent");
+ let prepass=depth_only||matches!(fs,Some("coverage"|"solid_coverage"));let shaded=matches!(fs,Some("surface"|"model_surface"|"deep_surface"|"living_surface"));let transparent=fs==Some("transparent");
  let model=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS}),
     Some(w::VertexBufferLayout{array_stride:4,step_mode:w::VertexStepMode::Instance,attributes:&MODEL_INSTANCE_ID})];
  let model_direct=[Some(w::VertexBufferLayout{array_stride:std::mem::size_of::<art::visual::ModelVertex>()as u64,step_mode:w::VertexStepMode::Vertex,attributes:&MODEL_VERTS})];
- let land=[Some(w::VertexBufferLayout{array_stride:16,step_mode:w::VertexStepMode::Instance,attributes:&LAND_NODE})];
  let vertex=[Some(w::VertexBufferLayout{array_stride:art::VERTEX_BYTES as u64,step_mode:w::VertexStepMode::Vertex,attributes:&VERTS}),Some(w::VertexBufferLayout{array_stride:80,step_mode:w::VertexStepMode::Instance,attributes:&OBJECT})];
  let targets:Vec<_>=formats.iter().enumerate().map(|(slot,&format)|{
      let blend=slot<2&&(particles||transparent);
@@ -249,7 +247,7 @@ fn raster_now(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F
         write_mask:if !writes{w::ColorWrites::empty()}else if blend&&!share{w::ColorWrites::RED|w::ColorWrites::GREEN|w::ColorWrites::BLUE}else{w::ColorWrites::ALL}})
  }).collect();
  d.create_render_pipeline(&w::RenderPipelineDescriptor{label:Some(if vs=="fullscreen"{fs.unwrap_or(vs)}else{vs}),layout:None,
-   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs.starts_with("land_"){&land}else if vs=="visual"{&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
+   vertex:w::VertexState{module,entry_point:Some(vs),compilation_options:Default::default(),buffers:if vs=="fullscreen"||vs=="diagnostic_stroke"||particles{&[]}else if vs=="visual"{&model}else if vs.starts_with("visual"){&model_direct}else if vs=="scenery"||vs.starts_with("terrain_"){&vertex}else{&vertex[..1]}},
    primitive:w::PrimitiveState{topology:if fs==Some("diagnostic_wire"){w::PrimitiveTopology::LineList}else{w::PrimitiveTopology::TriangleList},cull_mode:None,..Default::default()},
    depth_stencil:depth.then_some(w::DepthStencilState{format:DEPTH,depth_write_enabled:Some(vis_resolve||(!sky&&!shaded&&!transparent&&!custom_resolve&&!custom_gbuf)),
      depth_compare:Some(if shadow{w::CompareFunction::LessEqual}else if vis_resolve{w::CompareFunction::Greater}else if custom_resolve{w::CompareFunction::Always}else if shaded||custom_gbuf{w::CompareFunction::Equal}else{w::CompareFunction::GreaterEqual}),stencil:Default::default(),
