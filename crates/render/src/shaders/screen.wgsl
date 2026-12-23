@@ -879,12 +879,14 @@ fn own_motion(at:vec2f)->f32{
 // something moving by itself was there, or all it held was replaced. LEARNING and
 // LASTING tell a fine detail that stays, such as a grille, from the rim of
 // something that passes: it had contrast at one check, or at two in a row.
-// The depth is off by .2% at most, less than the smallest difference the tests
-// below act on.
+// From FRESH on they count the frames in a colour that started anew: 1, 2, about 4
+// and about 8. The depth is off by .4% at most, less than the smallest difference
+// the tests below act on.
 const LEFT:u32=1u;
 const LEARNING:u32=2u;
 const LASTING:u32=3u;
-const STATE:u32=3u;
+const FRESH:u32=4u;
+const STATE:u32=7u;
 // Checks are this many frames apart: longer than a rim takes to pass, and never
 // in step with the 8 or 16 jitter phases.
 const DETAIL_CHECK:u32=7u;
@@ -900,7 +902,7 @@ fn with_state(d:f32,state:u32)->f32{
 fn state_of(d:f32)->u32{return pack2x16float(vec2f(d,0.))&STATE;}
 fn marks(d:vec4f)->u32{
     let s=vec4u(state_of(d.x),state_of(d.y),state_of(d.z),state_of(d.w));
-    return dot(select(vec4u(0u),vec4u(1u),s==vec4u(LEFT)),vec4u(1u));
+    return dot(select(vec4u(0u),vec4u(1u),(s==vec4u(LEFT))|(s==vec4u(FRESH))),vec4u(1u));
 }
 // How much of a difference in tone-mapped colour the display shows at this luma.
 fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
@@ -1034,7 +1036,8 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
     let old=uv-velocity-f.aux.zw*vec2f(.5,-.5);
     if any(abs(old-.5)>vec2f(.5))||f.settings.y>0u{
-        return vec4f(cur_rgb,with_state(out_w,select(0u,LEFT,moves)));
+        // What comes into view starts anew. After a cut, motion_ctrl.w counts for all.
+        return vec4f(cur_rgb,with_state(out_w,select(select(FRESH,0u,f.settings.y>0u),LEFT,moves)));
     }
     // Precompute Catmull-Rom coordinates and reuse the center tap's depth channel.
     let dim=f.screen.zw;
@@ -1067,7 +1070,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let learnt=state==LEARNING||lasting;
     // For history that is dropped below. Between the bars of a grille the depth
     // jumps with the jitter, and nothing has left.
-    let gone=select(LEFT,state,learnt&&!moves);
+    let gone=select(FRESH,state,learnt&&!moves);
     let vm_case=has_vm||hist_vm;
     let cur_d_abs=abs(out_w);
     // One-sided depth-plane slope prevents false disocclusion on oblique planes
@@ -1185,7 +1188,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     // On a still pixel all the taps have to agree, so that a thin detail which
     // only some jitter phases catch is not taken for something that left.
     let slope=abs(d_slope.x)+abs(d_slope.y);
-    let near_gap=max(.015,cur_d_abs*.004)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
+    let near_gap=max(.015,cur_d_abs*.005)+slope+distance(f.eye.xyz,f.prev_eye.xyz);
     // Depth that bends or jumps within a pixel shows a detail with a shape, like a
     // slat. Light and paint do not bend it, and neither does the ground, however
     // steep.
@@ -1270,6 +1273,10 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
     // After a cut, average the frames there are instead of trusting the first.
     k=min(k,1.-f.motion_ctrl.w);
+    // The same where something has uncovered a surface. Its first sample would
+    // otherwise keep most of the weight, and its grain take long to settle.
+    let young=state>=FRESH;
+    if young{k=min(k,array(.5,.667,.8,.9)[state-FRESH]);}
     if k<=0.{return vec4f(cur_rgb,with_state(out_w,select(0u,LEFT,moves)));}
     let clipped_y=mix(clip_aabb(box_lo,box_hi,hist_y),hist_y,hold);
 
@@ -1297,10 +1304,16 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     }
     let fresh_y=rgb_to_ycocg(taa_tonemap(fresh));
     var next=select(0u,LEFT,moves||replaced);
+    if young{
+        // The third step stays for about 4 frames, and the last for about 8.
+        let on=state<FRESH+2u||(f.counts.w&select(3u,7u,state==STATE))==0u;
+        next=select(state,select(state+1u,next,state==STATE),on);
+    }
     if !moves{
         // A check looks at the contrast in this frame alone, as old shade in the
         // history would confirm itself. A detail with a shape needs less contrast,
         // and the next frame that shows it can confirm it, as some phases miss it.
+        // Where something has just uncovered it, it need not wait for a check either.
         let top=max(hi_y,max(hist_y,prev_hi));
         let shown=1./shown_scale(top.x);
         let here=(hi_y-lo_y)*shown;
@@ -1315,7 +1328,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
             else if !lasting&&!upscaling{kept=0u;}
         }else if max(here.x,max(here.y,here.z))>select(select(.15,.25,upscaling),.07,solid){
             if learnt&&(check||solid){kept=LASTING;}
-            else if !learnt&&(check||(solid&&since==1u)){kept=LEARNING;}
+            else if !learnt&&(!young||state>FRESH)&&(check||(solid&&(young||since==1u))){kept=LEARNING;}
         }
         next=select(next,kept,kept>=LEARNING);
     }

@@ -353,6 +353,57 @@ fn a_thin_moving_straw_keeps_its_strength_and_leaves_no_copy() {
     }
 }
 
+fn noise(p: Vec2) -> f32 {
+    let (i, f) = (p.floor(), p - p.floor());
+    let f = f * f * (Vec2::splat(3.) - f * 2.);
+    let at = |x: f32, y: f32| (((i.x + x) * 127.1 + (i.y + y) * 311.7).sin() * 43758.547).fract().abs();
+    let top = at(0., 0.) + (at(1., 0.) - at(0., 0.)) * f.x;
+    let low = at(0., 1.) + (at(1., 1.) - at(0., 1.)) * f.x;
+    top + (low - top) * f.y
+}
+/// Wood at a grazing angle: long streaks, much finer than a pixel across.
+fn wood(p: Vec2) -> Vec3 {
+    let far = 1. / (0.35 + p.y / 96.);
+    let grain = 0.55 * noise(vec2(p.x * 0.09 * far, p.y * p.y * 0.012 + p.y * 1.7)) + 0.45 * noise(vec2(p.x * 0.6, p.y * 3.1 + 40.));
+    vec3(0.42, 0.27, 0.15) * (0.25 + 1.1 * grain)
+}
+fn mean(frames: &[Vec<f32>]) -> Vec<f32> {
+    (0..frames[0].len()).map(|i| frames.iter().map(|f| f[i]).sum::<f32>() / frames.len() as f32).collect()
+}
+
+#[test]
+fn ground_behind_a_dark_bar_settles_soon() {
+    let Some(bench) = Bench::new() else { return };
+    // When the first sample of uncovered ground kept most of the weight, tiles were
+    // off by 3.7, 4.7 and 6.3 of 255 after 2 frames and by 2.3, 3.4 and 4.3 after 9.
+    for (scale, limits) in [(1., [3.4, 2.1]), (0.66, [4., 3.]), (0.5, [5.6, 3.9])] {
+        let (warm, end) = (24, 48);
+        let at = |n: u32| 20. + 5. * n.saturating_sub(warm).min(end - warm) as f32;
+        let view = |p: Vec2, n: u32, speed: f32| {
+            if (p.x - at(n) - 0.15 * p.y).abs() < 14. {
+                (vec3(0.02, 0.022, 0.025), GROUND - 0.5, vec2(speed, 0.))
+            } else {
+                (wood(p), GROUND, Vec2::ZERO)
+            }
+        };
+        let frames = bench.film(scale, end + 10, |p, n| view(p, n, at(n) - at(n.max(1) - 1)), |n| n == end + 2 || n == end + 9);
+        let settled = mean(&bench.film(scale, 112, |p, _| view(p, end, 0.), |n| n >= 96));
+        for ((frame, after), limit) in frames.iter().zip([2, 9]).zip(limits) {
+            let mut tiles = std::collections::HashMap::<_, (f32, f32)>::new();
+            for (i, p) in pixels() {
+                let behind = at(end) + 0.15 * p.y - p.x;
+                if (17. ..120.).contains(&behind) && p.x > 20. {
+                    let tile = tiles.entry((p.x as u32 / 8, p.y as u32 / 8)).or_default();
+                    *tile = (tile.0 + frame[i] - settled[i], tile.1 + 1.);
+                }
+            }
+            let off = tiles.values().filter(|t| t.1 > 60.).fold(0f32, |most, t| most.max((t.0 / t.1).abs())) * 255.;
+            eprintln!("scale {scale}: {after} frames after the bar has stopped a tile is off by {off:.2} of 255");
+            assert!(off <= limit, "scale {scale}: {after} frames after the bar has stopped a tile is off by {off} of 255");
+        }
+    }
+}
+
 #[test]
 fn the_bars_of_a_still_grille_do_not_flash() {
     let Some(bench) = Bench::new() else { return };
