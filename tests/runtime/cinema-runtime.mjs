@@ -15,7 +15,9 @@ const read=async (path,text=false)=>{
 // through a scene transition. Only the committed level may reach a draw.
 let levels,active,finishCells
 function named(id){
-  return Object.hasOwn(finishCells?scene.game.play.levels.scenes:levels.scenes,id)
+  // A streamed world also opens cells that no scene names, as `c20_0_0`.
+  return Object.hasOwn(finishCells?scene.game.play.levels.scenes:levels.scenes,id)||
+    !!finishCells&&/^c-?\d+_-?\d+_-?\d+$/.test(id)
 }
 async function catalog(){
   const authored=scene.game.play?.levels

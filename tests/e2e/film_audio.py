@@ -1,5 +1,5 @@
 """Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
-away from it, then put a wall in between."""
+away from it, then put a wall in between. Last, film a jump to a cell that no scene names."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -151,6 +151,61 @@ def wall(client, folder):
     assert all(abs(n / b - 1) < .01 for n, b in zip(*heard.values())), heard
 
 
+CROSSING = """
+return {step(f){
+  const out={camera:{eye:[0,2,6],target:[0,1,0],fov:50}}
+  if(f.tick===4||f.tick===34)out.sounds=[{cue:'clap'}]
+  if(f.tick===20)out.level={to:'c4_0_0',carry:{entities:['hero']}}
+  return out
+}}
+"""
+
+
+def crossing(client, folder):
+    client.session = None
+    client("project.create", path=str(folder / "crossing"), template="blank", requestKey="create-crossing")
+    opened = client("session.open", project=str(folder / "crossing"), requestKey="open-crossing")
+    client.session = opened["session"]
+    cells = dict(size=32, origins=dict(start=[0, 0, 0]), focus="hero", terrain=dict(segments=16, seed=9, relief=.2, ridges=2),
+                 stream=dict(extent=dict(min=[-2, 0, -2], max=[6, 0, 2]), assign=True,
+                             budget=dict(maxLive=25, loadsPerTick=4, maxEntities=4096, maxParked=32)))
+    levels = dict(version=1, initial="start", shared=["camera", "hero"], leadTicks=2, references=["hero"],
+                  scenes=dict(start={}), cells=cells)
+    clap = dict(duration=.05, gain=.9, nodes=[dict(id="n", type="noise", seed=8)])
+    play = dict(state={}, controls=dict(move=False, look=False), physics=dict(gravity=[0, 0, 0]), levels=levels,
+                audio=dict(reverb=0, graphs=dict(clap=clap)))
+    ops = [dict(op="create", id="hero", components=dict(Transform=dict(translation=[0, 2, 0]), Driver={})),
+           dict(op="game.set", field="play", value=play),
+           dict(op="game.set", field="terrain", value=dict(form="flat", water="dry")),
+           dict(op="script.set", id="game", source=CROSSING)]
+    revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey="crossing")["revision"]
+    job = await_build(client, client("build.create", revision=revision, requestKey="build-crossing"))
+    assert job["state"] == "succeeded", job
+    run = client("run.start", revision=revision, requestKey="start-crossing")["run"]
+    client("run.step", run=run, expectedTick=0, ticks=48, requestKey="step-crossing")
+    recording = client("run.recording", run=run)["recording"]
+    sequence = dict(version=1, title="Crossing", sensorMm=36, aspect=[16, 9], fps=[10, 1],
+                    shots=[dict(id="walk", camera="game", range=[0, 8])])
+    plan = client("film.plan", build=job["build"], recording=recording, sequence=sequence, width=160, height=90,
+                  temporal=1, spatial=1, preset="review", warmup=1, outputs=["png", "wav"], passes=[], requestKey="plan")
+    film = client("film.render", plan=plan["id"], requestKey="film")
+    while film["state"] in ("queued", "running"):
+        film = client("job.wait", job=film["id"], timeoutMs=60000)
+    assert film["state"] == "succeeded", film.get("error")
+    mix, = folder.joinpath("crossing").rglob("mix.wav")
+    with wave.open(str(mix)) as track:
+        size = 2 * track.getsampwidth()
+
+        def loud(tick):
+            track.setpos(tick * 800)
+            data = track.readframes(3 * 800)
+            return max(abs(int.from_bytes(data[i:i + size // 2], "little", signed=True)) for i in range(0, len(data), size)) \
+                / 256 ** (size // 2) > .05
+        heard = [loud(tick) for tick in (0, 4, 20, 34)]
+    assert heard == [False, True, False, True], heard
+    print("film crossed into c4_0_0 with both claps")
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
@@ -159,7 +214,7 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, room, wall:
+            for test in check, room, wall, crossing:
                 try:
                     test(client, folder)
                 finally:
