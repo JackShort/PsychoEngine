@@ -84,7 +84,7 @@ In Chrome at 1280 × 720, Standard. Chrome rounds pass times to 0.066 ms:
 
 After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. So a still scene saves work, and a sun that never stops costs more than before, since there are three times the probes. Compact goes from 5,958 to 553 rays at rest, and to 9,333 under a moving sun.
 
-A jump of the sun indoors is 91 to 95 percent done after 30 frames, and a lamp switched on or off 87 to 89 percent. The old grids needed 30 frames for 63 and 90 percent.
+A jump of the sun indoors is 91 to 95 percent done after 30 frames, and a lamp switched on or off 87 to 89 percent. The old grids needed 30 frames for 63 and 90 percent. A lamp can take longer than it did: on Compact, on the lower floor of the test tower, it is 84 percent done after 30 frames, where the old grids reached 92 to 95.
 
 Memory for the whole field, with the ground heights and the reflection volumes:
 
