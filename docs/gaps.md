@@ -277,15 +277,11 @@ What a solution needs, read from the code and not tried:
 
 ## Not checked yet
 
-**Windows.** Nothing from the startup and loading work has run there. See also [platform checks](platform-checks.md).
+**Windows.** The change of graphics backend is tested without a window by `crates/render/src/opening_tests.rs`: a failure at the device, the compile and the level's contents, a missing `dxcompiler.dll`, a device lost while shaders compile, and a change to another graphics card and quality tier. `desktop_backends.py` plays the changes in both orders, and `desktop_windows.py` watches a cold compile. What still needs a look at a real window (see also [platform checks](platform-checks.md)):
 
-1. `desktop_backends.py`: Vulkan to Direct3D 12 and back, failing at the device, the compile and the scene.
-2. The loading screen during a cold compile and during a switch, and whether the window answers.
-3. A device lost while shaders compile, and a switch that changes the graphics card or quality tier.
-4. A missing `dxcompiler.dll`.
-5. A double-click start with no backend left: how long until it stops, and whether the message box appears.
-6. The level's contents created on a second thread while shaders compile, and a failure there.
-7. The window title during a compile longer than 60 s.
+1. The window while one backend gives way to another: the loading screen, the picture's size after a change of quality tier, and whether it answers. The graphics device is opened on the window's own thread, which kept it silent for up to 5 s on a busy PC. Windows then calls it unresponsive.
+2. A double-click start with no backend left: whether the message box appears. It does for a game without its content, and a scripted start stops within 30 s with every reason.
+3. The words in the window title during a compile longer than 60 s.
 
 **Browsers.** Loading in a hidden tab was checked in Chromium only, not in Safari or Firefox.
 

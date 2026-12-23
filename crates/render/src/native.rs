@@ -732,11 +732,15 @@ impl planar::PlanarRenderer {
     }
 }
 
+#[cfg(all(test, windows))]
+#[path = "opening_tests.rs"]
+mod opening_tests;
+
 #[cfg(test)]
 mod headless_tests {
     use super::*;
 
-    fn test_scene() -> (Game, String, Vec<u8>) {
+    pub(super) fn test_scene() -> (Game, String, Vec<u8>) {
         let mut stream = art::visual::Stream::default();
         let v0 = stream.vertices.len() as u32;
         stream.vertices.extend([
