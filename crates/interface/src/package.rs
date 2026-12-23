@@ -1,7 +1,9 @@
 //! Checked binary envelope. Fonts and rasterized images are separate from the
 //! stylesheet and portable, stripped Psychoscript program. No browser fonts.
 use super::*;
-const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
+/// A desktop-only game (`game.budgets.target = "native"`) reads its package
+/// from disk. Its images, counted unpacked, can fill the largest atlas.
+const NATIVE_MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
 const MAGIC: &[u8] = b"PUI0001\n";
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -54,8 +56,9 @@ fn take<'a>(src: &mut &'a [u8]) -> Result<&'a [u8]> {
 }
 impl Package {
     pub fn open(data: &[u8]) -> Result<Self> {
-        if data.len() > MAX_PACKAGE_BYTES {
-            return Err("UI package exceeds 32 MiB".into());
+        // The build held it to the project's target.
+        if data.len() > NATIVE_MAX_PACKAGE_BYTES {
+            return Err("UI package exceeds 256 MiB".into());
         }
         let mut bytes = data
             .strip_prefix(MAGIC)
@@ -98,7 +101,7 @@ impl Package {
             sheet: meta.sheet,
             code,
             fonts,
-            atlas_edge: draw::image_edge(images.values().map(|i| i.size))?,
+            atlas_edge: draw::image_edge(images.values().map(|i| i.size), draw::NATIVE_MAX_EDGE)?,
             images,
             digest: blake3::hash(data).to_hex().to_string(),
         })
@@ -107,6 +110,8 @@ impl Package {
 #[cfg(feature = "compiler")]
 pub mod compiler {
     use super::*;
+    /// What a browser downloads and holds at once.
+    const MAX_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
     #[derive(Deserialize)]
     pub struct Source {
         pub jsx: String,
@@ -190,11 +195,29 @@ pub mod compiler {
             pixels,
         })
     }
+    fn exceeded(limit: usize, native: bool) -> String {
+        let hint = if native { "" } else { ", or set game.budgets.target to \"native\" for a desktop game" };
+        format!("UI package exceeds {} MiB. Use smaller or fewer images{hint}", limit >> 20)
+    }
     pub fn build(
         value: &Value,
+        font: impl FnMut(&str) -> Result<Vec<u8>>,
+        image: impl FnMut(&str) -> Result<Image>,
+    ) -> Result<Vec<u8>> {
+        build_for(value, false, font, image)
+    }
+    /// Build for a desktop-only game when `native` is set.
+    pub fn build_for(
+        value: &Value,
+        native: bool,
         mut font: impl FnMut(&str) -> Result<Vec<u8>>,
         mut image: impl FnMut(&str) -> Result<Image>,
     ) -> Result<Vec<u8>> {
+        let (limit, edge) = if native {
+            (NATIVE_MAX_PACKAGE_BYTES, draw::NATIVE_MAX_EDGE)
+        } else {
+            (MAX_PACKAGE_BYTES, draw::MAX_EDGE)
+        };
         let (config, sheet, code) = compile(value)?;
         let mut fonts = vec!["system".to_string()];
         let primary = match config.fonts.get("system").map(String::as_str) {
@@ -223,13 +246,13 @@ pub mod compiler {
                 return Err(format!("invalid UI image {id}, expected RGBA up to 2048 x 2048"));
             }
             pixels += item.pixels.len();
-            if pixels > MAX_PACKAGE_BYTES {
-                return Err("UI package exceeds 32 MiB".into());
+            if pixels > limit {
+                return Err(exceeded(limit, native));
             }
             images.push((name.clone(), item.size));
             blobs.push(item.pixels);
         }
-        draw::image_edge(images.iter().map(|(_, size)| *size))?;
+        draw::image_edge(images.iter().map(|(_, size)| *size), edge)?;
         if let Some(plane) = &config.plane {
             plane.check_sizes(|id| images.iter().find(|v| v.0 == id).map(|v| v.1))?;
         }
@@ -245,8 +268,8 @@ pub mod compiler {
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&data);
         }
-        if out.len() > MAX_PACKAGE_BYTES {
-            return Err("UI package exceeds 32 MiB".into());
+        if out.len() > limit {
+            return Err(exceeded(limit, native));
         }
         Ok(out)
     }

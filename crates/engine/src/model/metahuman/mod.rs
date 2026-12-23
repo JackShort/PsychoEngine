@@ -1369,7 +1369,7 @@ fn jaw_clip(source: &mut Source, basis: Mat4) -> Result<bool> {
     let (_, parent_rotation, _) = parent.to_scale_rotation_translation();
     let rest = Quat::from_array(rig.nodes[jaw].rest.rotation);
     let opened = (parent_rotation.conjugate() * turn * parent_rotation * rest).normalize();
-    if !opened.is_finite() || source.keys.len() >= MAX_KEYS || rig.clips.len() >= 255 {
+    if !opened.is_finite() || source.keys.len() >= NATIVE_MAX_KEYS || rig.clips.len() >= 255 {
         return Ok(false);
     }
     let first = source.keys.len() as u32;

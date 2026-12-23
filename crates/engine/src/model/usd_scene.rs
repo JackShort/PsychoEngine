@@ -133,8 +133,8 @@ impl Budget<'_> {
                 let at = self.jump(at + 8)?;
                 let count = self.word(at)?;
                 ensure!(
-                    count <= MAX_KEYS as u64,
-                    "one USD attribute has more than {MAX_KEYS} time samples"
+                    count <= NATIVE_MAX_KEYS as u64,
+                    "one USD attribute has more than {NATIVE_MAX_KEYS} time samples"
                 );
                 for i in 0..count {
                     add(self.rep(self.word(at + 8 + i * 8)?, depth + 1)?)?;
@@ -2409,7 +2409,7 @@ impl<'a> Scene<'a> {
                                 crossings
                                     .push(t0 + (t1 - t0) * ((k - w0) / (w1 - w0)) as f32);
                                 ensure!(
-                                    crossings.len() <= MAX_KEYS,
+                                    crossings.len() <= NATIVE_MAX_KEYS,
                                     "too many progressive USD blend shape crossings"
                                 );
                             }

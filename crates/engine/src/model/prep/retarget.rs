@@ -62,7 +62,7 @@ pub(super) fn author(target: &mut Source, value: &Value) -> Result<Value> {
                 "provide one value per key or three records (in, value, out) for each cubic key"
             );
             ensure!(
-                target.keys.len() + ch.values.len() <= MAX_KEYS,
+                target.keys.len() + ch.values.len() <= NATIVE_MAX_KEYS,
                 "animation key budget exceeded"
             );
             if path == Path::Weights(0) {
@@ -446,7 +446,7 @@ pub(super) fn transfer(
         ensure!(
             steps <= 4096
                 && operations <= 16_000_000
-                && target.keys.len() + (steps + 1) * (map.links.len() + 1 + packed) <= MAX_KEYS,
+                && target.keys.len() + (steps + 1) * (map.links.len() + 1 + packed) <= NATIVE_MAX_KEYS,
             "retarget sampling budget exceeded. Select fewer clips or a lower fps"
         );
         let name = target.clip_name(&format!("{}{}", opt.prefix, c.name));

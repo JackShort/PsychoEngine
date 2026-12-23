@@ -786,7 +786,8 @@ pub fn export_native(dir:&Path,dest:&Path,player:&Player,options:&NativeOptions)
     let mut manifest=json!({"kind":"local-native","schema":1,"source":sha(&fs::read(local(dir,"manifest.json")?)?),"files":files});
     if icon.is_some(){manifest["icon"]=json!(NATIVE_ICON)}
     for key in ["build","project","version","renderer","presentation","entities","gameplay","scene"]{manifest[key]=sealed[key].clone()}
-    if let Some(target)=sealed.get("target"){manifest["target"]=target.clone()}
+    // The player holds its sounds to the numbers the project chose.
+    for key in ["target","audioLimits"]{if let Some(value)=sealed.get(key){manifest[key]=value.clone()}}
     let text=serde_json::to_vec_pretty(&manifest)?;
     fs::write(content.join("manifest.json"),&text)?;
     let name=game["name"].as_str().filter(|n|!n.trim().is_empty()).unwrap_or(&id);
@@ -911,6 +912,36 @@ mod tests {
         }
         for bad in [json!({"deliveryProfile":"unknown"}),json!({"compressedOnly":"false"}),json!({"maxFileBytes":1023})] {
             assert!(ExportOptions::from_args(&bad).is_err());
+        }
+        Ok(())
+    }
+    #[test]
+    fn a_desktop_export_keeps_the_projects_target_and_audio_limits()->Result<()>{
+        let dir=std::env::temp_dir().join(format!("engine-desktop-limits-{}-{}",std::process::id(),crate::store::now()));
+        let _guard=Staging(dir.clone());
+        let (from,to)=(dir.join("web"),dir.join("desktop"));
+        fs::create_dir_all(&from)?;
+        let build="0123456789abcdef0123";
+        let folder=format!("app-{build}");
+        let mut files=BTreeMap::new();
+        for (key,data) in [("world.json",&br#"{"game":{"name":"Quarry"},"scene":{"entities":[]}}"#[..]),("orders.psbc",b"psbc"),("interface.pui",b"pui")]{
+            files.insert(key,emit(&from,&format!("{folder}/{key}"),data,true)?);
+        }
+        let limits=json!({"files":3,"fileBytes":4096,"decodedBytes":8192,"seconds":2,"streamFileBytes":4096,"streamBytes":8192});
+        let mut manifest=json!({"build":build,"project":"quarry","version":crate::VERSION,"renderer":"spatial","files":files,
+            "target":"native","audioLimits":limits});
+        let player=Player{target:crate::desktop::Target::host(),bytes:std::fs::read(std::env::current_exe()?)?,notices:b"notices".to_vec(),extras:vec![],warnings:vec![]};
+        for silent in [false,true]{
+            if silent{manifest.as_object_mut().unwrap().remove("audioLimits");}
+            let bytes=serde_json::to_vec(&manifest)?;
+            fs::write(from.join("manifest.json"),&bytes)?;
+            fs::write(from.join(&folder).join("manifest.json"),&bytes)?;
+            let dest=to.join(silent.to_string());
+            fs::create_dir_all(&dest)?;
+            export_native(&from,&dest,&player,&NativeOptions::default())?;
+            let made:Value=crate::project::json_file(dest.join("content/manifest.json"))?;
+            assert_eq!(made["target"],"native");
+            assert_eq!(made.get("audioLimits"),(!silent).then_some(&limits));
         }
         Ok(())
     }

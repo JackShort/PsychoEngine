@@ -192,7 +192,7 @@ pub(super) fn animate(
                 for p in &track.props {
                     if p.name.as_ref() == "DeformPercent" {
                         ensure!(
-                            times.len() + p.keys.len() <= MAX_KEYS,
+                            times.len() + p.keys.len() <= NATIVE_MAX_KEYS,
                             "too many FBX morph keys"
                         );
                         times.extend(
@@ -228,7 +228,7 @@ pub(super) fn animate(
                     if old.min(new) < k && k < old.max(new) {
                         crossings.push(ab[0] + (ab[1] - ab[0]) * ((k - old) / (new - old)) as f32);
                         ensure!(
-                            crossings.len() <= MAX_KEYS,
+                            crossings.len() <= NATIVE_MAX_KEYS,
                             "too many progressive shape crossings"
                         );
                     }

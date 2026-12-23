@@ -60,7 +60,7 @@ impl Capacity {
                 );
                 let count = ch.count as usize * if ch.curve == Curve::Cubic { 3 } else { 1 };
                 ensure!(
-                    self.keys + out.keys.len() + count <= MAX_KEYS,
+                    self.keys + out.keys.len() + count <= NATIVE_MAX_KEYS,
                     "too many socket keys"
                 );
                 let first = out.keys.len() as u32;

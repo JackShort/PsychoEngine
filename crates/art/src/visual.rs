@@ -165,7 +165,7 @@ impl Stream {
         let h = read::<u32>(&mut bytes, 4)?;
         if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
             || !addressable_geometry(h[1] as usize, h[2] as usize)
-            || h[3] as usize > MAX_KEYS
+            || h[3] as usize > max_keys(native)
             || h[1] == 0
             || h[2] == 0
             || h[2] % 3 != 0
@@ -212,7 +212,7 @@ impl Stream {
     }
     pub fn validate_for(&self, native: bool) -> Result<(), String> {
         if !addressable_geometry(self.vertices.len(), self.indices.len())
-            || self.keys.len() > MAX_KEYS
+            || self.keys.len() > max_keys(native)
             || self.deltas.len() > max_morph_deltas(native)
             || self.indices.len() % 3 != 0
             || self

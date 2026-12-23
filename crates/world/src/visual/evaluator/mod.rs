@@ -26,7 +26,14 @@ fn angle_from_dot(dot: f32) -> f32 {
 
 pub const MAX_NODES: usize = 4096;
 pub const MAX_PALETTE: usize = 131_072;
+/// Animation keys of one scene in a build that a browser can open.
 pub const MAX_KEYS: usize = 1_000_000;
+/// The same for a desktop-only build (`game.budgets.target = "native"`). Keys
+/// stay in main memory at 20 bytes each, so this is 320 MiB.
+pub const NATIVE_MAX_KEYS: usize = 16_777_216;
+pub const fn max_keys(native: bool) -> usize {
+    if native { NATIVE_MAX_KEYS } else { MAX_KEYS }
+}
 pub const MAX_MORPH_TARGETS: usize = 256;
 pub const MAX_MORPH_ROWS: usize = 131_072;
 

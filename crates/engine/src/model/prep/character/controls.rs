@@ -234,7 +234,7 @@ pub(super) fn expressions(
             "reserved expression clip {label} already exists"
         );
         ensure!(
-            keys.len() + groups.len() <= MAX_KEYS,
+            keys.len() + groups.len() <= NATIVE_MAX_KEYS,
             "expression key budget exceeded"
         );
         let mut channels = vec![];

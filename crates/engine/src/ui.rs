@@ -165,8 +165,9 @@ pub fn cook(p: &Project, root: &Path) -> Result<Vec<u8>> {
         "No portable UI in this revision. Author one with ui.set"
     );
     validate(p)?;
-    convert(compiler::build(
+    convert(compiler::build_for(
         &p.ui,
+        p.budgets().is_native(),
         |key| assets::bytes(root, &p.assets[key]).map_err(|e| e.to_string()),
         |key| {
             let asset = &p.assets[key];

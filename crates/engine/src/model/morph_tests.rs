@@ -239,8 +239,25 @@ fn a_model_above_the_portable_blend_shape_limit_is_kept_for_native_projects() {
     let back = Package::read(&a.encode().unwrap()).unwrap();
     assert_eq!(back.imported.stream.deltas.len(), records);
 
-    bundle::check_deltas("crowd", records, true).unwrap();
-    assert!(bundle::check_deltas("crowd", NATIVE_MAX_MORPH_DELTAS + 1, true).is_err());
-    let error = bundle::check_deltas("crowd", records, false).unwrap_err().to_string();
+    bundle::check_records("crowd", records, NATIVE_MAX_KEYS, true).unwrap();
+    assert!(bundle::check_records("crowd", NATIVE_MAX_MORPH_DELTAS + 1, 0, true).is_err());
+    assert!(bundle::check_records("crowd", 0, NATIVE_MAX_KEYS + 1, true).is_err());
+    let error = bundle::check_records("crowd", records, 0, false).unwrap_err().to_string();
     assert!(error.contains("\"crowd\"") && error.contains("game.budgets.target"), "{error}");
+    let error = bundle::check_records("crowd", 0, MAX_KEYS + 1, false).unwrap_err().to_string();
+    assert!(error.contains("1000001 keys") && error.contains("game.budgets.target"), "{error}");
+}
+
+#[test]
+fn animation_above_the_portable_key_limit_is_read_only_as_long_as_the_file() {
+    let mut a = convert("shape.glb", &glb(expressive_panel()), &Value::Null).unwrap();
+    a.imported.stream.keys.resize(MAX_KEYS + 1, Key { time: 0., value: [0.; 4] });
+    let bytes = a.encode().unwrap();
+    assert_eq!(Package::read(&bytes).unwrap().imported.stream.keys.len(), MAX_KEYS + 1);
+    let mut stream = vec![];
+    a.imported.stream.write(&mut stream);
+    assert!(Stream::read(&stream).is_err());
+    // A file that only claims its keys is refused before any are made.
+    stream.truncate(4096);
+    assert_eq!(Stream::read_for(&stream, true).unwrap_err(), "truncated model stream");
 }

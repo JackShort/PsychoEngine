@@ -250,7 +250,8 @@ impl Rig {
                     return Err(format!("invalid target in clip {}", clip.name));
                 }
                 records = records.saturating_add((ch.count as usize).saturating_mul(ch.stride()));
-                if records > MAX_KEYS {
+                // One rig serves every project. The build holds a scene to its own.
+                if records > NATIVE_MAX_KEYS {
                     return Err("animation key budget exceeded".into());
                 }
                 ch.validate(keys, clip.length)?;

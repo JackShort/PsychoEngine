@@ -94,15 +94,33 @@ fn replacing_art_resizes_atlas_and_preserves_text_and_planar_uvs() {
 #[test]
 fn gutters_fragmentation_and_invalid_inputs_are_checked_before_drawing() {
     assert_eq!(
-        draw::image_edge([[80, 256]; 8].into_iter()).unwrap(),
+        draw::image_edge([[80, 256]; 8].into_iter(), draw::MAX_EDGE).unwrap(),
         draw::EDGE
     );
-    assert!(draw::image_edge([[2048, 1]].into_iter()).unwrap() > draw::EDGE);
-    assert!(draw::image_edge([[1024, 2048]; 3].into_iter()).unwrap() >= 3 * 1026);
-    assert!(draw::image_edge([[2048, 2048]; 4].into_iter()).is_err());
+    assert!(draw::image_edge([[2048, 1]].into_iter(), draw::MAX_EDGE).unwrap() > draw::EDGE);
+    assert!(draw::image_edge([[1024, 2048]; 3].into_iter(), draw::MAX_EDGE).unwrap() >= 3 * 1026);
+    assert!(draw::image_edge([[2048, 2048]; 4].into_iter(), draw::MAX_EDGE).is_err());
     assert!(packet(2049, 1).is_err());
     assert!(packet(0, 1).is_err());
     assert!(
-        matches!(package::Package::open(&vec![0;32*1024*1024+1]),Err(e) if e.contains("32 MiB"))
+        matches!(package::Package::open(&vec![0;256*1024*1024+1]),Err(e) if e.contains("256 MiB"))
     );
+}
+
+#[test]
+fn a_desktop_game_can_carry_more_images_than_a_browser_game() {
+    let names = (0..12).map(|i| format!("p{i}")).collect::<Vec<_>>();
+    let source = json!({"jsx":"function view(){return <screen/>}","css":"",
+        "images":names.iter().map(|n| (n.clone(), json!(n))).collect::<serde_json::Map<_, _>>()});
+    let build = |native| {
+        package::compiler::build_for(&source, native, |_| unreachable!(), |_| {
+            Ok(package::Image { size: [1024, 1024], pixels: vec![255; 4 << 20] })
+        })
+    };
+    let error = build(false).unwrap_err();
+    assert!(error.contains("32 MiB") && error.contains("game.budgets.target"), "{error}");
+    let opened = package::Package::open(&build(true).unwrap()).unwrap();
+    assert_eq!(opened.images.len(), 12);
+    assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::NATIVE_MAX_EDGE).is_ok());
+    assert!(draw::image_edge([[2048, 2048]; 9].into_iter(), draw::MAX_EDGE).is_err());
 }

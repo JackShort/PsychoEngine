@@ -85,7 +85,7 @@ pub(super) fn push_keys(
             source.keys.pop();
         }
         ensure!(
-            source.keys.len() < MAX_KEYS,
+            source.keys.len() < NATIVE_MAX_KEYS,
             "animation key budget exceeded"
         );
         source.keys.push(Key { time, value });

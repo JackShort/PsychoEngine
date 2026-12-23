@@ -628,7 +628,7 @@ fn read_clip(
                 && input.data_type() == T::F32
                 && valid
                 && output.count() == input.count() * stride
-                && source.keys.len() + output.count() <= MAX_KEYS,
+                && source.keys.len() + output.count() <= NATIVE_MAX_KEYS,
             "invalid or excessive animation samples"
         );
         let reader = channel.reader(|b| buffers.get(b.index()).map(Vec::as_slice));

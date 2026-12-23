@@ -31,6 +31,7 @@ fn build_limits(budgets: &world::ResolvedBudgets) -> Value {
         "placedGroups": ref_limits.placed_groups,
         "cutIndices": ref_limits.cut_indices,
         "morphDeltas": art::visual::max_morph_deltas(budgets.is_native()),
+        "animationKeys": world::visual::evaluator::max_keys(budgets.is_native()),
         "parts": art::visual::max_parts(budgets.is_native()),
         "sceneryVertices": scenery_vertices,
         "sceneryIndices": scenery_indices,

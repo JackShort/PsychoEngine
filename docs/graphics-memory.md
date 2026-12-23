@@ -117,6 +117,8 @@ Projects targeting desktop only (`game.budgets.target = "native"`, or the `"desk
 | Clustered placed nodes / groups | 1,048,576 / 16,384 | 4,194,304 / 65,535 |
 | Shared cut output ceiling | 16,777,216 indices | 67,108,864 indices |
 | Blend-shape records / placed parts | 4,194,304 / 65,536 | 16,777,216 / 262,144 |
+| Animation keys per level | 1,000,000 | 16,777,216 |
+| Interface package, images unpacked / atlas side | 32 MiB / 4,096 px | 256 MiB / 8,192 px |
 | Scenery & clustering vertex/index stream | Follows `game.budgets.geometry` (2.4M / 5.4M on `"web"`) | Follows `game.budgets.geometry` (unconstrained up to 32-bit addressable geometry) |
 
 At load time, the clustered geometry pool fits independently within the active GPU's `maxBufferSize` (vertices) and `maxStorageBufferBindingSize` (indices) rather than clamping the whole pool to `maxStorageBufferBindingSize`. `export.web` refuses builds targeting `"native"`. `build.plan` reports the active build ceilings under `limits`.

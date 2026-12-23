@@ -12,6 +12,9 @@ use std::rc::Rc;
 /// that area for the packing gaps, borders and dynamic font cache.
 pub const EDGE: u32 = 2048;
 pub const MAX_EDGE: u32 = EDGE * 2;
+/// A desktop-only game may fill an atlas of this side. Every desktop card
+/// takes it, and the atlas is only as large as the images need.
+pub const NATIVE_MAX_EDGE: u32 = EDGE * 4;
 const GLYPH_RESERVE: u32 = EDGE * EDGE / 4;
 pub const MAX_QUADS: usize = 16384;
 pub type Quad = [[f32; 4]; 8];
@@ -112,11 +115,11 @@ fn arrange(sizes: &[[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, Skyline)> {
 /// Use identical height ordering and gutters at cook time and on the
 /// player. Counting unpadded bytes misses both fragmentation and long
 /// narrow strips. Size stays stable across screens and camera views.
-pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>) -> Result<u32> {
+pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>, max: u32) -> Result<u32> {
     let mut sizes = images.map(|s| s.map(|n| n + 2)).collect::<Vec<_>>();
     sizes.sort_by_key(|s| std::cmp::Reverse(s[1]));
     let area = sizes.iter().map(|[w, h]| u64::from(*w) * u64::from(*h)).sum::<u64>();
-    for edge in (EDGE..=MAX_EDGE).step_by(128) {
+    for edge in (EDGE..=max).step_by(128) {
         if u64::from(edge * edge) >= area + u64::from(GLYPH_RESERVE)
             && let Some((_, sky)) = arrange(&sizes, edge)
             && sky.open() >= GLYPH_RESERVE
@@ -125,7 +128,7 @@ pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>) -> Result<u32> 
         }
     }
     Err(format!(
-        "cannot pack {} UI images ({area} padded texels) into a {MAX_EDGE} x {MAX_EDGE} atlas with {GLYPH_RESERVE} texels for text",
+        "cannot pack {} UI images ({area} padded texels) into a {max} x {max} atlas with {GLYPH_RESERVE} texels for text",
         sizes.len()
     ))
 }

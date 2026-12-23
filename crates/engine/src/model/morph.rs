@@ -71,7 +71,7 @@ impl Source {
                 && samples
                     .saturating_mul(width.div_ceil(4))
                     .saturating_add(self.keys.len())
-                    <= MAX_KEYS,
+                    <= NATIVE_MAX_KEYS,
             "invalid or excessive morph samples"
         );
         Ok(samples * width)

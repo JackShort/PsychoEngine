@@ -86,7 +86,7 @@ impl Cook<'_> {
                     ));
                 }
                 if self.deltas > max_morph_deltas(native)
-                    || self.base.keys.len() + data.stream.keys.len() > MAX_KEYS
+                    || self.base.keys.len() + data.stream.keys.len() > max_keys(native)
                 {
                     return Err("visual geometry or animation budget exceeded".into());
                 }

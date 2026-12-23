@@ -105,17 +105,23 @@ impl Package {
         })
     }
 }
-/// Hold the blend shapes of a scene to what the project's target can carry.
-pub(super) fn check_deltas(name: &str, deltas: usize, native: bool) -> Result<()> {
+/// Hold the blend shapes and animation of a scene to what the project's target
+/// can carry.
+pub(super) fn check_records(name: &str, deltas: usize, keys: usize, native: bool) -> Result<()> {
     let cap = art::visual::max_morph_deltas(native);
+    let key_cap = max_keys(native);
     let hint = if native {
-        "Reduce triangles or blend shapes"
+        ""
     } else {
-        "Reduce triangles or blend shapes, or set game.budgets.target to \"native\" for a desktop game"
+        ", or set game.budgets.target to \"native\" for a desktop game"
     };
     ensure!(
         deltas <= cap,
-        "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {cap}. {hint}"
+        "blend shape geometry exceeds scene capacity at {name:?}: {deltas} stored records (deltas and indices) > {cap}. Reduce triangles or blend shapes{hint}"
+    );
+    ensure!(
+        keys <= key_cap,
+        "animation exceeds scene capacity at {name:?}: {keys} keys > {key_cap}. Use fewer clips or a lower sampling rate{hint}"
     );
     Ok(())
 }
@@ -285,6 +291,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
     let mut models = BTreeMap::new();
     let mut contributors = Vec::new();
     let mut deltas = 0usize;
+    let mut keys = 0;
     for (name, a) in exported(p) {
         let bytes = assets::bytes(root, a)?;
         let data = Package::for_asset(a, &bytes)
@@ -413,7 +420,8 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
             detail_indices: asset.detail.indices.len(),
         });
         deltas += asset.stream.deltas.len() + asset.detail.deltas.len();
-        check_deltas(&name, deltas, p.budgets().is_native())?;
+        keys += asset.stream.keys.len();
+        check_records(&name, deltas, keys, p.budgets().is_native())?;
         models.insert(name.clone(), asset);
     }
     let usage = geometry_report(geom, &contributors);
