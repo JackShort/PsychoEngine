@@ -1,6 +1,14 @@
-//! Project art becomes immutable product buffers for this invocation.
-//! Runtime WebGPU never opens a file or invokes the cooker.
+//! A mesh and a flipbook of the project as the bytes that the shaders read.
+//! The effect carries both itself: triangles as numbers and the pictures of
+//! the sheet as `pixels`, which the authoring commands make from the PNG file.
+//! So every player draws them without opening a file.
 use super::*;
+use base64::{Engine as _,engine::general_purpose::STANDARD};
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit as inflate;
+
+/// What the renderer uploads. Empty without a mesh or a sheet.
+#[derive(Clone,Default)]
+pub struct Bank{pub forms:std::sync::Arc<Vec<u8>>,pub atlas:std::sync::Arc<Vec<u8>>}
 
 fn sha(bytes:&[u8])->String{crate::sha256::hex(bytes)}
 fn block(dst:&mut Vec<u8>,value:Vec4){
@@ -15,7 +23,7 @@ fn stream(d:&Value,field:&str)->Check<Vec<Vec3>>{
     }
     Ok(out)
 }
-fn geometry(d:&Value,files:&Files)->Check<(Value,Vec<u8>)>{
+fn geometry(d:&Value)->Check<(Value,Vec<u8>)>{
     fields(d,"fine coarse material provenance file sha256")?;
     let material=match d.get("material"){
         Some(v)=>color(v)?,
@@ -27,7 +35,6 @@ fn geometry(d:&Value,files:&Files)->Check<(Value,Vec<u8>)>{
         name(string(r,"asset")?)?;
         for label in ["revision","digest","meshId","pin"]{string(r,label)?;}
         uint(r,"piece",0,0,65535)?;
-        checked_file(d,files)?;
     }else if d.get("sha256").is_some()||d.get("file").is_some(){
         return Err("external meshes require models.mesh provenance".into())
     }
@@ -57,6 +64,7 @@ fn geometry(d:&Value,files:&Files)->Check<(Value,Vec<u8>)>{
     Ok((json!({"fine":fine.len(),"coarse":coarse.len(),"vertices":count,"material":material,
         "center":center,"diameter":diameter,"model":d["provenance"]}),raw))
 }
+#[cfg(feature="author")]
 fn checked_file<'a>(d:&Value,files:&'a Files)->Check<&'a [u8]>{
     let label=name(string(d,"file")?)?;
     let bytes=files.get(label).map(Vec::as_slice).ok_or_else(||format!("missing input {label}"))?;
@@ -64,23 +72,43 @@ fn checked_file<'a>(d:&Value,files:&'a Files)->Check<&'a [u8]>{
     if string(d,"sha256")?!=hash{return Err(format!("input {label} has sha256 {hash}"))}
     Ok(bytes)
 }
-fn sheet(d:&Value,files:&Files)->Check<(Value,Vec<u8>)>{
-    fields(d,"file sha256 columns rows frames tileWidth tileHeight padding fps colorSpace loop interpolate mask")?;
-    let data=checked_file(d,files)?;
+/// Tile width and height, then the size of the whole picture.
+fn extent(d:&Value)->Check<[u32;4]>{
     let w=uint(d,"tileWidth",0,1,4096)?;
     let h=uint(d,"tileHeight",0,1,4096)?;
-    let columns=uint(d,"columns",1,1,256)?;
-    let rows=uint(d,"rows",1,1,256)?;
+    let width=w*uint(d,"columns",1,1,256)?;
+    let height=h*uint(d,"rows",1,1,256)?;
+    if width>8192||height>8192||width*height>512*512{
+        return Err("expected at most 262144 pixels and axes <=8192".into())
+    }
+    Ok([w,h,width,height])
+}
+fn sheet(d:&Value)->Check<(Value,Vec<u8>)>{
+    fields(d,"file sha256 columns rows frames tileWidth tileHeight padding fps colorSpace loop interpolate mask pixels")?;
+    let [w,h,width,height]=extent(d)?;
+    let (columns,rows)=(width/w,height/h);
     let frames=uint(d,"frames",columns*rows,1,columns*rows)?;
     let pad=uint(d,"padding",0,0,(w.min(h)-1)/2)?;
     let fps=num(d,"fps",0.,0.,480.)?;
     let space=selector(d,"colorSpace","linear srgb","srgb")?;
     let flags=space|((flag(d,"loop")? as u32)<<1)|((flag(d,"interpolate")? as u32)<<2);
-    let width=columns*w;
-    let height=rows*h;
-    if width>8192||height>8192||width*height>512*512{
-        return Err("expected at most 262144 pixels and axes <=8192".into())
-    }
+    let Some(packed)=d.get("pixels") else{
+        return Err("the pictures are missing. Pass the PNG in files to vfx.create and use the effect that it returns".into())
+    };
+    let size=(width*height*4) as usize;
+    let rgba=packed.as_str().and_then(|s|STANDARD.decode(s).ok()).and_then(|b|inflate(&b,size).ok())
+        .filter(|b|b.len()==size).ok_or_else(||format!("pixels do not hold {width}x{height} pixels. Pass the PNG in files again"))?;
+    let mut raw=Vec::new();
+    for n in [w,h,columns,rows,frames,pad,fps.to_bits(),flags]{raw.extend(n.to_le_bytes())}
+    raw.extend(rgba);
+    Ok((json!({"asset":d["file"],"source":d["sha256"],"mask":d["mask"],"frames":frames,"columns":columns,"rows":rows,
+        "width":width,"height":height,"fps":fps,"loop":flags&2!=0,"interpolate":flags&4!=0,"padding":pad,
+        "colorSpace":if space==0{"linear"}else{"srgb"}}),raw))
+}
+#[cfg(feature="author")]
+fn pixels(d:&Value,files:&Files)->Check<Value>{
+    let [_,_,width,height]=extent(d)?;
+    let data=checked_file(d,files)?;
     let mut rgba=bake::decode_png(data,width,height,false)?;
     // A separately licensed coverage image may hide the baked background.
     // Preserve the original alpha, unassociated RGB and each file's digest.
@@ -95,14 +123,29 @@ fn sheet(d:&Value,files:&Files)->Check<(Value,Vec<u8>)>{
             out[3]=((out[3] as u32*value as u32+127)/255) as u8;
         }
     }
-    let mut raw=Vec::new();
-    for n in [w,h,columns,rows,frames,pad,fps.to_bits(),flags]{raw.extend(n.to_le_bytes())}
-    raw.extend(rgba);
-    Ok((json!({"asset":d["file"],"source":d["sha256"],"mask":d["mask"],"frames":frames,"columns":columns,"rows":rows,
-        "width":width,"height":height,"fps":fps,"loop":flags&2!=0,"interpolate":flags&4!=0,"padding":pad,
-        "colorSpace":if space==0{"linear"}else{"srgb"}}),raw))
+    Ok(json!(STANDARD.encode(miniz_oxide::deflate::compress_to_vec_zlib(&rgba,8))))
 }
-pub fn compile(doc:&Value, files:&Files, report:&mut Value, products:&mut Vec<Product>)->Check<()>{
+/// Check the files that a mesh and a sheet name, and put the pictures of the sheet into the effect.
+/// An effect that already has them needs no file.
+#[cfg(feature="author")]
+pub fn include(doc:&mut Value,files:&Files)->Check<()>{
+    if let Some(items)=doc.get_mut("members").and_then(Value::as_array_mut){
+        for m in items{if let Some(src)=m.get_mut("source"){include(src,files)?}}
+    }
+    if let Some(d)=doc.pointer("/graphics/geometry").filter(|d|d.get("provenance").is_some()){
+        checked_file(d,files).map_err(|e|format!("graphics.geometry.{e}"))?;
+    }
+    if let Some(d)=doc.pointer_mut("/graphics/sheet"){
+        let given=d["file"].as_str().is_some_and(|f|files.contains_key(f));
+        if given||d.get("pixels").is_none(){
+            let packed=pixels(d,files).map_err(|e|format!("graphics.sheet.{e}"))?;
+            d["pixels"]=packed;
+        }
+    }
+    Ok(())
+}
+pub fn compile(doc:&Value,report:&mut Value)->Check<Bank>{
+    let mut bank=Bank::default();
     let mut items=BTreeMap::new();
     let mut merged=Object::new();
     for src in std::iter::once(doc).chain(doc["members"].as_array().into_iter().flatten().map(|item|&item["source"])){
@@ -117,14 +160,13 @@ pub fn compile(doc:&Value, files:&Files, report:&mut Value, products:&mut Vec<Pr
     }
     for (name,d) in merged{
         let target=if name=="geometry"{"forms"}else{"atlas"};
-        let (mut info,bytes)=if name=="geometry"{geometry(&d,files)}else{sheet(&d,files)}
+        let (mut info,bytes)=if name=="geometry"{geometry(&d)}else{sheet(&d)}
             .map_err(|e|format!("graphics.{name}.{e}"))?;
-        info["product"]=json!(name);
         info["sha256"]=json!(sha(&bytes));
         info["bytes"]=json!(bytes.len());
-        products.push(Product::new(&name,RAW,bytes));
+        *(if name=="geometry"{&mut bank.forms}else{&mut bank.atlas})=bytes.into();
         items.insert(target,info);
     }
     report["graphics"]=json!(items);
-    Ok(())
+    Ok(bank)
 }

@@ -812,6 +812,36 @@ mod author_tests {
         let reader = decoder.read_info().unwrap();
         assert_eq!(reader.info().width, 12);
         assert_eq!(reader.info().height, 6);
+
+        // 6. An effect with this atlas and a mesh carries both to the renderer, without a file.
+        let effect = json!({"schema": 1, "id": "own", "graphics": {
+            "geometry": {"fine": [[0, 0, 0], [2, 0, 0], [0, 2, 0]], "material": [0.5, 0.25, 1, 0.75]},
+            "sheet": {"file": "atlas", "sha256": atlas_prod["sha256"], "tileWidth": 6, "tileHeight": 6, "columns": 2,
+                "frames": 2, "padding": 1, "fps": 12, "loop": true, "colorSpace": "srgb"}},
+            "emitters": [{"id": "puff", "capacity": 4, "spawn": {"rate": 1}, "init": {"life": 1, "width": 1},
+                "render": [{"type": "sprite", "appearance": "flipbook"}]}]});
+        let error = crate::cook::compile_doc(&effect, &Default::default()).err().unwrap();
+        assert!(error.contains("pictures are missing"), "{error}");
+        let made = cook_handle("create", &json!({"effect": effect, "files": {"atlas": atlas_prod["base64"]}})).unwrap();
+        let source = &made["products"].as_array().unwrap().iter().find(|p| p["id"] == "source").unwrap()["json"];
+        let compiled = crate::cook::compile_doc(source, &Default::default()).unwrap();
+        assert_eq!(made["report"]["graphics"], compiled.report["graphics"]);
+        let bank = &compiled.bank;
+        assert_eq!(bank.atlas.len(), 32 + 12 * 6 * 4);
+        let head: Vec<u32> = bank.atlas[..32].chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(head, [6, 6, 2, 1, 2, 1, 12f32.to_bits(), 3]);
+        assert_eq!(bank.atlas[32..36], [255, 64, 0, 255]);
+        assert_eq!(bank.atlas[32 + 44..32 + 48], [0, 128, 255, 255]);
+        let rows: Vec<f32> = bank.forms.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!((rows.len(), &rows[..8]), (4 * (2 + 2 * 3), &[0.5, 0.25, 1.0, 0.75, 3.0, 3.0, 3.0, 0.0][..]));
+        // The renderer uploads by this hash.
+        let mut plain = source.clone();
+        plain.as_object_mut().unwrap().remove("graphics");
+        assert_ne!(crate::cook::compile_doc(&plain, &Default::default()).unwrap().hash(), compiled.hash());
+        // Pictures that do not fill the sheet are refused.
+        let mut short = source.clone();
+        short["graphics"]["sheet"]["columns"] = json!(3);
+        assert!(crate::cook::compile_doc(&short, &Default::default()).is_err());
     }
 }
 

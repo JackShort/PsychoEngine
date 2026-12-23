@@ -17,6 +17,7 @@ mod assets;
 mod behavior;
 mod birth;
 mod fields;
+pub mod graphics;
 mod grid;
 mod inheritance;
 mod library;
@@ -29,8 +30,6 @@ mod surfaces;
 
 #[cfg(feature = "author")]
 mod explain;
-#[cfg(feature = "author")]
-mod graphics;
 #[cfg(feature = "author")]
 mod guide;
 #[cfg(feature = "author")]
@@ -82,9 +81,21 @@ pub struct CompiledEffect {
     pub plan: Box<Plan>,
     pub presentation: Vec<u8>,
     pub surfaces: Vec<u8>,
+    pub bank: graphics::Bank,
     pub report: Value,
     pub emitter_names: Vec<String>,
     pub param_slots: BTreeMap<String, u32>,
+}
+
+impl CompiledEffect {
+    /// Names everything that the simulation and the renderer take from the effect.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for part in [self.plan.encoded(), &self.presentation, &self.surfaces, &self.bank.forms, &self.bank.atlas] {
+            h.update(part);
+        }
+        *h.finalize().as_bytes()
+    }
 }
 
 pub(crate) fn projection() -> Value {
@@ -158,6 +169,7 @@ pub fn compile_doc(doc: &Value, files: &Files) -> Check<CompiledEffect> {
     resolve::include(&mut doc, files)?;
     let system = lower::compile(&doc).map_err(|e| format!("effect {}: {e}", doc["id"]))?;
     let mut report = system.report(&doc);
+    let bank = graphics::compile(&doc, &mut report)?;
     let mut products = Vec::new();
     presentation::product(&system, &mut report, &mut products);
     surfaces::product(&system, &mut report, &mut products);
@@ -176,6 +188,7 @@ pub fn compile_doc(doc: &Value, files: &Files) -> Check<CompiledEffect> {
         plan: system.plan,
         presentation,
         surfaces,
+        bank,
         report,
         emitter_names: system.names,
         param_slots: system.params,
@@ -378,6 +391,7 @@ pub fn execute(method: &str, args: &Value, files: &Files) -> Reply {
         revision = Some(decision);
     }
     resolve::include(&mut doc, files)?;
+    graphics::include(&mut doc, files)?;
     let mut system = lower::compile(&doc).map_err(|e| format!("effect {}: {e}", doc["id"]))?;
     let mut report = system.report(&doc);
     if method == "visibility" {
@@ -387,7 +401,7 @@ pub fn execute(method: &str, args: &Value, files: &Files) -> Reply {
         json_file("source", &doc),
         Product::new("config", RAW, system.data()),
     ];
-    graphics::compile(&doc, files, &mut report, &mut products)?;
+    graphics::compile(&doc, &mut report)?;
     presentation::product(&system, &mut report, &mut products);
     surfaces::product(&system, &mut report, &mut products);
     match method {

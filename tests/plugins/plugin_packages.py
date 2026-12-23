@@ -1,7 +1,8 @@
 """Run the small example of every plugin, repeat it in the exported player and look at what it draws.
 
 Each plugins/<id>/examples/use.psy must finish. The exported WebAssembly player must then reach the same digest,
-also after a seek and a restore. The picture of a plugin that draws must differ from the same scene without it.
+also after a seek and a restore. The picture of a plugin that draws must differ from the same scene without it,
+and the mesh and the flipbook of an effect must show.
     python3 tests/plugins/plugin_packages.py [ID...] [--no-pictures]
 """
 from argparse import ArgumentParser
@@ -28,6 +29,8 @@ const look=await call("scene.patch",{base:edit.revision,requestKey:ctx.task+"/lo
   }}`}]})
 return {revision:look.revision,tick:90}
 """
+# Where the mesh and the flipbook of plugins/vfx/examples/graphics.psy appear, as [x, y, width, height].
+PLACES = {"mesh": [180, 120, 118, 120], "flipbook": [342, 120, 118, 120]}
 # What these leave in the picture is large enough to measure: the least share of changed pixels.
 DRAWN = {"atmosphere": .005, "cloth": .01, "fluids": .04, "ocean": .3, "vegetation": .003, "vfx": .008}
 CLEAR = {"ocean": "water.clear"}
@@ -69,6 +72,27 @@ def look(project, name, made):
     return seen["fraction"]
 
 
+def pictures(project):
+    """The mesh and the flipbook that an effect brings along must show in its picture."""
+    call = project.call
+    source = (ROOT/"plugins/vfx/examples/graphics.psy").read_text()
+    effect = call("script.run", source=source, requestKey="effect")["result"]["effect"]
+    plain = {key: value for key, value in effect.items() if key != "graphics"}
+    base = call("script.run", source=VFX.replace("1.2,4]", "1,4]").replace("0,.7,0]", "0,1,0]"),
+                requestKey="stage")["result"]["revision"]
+    shots = []
+    for step, value in [("own", effect), ("plain", plain)]:
+        base = call("vfx.configure", base=base, value={"effect": value}, requestKey=step)["revision"]
+        shots.append(call("render.capture", revision=base, tick=45, backend="browser", resolution=[640, 360],
+                          requestKey=step + "/shot")["image"]["id"])
+    seen = {}
+    for name, region in PLACES.items():
+        difference = call("view.compare", left=shots[0], right=shots[1], region=region, threshold=6)["difference"]
+        seen[name] = difference["fraction"]
+        assert seen[name] >= .1, (name, difference)
+    return seen
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("only", nargs="*", metavar="ID")
@@ -83,3 +107,7 @@ if __name__ == "__main__":
             made, digest = play(project, examples()[name])
             drawn = f", {look(project, name, made):.1%} of the picture" if name in DRAWN and not options.no_pictures else ""
             print(f"{name}: tick {made['tick']}, {digest}{drawn}", flush=True)
+        if name == "vfx" and not options.no_pictures:
+            with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="plugin-") as folder:
+                seen = pictures(Project(args, Path(folder)))
+                print("vfx:", ", ".join(f"{part} {share:.0%} of its place" for part, share in seen.items()), flush=True)

@@ -29,7 +29,7 @@ pub mod author;
 mod tests;
 
 pub use schema::{
-    VfxBudgets, VfxConfig, VfxDecalComponent, VfxEmitterComponent, VfxFlipbookRef,
+    VfxBudgets, VfxConfig, VfxDecalComponent, VfxEmitterComponent,
     VfxInstanceSpec, VfxQualityPolicy, VfxSourceComponent,
 };
 pub use sim::VfxState;

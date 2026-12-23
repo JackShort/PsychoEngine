@@ -358,6 +358,15 @@ fn make_render_pipeline(
     })
 }
 
+/// Buffers bound in order from binding 0.
+fn buffer_group(device: &wgpu::Device, label: &str, layout: &wgpu::BindGroupLayout, buffers: &[&wgpu::Buffer]) -> wgpu::BindGroup {
+    let entries: Vec<_> = (0u32..)
+        .zip(buffers)
+        .map(|(binding, b)| wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() })
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries })
+}
+
 /// Live GPU instance for `pe-vfx` owned by `crates/render`.
 pub struct VfxRenderInstance {
     extent: [u32; 2],
@@ -368,6 +377,9 @@ pub struct VfxRenderInstance {
     has_presentation: bool,
     has_surfaces: bool,
     mesh_vertices: u32,
+    /// Whether the uploaded mesh and flipbook come from the effect.
+    own_mesh: bool,
+    own_atlas: bool,
 
     // Uniforms (separate alpha & additive params so all draws encode in one command buffer)
     uniform_alpha: wgpu::Buffer,
@@ -388,10 +400,10 @@ pub struct VfxRenderInstance {
     _links: wgpu::Buffer,
     _lengths: wgpu::Buffer,
     _scratch: wgpu::Buffer,
-    _forms: wgpu::Buffer,
+    forms: wgpu::Buffer,
     atlas: wgpu::Buffer,
     looks: wgpu::Buffer,
-    _fields: wgpu::Buffer,
+    fields: wgpu::Buffer,
     controls: wgpu::Buffer,
     endpoints: wgpu::Buffer,
     surfaces: wgpu::Buffer,
@@ -402,7 +414,9 @@ pub struct VfxRenderInstance {
     _receiver_ids: wgpu::Texture,
     receiver_ids_view: wgpu::TextureView,
 
-    // Layouts needed on resize
+    // Layouts needed on resize and for a flipbook
+    publish_bgl: wgpu::BindGroupLayout,
+    display_bgl: wgpu::BindGroupLayout,
     classify_bgl: wgpu::BindGroupLayout,
     light_bgl: wgpu::BindGroupLayout,
     veil_bgl: wgpu::BindGroupLayout,
@@ -448,6 +462,30 @@ pub struct VfxRenderInstance {
 }
 
 impl VfxRenderInstance {
+    /// Upload the mesh and the flipbook of the effect. Without them the built-in mesh and an empty sheet stay.
+    fn upload_bank(&mut self, gpu: &GpuCtx<'_>, bank: &crate::cook::graphics::Bank) {
+        if !bank.forms.is_empty() || self.own_mesh {
+            self.own_mesh = !bank.forms.is_empty();
+            let built_in = default_octahedron_geometry();
+            let forms = if self.own_mesh { bank.forms.as_slice() } else { &built_in };
+            gpu.queue.write_buffer(&self.forms, 0, forms);
+            // The second row holds the vertices of the fine and the coarse mesh and the larger of both.
+            self.mesh_vertices = f32::from_le_bytes(forms[24..28].try_into().unwrap()) as u32;
+        }
+        if !bank.atlas.is_empty() || self.own_atlas {
+            self.own_atlas = !bank.atlas.is_empty();
+            let empty = [0u8; 32];
+            let atlas = if self.own_atlas { bank.atlas.as_slice() } else { &empty };
+            if atlas.len() as u64 > self.atlas.size() {
+                self.atlas = make_storage_buf(gpu.device, "vfx_atlas", atlas.len() as u64, true);
+                self.publish_bg = buffer_group(gpu.device, "vfx_publish_bg", &self.publish_bgl, &[&self.uniform_alpha, &self.source, &self.particles, &self.atlas]);
+                self.display_bg = buffer_group(gpu.device, "vfx_display_bg", &self.display_bgl, &[&self.uniform_alpha, &self.source, &self.particles, &self.atlas, &self.looks, &self.controls, &self.extra, &self.endpoints, &self.fields]);
+                self.rebuild_scene_bind_groups(gpu.device);
+            }
+            gpu.queue.write_buffer(&self.atlas, 0, atlas);
+        }
+    }
+
     fn rebuild_scene_bind_groups(&mut self, device: &wgpu::Device) {
         self.classify_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vfx_classify_bg"),
@@ -799,31 +837,8 @@ impl RenderPlugin for VfxPlugin {
                 wgpu::BindGroupEntry { binding: 3, resource: fields.as_entire_binding() },
             ],
         });
-        let publish_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vfx_publish_bg"),
-            layout: &publish_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_alpha.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: source.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: particles.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: atlas.as_entire_binding() },
-            ],
-        });
-        let display_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vfx_display_bg"),
-            layout: &display_bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform_alpha.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: source.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: particles.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: atlas.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: looks.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: controls.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: extra.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: endpoints.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: fields.as_entire_binding() },
-            ],
-        });
+        let publish_bg = buffer_group(device, "vfx_publish_bg", &publish_bgl, &[&uniform_alpha, &source, &particles, &atlas]);
+        let display_bg = buffer_group(device, "vfx_display_bg", &display_bgl, &[&uniform_alpha, &source, &particles, &atlas, &looks, &controls, &extra, &endpoints, &fields]);
         let reset_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("vfx_reset_bg"),
             layout: &reset_bgl,
@@ -1007,6 +1022,8 @@ impl RenderPlugin for VfxPlugin {
             has_presentation: false,
             has_surfaces: false,
             mesh_vertices: DEFAULT_MESH_VERTICES,
+            own_mesh: false,
+            own_atlas: false,
             uniform_alpha,
             uniform_glow,
             source,
@@ -1023,10 +1040,10 @@ impl RenderPlugin for VfxPlugin {
             _links: links,
             _lengths: lengths,
             _scratch: scratch,
-            _forms: forms,
+            forms,
             atlas,
             looks,
-            _fields: fields,
+            fields,
             controls,
             endpoints,
             surfaces,
@@ -1034,6 +1051,8 @@ impl RenderPlugin for VfxPlugin {
             scene_copy_view,
             _receiver_ids: receiver_ids,
             receiver_ids_view,
+            publish_bgl,
+            display_bgl,
             classify_bgl,
             light_bgl,
             veil_bgl,
@@ -1133,6 +1152,7 @@ impl RenderPluginInstance for VfxRenderInstance {
             }
             if vfx.config_hash != self.uploaded_config_hash {
                 self.uploaded_config_hash = vfx.config_hash;
+                self.upload_bank(gpu, &vfx.bank);
                 if !vfx.presentation_code.is_empty() {
                     let max_bytes = LOOKS_WORDS * 4;
                     let len = vfx.presentation_code.len().min(max_bytes);
@@ -1351,6 +1371,8 @@ impl RenderPluginInstance for VfxRenderInstance {
             "activeVeils": self.veil_count,
             "presentationActive": self.has_presentation,
             "surfaceFiltersActive": self.has_surfaces,
+            "ownMesh": self.own_mesh,
+            "ownFlipbook": self.own_atlas,
             "computePipelines": 8,
             "renderPipelines": 8,
             "slots": SLOTS,

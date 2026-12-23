@@ -43,33 +43,6 @@ impl Default for VfxBudgets {
     }
 }
 
-/// Optional flipbook texture atlas binding in `VfxConfig`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
-pub struct VfxFlipbookRef {
-    pub asset: String,
-    pub columns: u32,
-    pub rows: u32,
-    pub frames: u32,
-    pub fps: f32,
-    pub loop_playback: bool,
-    pub interpolate: bool,
-}
-
-impl Default for VfxFlipbookRef {
-    fn default() -> Self {
-        Self {
-            asset: String::new(),
-            columns: 1,
-            rows: 1,
-            frames: 1,
-            fps: 24.0,
-            loop_playback: true,
-            interpolate: true,
-        }
-    }
-}
-
 /// An initial VFX instance automatically launched during `SimPlugin::init()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -130,9 +103,6 @@ pub struct VfxConfig {
     pub instances: Vec<VfxInstanceSpec>,
     /// Runtime capacity, light, raycast, and quality admission budgets.
     pub budgets: VfxBudgets,
-    /// Optional flipbook texture atlas reference.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub flipbook: Option<VfxFlipbookRef>,
     /// Global reduced-flash comfort mode default.
     pub reduced_flash: bool,
 }
@@ -145,7 +115,6 @@ impl Default for VfxConfig {
             effect: None,
             instances: Vec::new(),
             budgets: VfxBudgets::default(),
-            flipbook: None,
             reduced_flash: false,
         }
     }
@@ -430,24 +399,6 @@ impl VfxBudgets {
     }
 }
 
-impl VfxFlipbookRef {
-    pub fn validate(&self) -> Result<(), String> {
-        if self.asset.trim().is_empty() {
-            return Err("vfx.flipbook.asset must be non-empty".into());
-        }
-        if self.columns == 0 || self.rows == 0 || self.frames == 0 {
-            return Err("vfx.flipbook columns, rows, and frames must be >= 1".into());
-        }
-        if self.frames > self.columns.saturating_mul(self.rows) {
-            return Err("vfx.flipbook.frames cannot exceed columns * rows".into());
-        }
-        if !self.fps.is_finite() || !(0.0..=240.0).contains(&self.fps) {
-            return Err("vfx.flipbook.fps must be finite and in 0..=240".into());
-        }
-        Ok(())
-    }
-}
-
 impl VfxInstanceSpec {
     pub fn validate(&self, idx: usize) -> Result<(), String> {
         if !self.position.iter().all(|v| v.is_finite() && v.abs() <= 10_000.0) {
@@ -591,9 +542,6 @@ impl VfxEmitterComponent {
 impl VfxConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.budgets.validate()?;
-        if let Some(fb) = &self.flipbook {
-            fb.validate()?;
-        }
         if self.preset.is_some() && self.effect.is_some() {
             return Err("vfx config cannot specify both 'preset' and 'effect'".into());
         }
@@ -866,11 +814,7 @@ pub fn compile_project_vfx(project: &Project) -> Result<ProjectVfxBundle, String
     };
 
     let compiled = cook::compile_doc(&doc, &Files::new())?;
-    let mut hash_input = Vec::new();
-    hash_input.extend_from_slice(compiled.plan.encoded());
-    hash_input.extend_from_slice(&compiled.presentation);
-    hash_input.extend_from_slice(&compiled.surfaces);
-    let config_hash = *blake3::hash(&hash_input).as_bytes();
+    let config_hash = compiled.hash();
 
     Ok(ProjectVfxBundle {
         config,

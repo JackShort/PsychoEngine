@@ -40,6 +40,8 @@ pub struct VfxState {
     pub previous_plan: Option<Box<Plan>>,
     pub presentation_code: Vec<u8>,
     pub surfaces_table: Vec<u8>,
+    /// The mesh and the flipbook of the effect, for the renderer.
+    pub bank: cook::graphics::Bank,
     pub emitter_names: Vec<String>,
     pub param_slots: BTreeMap<String, u32>,
     /// Maps FNV-1a entity key -> scene entity ID string.
@@ -169,21 +171,17 @@ impl VfxState {
     /// Reconfigure the active plan dynamically (host/script hot-reload transaction).
     pub fn reconfigure_plan(
         &mut self,
-        new_plan: Box<Plan>,
-        presentation_code: Vec<u8>,
-        surfaces_table: Vec<u8>,
+        new: cook::CompiledEffect,
     ) -> engine::transition::Report {
-        let old_plan = std::mem::replace(&mut self.plan, new_plan);
+        let hash = new.hash();
+        let old_plan = std::mem::replace(&mut self.plan, new.plan);
         let report = self.runtime.reconfigure(&old_plan, &self.plan);
         if report.status == engine::ACCEPTED {
             self.previous_plan = Some(old_plan);
-            self.presentation_code = presentation_code;
-            self.surfaces_table = surfaces_table;
-            let mut hash_in = Vec::new();
-            hash_in.extend_from_slice(self.plan.encoded());
-            hash_in.extend_from_slice(&self.presentation_code);
-            hash_in.extend_from_slice(&self.surfaces_table);
-            self.config_hash = *blake3::hash(&hash_in).as_bytes();
+            self.presentation_code = new.presentation;
+            self.surfaces_table = new.surfaces;
+            self.bank = new.bank;
+            self.config_hash = hash;
             let prev = self.prior_lamps;
             self.rebuild_derived_outputs(&prev);
         } else {
@@ -708,6 +706,7 @@ impl SimPlugin for VfxPlugin {
             previous_plan: None,
             presentation_code: bundle.compiled.presentation,
             surfaces_table: bundle.compiled.surfaces,
+            bank: bundle.compiled.bank,
             emitter_names: bundle.compiled.emitter_names,
             param_slots: bundle.compiled.param_slots,
             entity_keys,
@@ -1181,8 +1180,7 @@ impl SimPlugin for VfxPlugin {
                     return Ok(reconfigure_report_json(report));
                 };
                 let compiled = cook::compile_doc(&doc, &cook::Files::new())?;
-                let report =
-                    s.reconfigure_plan(compiled.plan, compiled.presentation, compiled.surfaces);
+                let report = s.reconfigure_plan(compiled);
                 Ok(reconfigure_report_json(report))
             }
             "startPriority" => {

@@ -48,8 +48,18 @@ These are single programs for `script.run`. They leave the project alone.
 - [quickstart.psy](examples/quickstart.psy) writes an effect twice, as a document and with the [builder](examples/lib/effect.psy).
 - [sweep.psy](examples/sweep.psy) draws two flows at three times and three distances. [compare.psy](examples/compare.psy) compares the pictures of two effects.
 - [rosette.psy](examples/rosette.psy) places particles at birth, [impact.psy](examples/impact.psy) answers a contact, [grid.psy](examples/grid.psy) bends the picture with a field and [field.psy](examples/field.psy) pushes particles with a vector field.
+- [graphics.psy](examples/graphics.psy) gives particles a mesh and a flipbook of your own.
 - [decals.psy](examples/decals.psy) projects marks onto chosen materials. [force-frames.psy](examples/force-frames.psy) lets a force move with its source.
 - [repair.psy](examples/repair.psy) finds a fault, repairs it and checks the repair.
+
+## Use your own mesh and flipbook
+
+One `graphics.geometry` and one `graphics.sheet` serve all emitters of an effect. The first shapes the particles of a `{"type":"mesh"}` renderer. The second fills the sprites of `{"type":"sprite","appearance":"flipbook"}`.
+
+- **Mesh.** `fine` holds 3 to 768 corners, three for each triangle. `coarse` is optional and draws particles smaller than 16 pixels. `material` is linear red, green and blue plus the roughness, and the tint of the particle multiplies it. The mesh is centred and scaled to the width of the particle.
+- **Flipbook.** `file` and `sha256` name a PNG that you pass in `files`. Add `tileWidth`, `tileHeight`, `columns` and `rows`, and `padding` if every tile has a border. The whole sheet may have 262,144 pixels. `fps` plays the frames at that rate. Without it they spread over the life of the particle. `loop`, `interpolate` and `colorSpace:"srgb"` are optional. The atlas of `vfx.bake` fits.
+
+`vfx.create` puts the pictures into the effect, as `graphics.sheet.pixels`. Take the effect from its product `source` for `vfx.configure`. No player then opens a file, and the browser and the desktop draw the same texels. [graphics.psy](examples/graphics.psy) does all of this.
 
 ## Project decals onto selected materials
 

@@ -176,10 +176,12 @@ pub fn describe(a:&Value)->Check<Value>{
                 "admission":"16 lamps per project, priority descending then particle ID ascending. No screen light on suppression. Query lightStats for submitted and suppressed counts. World and film lights take precedence at the host."},
             "appearance":["generic","water","flame","leaf","mist","flipbook"],
             "align":["camera","velocity","axis"],"blend":["alpha","add"],
-            "geometry":"graphics.geometry takes fine and optional coarse nonindexed triangle positions, 3..768 vertices each. material is linear RGB plus roughness. Models require provenance, file and sha256.",
-            "sheet":"graphics.sheet takes file, sha256, tileWidth, tileHeight, rows, columns, padding, frames, fps, loop, colorSpace and interpolate. The pixel budget is 262144 including padding.",
+            "geometry":"graphics.geometry takes fine and optional coarse nonindexed triangle positions, 3..768 vertices each. material is linear RGB plus roughness. The mesh is centred and scaled to the width of the particle. A particle smaller than 16 pixels uses the coarse one. Models require provenance, file and sha256.",
+            "sheet":"graphics.sheet takes file, sha256, tileWidth, tileHeight, rows, columns, padding, frames, fps, loop, colorSpace and interpolate. A tile includes its padding on every side. The pixel budget is 262144. Without fps the frames spread over the life of the particle. Sprites with appearance flipbook show it.",
             "mask":"Optional sheet.mask takes a matching file, sha256, channel (red, green, blue or alpha) and invert flag. Existing alpha multiplies coverage.",
-            "drawn":"The renderer draws display programs, decal filters and the built-in particle shapes. It does not draw graphics.geometry or graphics.sheet yet: check them here, use the built-in shapes in the game.",
+            "files":"Pass the PNG in files, 8-bit RGB or RGBA. The product source then holds the pictures in graphics.sheet.pixels, so that effect needs no file. Configure that one.",
+            "without":"Particles with a mesh draw a built-in octahedron without graphics.geometry. Flipbook sprites draw nothing without graphics.sheet.",
+            "program":program(include_str!("../../examples/graphics.psy")),
             "projection":projection()
         }),
         "quality"=>json!({

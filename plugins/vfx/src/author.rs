@@ -214,7 +214,7 @@ pub fn register_vfx_commands(reg: &mut CommandRegistry) -> Result<()> {
         effect: "edit",
         signature: "base level? value:object",
         result: "revision details:object",
-        summary: "Set game.pluginConfigs.vfx with a preset, authored effect document, budgets, flipbook reference, or initial instances.",
+        summary: "Set game.pluginConfigs.vfx with a preset, authored effect document, budgets, or initial instances.",
         handler: Arc::new(|ctx: &AuthorCtx<'_>, args: &Value| {
             ctx.edit("vfx.configure", args, |proj| {
                 apply_vfx_edit(proj, "vfx.configure", args)
