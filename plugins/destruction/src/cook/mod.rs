@@ -260,11 +260,11 @@ pub fn handle(method: &str, args: &Value, files: &Files<'_>) -> Reply {
                     "innerBox":"Conservative interior box fit. Read coverage for each owner.",
                     "convex":"Require exact closed geometry for every owner. Requires host convex shape support.",
                     "auto":"Keep a box for non-convex owners and report the reason. Requires host convex shape support."},
-                  "sourceAsset":"Use the model pin and fitted mesh reconstructed by fittedSolid in cook/fitted.psy. Publish with cook/publish.psy after review.",
+                  "sourceAsset":"Pass the mesh of the model in metres, fitted to the size it has in the scene.",
                   "products":{"source":"Editable solid recipe","geometry":"Mass, interfaces and prepared owner shapes","binding":"Public runtime controller","surfaces":"Per-piece indexed geometry with inner and outer material slots","probe":"Isolated one-tick body check"},
                   "limits":{"triangles":512,"surfaceTriangles":4096,"surfaceAssets":96,"verticesPerConvexBody":64,"selectionPieces":32}
                 },
-                "compile":"Supply the returned binding to destructionCreate and destructionMount. Use the controller with destructionControl. Read the probe through plugin.run."});
+                "compile":"Put the returned records on the entities under PluginData. Pass the controller to destructionControl in the game script."});
             Ok((
                 description.clone(),
                 vec![product("reference", &description)],
