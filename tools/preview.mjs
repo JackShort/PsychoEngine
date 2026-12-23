@@ -383,8 +383,8 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     const lens=resolveLens()
     let tension=0
     try{
-      const hud=JSON.parse(g.hud())
-      if(typeof hud?.tension==='number')tension=Math.max(0,Math.min(1,hud.tension))
+      const value=JSON.parse(g.hud()).play?.tension
+      if(typeof value==='number')tension=Math.max(0,Math.min(1,value))
     }catch{}
     const sample=(t-baseTick)*800
     const batch=JSON.parse(g.events(eventCursor))

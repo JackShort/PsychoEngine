@@ -1,6 +1,6 @@
 """Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
 away from it, then put a wall in between. Capture a trip to another level and back in both, and
-film a jump to a cell that no scene names."""
+film a jump to a cell that no scene names. An ambient bed follows the tension of the game."""
 from argparse import ArgumentParser
 from pathlib import Path
 import struct
@@ -153,6 +153,40 @@ def wall(client, folder):
     assert all(abs(n / b - 1) < .01 for n, b in zip(*heard.values())), heard
 
 
+def tension(client, folder):
+    """The crowd is 2.6 times as loud at full tension. Its texture is the same in both games."""
+    beds = {}
+    for name, value in ("calm", "0"), ("tense", "f.tick>=10&&f.tick<30?1:0"):
+        client.session = None
+        client("project.create", path=str(folder / name), template="blank", requestKey="create-" + name)
+        opened = client("session.open", project=str(folder / name), requestKey="open-" + name)
+        client.session = opened["session"]
+        source = "return {step(f){return {ui:{tension:%s},camera:{eye:[0,1,1],target:[0,1,0],fov:50}}}}" % value
+        play = dict(state={}, audio=dict(reverb=0, ambient=dict(preset="crowd", gain=.3)))
+        ops = [dict(op="game.set", field="play", value=play), dict(op="script.set", id="game", source=source)]
+        revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey=name)["revision"]
+        job = await_build(client, client("build.create", revision=revision, requestKey="build-" + name))
+        assert job["state"] == "succeeded", job
+        run = client("run.start", revision=revision, requestKey="start-" + name)["run"]
+        client("run.step", run=run, expectedTick=0, ticks=50, requestKey="step-" + name)
+        recording = client("run.recording", run=run)["recording"]
+        for backend in "native", "browser":
+            clip = client("render.capture", build=job["build"], recording=recording, camera="$game", profile="compact",
+                          resolution=[160, 90], tick=0, warmup=0, frames=25, fps=30, audio=True, backend=backend,
+                          requestKey=f"{name}-{backend}")
+            with wave.open(clip["audioPath"]) as track:
+                def energy(tick):
+                    track.setpos(tick * 800)
+                    return sum(x[0]**2 for x in struct.iter_unpack("<h", track.readframes(4 * 800)))
+                beds[name, backend] = [energy(tick) for tick in (4, 14, 36)]
+        if name == "calm":
+            client("session.close", requestKey="close-calm")
+    for backend in "native", "browser":
+        rise = [(a / b)**.5 for a, b in zip(beds["tense", backend], beds["calm", backend])]
+        print(backend, "crowd before, during and after the tension", rise)
+        assert all(abs(got - want) < .02 for got, want in zip(rise, (1, 2.6, 1))), (backend, rise)
+
+
 TRIP = """
 return {step(f){
   const out={camera:{eye:[9,5,14],target:[0,2,0],fov:50}}
@@ -271,7 +305,7 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, room, wall, trip, crossing:
+            for test in check, room, wall, tension, trip, crossing:
                 try:
                     test(client, folder)
                 finally:
