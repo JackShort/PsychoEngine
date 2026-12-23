@@ -61,6 +61,9 @@ impl Bounds {
             max: self.max + V::splat(pad),
         }
     }
+    pub fn contains(self, other: Self) -> bool {
+        self.min.cmple(other.min).all() && self.max.cmpge(other.max).all()
+    }
     pub fn intersects(self, other: Self) -> bool {
         self.min.cmple(other.max).all() && self.max.cmpge(other.min).all()
     }

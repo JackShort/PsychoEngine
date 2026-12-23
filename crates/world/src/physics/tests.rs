@@ -2119,6 +2119,8 @@ fn cached_character_queries_include_pending_kinematic_targets() {
     assert_eq!(hits[0].id, "wall");
     assert_eq!(cache.stats().builds, 1);
 }
+#[path = "memory_tests.rs"]
+mod memory_tests;
 #[path="mass_tests.rs"]
 mod mass_tests;
 #[path = "inertia_tests.rs"]

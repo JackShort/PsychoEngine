@@ -573,8 +573,15 @@ struct Rows {
 /// asks the system for megabytes of fresh memory.
 #[derive(Default)]
 pub(super) struct Scratch {
-    /// The memory of `Memory::patches` between ticks. Always empty.
-    pub(super) patches: Vec<Witnessed>,
+    /// The memory of `Memory::patches` between ticks, with the patches of the
+    /// last solve. `recall` drops those that no longer hold.
+    patches: Vec<Witnessed>,
+    /// The bodies and the ground those patches belong to.
+    known: Vec<mesh::Identity>,
+    ground: Option<Ground>,
+    plane: Option<Plane>,
+    near: Near,
+    candidates: Vec<Pair>,
     earlier: Vec<Witnessed>,
     fresh: Vec<usize>,
     unseen: Vec<(Pair, Observation)>,
@@ -590,13 +597,49 @@ pub(super) struct Scratch {
     large: Vec<Rows>,
 }
 
+/// Flat ground as far as contacts depend on it. Other ground has none, so
+/// nothing about it is remembered.
+#[derive(Clone, Copy, PartialEq)]
+struct Ground(u32);
+
+impl Ground {
+    fn of(terrain: &Terrain) -> Option<Self> {
+        surface::plane(terrain).then(|| Self(terrain.elevation.to_bits()))
+    }
+}
+
 impl Scratch {
-    /// Take the patch memory back at the end of a tick. The next tick may
-    /// have other shapes at the same poses, so no patch may survive.
-    pub(super) fn keep(&mut self, mut patches: Vec<Witnessed>) {
-        patches.clear();
+    /// The patches that still hold at the start of a tick. A patch follows
+    /// from two definitions and two poses, and the poses are compared later.
+    /// So this is a memory of results, not state: with none of it, after a
+    /// restore or in another world, the tick computes the same patches.
+    pub(super) fn recall(&mut self, scene: &Scene, bodies: &[Rigid]) -> Vec<Witnessed> {
+        self.near.valid = false;
         self.earlier.clear();
+        let end = bodies.len() - 1;
+        let grounded = self.known.len() == end && self.ground.is_some() && self.ground == Ground::of(scene.terrain);
+        let shaped = self.plane == scene.config.plane;
+        let same = |i: usize| self.known.get(i).is_some_and(|k| bodies[i].body.is(k));
+        let mut patches = std::mem::take(&mut self.patches);
+        patches.retain(|w| {
+            let (i, j) = w.pair;
+            shaped && j <= end && same(i) && if j == end { grounded } else { same(j) }
+        });
+        patches
+    }
+    pub(super) fn keep(&mut self, patches: Vec<Witnessed>, scene: &Scene, bodies: &[Rigid]) {
         self.patches = patches;
+        self.ground = Ground::of(scene.terrain);
+        self.plane = scene.config.plane;
+        let end = bodies.len() - 1;
+        self.known.truncate(end);
+        for (k, r) in bodies[..end].iter().enumerate() {
+            match self.known.get_mut(k) {
+                Some(known) if r.body.is(known) => {}
+                Some(known) => *known = r.body.identity(),
+                None => self.known.push(r.body.identity()),
+            }
+        }
     }
 }
 
@@ -868,15 +911,15 @@ pub(super) fn solve(
     for r in bodies.iter_mut() {
         r.support = None;
     }
-    let candidates = scene.candidates(bodies, None)?;
     let Memory { patches, scratch, .. } = memory;
-    let Scratch { earlier, fresh, .. } = scratch;
+    scene.touching(bodies, &mut scratch.near, &mut scratch.candidates)?;
+    let Scratch { earlier, fresh, candidates, .. } = scratch;
     std::mem::swap(patches, earlier);
     patches.clear();
     fresh.clear();
     patches.reserve(candidates.len());
     let mut cursor = 0;
-    for pair @ (i, j) in candidates {
+    for &mut pair @ (i, j) in candidates {
         let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
         while earlier.get(cursor).is_some_and(|w| w.pair < pair) {
             cursor += 1;
@@ -1182,16 +1225,16 @@ fn solve_islands(
 
 fn finish_solve(scene: &Scene, bodies: &mut [Rigid]) -> Result<()> {
     let held = scene.held(bodies);
-    for (i, r) in bodies.iter_mut().enumerate() {
+    let weightless = scene.config.effective_gravity() == [0.; 3];
+    each(bodies, |i, r| {
         if r.sleeping
             && r.support.is_none()
             && !held.as_ref().is_some_and(|h| h[i])
             && r.body.gravity_scale != 0.
-            && scene.config.effective_gravity() != [0.; 3]
+            && !weightless
         {
             r.wake();
         }
-        r.correct()?;
-    }
-    Ok(())
+        r.correct()
+    })
 }

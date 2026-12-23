@@ -1,7 +1,9 @@
 //! Fixed-rate, kick–drift–kick integration with swept impact barriers. A local
-//! array stages the tick. No acceleration structures or solver scratch survive
-//! publication or have to be recovered when seeking a replay.
-use super::geometry::{self, Cast, Collider, Contact, Motion, Patch, surface};
+//! array stages the tick. Nothing that decides a result survives publication or
+//! has to be recovered when seeking a replay. Only buffers and the contacts of
+//! pairs that have not moved stay in memory, and a tick without them computes
+//! the same.
+use super::geometry::{self, Bounds, Cast, Collider, Contact, Motion, Patch, surface};
 use super::motion::rotation_delta;
 use super::*;
 use glam::DMat3 as Mat;
@@ -31,7 +33,7 @@ fn rotation(q: Q) -> [f32; 4] {
 }
 
 #[derive(Clone)]
-struct Rigid<'a> {
+pub(super) struct Rigid<'a> {
     id: &'a str,
     body: &'a SharedBody,
     plane: Option<Plane>,
@@ -56,7 +58,7 @@ struct Rigid<'a> {
 }
 
 impl<'a> Rigid<'a> {
-    fn new(
+    pub(super) fn new(
         id: &'a str,
         entry: &'a Entry,
         movement: Option<&Movement>,
@@ -386,32 +388,54 @@ impl Observations {
             *cursor += 1;
         }
     }
-    fn events(&self, bodies: &[Rigid], previous: &[ContactEvent]) -> Result<Vec<ContactEvent>> {
-        let mut active = previous
-            .iter()
-            .filter(|e| e.phase != ContactPhase::End)
-            .map(|e| ((e.a.as_str(), e.b.as_str()), e))
-            .collect::<BTreeMap<_, _>>();
-        let mut events = Vec::with_capacity(self.0.len());
+    fn finite(&self, bodies: &[Rigid]) -> Result<()> {
         for &((i, j), obs) in &self.0 {
-            let a = bodies[i].id;
-            let b = bodies[j].id;
             let c = obs.contact;
             if !c.p.is_finite()
                 || !c.n.is_finite()
                 || !c.gap.is_finite()
                 || !obs.impulse.is_finite()
             {
-                return Err(format!("Nonfinite contact {a}/{b}"));
+                return Err(format!("Nonfinite contact {}/{}", bodies[i].id, bodies[j].id));
             }
-            let phase = if active.remove(&(a, b)).is_some() {
-                ContactPhase::Stay
-            } else {
-                ContactPhase::Begin
+        }
+        Ok(())
+    }
+    /// The events of the tick, sorted by the two IDs like the previous ones.
+    /// Pairs that stay in contact keep the strings they have.
+    fn events(&self, bodies: &[Rigid], previous: Vec<ContactEvent>) -> Vec<ContactEvent> {
+        // Bodies are sorted by ID except for the ground, which is the last.
+        let end = bodies.len() - 1;
+        let ground = 2 * bodies[..end].partition_point(|r| r.id < GROUND_ID);
+        let place = |&k: &u32| {
+            let (i, j) = self.0[k as usize].0;
+            (i, if j == end { ground } else { 2 * j + 1 })
+        };
+        let mut order = (0..self.0.len() as u32).collect::<Vec<_>>();
+        order.sort_unstable_by_key(place);
+        let mut events = Vec::with_capacity(order.len());
+        let ended = |old: ContactEvent| ContactEvent {
+            phase: ContactPhase::End,
+            impulse: 0.,
+            penetration: 0.,
+            ..old
+        };
+        let mut previous =
+            previous.into_iter().filter(|e| e.phase != ContactPhase::End).peekable();
+        for k in order {
+            let ((i, j), obs) = self.0[k as usize];
+            let (a, b) = (bodies[i].id, bodies[j].id);
+            while let Some(old) = previous.next_if(|e| (e.a.as_str(), e.b.as_str()) < (a, b)) {
+                events.push(ended(old));
+            }
+            let c = obs.contact;
+            let (phase, a, b) = match previous.next_if(|e| e.a == a && e.b == b) {
+                Some(old) => (ContactPhase::Stay, old.a, old.b),
+                None => (ContactPhase::Begin, a.into(), b.into()),
             };
             events.push(ContactEvent {
-                a: a.into(),
-                b: b.into(),
+                a,
+                b,
                 phase,
                 sensor: obs.sensor,
                 point: vector(c.p),
@@ -420,16 +444,8 @@ impl Observations {
                 impulse: snap(obs.impulse, 1048576.),
             });
         }
-        for (_, old) in active {
-            events.push(ContactEvent {
-                phase: ContactPhase::End,
-                impulse: 0.,
-                penetration: 0.,
-                ..old.clone()
-            });
-        }
-        events.sort_unstable_by(|a, b| (&a.a, &a.b).cmp(&(&b.a, &b.b)));
-        Ok(events)
+        events.extend(previous.map(ended));
+        events
     }
 }
 
@@ -451,7 +467,15 @@ struct Memory {
     scratch: constraints::Scratch,
 }
 
+/// Use the memory of a list again for bodies with another lifetime.
+fn recycle<'b>(mut bodies: Vec<Rigid>) -> Vec<Rigid<'b>> {
+    bodies.clear();
+    bodies.into_iter().map(|_| unreachable!("the list is empty")).collect()
+}
+
 thread_local! {
+    /// The body list of the last tick on this thread, emptied.
+    static BODIES: std::cell::Cell<Vec<Rigid<'static>>> = const { std::cell::Cell::new(Vec::new()) };
     /// The buffers of the last tick on this thread.
     static SCRATCH: std::cell::Cell<Option<constraints::Scratch>> = const { std::cell::Cell::new(None) };
 }
@@ -469,8 +493,8 @@ struct Witnessed {
 const WORKER_LOAD: usize = if cfg!(debug_assertions) { 64 } else { 128 };
 /// Minimum CCD candidate pairs before parallelizing swept cast tests.
 const CCD_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 64 };
-/// Minimum body count before parallelizing half-step kick integration.
-const KICK_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 256 } else { 1024 };
+/// Minimum body count before passes over all bodies use more threads.
+const BODIES_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 64 } else { 1024 };
 /// A pair involving a box, hull, mesh or compound costs about this many
 /// pairs of spheres and capsules.
 const POLYHEDRAL: usize = 16;
@@ -494,6 +518,24 @@ pub fn set_threads(count: usize) {
     crate::parallel::set_threads(count);
 }
 
+/// Run `f` on every body. Returns the error of the lowest index.
+fn each<'a>(bodies: &mut [Rigid<'a>], f: impl Fn(usize, &mut Rigid<'a>) -> Result<()> + Sync) -> Result<()> {
+    let failed = std::sync::Mutex::new(None::<(usize, String)>);
+    crate::parallel::par_for_each_mut_chunks(bodies, BODIES_PARALLEL_THRESHOLD, 128, |start, chunk| {
+        for (k, r) in (start..).zip(chunk) {
+            if let Err(e) = f(k, r) {
+                let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
+                if failed.as_ref().is_none_or(|(first, _)| k < *first) {
+                    *failed = Some((k, e));
+                }
+                return;
+            }
+        }
+    });
+    let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
+    failed.map_or(Ok(()), |(_, e)| Err(e))
+}
+
 /// The thread count in effect.
 pub fn threads() -> usize {
     crate::parallel::configured_threads()
@@ -505,6 +547,20 @@ fn pose_bits(r: &Rigid) -> [u64; 7] {
 }
 
 use super::broad::{self, Interval};
+
+/// Pairs that may touch during one tick. They are found once with padded
+/// bounds and hold while every body stays inside its own padding.
+#[derive(Default)]
+struct Near {
+    valid: bool,
+    /// The exact bounds of this solve and the padded ones, by body index.
+    bounds: Vec<Bounds>,
+    padded: Vec<Bounds>,
+    /// Pairs of bodies in order, without the ground.
+    pairs: Vec<Pair>,
+    /// Bodies whose bounds reach the ground, in order.
+    ground: Vec<usize>,
+}
 
 struct Scene<'a> {
     fixed: Vec<Interval>,
@@ -529,11 +585,22 @@ impl<'a> Scene<'a> {
     ) -> Result<Self> {
         let mut links = vec![];
         let mut excluded = BTreeSet::new();
-        let index = |id: &str| {
-            bodies
+        // Contacts are sorted and pair neighbours, so search upward from the
+        // last body found in growing steps before the plain search.
+        let near = |from: usize, id: &str| {
+            let mut low = if bodies.get(from).is_some_and(|r| r.id <= id) { from } else { 0 };
+            let mut step = 1;
+            while bodies.get(low + step).is_some_and(|r| r.id <= id) {
+                low += step;
+                step *= 2;
+            }
+            let high = (low + step).min(bodies.len());
+            bodies[low..high]
                 .binary_search_by(|r| r.id.cmp(id))
+                .map(|k| low + k)
                 .map_err(|_| format!("Missing physics body {id}"))
         };
+        let index = |id: &str| near(0, id);
         let mut jointed = vec![false; bodies.len()];
         for joint in &config.joints {
             let pair = (index(&joint.a)?, index(&joint.b)?);
@@ -545,15 +612,17 @@ impl<'a> Scene<'a> {
             jointed[pair.1] = true;
         }
         let mut warm = vec![];
+        let mut from = 0;
         for e in previous {
             if e.phase != ContactPhase::Stay || e.sensor || e.impulse <= 0. {
                 continue;
             }
-            let i = index(&e.a)?;
+            let i = near(from, &e.a)?;
+            from = i;
             let j = if e.b == GROUND_ID {
                 bodies.len()
             } else {
-                index(&e.b)?
+                near(i, &e.b)?
             };
             // Estimate one half-kick's support load using only already
             // serialized contacts. Large impact impulses are excluded below.
@@ -620,24 +689,118 @@ impl<'a> Scene<'a> {
             && self.terrain.form != crate::Landform::Void
             && self.config.terrain_layer & r.body.mask != 0
     }
-    /// Pairs whose bounds intersect and whose filters allow contact. The
-    /// broad phase reports them in grid order. Sorting restores the stable-ID
-    /// order in which constraints are always emitted.
-    fn candidates(&self, bodies: &[Rigid], travel: Option<f64>) -> Result<Vec<Pair>> {
+    /// Whether the filters of two bodies allow contact.
+    fn allowed(&self, bodies: &[Rigid], pair: Pair) -> bool {
+        let (a, b) = (bodies[pair.0].body, bodies[pair.1].body);
+        a.layer & b.mask != 0
+            && b.layer & a.mask != 0
+            && (a.group == 0 || a.group != b.group)
+            && !self.excluded.contains(&pair)
+    }
+    /// Pairs whose bounds intersect at the current poses and whose filters
+    /// allow contact, in the stable-ID order in which constraints are always
+    /// emitted. The ground comes last among the partners of a body.
+    fn touching(&self, bodies: &[Rigid], near: &mut Near, out: &mut Vec<Pair>) -> Result<()> {
+        out.clear();
+        let end = bodies.len() - 1;
+        let empty = Bounds { min: V::ZERO, max: V::ZERO };
+        if !near.valid {
+            near.bounds.clear();
+            near.bounds.resize(end, empty);
+            near.padded.clear();
+            near.padded.resize(end, empty);
+            for &(i, b) in &self.fixed {
+                near.bounds[i] = b;
+            }
+        }
+        let left = std::sync::atomic::AtomicBool::new(!near.valid);
+        let slots = crate::parallel::SyncMutPtr::new(&mut near.bounds);
+        crate::parallel::par_ranges(self.mobile.len(), BODIES_PARALLEL_THRESHOLD, 128, |range| {
+            for &i in &self.mobile[range] {
+                let b = bodies[i].collider().bounds_in(self.config.plane).grow(MARGIN);
+                if !near.padded[i].contains(b) {
+                    left.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                // SAFETY: Every moving body is listed once.
+                unsafe { *slots.add(i) = b };
+            }
+        });
+        if left.into_inner() {
+            near.valid = self.search(bodies, near)?;
+        }
+        let flat = surface::plane(self.terrain);
+        near.ground.clear();
+        near.ground.extend(self.mobile.iter().copied().filter(|&i| {
+            self.ground(&bodies[i])
+                && (!flat || near.bounds[i].min.y <= f64::from(self.terrain.elevation))
+        }));
+        let mut ground = near.ground.iter().copied().peekable();
+        let mut paired = false;
+        for &(i, j) in &near.pairs {
+            if !near.bounds[i].intersects(near.bounds[j]) {
+                continue;
+            }
+            while let Some(k) = ground.next_if(|&k| k < i) {
+                out.push((k, end));
+            }
+            out.push((i, j));
+            paired = true;
+        }
+        if paired && out.len() + ground.len() > MAX_CANDIDATES {
+            return Err("Physics broad-phase pair budget exceeded".into());
+        }
+        out.extend(ground.map(|k| (k, end)));
+        Ok(())
+    }
+    /// List the pairs whose padded bounds intersect. Returns false when they
+    /// were too many and the list holds for the current poses only.
+    fn search(&self, bodies: &[Rigid], near: &mut Near) -> Result<bool> {
+        let tick = 1. / f64::from(crate::HZ);
+        let mut intervals = Vec::with_capacity(self.mobile.len());
+        for &i in &self.mobile {
+            let (r, b) = (&bodies[i], near.bounds[i]);
+            // Enough for a free tick and small pushes. A body that leaves its
+            // padding costs another search, not a contact.
+            let size = (b.max - b.min).max_element();
+            let pad = 0.01 + (r.v.length() + r.w.length() * size) * tick;
+            near.padded[i] = b.grow(pad.min(0.5 * size + 0.01));
+            intervals.push((i, near.padded[i]));
+        }
+        let Near { bounds, pairs, .. } = near;
+        for (padded, most) in [(true, 2 * MAX_CANDIDATES), (false, MAX_CANDIDATES)] {
+            pairs.clear();
+            if !padded {
+                intervals.iter_mut().for_each(|(i, b)| *b = bounds[*i]);
+            }
+            let found = broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
+                let pair = (i.min(j), i.max(j));
+                if self.allowed(bodies, pair) {
+                    pairs.push(pair);
+                    if pairs.len() > most {
+                        return Err("Physics broad-phase pair budget exceeded".into());
+                    }
+                }
+                Ok(())
+            });
+            if found.is_ok() || !padded {
+                pairs.sort_unstable();
+                return found.map(|()| padded);
+            }
+        }
+        unreachable!("the exact search returns")
+    }
+    /// Pairs whose bounds meet during a drift, where one of them asks for
+    /// swept tests, in stable-ID order.
+    fn swept(&self, bodies: &[Rigid], dt: f64) -> Result<Vec<Pair>> {
         let end = bodies.len() - 1;
         let mut intervals = Vec::with_capacity(self.mobile.len());
         let mut pairs = vec![];
         let flat = surface::plane(self.terrain);
         for &i in &self.mobile {
             let r = &bodies[i];
-            let b = if let Some(dt) = travel {
-                r.motion(dt).bounds_in(self.config.plane)
-            } else {
-                r.collider().bounds_in(self.config.plane)
-            }
-            .grow(MARGIN);
+            let b = r.motion(dt).bounds_in(self.config.plane).grow(MARGIN);
             if self.ground(r)
-                && (travel.is_none() || r.body.ccd)
+                && r.body.ccd
                 && (!flat || b.min.y <= f64::from(self.terrain.elevation))
             {
                 pairs.push((i, end));
@@ -648,16 +811,8 @@ impl<'a> Scene<'a> {
             return Ok(pairs);
         }
         broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
-            let (a, b) = (bodies[i].body, bodies[j].body);
-            if (travel.is_some() && !a.ccd && !b.ccd)
-                || a.layer & b.mask == 0
-                || b.layer & a.mask == 0
-                || (a.group != 0 && a.group == b.group)
-            {
-                return Ok(());
-            }
             let pair = (i.min(j), i.max(j));
-            if self.excluded.contains(&pair) {
+            if (!bodies[i].body.ccd && !bodies[j].body.ccd) || !self.allowed(bodies, pair) {
                 return Ok(());
             }
             pairs.push(pair);
@@ -734,7 +889,7 @@ impl<'a> Scene<'a> {
             let mut fraction = 1.;
             if ccd {
                 let mut touches = vec![];
-                let candidates = self.candidates(bodies, Some(left))?;
+                let candidates = self.swept(bodies, left)?;
                 let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
                     let a = &bodies[i];
                     let b = &bodies[j];
@@ -782,9 +937,7 @@ impl<'a> Scene<'a> {
             let step_dt = left * fraction;
             let any_frame = bodies.iter().any(|r| r.frame.is_some());
             if !any_frame {
-                for r in bodies.iter_mut() {
-                    r.drift(step_dt)?;
-                }
+                each(bodies, |_, r| r.drift(step_dt))?;
             } else {
                 let before: Vec<(V, Q, V, V)> =
                     bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
@@ -841,6 +994,31 @@ impl<'a> Scene<'a> {
         }
         Err("Physics CCD impact budget exceeded".into())
     }
+}
+
+/// Drift bodies in small steps and compare the padded pair list, kept as
+/// within a tick, with a search of all pairs.
+#[cfg(test)]
+pub(super) fn check_pairs(config: &PhysicsConfig, terrain: &Terrain, mut bodies: Vec<Rigid>) {
+    let scene = Scene::new(config, terrain, &bodies, &[]).unwrap();
+    let ground = bodies[0].clone();
+    bodies.push(ground);
+    let (mut near, mut found) = (Near::default(), vec![]);
+    let mut kept = 0;
+    for step in 0..12 {
+        let valid = near.valid;
+        let padded = near.padded.clone();
+        scene.touching(&bodies, &mut near, &mut found).unwrap();
+        kept += usize::from(valid && padded.iter().zip(&near.padded).all(|(a, b)| a.min == b.min && a.max == b.max));
+        let bounds = |i: usize| bodies[i].collider().bounds().grow(MARGIN);
+        let mut expected = vec![];
+        for i in 0..bodies.len() - 1 {
+            expected.extend((i + 1..bodies.len() - 1).filter(|&j| bounds(i).intersects(bounds(j))).map(|j| (i, j)));
+        }
+        assert_eq!(found, expected, "step {step}");
+        bodies.iter_mut().for_each(|r| r.drift(scene.dt).unwrap());
+    }
+    assert!((1..11).contains(&kept), "the list was kept {kept} times of 11");
 }
 
 /// Let contacting dynamic bodies become dormant as one connected island.
@@ -913,17 +1091,19 @@ pub(super) fn step(
         surface::check(terrain)?;
     }
     let gravity = vec(config.effective_gravity());
-    let mut bodies = world
-        .bodies
-        .iter()
-        .map(|(id, e)| Rigid::new(id, e, moves.get(id), config.plane))
-        .collect::<Vec<_>>();
+    let entries = world.bodies.iter().collect::<Vec<_>>();
+    let mut bodies = recycle(BODIES.take());
+    bodies.reserve(entries.len() + 1);
+    crate::parallel::par_extend(&mut bodies, &entries, BODIES_PARALLEL_THRESHOLD, |_, &(id, e)| {
+        Rigid::new(id, e, moves.get(id), config.plane)
+    });
+    let framed = entries.iter().any(|(_, e)| e.pose.frame.is_some());
     // Resolve local moving reference frames and preserve frame-relative velocity
     // across kinematic frame accelerations or turns.
-    let frame_indices: Vec<Option<usize>> = world
-        .bodies
-        .values()
-        .map(|e| {
+    let frame_indices: Vec<Option<usize>> = entries
+        .iter()
+        .filter(|_| framed)
+        .map(|(_, e)| {
             e.pose.frame.as_deref().and_then(|fid| {
                 bodies
                     .binary_search_by(|r| r.id.cmp(fid))
@@ -932,10 +1112,11 @@ pub(super) fn step(
             })
         })
         .collect();
-    let frame_starts: Vec<(V, Q, V, V)> = bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
-    for ((r, e), fi) in bodies
+    let frame_starts: Vec<(V, Q, V, V)> =
+        bodies.iter().filter(|_| framed).map(|r| (r.p, r.q, r.v, r.w)).collect();
+    for ((r, (_, e)), fi) in bodies
         .iter_mut()
-        .zip(world.bodies.values())
+        .zip(&entries)
         .zip(frame_indices)
     {
         if let Some(fi) = fi {
@@ -957,7 +1138,7 @@ pub(super) fn step(
             }
         }
     }
-    for body in &mut bodies {
+    for body in bodies.iter_mut().filter(|_| !wheels.forces.is_empty()) {
         if let Some((f, t)) = wheels.forces.get(body.id) {
             body.force += *f;
             body.torque += *t;
@@ -1005,7 +1186,7 @@ pub(super) fn step(
                 [vec([x, y, z]), vec([u, v, w])]
             })
             .collect(),
-        patches: std::mem::take(&mut scratch.patches),
+        patches: scratch.recall(&scene, &bodies),
         scratch,
     };
     let water = if config.plane.is_none() { water } else { None };
@@ -1045,35 +1226,15 @@ pub(super) fn step(
                     r.kick(gravity, terrain, f64::from(water_y), dt)?;
                 }
             }
-        } else if bodies.len() >= KICK_PARALLEL_THRESHOLD && threads() > 1 {
-            let mut errs: Vec<Option<String>> = vec![None; bodies.len()];
-            let water_f = f64::from(water_y);
-            let mut pairs: Vec<(&mut Rigid, &mut Option<String>)> =
-                bodies.iter_mut().zip(errs.iter_mut()).collect();
-            crate::parallel::par_for_each_mut_chunks(
-                &mut pairs,
-                KICK_PARALLEL_THRESHOLD,
-                32,
-                |_, chunk| {
-                    for (r, err) in chunk.iter_mut() {
-                        if let Err(e) = r.kick(gravity, terrain, water_f, dt) {
-                            **err = Some(e);
-                        }
-                    }
-                },
-            );
-            if let Some(err) = errs.into_iter().flatten().next() {
-                return Err(err);
-            }
         } else {
-            for r in bodies {
+            each(bodies, |_, r| {
                 if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
                     let (fp, fq, fv, fw) = kin[fi];
-                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
+                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)
                 } else {
-                    r.kick(gravity, terrain, f64::from(water_y), dt)?;
+                    r.kick(gravity, terrain, f64::from(water_y), dt)
                 }
-            }
+            })?;
         }
         Ok(())
     };
@@ -1085,7 +1246,7 @@ pub(super) fn step(
         kick(&mut bodies, substep + 1)?;
         constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
     }
-    memory.scratch.keep(std::mem::take(&mut memory.patches));
+    memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies);
     SCRATCH.set(Some(std::mem::take(&mut memory.scratch)));
     let held = scene.held(&bodies);
     let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
@@ -1099,39 +1260,29 @@ pub(super) fn step(
         }
         joint_impulses.push(stored);
     }
-    let outputs = bodies
-        .iter()
-        .zip(world.bodies.values())
-        .zip(quiet)
-        .map(|((r, e), ticks)| {
-            r.publish(
-                &bodies,
-                e,
-                ticks,
-                moves.get(r.id),
-                wheels.contacts.get(r.id),
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let next_frame_motions: Vec<Option<([f32; 3], [f32; 3])>> = bodies[..world.bodies.len()]
-        .iter()
-        .map(|r| {
-            let fi = r.frame?;
-            let f = &bodies[fi];
-            if !r.enabled || !r.dynamic() || r.sleeping {
-                return None;
-            }
-            let v_f = f.v + f.w.cross(r.p - f.p);
-            Some((vector(v_f), vector(f.w)))
-        })
-        .collect();
-    let events = seen.events(&bodies, &world.events)?;
-    for ((entry, (pose, quiet)), frame_motion) in world
-        .bodies
-        .values_mut()
-        .zip(outputs)
-        .zip(next_frame_motions)
-    {
+    let outputs = crate::parallel::par_try_map_indexed(
+        &entries,
+        BODIES_PARALLEL_THRESHOLD,
+        |i, &(id, e)| {
+            bodies[i].publish(&bodies, e, quiet[i], moves.get(id), wheels.contacts.get(id))
+        },
+    )?;
+    let frame_motion = |r: &Rigid| {
+        let f = &bodies[r.frame?];
+        if !r.enabled || !r.dynamic() || r.sleeping {
+            return None;
+        }
+        let v_f = f.v + f.w.cross(r.p - f.p);
+        Some((vector(v_f), vector(f.w)))
+    };
+    let frame_motions =
+        bodies[..entries.len()].iter().filter(|_| framed).map(frame_motion).collect::<Vec<_>>();
+    seen.finite(&bodies)?;
+    // Nothing fails from here on, so the tick may use up the old state.
+    let events = seen.events(&bodies, std::mem::take(&mut world.events));
+    BODIES.set(recycle(bodies));
+    let mut frame_motions = frame_motions.into_iter();
+    for (entry, (pose, quiet)) in world.bodies.values_mut().zip(outputs) {
         entry.pose = pose;
         entry.quiet = quiet;
         entry.force = [0.; 3];
@@ -1139,7 +1290,7 @@ pub(super) fn step(
         entry.target = None;
         entry.controller = None;
         entry.wheels.clear();
-        entry.frame_motion = frame_motion;
+        entry.frame_motion = frame_motions.next().flatten();
     }
     world.events = events;
     world.joint_impulses = joint_impulses;

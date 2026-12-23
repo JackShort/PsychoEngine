@@ -519,37 +519,39 @@ where
     }
 }
 
-/// Map `items` to `Vec<R>` in exact input index order.
+/// Append `f(index, item)` of every item to `out` in exact input index order.
 ///
-/// Workers write only into disjoint indexed output slots; output order never
-/// depends on thread count or scheduling.
+/// Workers write only into disjoint slots, so the order never depends on
+/// thread count or scheduling. Room reserved in `out` is used as it is. If `f`
+/// panics, the results made so far are leaked.
+pub fn par_extend<T, R, F>(out: &mut Vec<R>, items: &[T], threshold: usize, f: F)
+where
+    T: Sync,
+    R: Send,
+    F: Fn(usize, &T) -> R + Sync,
+{
+    out.reserve(items.len());
+    let slots = SyncMutPtr::new(&mut out.spare_capacity_mut()[..items.len()]);
+    par_ranges(items.len(), threshold, 1, |range| {
+        for k in range {
+            // SAFETY: Every index is in bounds and belongs to one range.
+            unsafe { (*slots.add(k)).write(f(k, &items[k])) };
+        }
+    });
+    // SAFETY: The ranges covered every index, so every slot is written.
+    unsafe { out.set_len(out.len() + items.len()) };
+}
+
+/// Map `items` to `Vec<R>` in exact input index order. See [`par_extend`].
 pub fn par_map_indexed<T, R, F>(items: &[T], threshold: usize, f: F) -> Vec<R>
 where
     T: Sync,
     R: Send,
     F: Fn(usize, &T) -> R + Sync,
 {
-    let len = items.len();
-    if len == 0 {
-        return Vec::new();
-    }
-    let workers = worker_count(len, threshold);
-    #[cfg(not(target_arch = "wasm32"))]
-    if workers > 1 {
-        let mut slots: Vec<Option<R>> = (0..len).map(|_| None).collect();
-        par_for_each_mut_chunks(&mut slots, threshold, 1, |start, chunk| {
-            for (offset, slot) in chunk.iter_mut().enumerate() {
-                let idx = start + offset;
-                *slot = Some(f(idx, &items[idx]));
-            }
-        });
-        return slots
-            .into_iter()
-            .map(|slot| slot.expect("every parallel output slot is initialized"))
-            .collect();
-    }
-    let _ = workers;
-    items.iter().enumerate().map(|(i, x)| f(i, x)).collect()
+    let mut out = Vec::new();
+    par_extend(&mut out, items, threshold, f);
+    out
 }
 
 /// Fallible [`par_map_indexed`]. Always returns the first error in canonical
