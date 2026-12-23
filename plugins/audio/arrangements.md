@@ -4,11 +4,10 @@ A score can keep two stems in phase while the player changes rooms. A source in 
 
 ## Install a score
 
-1. Start with a playable project and the installed Audio release. Review its pin with `plugin.tools`. Choose a new library name.
-2. Read [hall.json](examples/hall.json). It plays two procedural stems and an oscillator. It requires no WAVs. The optional wall has the physical body ID `partition`.
-3. Run [install.psy](examples/install.psy) with `script.run`. Supply `input.sha256` from the installed package and `input.args` containing the arrangement. Omit `input.commit` to obtain the generated script, graph definitions, workload and scene plan. Inspect those before applying them.
-4. Run it again with `input.commit:true` and, optionally, `input.document` for a custom source ID. It saves the recipe with `plugin.apply`, then links the program and graphs in one `scene.patch`. The two revision IDs are returned. If linking fails, the saved document remains available.
-5. Call the library once per simulation tick from the game script. [hall.psy](examples/hall.psy) is a complete example for an empty project. Existing games should retain their other state and merge the controller call into their own step.
+1. Read [hall.json](examples/hall.json). It plays two procedural stems and an oscillator. It needs no WAVs. The optional wall is the physical body `partition`.
+2. Pass the arrangement to `audio.arrange` as `args`. The project does not change. `report.install` has the text of a library, `source`, and the graphs and parameters, `audio`. The report also has the workload.
+3. Put both into the project with one `scene.patch`: `script.set` with the ID `install.script` and the text `install.source`, and `game.set` of `play.audio` with `install.audio`. If the game has sound already, merge the graphs and parameters into it.
+4. Call the library once per tick from the game script. [hall.psy](examples/hall.psy) does all of this in an empty project.
 
 ```js
 return {step(f){
@@ -27,17 +26,15 @@ Inspect `play.inspect.state.audio` to see the pending beat, last transition, pro
 
 ## Authoring contract
 
-The `arrange` method of `plugin.cook` accepts a version 1 document with `name`, `revision` and at least one of `music` and `acoustics`. Library, room, portal, stem, section and emitter names use up to 32 ASCII letters, digits and underscores and begin with a letter. Avoid object prototype names. Project asset and body IDs use normal engine IDs. The compiler returns a canonical `source` product and a report with the code and graphs under `install`. The generated library consists of bounded data and a fixed Psychoscript implementation.
+`audio.arrange` accepts a version 1 document with `name`, `revision` and at least one of `music` and `acoustics`. Library, room, portal, stem, section and emitter names use up to 32 ASCII letters, digits and underscores and begin with a letter. Avoid object prototype names. Project asset and body IDs use normal engine IDs. The command returns the full arrangement as the product `source` and the code and graphs under `report.install`. The generated library consists of bounded data and a fixed Psychoscript implementation.
 
-When a graph reads project audio, submit the WAVs in `files`. Use entries such as `{"id":"drone","asset":"drone"}`. IDs must match. Supply `sha256` to check a specific file before compilation. The arrangement pins all loaded bytes. Replaying a saved document uses empty arguments and an additional `{"id":"recipe","document":"hall"}` input. A branch supplies a new `revision` and replaces `music`, `acoustics` or both. It records the parent SHA-256, accepts unused assets being removed and refuses different bytes under a retained ID. Choose a new ID for replacement audio. Thirty-two files fit in one authoring request including the recipe. For thirty-two WAVs, submit the full document in `args`.
-
-The example installer refuses graph, parameter, script and library collisions. For an existing installation, compare the newly compiled `report.install` with the current bindings and stage explicit replacements. Retain unrelated graphs, parameters, SDK libraries and cues. The installer does not overwrite the game's own step script.
+When a graph reads project audio, submit the WAVs in `files`. Use entries such as `{"id":"drone","asset":"drone"}`. IDs must match. Supply `sha256` to check a specific file before compilation. The arrangement pins all loaded bytes. To change an arrangement later, pass the kept `source` as `{"id":"recipe","json":{...}}` in `files` and only a new `revision` and the changed `music` or `acoustics` in `args`. It refuses different bytes under an ID that stays. Choose a new ID for other audio. At most thirty-two files fit in one call, including the recipe.
 
 ### Sources
 
 - `{"type":"patch","node":"reed","controls":{"hz":220}}` plays an Audio instrument. `reed`, `glass` and `air` accept the controls in [synthesis.md](synthesis.md). Omitted controls use the instrument defaults.
 - `{"type":"oscillator","hz":330}` produces a reference tone at 0.1–20,000 Hz.
-- `{"type":"sample","file":"drone","start":0,"end":48000,"beats":2}` plays native sample frames in the half-open range. Omit `start` and `end` to use the entire file. Select at least four frames. Use mono or stereo PCM16 WAV at 8–96 kHz, up to 180 seconds per file and 8 MiB combined. Convert other recordings through `edit` and `plugin.bake` first. Pulse emitters play once. Other readers loop.
+- `{"type":"sample","file":"drone","start":0,"end":48000,"beats":2}` plays native sample frames in the half-open range. Omit `start` and `end` to use the entire file. Select at least four frames. Use mono or stereo PCM16 WAV at 8–96 kHz, up to 180 seconds per file and 8 MiB combined. Convert other recordings with `audio.edit` first. Pulse emitters play once. Other readers loop.
 
 ## Score clock
 
@@ -79,7 +76,7 @@ This is geometric, single-path propagation for gate timing. Ongoing gain, pan an
 
 ## Sound in motion
 
-Audio 0.2.0 can shift a sustained sound as its emitter and listener move. Try [flyby.json](examples/flyby.json) as the arrangement in the installation steps above and [flyby.psy](examples/flyby.psy) as the game's step script. The motor and its wake cross an open terrace at 69 m/s. Both voices share the path and retain their own synthesis state. No recording is required. The same arrangement is available under `examples.flyby` in the `describe` cook result.
+The controller can shift the pitch of a sustained sound as its emitter and listener move. Try [flyby.json](examples/flyby.json) as the arrangement. The motor and its wake cross an open terrace at 69 m/s. Both voices share the path and retain their own synthesis state. No recording is required. The same arrangement is available under `examples.flyby` of `audio.describe`.
 
 Put `"doppler":{}` on any sustained emitter to enable the effect. Omitting it keeps the original pitch and consumes no additional parameter. The object accepts two optional numbers.
 

@@ -2117,6 +2117,10 @@ mod author_and_cooker_tests {
         let arr_res = (cmds.get("audio.arrange").unwrap().handler)(&ctx, &json!({"args": hall})).unwrap();
         assert_eq!(arr_res["report"]["install"]["library"], "hall");
         assert!(arr_res["products"]["source"]["json"].is_object());
+        // A project takes the graphs as they are, without the DSP nodes of this plugin.
+        let ready = &arr_res["report"]["install"]["audio"];
+        assert!(!ready.to_string().contains(r#""type":"plugin""#));
+        world::audio::validate(ready).unwrap();
     }
 }
 

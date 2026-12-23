@@ -120,7 +120,7 @@ pub fn register_audio_commands(reg: &mut CommandRegistry) -> Result<()> {
         domain: "audio",
         grant: "",
         effect: "read",
-        signature: "args?:object files?:any revision? steps?:array",
+        signature: "session? args?:object files?:any revision? steps?:array",
         result: "version:integer stage recipeSha256 plan:object output sources:object rendered:boolean",
         summary: "Validate an audio edit/synthesis recipe, source hashes, WAV headers, frame budgets, and active order without rendering PCM.",
         handler: Arc::new(|ctx, args| dispatch_cook(ctx, "validate", args)),
@@ -131,7 +131,7 @@ pub fn register_audio_commands(reg: &mut CommandRegistry) -> Result<()> {
         domain: "audio",
         grant: "",
         effect: "read",
-        signature: "args?:object files?:any revision? steps?:array includeBase64?:boolean",
+        signature: "session? args?:object files?:any revision? steps?:array includeBase64?:boolean",
         result: "report:object products:object",
         summary: "Synthesize, edit, loop-repair, or click-repair stereo 48 kHz WAV audio deterministically and compute loudness, spectrum, and charts.",
         handler: Arc::new(|ctx, args| dispatch_cook(ctx, "edit", args)),
@@ -142,7 +142,7 @@ pub fn register_audio_commands(reg: &mut CommandRegistry) -> Result<()> {
         domain: "audio",
         grant: "",
         effect: "read",
-        signature: "args?:object files:any output? compare? scanClicks?:boolean includeBase64?:boolean",
+        signature: "session? revision? args?:object files:any output? compare? scanClicks?:boolean includeBase64?:boolean",
         result: "report:object products:object",
         summary: "Measure one WAV or A/B compare two on the 48 kHz stereo clock: peak/RMS/LUFS, FFT spectrum, loop seam, optional click scan, and PNG charts.",
         handler: Arc::new(|ctx, args| dispatch_cook(ctx, "analyze", args)),
@@ -153,7 +153,7 @@ pub fn register_audio_commands(reg: &mut CommandRegistry) -> Result<()> {
         domain: "audio",
         grant: "",
         effect: "read",
-        signature: "args?:object files?:any name? revision? music?:object acoustics?:object",
+        signature: "session? args?:object files?:any name? revision? music?:object acoustics?:object",
         result: "report:object products:object",
         summary: "Compile a beat-synchronous adaptive music score and room/portal/IR/Doppler acoustics into play.audio graphs, parameters, and controller library.",
         handler: Arc::new(|ctx, args| dispatch_cook(ctx, "arrange", args)),
@@ -245,8 +245,13 @@ fn dispatch_cook(ctx: &AuthorCtx<'_>, method: &str, raw_args: &Value) -> Result<
         raw_args.clone()
     };
 
-    let (report, products) =
+    let (mut report, products) =
         cook::handler(method, &inner_args, &files).map_err(anyhow::Error::msg)?;
+    // play.audio does not know the DSP nodes of this plugin. Give the caller plain nodes.
+    if let Some(audio) = report.pointer_mut("/install/audio") {
+        let own = BTreeMap::from([("audio".to_string(), crate::dsp_library())]);
+        *audio = world::audio::link_libraries(audio, &own).map_err(anyhow::Error::msg)?;
+    }
     if method == "validate" {
         return Ok(report);
     }
