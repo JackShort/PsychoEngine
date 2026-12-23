@@ -161,6 +161,10 @@ fn offline_reference_keeps_the_same_spectrum() {
             );
             assert_eq!(map.optical_depth, reference.optical_depth);
             assert!(map.pixels.iter().all(|c| c.is_finite()));
+            // The rows are shared out, and one thread makes the same table.
+            let alone = crate::parallel::with_threads(1, || Lookup::integrate(&o, s, profile));
+            let shared = crate::parallel::with_threads(4, || Lookup::integrate(&o, s, profile));
+            assert_eq!((&alone.pixels, alone.ambient), (&shared.pixels, shared.ambient));
         }
     }
 }
