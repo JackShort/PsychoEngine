@@ -147,12 +147,31 @@ impl World {
     }
 }
 
+/// Bake the missing tiles of a fresh region side by side. A tile depends on
+/// the catalog alone, so the order doesn't matter. A failed one is baked again
+/// by whoever reads it, which reports the first failure in cell order.
+#[cfg(not(target_arch = "wasm32"))]
+fn warm(w: &World, cells: &[Cell]) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cells.len());
+    std::thread::scope(|s| {
+        for _ in 0..if threads > 1 { threads } else { 0 } {
+            let work = || while let Some(&c) = cells.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let _ = w.tile(c);
+            };
+            let _ = std::thread::Builder::new().name("navigation tile".into()).stack_size(8 << 20).spawn_scoped(s, work);
+        }
+    });
+}
+
 pub(super) fn assemble_with_terrain(
     w: &Arc<World>,
     live: &Live,
     config: &walk::Config,
     terrain: Option<&crate::Terrain>,
 ) -> Result<Option<Arc<Mesh>>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    warm(w, &live.cells());
     let mut tiles = Vec::with_capacity(live.cells.len());
     for c in live.cells() {
         tiles.push((c, w.tile(c)?.ok_or("missing navigation tile")?));

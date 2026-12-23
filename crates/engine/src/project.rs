@@ -139,8 +139,15 @@ pub fn compile(p:&Project)->Result<Vec<u8>>{
     p.validate().map_err(anyhow::Error::msg)?;
     crate::kit::validate(p)?;
     let module=world::cook_rules(&crate::kit::program(p)?).map_err(anyhow::Error::msg)?;
-    world::levels::preflight(p).map_err(anyhow::Error::msg)?;
-    run(p,&module,p.game.seed,PLAYER_NONE)?;
+    // A run opens the first region of a streamed world just as the preflight
+    // does, navigation included. Only a failure needs the preflight's words.
+    let streamed=world::levels::stream::enabled(p);
+    let preflight=||world::levels::preflight(p).map_err(anyhow::Error::msg);
+    if !streamed{preflight()?;}
+    if let Err(e)=run(p,&module,p.game.seed,PLAYER_NONE){
+        if streamed{preflight()?;}
+        return Err(e)
+    }
     Ok(module)
 }
 pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,seed,seat).map_err(anyhow::Error::msg)}
