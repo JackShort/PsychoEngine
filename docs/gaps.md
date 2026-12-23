@@ -196,11 +196,10 @@ What a solution needs, read from the code and not tried:
 
 ## Shipping a desktop game
 
-- **Native faults on macOS and Linux** *Owner: Claude (Mac), in progress.* leave no report of the engine's own. A panic and an error that ends the game do. macOS keeps a crash log for every program in the Console app, Linux depends on the distribution. A signal handler could write the same text as `crates/desktop/src/crash/fault.rs`. *Investigation.*
+- **Native faults on Linux** leave no report of the engine's own. A panic and an error that ends the game do. What else is kept depends on the distribution. `crates/desktop/src/crash/signal.rs` does it for macOS and could be extended. Release builds for Linux have no frame pointers, so the calls need the unwinder instead. *Small to medium, needs a Linux computer.*
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
-- **Crash reports on macOS and Linux.** *Owner: Claude (Mac), in progress.* Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::` on a Mac, then an exported game with `--crash-test panic`.
-- **Version and copyright of a macOS bundle.** *Owner: Claude (Mac), in progress.* They are written to `Info.plist` since `game.release`, and only its text is tested. *Check only:* Get Info on a bundle exported with both.
+- **Crash reports on Linux.** Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::`, then an exported game with `--crash-test panic`.
 
 ## Not checked yet
 

@@ -289,7 +289,7 @@ An exported recording is written to `recordings/` in that folder. To import one,
 
 ## Crash reports
 
-A game that stops on an error writes a report to `crash-reports/` in the folder above. The player's message box names the file. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
+A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
 
 ```text
 Bell Yard stopped because of an error.
@@ -311,25 +311,28 @@ Stack of the main thread, innermost call first
     0  bell-yard.exe+0x29f9a7
 ```
 
-| What fails | macOS and Linux | Windows |
-| --- | --- | --- |
-| A panic in the engine or a plugin | Report | Report |
-| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack |
-| A native fault: an access violation, a stack overflow, an exception in a driver | Only what the system itself keeps | Report and a memory dump, `.dmp` |
+| What fails | macOS | Windows | Linux |
+| --- | --- | --- | --- |
+| A panic in the engine or a plugin | Report | Report | Report |
+| An error that ends the game in order, such as a graphics device that is lost for good or a damaged file | Report without a stack | Report without a stack | Report without a stack |
+| A native fault: an access violation, a stack overflow, an exception in a driver | Report | Report and a memory dump, `.dmp` | Only what the system itself keeps |
+| A call to `abort`, mostly in a library that found an error | Report | Nothing | Only what the system itself keeps |
 
 **What is left out.** The text holds neither the player's name nor the PC's. Of each path only the last part stays, or its place under a label such as `<game data>`. The dump holds the addresses on the threads' stacks and the names of the loaded libraries. Its other values, folders and text are filtered out. It still is a piece of the game's memory, so ask for it only when the text is not enough.
 
-**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. On Windows `scripts/native.sh` puts `psychoengine_player.pdb` beside the player, and it is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses a PDB of another build:
+**Reading the stack.** An exported game has no symbols, so its calls are a program and an offset. `scripts/native.sh` keeps them beside the player, in `psychoengine_player.pdb` on Windows and in `psychoengine-player.symbols` on a Mac. That file is not exported. Keep it for each version you ship. With it, this prints the report with function names, and refuses the file of another build:
 
 ```sh
-./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --pdb psychoengine_player.pdb
+./scripts/with-env python3 -B scripts/crash_symbols.py REPORT.txt --symbols psychoengine-player.symbols
 ```
 
-The dump opens in Visual Studio or WinDbg with the same PDB.
+A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 
-**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game, and with `CRASH_WINDOW=1` also in a window on a desktop nobody sees, where it reads the message box.
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game. On Windows, `CRASH_WINDOW=1` adds a run in a window on a desktop nobody sees, where it reads the message box.
 
-**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case: 101 after a panic, 1 after an error that ends the game in order, and the code of the exception after a native fault. With a console, standard error has the message too.
+**When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
+
+**On macOS** the system goes on as usual after the report. It keeps its own crash log of all threads, which the Console app lists under Crash Reports, and shows its own message, which offers to send that log to Apple. A signal that another program sends with `kill` is reported like a fault.
 
 **Limits on Windows.** The player ends itself after a report, so Windows' own error reporting does not start, and its event log has no entry for the crash. Some faults end a program before it can react, and leave no report: a heap that Windows itself finds damaged, a call to `abort` in a library, and an allocation the system refuses. A fault while the heap is locked leaves the text but no dump.
 

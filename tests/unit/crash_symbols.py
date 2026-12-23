@@ -1,6 +1,8 @@
 """Check how a crash report gets its function names, without a PDB."""
 from pathlib import Path
+import struct
 import sys
+import tempfile
 import unittest
 
 sys.dont_write_bytecode = True
@@ -34,10 +36,27 @@ class CrashSymbols(unittest.TestCase):
         self.assertIn("What happened: access violation in bell-yard.exe+0x10\n", text)
 
     def test_another_build_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "belongs to another build"):
+        with self.assertRaisesRegex(ValueError, "belong to another build"):
             symbols.explain(REPORT.replace(ID, "0" * 32), Table())
         with self.assertRaisesRegex(ValueError, "names no symbols"):
             symbols.explain(REPORT.replace("Symbols:", "Other:"), Table())
+
+    def test_a_mac_program_names_its_calls(self):
+        base, names = 0x100000000, b"\0_early\0__RNvNtCseOER2gvqSyk_11pe_vehicles5parts6update\0_source\0"
+        text, table = 32+72+24+24, 32+72+24+24+len(names)
+        entry = lambda name, kind, at: struct.pack("<IBBHQ", names.index(name), kind, 1, 0, at)
+        # The last one is for debuggers, so it is no function.
+        found = entry(b"__RNv", 0xe, base+0x40) + entry(b"_early", 0xf, base+0x10) + entry(b"_source", 0x2e, base+0x50)
+        program = (struct.pack("<8I", symbols.MACH, 0, 0, 2, 3, 120, 0, 0) + struct.pack("<II16s6Q", 0x19, 72, b"__TEXT", base, 0x1000, 0, 0, 0, 0)[:72]
+                   + struct.pack("<II16s", 0x1b, 24, bytes.fromhex(ID)) + struct.pack("<6I", 2, 24, table, 3, text, len(names)) + names + found)
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder)/"player"
+            file.write_bytes(program)
+            table = symbols.Mach(file)
+        self.assertEqual((table.id, table.name(0x0f), table.name(0x3f), table.name(0x60)), (ID, None, "early", "pe_vehicles::parts::update"))
+        report = REPORT.replace(ID+"1", ID+" (bell-yard)").replace("bell-yard.exe", "bell-yard").replace("ntdll.dll+0x30", "libsystem_c.dylib+0x30  abort")
+        named = symbols.explain(report, table)
+        self.assertIn("    0  bell-yard+0x10  early\n    1  bell-yard+0x20  early\n    2  libsystem_c.dylib+0x30  abort\n", named)
 
     def test_rust_names_are_readable(self):
         for name, want in [("RNvMsf_NtCs30y1ZcMSlec_8pe_cloth7recordsNtB5_18EntityClothRecords9load_data", "pe_cloth::records::EntityClothRecords::load_data"),
