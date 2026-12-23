@@ -5,15 +5,15 @@
 struct XpbdParams {
     gravity_dt: vec4f,    // xyz = gravity (m/s^2), w = substep dt (s)
     wind_drag: vec4f,     // xyz = wind velocity (m/s), w = aerodynamic drag coeff
-    damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off), w = time (s)
-    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end (cloth predict and finalize: substeps left of the frame, all of them), w = collider_count
+    damping_fric: vec4f,  // x = damping (1/s), y = Coulomb friction [0,1], z = max_stretch_ratio (0=off), or share of a setting's substep (hair), w = time (s)
+    counts: vec4u,        // x = node_count, y = batch_start, z = batch_end (cloth predict and finalize: substeps left of the frame, all of them; hair: the same for moves of the head), w = collider_count
     strand_cfg: vec4u,    // x = strand_count, y = bitcast<u32>(thickness), z = bitcast<u32>(ftl_damping, or lift of cloth), w = flags
 }
 
 struct SimNode {
     pos_inv_mass: vec4f, // xyz = world position, w = inv_mass (0 = pinned/root)
     prev_pos_t: vec4f,   // xyz = previous substep position (air on cloth before predict), w = strand param t or wind phase
-    vel_contact: vec4f,  // xyz = velocity (m/s), w = contact penetration depth
+    vel_contact: vec4f,  // xyz = velocity (m/s), or for a hair root the way back to where the frame began, w = contact penetration depth
     pin_rest: vec4f,     // xyz = pinned target or posed rest position, w = segment rest length (hair) / recovery
 }
 
@@ -38,7 +38,7 @@ struct ColliderGpu {
 struct StrandDescGpu {
     first_node: u32,
     node_count: u32,
-    seed: u32,
+    pad: u32,
     stiffness: f32,
 }
 
@@ -97,6 +97,11 @@ fn clamp_vec_len(v: vec3f, max_len: f32) -> vec3f {
     return v;
 }
 
+// How much of the frame's movement is still to come after this substep.
+fn way_back() -> f32 {
+    return f32(max(params.counts.y, 1u) - 1u) / f32(max(params.counts.z, 1u));
+}
+
 // Free flight over one substep, slowed by the damping.
 fn fly(n: SimNode, acc: vec3f, dt: f32) -> SimNode {
     let pos = n.pos_inv_mass.xyz;
@@ -119,9 +124,9 @@ fn xpbd_predict(@builtin(global_invocation_id) gid: vec3u) {
     }
     var n = nodes[i];
     if (n.pos_inv_mass.w <= 0.0) {
-        n.prev_pos_t = vec4f(n.pin_rest.xyz, n.prev_pos_t.w);
-        n.pos_inv_mass = vec4f(n.pin_rest.xyz, 0.0);
-        n.vel_contact = vec4f(0.0);
+        let root = n.pin_rest.xyz + n.vel_contact.xyz * way_back();
+        n.prev_pos_t = vec4f(root, n.prev_pos_t.w);
+        n.pos_inv_mass = vec4f(root, 0.0);
         nodes[i] = n;
         return;
     }
@@ -310,11 +315,9 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
     let ftl_damp = clamp(bitcast<f32>(params.strand_cfg.z), 0.0, 0.95);
     let col_count = params.counts.w;
 
-    // Lock root strictly to head-bone world target.
-    var root = nodes[first];
-    root.pos_inv_mass = vec4f(root.pin_rest.xyz, 0.0);
-    root.prev_pos_t = vec4f(root.pin_rest.xyz, root.prev_pos_t.w);
-    nodes[first] = root;
+    // Predict has locked the root to the head bone. The rest shape is as far along as the root.
+    let back = way_back();
+    let lag = nodes[first].vel_contact.xyz * back;
 
     for (var sweep = 0u; sweep < 2u; sweep = sweep + 1u) {
         for (var k = 1u; k < desc.node_count; k = k + 1u) {
@@ -327,7 +330,9 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
             let t_norm = clamp(nb.prev_pos_t.w, 0.0, 1.0);
             let shape_w = clamp(desc.stiffness * (1.0 - t_norm) * (1.0 - t_norm), 0.0, 0.5);
             if (shape_w > 1e-5) {
-                pb = mix(pb, nb.pin_rest.xyz, shape_w);
+                // The weight is for one of the setting's substeps, of which this one is a share.
+                let pull = 1.0 - pow(1.0 - shape_w, params.damping_fric.z);
+                pb = mix(pb, nb.pin_rest.xyz + lag, pull);
             }
             let rest_len = max(1e-4, nb.pin_rest.w);
             let seg = pb - pa;
@@ -347,7 +352,7 @@ fn xpbd_solve_hair_chains(@builtin(global_invocation_id) gid: vec3u) {
                 }
             }
             for (var c = 0u; c < col_count; c = c + 1u) {
-                let hit = push_out_collider(pb, colliders[c], 0.0, thickness);
+                let hit = push_out_collider(pb, colliders[c], back, thickness);
                 if (hit.hit) {
                     pb = hit.pos;
                     nb.vel_contact.w = max(nb.vel_contact.w, hit.depth);
@@ -374,7 +379,7 @@ fn xpbd_collide_and_finalize(@builtin(global_invocation_id) gid: vec3u) {
     let dt = clamp(params.gravity_dt.w, 1e-5, 0.05);
     let thickness = bitcast<f32>(params.strand_cfg.y);
     let friction = clamp(params.damping_fric.y, 0.0, 1.0);
-    let back = f32(max(params.counts.y, 1u) - 1u) / f32(max(params.counts.z, 1u));
+    let back = way_back();
     var pos = n.pos_inv_mass.xyz;
     var prev_pos = n.prev_pos_t.xyz;
     var contact_depth = n.vel_contact.w;
@@ -414,7 +419,7 @@ struct PoseSyncParams {
     carry_x: vec4f,
     carry_y: vec4f,
     carry_z: vec4f,
-    // x = node_count, y = flags (bit 0 = reset_to_rest), z = bitcast<u32>(carry), w = pad
+    // x = node_count, y = flags (bit 0 = reset_to_rest), z = bitcast<u32>(carry), w = hair (0/1)
     cfg: vec4u,
 }
 
@@ -464,6 +469,9 @@ fn xpbd_sync_pose(@builtin(global_invocation_id) gid: vec3u) {
         n.prev_pos_t = vec4f(rest_w, n.prev_pos_t.w);
         n.vel_contact = vec4f(0.0);
     } else {
+        if (pose_sync.cfg.w != 0u && n.pos_inv_mass.w <= 0.0) {
+            n.vel_contact = vec4f(n.pos_inv_mass.xyz - rest_w, 0.0);
+        }
         let carry = clamp(bitcast<f32>(pose_sync.cfg.z), 0.0, 1.0);
         if (carry > 1e-5 && n.pos_inv_mass.w > 0.0) {
             let carried_p = affine_mul_pt(

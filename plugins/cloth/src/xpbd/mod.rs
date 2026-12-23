@@ -101,7 +101,7 @@ impl ColliderGpu {
 pub struct StrandDescGpu {
     pub first_node: u32,
     pub node_count: u32,
-    pub seed: u32,
+    pub pad: u32,
     pub stiffness: f32,
 }
 
@@ -149,6 +149,20 @@ struct HairBindGpu {
 /// substep, and with it how stiff the cloth is, lasts about as long at any frame rate.
 fn cloth_substeps(params: &ClothParams, dt: f32) -> u32 {
     ((params.substeps.clamp(1, 16) as f32 * dt * 60.).round() as u32).max(1)
+}
+
+/// The same for hair, and how many of the setting's substeps one of them stands for.
+fn hair_substeps(params: &HairSimParams, dt: f32) -> (u32, f32) {
+    let asked = params.substeps.clamp(1, 12) as f32 * dt * 60.;
+    let substeps = (asked.round() as u32).max(1);
+    (substeps, asked / substeps as f32)
+}
+
+/// The head moves once in every 1/60 s of a longer frame, as it would at 60 frames per second:
+/// how many of those moves are left when `left` substeps are, and how many there are.
+fn head_moves(dt: f32, left: u32, substeps: u32) -> [u32; 2] {
+    let moves = ((dt * 60.).round() as u32).max(1);
+    [left * moves / substeps, moves]
 }
 
 /// Recorded strain-based cloth tear event.
@@ -612,7 +626,6 @@ impl XpbdClothSim {
 pub struct GuideStrandInput {
     pub rest_local_points: Vec<Vec3>,
     pub stiffness: f32,
-    pub seed: u32,
 }
 
 impl GuideStrandInput {
@@ -625,8 +638,7 @@ impl GuideStrandInput {
         let segs = segments.clamp(2, 24);
         meta.guide_roots
             .iter()
-            .enumerate()
-            .map(|(idx, root)| {
+            .map(|root| {
                 let origin = Vec3::from_array(root.position);
                 let dir = Vec3::from_array(root.direction).normalize_or(Vec3::NEG_Y);
                 let len = root.length.max(0.02);
@@ -636,7 +648,6 @@ impl GuideStrandInput {
                 Self {
                     rest_local_points: pts,
                     stiffness,
-                    seed: (idx as u32).wrapping_mul(747_796_405) ^ root.card_index,
                 }
             })
             .collect()
@@ -691,7 +702,6 @@ struct StrandRange {
     first: usize,
     count: usize,
     stiffness: f32,
-    seed: u32,
 }
 
 /// Real-time Follow-the-Leader / XPBD Verlet guide-strand hair groom solver with
@@ -751,7 +761,6 @@ impl HairStrandGroomSim {
                 first,
                 count,
                 stiffness: g.stiffness.clamp(0.0, 1.0),
-                seed: g.seed,
             });
         }
         let n = positions.len();
@@ -850,45 +859,49 @@ impl HairStrandGroomSim {
             }
         }
 
+        let before = std::mem::replace(&mut self.prev_head_transform, head_transform);
         self.head_transform = head_transform;
-        self.prev_head_transform = head_transform;
-        self.world_colliders = self
-            .local_colliders
-            .iter()
-            .map(|c| c.transform(head_transform))
-            .collect();
 
-        let substeps = self.params.substeps.clamp(1, 12);
+        let (substeps, share) = hair_substeps(&self.params, dt);
         let sub_dt = dt / substeps as f32;
         let damp = (-self.params.damping.max(0.0) * sub_dt).exp();
         let ftl_damp = self.params.ftl_damping.clamp(0.0, 0.95);
         let thickness = self.params.thickness.max(0.0);
         let friction = self.params.friction.clamp(0.0, 1.0);
 
-        for _ in 0..substeps {
+        for left in (0..substeps).rev() {
             self.time += sub_dt;
+            let [ahead, moves] = head_moves(dt, left, substeps);
+            let back = ahead as f32 / moves as f32;
+            self.world_colliders.clear();
+            self.world_colliders.extend(
+                self.local_colliders
+                    .iter()
+                    .map(|c| c.transform(head_transform).back(c.transform(before), back)),
+            );
             for s in &self.strands {
                 // 1. Lock root strictly to head bone transform.
-                let root_world = head_transform.transform_point3(self.rest_local[s.first]);
+                let root = self.rest_local[s.first];
+                let root_target = head_transform.transform_point3(root);
+                let lag = (before.transform_point3(root) - root_target) * back;
+                let root_world = root_target + lag;
                 self.positions[s.first] = root_world;
                 self.prev_positions[s.first] = root_world;
                 self.velocities[s.first] = Vec3::ZERO;
 
-                let phase = (s.seed & 0xFFFF) as f32 * 0.013;
                 // 2. Verlet prediction with gravity + spatially varying wind flutter.
                 for i in (s.first + 1)..(s.first + s.count) {
                     let pos = self.positions[i];
                     let t = self.param_t[i];
                     let flutter = 1.0
-                        + 0.35 * (self.time * 5.2 + phase + t * 4.0).sin()
-                        + 0.15 * (self.time * 9.1 - phase * 1.7 + pos.x * 3.0).cos();
+                        + 0.28 * (self.time * 4.7 + pos.x * 2.3 + pos.z * 1.9 + t * TAU).sin();
                     let wind_local = self.params.wind * flutter;
                     let v_rel = wind_local - self.velocities[i];
                     let wind_acc =
                         v_rel * (self.params.drag_coeff * (0.45 + 0.15 * v_rel.length()));
                     let vel = ((self.velocities[i] + (self.params.gravity + wind_acc) * sub_dt)
                         * damp)
-                        .clamp_length_max(35.0);
+                        .clamp_length_max(40.0);
                     self.prev_positions[i] = pos;
                     self.positions[i] = pos + vel * sub_dt;
                     self.velocities[i] = vel;
@@ -900,9 +913,10 @@ impl HairStrandGroomSim {
                         let ia = s.first + k - 1;
                         let ib = s.first + k;
                         let t = self.param_t[ib];
-                        let shape_w = (s.stiffness * (1.0 - t) * (1.0 - t)).clamp(0.0, 0.45);
+                        let shape_w = (s.stiffness * (1.0 - t) * (1.0 - t)).clamp(0.0, 0.5);
+                        let shape_w = 1.0 - (1.0 - shape_w).powf(share);
                         if shape_w > 1e-5 {
-                            let target = head_transform.transform_point3(self.rest_local[ib]);
+                            let target = head_transform.transform_point3(self.rest_local[ib]) + lag;
                             self.positions[ib] = self.positions[ib].lerp(target, shape_w);
                         }
                         let rest_len = self.rest_segment_lengths[ib];
@@ -945,7 +959,7 @@ impl HairStrandGroomSim {
                 // 4. Finalize node velocities.
                 for i in (s.first + 1)..(s.first + s.count) {
                     self.velocities[i] =
-                        ((self.positions[i] - self.prev_positions[i]) / sub_dt).clamp_length_max(35.0);
+                        ((self.positions[i] - self.prev_positions[i]) / sub_dt).clamp_length_max(40.0);
                 }
             }
         }
@@ -1113,7 +1127,6 @@ struct GpuLiveAttachment {
     emit_aux: Buffer,
     live_bind_group: w::BindGroup,
     render_vertex_count: u32,
-    max_param_slots: u32,
     bytes: usize,
 }
 
@@ -1430,7 +1443,7 @@ impl GpuXpbdRunner {
             strands.push(StrandDescGpu {
                 first_node: s.first as u32,
                 node_count: s.count as u32,
-                seed: s.seed,
+                pad: 0,
                 stiffness: s.stiffness,
             });
             for k in 0..s.count {
@@ -1563,7 +1576,6 @@ impl GpuXpbdRunner {
             emit_aux,
             live_bind_group,
             render_vertex_count: 0,
-            max_param_slots,
             bytes,
         }
     }
@@ -1575,8 +1587,7 @@ impl GpuXpbdRunner {
         hair_binds: &[HairBindGpu],
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
-        let substeps = sim.params.substeps.clamp(1, 12);
-        let max_param_slots = substeps.max(1);
+        let max_param_slots = hair_substeps(&sim.params, MAX_SIM_DT).0;
         let bufs = self.upload_hair_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
         let rest_vec: Vec<[f32; 4]> = sim
             .rest_local
@@ -1618,7 +1629,6 @@ impl GpuXpbdRunner {
             emit_aux,
             live_bind_group,
             render_vertex_count: hair_binds.len() as u32,
-            max_param_slots,
             bytes,
         }
     }
@@ -1799,7 +1809,7 @@ impl GpuXpbdRunner {
                 att.bufs.node_count,
                 u32::from(reset),
                 carry.to_bits(),
-                0,
+                1,
             ],
         };
         q.write_buffer(&att.pose_sync, 0, bytemuck::bytes_of(&pose));
@@ -1808,8 +1818,8 @@ impl GpuXpbdRunner {
         if col_count > 0 {
             let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
             for (dst, src) in cols.iter_mut().zip(local_colliders.iter().take(col_count)) {
-                let c = src.transform(head_world);
-                *dst = ColliderGpu::new(c, c);
+                let before = if reset { head_world } else { prev_head_world };
+                *dst = ColliderGpu::new(src.transform(head_world), src.transform(before));
             }
             q.write_buffer(
                 &att.bufs.colliders,
@@ -1832,12 +1842,13 @@ impl GpuXpbdRunner {
                 is_hair: true,
             };
         }
-        let substeps = params.substeps.clamp(1, att.max_param_slots.min(12));
+        let (substeps, share) = hair_substeps(params, dt);
         let sub_dt = dt / substeps as f32;
         let align = self.uniform_align as usize;
         let mut ring = vec![0u8; substeps as usize * align];
         for s in 0..substeps {
             let t_now = time + sub_dt * (s + 1) as f32;
+            let [ahead, moves] = head_moves(dt, substeps - 1 - s, substeps);
             let p = XpbdParamsGpu {
                 gravity_dt: [params.gravity.x, params.gravity.y, params.gravity.z, sub_dt],
                 wind_drag: [
@@ -1846,8 +1857,8 @@ impl GpuXpbdRunner {
                     params.wind.z,
                     params.drag_coeff,
                 ],
-                damping_fric: [params.damping, params.friction, 0.0, t_now],
-                counts: [att.bufs.node_count, 0, 0, att.bufs.collider_count],
+                damping_fric: [params.damping, params.friction, share, t_now],
+                counts: [att.bufs.node_count, ahead + 1, moves, att.bufs.collider_count],
                 strand_cfg: [
                     att.bufs.strand_count,
                     params.thickness.to_bits(),
@@ -1967,7 +1978,7 @@ impl GpuXpbdRunner {
         if dt <= 0.0 || bufs.strand_count == 0 {
             return;
         }
-        let substeps = params.substeps.clamp(1, 12);
+        let (substeps, share) = hair_substeps(params, dt);
         let sub_dt = dt / substeps as f32;
         for s in 0..substeps {
             let t_now = time + sub_dt * (s + 1) as f32;
@@ -1979,7 +1990,7 @@ impl GpuXpbdRunner {
                     params.wind.z,
                     params.drag_coeff,
                 ],
-                damping_fric: [params.damping, params.friction, 0.0, t_now],
+                damping_fric: [params.damping, params.friction, share, t_now],
                 counts: [bufs.node_count, 0, 0, bufs.collider_count],
                 strand_cfg: [
                     bufs.strand_count,
@@ -2610,7 +2621,6 @@ fn extract_guides_from_strand_mesh(
         guides.push(GuideStrandInput {
             rest_local_points: pts,
             stiffness: 0.16,
-            seed: (ci as u32).wrapping_mul(747_796_405).wrapping_add(1),
         });
     }
     if guides.is_empty() {
@@ -4204,7 +4214,6 @@ mod tests {
             guides.push(GuideStrandInput {
                 rest_local_points: pts,
                 stiffness: 0.15,
-                seed: s as u32 + 1,
             });
         }
         let skull = ClothCollider::Sphere {
@@ -4405,7 +4414,6 @@ mod tests {
             guides.push(GuideStrandInput {
                 rest_local_points: (0..=5).map(|k| root + dir * (0.05 * k as f32)).collect(),
                 stiffness: 0.12,
-                seed: s as u32 + 10,
             });
         }
         let skull = ClothCollider::Sphere {
@@ -4445,6 +4453,48 @@ mod tests {
                     pb.distance(spine)
                 );
             }
+        }
+
+        // A strand on a swinging head in wind hangs the same at any frame rate, on both solvers.
+        let strand = [GuideStrandInput {
+            rest_local_points: (0..=8).map(|k| vec3(0., -0.05 * k as f32, 0.)).collect(),
+            stiffness: 0.12,
+        }];
+        let params = HairSimParams { wind: vec3(0., 0., 4.), ..Default::default() };
+        let swing = |fps: usize, live: bool| -> Vec<f32> {
+            let head = |frame: usize| {
+                let turn = frame as f32 / fps as f32 * TAU * 1.5;
+                Mat4::from_translation(vec3(0., 0., 0.12 * turn.sin()))
+            };
+            let mut sim = HairStrandGroomSim::new(&strand, vec![], head(0), params);
+            let deltas = gpu::empty(&d, "deltas", Usage::STORAGE | Usage::COPY_DST, 256);
+            let mut att = runner.attach_hair(&d, &sim, &[], &deltas);
+            let (dt, mut angles) = (1. / fps as f32, vec![]);
+            for frame in 1..=2 * fps {
+                if live {
+                    let (now, before, time) = (head(frame), head(frame - 1), (frame - 1) as f32 * dt);
+                    let prep = runner.prepare_live_hair(&q, &mut att, now, before, &[], &params, dt, time, false, 0);
+                    let mut enc = d.create_command_encoder(&w::CommandEncoderDescriptor::default());
+                    runner.encode_live(&mut simulation_pass(&mut enc), &att, prep);
+                    q.submit([enc.finish()]);
+                    let nodes: Vec<SimNodeGpu> = read_buf(&d, &q, &att.bufs.nodes, att.bufs.node_count as usize);
+                    for (p, n) in sim.positions.iter_mut().zip(&nodes) {
+                        *p = Vec3::from_slice(&n.pos_inv_mass[..3]);
+                    }
+                } else {
+                    sim.step(head(frame), dt);
+                }
+                if frame > fps && frame % (fps / 30) == 0 {
+                    let way = sim.positions[8] - sim.positions[0];
+                    angles.push(way.z.atan2(-way.y).to_degrees());
+                }
+            }
+            angles
+        };
+        let expected = swing(60, false);
+        for (fps, live) in [(30, false), (120, false), (30, true), (60, true), (120, true)] {
+            let off = swing(fps, live).iter().zip(&expected).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+            assert!(off < 2.5, "hair at {fps} frames per second (live: {live}) hangs {off} degrees off");
         }
 
         // 3. GPU XPBD Cloth Tearing: edges exceeding max_stretch_ratio tear cleanly without NaNs.

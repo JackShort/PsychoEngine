@@ -229,4 +229,4 @@ All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes
 | `ftlDamping` | 0.6 | How much a strand holds back when its length is corrected, 0–0.95. |
 | `inertia` | 0.85 | How far the hair stays behind when the head moves, 0–1. At 0 it is carried along. |
 | `maxHeadStep` | 1.5 | Metres the head may move in one frame before the hair starts again from rest, 0.05–20. |
-| `substeps` | 3 | 1–12. |
+| `substeps` | 3 | 1–12, for 1/60 s as for cloth. |
