@@ -150,6 +150,24 @@ pub struct Draw {
     pub axis: Vec3,
     #[allow(dead_code)]
     pub actors: bool,
+    pub volume: Volume,
+}
+/// The space one lamp face draws, to leave out the casters outside it.
+#[derive(Clone, Copy, Debug)]
+pub struct Volume {
+    planes: [Vec4; 6],
+    origin: Vec3,
+    /// Distance from the lamp to the far corners.
+    far: f32,
+}
+impl Volume {
+    pub fn new(clip: &Mat4, origin: Vec3, range: f32, half: f32) -> Self {
+        Self { planes: planes(clip), origin, far: range * (1. + 2. * half.tan().powi(2)).sqrt() }
+    }
+    pub fn touches(&self, center: Vec3, radius: f32) -> bool {
+        // Most casters are far away, which the first test tells alone.
+        (center - self.origin).length_squared() <= (radius + self.far).powi(2) && inside(&self.planes, center, radius)
+    }
 }
 /// The view of the camera that decides which faces matter.
 #[derive(Clone, Copy)]
@@ -366,14 +384,17 @@ fn projection(origin: Vec3, axis: Vec3, half: f32, range: f32) -> Mat4 {
     let up = if axis.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
     Mat4::perspective_rh(2. * half, 1., near_plane(range), range) * Mat4::look_to_rh(origin, axis, up)
 }
+/// The inward planes of the frustum of a WebGPU clip matrix.
+fn planes(clip: &Mat4) -> [Vec4; 6] {
+    let r = |i: usize| clip.row(i);
+    [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)].map(|p| p / p.truncate().length().max(1e-12))
+}
+fn inside(planes: &[Vec4; 6], center: Vec3, radius: f32) -> bool {
+    planes.iter().all(|p| p.truncate().dot(center) + p.w >= -radius)
+}
 /// Whether a sphere touches the frustum of a WebGPU clip matrix.
 fn visible(clip: &Mat4, center: Vec3, radius: f32) -> bool {
-    let r = |i: usize| clip.row(i);
-    let planes = [r(3) + r(0), r(3) - r(0), r(3) + r(1), r(3) - r(1), r(2), r(3) - r(2)];
-    planes.iter().all(|p| {
-        let n = p.truncate().length().max(1e-12);
-        (p.truncate().dot(center) + p.w) / n >= -radius
-    })
+    inside(&planes(clip), center, radius)
 }
 /// One face that the camera can see, before allocation.
 struct Request {
@@ -865,7 +886,7 @@ impl Plan {
                 continue;
             }
             let key = Key { group: e.key.group ^ ((tile.x as u64) << 32 | tile.y as u64), ..e.key };
-            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, actors: e.actors };
+            let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, actors: e.actors, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
             if !self.cache {
                 if e.shown == Some(key) {
                     e.state = State::Cached;

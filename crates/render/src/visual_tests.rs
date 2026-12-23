@@ -1029,11 +1029,29 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
 }
 
 #[test]
+fn a_lamp_face_draws_only_the_instances_that_reach_into_it() {
+    let make = |start, x: f32| Pending {
+        start, count: 3, distance: x, object: Object::zeroed(), program: Program::Plain, masked: false,
+        custom_master: 0, deferred: false, reach: vec4(x, 0., 0., 0.5),
+    };
+    let mut batch = Batch { reach: Some(vec![]), ..Default::default() };
+    // The face looks along +x and ends 6 m away. Two copies stand behind it or beyond it.
+    batch.pending.extend([make(10, -3.), make(10, 2.), make(10, 4.), make(10, 9.), make(20, 5.), make(30, 40.)]);
+    let mut instances = vec![Object::zeroed(); 7];
+    batch.compile(&mut instances, false);
+    let clip = Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 1., 0.01, 6.) * Mat4::look_to_rh(Vec3::ZERO, Vec3::X, Vec3::Y);
+    let volume = crate::shadows::Volume::new(&clip, Vec3::ZERO, 6., std::f32::consts::FRAC_PI_4);
+    let runs: Vec<_> = batch.draws.iter().map(|d| (d.indices.start, batch.near(d, &volume).map(|r| r.len()).collect::<Vec<_>>())).collect();
+    assert_eq!(runs, [(10, vec![2]), (20, vec![1]), (30, vec![])]);
+    assert_eq!(batch.near(&batch.draws[0], &volume).next(), Some(8..10));
+}
+
+#[test]
 fn opaque_batch_splits_solid_before_masked_and_sorts_front_to_back() {
     let make = |start, program, masked, distance, tag: u32| {
         let mut object = Object::zeroed();
         object.meta[0] = tag;
-        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false }
+        Pending { start, count: 3, distance, object, program, masked, custom_master: 0, deferred: false, reach: Vec4::ZERO }
     };
     let mut batch = Batch::default();
     batch.pending.extend([

@@ -54,7 +54,7 @@ A face that lies outside the camera's view is culled and draws nothing. A face t
 
 ### Static casters and actors
 
-Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid, and so does a move of the [frame origin](streaming.md#floating-frame) of a streamed world. Moving a caster redraws only the faces it reaches. Wind on terrain cards redraws every face that holds them.
+Reuse requires the same projection and the same caster data within the face's range. Changing a light's colour alone leaves its depth valid, and so does a move of the [frame origin](streaming.md#floating-frame) of a streamed world. Moving a caster redraws only the faces it reaches. Wind on terrain cards redraws every face. A model that sways in the wind redraws only the faces it reaches. In a film it redraws every face.
 
 Rigged actors of the human and horse cast move every frame. When one reaches a requested face, the renderer allocates a second atlas of the same size for static casters. Static depth is drawn into it once. Each frame, every face with an actor restores its static depth into the main atlas and draws only the actors over it, so scenery is not drawn again for an actor walking past a lamp. A project without actors allocates no cache. `staticCache`, `staticBytes`, `composed` and `compositionBudget` report it.
 
@@ -161,7 +161,7 @@ Measured on an Apple M3 Max in Chromium 151 (Metal) at 960 × 540. Forward times
 | 24 mapped lights, against proxy visibility | not resolved: 2.10 against 1.83 ms, paired +0.27 ms | not resolved: 1.44 against 1.46 ms |
 | One batch of static depth, while the atlas fills | 0.10 to 0.35 ms for four 64-texel faces | 0.15 ms for two |
 
-The clock keeps one local shadow measurement per 32 frames, so the batch times rest on one to three samples. Each face draws every shadow caster of the scene, as the earlier layers did. A frame that reuses every face draws no local shadow pass at all.
+The clock keeps one local shadow measurement per 32 frames, so the batch times rest on one to three samples. Those measurements drew every shadow caster of the scene into each face. A face now draws only the instances that reach into its view. A frame that reuses every face draws no local shadow pass at all.
 
 | Memory, `bytes` | Standard | Compact | Earlier layers |
 | --- | ---: | ---: | ---: |

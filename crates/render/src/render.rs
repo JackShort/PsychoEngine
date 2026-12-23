@@ -2174,7 +2174,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.update(&self.queue,&mut f,center,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();
-      let wind=(r.world.shadow_count>0||r.world.visuals.as_ref().is_some_and(|v|v.has_wind()))&&f.weather.x!=0.;
+      // A model's stamp follows its own sway. The generated props have none.
+      // A film keeps no face where a model sways, so that no exposure shows
+      // more of them than its own draws made.
+      let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
+      let wind=sways&&f.weather.x!=0.;
       r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
       if let Some(l)=&mut r.world.land{
           l.slots(&self.queue,t,|id|r.materials.surface(id),&r.transport.heights);

@@ -190,11 +190,11 @@ impl Binding {
         p: &Programs,
         draws: &[crate::visual::Draw],
         ranges: &[crate::visual::CustomRange],
+        volume: Option<&crate::shadows::Volume>,
     ) {
         if ranges.is_empty() {
             return;
         }
-        v.bind_model_buffers(pass, false);
         for range in ranges {
             let Some(active) = p.custom.get(range.master) else { continue };
             let pair = if range.masked {
@@ -205,13 +205,15 @@ impl Binding {
             let Some((pipe, bg)) = pair else { continue };
             pass.set_pipeline(pipe);
             pass.set_bind_group(0, bg, &[]);
-            for item in &draws[range.start..range.end] {
-                pass.draw_indexed(item.indices.clone(), 0, item.instances.clone());
+            let draws = &draws[range.start..range.end];
+            match volume {
+                Some(volume) => v.draw_near(pass, draws, volume),
+                None => v.draw_slice(pass, draws, false),
             }
         }
     }
     /// Terrain, instances and models for local light shadows.
-    pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, _distant: Option<usize>) {
+    pub fn draw_static(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, volume: &crate::shadows::Volume) {
         pass.set_pipeline(&p.fixed[0]);
         pass.set_bind_group(0, &self.fixed, &[]);
         pass.set_vertex_buffer(0, geo.fixed.slice(..));
@@ -227,9 +229,9 @@ impl Binding {
             if !builtin.is_empty() {
                 pass.set_pipeline(&program.shadow[0]);
                 pass.set_bind_group(0, binding, &[]);
-                v.draw_slice(pass, builtin, false);
+                v.draw_near(pass, builtin, volume);
             }
-            self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges());
+            self.draw_custom_ranges(pass, v, p, v.shadow_draws_slice(), v.custom_shadow_ranges(), Some(volume));
         }
     }
     fn draw_land(&self, pass: &mut w::RenderPass<'_>, geo: &Resources, p: &Programs, list: usize) {
@@ -258,7 +260,7 @@ impl Binding {
                 pass.set_bind_group(0, binding, &[]);
                 v.draw_slice(pass, builtin, false);
             }
-            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false));
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
         }
     }
     /// Dynamic casters of one frustum-culled sun cascade (distant or detail).
@@ -288,7 +290,7 @@ impl Binding {
                 pass.set_bind_group(0, binding, &[]);
                 v.draw_slice(pass, builtin, false);
             }
-            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true));
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
         }
     }
     /// Both static and dynamic casters of one frustum-culled sun cascade in one pass.
@@ -320,8 +322,8 @@ impl Binding {
                 v.draw_slice(pass, b_static, false);
                 v.draw_slice(pass, b_dyn, false);
             }
-            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false));
-            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true));
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, false), v.custom_cascade_ranges(cascade, false), None);
+            self.draw_custom_ranges(pass, v, p, v.cascade_draws_slice(cascade, true), v.custom_cascade_ranges(cascade, true), None);
         }
     }
 }
@@ -541,7 +543,7 @@ impl Atlas {
                 on_tile(&mut pass, face);
                 pass.set_pipeline(&self.blits.clear);
                 pass.draw(0..3, 0..1);
-                b[face.slot].draw_static(&mut pass, geo, p, None);
+                b[face.slot].draw_static(&mut pass, geo, p, &face.volume);
             }
         }
         if let Some(cache) = self.cache.as_ref().filter(|_| !plan.compositions.is_empty()) {

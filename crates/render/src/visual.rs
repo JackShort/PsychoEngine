@@ -864,6 +864,8 @@ struct Pending {
     deferred: bool,
     /// 0 for built-in pipelines, 1..=N for a compiled programmable Master Material.
     custom_master: u32,
+    /// Centre and radius of what it can cover.
+    reach: Vec4,
 }
 #[derive(Default)]
 struct Batch {
@@ -878,6 +880,10 @@ struct Batch {
     /// deferred ranges in `0..custom_gbuf_end` and forward ranges in `custom_gbuf_end..`.
     custom_ranges: Vec<CustomRange>,
     custom_gbuf_end: usize,
+    /// Of a batch that lamps draw from, the centre and radius of each
+    /// instance, beginning with the one `reach_start` names.
+    reach: Option<Vec<Vec4>>,
+    reach_start: usize,
 }
 impl Batch {
     fn clear(&mut self) {
@@ -925,6 +931,10 @@ impl Batch {
         // Within each `(deferred, custom_master, program, masked)`, group identical
         // index ranges so different `MaterialInstance`s of the same Master merge
         // into 1 instanced draw, ordered front-to-back by nearest distance.
+        self.reach_start = instances.len();
+        if let Some(reach) = &mut self.reach {
+            reach.clear();
+        }
         self.pending.sort_unstable_by(|a, b| {
             (a.custom_master != 0, !a.deferred, a.custom_master, a.program, a.masked, a.start)
                 .cmp(&(b.custom_master != 0, !b.deferred, b.custom_master, b.program, b.masked, b.start))
@@ -974,6 +984,9 @@ impl Batch {
             for item in &self.pending[begin..end] {
                 instances.push(item.object);
             }
+            if let Some(reach) = &mut self.reach {
+                reach.extend(self.pending[begin..end].iter().map(|item| item.reach));
+            }
             let draw_idx = self.draws.len();
             self.draws.push(Draw {
                 indices: first_index..first_index + count,
@@ -1010,6 +1023,17 @@ impl Batch {
             }
         }
         self.pending.clear();
+    }
+    /// The runs of a draw's instances that touch the space of one lamp face.
+    fn near<'a>(&'a self, draw: &Draw, volume: &'a crate::shadows::Volume) -> impl Iterator<Item = Range<u32>> + 'a {
+        let reach = self.reach.as_deref().unwrap_or_default();
+        let touches = move |i: &u32| reach.get(*i as usize - self.reach_start).is_none_or(|r| volume.touches(r.truncate(), r.w + 0.01));
+        let Range { start: mut at, end } = draw.instances;
+        std::iter::from_fn(move || {
+            let start = (at..end).find(&touches)?;
+            at = (start..end).find(|i| !touches(i)).unwrap_or(end);
+            Some(start..at)
+        })
     }
     /// The built-in opaque draws of one program.
     fn of(&self, program: Program) -> &[Draw] {
@@ -1352,7 +1376,7 @@ impl Planner {
             viewmodel_transparent: Batch::default(),
             viewmodel_sight: ViewmodelSight::Inherit,
             has_viewmodels,
-            shadow: Batch::default(),
+            shadow: Batch { reach: Some(vec![]), ..Default::default() },
             sun_frustums: None,
             sun_static: Default::default(),
             sun_dynamic: Default::default(),
@@ -2461,6 +2485,7 @@ impl Planner {
                             masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
                             deferred: deferred_eligible,
                             custom_master: custom_mat[0],
+                            reach: Vec4::ZERO,
                         };
                         self.stats.families[shading.family as usize] += 1;
                         if strand {
@@ -2608,6 +2633,7 @@ impl Planner {
                             masked: shadow_masked,
                             deferred: false,
                             custom_master: shadow_master,
+                            reach: reach.center().extend(reach.radius()),
                         });
                         if sun_frustums.is_none() {
                             self.stats.shadow += 1;
@@ -2700,6 +2726,7 @@ impl Planner {
                                 masked: shadow_masked,
                                 deferred: false,
                                 custom_master: shadow_master,
+                                reach: Vec4::ZERO,
                             };
                             if piece_dynamic {
                                 self.sun_dynamic[k].pending.push(item);
@@ -3741,6 +3768,18 @@ impl Visuals {
             p.draw_indexed(item.indices.clone(), 0, item.instances.clone());
         }
     }
+    /// Draw the shadow casters that touch the space of one lamp face.
+    pub(crate) fn draw_near(&self, p: &mut wgpu::RenderPass<'_>, draws: &[Draw], volume: &crate::shadows::Volume) {
+        if draws.is_empty() {
+            return;
+        }
+        self.bind_model_buffers(p, false);
+        for item in draws {
+            for run in self.planner.shadow.near(item, volume) {
+                p.draw_indexed(item.indices.clone(), 0, run);
+            }
+        }
+    }
     pub(crate) fn builtin_opaque_draws(&self) -> &[Draw] {
         &self.planner.opaque.draws[..self.planner.opaque.builtin_end]
     }
@@ -4065,6 +4104,7 @@ mod strand_tests {
             masked: false,
             deferred: false,
             custom_master: 0,
+            reach: Vec4::ZERO,
         };
         let mut batch = Batch::default();
         // Two copies of one piece wear different materials: one plain, one skin.
@@ -4087,7 +4127,7 @@ mod strand_tests {
     }
     #[test]
     fn relief_and_eyes_draw_between_plain_pieces_and_skin_in_a_program_of_their_own() {
-        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, deferred: false, custom_master: 0 };
+        let piece = |start, program| Pending { start, count: 3, distance: 0., object: Object::zeroed(), program, masked: false, deferred: false, custom_master: 0, reach: Vec4::ZERO };
         let mut batch = Batch::default();
         batch.pending.extend([
             piece(30, Program::Living),
