@@ -34,7 +34,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### ER-71 · Cost of distant sun shadows
 
-*Medium. Investigation only.* In the forest, most views submit about 44 million shadow triangles, down from 79 million before the last pass over the content, and all five cascades are redrawn every frame. Outdoors, median frames take 28 to 40 ms at 960×540, and the slowest 5% take 36 to 71 ms.
+*Owner: Claude (Mac), in progress.* *Medium. Investigation only.* In the forest, most views submit about 44 million shadow triangles, down from 79 million before the last pass over the content, and all five cascades are redrawn every frame. Outdoors, median frames take 28 to 40 ms at 960×540, and the slowest 5% take 36 to 71 ms.
 
 - First record why a cascade is redrawn: sun motion, wind, changing detail or moving actors. `view.diagnose` now ranks the shadow casters of each cascade and says why each one counts as moving (ER-97).
 - Then compare with the same sun path and camera: simpler distant casters, wind that fades out in distant shadows, and the scene as it is.
@@ -44,7 +44,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 **Nearly done on the Windows PC, please leave it there.** *Owner: Claude (Windows).* A branch from 22 December, not on `origin` yet, rewrites how the probes update: `lighting.rs`, `probes.wgsl`, `light.wgsl`, the probe part of `main.wgsl` and its calls in `render.rs`. All grids follow the camera in height, a third one covers 400 m, and probes at rest stop tracing. Mottled walls and rooms beyond the fine grid are fixed there, and closed rooms no longer get light from the sky. Still open are the darker middle, seen as an edge across a distant meadow, and a limit on rays per frame. If you have started, write here what you changed, so that it can be taken over.
 
-*Owner: Claude (Mac), in progress.* *Medium. Older than landscapes, which only make it easier to see.*
+*Medium. Older than landscapes, which only make it easier to see.*
 
 - **Mottled walls.** A wall thinner than the 1.22 m between light probes shows soft dark spots, and sometimes small dark specks with hard edges. Seen on the room under the larger hole of `tests/fixtures/highland.psy`, and on the same room standing on plain flat ground. Leaving out the probes that stand below the ground makes no difference.
 - **Rooms beyond the fine probes.** Walls and floors more than about a metre below or above the fine grid read the coarse probes, 4.9 m apart. Those that stand almost in a wall leave a large dark spot, and some a patch with jagged edges. Near a hole in a landscape the fine grid reaches at least 3 m below the camera's target, so deeper shafts still show it.
@@ -153,7 +153,7 @@ What a solution needs, read from the code and not tried:
 - **An early pause on the desktop.** *Owner: Claude (Mac), in progress.* In 5 of 6 launches of Dreadnaught, one frame in the first 45 waited 0.46 to 1.56 s for a display image. The first frame finishes late on the GPU, and the wait grows with memory pressure (rank correlation 0.95 over 12 launches). Up to 23 frames queue behind it. Measure memory per launch and try a smaller first frame. Repeat 12 launches with free memory to confirm it. *Medium.*
 - **A stalled game clock.** The native player's clock stood still once for about 0.47 s early in a run. Not traced. *Small.*
 - **ER-46, first launch of a new build.** A cold launch is down from 44 s to roughly 11 to 14 s on an M3 Max, behind a loading screen that keeps moving. Still to measure in the game: an ordinary launch from the Finder, a repeat with fresh data, and the worst pause in the first movement. *Check only.*
-- **ER-71, frame time in the starting cabin.** Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
+- **ER-71, frame time in the starting cabin.** *Owner: Claude (Mac), in progress.* Duplicate simulation work is gone, and a frame then took 56 to 61 ms. Script and physics aren't the cause, and the GPU share hasn't been isolated. Use `metrics.frameTime` with nothing else running. *Investigation.*
 - **Cook folders of older engines** in the system's temp folder have no lock, so they go only when their process has ended and they are over a day old. Nothing to do unless `ls -d $TMPDIR/cook-*` still lists old ones a day after an export with a current engine. *Check only.*
 
 ## Tests
