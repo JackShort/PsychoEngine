@@ -272,15 +272,23 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
         let begun = Instant::now();
         let mut connecting = begin(before.take(), None);
         // The longest that the window's thread was kept meanwhile, and what it drew.
-        let (mut kept, mut drawn) = (begun.elapsed(), 0);
+        let (mut kept, mut drawn, mut dark) = (begun.elapsed(), 0, window::display_is_off());
         window.answers_until(|| {
             let from = Instant::now();
-            drawn += (seen && connecting.draw(game, None)) as u32;
+            // Nothing takes the frames of a display that is off. A frame can then
+            // wait up to a second for an image, and nobody sees the window.
+            let off = window::display_is_off();
+            dark |= off;
+            drawn += (seen && !off && connecting.draw(game, None)) as u32;
             kept = kept.max(from.elapsed());
             connecting.ready()
         });
         let opened = begun.elapsed();
-        assert_eq!(drawn > 0, seen && turn > 0, "{drawn} frames of the last backend's loading screen");
+        if dark {
+            eprintln!("{backend}: opened without the last backend's loading screen, since the display is off");
+        } else {
+            assert_eq!(drawn > 0, seen && turn > 0, "{drawn} frames of the last backend's loading screen");
+        }
         let from = Instant::now();
         // The window can change its size while the device opens.
         let mut opening = connecting.adopt(300, 200, 1., None).unwrap();
@@ -326,13 +334,16 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
 /// A native window that is never shown.
 mod window {
     use super::*;
-    use std::thread::ThreadId;
+    use std::{ffi::c_void, sync::atomic::AtomicU32, thread::ThreadId};
     use w::rwh::*;
     use windows::{
         core::w,
         Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
-            System::LibraryLoader::GetModuleHandleW,
+            Foundation::{HANDLE, HWND, LPARAM, WPARAM},
+            System::{
+                LibraryLoader::GetModuleHandleW,
+                Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, POWERBROADCAST_SETTING, PowerSettingRegisterNotification},
+            },
             UI::WindowsAndMessaging::*,
         },
     };
@@ -356,6 +367,33 @@ mod window {
         fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
             Ok(DisplayHandle::windows())
         }
+    }
+    /// Whether Windows has turned the display off, as it does after a while.
+    pub fn display_is_off() -> bool {
+        const DISPLAY: windows_core::GUID = windows_core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+        const UNKNOWN: u32 = u32::MAX;
+        static STATE: AtomicU32 = AtomicU32::new(UNKNOWN);
+        static ASKED: std::sync::Once = std::sync::Once::new();
+        unsafe extern "system" fn changed(_: *const c_void, _: u32, setting: *const c_void) -> u32 {
+            // Safety: Windows passes this structure for a setting that it reports.
+            if let Some(setting) = unsafe { setting.cast::<POWERBROADCAST_SETTING>().as_ref() } {
+                STATE.store(setting.Data[0].into(), Ordering::Release);
+            }
+            0
+        }
+        // Windows reports the state now and then each change, until the test ends.
+        ASKED.call_once(|| {
+            let mut to = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(changed), Context: std::ptr::null_mut() };
+            let mut handle = std::ptr::null_mut();
+            let asked = unsafe { PowerSettingRegisterNotification(&DISPLAY, DEVICE_NOTIFY_CALLBACK, HANDLE((&raw mut to).cast()), &mut handle) };
+            assert_eq!(asked.0, 0, "the state of the display is unknown");
+            let from = Instant::now();
+            while STATE.load(Ordering::Acquire) == UNKNOWN && from.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            eprintln!("the display is {}", ["off", "on", "dimmed"].get(STATE.load(Ordering::Acquire) as usize).unwrap_or(&"in an unknown state"));
+        });
+        STATE.load(Ordering::Acquire) == 0
     }
     impl Hidden {
         pub fn new() -> Arc<Self> {
@@ -383,8 +421,11 @@ mod window {
                 }
                 answers
             });
+            let (mut from, mut longest) = (Instant::now(), Duration::ZERO);
             while !done() {
                 self.pump();
+                longest = longest.max(from.elapsed());
+                from = Instant::now();
                 std::thread::sleep(Duration::from_millis(2));
             }
             over.store(true, Ordering::Release);
@@ -393,7 +434,7 @@ mod window {
                 self.pump();
             }
             let answers = asks.join().unwrap();
-            assert!(answers > 3, "the window answered {answers} times");
+            assert!(answers > 3, "the window answered {answers} times and was once busy for {longest:?}");
         }
     }
 }
