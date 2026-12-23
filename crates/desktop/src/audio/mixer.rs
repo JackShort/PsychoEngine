@@ -21,7 +21,8 @@ fn unit(v: Option<f64>) -> f64 {
 pub const REACH: f64 = world::audio::REACH as f64;
 /// Sound events count from where a streamed level opened, while its frame moves
 /// on. This is a camera of the current frame there, as `heard` in `web/audio.mjs`.
-/// `carried` marks a cut that comes from such a move alone.
+/// `carried` marks a cut that comes from such a move alone. With `cut` the listener
+/// jumps in any case, as in the first tick.
 pub fn heard(camera: &Value, frame: &Value) -> Value {
     let mut camera = camera.clone();
     let Some(offset) = vector(&frame["offset"]).filter(|_| vector(&camera["eye"]).is_some()) else {
@@ -32,7 +33,7 @@ pub fn heard(camera: &Value, frame: &Value) -> Value {
             camera[key] = json!([0, 1, 2].map(|i| at[i] + offset[i]))
         }
     }
-    camera["cut"] = json!(camera["cut"] == true && frame["carried"] != true);
+    camera["cut"] = json!(frame["cut"] == true || camera["cut"] == true && frame["carried"] != true);
     camera
 }
 pub fn vector(v: &Value) -> Option<[f64; 3]> {
@@ -1984,6 +1985,9 @@ mod tests {
         let moved = heard(&lens, &json!({"offset":[512,0,-256],"carried":true}));
         assert_eq!(moved, json!({"eye":[516.,2.,-259.],"target":[516.,2.,-265.],"fov":55,"cut":false}));
         assert_eq!(heard(&lens, &json!({"offset":[512,0,-256],"carried":false}))["cut"], true);
+        let glide = json!({"eye":[4.,2.,-3.],"target":[4.,2.,-9.],"fov":55});
+        assert_eq!(heard(&glide, &json!({"offset":[0,0,0],"carried":false}))["cut"], false);
+        assert_eq!(heard(&glide, &json!({"offset":[0,0,0],"carried":false,"cut":true})), json!({"eye":[4.,2.,-3.],"target":[4.,2.,-9.],"fov":55,"cut":true}));
     }
 
     #[test]

@@ -35,7 +35,7 @@ Everything here runs in the deterministic mixer described in [Procedural sound](
 | `occlusion` | on | Materials, rays and budget. See below. |
 | `portals` | none | Up to 32 openings between zones. See below. |
 
-A listener key may add `velocity` in metres per second. Without one the mixer takes the listener's velocity from the movement between keys. A `cut` key has no velocity.
+A listener key may add `velocity` in metres per second. Without one the mixer takes the listener's velocity from the movement between keys. A `cut` key has no velocity. In play, clips and films the listener cuts where the game's camera does, and in the first tick, where that camera takes over from the scene's.
 
 ## Source settings
 
@@ -213,7 +213,7 @@ The stream returns ten stereo lanes under `spatial`: the five buses, then the fi
 
 ### Film
 
-The film mix runs the same page code offline, so under `spatial` it also renders positional clips and footfalls in the stream, with the camera keys as the listener. For a still camera the result equals `audio.render` of the same events sample for sample, zone reverb included, and two renders are identical. A test that has since been removed checked both. On a tracking shot the two are not sample-identical: the stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves. How far they differ there has not been measured.
+The film mix runs the same page code offline, so under `spatial` it also renders positional clips and footfalls in the stream, with the camera keys as the listener. For a still camera the result equals `audio.render` of the same events sample for sample, zone reverb included, and two renders are identical. `tests/e2e/film_audio.py` checks clips of both players against `audio.render`. On a tracking shot the two are not sample-identical: the stream glides the listener between camera keys and reads a clip through its Doppler resampler while anything moves. How far they differ there has not been measured.
 
 Film measures occlusion as well. While it builds the mix input, the film clock replays the take a second time and runs `Probe::live` along the cut. Each listener window, the frames heard from one shot, is measured every 800 film samples from that frame's camera eye against the colliders of the source tick the shot shows at that moment. A clip that rings across a cut is measured again in the next shot, against that shot's tick. When a later shot cuts back in the take and repeats a sound, the repeat is a clip of its own, measured in that shot. Each window spends at most `occlusion.budget` rays per 800 film samples. The replay only reads the world and must end on the take's recorded digest.
 

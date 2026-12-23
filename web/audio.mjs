@@ -97,11 +97,12 @@ function scoreStep(style,beat,tension,transpose){
 export const REACH=1e7
 // Sound events count from where a streamed level opened, while its frame moves
 // on. This is a camera of the current frame there. `carried` marks a cut that
-// comes from such a move alone, which the listener doesn't notice.
+// comes from such a move alone, which the listener doesn't notice. With `cut`
+// the listener jumps in any case, as in the first tick.
 export function heard(camera,frame){
   if(!frame||!vector(camera?.eye))return camera
   const at=p=>vector(p)?p.map((v,i)=>v+frame.offset[i]):p
-  return {...camera,eye:at(camera.eye),target:at(camera.target),cut:!!camera.cut&&!frame.carried}
+  return {...camera,eye:at(camera.eye),target:at(camera.target),cut:!!(frame.cut||camera.cut&&!frame.carried)}
 }
 export function spatial(at,camera,range=20){
   if(!vector(at)||!vector(camera?.eye)||!vector(camera.target))return {pan:0,gain:1,hz:20000}

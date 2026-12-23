@@ -286,6 +286,32 @@ fn clearance_lifts_a_camera_from_the_ground_but_not_from_a_room_below_a_hole() {
     }
 }
 
+/// The listener of a film through the game's camera jumps where the game cuts. One at a camera of
+/// the film glides on.
+#[test]
+fn the_listener_of_a_film_jumps_with_the_games_camera() {
+    let mut p = world::fixtures::example();
+    let source = r#"return {step(f){const x=f.tick<60?f.tick*0.1:200
+        return {state:{},camera:{eye:[x,3,40],target:[x,3,0],fov:55,cut:f.tick===60}}}}"#;
+    p.scripts.insert(p.game.rules.clone(), source.into());
+    p.game.play.get_or_insert_default();
+    let code = world::cook_rules(source).unwrap();
+    for (shot, wanted) in [(json!({"camera":"game"}), vec![0, 24]), (json!({"tracks":{"eye":[0,3,9],"target":[0,3,0]}}), vec![0])] {
+        let mut shot = shot;
+        shot["id"] = json!("a");
+        shot["range"] = json!([0, 48]);
+        let seq: timeline::Sequence = serde_json::from_value(json!({
+            "version":1,"title":"Cuts","fps":[24,1],"sensorMm":36,"aspect":[16,9],"shots":[shot]
+        }))
+        .unwrap();
+        let take = clock::Take::record(&p, &code, &seq, &p, &json!({}), None).unwrap();
+        let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
+        let mix = director.audio(&Settings::new(&json!({"outputs":["png","wav"]}), &seq, false).unwrap()).unwrap();
+        let cuts = mix["listeners"].as_array().unwrap().iter().enumerate().filter(|(_, l)| l["cut"] == true).map(|(i, _)| i);
+        assert_eq!(cuts.collect::<Vec<_>>(), wanted);
+    }
+}
+
 /// The frame of a streamed level moves by whole cells. A shot goes on as if nothing had happened.
 #[test]
 fn film_cameras_keep_their_place_when_the_frame_origin_moves() {

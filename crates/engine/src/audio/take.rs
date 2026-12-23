@@ -153,7 +153,7 @@ pub(super) fn replay(
         let c = &game.camera;
         let shift = run.frame_shift();
         let [eye, target] = [c.eye, c.target].map(|p| std::array::from_fn(|i| p[i] - shift[i]));
-        let mut cut = c.cut && !run.carried();
+        let mut cut = run.jumps();
         if let Some(tracker) = &mut tracker {
             let poses = tracker.tick(&run, tick);
             cut |= tracker.shifted;

@@ -1,8 +1,11 @@
 """Move a continuous emitter across the listener in both preview workers' sound mixes, then a room
 away from it, then put a wall in between. Capture a trip to another level and back in both, and
-film a jump to a cell that no scene names. An ambient bed follows the tension of the game."""
+film a jump to a cell that no scene names. An ambient bed follows the tension of the game. Clips
+have the samples of `audio.render`, also in a streamed world whose origin moves."""
 from argparse import ArgumentParser
 from pathlib import Path
+import base64
+import io
 import math
 import struct
 import sys
@@ -26,6 +29,26 @@ return {step}
 """
 
 
+def replayed(client, run, ticks):
+    """The samples that `audio.render` makes of a run."""
+    file = client("audio.render", run=run, requestKey="mix")["artifact"]
+    data = b"".join(base64.b64decode(client("artifact.read", id=file["id"], offset=at, bytes=196608)["data"])
+                    for at in range(0, file["bytes"], 196608))
+    with wave.open(io.BytesIO(data)) as track:
+        return [v for (v,) in struct.iter_unpack("<h", track.readframes(ticks * 800))]
+
+
+def same(backend, capture, mix):
+    """But for its level a clip has the samples of `audio.render`, also while a voice or the listener moves."""
+    with wave.open(capture["audioPath"]) as track:
+        clip = [v for (v,) in struct.iter_unpack("<h", track.readframes(len(mix) // 2))]
+    assert len(clip) == len(mix)
+    level = sum(a * b for a, b in zip(clip, mix)) / sum(b * b for b in mix)
+    apart = max(abs(a - level * b) for a, b in zip(clip, mix))
+    print(backend, "against audio.render: level", round(level, 4), "at most", round(apart, 2), "apart")
+    assert apart < 4, (backend, level, apart)
+
+
 def check(client, folder):
     client("project.create", path=str(folder / "project"), template="blank", requestKey="create")
     opened = client("session.open", project=str(folder / "project"), requestKey="open")
@@ -44,19 +67,12 @@ def check(client, folder):
     game = client("run.step", run=run, expectedTick=0, ticks=20, requestKey="step")
     assert game["tick"] == 20, game.get("error")
     recording = client("run.recording", run=run)["recording"]
-    mixed = client("audio.render", run=run, requestKey="mix")["artifact"]["path"]
-    with wave.open(mixed) as track:
-        mix = [v for (v,) in struct.iter_unpack("<h", track.readframes(20 * 800))]
+    mix = replayed(client, run, 20)
     for backend in "native", "browser":
         capture = client("render.capture", build=job["build"], recording=recording, camera="$game",
                          profile="compact", resolution=[160, 90], tick=0, warmup=0, frames=10,
                          fps=30, audio=True, backend=backend, requestKey="move-"+backend)
-        # But for its level this is the mix of `audio.render`, also while the voice moves.
-        with wave.open(capture["audioPath"]) as track:
-            film = [v for (v,) in struct.iter_unpack("<h", track.readframes(20 * 800))]
-        level = sum(a * b for a, b in zip(film, mix)) / sum(b * b for b in mix)
-        apart = [abs(a - level * b) for a, b in zip(film, mix)]
-        print(backend, "against audio.render: level", level, "apart by", max(apart), "at", apart.index(max(apart)) / 1600)
+        same(backend, capture, mix)
         report = capture["audioReport"]
         assert report["maxDriftSamples"] <= 1 and not report["continuous"]["state"]["dropped"]
         with wave.open(capture["audioPath"]) as track:
@@ -330,6 +346,59 @@ def crossing(client, folder):
     print("film crossed into c4_0_0 with both claps")
 
 
+VOYAGE = """
+return {step(f){
+  // The origin of the frame follows the hero. The view cuts to the far side of the sound and back.
+  const [x]=f.actors.hero.translation,far=f.tick>=30&&f.tick<44,ahead=x+4+(f.tick===2?0:.5)
+  const out={camera:{eye:[x+(far?9:0),2,6],target:[x+3,1,0],fov:50,cut:f.tick===30||f.tick===44}}
+  if(f.tick===2)out.sounds=[{cue:'motor',instance:'craft',at:[ahead,1,0],velocity:[60,0,0]}]
+  if(f.tick%20===0)out.sounds=[{move:'craft',at:[ahead,1,0],velocity:[60,0,0]}]
+  return out
+}}
+"""
+
+
+def voyage(client, folder):
+    client.session = None
+    client("project.create", path=str(folder / "voyage"), template="blank", requestKey="create-voyage")
+    opened = client("session.open", project=str(folder / "voyage"), requestKey="open-voyage")
+    client.session = opened["session"]
+    cells = dict(size=32, origins=dict(start=[0, 0, 0]), focus="hero", terrain=dict(segments=16, seed=9, relief=.2, ridges=2),
+                 stream=dict(extent=dict(min=[-2, 0, -2], max=[12, 0, 2]), recenter=1))
+    levels = dict(version=1, initial="start", shared=["camera", "hero"], references=["hero"], scenes=dict(start={}), cells=cells)
+    motor = dict(continuous=True, gain=.35, spatial=dict(distance=dict(model="inverse", min=3, max=100, rolloff=.05)),
+                 nodes=[dict(type="oscillator", id="hum", hz=450)])
+    play = dict(state={}, controls=dict(move=False, look=False), physics=dict(gravity=[0, 0, 0]), levels=levels,
+                audio=dict(reverb=0, graphs=dict(motor=motor), graphMix=dict(spatial=dict(panning="pan"))))
+    body = dict(velocity=[60, 0, 0], linearDamping=0, shape=dict(type="sphere", radius=.4))
+    ops = [dict(op="create", id="hero", components=dict(Transform=dict(translation=[0, 4, 0]), Driver={}, Body=body)),
+           dict(op="game.set", field="play", value=play),
+           dict(op="game.set", field="terrain", value=dict(form="flat", water="dry")),
+           dict(op="script.set", id="game", source=VOYAGE)]
+    revision = client("scene.patch", base=opened["revision"], ops=ops, requestKey="voyage")["revision"]
+    job = await_build(client, client("build.create", revision=revision, requestKey="build-voyage"))
+    assert job["state"] == "succeeded", job
+    run = client("run.start", revision=revision, requestKey="start-voyage")["run"]
+    game = client("run.step", run=run, expectedTick=0, ticks=110, requestKey="step-voyage")
+    assert game["tick"] == 110, game.get("error")
+    recording = client("run.recording", run=run)["recording"]
+    def sides(track):
+        # How loud it is on either side in four ticks each, from the second sound of the voice on.
+        return [math.sqrt(sum(v * v for v in track[at + side:at + 6400:2]) / 3200) for at in range(4 * 1600, 100 * 1600, 6400) for side in (0, 1)]
+    want, heard = sides(replayed(client, run, 100)), {}
+    for backend in "native", "browser":
+        clip = client("render.capture", build=job["build"], recording=recording, camera="$game", profile="compact",
+                      resolution=[160, 90], tick=0, warmup=0, frames=50, fps=30, audio=True, backend=backend,
+                      requestKey="voyage-" + backend)
+        with wave.open(clip["audioPath"]) as track:
+            got = sides([v for (v,) in struct.iter_unpack("<h", track.readframes(100 * 800))])
+        print(backend, "sides of a voyage", [round(v) for v in got], "in audio.render", [round(v * .82) for v in want])
+        heard[backend] = got
+        # A listener of a clip glides to where the camera of a tick was, and so follows a metre behind.
+        assert all(abs(a / (.82 * b) - 1) < .15 for a, b in zip(got, want)), (backend, got, want)
+    assert all(abs(a / b - 1) < .001 for a, b in zip(*heard.values())), heard
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--engine", type=Path, default=root / "target/release/engine")
@@ -338,7 +407,7 @@ if __name__ == "__main__":
         client = Client(parser.parse_args().engine.resolve(), folder / "state")
         client.env.pop("ENGINE_SOCKET", None)
         try:
-            for test in check, room, wall, tension, trip, crossing:
+            for test in check, voyage, room, wall, tension, trip, crossing:
                 try:
                     test(client, folder)
                 finally:

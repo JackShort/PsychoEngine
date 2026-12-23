@@ -964,6 +964,7 @@ fn sounds_play_on_while_the_frame_origin_moves() {
             r.step().unwrap();
             let hud = r.hud()["play"].take();
             let frame = &hud["soundFrame"];
+            assert_eq!(frame["cut"] == true, tick == 1, "{tick}");
             let place = |v: &Value| -> [f64; 3] {
                 std::array::from_fn(|i| v[i].as_f64().unwrap() + frame["offset"][i].as_f64().unwrap_or(0.))
             };

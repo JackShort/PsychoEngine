@@ -300,7 +300,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
   const targetEndTick=tick+Math.ceil(samples/800)
   const maxTick=recording?Math.min(targetEndTick,recording.ticks):targetEndTick
   await replayTo(recording,baseTick)
-  const [{soundtrack},{audioConfig,Mixer},{presentation}]=await Promise.all([
+  const [{soundtrack},{audioConfig,Mixer,heard=camera=>camera},{presentation}]=await Promise.all([
     import('./'+app+'/mix.mjs'),
     import('./'+app+'/audio.mjs'),
     fetch(app+'/manifest.json').then(r=>r.json())
@@ -316,7 +316,7 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       if(!c)throw Error('Unknown camera '+spec)
       cam={...c.components.Camera,eye:c.components.Transform.translation}
     }
-    return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0}
+    return {eye:cam.eye,target:cam.target,fov:cam.fov??48,roll:cam.roll??0,cut:!!cam.cut}
   }
   // What a player's probe measures beside the game, tick by tick: the walls
   // before each 3D sound, and where the zones tied to an entity stand.
@@ -382,11 +382,9 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
       if(g.tick()!==t)break
     }
     const lens=resolveLens()
-    let tension=0
-    try{
-      const value=JSON.parse(g.hud()).play?.tension
-      if(typeof value==='number')tension=Math.max(0,Math.min(1,value))
-    }catch{}
+    const play=JSON.parse(g.hud()).play
+    const tension=typeof play?.tension==='number'?Math.max(0,Math.min(1,play.tension)):0
+    const ear=heard(lens,play?.soundFrame)
     const sample=(t-baseTick)*800
     const batch=JSON.parse(g.events(eventCursor))
     eventCursor+=batch.length
@@ -397,8 +395,8 @@ async function renderClipAudio({spec,tick,samples,recording,build,app}){
     if(place)rooms.push({sample,rooms:place.rooms})
     listeners.push({
       sample,
-      eye:lens.eye,target:lens.target,roll:lens.roll,
-      cut:t===baseTick||!!place?.cut,tension,...(place?.room&&{room:place.room})
+      eye:ear.eye,target:ear.target,roll:ear.roll,
+      cut:t===baseTick||ear.cut||!!place?.cut,tension,...(place?.room&&{room:place.room})
     })
     for(let idx=0;idx<batch.length;idx++){
       const e=batch[idx]

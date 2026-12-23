@@ -940,7 +940,13 @@ impl PreviewSession {
                 cancelled,
                 progress,
                 |g, open, rec, target| replay_to(g, open, rec, target, cancelled, progress),
-                |g, spec| resolve_lens(&world_snapshot, g, spec, true),
+                |g, spec| {
+                    let mut lens = resolve_lens(&world_snapshot, g, spec, true)?;
+                    if spec.is_null() || spec == "$game" {
+                        lens["cut"] = json!(parse(&g.game_camera(1.0))["cut"] == true);
+                    }
+                    Ok(lens)
+                },
             )?;
             let wav_path = work.join("mix.wav");
             fs::write(&wav_path, &wav_bytes)

@@ -74,6 +74,11 @@ impl Run {
             && now.distance(last) < LEAP
             && self.events.iter().rev().take_while(|e| e.tick == tick).any(|e| e.kind == "level.rebased")
     }
+    /// True in a tick in which a listener at the camera jumps and doesn't glide. In the first tick
+    /// the game's camera takes over from the scene's, with or without a cut.
+    pub fn jumps(&self) -> bool {
+        self.state.play.as_ref().is_some_and(|p| self.state.tick == 1 || p.camera.cut && !self.carried())
+    }
     pub fn active_level(&self) -> Option<&Active> {
         self.state.play.as_ref()?.level.as_ref()
     }

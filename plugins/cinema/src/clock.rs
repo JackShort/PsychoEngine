@@ -93,6 +93,8 @@ pub(super) struct Take {
     code: Vec<u8>,
     poses: BTreeMap<String, Vec<Option<Pose>>>,
     lenses: Vec<world::Lens>,
+    /// How often a listener at the game's camera had jumped by each tick.
+    jumps: Vec<u32>,
     events: Vec<Event>,
     tension: Vec<f64>,
     /// Zones tied to an entity, and where they stand at each tick.
@@ -229,6 +231,7 @@ impl Take {
         let mut levels = levels::Track::default();
         let mut hashes = Vec::with_capacity(ticks as usize + 1);
         let mut lenses = Vec::new();
+        let mut jumps: Vec<u32> = Vec::new();
         let mut events = Vec::new();
         let mut tension = Vec::new();
         let mut weather = Vec::new();
@@ -250,6 +253,7 @@ impl Take {
             frames.push(run.frame_shift());
             if let Some(game) = &s.play {
                 lenses.push(game.camera.clone());
+                jumps.push(jumps.last().map_or(0, |n| n + u32::from(run.jumps())));
                 weather.push(game.weather.clone());
                 if let Some(tracker) = &mut tracker {
                     rooms.push(tracker.tick(&run, tick));
@@ -292,6 +296,7 @@ impl Take {
             event_hash: world::fingerprint(&run.events),
             code: code.to_vec(),
             lenses,
+            jumps,
             events,
             tension,
             zones: tracker.map(|t| t.zones).unwrap_or_default(),
@@ -967,6 +972,7 @@ impl Director<'_> {
             stop
         };
         let (mut shifts, mut ticks) = (Vec::new(), Vec::new());
+        let mut jumped = None;
         for frame in 0..context_end {
             let views = self.seq.views(frame);
             let &(s, _) = views
@@ -995,6 +1001,13 @@ impl Director<'_> {
                 // the image does. Do not apply the roll a second time.
                 listener["up"] = json!(axes.up.to_array());
                 listener["roll"] = json!(0.);
+            }
+            // The game's camera has cut since the last frame, as heard in play.
+            if s.camera.as_deref() == Some("game") {
+                let now = self.take.jumps[c.tick as usize];
+                if jumped.replace(now).is_some_and(|last| last != now) {
+                    listener["cut"] = json!(true);
+                }
             }
             // The rooms jump to another frame with a listener key, which cuts.
             if let Some(&now) = self.take.shifts.get(c.tick as usize) {

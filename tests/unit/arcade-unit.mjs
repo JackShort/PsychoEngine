@@ -50,4 +50,10 @@ sound.update(23,{camera:lens,soundFrame:{offset:[512,0,-256],carried:true}})
 assert.deepEqual(sound.camera,{eye:[516,2,-259],target:[516,2,-265],fov:55,cut:false})
 sound.update(24,{camera:lens,soundFrame:{offset:[512,0,-256],carried:false}})
 assert.equal(sound.camera.cut,true)
+// In the first tick the game's camera takes over from the scene's, and the listener jumps there.
+const {cut,...glide}=lens
+sound.update(25,{camera:glide,soundFrame:{offset:[0,0,0],carried:false}})
+assert.equal(sound.camera.cut,false)
+sound.update(26,{camera:glide,soundFrame:{offset:[0,0,0],carried:false,cut:true}})
+assert.deepEqual(sound.camera,{...glide,cut:true})
 console.log('PASS label binding, projection, attenuation, captions and seek')
