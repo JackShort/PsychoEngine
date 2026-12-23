@@ -134,6 +134,7 @@ What a solution needs, read from the code and not tried:
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
 - **Shared scenery jumps** by whole cells when the frame origin moves. Still scenery of a streamed world belongs in cells, so refuse it at export, or move it along. *Small to medium.*
 - **`desktop_stream.py`** failed once under heavy load, because nothing was installed yet at tick 300. It should wait for installs and not for a tick. *Small.*
+- **`native_pages.py`** fails on an M2 Max, also when nothing else runs. 300 ticks after the start the desktop player still misses about 250 pages of the first wall, with 5.4 of 12 MiB loaded. After 900 ticks nothing is missing. The test should wait for the pages and not for a tick. *Small.*
 - **Custom materials in cells.** `Visual.materials` and material instances should work on models in cells, but only a unit test covers it. Look at one in both players, with a live parameter change. *Check only.*
 
 ## Captures and films
@@ -150,6 +151,7 @@ What a solution needs, read from the code and not tried:
 
 - **The two workers without the interface.** Compare the first frame after a cut, and more worlds with virtual textures. Dreadnaught matched at two ticks, with a small texture pool and with a warm worker. The workers wait for texture tiles in different loops, so look there first. *Check only.*
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
+- **A closed preview can leave its worker running on a Mac.** The engine sends `close` with `detach` and hangs up. If the client has left before the worker looks, macOS refuses to set the read timeout (`EINVAL`). `read_request_line` in `preview_worker/ipc.rs` then gives up without reading the request, and the worker stays until it has been idle for 180 s. What the client wrote can still be read, so that error shouldn't end the connection. Until then `a_detached_close_is_heard_after_its_client_has_left` and `clients_that_leave_at_once_do_not_block_the_next_one` fail on a Mac, every time. *Small.*
 
 ### Cloth differs between live play and films
 
