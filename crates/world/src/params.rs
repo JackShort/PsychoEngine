@@ -333,6 +333,10 @@ pub struct RuntimeParams {
     pub values: BTreeMap<String, ParamEntry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub triggers: BTreeMap<String, TriggerEntry>,
+    /// Triggers that had fired when a live edit removed them. An edit that
+    /// declares one again, such as an undo, goes on with its count.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<String, TriggerEntry>,
 }
 
 fn assign_slots<'a>(
@@ -391,7 +395,7 @@ pub fn validate_specs(
 
 impl RuntimeParams {
     pub fn is_empty(&self) -> bool {
-        self.values.is_empty() && self.triggers.is_empty()
+        self.values.is_empty() && self.triggers.is_empty() && self.retired.is_empty()
     }
 
     pub fn start(
@@ -426,7 +430,7 @@ impl RuntimeParams {
                 },
             );
         }
-        Ok(Self { values, triggers })
+        Ok(Self { values, triggers, retired: BTreeMap::new() })
     }
 
     /// The state of a build that declares `specs`, with what `self` has reached
@@ -442,11 +446,18 @@ impl RuntimeParams {
                 *entry = ParamEntry { value, slot: entry.slot, ..old.clone() };
             }
         }
+        let mut known = self.retired.clone();
+        known.extend(self.triggers.iter().map(|(name, entry)| (name.clone(), entry.clone())));
         for (name, entry) in &mut fresh.triggers {
-            if let Some(old) = self.triggers.get(name) {
-                *entry = TriggerEntry { slot: entry.slot, ..old.clone() };
+            if let Some(old) = known.remove(name) {
+                *entry = TriggerEntry { slot: entry.slot, ..old };
             }
         }
+        known.retain(|_, entry| entry.count > 0);
+        while known.len() > MAX_TRIGGERS {
+            known.pop_first();
+        }
+        fresh.retired = known;
         fresh
     }
 

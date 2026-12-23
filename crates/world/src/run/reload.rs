@@ -646,6 +646,29 @@ mod live_swap_tests {
         run.advance(1).unwrap();
         assert_eq!(state(&run, "size"), Some(2.0));
 
+        // A trigger goes on counting when an edit that removed it is undone.
+        // The scene edit between the two must not lose the count.
+        let mut armed = new.clone();
+        armed.game.play.as_mut().unwrap().triggers = serde_json::from_value(json!({"blast":{}, "spare":{}})).unwrap();
+        run.swap_scene(&armed, "r2", "r4", PoseMode::Preserve).unwrap();
+        for _ in 0..3 {
+            run.trigger("blast", Value::Null).unwrap();
+            run.advance(1).unwrap();
+        }
+        let blast = |run: &Run| run.describe_params(None)["triggers"]["blast"].clone();
+        let fired = blast(&run);
+        assert_eq!(fired["count"], json!(3));
+        run.swap_scene(&new, "r4", "r2", PoseMode::Preserve).unwrap();
+        run.advance(1).unwrap();
+        assert!(blast(&run).is_null());
+        run.swap_scene(&old, "r2", "r1", PoseMode::Preserve).unwrap();
+        run.swap_scene(&armed, "r1", "r4", PoseMode::Preserve).unwrap();
+        assert_eq!(blast(&run), fired);
+        run.trigger("blast", Value::Null).unwrap();
+        run.advance(1).unwrap();
+        assert_eq!(blast(&run)["count"], json!(4));
+        assert!(run.state.play.as_ref().unwrap().params.retired.is_empty());
+
         // The recording leads to the same state.
         let recording = run.recording();
         let mut again = run.fork_empty().unwrap();

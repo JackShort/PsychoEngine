@@ -177,10 +177,6 @@ What a solution needs, read from the code and not tried:
 
 - **`pe build --custom PROJECT` can leave out clouds, particles and cloth without a word.** *Owner: Claude (gaps-work). Finished, lands on `main` after its last tests on 23 December 2026.* With no `--plugins`, `PluginSelection::Auto` in `crates/pe/src/custom_build.rs` takes only the plugins named in the game's `pluginConfigs`. Since 20b983e3 these three are plugins too, but a game uses them through its sky, `Emitter` and `liveCloth` and names none of them. `firstPartyPlugins` is then empty, the sky is clear, nothing is emitted and a banner hangs stiff, on Vulkan and Direct3D 12 alike, with exit code 0 and the same digest. Each plugin already answers `is_active(project)`, so the choice could ask that as well, or at least give a warning. Check with a game that has volumetric clouds, an emitter and a `liveCloth` banner and no `pluginConfigs`. *Small to medium.*
 
-## Live changes
-
-- **Counts of a removed trigger.** *Owner: Claude (gaps-work), in progress.* When a live edit removes a trigger and undo brings it back, its count starts at zero again (`carried` in `crates/world/src/params.rs`). A removed parameter does get its value back. Read in the code. *Small, optional.*
-
 ## Documentation
 
 - **Links to files that are gone.** *Owner: Claude (gaps-work), in progress.* 21 links in `README.md` and `docs/` point nowhere: the Four Banners example, which left with the old battle mode, `CATALOG.md`, the guides of the old plugin packages, and sources that moved into plugin crates. *Small.*
