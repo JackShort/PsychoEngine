@@ -13,9 +13,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ## Suggested order
 
 1. [Moving shadows and trails](#shadow-specks-and-trails-behind-moving-things).
-2. [Cloth differs between live play and films](#cloth-differs-between-live-play-and-films).
-3. The [smaller character items](#smaller-character-items).
-4. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
+2. The [smaller character items](#smaller-character-items).
+3. The rest in any order. ER-51 and ER-58 only matter for a map with far more distinct content than today's.
 
 ## Rendering
 
@@ -57,8 +56,8 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
 ### Smaller rendering items
 
-- **Trails look like separate darts.** *Owner: Claude (Mac), in progress.* Every second segment of a ribbon probably has no length, live as well. Read in `emission.wgsl`, not confirmed. *Small.*
-- **Ribbon and spark length** *Owner: Claude (Mac), in progress.* differs between runs of one build and between the players. It looks tied to the frame rate. Find where the segment length comes from and make it follow time. *Small.*
+- **Ribbon and spark length** follows the frame rate. *Owner: Claude (Mac), in progress.* A ribbon stores one point per drawn frame (`t_base` in `simulate_particles` in `emission.wgsl`), so it is twice as long at 30 frames per second as at 60. Sparks use `max(frame_dt, .016)` there. Make both follow time. *Small.*
+- **Hair gets softer at a low frame rate.** *Owner: Claude (Mac), in progress.* A strand pulled along at 3 m/s trails at 8.3°, 6.3° and 5.0° at 30, 60 and 120 frames per second, because `shape_w` counts per substep and `substeps` per frame. It is in `HairStrandGroomSim::step` in `gpu_sim.rs` and in `xpbd_solve_hair_chains` in `sim_xpbd.wgsl`. Hair also flutters a little differently in films. *Small.*
 - **Mirrors after everything stops** *Owner: Claude (Mac), in progress.* still change on the next frame (35 to 131 of 10,000 pixels, against 0 to 2 for other in-game cameras). Test whether the mirror camera's own smoothing causes it. Cameras that redraw on demand, and the scope on the desktop, weren't measured. *Small.*
 - **Particles in scenes with a custom graphics program** still leave trails, because the particle layer covers only the standard path. No game uses one. *Medium.*
 - **Ray queries of the probes on Metal** reserve about 0.5 GB to save 0.01 to 0.3 ms a frame. The forward pass already walks the scene instead (see [mesh tracing](mesh-tracing.md)). Measure whether the probes should too. *Small.*
@@ -138,20 +137,11 @@ What a solution needs, read from the code and not tried:
 - **A browser capture across a level change** stops with "Level changed. Use view.diagnose for a level transition" (`drawView` in `tools/preview.mjs`). The native worker renders the same range. *Owner: Claude (Mac), in progress.* *Small.*
 - **Tension of ambient beds** glides over 0.31 s in the native preview (`offline_tick` in `crates/desktop/src/audio/mixer.rs`), where films and the browser preview follow it tick by tick. Read in the code. *Owner: Claude (Mac), in progress.* *Small.*
 
-### Cloth differs between live play and films
-
-*Owner: Claude (Mac), in progress.* *Medium.* Live play moves cloth with the solver on the graphics card, films with the one on the processor, and the two disagree on a cape that swings fast. While its wearer runs and turns, the live cape hangs almost straight down where the film's still swings out by about 45°.
-
-- **See it.** Compare a moving `liveCloth` cape with the same one given `maxStretchRatio: 9.9`, which moves it to the solver on the processor.
-- **Where.** `crates/render/src/gpu_sim.rs` and `crates/render/src/shaders/sim_xpbd.wgsl`.
-- **Check.** Find out which one is right first, against a pendulum and a hanging sheet with a known answer. Then a still cape, a turn, a run and a stop, live and in a film at the same ticks.
-
 ### Smaller film items
 
 - **Noise between runs.** *Owner: Claude (Mac), in progress.* The forest film differs by 1 or 2 brightness steps on up to about 115 pixels in some frames, with no tiles loaded. In a small scene, raw frames (EXR) differ now and then in 1 to 10 color values by the smallest steps, near edges against the horizon, also when nothing in it is simulated. Start with the lighting probes. *Small.*
 - **Plugin history together with virtual textures** in one film hasn't been tested. *Small.*
 - **Very fine cutouts.** A pixel seen only through a very fine hole can show a coarser texture tile. In the forest this changed at most 15 pixels a frame by at most 2 steps. *Small, low priority.*
-- **Detail level across a cut.** *Owner: Claude (Mac), in progress.* `part.high` in `crates/render/src/visual.rs` keeps a margin from the last picture, so a frame rendered by itself near the threshold could differ from the same frame in the whole film. Read in the code; four camera distances didn't show it. *Small.*
 - **Speed at master quality.** Settling tiles added about 9% in a slow shot and 27% in a very fast one. That was before the last speed-up, so time it again on a quiet machine. *Small.*
 - **ER-73, long recordings.** A film of a 28,813-tick recording verifies every tick first, which took 2,364 s in the native planner. The deadline no longer cuts it off. A checkpoint tied to the build, seed and input so far would make late shots quick. It won't bring back particle history or exposure by itself. *Large, optional.*
 
