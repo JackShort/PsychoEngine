@@ -88,7 +88,7 @@ pub(crate) fn solve_pieces(
     piece_parts: &BTreeMap<String, PiecePartsComponent>,
     wrenches: &mut Vec<(String, Wrench)>,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> Result<(), String> {
     if pieces.len() > MAX_PIECES {
         return Err(format!("ocean supports at most {MAX_PIECES} Piece entities"));

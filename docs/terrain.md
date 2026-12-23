@@ -45,7 +45,7 @@ A hole has no ground. Bodies fall through it, rays and sweeps pass it, and walki
 
 Rooms may reach past their hole. On a landscape with holes everything that lies under the ground belongs to the space below, so the ground above neither carries it nor lifts it out:
 
-- **Water** whose surface lies below the ground fills the hole and the rooms beside it. Bodies and boats float there, and water queries answer with a `waterDepth` of `null`, because the floor is yours. A query deep in the soil beside a room finds the water as well: only you know where the walls are. A [dry box](water.md#surface-definitions) keeps a room below the water level dry.
+- **Water** whose surface lies below the ground fills the hole and the rooms beside it, the wave ocean included. Bodies and boats float there, and water queries answer with a `waterDepth` of `null`, because the floor is yours. A query deep in the soil beside a room finds the water as well: only you know where the walls are. A [dry box](water.md#surface-definitions) keeps a room below the water level dry.
 - **Cloth and particles** that collide with the terrain fall through a hole. Below the ground they meet it as a ceiling.
 - **Fluid regions** with `terrain:true` stand on their own floor over a hole and in a room.
 - **Crowds** look for walkable ground at the height of their feet there.

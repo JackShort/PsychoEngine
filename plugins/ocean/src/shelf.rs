@@ -12,11 +12,7 @@ pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
 }
 
 fn terrain_bed(terrain: &Terrain, level: f32, x: f32, z: f32) -> f32 {
-    if terrain.has_ground() {
-        terrain.height(x, z)
-    } else {
-        level - 10_000.0
-    }
+    terrain.ground(x, z).unwrap_or(level - 10_000.0)
 }
 
 fn floor(packet: &Sea, terrain: &Terrain, p: [f32; 2]) -> f32 {
@@ -98,4 +94,18 @@ pub fn contact(sea: &Sea, basis: &Modes, terrain: &Terrain, x: f32, z: f32) -> (
         height = height.min(bottom);
     }
     ((height, normal, v3), bottom, height > bottom)
+}
+
+/// `contact` for a point of known height. Below a landscape with holes the open
+/// sea goes on under land that is more than a beach, where surface_draw.wgsl
+/// draws it as well.
+pub fn contact_at(sea: &Sea, basis: &Modes, terrain: &Terrain, p: [f32; 3]) -> (Sample, f32, bool) {
+    let found = contact(sea, basis, terrain, p[0], p[2]);
+    let level = sea[0][0];
+    if found.2 || level - found.1 >= -0.5 || !terrain.under(p.into(), 0.0) {
+        return found;
+    }
+    let mut sample = waves::sample(basis, p[0], p[2]);
+    sample.0 = sample.0.min(found.1 - 0.06);
+    (sample, level - 10_000.0, true)
 }

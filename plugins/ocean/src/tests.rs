@@ -471,7 +471,39 @@ fn a_lake_below_a_hole_answers_queries() {
     let pool = water.sample(&terrain, [0., -1., 0.], 0.).expect("water below the hole");
     close(pool.depth, 1.);
     assert!(pool.submerged && pool.water_depth.is_none());
-    assert!(water.sample(&terrain, [20., -1., 0.], 0.).is_none(), "soil");
+    // The room reaches past the hole. On the ground above it there is no water.
+    let beside = water.sample(&terrain, [20., -1., 0.], 0.).expect("water beside the hole");
+    assert!(beside.submerged && beside.water_depth.is_none());
+    assert!(water.sample(&terrain, [20., 3.5, 0.], 0.).is_none(), "bank");
+    let whole = Terrain { landscape: None, ..terrain };
+    assert!(water.sample(&whole, [20., -1., 0.], 0.).is_none(), "soil");
+}
+
+#[test]
+fn the_open_sea_goes_on_below_a_hole_and_beside_it() {
+    let land = |holes: Value| -> Terrain {
+        serde_json::from_value(json!({"form": "flat", "elevation": 3, "water": "sea",
+            "landscape": {"cells": 64, "spacing": 1., "holes": holes}}))
+        .unwrap()
+    };
+    let cfg = parse_ocean_config(json!({"spectral": {"wind": [6, 0]}}));
+    let state = |terrain: &Terrain| {
+        let project = make_project_with(terrain.clone(), Some(cfg.clone()), 0.0);
+        OceanState::from_project(&project, cfg.clone(), 7, None).unwrap()
+    };
+    let (cut, whole) = (land(json!([{"center": [0, 0], "size": [8, 8]}])), land(json!([])));
+    let open = state(&Terrain { form: Landform::Void, landscape: None, ..cut.clone() });
+    let (cut, whole) = (state(&cut), state(&whole));
+    // In the coast's window and outside it.
+    for x in [0., 20., 90.] {
+        let p = Vec3::new(x, -1., 0.);
+        let sea = open.sample(p, 0.).unwrap().height;
+        let room = cut.sample(p, 0.).unwrap_or_else(|| panic!("no sea at {x}"));
+        assert!((room.height - sea).abs() < 1e-5, "{x}: {} {sea}", room.height);
+        assert!(whole.sample(p, 0.).is_none(), "soil at {x}");
+    }
+    assert!(cut.sample(Vec3::new(20., 3.5, 0.), 0.).is_none(), "bank");
+    assert!(cut.rest_height(0., 0.).is_some() && cut.rest_height(20., 0.).is_none());
 }
 
 #[test]

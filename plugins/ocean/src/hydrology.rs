@@ -633,7 +633,7 @@ impl CompiledHydrology {
         if !p.is_finite() || !seconds.is_finite() || self.clipped(p, None) {
             return None;
         }
-        let floor = terrain.ground(p.x, p.z);
+        let floor = terrain.ground_at(p, 0.0);
         if floor.is_some_and(|h| p.y < h) {
             return None;
         }
@@ -720,7 +720,7 @@ impl CompiledHydrology {
             let half = span(Vec3::Y).max(0.001);
             let coverage = 1.0 - smooth(0.72, 1.15, (center.y - s.height).abs() / half);
             if coverage == 0.0
-                || terrain.ground(center.x, center.z).is_some_and(|h| h >= s.height)
+                || terrain.ground_at(center, 0.5 * half).is_some_and(|h| h >= s.height)
             {
                 continue;
             }

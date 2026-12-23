@@ -326,12 +326,12 @@ impl OceanState {
         self.spectral.pack_header(self.tick, &mut self.sea_packet);
     }
 
-    fn sample_spectral_raw(&self, x: f32, z: f32) -> ((f32, [f32; 3], [f32; 3]), f32, bool, f32) {
+    fn sample_spectral_raw(&self, p: [f32; 3]) -> ((f32, [f32; 3], [f32; 3]), f32, bool, f32) {
         let (mut water, bottom, wet) =
-            shelf::contact(&self.sea_packet, &self.basis, &self.terrain_snapshot, x, z);
+            shelf::contact_at(&self.sea_packet, &self.basis, &self.terrain_snapshot, p);
         if wet {
             self.trail
-                .sample(&self.sea_packet, x, z, &mut water, bottom);
+                .sample(&self.sea_packet, p[0], p[2], &mut water, bottom);
         }
         let n = water.1;
         let slope = sqrt_f32(n[0] * n[0] + n[2] * n[2]);
@@ -398,7 +398,7 @@ impl WaterField for OceanState {
 
         // 2. Spectral ocean surface (if active).
         let spectral = if self.spectral_active {
-            let ((h, n, v), _, wet, foam) = self.sample_spectral_raw(point.x, point.z);
+            let ((h, n, v), _, wet, foam) = self.sample_spectral_raw(point.into());
             if wet
                 && !self
                     .compiled_hydrology
@@ -491,8 +491,7 @@ impl WaterField for OceanState {
             if !self
                 .compiled_hydrology
                 .clipped(Vec3::new(x, h, z), None)
-                && (!self.terrain_snapshot.has_ground()
-                    || self.terrain_snapshot.height(x, z) < h)
+                && self.terrain_snapshot.ground(x, z).is_none_or(|g| g < h)
             {
                 best = Some(best.map_or(h, |prev| prev.max(h)));
             }
@@ -1217,9 +1216,10 @@ impl SimPlugin for OceanPlugin {
             &mut ocean.pieces,
             &ocean.piece_parts,
             |owner, center, radii| trail_copy.incident(owner, center, radii, &pressure),
-            |mask, x, z| {
+            |mask, p| {
+                let [x, _, z] = p;
                 let (mut surface, bottom, wet) =
-                    shelf::contact(&sea_copy, &basis_copy, terrain_ref, x, z);
+                    shelf::contact_at(&sea_copy, &basis_copy, terrain_ref, p);
                 if wet && !hydrology_ref.clipped(Vec3::new(x, surface.0, z), None) {
                     if mask != 0 {
                         trail_copy.incoming(
@@ -1568,7 +1568,7 @@ impl SimPlugin for OceanPlugin {
 
                 let spectral_res = if !clipped && ocean.spectral_active {
                     let ((h, n, v), bottom, wet, foam) =
-                        ocean.sample_spectral_raw(point[0], point[2]);
+                        ocean.sample_spectral_raw(point);
                     let spec_clipped = ocean
                         .compiled_hydrology
                         .clipped(Vec3::new(point[0], h, point[2]), None);
@@ -1586,7 +1586,7 @@ impl SimPlugin for OceanPlugin {
 
                 if use_bounded {
                     let b = bounded.unwrap();
-                    let floor = ctx.stage.terrain.ground(point[0], point[2]);
+                    let floor = ctx.stage.terrain.ground_at(p, 0.0);
                     let wet = floor.is_none_or(|fh| fh < b.height);
                     let mut out = json!({
                         "height": b.height,
@@ -1641,7 +1641,7 @@ impl SimPlugin for OceanPlugin {
                     .compiled_hydrology
                     .for_body(&ctx.stage.terrain, Vec2::new(point[0], point[2]), seconds, None, None)
                 {
-                    let floor = ctx.stage.terrain.ground(point[0], point[2]);
+                    let floor = ctx.stage.terrain.ground_at(p, 0.0);
                     let wet = floor.is_none_or(|fh| fh < b.height);
                     let mut out = json!({
                         "height": b.height,
@@ -1664,11 +1664,7 @@ impl SimPlugin for OceanPlugin {
                     return Ok(out);
                 }
 
-                let bottom = if ctx.stage.terrain.has_ground() {
-                    ctx.stage.terrain.height(point[0], point[2])
-                } else {
-                    ocean.water_y - 10_000.0
-                };
+                let bottom = ctx.stage.terrain.ground_at(p, 0.0).unwrap_or(ocean.water_y - 10_000.0);
                 let mut out = json!({
                     "height": ocean.water_y,
                     "normal": [0.0, 1.0, 0.0],

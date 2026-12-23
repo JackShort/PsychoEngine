@@ -88,6 +88,13 @@ fn waterSurface(rgb: vec3f, position: vec3f, prior: vec3f, reactivity: f32) -> W
     );
 }
 
+// Below ground with holes the sea goes on under land that is more than a beach,
+// as in shelf.rs. Rooms below can see it there.
+fn under_land(p: vec2f) -> bool {
+    return (ocean.ids.w & 16u) != 0u
+        && textureSampleLevel(drive, oClamp, coastUV(p), 0.0).z < -0.5;
+}
+
 @vertex fn vs_main(@builtin(vertex_index) v: u32) -> SeaVertex {
     let corners = array<vec2u, 6>(
         vec2u(0u, 0u), vec2u(1u, 0u), vec2u(0u, 1u),
@@ -112,7 +119,7 @@ fn waterSurface(rgb: vec3f, position: vec3f, prior: vec3f, reactivity: f32) -> W
     let shallow = coastFade(spot) * (1.0 - smoothstep(0.021, 0.34, film));
     let signedDepth = textureSampleLevel(drive, oClamp, coastUV(spot), 0.0).z;
     let sheet = film - signedDepth - 0.005 * (1.0 - smoothstep(0.0, 0.025, film));
-    let displacement = mix(oceanW.x + depthOffset, sheet, shallow);
+    let displacement = mix(oceanW.x + depthOffset, sheet, select(shallow, 0.0, under_land(spot)));
     let height = datum + displacement * (1.0 - smoothstep(80.0, 650.0, radius));
     let pos = vec3f(spot.x, height, spot.y);
     let speed = oceanW.y + interactionSample(wake, oClamp, spot).y;
@@ -193,8 +200,9 @@ fn filmLevel(p: vec2f) -> f32 {
     let metres = dist * inv_screen.y;
     let q = p.xz;
     let shore = coastalSample(coast, oClamp, q);
-    let local = interactionSample(wake, oClamp, q);
+    var local = interactionSample(wake, oClamp, q);
     let interactionWeight = coastFade(q);
+    if (under_land(q)) { local.w = 20.0; } // open water, no film on land
     if (interactionWeight > 0.998 && local.w < 0.0035) { discard; }
     let halfTexel = vec2f(0.5 / 128.0);
     let swell = textureSampleLevel(fftLong, oRepeat, q / 192.0 + halfTexel, 0.0);

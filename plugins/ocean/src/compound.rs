@@ -37,7 +37,7 @@ pub(crate) fn solve(
     diag: &mut PieceDiagnostics,
     frame: &StepFrame,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> Result<Option<Wrench>, u32> {
     let indexed: Vec<(&[[f32; 3]], &[[u16; 3]])> = b.shape.indexed_parts().collect();
     let count = indexed.len();
@@ -121,7 +121,7 @@ pub(crate) fn solve(
             plane.incident
         } else {
             let p = add(b.translation, world_vec(&a, point));
-            sample(plane.mask, p[0], p[2])
+            sample(plane.mask, p)
         };
         contacts[i] = Contact {
             point,

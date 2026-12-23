@@ -59,7 +59,7 @@ pub(crate) fn measure(
     h: &mut Hull,
     bounds: &mut Bounds,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> Plane {
     let mut result = Plane::default();
     if !is_poly(b.shape) && !prepared {
@@ -108,7 +108,7 @@ pub(crate) fn load(
     plane: &mut Plane,
     part: Option<&Part<'_>>,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> Result<(), u32> {
     if !prepared && matches!(b.shape, Shape::Mesh { .. }) && !h.custom {
         return Err(OPEN_MESH);
@@ -254,7 +254,7 @@ pub(crate) fn load(
         if b.kind == BodyKind::Dynamic {
             plane.mask = receiving(b.owner, p, radii);
         }
-        plane.incident = sample(plane.mask, p[0], p[2]);
+        plane.incident = sample(plane.mask, p);
     }
     let (level, slope, _) = plane.incident;
     let n = local_vec(a, slope);
@@ -395,7 +395,7 @@ fn prism_cut(
     bounds: &mut Bounds,
     plane: &mut Plane,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> bool {
     let [origin, extent, _] = *bounds;
     let basis = axes(member.orientation);
@@ -405,7 +405,7 @@ fn prism_cut(
     let radii =
         [0, 2].map(|k| a[0][k].abs() * half[0] + a[1][k].abs() * half[1] + a[2][k].abs() * half[2]);
     plane.mask = receiving(b.owner, p, radii);
-    plane.incident = sample(plane.mask, p[0], p[2]);
+    plane.incident = sample(plane.mask, p);
     let (level, normal, _) = plane.incident;
     let n = local_vec(a, normal);
     let d = (level - p[1]) * normal[1];

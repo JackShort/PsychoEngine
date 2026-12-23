@@ -4,7 +4,7 @@
 
 struct OceanUniform {
     clock: vec4f,  // [time_seconds, delta_ticks / 60.0, tick / 60.0, alpha]
-    ids: vec4u,    // [tick, delta_ticks, gpu_frame, flags (bit0=reset, bit1=offline, bit2=compact, bit3=cut)]
+    ids: vec4u,    // [tick, delta_ticks, gpu_frame, flags (bit0=reset, bit1=offline, bit2=compact, bit3=cut, bit4=ground with holes)]
     params: vec4u, // pass-specific parameters
     eye: vec4f,    // [eye.x, eye.y, eye.z, time_seconds]
     sun: vec4f,    // [sun.x, sun.y, sun.z, sun_strength]

@@ -365,7 +365,7 @@ pub(crate) fn solve_body(
     frame: &StepFrame,
     sink: &mut DiagSink<'_>,
     receiving: &mut impl FnMut(u64, V, [f32; 2]) -> u32,
-    sample: &mut impl FnMut(u32, f32, f32) -> Sample,
+    sample: &mut impl FnMut(u32, V) -> Sample,
 ) -> (f32, Option<Wrench>) {
     let vessel = matches!(sink, DiagSink::Hull(_));
     let a = axes(b.rotation);
@@ -426,7 +426,7 @@ pub(crate) fn solve_body(
         let (level, normal, fluid) = if plane.status == piece::COLUMN {
             plane.incident
         } else {
-            sample(mask, point[0], point[2])
+            sample(mask, point)
         };
         let slope = dot(a[1], normal);
         let depth = (level - point[1]) * normal[1];
@@ -630,7 +630,7 @@ pub fn step(
     pieces: &mut BTreeMap<String, PieceEntry>,
     piece_parts: &BTreeMap<String, PiecePartsComponent>,
     mut receiving: impl FnMut(u64, V, [f32; 2]) -> u32,
-    mut sample: impl FnMut(u32, f32, f32) -> Sample,
+    mut sample: impl FnMut(u32, V) -> Sample,
 ) -> Result<(Packet, [Option<String>; MAX_HULLS]), String> {
     if hulls.len() > MAX_HULLS {
         return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));

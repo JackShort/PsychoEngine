@@ -310,7 +310,7 @@ fn sample_terrain_bed(terrain: &Terrain) -> Vec<f32> {
         let base = (row * COAST_N) as usize;
         for col in 0..COAST_N {
             let wx = -64.0 + col as f32 * 0.5;
-            out[base + col as usize] = terrain.height(wx, wz);
+            out[base + col as usize] = terrain.ground(wx, wz).unwrap_or(-10_000.0);
         }
     }
     out
@@ -1484,11 +1484,13 @@ impl OceanRenderInstance {
         tick: u32,
         delta_ticks: u32,
         reset: bool,
+        holes: bool,
     ) {
         let flags = (reset as u32)
             | ((frame.offline as u32) << 1)
             | ((frame.compact_profile as u32) << 2)
-            | ((frame.camera_cut as u32) << 3);
+            | ((frame.camera_cut as u32) << 3)
+            | ((holes as u32) << 4);
         let base = OceanUniform {
             clock: [
                 frame.time_seconds,
@@ -1615,7 +1617,8 @@ impl RenderPluginInstance for OceanRenderInstance {
             self.last_gpu_frame = Some(frame.gpu_frame);
         }
 
-        Self::upload_uniform_slots(gpu.queue, &sp.uniform, frame, tick, delta_ticks, reset);
+        let holes = o.terrain_snapshot.has_holes();
+        Self::upload_uniform_slots(gpu.queue, &sp.uniform, frame, tick, delta_ticks, reset, holes);
         gpu.queue
             .write_buffer(&sp.sea, 0, bytemuck::cast_slice(&o.sea_packet));
         gpu.queue
