@@ -2,11 +2,8 @@
 //! RFC 6455 WebSocket framing, daemon JSON framing, and KTX2 decoding.
 #![deny(clippy::all)]
 
-use engine::{
-    ktx,
-    model::pipeline::convert_for_test,
-    transport::protocol::{REQUEST_LIMIT, frame},
-};
+use engine::transport::protocol::{REQUEST_LIMIT, frame};
+use pe_importers::{ktx, model::pipeline::convert_for_test};
 use pe_network::test_hooks::feed_ws_chunks;
 use proptest::prelude::*;
 use serde_json::{Map, Value, json};

@@ -8,7 +8,7 @@ pub type Fields = Map<String, String>;
 pub type Color = [f32; 4];
 mod accessibility;
 mod choice;
-pub mod controls;
+pub use world::controls;
 pub mod css;
 mod editing;
 #[cfg(feature = "compiler")]

@@ -565,7 +565,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             let mut out=plan(db,rev)?;
             if a.flag("usage"){
                 let p=store::read(&db.sql,rev)?;
-                out["usage"]=json!({"source":assets::source_usage(&p),"textures":crate::model::pipeline::texture_usage(&db.root,&p)?});
+                out["usage"]=json!({"source":assets::source_usage(&p),"textures":crate::importers::texture_usage(&db.root,&p)?});
             }
             Ok(out)
         }

@@ -343,7 +343,7 @@ fn no_plugins_minimal_web_and_dotted_json_targets() {
     assert!(web_toml.contains("crates/render"));
     assert!(web_toml.contains("crates/world"));
     assert!(web_toml.contains("crates/art"));
-    assert!(web_toml.contains("crates/interface"));
+    assert!(!web_toml.contains("crates/interface"));
     assert!(web_toml.contains("wasm-bindgen = \"0.2\""));
 
     let web_lib = fs::read_to_string(web_out.join("src/lib.rs")).unwrap();
@@ -709,4 +709,153 @@ fn validation_errors_and_force_overwrite_behavior() {
     assert_eq!(forced_desktop["ok"], json!(true));
     assert!(occupied.join("src/main.rs").is_file());
     assert!(!occupied.join("src/lib.rs").exists());
+}
+
+#[test]
+fn web_custom_build_isolates_optional_portable_ui() {
+    let tmp = TempDir::new("web-optional-ui");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp.0.join("target"));
+
+    // 1. Minimal `--target web --no-plugins` excludes `pe-ui`, `interface`, and all UI layout/text deps.
+    let minimal_out = tmp.0.join("minimal-web");
+    let min_res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            minimal_out.to_str().unwrap(),
+            "--no-plugins",
+        ],
+    );
+    assert_eq!(min_res["ok"], json!(true));
+    assert_eq!(min_res["firstPartyPlugins"], json!([]));
+    let min_toml = fs::read_to_string(minimal_out.join("Cargo.toml")).unwrap();
+    assert!(!min_toml.contains("crates/interface"));
+    assert!(!min_toml.contains("pe-ui"));
+
+    let min_check = Command::new("cargo")
+        .current_dir(&minimal_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args(["check", "--offline", "--target", "wasm32-unknown-unknown"])
+        .output()
+        .unwrap();
+    assert!(
+        min_check.status.success(),
+        "minimal web wasm32 cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&min_check.stdout),
+        String::from_utf8_lossy(&min_check.stderr)
+    );
+
+    let min_tree = Command::new("cargo")
+        .current_dir(&minimal_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args([
+            "tree",
+            "--offline",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        min_tree.status.success(),
+        "minimal web cargo tree failed:\nstderr: {}",
+        String::from_utf8_lossy(&min_tree.stderr)
+    );
+    let min_tree_out = String::from_utf8_lossy(&min_tree.stdout);
+    let min_crates: Vec<&str> = min_tree_out
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    for forbidden in [
+        "interface",
+        "taffy",
+        "rustybuzz",
+        "fontdue",
+        "unicode-bidi",
+        "unicode-linebreak",
+        "unicode-segmentation",
+    ] {
+        assert!(
+            !min_crates.contains(&forbidden),
+            "minimal --no-plugins web build unexpectedly links {forbidden}:\n{min_tree_out}"
+        );
+    }
+
+    // 2. `--target web --plugins ui` pulls in `pe-ui` with `render` feature and links `interface`.
+    let ui_out = tmp.0.join("ui-web");
+    let ui_res = run_pe_ok(
+        &tmp.0,
+        &[
+            "build",
+            "--custom",
+            "--target",
+            "web",
+            "--output",
+            ui_out.to_str().unwrap(),
+            "--plugins",
+            "ui",
+        ],
+    );
+    assert_eq!(ui_res["ok"], json!(true));
+    assert_eq!(ui_res["firstPartyPlugins"], json!(["ui"]));
+    let ui_toml = fs::read_to_string(ui_out.join("Cargo.toml")).unwrap();
+    assert!(ui_toml.contains("pe-ui = {"));
+    assert!(ui_toml.contains("features = [\"render\"]"));
+
+    let ui_check = Command::new("cargo")
+        .current_dir(&ui_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args(["check", "--offline", "--target", "wasm32-unknown-unknown"])
+        .output()
+        .unwrap();
+    assert!(
+        ui_check.status.success(),
+        "ui web wasm32 cargo check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ui_check.stdout),
+        String::from_utf8_lossy(&ui_check.stderr)
+    );
+
+    let ui_tree = Command::new("cargo")
+        .current_dir(&ui_out)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .args([
+            "tree",
+            "--offline",
+            "--target",
+            "wasm32-unknown-unknown",
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ui_tree.status.success(),
+        "ui web cargo tree failed:\nstderr: {}",
+        String::from_utf8_lossy(&ui_tree.stderr)
+    );
+    let ui_tree_out = String::from_utf8_lossy(&ui_tree.stdout);
+    let ui_crates: Vec<&str> = ui_tree_out
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert!(
+        ui_crates.contains(&"pe-ui") && ui_crates.contains(&"interface"),
+        "expected pe-ui and interface in `--plugins ui` web build:\n{ui_tree_out}"
+    );
 }

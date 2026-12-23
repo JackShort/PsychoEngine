@@ -154,7 +154,7 @@ pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
 /// what streamed cells draw and are no placements of their own.
 pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
-    let mut visuals=crate::model::pipeline::for_project(root,p)?;
+    let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
     let mut cooked=art::props::cook_with_surfaces(p,&meshes,visuals.models,
         Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string()))).map_err(anyhow::Error::msg)?;
@@ -197,7 +197,7 @@ fn retain_bones(root:&Path,model:&world::Asset)->Result<Option<Value>>{
     let Some(binding)=model.settings.get(world::visual::bones::asset::FIELD) else{
         return Ok(None);
     };
-    let data=crate::model::pipeline::prep::mesh::imported(root,model)?;
+    let data=crate::importers::imported_mesh(root,model)?;
     let (mesh,rig)=data.mesh_ids();
     ensure!(
         binding["sourceDigest"]==model.digest && binding["meshId"]==mesh && binding["rigId"]==rig,

@@ -172,7 +172,7 @@ fn catalog(c: &levels::Config) -> Value {
 }
 /// Visit every scene that export cooks with its own models and texture slots.
 /// A streamed world has one, the shell of shared actors.
-pub(crate) fn each_scope(
+pub fn each_scope(
     p: &Project,
     mut visit: impl FnMut(Option<&str>, &Project) -> Result<()>,
 ) -> Result<()> {

@@ -1,5 +1,18 @@
 //! Shared wgpu overlay. The browser supplies device events and a viewport,
 //! never text metrics or layout. Gameplay sees only recorded semantic input.
+use wgpu as w;
+
+#[cfg_attr(not(feature = "portable-ui"), allow(dead_code))]
+pub struct OverlayView<'a> {
+    pub vp: [f32; 16],
+    pub port: [u32; 4],
+    pub depth: &'a w::TextureView,
+    pub depth_offset: [f32; 2],
+}
+
+#[cfg(feature = "portable-ui")]
+mod full {
+use super::OverlayView;
 use crate::render::{Renderer, planar::PlanarRenderer};
 use crate::{Game, JsResult, err, gpu::*};
 use interface::{
@@ -627,12 +640,6 @@ impl Overlay {
         Ok(())
     }
 }
-pub struct OverlayView<'a> {
-    pub vp: [f32; 16],
-    pub port: [u32; 4],
-    pub depth: &'a w::TextureView,
-    pub depth_offset: [f32; 2],
-}
 fn transform_xr_events(events: &mut [Value], rig: &crate::stereo::Rig) {
     for event in events {
         let Some(ray) = event.get_mut("xrRay").and_then(Value::as_object_mut) else {
@@ -885,3 +892,154 @@ mod tests {
         assert!(d.validate().is_ok());
     }
 }
+}
+
+#[cfg(feature = "portable-ui")]
+pub use full::Overlay;
+
+#[cfg(not(feature = "portable-ui"))]
+mod stub {
+    use super::OverlayView;
+    use crate::render::{Renderer, planar::PlanarRenderer};
+    use crate::{Game, JsResult, err};
+    use serde_json::{Value, json};
+    use wasm_bindgen::prelude::*;
+    use wgpu as w;
+
+    const DISABLED: &str = "portable UI requires the pe-ui plugin";
+
+    pub struct Overlay {
+        pub projection: [f32; 16],
+        pub(crate) depth_offset: [f32; 2],
+        pub(crate) hidden: bool,
+        pub(crate) camera: [f32; 16],
+        pub(crate) apart: bool,
+        pub plane_report: Value,
+        pub elapsed: f64,
+    }
+
+    impl Overlay {
+        pub(crate) fn memory(&self) -> usize {
+            0
+        }
+        pub fn create(
+            _d: &w::Device,
+            _format: w::TextureFormat,
+            _white: f32,
+            _packed: &[u8],
+        ) -> JsResult<Box<Self>> {
+            Err(err(DISABLED))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn planar(&self) -> bool {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        pub(crate) fn frame(&mut self, _data: &str) -> JsResult<()> {
+            Err(err(DISABLED))
+        }
+        pub fn report(&self) -> Value {
+            json!({"pass":"interface","disabled":true,"reason":DISABLED})
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn record(
+            &mut self,
+            _game: &Game,
+            _d: &w::Device,
+            _q: &w::Queue,
+            _enc: &mut w::CommandEncoder,
+            _display: &w::TextureView,
+            _depth: &w::TextureView,
+            _projection: [f32; 16],
+            _alpha: f32,
+            _timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+        ) -> JsResult<()> {
+            Err(err(DISABLED))
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn record_views(
+            &mut self,
+            _game: &Game,
+            _d: &w::Device,
+            _q: &w::Queue,
+            _enc: &mut w::CommandEncoder,
+            _display: &w::TextureView,
+            _full_depth: &w::TextureView,
+            _views: &[OverlayView<'_>],
+            _stereo: bool,
+            _xr_rig: Option<&crate::stereo::Rig>,
+            _alpha: f32,
+            _timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
+        ) -> JsResult<()> {
+            Err(err(DISABLED))
+        }
+    }
+
+    macro_rules! interface_stub_api {
+        ($renderer:ident) => {
+            #[wasm_bindgen]
+            impl $renderer {
+                pub fn interface_load(&mut self, packed: &[u8]) -> JsResult<String> {
+                    let _ = Overlay::create(
+                        &self.device,
+                        self.config.format,
+                        self.surface_white(),
+                        packed,
+                    )?;
+                    Err(err(DISABLED))
+                }
+                pub fn interface_close(&mut self) {
+                    self.overlay = None;
+                }
+                pub fn interface_frame(&mut self, _data: &str) -> JsResult<()> {
+                    Err(err(DISABLED))
+                }
+                pub fn interface_tick(&mut self, _time_ms: f32) -> JsResult<()> {
+                    Err(err(DISABLED))
+                }
+                pub fn interface_feedback(&mut self) -> String {
+                    String::new()
+                }
+                pub fn interface_tree(&self, _start: usize, _limit: usize, _hidden: bool) -> String {
+                    String::new()
+                }
+                pub fn interface_item(&self, _data: &str) -> JsResult<String> {
+                    Err(err(DISABLED))
+                }
+                pub fn interface_snapshot(&self) -> String {
+                    String::new()
+                }
+                pub fn interface_restore(&mut self, _data: &str) -> JsResult<()> {
+                    Err(err(DISABLED))
+                }
+            }
+        };
+    }
+    interface_stub_api!(Renderer);
+    interface_stub_api!(PlanarRenderer);
+
+    #[wasm_bindgen]
+    impl Renderer {
+        #[wasm_bindgen(setter)]
+        pub fn set_interface_apart(&mut self, on: bool) {
+            if let Some(layer) = &mut self.overlay {
+                layer.apart = on;
+            }
+        }
+        pub fn interface_layer(&mut self, _game: &Game, _alpha: f32, _show: bool) -> JsResult<()> {
+            Err(err(DISABLED))
+        }
+        #[cfg(target_arch = "wasm32")]
+        pub async fn interface_pixels(&self) -> JsResult<Vec<u8>> {
+            self.layer_bytes().await
+        }
+    }
+    impl Renderer {
+        pub(crate) async fn layer_bytes(&self) -> JsResult<Vec<u8>> {
+            Err(err(DISABLED))
+        }
+    }
+}
+
+#[cfg(not(feature = "portable-ui"))]
+pub use stub::Overlay;

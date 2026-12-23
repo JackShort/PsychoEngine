@@ -2,7 +2,7 @@
 //! trigger or one of its required modifiers is released. Never press the
 //! unmodified action merely because the player let go of a modifier.
 use super::{Binding, Modifiers, PlayerInput};
-use interface::controls::Chord;
+use world::controls::Chord;
 
 #[derive(Clone, Debug)]
 pub(super) struct KeyMap {
@@ -133,7 +133,7 @@ mod tests {
     fn player(actions: Value, order: Order) -> PlayerInput {
         let mut p = PlayerInput::new(order);
         let src = json!({"actions":actions});
-        p.bind(&interface::controls::resolve(&src, &Value::Null).unwrap());
+        p.bind(&world::controls::resolve(&src, &Value::Null).unwrap());
         p
     }
     fn tick(p: &mut PlayerInput) -> Value {

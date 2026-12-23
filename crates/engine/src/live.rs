@@ -1,7 +1,7 @@
 //! One development host per running game, with persistent, session-scoped
 //! observation handles. Distribution bundles never include this module's JS.
 mod build;
-pub(crate) use build::Snapshot;
+pub use build::Snapshot;
 use crate::{
     error::{Args, fault, id},
     evidence, jobs, pack, project,

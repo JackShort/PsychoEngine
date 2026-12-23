@@ -613,7 +613,7 @@ pub(super) fn plan_between_with_pose(
     next_models.ui = old_models.ui.clone();
     next_models.scripts = old_models.scripts.clone();
     let model_report =
-        crate::model::pipeline::prep::compare_live(root, &old_models, &next_models, keep_collider)?;
+        crate::importers::compare_live(root, &old_models, &next_models, keep_collider)?;
     if let Some(w) = model_report["warnings"].as_array() {
         warnings.extend(w.iter().cloned());
     }

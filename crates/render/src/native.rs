@@ -765,6 +765,7 @@ mod headless_tests {
         (game, manifest_text, base)
     }
 
+    #[cfg(feature = "portable-ui")]
     fn planar_ui_package() -> Vec<u8> {
         let header = serde_json::to_vec(&json!({
             "config": {
@@ -977,6 +978,7 @@ mod headless_tests {
         assert_eq!(renderer.occluded_frame_count(), 0);
     }
 
+    #[cfg(feature = "portable-ui")]
     #[test]
     fn headless_planar_renderer_captures_and_resizes_cleanly() {
         let (game, _, _) = test_scene();
@@ -1007,6 +1009,16 @@ mod headless_tests {
         let resized = planar.take_capture().expect("take_capture").expect("resized planar");
         assert_eq!((resized.width, resized.height), (128, 80));
         assert_eq!(resized.rgba.len(), 128 * 80 * 4);
+    }
+
+    #[cfg(not(feature = "portable-ui"))]
+    #[test]
+    fn headless_planar_renderer_reports_portable_ui_disabled() {
+        let mut planar = planar::PlanarRenderer::open_headless(false, 96, 64).expect("planar open_headless");
+        let rep: Value = serde_json::from_str(&planar.report()).unwrap();
+        assert_eq!(rep["device"]["headless"], true);
+        let err = planar.interface_load(&[]).unwrap_err();
+        assert!(err.contains("portable UI requires the pe-ui plugin"), "unexpected error: {err}");
     }
 
     fn push_quads(

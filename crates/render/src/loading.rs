@@ -1,6 +1,7 @@
 //! What the window shows while the shaders compile, for a game that has no loading screen of its own: its
 //! icon, its name and a line that fills. It waits a moment first, so that a start with everything in the
 //! driver's cache goes straight to the game.
+#[cfg(feature = "portable-ui")]
 use interface::{layout::Text, package::Package, text::Fonts};
 use wgpu as w;
 
@@ -13,7 +14,9 @@ const CREEP: f32 = 0.7;
 const PACE: f64 = 12_000.;
 /// The parts from top to bottom, in points at the window's scale.
 const ICON: f32 = 96.;
+#[cfg(feature = "portable-ui")]
 const LETTERS: f32 = 26.;
+#[cfg(feature = "portable-ui")]
 const NAME: f32 = 36.;
 const LINE: [f32; 2] = [220., 3.];
 const GAP: f32 = 24.;
@@ -43,6 +46,7 @@ struct Card {
     pixels: Vec<u8>,
 }
 impl Card {
+    #[cfg(feature = "portable-ui")]
     fn new(brand: &Brand, fonts: Option<&mut Fonts>, scale: f32) -> Self {
         let side = (ICON * scale).round().max(16.) as u32;
         let icon = fit(&brand.icon, side);
@@ -67,6 +71,12 @@ impl Card {
             }
         }
         Self { size: [width, height], pixels }
+    }
+    #[cfg(not(feature = "portable-ui"))]
+    fn new(brand: &Brand, scale: f32) -> Self {
+        let side = (ICON * scale).round().max(16.) as u32;
+        let pixels = fit(&brand.icon, side);
+        Self { size: [side, side], pixels }
     }
 }
 
@@ -105,6 +115,7 @@ fn fit((width, height, rgba): &(u32, u32, Vec<u8>), side: u32) -> Vec<u8> {
 
 /// The name on one line as width, height and coverage. `None` when the font has no letter for part of it: the
 /// title bar still says it, in the system's fonts.
+#[cfg(feature = "portable-ui")]
 fn lettering(fonts: &mut Fonts, name: &str, scale: f32) -> Option<(u32, u32, Vec<u8>)> {
     let shape = |fonts: &mut Fonts, scale: f32| {
         let style = Text { size: LETTERS * scale, line: NAME * scale, family: "system".into(), weight: 400, wrap: false, ..Default::default() };
@@ -141,7 +152,9 @@ fn lettering(fonts: &mut Fonts, name: &str, scale: f32) -> Option<(u32, u32, Vec
 /// The brand on its way to the screen. Nothing is made for a start that is over before `DELAY`.
 pub(crate) struct Picture {
     brand: Brand,
+    #[cfg(feature = "portable-ui")]
     interface: Option<Vec<u8>>,
+    #[cfg(feature = "portable-ui")]
     fonts: Option<Fonts>,
     drawn: Option<Drawn>,
     /// When it first showed, and how full the line is on screen.
@@ -159,7 +172,19 @@ struct Drawn {
 
 impl Picture {
     pub fn new(brand: Brand, interface: Option<Vec<u8>>) -> Self {
-        Self { brand, interface, fonts: None, drawn: None, since: None, filled: 0., last: 0. }
+        #[cfg(not(feature = "portable-ui"))]
+        let _ = interface;
+        Self {
+            brand,
+            #[cfg(feature = "portable-ui")]
+            interface,
+            #[cfg(feature = "portable-ui")]
+            fonts: None,
+            drawn: None,
+            since: None,
+            filled: 0.,
+            last: 0.,
+        }
     }
     /// Go on where another graphics device left off.
     pub fn follow(&mut self, before: Self) {
@@ -176,10 +201,15 @@ impl Picture {
         let [width, height] = window.map(|v| v as f32);
         let scale = (scale.clamp(0.5, 8.)).min(width / ROOM[0]).min(height / ROOM[1]).max(0.25);
         if self.drawn.as_ref().is_none_or(|made| made.scale != scale) {
-            if let Some(pack) = self.interface.take() {
-                self.fonts = Package::open(&pack).ok().map(|p| p.fonts);
-            }
-            let card = Card::new(&self.brand, self.fonts.as_mut(), scale);
+            #[cfg(feature = "portable-ui")]
+            let card = {
+                if let Some(pack) = self.interface.take() {
+                    self.fonts = Package::open(&pack).ok().map(|p| p.fonts);
+                }
+                Card::new(&self.brand, self.fonts.as_mut(), scale)
+            };
+            #[cfg(not(feature = "portable-ui"))]
+            let card = Card::new(&self.brand, scale);
             self.drawn = Some(Drawn::new(d, q, &card, target.0, scale));
         }
         let Some(made) = &self.drawn else { return };
@@ -266,6 +296,7 @@ mod tests {
         assert!(fit(&(16, 16, vec![255; 1024]), 100).iter().all(|v| *v == 255));
     }
 
+    #[cfg(feature = "portable-ui")]
     #[test]
     fn a_name_without_letters_in_the_font_is_left_out() {
         let mut fonts = Fonts::default();

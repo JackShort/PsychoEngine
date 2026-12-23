@@ -1,7 +1,7 @@
 //! Pin a model's rig and animation keys for the fixed-step simulation, so
 //! that hit regions, ragdolls and bone reads see the pose the player draws.
 use crate::error::{Args, id, page};
-use crate::model::pipeline::prep::mesh::{decode, imported};
+use crate::importers::{decode_imported_mesh as decode, imported_mesh as imported};
 use anyhow::{Context, Result, ensure};
 use art::visual::Imported;
 use serde_json::{Value, json};

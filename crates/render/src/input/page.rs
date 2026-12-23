@@ -13,11 +13,11 @@ fn parse(text: &str) -> JsResult<Value> {
 /// each key with the very same parser as a new game's binding plan.
 #[wasm_bindgen(js_name = bindingCode)]
 pub fn binding_code(code: &str) -> Option<String> {
-    interface::controls::Chord::parse(code).ok().map(|c| c.name())
+    world::controls::Chord::parse(code).ok().map(|c| c.name())
 }
 #[wasm_bindgen(js_name = bindingSlots)]
 pub fn binding_slots(code: &str) -> Vec<String> {
-    interface::controls::Chord::parse(code).map(|c| c.slots()).unwrap_or_default()
+    world::controls::Chord::parse(code).map(|c| c.slots()).unwrap_or_default()
 }
 fn read_levels(text: &str) -> JsResult<Levels> {
     let list: serde_json::Map<String, Value> = serde_json::from_str(text).map_err(err)?;

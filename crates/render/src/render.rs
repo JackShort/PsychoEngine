@@ -3701,6 +3701,7 @@ fn halton(n:u32)->Vec2{
 // All readbacks are local, on demand and independent of the game state.
 #[cfg(not(target_arch="wasm32"))]
 pub(crate) use native::mapped;
+#[cfg(feature="portable-ui")]
 impl Renderer{
    /// Depth of the last scene draw.
    pub(crate) fn scene_depth(&self)->&w::TextureView{&self.targets.depth.view}

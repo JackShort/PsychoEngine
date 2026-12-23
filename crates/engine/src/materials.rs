@@ -1309,7 +1309,7 @@ pub fn example(name: &str, request: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{assets, author, project, registry, service::Service, source};
+    use crate::{assets, project, registry, service::Service, source};
     use image::Rgba;
     use std::fs;
     use tempfile_dir::TempDir;
@@ -1342,72 +1342,6 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-    }
-
-    fn make_glb(doc: Value, mut bin: Vec<u8>) -> Vec<u8> {
-        let mut json_bytes = serde_json::to_vec(&doc).unwrap();
-        while json_bytes.len() % 4 != 0 {
-            json_bytes.push(b' ');
-        }
-        while bin.len() % 4 != 0 {
-            bin.push(0);
-        }
-        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(b"glTF");
-        out.extend_from_slice(&2u32.to_le_bytes());
-        out.extend_from_slice(&(total as u32).to_le_bytes());
-        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
-        out.extend_from_slice(&json_bytes);
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x004E4942u32.to_le_bytes());
-        out.extend_from_slice(&bin);
-        out
-    }
-
-    fn two_slot_identical_finish_glb() -> Vec<u8> {
-        let mut bin = Vec::new();
-        let mut push_f32 = |data: &[f32]| {
-            let offset = bin.len();
-            for &v in data {
-                bin.extend_from_slice(&v.to_le_bytes());
-            }
-            (offset, bin.len() - offset)
-        };
-        let pos_a = push_f32(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]);
-        let pos_b = push_f32(&[2., 0., 0., 3., 0., 0., 2., 1., 0.]);
-        let norm = push_f32(&[0., 0., 1., 0., 0., 1., 0., 0., 1.]);
-        let uv = push_f32(&[0., 0., 1., 0., 0., 1.]);
-        let doc = json!({
-            "asset": {"version": "2.0"},
-            "scene": 0,
-            "scenes": [{"nodes": [0]}],
-            "nodes": [{"name": "prop", "mesh": 0}],
-            "meshes": [{"primitives": [
-                {"attributes": {"POSITION": 0, "NORMAL": 2, "TEXCOORD_0": 3}, "material": 0},
-                {"attributes": {"POSITION": 1, "NORMAL": 2, "TEXCOORD_0": 3}, "material": 1}
-            ]}],
-            // Identical base PBR scalars on both slots — mergeStatic MUST still keep distinct material names separate!
-            "materials": [
-                {"name": "Hull", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "roughnessFactor": 0.55}},
-                {"name": "Trim", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "roughnessFactor": 0.55}}
-            ],
-            "accessors": [
-                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
-                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [2, 0, 0], "max": [3, 1, 0]},
-                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3"},
-                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC2"}
-            ],
-            "bufferViews": [
-                {"buffer": 0, "byteOffset": pos_a.0, "byteLength": pos_a.1},
-                {"buffer": 0, "byteOffset": pos_b.0, "byteLength": pos_b.1},
-                {"buffer": 0, "byteOffset": norm.0, "byteLength": norm.1},
-                {"buffer": 0, "byteOffset": uv.0, "byteLength": uv.1}
-            ],
-            "buffers": [{"byteLength": bin.len()}]
-        });
-        make_glb(doc, bin)
     }
 
     fn open_test_service() -> (TempDir, Service, String, String) {
@@ -1777,105 +1711,6 @@ mod tests {
             )
             .unwrap();
         assert!(assign_res["revision"].is_string());
-    }
-
-    #[test]
-    fn gltf_import_settings_materials_slot_material_and_merge_static_preserve_refs_and_names() {
-        let bytes = two_slot_identical_finish_glb();
-        let settings = json!({
-            "mergeStatic": true,
-            "materials": {
-                "Hull": { "material": "hull_steel" },
-                "Trim": { "material": "brass_trim" }
-            }
-        });
-        let (packed, report) =
-            crate::model::pipeline::import_local_with_limit("prop.glb", &bytes, &settings, 24 * 1024 * 1024)
-                .unwrap();
-        assert_eq!(report["materialRefs"]["Hull"], "hull_steel");
-        assert_eq!(report["materialRefs"]["Trim"], "brass_trim");
-
-        // Decode VMD1 bundle and confirm both pieces kept distinct material_name AND material_ref under mergeStatic:true!
-        let asset = world::Asset {
-            digest: world::digest(&packed),
-            format: "model".into(),
-            source: assets::source_name(&world::digest(&packed), "model"),
-            license: "MIT".into(),
-            author: "test".into(),
-            distribute: true,
-            bytes: packed.len(),
-            settings: json!({"importer": 2, "report": report}),
-        };
-        let mut p = project::template("blank").unwrap();
-        p.assets.insert("prop_model".into(), asset);
-        author::patch(
-            &mut p,
-            "scene.patch",
-            &json!({"ops": [{
-                "op": "create",
-                "id": "prop_ent",
-                "at": [0, 0, 0],
-                "components": {"Visual": {"kind": "model", "asset": "prop_model"}}
-            }]}),
-        )
-        .unwrap();
-        let dir = TempDir::new("glb-import");
-        assets::persist(dir.path(), &p.assets["prop_model"].digest, &packed).unwrap();
-        let pkg = crate::model::pipeline::for_project(dir.path(), &p).unwrap();
-        let model = &pkg.models.get("prop_model").expect("cooked model").model;
-        assert_eq!(model.pieces.len(), 2, "mergeStatic must keep distinct named material slots separate");
-        let pairs: Vec<(Option<&str>, Option<&str>)> = model
-            .pieces
-            .iter()
-            .map(|piece| (piece.material_name.as_deref(), piece.material.material_ref.as_deref()))
-            .collect();
-        assert!(pairs.contains(&(Some("Hull"), Some("hull_steel"))), "{pairs:?}");
-        assert!(pairs.contains(&(Some("Trim"), Some("brass_trim"))), "{pairs:?}");
-
-        // Rebuild with mergeStatic:true and NO material_ref overrides: slot names MUST still stay intact (never wiped to None)!
-        let (packed_plain, _) = crate::model::pipeline::import_local_with_limit(
-            "prop.glb",
-            &bytes,
-            &json!({"mergeStatic": true}),
-            24 * 1024 * 1024,
-        )
-        .unwrap();
-        let mut p2 = project::template("blank").unwrap();
-        let d2 = world::digest(&packed_plain);
-        p2.assets.insert(
-            "prop_plain".into(),
-            world::Asset {
-                digest: d2.clone(),
-                format: "model".into(),
-                source: assets::source_name(&d2, "model"),
-                license: "MIT".into(),
-                author: "test".into(),
-                distribute: true,
-                bytes: packed_plain.len(),
-                settings: json!({"importer": 2}),
-            },
-        );
-        author::patch(
-            &mut p2,
-            "scene.patch",
-            &json!({"ops": [{
-                "op": "create",
-                "id": "prop_plain_ent",
-                "at": [0, 0, 0],
-                "components": {"Visual": {"kind": "model", "asset": "prop_plain"}}
-            }]}),
-        )
-        .unwrap();
-        assets::persist(dir.path(), &d2, &packed_plain).unwrap();
-        let pkg2 = crate::model::pipeline::for_project(dir.path(), &p2).unwrap();
-        let names2: Vec<Option<&str>> = pkg2.models["prop_plain"]
-            .model
-            .pieces
-            .iter()
-            .map(|piece| piece.material_name.as_deref())
-            .collect();
-        assert_eq!(names2.len(), 2);
-        assert!(names2.contains(&Some("Hull")) && names2.contains(&Some("Trim")), "{names2:?}");
     }
 
     #[test]

@@ -337,7 +337,7 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
       if temp.join(name).is_file(){files.insert(name.into(),fs::read(temp.join(name))?);}
    }
    let index:art::scene::Manifest=super::project::json_file(temp.join("scenery.json"))?;
-   let conventional=crate::model::clusters::warning(p,&files)?;
+   let conventional=crate::importers::clusters_warning(p,&files)?;
    if !index.materials.is_empty(){
       files.insert("materials/coarse.mat".into(),fs::read(temp.join("materials/coarse.mat"))?);
       for layer in &index.materials{for name in layer.streamed_files(){

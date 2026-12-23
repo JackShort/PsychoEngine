@@ -15,7 +15,7 @@ mod pads;
 mod page;
 mod queue;
 pub use haptics::{Cue, Haptics};
-pub use interface::controls::Modifiers;
+pub use world::controls::Modifiers;
 pub use look::Motion;
 pub use menu::MenuQueue;
 pub use pads::{LOCAL_SEATS, Pad, PadHub, Pulse, RumbleBatch, radial};

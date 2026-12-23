@@ -6,12 +6,11 @@ use image::{RgbaImage,ImageReader,imageops::FilterType,codecs::jpeg::JpegEncoder
 use art::material::{self,Layer};
 use crate::{assets,provenance as fab,error::{Args,id},project};
 use world::{Project,Asset};
-mod embedded;
 pub(crate) mod leaf_clusters;
 
 /// Exact integer accumulation is stable even on large uniform tiles. Weight
 /// albedo by coverage so invisible texels never tint indirect lighting.
-pub(crate) fn average(pixels: &[u8], coverage: bool) -> [f32; 3] {
+pub fn average(pixels: &[u8], coverage: bool) -> [f32; 3] {
     let mut total = 0u64;
     let mut rgb = [0u64; 3];
     for p in pixels.chunks_exact(4) {
@@ -45,7 +44,7 @@ pub fn archive(raw:&[u8])->Result<BTreeMap<String,Vec<u8>>>{
     Ok(files)
 }
 pub fn rgba(b:&[u8])->Result<RgbaImage>{
-    if crate::ktx::matches(b){return crate::ktx::rgba(b)}
+    if crate::importers::is_ktx(b){return crate::importers::decode_ktx_rgba(b)}
     let mut reader=ImageReader::new(Cursor::new(b)).with_guessed_format()?;
     // An embedded or archived TGA can lack both a magic prefix and footer.
     // Restrict the fallback to plausible indexed, grayscale or truecolor
@@ -80,7 +79,7 @@ pub struct Maps{
     pub color:Option<RgbaImage>,pub normal:Option<RgbaImage>,pub orm:Option<RgbaImage>,
     pub roughness:Option<RgbaImage>,pub metallic:Option<RgbaImage>,pub ao:Option<RgbaImage>,pub alpha:Option<RgbaImage>,
 }
-pub(crate) fn texture_edge(settings:&Value)->Result<u32>{
+pub fn texture_edge(settings:&Value)->Result<u32>{
     let edge=settings.int("textureEdge",512)?;
     ensure!(matches!(edge,512|1024|2048|4096),"textureEdge must be 512, 1024, 2048 or 4096");
     Ok(edge)
@@ -89,7 +88,7 @@ pub(crate) fn texture_edge(settings:&Value)->Result<u32>{
 /// always streams this way, `virtual:true` also takes 1024 and 2048. A
 /// blended material keeps the whole-pyramid path, at most 2048, because
 /// transparent surfaces ask for no tiles. A cutout streams.
-pub(crate) fn virtual_edge(settings:&Value,cap:u32,limit:u32,flags:u32)->Option<u32>{
+pub fn virtual_edge(settings:&Value,cap:u32,limit:u32,flags:u32)->Option<u32>{
     let blended=flags&material::ALPHA!=0&&flags&material::CUTOUT==0;
     if blended||!(cap==4096||settings.flag("virtual")){return None}
     material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|edge|*edge<=limit.min(cap))
@@ -100,7 +99,7 @@ impl Maps{
     }
     /// Additional packets are independent of the conventional tiers. Model
     /// import supplies its legacy 512 source for byte-identical fallback.
-    pub(crate) fn encode_with(&self,slot:u32,flags:u32,settings:&Value,base:&Maps)->Result<Vec<u8>>{
+    pub fn encode_with(&self,slot:u32,flags:u32,settings:&Value,base:&Maps)->Result<Vec<u8>>{
         let cap=texture_edge(settings)?;
         let mut out=base.encode_levels(slot,flags,settings,&material::EDGES)?;
         if cap>512{
@@ -181,7 +180,7 @@ impl Maps{
     /// tiles and array agree where the trilinear blend crosses between them.
     /// A cutout's levels come from its finest one as its mips do, so each
     /// keeps the covered area at the material's cutoff.
-    pub(crate) fn encode_virtual(&self,flags:u32,settings:&Value,edge:u32)->Result<Vec<u8>>{
+    pub fn encode_virtual(&self,flags:u32,settings:&Value,edge:u32)->Result<Vec<u8>>{
         if flags&material::ALPHA==0{return tile_pages(edge,flags,false,|n|self.planes(n,settings))}
         material::tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
         let (rgb,response,extra)=self.planes(edge,settings)?;
@@ -214,7 +213,7 @@ fn rgba_pair(rgb:&[u8],response:&[u8],extra:&[u8])->(Vec<u8>,Vec<u8>){
 /// response and extra bytes of one level at `n` square, as `encode` takes.
 /// A relief map's height, the first extra byte, moves to a greyscale JPEG
 /// plane of its own. See art::material::tiled::RELIEF_PLANES.
-pub(crate) fn tile_pages(edge:u32,flags:u32,relief:bool,mut planes:impl FnMut(u32)->Result<(Vec<u8>,Vec<u8>,Vec<u8>)>)->Result<Vec<u8>>{
+pub fn tile_pages(edge:u32,flags:u32,relief:bool,mut planes:impl FnMut(u32)->Result<(Vec<u8>,Vec<u8>,Vec<u8>)>)->Result<Vec<u8>>{
     use material::tiled;
     tiled::check_edge(edge).map_err(anyhow::Error::msg)?;
     let mut out=vec![];
@@ -281,7 +280,7 @@ pub fn maps(files:&BTreeMap<String,Vec<u8>>,a:&Value)->Result<Maps>{
 }
 /// A surface name owns its slot until explicitly moved. New automatic
 /// bindings are visual-only, even when the first free slot is a terrain role.
-pub(crate) fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
+pub fn binding(p:&Project,key:&str,request:&Value,settings:&Value,default_flags:u32)->Result<(u32,u32)>{
     let used=p.assets.iter().filter(|(id,a)|a.format=="surface"&&*id!=key)
         .map(|(_,a)|a.settings.int("slot",255)).collect::<Result<BTreeSet<_>>>()?;
     let old=p.assets.get(key).filter(|a|a.format=="surface");
@@ -309,7 +308,7 @@ pub fn import_local(p:&Project,key:&str,format:&str,raw:&[u8],settings:&Value)->
     }
     let selection=if format=="glb"||settings.get("material").is_some(){
         ensure!(matches!(format,"zip"|"glb"),"settings.material requires a GLB or ZIP");
-        Some(embedded::select(raw,settings)?)
+        Some(crate::importers::select_embedded_surface(raw,settings)?)
     }else{None};
     let ordinary;
     let set=if let Some(source)=&selection{&source.maps}else{
@@ -352,8 +351,8 @@ pub fn stage(root:&Path,p:&mut Project,key:&str,source:&Value,format:&str,conten
     Ok(json!({"id":key,"asset":record,"source":source["uid"],"modifications":"Resampled, packed and optimized for real-time rendering"}))
 }
 pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
-    if a.opt("kind")==Some("model"){return crate::model::pipeline::from_fab(root,p,a)}
-    if a.opt("kind")==Some("prototype"){return crate::prototype::import(root,p,a)}
+    if a.opt("kind")==Some("model"){return crate::importers::from_fab(root,p,a)}
+    if a.opt("kind")==Some("prototype"){return crate::importers::import_prototype(root,p,a)}
     let hash=a.text("digest")?;let key=id(a.text("id")?)?;
     let (meta,raw)=local_source(root,hash)?;
     let settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
@@ -364,7 +363,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
             if flags&material::MODEL!=0{report["visualOnly"]=json!(true)}
             let embedded=raw.starts_with(b"glTF")||settings.get("material").is_some();
             let set=if embedded{
-                let source=embedded::select(&raw,&settings)?;
+                let source=crate::importers::select_embedded_surface(&raw,&settings)?;
                 source.report(&mut report);
                 source.maps
             }else{maps(&archive(&raw)?,&settings)?};
@@ -384,7 +383,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
                 let files=archive(&raw)?;
                 files.into_iter().find(|(path,_)|path.to_lowercase().ends_with(".glb")).context("a static embedded GLB file is required")?.1
             }else{raw};
-            crate::model::parse(&bytes,&settings)?;
+            crate::importers::parse_static_gltf(&bytes,&settings)?;
             stage(root,p,key,&meta,"glb",&bytes,&settings,a.flag("dryRun"))
         }
         _=>bail!("expected model, surface, prototype or mesh")

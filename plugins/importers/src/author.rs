@@ -2,11 +2,10 @@
 //! `fab.*` (10) and `models.*` (13) commands along with input/output schema
 //! and example enrichments.
 
-use crate::ImportersPlugin;
+use crate::{ImportersPlugin, model::pipeline::prep};
 use anyhow::Result;
 use engine::{
     error::Args,
-    model::pipeline::prep,
     plugin::{AuthorCtx, AuthorPlugin, CommandDef, CommandHandler, CommandRegistry},
 };
 use serde_json::{Value, json};

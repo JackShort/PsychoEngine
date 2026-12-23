@@ -42,16 +42,20 @@ impl Rig{
         let turn=heading(eye,target);
         Ok(Self{origin,turn})
     }
+    #[cfg_attr(not(feature = "portable-ui"), allow(dead_code))]
     pub(crate) fn point(&self,p:[f32;3])->Vec3{
         self.origin+self.turn*Vec3::from_array(p)
     }
+    #[cfg_attr(not(feature = "portable-ui"), allow(dead_code))]
     pub(crate) fn direction(&self,d:[f32;3])->Vec3{
         (self.turn*Vec3::from_array(d)).normalize_or(Vec3::NEG_Z)
     }
+    #[cfg_attr(not(feature = "portable-ui"), allow(dead_code))]
     pub(crate) fn orientation(&self,q:[f32;4])->Quat{
         (self.turn*Quat::from_array(q).normalize()).normalize()
     }
     /// Transform an XR-space diegetic 3D panel into world space.
+    #[cfg(feature = "portable-ui")]
     pub(crate) fn place_diegetic(&self,spec:&interface::Diegetic)->interface::Diegetic{
         if spec.space!="xr"{return spec.clone()}
         let mut out=spec.clone();
@@ -61,6 +65,7 @@ impl Rig{
         out
     }
     /// Transform an XR-space controller/hand/gaze ray into world space.
+    #[cfg_attr(not(feature = "portable-ui"), allow(dead_code))]
     pub(crate) fn place_ray(&self,origin:[f32;3],direction:[f32;3])->([f32;3],[f32;3]){
         (self.point(origin).to_array(),self.direction(direction).to_array())
     }
@@ -158,6 +163,7 @@ pub(crate) fn place(eyes:&[Eye],eye:[f32;3],target:[f32;3])->Result<Vec<Lens>,St
         assert!((lenses[0].eye[1]-1.65).abs()<1e-5);
         assert!((lenses[1].eye[1]-0.85).abs()<1e-5);
     }
+    #[cfg(feature = "portable-ui")]
     #[test]fn rig_places_diegetic_panel_and_controller_ray_in_same_world_frame(){
         let (cam,target)=([12.,3.0,-5.],[4.,1.0,-5.]); // looking toward -X with downward pitch
         let rig=Rig::from_camera(cam,target,1.6).unwrap();

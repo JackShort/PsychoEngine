@@ -1,14 +1,14 @@
 //! One verified manifest snapshot for development resource changes.
 use super::*;
-pub(crate) struct Snapshot {
-    pub(crate) path: PathBuf,
-    pub(crate) seal: String,
-    pub(crate) revision: String,
-    pub(crate) project: world::Project,
-    pub(crate) manifest: Value,
+pub struct Snapshot {
+    pub path: PathBuf,
+    pub seal: String,
+    pub revision: String,
+    pub project: world::Project,
+    pub manifest: Value,
 }
 impl Snapshot {
-    pub(crate) fn read(db: &Db, build: &str, verify: bool) -> Result<Self> {
+    pub fn read(db: &Db, build: &str, verify: bool) -> Result<Self> {
         let (path, bytes) = jobs::manifest(db, build)?;
         let seal = pack::sha(&bytes);
         if verify {

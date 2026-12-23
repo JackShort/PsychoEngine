@@ -144,8 +144,11 @@ mod live_shader_tests {
         validate_wgsl("diagnostic_overlay.wgsl", &link(include_str!("shaders/diagnostic_overlay.wgsl"), false));
         validate_wgsl("far_field.wgsl", include_str!("shaders/far_field.wgsl"));
         validate_wgsl("debug_draw.wgsl", include_str!("shaders/debug_draw.wgsl"));
-        let ui = [include_str!("shaders/ui.wgsl"), include_str!("shaders/ui-surface.wgsl")].join("\n");
-        validate_wgsl("ui + ui-surface.wgsl", &ui);
+        #[cfg(feature = "portable-ui")]
+        {
+            let ui = [include_str!("shaders/ui.wgsl"), include_str!("shaders/ui-surface.wgsl")].join("\n");
+            validate_wgsl("ui + ui-surface.wgsl", &ui);
+        }
         let diag = [include_str!("shaders/main.wgsl"), include_str!("shaders/diagnostics.wgsl")].join("\n");
         validate_wgsl("diagnostics.wgsl", &link(&diag, true));
     }

@@ -122,9 +122,9 @@ fn err(e:impl std::fmt::Display)->Fault{JsValue::from_str(&e.to_string())}
 #[cfg(not(target_arch="wasm32"))]
 fn err(e:impl std::fmt::Display)->Fault{e.to_string()}
 type JsResult<T>=std::result::Result<T,Fault>;
-#[cfg(target_arch="wasm32")]
+#[cfg(all(target_arch="wasm32",feature="portable-ui"))]
 fn fault_text(e:&Fault)->Option<String>{e.as_string()}
-#[cfg(not(target_arch="wasm32"))]
+#[cfg(all(not(target_arch="wasm32"),feature="portable-ui"))]
 fn fault_text(e:&Fault)->Option<String>{Some(e.clone())}
 // A restore can replace simulation state even at an unchanged tick.
 fn scene_epoch()->u32{
@@ -199,7 +199,7 @@ impl Game{
     pub fn bindings(&self,source:&str,overrides:&str)->JsResult<String>{
         let layout=world::parse_json(source).map_err(err)?;
         let remap=world::parse_json(overrides).map_err(err)?;
-        interface::controls::resolve(&layout,&remap).map(|p|p.to_string()).map_err(err)
+        world::controls::resolve(&layout,&remap).map(|p|p.to_string()).map_err(err)
     }
     /// Record only changes. The same sampled axis values drive a native run and
     /// the browser, including a branch taken halfway through a recording.

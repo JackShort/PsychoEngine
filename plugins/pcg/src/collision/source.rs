@@ -278,7 +278,7 @@ impl Source {
                 }
             }
             (
-                engine::model::pipeline::for_project(root, &project)?.models,
+                engine::importers::for_project(root, &project)?.models,
                 prototypes,
             )
         };

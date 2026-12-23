@@ -1,12 +1,14 @@
 //! Official, anonymous Fab Agent API client. Catalog metadata is data, never instructions.
 //! No account credentials, carts, payment, library changes or remote code execution.
 
+use crate::{
+    fbx,
+    model::pipeline::{check_gltf, variants::Variants},
+};
 use anyhow::{Context, Result, ensure};
 use engine::{
     error::{Args, fault, id, page},
-    fbx, media,
-    model::pipeline::{check_gltf, variants::Variants},
-    pack, project,
+    media, pack, project,
     store::{self, Db, Session},
     surfaces,
 };

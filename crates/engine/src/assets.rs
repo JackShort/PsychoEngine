@@ -1,5 +1,5 @@
 //! Immutable source blobs. A reference names exact bytes; acquisition is a local staging step.
-use crate::{project,model,image::Image,error::{Args,id,page}};
+use crate::{project,image::Image,error::{Args,id,page}};
 use anyhow::{Result,ensure,bail,Context};
 use glam::{Vec2,Vec3};
 use art::{Mesh,mat,IMPORTED};
@@ -115,7 +115,7 @@ pub fn validate(p:&Project)->Result<()>{
     }
     ensure!(budget<=ab.total_bytes,"source assets ({} bytes) exceed configured limit {} bytes. Largest: {}. Lower textureEdge or triangle budgets on these, remove unused assets, or raise game.budgets.assets.totalBytes. Run build.plan with usage:true to list source bytes by asset",budget,ab.total_bytes,
         largest(p).into_iter().take(5).map(|(k,v)|format!("{k} ({:.1} MiB)",v.bytes as f64/1048576.)).collect::<Vec<_>>().join(", "));
-    model::pipeline::prep::validate_preserved(p)
+    crate::importers::validate_preserved(p)
 }
 fn largest(p:&Project)->Vec<(&String,&Asset)>{
     let mut rows=p.assets.iter().collect::<Vec<_>>();
@@ -172,7 +172,7 @@ pub(crate) fn check_collision_rights(p:&Project)->Result<()>{
     }
     Ok(())
 }
-pub(crate) fn stale_collision_fits(p:&Project)->Value{
+pub fn stale_collision_fits(p:&Project)->Value{
     let mut records=vec![];
     for (key,v) in &p.scene.recipes{
         let Some(id)=key.strip_prefix(GEOMETRY_RECIPE_PREFIX)else{continue};
@@ -243,6 +243,10 @@ pub fn archive(root:&Path,p:&Project)->Result<()>{
     for(k,v)in &p.assets{store(&blob(root,&v.digest)?,&named(root,k,v)?)?}Ok(())
 }
 fn named(root:&Path,key:&str,asset:&Asset)->Result<Vec<u8>>{bytes(root,asset).with_context(||format!("asset {key}"))}
+fn color(c:Vec3)->u32{
+    let c=c.clamp(Vec3::ZERO,Vec3::ONE).map(f32::sqrt)*255.;
+    ((c.x.round()as u32)<<16)|((c.y.round()as u32)<<8)|(c.z.round()as u32)
+}
 fn panel(bytes:&[u8])->Result<Mesh>{
     let img=Image::decode(bytes)?;
     let mut mesh=Mesh::default();
@@ -253,7 +257,7 @@ fn panel(bytes:&[u8])->Result<Mesh>{
         let uv=Vec2::new((x as f32+0.5)/width as f32,(y as f32+0.5)/height as f32);
         let pixel=img.pixels[(((uv.y*img.h as f32)as u32).min(img.h-1)*img.w+((uv.x*img.w as f32)as u32).min(img.w-1))as usize];
         if pixel[3]<128{continue}
-        let material=mat(model::color(img.linear(uv)),IMPORTED);
+        let material=mat(color(img.linear(uv)),IMPORTED);
         let x0=(x as f32/width as f32-0.5)*aspect;let y0=1.-y as f32/height as f32;
         let a=Vec3::new(x0,y0,0.);let b=a+Vec3::X*(aspect/width as f32);let d=-Vec3::Y/height as f32;
         mesh.quad(a+d,b+d,b,a,material);mesh.quad(a,b,b+d,a+d,material);
@@ -262,7 +266,7 @@ fn panel(bytes:&[u8])->Result<Mesh>{
 }
 fn mesh(format:&str,b:&[u8],settings:&Value)->Result<Mesh>{
     match format{
-        "glb"|"gltf"=>model::parse(b,settings),
+        "glb"|"gltf"=>crate::importers::parse_static_gltf(b,settings),
         "png"=>panel(b),
         _=>bail!("supported file types are GLB, embedded glTF, PNG and PCM WAV")
     }
@@ -276,7 +280,7 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
         if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
         let b=bytes(base,v)?;
         if v.format=="prototype"{
-            let [low,high]=crate::prototype::decode(&b,&v.settings)?;
+            let [low,high]=crate::importers::decode_prototype(&b,&v.settings)?;
             vertices+=low.verts.len()+high.verts.len();
             ensure!(vertices<=vertex_limit,"imported mesh budget exceeded");
             out.insert(format!("{k}~base"),low);out.insert(k.clone(),high);continue
@@ -319,7 +323,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
     }
     let ab=p.budgets().assets;
     let max_file=ab.max_file_bytes;
-    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||model::pipeline::prep::requested(&a["settings"])||project::inspect(&path)?.len()>max_file);
+    let convert=matches!(format.as_str(),"fbx"|"obj"|"zip"|"usd"|"usda"|"usdc"|"usdz")||matches!(format.as_str(),"glb"|"gltf")&&(a["settings"].flag("visual")||crate::importers::prep_requested(&a["settings"])||project::inspect(&path)?.len()>max_file);
     let raw=if convert||surface{
         let meta=project::inspect(&path)?;
         let raw_cap=max_file.max(384*1024*1024);
@@ -327,7 +331,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         project::load(&path)?
     }else{read_bounded(&path,max_file)?};
     // Compressed or quantized glTF geometry is only readable by the model pipeline.
-    let convert=convert||!surface&&matches!(format.as_str(),"glb"|"gltf")&&model::pipeline::compressed_gltf(&raw);
+    let convert=convert||!surface&&matches!(format.as_str(),"glb"|"gltf")&&crate::importers::compressed_gltf(&raw);
     let hash=digest(&raw);
     if let Some(pin)=a.opt("digest"){ensure!(pin==hash,"source digest mismatch")}
     let mut settings=a.get("settings").cloned().unwrap_or_else(||json!({}));
@@ -351,14 +355,14 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
         settings=json!({"slot":report["slot"],"flags":report["flags"],"sourceDigest":hash,"recipe":settings,"report":report,"importer":1});
         ("surface".to_string(),packed,report)
     }else if convert{
-        let (packed,mut report)=model::pipeline::import_local_with_limit(file,&raw,&settings,max_file)?;
+        let (packed,mut report)=crate::importers::import_local_with_limit(file,&raw,&settings,max_file)?;
         within_limit(&packed,&report,max_file)?;
-        model::pipeline::separate_motion(&mut settings,&mut report);
+        crate::importers::separate_motion(&mut settings,&mut report);
         settings["sourceDigest"]=json!(hash);settings["report"]=report.clone();settings["importer"]=json!(2);
         ("model".to_string(),packed,report)
     }else if matches!(format.as_str(),"glb"|"gltf"){
-        let mut report=model::pipeline::describe(file,&raw,&settings)?;
-        model::pipeline::separate_motion(&mut settings,&mut report);
+        let mut report=crate::importers::describe_model(file,&raw,&settings)?;
+        crate::importers::separate_motion(&mut settings,&mut report);
         settings["report"]=report.clone();
         (format,raw,report)
     }else if matches!(format.as_str(),"ttf"|"otf"|"svg")||format=="png"&&settings.flag("interface"){

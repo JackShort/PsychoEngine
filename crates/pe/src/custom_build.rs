@@ -1352,10 +1352,6 @@ fn render_cargo_toml(
                 "art = {{ path = {} }}\n",
                 toml_path(&engine_root.join("crates/art"))
             ));
-            out.push_str(&format!(
-                "interface = {{ path = {} }}\n",
-                toml_path(&engine_root.join("crates/interface"))
-            ));
             out.push_str("wasm-bindgen = \"0.2\"\n");
         }
         BuildTarget::Desktop => {
@@ -2569,6 +2565,13 @@ mod tests {
         assert!(web_toml.contains("codegen-units = 1"));
         assert!(!web_toml.contains("engine = {"));
         assert!(!web_toml.contains("pe-vfx"));
+        assert!(!web_toml.contains("crates/interface"));
+
+        let ui = *lookup_catalog("ui").unwrap();
+        let web_ui_toml = render_cargo_toml("pe-custom-web", BuildTarget::Web, &root, &[ui], &[]);
+        assert!(web_ui_toml.contains("pe-ui = {"));
+        assert!(web_ui_toml.contains("features = [\"render\"]"));
+        assert!(!web_ui_toml.contains("crates/interface"));
 
         let desktop_toml =
             render_cargo_toml("pe-custom-desktop", BuildTarget::Desktop, &root, &[ocean], &[]);
@@ -2578,6 +2581,7 @@ mod tests {
         assert!(desktop_toml.contains("features = [\"render\"]"));
         assert!(!desktop_toml.contains("engine = {"));
         assert!(!desktop_toml.contains("wasm-bindgen"));
+        assert!(!desktop_toml.contains("crates/interface"));
 
         let pe_toml = render_cargo_toml("pe-custom-pe", BuildTarget::Pe, &root, &[ocean], &[]);
         assert!(pe_toml.contains("engine = {"));
