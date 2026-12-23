@@ -468,6 +468,7 @@ fn load_root_store_from_pem(ca_pem: &str) -> Result<RootCertStore> {
 #[cfg(test)]
 pub(crate) mod test_certs {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
     use std::{path::Path, process::Command};
 
     #[derive(Clone, Debug)]
@@ -563,15 +564,27 @@ pub(crate) mod test_certs {
         let ext = dir.join(format!("{prefix}.ext"));
         fs::write(&ext, ext_contents)?;
 
-        run_openssl(&[
-            "ecparam",
-            "-name",
-            "prime256v1",
-            "-genkey",
-            "-noout",
-            "-out",
-            key.to_str().unwrap(),
-        ])?;
+        // The openssl of macOS drops a leading zero byte of the private key, so
+        // one key in 256 is too short for rustls. Draw another one then.
+        loop {
+            run_openssl(&[
+                "ecparam",
+                "-name",
+                "prime256v1",
+                "-genkey",
+                "-noout",
+                "-out",
+                key.to_str().unwrap(),
+            ])?;
+            let pem: String = fs::read_to_string(&key)?
+                .lines()
+                .filter(|line| !line.starts_with('-'))
+                .collect();
+            // SEQUENCE, INTEGER 1, then OCTET STRING with its length in byte 6.
+            if STANDARD.decode(pem)?.get(6) == Some(&32) {
+                break;
+            }
+        }
 
         match (ca_cert, ca_key) {
             (None, None) => {
