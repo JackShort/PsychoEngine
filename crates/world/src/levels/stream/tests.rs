@@ -211,6 +211,71 @@ fn a_moved_actor_parks_when_its_cell_leaves_and_returns_with_its_pose() {
 }
 
 #[test]
+fn a_camera_asks_for_the_layers_it_can_see_at_any_height() {
+    // What a camera asked for before: the layer at the height of its eye.
+    let level = |w: &World, focus: Cell, reach: i32| {
+        let page = |v: i32| v.div_euclid(far::PAGE);
+        let mut out = std::collections::BTreeSet::new();
+        for z in page(focus[2] - reach)..=page(focus[2] + reach) {
+            for x in page(focus[0] - reach)..=page(focus[0] + reach) {
+                if (0..256).any(|k| w.exists([x * 16 + k % 16, focus[1], z * 16 + k / 16])) {
+                    out.insert(([x, z], focus[1]));
+                }
+            }
+        }
+        out
+    };
+    let make = |low: i32, high: i32, islands: &[Cell]| {
+        let mut p = world("return {step(){return {}}}", [0, 0, 0], 64, 32, [0.; 3]);
+        let levels = p.game.play.as_mut().unwrap().levels.as_mut().unwrap();
+        let c = levels.cells.as_mut().unwrap();
+        let e = c.stream.as_mut().unwrap().extent.as_mut().unwrap();
+        (e.min[1], e.max[1]) = (low, high);
+        for (i, &at) in islands.iter().enumerate() {
+            c.origins.insert(format!("island{i}"), at);
+            levels.scenes.insert(format!("island{i}"), serde_json::from_value(json!({})).unwrap());
+        }
+        World::new(Arc::new(p)).unwrap()
+    };
+    let ask = |w: &World, at: [f32; 3]| {
+        let layer = w.layer_under([0; 3], at);
+        (layer, w.shown_pages(Address::new([0; 3], at, 32).unwrap().cell, 40, layer))
+    };
+    let one = make(0, 0, &[]);
+    let three = make(0, 2, &[]);
+    for x in [0., -700., 900., 1300.] {
+        for y in [-0.5, 0.5, 2., 9.] {
+            for (w, l) in [(&one, 0), (&three, 0), (&three, 1), (&three, 2)] {
+                let ground = f32::from(w.lattice(x as i64 / 2, -x as i64 / 2, l)) * 0.01;
+                let at = [x, l as f32 * 32. + ground + y, -x];
+                let cell = Address::new([0; 3], at, 32).unwrap().cell;
+                let (layer, pages) = ask(w, at);
+                assert_eq!(pages, level(w, cell, 40), "{at:?}");
+                assert_eq!(w.shown(0, 0, layer), Some(l), "{at:?}");
+            }
+        }
+    }
+    // One layer shows the same pages from any height, also below the ground.
+    let ground = ask(&one, [0., 2., 0.]).1;
+    assert_eq!(ground.len(), 16);
+    for y in [-5000., -40., 17., 20., 45., 400., 8000.] {
+        assert_eq!(ask(&one, [0., y, 0.]).1, ground, "{y}");
+    }
+    // The ground of a layer hides those below it, and not those above.
+    for (y, l) in [(-300., 0), (17., 0), (28., 0), (34., 1), (60., 1), (66., 2), (900., 2)] {
+        assert!(ask(&three, [0., y, 0.]).1.iter().all(|p| p.1 == l), "{y}");
+    }
+    // Around an island the camera sees past it to the ground below.
+    let sky = make(0, 0, &[[5, 3, 5], [200, 3, 5]]);
+    assert_eq!(ask(&sky, [0., 2., 0.]).1, ground);
+    let (layer, over) = ask(&sky, [0., 150., 0.]);
+    assert_eq!((layer, over.len()), (3, 17));
+    assert!(over.is_superset(&ground) && over.contains(&([0, 0], 3)));
+    assert_eq!((sky.shown(5, 5, 3), sky.shown(6, 5, 3), sky.shown(5, 5, 2)), (Some(3), Some(0), Some(0)));
+    assert_eq!((sky.shown(200, 5, 0), sky.shown(201, 5, 0)), (Some(3), None));
+}
+
+#[test]
 fn scripted_transitions_still_open_any_cell_with_carry() {
     let src = r#"return {step(f){
         if(f.tick===3)return {level:{to:"c25_0_-25",carry:{entities:["hero"],camera:true}}}

@@ -642,6 +642,8 @@ impl Renderer {
         let focus = world::levels::cells::Address::new(origin, eye.to_array(), size)
             .map(|a| a.cell)
             .unwrap_or(origin);
+        let layer = world.layer_under(origin, eye.to_array());
+        let shown = |c: C3| world.shown(c[0], c[2], layer) == Some(c[1]);
         let offset = |c: C3| {
             Vec3::from_array(std::array::from_fn(|i| {
                 ((i64::from(c[i]) - i64::from(origin[i])) * i64::from(size)) as f32
@@ -663,7 +665,7 @@ impl Renderer {
             &cells,
             field.pages.keys().collect::<Vec<_>>(),
             field.packs.keys().collect::<Vec<_>>(),
-            focus,
+            [focus[0], focus[2], layer],
         ));
         if signature != field.signature {
             field.signature = signature;
@@ -671,7 +673,19 @@ impl Renderer {
             let mut vb = vec![];
             let mut ib = vec![];
             for ((page, y), p) in &field.pages {
-                if *y != origin[1] || p.size != size {
+                if p.size != size {
+                    continue;
+                }
+                // Past the edge of the world, a page still draws the ground
+                // around its cells. One layer does that, as inside.
+                let loaded = field.pages.range((*page, i32::MIN)..=(*page, i32::MAX));
+                let edge = world::levels::stream::topmost(loaded.map(|((_, l), _)| *l), layer);
+                let shows = (0..256)
+                    .map(|k| {
+                        world.shown(page[0] * 16 + k % 16, page[1] * 16 + k / 16, layer).or(edge) == Some(*y)
+                    })
+                    .collect::<Vec<_>>();
+                if !shows.contains(&true) {
                     continue;
                 }
                 let n = p.segments;
@@ -715,7 +729,9 @@ impl Renderer {
                         *y,
                         ((gz + n / 2 + p.stride * lod / 2).div_euclid(n)) as i32,
                     ];
-                    !near(c) && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= far.cells as i32 + 16
+                    shows[(c[2].rem_euclid(16) * 16 + c[0].rem_euclid(16)) as usize]
+                        && !near(c)
+                        && (c[0] - focus[0]).abs().max((c[2] - focus[2]).abs()) <= far.cells as i32 + 16
                 };
                 grid(&mut vb, &mut ib, w, &at, &keep);
             }
@@ -855,7 +871,7 @@ impl Renderer {
         // Retained non-live packages render their HLOD quadrant clusters in the
         // mid-range band and smoothly cross-fade into far page stand-ins.
         for (&c, pack) in &field.packs {
-            if c[1] != origin[1] || live_set.contains(&c) {
+            if !shown(c) || live_set.contains(&c) {
                 continue;
             }
             let Some(hlod) = pack.hlod.as_ref().filter(|h| !h.clusters.is_empty()) else {
@@ -953,13 +969,11 @@ impl Renderer {
 
         // Far catalogue page stand-ins (outside live set & fully-covered HLOD cells).
         let mut far_rows: Vec<(i32, MeshBatchKey, GpuInstance)> = Vec::new();
-        for ((_, y), p) in &field.pages {
-            if *y != origin[1] {
-                continue;
-            }
+        for p in field.pages.values() {
             for pc in &p.cells {
                 let d = (pc.cell[0] - focus[0]).abs().max((pc.cell[2] - focus[2]).abs());
-                if live_set.contains(&pc.cell)
+                if !shown(pc.cell)
+                    || live_set.contains(&pc.cell)
                     || hlod_handled_cells.contains(&pc.cell)
                     || d > far.cells as i32
                 {
@@ -1079,24 +1093,19 @@ impl Renderer {
         let focus = world::levels::cells::Address::new(origin, [x, y, z], w.size())
             .map(|a| a.cell)
             .unwrap_or(origin);
-        let r = w.stream.far.cells as i32;
+        let layer = w.layer_under(origin, [x, y, z]);
         let page = |v: i32| v.div_euclid(16);
         let paged = w.count() > PAGED_MANIFEST_THRESHOLD;
 
         // Only pages that hold at least one cell of the world exist.
-        let mut pages = BTreeSet::new();
-        for pz in page(focus[2] - r)..=page(focus[2] + r) {
-            for px in page(focus[0] - r)..=page(focus[0] + r) {
-                if (0..256).any(|k| w.exists([px * 16 + k % 16, focus[1], pz * 16 + k / 16])) {
-                    pages.insert(([px, pz], focus[1]));
-                }
-            }
-        }
+        let pages = w.shown_pages(focus, w.stream.far.cells as i32, layer);
         let mut cells = live.cells();
         for dz in -1..=1 {
             for dx in -1..=1 {
-                let c = [focus[0] + dx, focus[1], focus[2] + dz];
-                if w.exists(c) && !cells.contains(&c) {
+                let (x, z) = (focus[0] + dx, focus[2] + dz);
+                if let Some(c) = w.shown(x, z, layer).map(|y| [x, y, z])
+                    && !cells.contains(&c)
+                {
                     cells.push(c);
                 }
             }

@@ -24,7 +24,7 @@ pub use looks::{Looks, stamped_visuals};
 pub use warm::prefetch;
 pub use region::Region;
 pub use stamp::{Stamp, home as stamped_home};
-pub use world::{Content, World};
+pub use world::{Content, World, topmost};
 
 /// Named scenes in a streamed catalog. Unnamed cells come from `extent`.
 pub const MAX_NAMED: usize = 4096;

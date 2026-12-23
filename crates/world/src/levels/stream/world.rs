@@ -22,6 +22,10 @@ pub struct World {
     pub owners: Map<String, Option<String>>,
     pub initial: Cell,
     pub(super) named: Map<Cell, String>,
+    /// Layers of the named cells outside the extent, by column.
+    outside: Map<[i32; 2], Vec<i32>>,
+    /// Lowest and highest layer with a cell.
+    layers: [i32; 2],
     roots: Map<Cell, Vec<Root>>,
     pub(super) shared: Vec<usize>,
     homes: Map<String, Cell>,
@@ -56,6 +60,11 @@ pub(super) fn mobile(e: &crate::Components) -> bool {
     e.driver.is_some() || e.body.as_ref().is_some_and(|b| b.kind != crate::BodyKind::Static)
 }
 
+/// The highest of `layers` up to `layer`, or else the lowest.
+pub fn topmost(layers: impl Iterator<Item = i32>, layer: i32) -> Option<i32> {
+    layers.max_by_key(|&l| if l <= layer { (true, l) } else { (false, l.saturating_neg()) })
+}
+
 impl World {
     pub fn new(p: Arc<Project>) -> Result<Self> {
         let c = config(&p).ok_or("project has no levels")?.clone();
@@ -84,6 +93,8 @@ impl World {
         let mut world = Self {
             initial: grid.origins[&c.initial],
             named: grid.origins.iter().map(|(k, &v)| (v, k.clone())).collect(),
+            outside: Map::new(),
+            layers: [0; 2],
             tiles: grid.terrain.unwrap_or_default(),
             roots: Map::new(),
             shared: vec![],
@@ -102,6 +113,12 @@ impl World {
             stream,
             grid,
         };
+        let extent = world.stream.extent.as_ref();
+        for c in world.named.keys().filter(|&&c| !extent.is_some_and(|e| e.contains(c))) {
+            world.outside.entry([c[0], c[2]]).or_default().push(c[1]);
+        }
+        let held = extent.map(|e| [e.min[1], e.max[1]]);
+        world.layers = world.named.keys().map(|c| [c[1]; 2]).chain(held).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]).unwrap_or([0; 2]);
         for (i, e) in entities.iter().enumerate() {
             if e.parent.is_some() {
                 continue;
@@ -160,6 +177,57 @@ impl World {
     }
     pub fn exists(&self, c: Cell) -> bool {
         self.named.contains_key(&c) || self.stream.extent.as_ref().is_some_and(|e| e.contains(c))
+    }
+    /// The layer whose ground an eye at `at`, measured from `origin`, stands
+    /// above. The lowest layer of the world when it is below all of them.
+    pub fn layer_under(&self, origin: Cell, at: [f32; 3]) -> i32 {
+        /// An eye that dips into a slope stays on its layer.
+        const SLACK: f64 = 1.;
+        let [low, high] = self.layers;
+        if low == high || at.iter().any(|v| !v.is_finite()) {
+            return low;
+        }
+        let size = f64::from(self.grid.size);
+        let [x, y, z]: [f64; 3] = std::array::from_fn(|i| f64::from(origin[i]) * size + f64::from(at[i]));
+        let sample = |v: f64| (v / size * f64::from(self.tiles.segments)).round() as i64;
+        // No sample of the lattice lies deeper than an i16 of centimetres.
+        let top = ((y + SLACK + 327.68) / size).floor().clamp(f64::from(low), f64::from(high)) as i32;
+        (low + 1..=top)
+            .rev()
+            .find(|&l| f64::from(l) * size + f64::from(self.lattice(sample(x), sample(z), l)) * 0.01 <= y + SLACK)
+            .unwrap_or(low)
+    }
+    /// The layer that shows its ground at a column to an eye above `layer`:
+    /// the first with a cell from there down, or else the first above.
+    pub fn shown(&self, x: i32, z: i32, layer: i32) -> Option<i32> {
+        let extent = self.stream.extent.as_ref().filter(|e| e.contains([x, e.min[1], z]));
+        let near = extent.map(|e| layer.clamp(e.min[1], e.max[1]));
+        let more = self.outside.get(&[x, z]).into_iter().flatten().copied();
+        topmost(near.into_iter().chain(more), layer)
+    }
+    /// Pages with cells that `shown` selects, up to `reach` cells away.
+    pub fn shown_pages(&self, focus: Cell, reach: i32, layer: i32) -> Set<([i32; 2], i32)> {
+        let page = |c: Cell| super::far::page_of(c).0;
+        let first = page([focus[0].saturating_sub(reach), 0, focus[2].saturating_sub(reach)]);
+        let last = page([focus[0].saturating_add(reach), 0, focus[2].saturating_add(reach)]);
+        let mut out = Set::new();
+        if let Some(e) = &self.stream.extent {
+            let (a, b) = (page(e.min), page(e.max));
+            for z in first[1].max(a[1])..=last[1].min(b[1]) {
+                for x in first[0].max(a[0])..=last[0].min(b[0]) {
+                    out.insert(([x, z], layer.clamp(e.min[1], e.max[1])));
+                }
+            }
+        }
+        for &[x, z] in self.outside.keys() {
+            let p = page([x, 0, z]);
+            if (0..2).all(|i| (first[i]..=last[i]).contains(&p[i]))
+                && let Some(l) = self.shown(x, z, layer)
+            {
+                out.insert((p, l));
+            }
+        }
+        out
     }
     pub fn name(&self, c: Cell) -> String {
         self.named.get(&c).cloned().unwrap_or_else(|| name(c))
