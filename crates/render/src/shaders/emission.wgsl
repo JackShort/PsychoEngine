@@ -807,7 +807,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             let prev_slot=t_base+max(k,1u)-1u;
             let p_a=select(state_in[prev_slot].pos_age.xyz+carry,pos,k==0u||just_spawned);
             let p_b=select(state_in[t_base+k].pos_age.xyz+carry,pos,just_spawned);
-            state_out[t_base+k+1u]=ParticleState(vec4f(p_a,eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
+            state_out[t_base+k+1u]=ParticleState(vec4f(p_b,eff_width),vec4f(0.),vec4f(0.),vec4u(0u),vec4f(0.));
             let half_d=(p_b-p_a)*.5;
             let mid=(p_a+p_b)*.5;
             let taper=1.-f32(k)/f32(ribbon_segs);

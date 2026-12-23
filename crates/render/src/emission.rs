@@ -2205,9 +2205,16 @@ mod tests {
                 assert_eq!(new.meta[1], old.meta[1]);
                 let moved = new.pos_age[0] - old.pos_age[0] - old.vel_life[0] / 3.;
                 assert!((moved - gone).abs() < 1e-3, "{space:?} moved {moved}");
-                // The whole ribbon hangs together: no segment spans the emitter's move.
+                // The whole ribbon hangs together: no segment spans the emitter's move, and each
+                // is one frame of flight that begins where the one before it ends.
+                let mut head = Vec3::from_slice(&new.pos_age);
                 for s in &at[1].1[i * 4..i * 4 + 4] {
                     assert!(s.shape[1].abs() < 0.02, "{space:?} {s:?}");
+                    let (mid, half) = (Vec3::from_slice(&s.pos), Vec3::from_slice(&s.shape[1..]));
+                    let flown = Vec3::from_slice(&old.vel_life).length() / 60.;
+                    assert!((half.length() * 2. - flown).abs() < 1e-3, "{space:?} {s:?} {flown}");
+                    assert!((mid - half).distance(head) < 1e-3, "{space:?} {s:?} {head}");
+                    head = mid + half;
                 }
                 kept += 1;
             }
