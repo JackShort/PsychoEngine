@@ -251,7 +251,7 @@ What a solution needs, read from the code and not tried:
 
 ### Rooms under a landscape for films and boats
 
-*Owner: Claude (Mac), in progress.* *Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). These places still compare with the height of the missing ground:
+*Owner: Claude (Windows). Finished before the Mac's claim on 2026-12-22, being tested before the push.* *Small. Read in the code, not yet seen in a game.* Bodies, rays, routes and drawing know the holes of [terrain.landscape](terrain.md). These places still compare with the height of the missing ground:
 
 - **Film cameras.** `terrain` and `crosses` in `crates/engine/src/cinema/clearance.rs` count a camera in a room under a hole as buried, and a shot with `clearance` lifts it out (`crates/engine/src/cinema/clock.rs`).
 - **Boats.** `waterline` in `crates/world/src/physics/fluid.rs` finds no water where the ground is higher, so nothing floats in a pool under a hole. The `water` query in `crates/world/src/plugin.rs` compares the same way.
