@@ -290,12 +290,18 @@ fn cloud_sky_panorama(v:vec3f)->vec3f{
     let uv=vec2f(.5+atan2(d.z,d.x+1e-6)*.159154943,clamp(acos(clamp(d.y,-1.,1.))*.318309886,edge,1.-edge));
     return textureSampleLevel(sky_image,sky_sampler,uv,0.).rgb;
 }
+// The nine terms of the sky's light on a surface. Keep the loop: Apple's compiler holds every
+// frame value that a shader spells out in registers. With these 27 written out, the forward pass
+// was 8 to 16 values short of a fault that stops the compiler ("Failed to encode", macOS 27).
+fn sky_harmonics(n:vec3f)->vec3f{
+    var terms=array<f32,9>(1.,n.x,n.y,n.z,n.x*n.y,n.y*n.z,n.z*n.x,3.*n.y*n.y-1.,n.x*n.x-n.z*n.z);
+    var sum=vec3f(0.);
+    for(var i=0u;i<9u;i++){sum+=f.sky_diffuse[i].rgb*terms[i];}
+    return max(vec3f(0.),sum);
+}
 fn environment_diffuse(n:vec3f)->vec3f{
     if cloud_sky_coupled(){
-        let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*n.x+f.sky_diffuse[2].rgb*n.y+f.sky_diffuse[3].rgb*n.z;
-        let b=f.sky_diffuse[4].rgb*(n.x*n.y)+f.sky_diffuse[5].rgb*(n.y*n.z)+f.sky_diffuse[6].rgb*(n.z*n.x);
-        let c=f.sky_diffuse[7].rgb*(3.*n.y*n.y-1.)+f.sky_diffuse[8].rgb*(n.x*n.x-n.z*n.z);
-        return max(vec3f(0.),a+b+c)*f.sky.z;
+        return sky_harmonics(n)*f.sky.z;
     }
     if (!oe_has(oe_sky_image)||f.sky.w<.5){
         // Hemispherical approximation outside the diffuse probe grids.
@@ -304,13 +310,8 @@ fn environment_diffuse(n:vec3f)->vec3f{
         return sky_ambient()*mix(.22,1.,sat(openness));
     }
     let yaw=f.sky.y*TAU;
-    let x=cos(yaw)*n.x-sin(yaw)*n.z;
-    let y=n.y;
-    let z=sin(yaw)*n.x+cos(yaw)*n.z;
-    let a=f.sky_diffuse[0].rgb+f.sky_diffuse[1].rgb*x+f.sky_diffuse[2].rgb*y+f.sky_diffuse[3].rgb*z;
-    let b=f.sky_diffuse[4].rgb*(x*y)+f.sky_diffuse[5].rgb*(y*z)+f.sky_diffuse[6].rgb*(z*x);
-    let c=f.sky_diffuse[7].rgb*(3.*y*y-1.)+f.sky_diffuse[8].rgb*(x*x-z*z);
-    return max(vec3f(0.),a+b+c)*f.zenith.rgb*f.sky.z;
+    let turned=vec3f(cos(yaw)*n.x-sin(yaw)*n.z,n.y,sin(yaw)*n.x+cos(yaw)*n.z);
+    return sky_harmonics(turned)*f.zenith.rgb*f.sky.z;
 }
 fn environment_brdf(nv:f32,r:f32,f0:vec3f)->vec3f{
     // The 128×64 radiance level holds two 64-square integrals in alpha.
