@@ -249,6 +249,7 @@ impl Service{
                     "models.prepare"=>crate::model::pipeline::prep::prepare(&db.root,p,&a),
                     "models.assemble"=>crate::model::pipeline::prep::character::assemble(&db.root,p,&a),
                     "asset.import"=>crate::assets::import(&db.root,p,&a),
+                    "plugin.animation.bind"=>crate::pose_binding::bind(&db.root,p,&a),
                     "material.bake"=>crate::materials::bake(&db.root,p,&a),
                     _=>author::patch(p,op,&a)
                 })
@@ -339,6 +340,7 @@ fn inspect(db:&Db,p:&Project,rev:&str,op:&str,a:&Value)->Result<Value>{
         "terrain.sample"=>runner::terrain(crate::levels::scope(p,a)?.as_ref(),a),
         "audio.inspect"=>crate::audio::inspect(&db.root,p,rev,a),
         "animation.inspect"=>crate::animation::inspect(p,rev,a),
+        "plugin.animation.inspect"=>crate::pose_binding::inspect(p,rev,a),
         "npc.policy.inspect"=>crate::npc::policy_inspect(p,rev,a),
         "npc.spots"=>crate::npc::spots(p,rev,a,None),
         _ if op.starts_with("level.")=>crate::levels::inspect(p,rev,op,a),

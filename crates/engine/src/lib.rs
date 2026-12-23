@@ -19,6 +19,7 @@ pub mod navigation;
 pub mod plugin;
 pub mod levels;
 pub mod animation;
+mod pose_binding;
 pub mod audio;
 pub mod npc;
 pub mod registry;
