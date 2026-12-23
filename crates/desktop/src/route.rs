@@ -15,7 +15,7 @@ pub fn play(content: Option<&Path>, route: &Path, report: &Path, data: Option<&P
     let route: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let parse = |text: String| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string());
     let config = parse(world.clone())?["game"].take();
-    crash::name(config["name"].as_str().unwrap_or_default());
+    crash::settings(&config);
     let number = |key: &str, other: &str| route[key].as_u64().or(config[other].as_u64());
     let tiles = world::levels::stream::cooked::FILE;
     let cache = if bundle.has(tiles) { bundle.read(tiles)? } else { Vec::new() };

@@ -45,9 +45,48 @@ pub struct Game {
     #[serde(default,skip_serializing_if="BTreeMap::is_empty")]pub plugin_configs:BTreeMap<String,serde_json::Value>,
     #[serde(default)] pub requirements:Vec<String>,
     #[serde(default)] pub description:String,
+    /// What a desktop export says about itself. It never reaches the simulation.
+    #[serde(default,skip_serializing_if="no_release")]pub release:Option<Release>,
     /// Every project saved while battles existed has a list of armies, empty in any other game.
     /// It is read and dropped, or those projects couldn't be opened or edited any more.
     #[serde(default,rename="armies",skip_serializing,deserialize_with="no_armies")]pub retired_armies:(),
+}
+fn no_release(r:&Option<Release>)->bool{r.as_ref().is_none_or(|r|*r==Release::default())}
+/// The details of an exported program: `game.release`.
+#[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq)]
+#[serde(default,deny_unknown_fields,rename_all="camelCase")]
+pub struct Release {
+    /// The game's own version, such as `1.2.0` or `1.2.0-beta.1`.
+    #[serde(skip_serializing_if="Option::is_none")]pub version:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]pub company:Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]pub copyright:Option<String>,
+    /// A PNG in the project folder, read when the game is exported.
+    #[serde(skip_serializing_if="Option::is_none")]pub icon:Option<String>,
+}
+impl Release {
+    pub fn validate(&self)->std::result::Result<(),String>{
+        if let Some(v)=&self.version{
+            // Windows keeps four numbers of 16 bits beside the text.
+            let (numbers,label)=v.split_once('-').map_or((v.as_str(),None),|(n,l)|(n,Some(l)));
+            let number=|n:&str|!n.is_empty()&&n.bytes().all(|b|b.is_ascii_digit())&&n.parse::<u16>().is_ok();
+            let word=|l:&str|!l.is_empty()&&l.len()<=40&&l.bytes().all(|b|b.is_ascii_alphanumeric()||b".-".contains(&b));
+            if numbers.split('.').count()>4||!numbers.split('.').all(number)||!label.is_none_or(word){
+                return Err(format!("version is one to four numbers up to 65535 with dots between, and optionally a label, as in 1.2.0 or 1.2.0-beta.1. It is {v:?}"))
+            }
+        }
+        for (key,text) in [("company",&self.company),("copyright",&self.copyright)]{
+            if text.as_ref().is_some_and(|t|t.trim().is_empty()||t.chars().count()>200||t.chars().any(char::is_control)){
+                return Err(format!("{key} is one line of 1 to 200 characters. Leave it out for none"))
+            }
+        }
+        if let Some(icon)=&self.icon{
+            let inside=icon.len()<=260&&!icon.contains(['\\',':'])&&icon.split('/').all(|p|!matches!(p,""|"."|".."));
+            if !inside||!icon.to_ascii_lowercase().ends_with(".png"){
+                return Err(format!("icon is a PNG file in the project folder, such as assets/icon.png. It is {icon:?}"))
+            }
+        }
+        Ok(())
+    }
 }
 fn no_armies<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<(),D::Error>{
     if Vec::<serde::de::IgnoredAny>::deserialize(d)?.is_empty(){return Ok(())}
@@ -960,6 +999,7 @@ impl Project {
         check(valid_id(&self.game.id)&&!self.game.name.is_empty()&&self.game.name.len()<=100,"game.identity","game","Invalid game ID or name");
         check((1..=crate::MAX_PLAY_TICKS).contains(&self.game.tick_limit),"time.range","game.tickLimit",&format!("Must be within 1..{}", crate::MAX_PLAY_TICKS));
         check(self.scripts.contains_key(&self.game.rules),"script.missing","game.rules","Gameplay script is missing");
+        if let Some(Err(message))=self.game.release.as_ref().map(Release::validate){check(false,"game.release","game.release",&message)}
         if let Err(message)=self.game.terrain().validate(){check(false,"terrain.invalid","game.terrain",&message)}
         if let Err(e)=self.game.terrain().check_assets(self){
             check(false,"terrain.surface","game.terrain.surfaces",&e)
@@ -1237,5 +1277,54 @@ impl Environment{
         let mut result=Ok(());
         self.check(p,&mut |ok,_,_,message|if !ok {result=Err(message.to_owned())});
         result
+    }
+}
+
+#[cfg(test)]
+mod release_tests{
+    use super::*;
+    use serde_json::{Value,json};
+    fn with(release:Value)->Project{
+        let mut p=crate::fixtures::example();
+        let mut game=serde_json::to_value(&p.game).unwrap();
+        game["release"]=release;
+        p.game=serde_json::from_value(game).unwrap();
+        p
+    }
+    #[test]
+    fn a_project_without_release_details_keeps_its_bytes(){
+        let plain=crate::fixtures::example();
+        let text=serde_json::to_string(&plain.game).unwrap();
+        assert!(!text.contains("release"));
+        // Neither nothing nor an empty object is worth a new revision.
+        for empty in [Value::Null,json!({}),json!({"version":null})]{
+            assert_eq!(serde_json::to_string(&with(empty).game).unwrap(),text);
+        }
+        assert_eq!(serde_json::to_value(with(json!({"version":"1.2"})).game).unwrap()["release"],json!({"version":"1.2"}));
+    }
+    #[test]
+    fn release_details_stay_out_of_the_simulation(){
+        let p=with(json!({"version":"2.0.0","company":"Two Lamps","copyright":"© 2026 Two Lamps","icon":"assets/icon.png"}));
+        assert_eq!(p.simulation_id(),crate::fixtures::example().simulation_id());
+        assert_eq!(p.game.release.unwrap().validate(),Ok(()));
+    }
+    #[test]
+    fn wrong_release_details_are_named(){
+        let said=|r:Value|serde_json::from_value::<Release>(r).unwrap().validate();
+        for version in ["1","1.2","1.2.3","65535.0.0.1","1.2.0-beta.1"]{assert_eq!(said(json!({"version":version})),Ok(()))}
+        for version in ["","v1","1.","1.2.3.4.5","65536","1.2-","1.2-ä","1,2","+1"," 1"]{
+            assert!(said(json!({"version":version})).unwrap_err().starts_with("version is one to four numbers"),"{version}");
+        }
+        for text in [""," ","a\nb",&"a".repeat(201)]{
+            assert!(said(json!({"company":text})).unwrap_err().starts_with("company is one line"));
+            assert!(said(json!({"copyright":text})).unwrap_err().starts_with("copyright is one line"));
+        }
+        for icon in ["icon.PNG","assets/marks/icon.png"]{assert_eq!(said(json!({"icon":icon})),Ok(()))}
+        for icon in ["","icon.jpg","/icon.png","../icon.png","a//icon.png","C:/icon.png","assets\\icon.png"]{
+            assert!(said(json!({"icon":icon})).unwrap_err().starts_with("icon is a PNG file"),"{icon}");
+        }
+        assert!(serde_json::from_value::<Release>(json!({"vendor":"x"})).is_err());
+        let issues=format!("{:?}",with(json!({"version":"one"})).validate());
+        assert!(issues.contains("game.release"),"{issues}");
     }
 }

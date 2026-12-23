@@ -21,6 +21,7 @@ pub fn example()->Project{
             plugin_configs:Default::default(),
             requirements:vec![],
             description:String::new(),
+            release:None,
             retired_armies:(),
         },
         scene:Scene{

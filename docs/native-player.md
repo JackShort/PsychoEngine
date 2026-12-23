@@ -21,7 +21,7 @@ For a project on disk, export in one step:
 ./game/dist/native/<project-id>
 ```
 
-Add `--icon assets/icon.png` to give the program the game's own icon, and `--app` on macOS to wrap it in an application bundle. See [Icon and application bundle](#icon-and-application-bundle).
+Give the program the game's own icon, version and company in [`game.release`](#icon-version-and-company). `--icon assets/other.png` takes another icon for one export, and `--app` on macOS wraps the program in an [application bundle](#application-bundle).
 
 In an agent session, build as for the web and call `export.native` with the build ID and an unused path beneath `dist/`, and optionally `target`, `icon` and `app`. It returns the folder, the executable, the platform and a digest of the content manifest. A repeated call with the same request key returns the first receipt.
 
@@ -32,10 +32,11 @@ In an agent session, build as for the web and call `export.native` with the buil
 | `target` | Operating system and architecture of the packed player, such as `macos-arm64` or `windows-x64`. |
 | `manifestSha256` | SHA-256 of `content/manifest.json`. |
 | `playerSha256` | SHA-256 of the executable in the export. |
+| `version` | The game's own version, when `game.release` has one. |
 | `icon` | `game` when the export carries the game's icon, `default` for the PsychoEngine seal. |
 | `app` | The application bundle, with `app`. The executable is then inside it. |
 | `shaderCompiler` | On Windows, the [shader compiler](#direct3d-12-and-its-shader-compiler) files in the export, by name, with their SHA-256. |
-| `warnings` | Things to know before shipping: a player older than its source, or a shader compiler that is missing or may not be given to others. |
+| `warnings` | Things to know before shipping: a player older than its source, a shader compiler that is missing or may not be given to others, or a small icon. |
 
 ## Export for Windows from a Mac
 
@@ -84,7 +85,7 @@ In a checkout, `warnings` also says when the player's source has changed since i
 
 ### What is different on Windows
 
-- **Icon and details.** The export writes the game's icon and name into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
+- **Icon and details.** The export writes the game's icon, name, version, company and copyright into the `.exe`, so Explorer and Task Manager show them. No code changes. Export the same build twice and you get the same bytes.
 - **Names.** Windows cannot hold a file called `con.wav` or `aux.json`, or two names that differ only in case. The export refuses such content files by name. A project called `aux` becomes `aux-game.exe`.
 - **Messages.** The player opens no console. Started from a terminal, it writes to that terminal. At their prompt cmd and PowerShell do not wait for it, so its text follows the next prompt. [Reading its output](#read-the-players-output-on-windows) shows how to wait, capture and redirect. Started from Explorer, a failure to start shows a message box. A `--script` or `--route` run, and one in a service, which has no screen, only end with exit code 1. After the game has opened, a failure also writes `last-error.txt` and a [crash report](#crash-reports), as on other systems.
 - **Nothing to install.** The program needs only libraries that come with Windows. A player built on Windows holds Microsoft's C runtime, so a PC without the Visual C++ package can start it.
@@ -159,9 +160,31 @@ From version 1.8.2505 `dxcompiler.dll` is enough. Older versions also need `dxil
 
 **Shader cache.** DXC is slow, and neither Windows nor wgpu keeps what it makes. The player therefore stores each compiled shader in `%LOCALAPPDATA%\PsychoEngine\shader-cache`, where all games share it. A file is found by a digest of the compiler, its settings and the shader's source, and is checked before use. The player removes the files unused for longest once the folder passes 256 MB. Deleting the folder is safe. A player cross-built with Zig has no such cache, because only MSVC builds export the function it relies on.
 
-## Icon and application bundle
+## Icon, version and company
 
-Without `icon` the player shows the PsychoEngine seal, which is built into it. With `icon` the export squares the PNG on a transparent background, scales it to at most 1024 pixels and stores it as `content/desktop/icon.png`. The icon must be a PNG in the project, at least 16 pixels on a side. Give it a 1024 pixel square that fills the square, as Windows and Linux icons do. On macOS, where icon artwork sits in 824 of 1024 pixels with a clear margin, the player and the application bundle place an icon on that grid unless its outer edge is already transparent, so it matches the size of the other icons in the Dock. The seal is treated the same way.
+`game.release` in `game.json` holds what an exported program says about itself. Every field is optional:
+
+```json
+"release": {
+  "version": "1.2.0",
+  "company": "Two Lamps",
+  "copyright": "© 2026 Two Lamps",
+  "icon": "assets/icon.png"
+}
+```
+
+In a session, set the object as a whole: `{"op":"game.set","field":"release","value":{…}}`. A single field such as `release.version` can be set once the object is there.
+
+| Field | Accepted | Where it shows |
+| --- | --- | --- |
+| `version` | One to four numbers up to 65535 with dots between, and optionally a label: `1.2.0`, `1.2.0-beta.1` | On Windows, the file and product version in Properties, Details. On macOS, the bundle's version, without the label. The [crash report](#crash-reports) and the export's receipt. |
+| `company` | One line of up to 200 characters | On Windows, the company of the running program in Task Manager and in the file's details. |
+| `copyright` | One line of up to 200 characters | On Windows, Properties, Details. On macOS, Get Info of the bundle. |
+| `icon` | A PNG in the project folder | See below. |
+
+A game without a `version` shows the engine's version, as before. The details never reach the simulation, so saves and recordings stay valid when they change. `project.validate` names a wrong field. They are part of the game's settings, so a change needs a new build. The picture itself is read from the project folder on export, so changing only the picture does not.
+
+**The icon.** Without one the player shows the PsychoEngine seal, which is built into it. The `icon` option of an export wins over the project's. The export squares the PNG on a transparent background, scales it to at most 1024 pixels and stores it as `content/desktop/icon.png`. The icon must be a PNG in the project, at least 16 pixels on a side and not fully transparent. Anything else stops the export with the reason, which `pe export` gives before it builds. One picture makes all sizes: 16 to 256 pixels in an `.exe`, 16 to 1024 in a macOS bundle. Below 256 pixels the export warns that it will look blurred. Give it a 1024 pixel square that fills the square, as Windows and Linux icons do. On macOS, where icon artwork sits in 824 of 1024 pixels with a clear margin, the player and the application bundle place an icon on that grid unless its outer edge is already transparent, so it matches the size of the other icons in the Dock. The seal is treated the same way.
 
 | System | Where the icon appears |
 | --- | --- |
@@ -169,6 +192,8 @@ Without `icon` the player shows the PsychoEngine seal, which is built into it. W
 | Windows | The `.exe` file in Explorer, the window's title bar and the taskbar. |
 | Linux on X11 | The window icon. |
 | Linux on Wayland | Nothing. Wayland compositors take icons from a desktop entry, which the export does not write. |
+
+## Application bundle
 
 `app` is for a macOS target and is refused for others. It writes:
 
@@ -273,6 +298,7 @@ This file was written on this computer and has not been sent to anyone.
 What happened: access violation writing address 0x8 (code 0xc0000005) in bell-yard.exe+0x29f9a7
 Time:          2026-12-23 14:15:30 UTC, 12.3 s after the start
 Game:          bell-yard, build 3f0c...
+Version:       1.2.0
 Engine:        PsychoEngine 0.2.2
 System:        Windows 10.0.26300, x86_64
 Symbols:       5B0E...1

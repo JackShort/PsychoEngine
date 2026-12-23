@@ -35,10 +35,12 @@ struct Facts {
     folder: String,
     name: String,
     game: String,
+    /// The game's own version. Empty for a game that gives none.
+    version: String,
     card: String,
     known: bool,
 }
-static FACTS: Mutex<Facts> = Mutex::new(Facts { folder: String::new(), name: String::new(), game: String::new(), card: String::new(), known: false });
+static FACTS: Mutex<Facts> = Mutex::new(Facts { folder: String::new(), name: String::new(), game: String::new(), version: String::new(), card: String::new(), known: false });
 static RECENT: Mutex<VecDeque<(f64, String)>> = Mutex::new(VecDeque::new());
 static HIDDEN: Mutex<Hidden> = Mutex::new(Hidden { folders: vec![], names: vec![] });
 /// Set by the first fault or panic. The others are its consequences.
@@ -212,11 +214,15 @@ pub fn game(content: &Path, data: &Path, manifest: &Value) {
     set(data, Some(content), text("project"), format!("{}, build {}", text("project"), text("build")));
     lock(&FACTS).known = true;
 }
-/// The game's name for people, once it is read.
-pub fn name(name: &str) {
-    if !name.trim().is_empty() {
-        lock(&FACTS).name = name.trim().into();
+/// The game's name for people and its version, once its settings are read.
+pub fn settings(game: &Value) {
+    let text = |value: &Value| value.as_str().unwrap_or_default().trim().to_string();
+    let (name, version) = (text(&game["name"]), text(&game["release"]["version"]));
+    let mut facts = lock(&FACTS);
+    if !name.is_empty() {
+        facts.name = name;
     }
+    facts.version = version;
 }
 fn set(data: &Path, content: Option<&Path>, name: &str, game: String) {
     let whole = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.into());
@@ -228,7 +234,7 @@ fn set(data: &Path, content: Option<&Path>, name: &str, game: String) {
     let mut folder = whole(data).join(FOLDER).to_string_lossy().into_owned();
     folder.push(std::path::MAIN_SEPARATOR);
     let mut facts = lock(&FACTS);
-    (facts.folder, facts.name, facts.game) = (folder, name.into(), game);
+    (facts.folder, facts.name, facts.game, facts.version) = (folder, name.into(), game, String::new());
 }
 /// Report a failure that ends the game in order. Returns what to tell the
 /// player. A game that was never found has nothing to report.
@@ -302,6 +308,10 @@ fn head(out: &mut impl Write, what: fmt::Arguments) -> io::Result<()> {
     writeln!(out, "What happened: {what}")?;
     writeln!(out, "Time:          {now} UTC, {:.1} s after the start", render::timestamp() / 1000.)?;
     writeln!(out, "Game:          {}", fact(|f| &f.game))?;
+    let version = fact(|f| &f.version);
+    if !version.is_empty() {
+        writeln!(out, "Version:       {version}")?;
+    }
     writeln!(out, "Engine:        PsychoEngine {}", env!("CARGO_PKG_VERSION"))?;
     writeln!(out, "System:        {}, {}", System, std::env::consts::ARCH)?;
     #[cfg(windows)]

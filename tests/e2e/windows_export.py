@@ -21,6 +21,8 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(HERE / "plugins"), str(HERE / "e2e")]
 from desktop_player import PLAYER as HOST, author, icon_png
 from engine_fixture import ROOT, bell_yard, fixture, link_folder
+if sys.platform == "win32":
+    import win32
 
 
 
@@ -224,8 +226,17 @@ def session(p):
 
 
 def example(p):
-    """The documented command, on a project folder."""
+    """The documented command, on a project folder whose game has details of its own."""
     project = bell_yard(p.temp / "bell-yard")
+    game = json.loads((project / "game.json").read_text(encoding="utf-8"))
+    game["release"] = dict(version="2.7.1-beta.3", company="Two Lamps", copyright="© 2026 Two Lamps", icon="own.png")
+    (project / "game.json").write_text(json.dumps(game), encoding="utf-8")
+    (project / "own.png").write_bytes(b"GIF89a")
+    refused = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/refused"],
+                             capture_output=True, text=True, encoding="utf-8", env=p.env, cwd=ROOT, timeout=60)
+    assert refused.returncode and "own.png from game.release.icon: the icon must be a PNG" in refused.stdout + refused.stderr, refused
+    assert not list((project / "dist").glob("refused*"))
+    (project / "own.png").write_bytes(icon_png(300, 200))
     proc = subprocess.run([str(p.binary), "export", str(project), "--target", "windows-x64", "--output", "dist/windows"],
                           capture_output=True, text=True, env=p.env, cwd=ROOT, timeout=600)
     assert not proc.returncode, proc.stdout + proc.stderr
@@ -234,6 +245,12 @@ def example(p):
     assert out["target"] == "windows-x64" and exe == folder / "bell-yard.exe", out
     files = check_folder(folder, out, {exe.name, "THIRD-PARTY-NOTICES.txt", *out.get("shaderCompiler", {})})
     program = check_program(exe, "Bell Yard")
+    assert (out["version"], out["icon"]) == ("2.7.1-beta.3", "game"), out
+    if not MAC:
+        # As Explorer reads them.
+        said = win32.details(exe)
+        assert said["CompanyName"] == "Two Lamps" and said["LegalCopyright"] == "© 2026 Two Lamps", said
+        assert said["FileVersion"] == said["ProductVersion"] == "2.7.1-beta.3" and said["fixed"][2:4] == (2 << 16 | 7, 1 << 16), said
     if "WINDOWS_KEEP" in os.environ:
         shutil.copytree(folder, os.environ["WINDOWS_KEEP"])
     return dict(files=files, program=program)

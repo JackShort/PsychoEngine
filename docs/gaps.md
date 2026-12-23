@@ -185,6 +185,7 @@ What a solution needs, read from the code and not tried:
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
 - **Crash reports on macOS and Linux.** Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::` on a Mac, then an exported game with `--crash-test panic`.
+- **Version and copyright of a macOS bundle.** They are written to `Info.plist` since `game.release`, and only its text is tested. *Check only:* Get Info on a bundle exported with both.
 
 ## Not checked yet
 

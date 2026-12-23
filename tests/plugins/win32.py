@@ -212,6 +212,11 @@ def details(path):
     for key in ("FileDescription", "FileVersion", "OriginalFilename", "ProductName", "ProductVersion"):
         at, _ = query(f"\\StringFileInfo\\{language:04x}{page:04x}\\{key}")
         out[key] = c.wstring_at(at)
+    # A game does not have to name these.
+    for key in ("CompanyName", "LegalCopyright"):
+        at, length = P(), w.UINT()
+        if version.VerQueryValueW(data, f"\\StringFileInfo\\{language:04x}{page:04x}\\{key}", c.byref(at), c.byref(length)):
+            out[key] = c.wstring_at(at)
     return out
 
 

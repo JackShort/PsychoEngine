@@ -522,7 +522,8 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
     pack::verify(&dir)?;
     let player=desktop::find(desktop::Target::parse(a.opt("target"))?)?;
     let options=pack::NativeOptions{
-        icon:a.opt("icon").map(|icon|fs::read(project::local(&db.root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
+        root:db.root.clone(),
+        icon:a.opt("icon").map(str::to_string),
         app:a["app"]==true,
     };
     let input=Path::new(a.text("path")?);
@@ -549,7 +550,7 @@ fn export_native(db:&Db,s:&Session,a:&Value)->Result<Value>{
             let mut out=json!({"path":dest,"build":build,"revision":revision,"executable":dest.join(proof.text("executable")?),"target":proof["target"],
                 "manifestSha256":proof["manifestSha256"],"files":proof["files"],"playerSha256":proof["playerSha256"],"icon":proof["icon"]});
             if let Some(app)=proof.opt("app"){out["app"]=json!(dest.join(app))}
-            for key in ["shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
+            for key in ["version","shaderCompiler","warnings"]{if let Some(v)=proof.get(key){out[key]=v.clone();}}
             store::event(sql,"export.native",&s.actor,&json!({"build":build,"revision":revision}))?;
             Ok(out)
         })

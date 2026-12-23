@@ -250,6 +250,13 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
             let mut result=if op=="cook"{
                 project::cook_for(&p,&root,&folder)?
             }else if !web{
+                let options=pack::NativeOptions{
+                    root:root.clone(),
+                    icon:data.opt("icon").map(str::to_string),
+                    app:data["app"]==true||data["app"]=="true",
+                };
+                // Before the build, which can take minutes.
+                options.picture(p.game.release.as_ref())?;
                 // The same sealed build as the web export, staged beside the
                 // destination and packed with the desktop player.
                 let player=desktop::find(desktop::Target::parse(Some(target))?)?;
@@ -258,10 +265,6 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
                 ensure!(!staged.exists(),"{} is in the way. Remove it or choose another output",staged.display());
                 let web=pack::export_for_with_options(&p,&root,&staged,pack::ExportOptions::default())?;
                 fs::create_dir_all(&folder)?;
-                let options=pack::NativeOptions{
-                    icon:data.opt("icon").map(|icon|fs::read(project::local(&root,icon)?).with_context(||format!("cannot read the icon {icon}"))).transpose()?,
-                    app:data["app"]==true||data["app"]=="true",
-                };
                 let made=pack::export_native(&staged,&folder,&player,&options);
                 fs::remove_dir_all(&staged)?;
                 let mut out=made.inspect_err(|_|{let _=fs::remove_dir_all(&folder);})?;

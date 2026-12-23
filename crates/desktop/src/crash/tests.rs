@@ -18,7 +18,7 @@ fn child() {
     }
     let data = crate::storage::data_dir("unused", None);
     game(Path::new("content"), &data, &json!({"project":"bell-yard","build":"b1"}));
-    name("Bell Yard");
+    settings(&json!({"name":"Bell Yard","release":{"version":"1.4.0-beta.2"}}));
     render::journal::say(&format!("Could not load {}", data.join("saves").join("slot.json").display()));
     let trial = match how.as_str() {
         "held" => {
@@ -99,6 +99,7 @@ fn a_panic_leaves_a_readable_report() {
     let (text, dump, code, said) = fail("panic");
     complete(&text);
     assert!(text.contains("--crash-test asked for this panic") && dump.is_none(), "{text}");
+    assert!(text.contains("\nVersion:       1.4.0-beta.2\n"), "{text}");
     assert!(code.is_some_and(|c| c != 0) && said.contains("--crash-test asked for this panic") && said.contains(SAVED), "{said}");
     #[cfg(windows)]
     assert!(text.matches("+0x").count() > 5 && text.contains("System:        Windows 1"), "{text}");
@@ -108,7 +109,7 @@ fn a_panic_leaves_a_readable_report() {
 #[test]
 fn a_crash_before_the_game_is_known_is_reported_too() {
     let (text, ..) = fail("early");
-    assert!(text.contains("before the game was read") && text.contains("Game:          unknown"), "{text}");
+    assert!(text.contains("before the game was read") && text.contains("Game:          unknown") && !text.contains("Version:"), "{text}");
 }
 #[test]
 fn a_failure_that_ends_the_game_in_order_is_reported() {
