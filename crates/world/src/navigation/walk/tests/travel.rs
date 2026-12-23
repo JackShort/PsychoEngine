@@ -368,3 +368,127 @@ fn measure_steering_cost_per_tick() {
         println!("{count} followers: {}", row.join(" | "));
     }
 }
+
+/// Scenes in which followers are stopped by the world, by each other, or pass
+/// freely: ticks to finish, plans and searched cells over eight layouts each.
+/// One jam moves these numbers a lot. Compare rules over 64 layouts.
+/// Run with `cargo test --release -p world --features compiler --lib measure_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "measurement"]
+fn measure_flocks_beside_stopped_followers() {
+    const LAYOUTS: usize = 8;
+    /// Arrivals, ticks they took, ticks until all or the limit, plans, cells, late layouts.
+    #[derive(Default)]
+    struct Sum(usize, u64, u64, u64, u64, usize);
+    let print = |name: &str, count: usize, limit: u32, run: &dyn Fn(f32) -> Trip| {
+        let mut sum = Sum::default();
+        for k in 0..LAYOUTS {
+            let run = run(k as f32 / LAYOUTS as f32);
+            sum.0 += run.arrived.len();
+            for id in run.agents.followers.keys() {
+                sum.1 += u64::from(run.arrived.get(id).copied().unwrap_or(limit));
+                let r = run.agents.report(id).unwrap();
+                sum.3 += r["plans"].as_u64().unwrap();
+                sum.4 += r["totalExpansions"].as_u64().unwrap();
+            }
+            sum.2 += run.cost.len() as u64;
+            sum.5 += usize::from(run.arrived.len() < count);
+        }
+        let n = LAYOUTS as f64;
+        let all = n * count as f64;
+        println!(
+            "{name}: arrived {}/{} layouts unfinished {} mean arrival {:.0} last {:.0} plans/follower {:.2} cells/follower {:.0}",
+            sum.0, LAYOUTS * count, sum.5, sum.1 as f64 / all, sum.2 as f64 / n, sum.3 as f64 / all, sum.4 as f64 / all
+        );
+    };
+    let cage = |p: &mut Physics, id: &str, x: f32, z: f32, half: f32| {
+        for (k, [dx, dz, hx, hz]) in
+            [[-half, 0., 0.1, half], [half, 0., 0.1, half], [0., -half, half, 0.1], [0., half, half, 0.1]]
+                .into_iter()
+                .enumerate()
+        {
+            wall(p, &format!("{id}{k}"), BodyKind::Kinematic, [x + dx, 1., z + dz], [hx, 1., hz]);
+        }
+    };
+    // Shut into a room each, or both into one, with goals outside.
+    for (together, budget) in [(false, 2048), (false, 64), (true, 2048), (true, 64)] {
+        print(&format!("trapped, one room {together}, {budget} cells a tick"), 2, 900, &|jitter| {
+            let t = flat();
+            let mut p = Physics::default();
+            cage(&mut p, "left", -4., 0., 3.5);
+            cage(&mut p, "right", 4., 0., 3.5);
+            walker(&mut p, "a", if together { 3. + jitter * 0.3 } else { -4. + jitter }, 0.);
+            walker(&mut p, "b", if together { 5. } else { 4. }, jitter);
+            let c = parse(json!({"bounds":[-10,-10,10,10],"expansionsPerTick":budget}));
+            let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+            let g = goals(json!({"a":{"to":[0,0,-8]},"b":{"to":[0,0,8]}}));
+            travel(&m, &t, &mut p, &g, 900, 0)
+        });
+    }
+    // Walkers on a ring with one shut up in the middle of it.
+    print("ring of 16 round a trapped one", 17, 1500, &|jitter| {
+        let (t, mut p, m, mut g) = ring(16, 6. + jitter * 0.4, 9.);
+        cage(&mut p, "cage", 0., 0., 0.9);
+        walker(&mut p, "caged", 0., 0.);
+        g.extend(goals(json!({"caged":{"to":[8,0,8]}})));
+        travel(&m, &t, &mut p, &g, 1500, 0)
+    });
+    for (count, radius, half) in [(8, 3.5, 6.), (16, 6., 9.), (32, 14., 18.)] {
+        print(&format!("ring of {count}"), count, 1500, &|jitter| {
+            let (t, mut p, m, g) = ring(count, radius + jitter * 0.4, half);
+            travel(&m, &t, &mut p, &g, 1500, 0)
+        });
+    }
+    for (count, radius, half) in [(16, 6., 9.), (32, 9., 13.)] {
+        print(&format!("ring of {count}, a wall moves"), count, 2400, &|jitter| {
+            let (t, mut p, m, g) = ring(count, radius + jitter * 0.4, half);
+            wall(&mut p, "slab", BodyKind::Static, [0., 1., 2.4], [4.5, 1., 0.2]);
+            let m = Mesh::bake(&m.config, &t, -2., &p).unwrap();
+            journey(&m, &t, &mut p, &g, 2400, 0, |tick, p, _| {
+                if tick == 10 {
+                    p.apply("slab", BodyAction::Teleport { translation: [0., 1., -2.4], rotation: UNIT }).unwrap();
+                }
+            })
+        });
+    }
+    // A flock goes to the next room through a door that shuts on the way.
+    // With `both` a second one comes the other way to places of its own. With
+    // `cart` a body moves far away, so that every stopped follower looks for
+    // another way on each tick.
+    for (count, both, cart) in [(12, false, false), (12, false, true), (24, false, false), (12, true, false), (12, true, true), (24, true, false)] {
+        print(&format!("door, {count}, both ways {both}, cart {cart}"), count, 3600, &|jitter| {
+            let t = flat();
+            let mut p = Physics::default();
+            wall(&mut p, "north", BodyKind::Static, [0., 1., -7.], [0.15, 1., 5.5]);
+            wall(&mut p, "south", BodyKind::Static, [0., 1., 7.], [0.15, 1., 5.5]);
+            wall(&mut p, "door", BodyKind::Kinematic, [0., 1., 30.], [0.15, 1., 1.4]);
+            wall(&mut p, "cart", BodyKind::Kinematic, [11., 1., 11.], [0.3, 1., 0.3]);
+            let mut g = serde_json::Map::new();
+            for i in 0..count {
+                let side = if both && i % 2 == 1 { -1. } else { 1. };
+                let k = if both { i / 2 } else { i };
+                let (x, z) = (3. + 1.7 * (k / 6) as f32 + jitter * 0.4, 1.7 * (k % 6) as f32);
+                let id = format!("w{i:02}");
+                // Start in one half of a room and stop in the other half.
+                walker(&mut p, &id, side * x, side * (z + 1.));
+                g.insert(id, json!({"to":[-side * x, 0, side * (z + 1.)],"acceptance":0.15}));
+            }
+            let g: BTreeMap<String, Goal> = parse(Value::Object(g));
+            let m = Mesh::bake(&parse(json!({"bounds":[-12,-12,12,12]})), &t, -2., &p).unwrap();
+            journey(&m, &t, &mut p, &g, 3600, 0, |tick, p, _| {
+                let mut put = |id: &str, translation| {
+                    p.apply(id, BodyAction::Teleport { translation, rotation: UNIT }).unwrap()
+                };
+                if tick == 60 {
+                    put("door", [0., 1., 0.])
+                }
+                if tick == 360 {
+                    put("door", [0., 1., 30.])
+                }
+                if cart {
+                    put("cart", [11., 1., 11. - 0.01 * (tick % 60) as f32])
+                }
+            })
+        });
+    }
+}
