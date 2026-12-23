@@ -15,13 +15,14 @@ lowers the graphics memory while the game plays, as the operating system does
 for another program, and gives it back.
 
 Needs scripts/native.sh, or DESKTOP_PLAYER, and scripts/build.sh. Look at the
-captures in the output folder too.
+captures too: `--out` keeps them. A folder of its own is removed when it passes.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -230,7 +231,11 @@ def main():
     assert system["restored"]["pool"]["belowWanted"] == 0 and system["restored"]["pool"]["limit"] == system["before"]["pool"]["limit"]
     # The system's budget changed for one reason in each direction.
     assert system["restored"]["all"]["systemCuts"] == 1 and system["restored"]["all"]["systemRaises"] == 1
-    print("Texture pool passed:", out)
+    if args.out:
+        print("Texture pool passed:", out)
+    else:
+        shutil.rmtree(out)
+        print("Texture pool passed. --out keeps the captures.")
 
 
 if __name__ == "__main__":
