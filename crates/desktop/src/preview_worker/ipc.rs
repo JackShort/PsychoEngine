@@ -136,8 +136,10 @@ mod platform {
 
     impl LocalStream for UnixConn {
         fn read_request_line(&mut self, max_bytes: usize, timeout: Duration) -> io::Result<Vec<u8>> {
-            self.stream.set_nonblocking(false)?;
-            self.stream.set_read_timeout(Some(timeout))?;
+            // macOS refuses the timeout once the client has left. What it wrote
+            // can still be read, without waiting for more.
+            let left = self.stream.set_read_timeout(Some(timeout)).is_err();
+            self.stream.set_nonblocking(left)?;
             let mut buf = Vec::with_capacity(1024);
             let mut chunk = [0u8; 4096];
             loop {
