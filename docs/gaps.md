@@ -23,7 +23,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 *What is left of the [pass for glossy surfaces](mesh-tracing.md#a-pass-for-glossy-surfaces), `glossy.rs`.*
 
 - **Two looks.** The pass runs only where rays walk in software. A card with ray queries keeps a ray per pixel, because a frame takes as long either way, so rough metal there still reflects sharply and with grain. In the showcase with a metal floor of roughness 0.2 the browser shows a soft reflection and such a card one like a mirror's. To give both the same look, let `glossy::pays` return true and trace with ray queries in `glossy_trace`, which reads a software walk now. *Medium, optional.*
-- **Glass.** Glass still traces a ray per pixel in the transparent pass, which takes 3.5 to 4 ms of the showcase at 1440p with the software walk. *Large.*
+- **Glass.** Glass still traces a ray per pixel in the transparent pass, which takes 3.5 to 4 ms of the showcase at 1440p with the software walk. *Large.* A pane that fills a 1080p picture at a slant took 36 ms in the transparent pass on an M2 Max shared with other programs, against 11.5 ms for all opaque surfaces of the same frame (`refraction.timing` and `decals.timing` in the report). Both faces of a thin pane are lit in full. The far one may do with less.
 
 ### Shadow specks and trails behind moving things
 
