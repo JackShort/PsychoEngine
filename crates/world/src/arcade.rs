@@ -9,6 +9,7 @@ pub use camera_arm::CameraArm;
 mod bends;
 mod decals;
 mod haptics;
+mod rows;
 mod seats;
 pub mod xr;
 pub use bends::{BendSample,MAX_BENDS,MAX_SCENE_BENDS,RuntimeBend,RuntimeBends};
@@ -1255,34 +1256,19 @@ impl Arcade{
         if let Some(evidence)=self.npc.as_ref().and_then(|s|s.inspect(key)){actor["npc"]=evidence}
         Some(actor)
     }
-    pub(crate) fn raw_actor(&self,key:&str)->Option<Value>{
-        let pose=self.poses.get(key)?;
-        let mut actor=json!(pose);
-        if let Some(r)=self.navigation.as_ref().and_then(|s|s.report(key)){actor["navigation"]=r;}
-        if let Some(body)=self.physics.pose(key){
-            let Value::Object(body)=serde_json::to_value(body).ok()? else{return None};
-            actor.as_object_mut()?.extend(body);
-            let def=self.physics.body(key)?;
-            actor["mass"]=json!(def.mass);
-            actor["inertia"]=json!(self.physics.principal_inertia(key)?);
-            actor["inertiaOrientation"]=json!(self.physics.principal_orientation(key)?);
-            actor["centerOfMass"]=json!(def.center_of_mass);
-            actor["worldCenterOfMass"]=json!(self.physics.center_of_mass(key)?);
-            actor["autoInertia"]=json!(def.inertia.is_none());
-        }
-        Some(actor)
-    }
     pub(crate) fn frame(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>)->Result<Value>{
         self.frame_with_xr(stage,tick,seed,previous,self.xr.as_ref())
     }
     pub(crate) fn frame_with_xr(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<Value>{
-        self.frame_with_xr_counted(stage,tick,seed,previous,previous_xr).map(|(frame,_)|frame)
+        let (mut frame,rows,_)=self.frame_parts(stage,tick,seed,previous,previous_xr)?;
+        frame["actors"]=crate::rules::FrameActors::json(&rows)?;
+        Ok(frame)
     }
-    pub(crate) fn frame_with_xr_counted(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,usize)>{
+    /// The frame with its actors apart, and how many actors can receive one. The frame holds an
+    /// empty object in their place.
+    fn frame_parts<'a>(&'a self,stage:&'a Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,rows::Rows<'a>,usize)>{
         let mut shown=vec![];
         let sdk_managed=stage.plan.is_some();
-        let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
-        let view=projection.filter(|v|v.pose_only());
         let mut receiving=0;
         let mut poses=crate::shared::Along::new(&self.poses);
         let mut members=self.sdk.as_ref().map(|s|crate::shared::Along::new(&s.members));
@@ -1296,21 +1282,9 @@ impl Arcade{
             }
             receiving+=1;
             if sdk_managed{continue}
-            if projection.is_some_and(|v|!v.includes(key)){continue}
             shown.push((key,spec));
         }
-        let values=crate::parallel::par_try_map_indexed(&shown,32,|_,&(key,spec)|{
-            if let Some(view)=view{
-                let pose=self.poses.get(key).ok_or("missing scripted actor")?;
-                return Ok(view.pose(pose,spec))
-            }
-            let mut actor=self.raw_actor(key).ok_or("missing scripted actor")?;
-            stage.timelines.decorate(key,&mut actor,self.previous.get(key),&self.poses[key])?;
-            actor["data"]=spec.data.clone();
-            if let Some(handle)=self.level_handle(stage,key){actor["handle"]=json!(handle)}
-            Ok::<_,String>(actor)
-        })?;
-        let actors=shown.into_iter().map(|(key,_)|key.clone()).zip(values).collect::<serde_json::Map<_,_>>();
+        let rows=rows::Rows::new(self,stage,&shown)?;
         let mut held=serde_json::Map::new();let mut pressed=serde_json::Map::new();let mut released=serde_json::Map::new();
         for (key,v) in &self.controls{
             held.insert(key.clone(),json!(*v as f64/1000.));
@@ -1331,7 +1305,7 @@ impl Arcade{
         if let Some(xr)=&self.xr{frame["xr"]=xr.frame_json(previous_xr);}
         frame["hits"]=self.hits.clone();
         frame["state"]=self.state.clone();
-        frame["actors"]=Value::Object(actors);
+        frame["actors"]=json!({});
         let joints=self.physics.named_joints();
         if !joints.is_empty(){frame["joints"]=json!(joints)}
         let broken=self.physics.broken_joints();
@@ -1342,7 +1316,7 @@ impl Arcade{
         if let Some(level)=self.level_view(stage){frame["level"]=level}
         if let (Some(npc),Some(plan))=(&self.npc,&stage.npc){frame["npc"]=npc.frame_with(plan,self,stage)?;}
         frame["weather"]=json!(self.weather(stage));
-        Ok((frame,receiving))
+        Ok((frame,rows,receiving))
     }
     pub(crate) fn edit_actor(&mut self,id:&str,v:Value)->Result<()>{
         let mut c:Change=serde_json::from_value(v).map_err(|e|e.to_string())?;
@@ -1956,8 +1930,7 @@ impl State{
         temp.mark(crate::sdk::Cut::Inputs);
         game.sense_npc(stage,tick)?;
         temp.mark(crate::sdk::Cut::Perception);
-        let (mut view,receiving)=game.frame_with_xr_counted(stage,tick,self.seed,&held,prev_xr.as_ref())?;
-        game.telemetry.record_receiving(receiving);
+        let (mut view,rows,receiving)=game.frame_parts(stage,tick,self.seed,&held,prev_xr.as_ref())?;
         view["seat"]=json!(self.player);
         let messages=commands.iter().filter(|c|c.action==Action::Input&&c.seat==self.player)
           .filter_map(|c|c.input["uiEvents"].as_array()).flatten().collect::<Vec<_>>();
@@ -1970,9 +1943,15 @@ impl State{
         temp.measure(1);
         let locks=game.locks.clone().unwrap_or_default();
         let vm_scale=stage.budgets.simulation.vm_scale();
-        let mut data=if locks.has("scripts"){json!({})}else if stage.plan.is_some(){
+        let mut data=if locks.has("scripts"){drop(rows);json!({})}else if stage.plan.is_some(){
+            drop(rows);
             crate::sdk::dispatch(&mut game,view,nav,tick,self.seed,rules,temp,&mut step,false)?
-        }else{rules.frame_with_scale(&view,vm_scale)?};
+        }else{
+            let data=rules.frame_with_actors(view,&rows,vm_scale)?;
+            drop(rows);
+            data
+        };
+        game.telemetry.record_receiving(receiving);
         temp.measure(2);
         if locks.has("physics")&&!locks.has("scripts"){
             game.physics.consume_paused_contacts();

@@ -8,6 +8,8 @@ pub use program::{Program,Source};
 pub(crate) use names::with_stack;
 mod timing;
 pub use timing::ScriptTiming;
+pub(crate) mod values;
+pub use values::FrameActors;
 use crate::Result;
 use psychoscript::{HostCtx, CompiledModule, DisabledClock, DisabledRandom, LiveSession, ProgramOptions, Limits, Root, Runtime, Val};
 
@@ -130,6 +132,10 @@ impl Rules{
         result
     }
 }
+#[cfg(test)]
+impl Rules{
+    pub(crate) fn in_script(&mut self,f:impl FnOnce(&mut HostCtx<'_>)->Result<()>){self.enter(&limits(),|c,_|f(c)).unwrap()}
+}
 /// Common boundary for the real rule module and a native reference implementation in tests.
 pub trait OrderPolicy{
     fn retained(&self)->usize{0}
@@ -141,8 +147,14 @@ pub trait OrderPolicy{
     fn bounded(&mut self,view:&serde_json::Value,_budget:u32)->Result<serde_json::Value>{self.frame(view)}
     fn frame(&mut self,_frame:&serde_json::Value)->Result<serde_json::Value>{Err("no gameplay runner".into())}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,_scale:u32)->Result<serde_json::Value>{self.frame(frame)}
+    /// A frame whose empty `actors` are filled in here.
+    #[doc(hidden)]
+    fn frame_with_actors(&mut self,mut frame:serde_json::Value,actors:&dyn FrameActors,scale:u32)->Result<serde_json::Value>{
+        frame["actors"]=actors.json()?;
+        self.frame_with_scale(&frame,scale)
+    }
 }
-fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
+pub(crate) fn set<'a>(c:&mut HostCtx<'a>,o:Val<'a>,key:&str,v:Val<'a>)->Result<()>{
     c.set(o,key,v).map_err(|e|c.format_val(e))
 }
 pub(crate) fn component<'a>(c:&mut HostCtx<'a>,value:&serde_json::Value,depth:usize)->Result<Val<'a>>{
@@ -183,7 +195,10 @@ impl OrderPolicy for Rules{
     fn frame(&mut self,frame:&serde_json::Value)->Result<serde_json::Value>{self.update(frame,250_000)}
     fn frame_with_scale(&mut self,frame:&serde_json::Value,scale:u32)->Result<serde_json::Value>{
         let s=scale.clamp(1,64);
-        self.transfer_scaled(frame,250_000u32.saturating_mul(s),s,None,&mut None)
+        self.transfer_scaled(frame,None,250_000u32.saturating_mul(s),None,&mut None)
+    }
+    fn frame_with_actors(&mut self,frame:serde_json::Value,actors:&dyn FrameActors,scale:u32)->Result<serde_json::Value>{
+        self.transfer_scaled(&frame,Some(actors),250_000u32.saturating_mul(scale.clamp(1,64)),None,&mut None)
     }
     fn retained(&self)->usize{self.heap_bytes()}
     fn renew(&mut self)->Result<bool>{
@@ -435,9 +450,9 @@ impl Rules{
         self.transfer(frame,budget,None,&mut None)
     }
     fn transfer(&mut self,frame:&serde_json::Value,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
-        self.transfer_scaled(frame,budget,1,clock,sample)
+        self.transfer_scaled(frame,None,budget,clock,sample)
     }
-    fn transfer_scaled(&mut self,frame:&serde_json::Value,budget:u32,_scale:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
+    fn transfer_scaled(&mut self,frame:&serde_json::Value,actors:Option<&dyn FrameActors>,budget:u32,clock:Option<fn()->f64>,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.reserve(frame["rows"].as_array().map_or(0,Vec::len))?;
         let mut l=limits();
         l.max_steps=Some(budget as u64);
@@ -448,7 +463,17 @@ impl Rules{
         let answer=self.enter(&l,|c,entry|->Result<_>{
             let f=c.get_root(entry).ok_or("missing gameplay module")?;
             mark(1);
-            let arg=component(c,frame,0)?;
+            let arg=match(actors,frame){
+                (Some(actors),serde_json::Value::Object(fields))=>{
+                    let arg=c.object_with_capacity(fields.len());
+                    for (key,value) in fields{
+                        let v=if key=="actors"{actors.write(c,1)?}else{component(c,value,1)?};
+                        set(c,arg,key,v)?;
+                    }
+                    arg
+                }
+                _=>component(c,frame,0)?,
+            };
             mark(2);
             let reply=c.call(f,Val::undefined(),&[arg,Val::bool(true)]).map_err(|e|{
                 hook=failed_hook(c,arg,frame);

@@ -273,13 +273,3 @@ impl ActorView {
         view
     }
 }
-
-impl Plan {
-    /// Behavior dispatch also needs the frozen snapshot when any module is present.
-    pub(crate) fn root_only_view(&self) -> Option<&ActorView> {
-        self.config
-            .actor_view
-            .as_ref()
-            .filter(|_| self.config.behaviors.is_empty())
-    }
-}
