@@ -147,19 +147,22 @@ fn cross_axis(u: V, v: V) -> Option<V> {
     }
 }
 
+const FACE_REL_BIAS: f64 = 0.98;
+const FACE_ABS_BIAS: f64 = 1e-5;
+
 pub(in crate::physics) fn part_gap(a: &Hull, b: &Hull) -> f64 {
     if a.curve().is_some() || b.curve().is_some() {
         return support::local_gap(a, b);
     }
     let left = World::from_hull(a, |v| v, |n| n);
     let right = World::from_hull(b, |v| v, |n| n);
-    sat::<true>(&left, &right, false).gap
+    sat::<true>(&left, &right, None).gap
 }
 
 // Contact generation prefers stable face features across near-ties.
 // Validation needs the actual maximum gap, even on a submillimetre seam.
 // Its input is the untransformed f32 geometry promoted to f64.
-fn sat<const VALIDATING: bool>(a: &World, b: &World, manifold: bool) -> Axis {
+fn sat<const VALIDATING: bool>(a: &World, b: &World, early_exit: Option<f64>) -> Axis {
     let face_tie = if VALIDATING { 0. } else { EPS };
     let edge_tie = if VALIDATING { 0. } else { 1e-9 };
     let mut best = Axis {
@@ -181,15 +184,19 @@ fn sat<const VALIDATING: bool>(a: &World, b: &World, manifold: bool) -> Axis {
                     n: if flip { out } else { -out },
                     feature: Feature::Face(flip, i),
                 };
-                if manifold && gap > 0.01 {
+                if let Some(limit) = early_exit
+                    && gap > limit
+                {
                     return best;
                 }
             }
         }
     }
-    if best.gap > 0.01 {
+    if best.gap > early_exit.unwrap_or(0.01) {
         return best;
     }
+    let best_face_gap = best.gap;
+    let face_threshold = FACE_REL_BIAS * best_face_gap + FACE_ABS_BIAS;
     for &u in a.edges {
         let axis_a = a.direction(u);
         for &v in b.edges {
@@ -203,17 +210,29 @@ fn sat<const VALIDATING: bool>(a: &World, b: &World, manifold: bool) -> Axis {
                     continue;
                 }
                 let gap = (a.points[u.a] - b.points[v.a]).dot(n);
-                if gap <= best.gap + edge_tie {
+                let pre_threshold = if !VALIDATING && best_face_gap <= 0.0 && gap <= 0.0 {
+                    (best.gap + edge_tie).max(face_threshold)
+                } else {
+                    best.gap + edge_tie
+                };
+                if gap <= pre_threshold {
                     continue;
                 }
                 let actual = (a.support(-n) - b.support(n)).dot(n);
-                if actual > best.gap + edge_tie && (VALIDATING || gap - actual < 1e-8) {
+                let threshold = if !VALIDATING && best_face_gap <= 0.0 && actual <= 0.0 {
+                    (best.gap + edge_tie).max(face_threshold)
+                } else {
+                    best.gap + edge_tie
+                };
+                if actual > threshold && (VALIDATING || gap - actual < 1e-8) {
                     best = Axis {
                         gap: actual,
                         n,
                         feature: Feature::Edges(u, v),
                     };
-                    if manifold && actual > 0.01 {
+                    if let Some(limit) = early_exit
+                        && actual > limit
+                    {
                         return best;
                     }
                 }
@@ -283,12 +302,14 @@ fn clip(r: &World, s: &World, face: usize, mut emit: impl FnMut(V, f64)) -> bool
 pub(super) fn poly(
     a: Primitive,
     b: Primitive,
+    margin: f64,
     mut emit: Option<&mut dyn FnMut(Contact)>,
 ) -> Contact {
     let (a, b) = (World::new(a), World::new(b));
-    let Axis { n, gap, feature } = sat::<false>(&a, &b, emit.is_some());
+    let early_exit = emit.is_some().then(|| margin.max(CAST_EPS));
+    let Axis { n, gap, feature } = sat::<false>(&a, &b, early_exit);
     // A separated axis can be advanced conservatively without a manifold.
-    if gap > CAST_EPS && emit.is_none() {
+    if gap > CAST_EPS && (emit.is_none() || gap > margin) {
         return Contact { n, gap, p: V::ZERO };
     }
     let p = match feature {

@@ -836,8 +836,9 @@ mod tests {
     #[test]
     fn physics_config_box3d_tuning_defaults_omission_and_validation() {
         let def = PhysicsConfig::default();
-        assert_eq!(def.substeps, 2);
-        assert_eq!(def.contact_hertz, 30.0);
+        assert_eq!(def.substeps, 4);
+        assert_eq!(def.iterations, 4);
+        assert_eq!(def.contact_hertz, DEFAULT_CONTACT_HERTZ);
         assert_eq!(def.contact_damping_ratio, 10.0);
         assert_eq!(def.contact_speed, 3.0);
         assert_eq!(def.speculative_distance, 0.02);

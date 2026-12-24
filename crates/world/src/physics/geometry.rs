@@ -681,14 +681,16 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
         (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
         (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
         (Primitive::Curved(_), _) | (_, Primitive::Curved(_)) => support::separate(a, b),
-        _ => solid::poly(a,b,None),
+        _ => solid::poly(a, b, 0.0, None),
     }
 }
 
 fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: bool, feature: Feature) {
     if matches!((a,b), (Primitive::Hull(_), Primitive::Hull(_) | Primitive::Poly(_)) | (Primitive::Poly(_), Primitive::Hull(_))) {
-        solid::poly(a,b,Some(&mut |c:Contact| {
-            if c.gap<=margin {out.add_feature(if flip{c.flipped()}else{c}, feature)}
+        solid::poly(a, b, margin, Some(&mut |c: Contact| {
+            if c.gap <= margin {
+                out.add_feature(if flip { c.flipped() } else { c }, feature)
+            }
         }));
         return;
     }
@@ -1245,5 +1247,186 @@ impl Physics {
             }
         }
         (bodies, count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+
+    fn convex_box(h: [f32; 3]) -> (Shape, Box<convex::Hull>) {
+        let [x, y, z] = h;
+        let shape = Shape::Convex {
+            vertices: vec![
+                [-x, -y, -z],
+                [x, -y, -z],
+                [x, y, -z],
+                [-x, y, -z],
+                [-x, -y, z],
+                [x, -y, z],
+                [x, y, z],
+                [-x, y, z],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [3, 7, 6],
+                [3, 6, 2],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+        };
+        let hull = convex::prepare(&shape).unwrap().unwrap();
+        (shape, hull)
+    }
+
+    fn hull_collider<'a>(shape: &'a Shape, hull: &'a convex::Hull, p: V, q: Q) -> Collider<'a> {
+        Collider {
+            shape,
+            tree: None,
+            hull: Some(hull),
+            p,
+            q,
+        }
+    }
+
+    #[test]
+    fn stacked_tilted_convex_hulls_produce_multipoint_face_manifold() {
+        let (shape, hull) = convex_box([0.5; 3]);
+        let tilt = 0.5_f64.to_radians();
+        let top = hull_collider(
+            &shape,
+            &hull,
+            dvec3(0.0, 1.0 - 0.002, 0.0),
+            Q::from_rotation_x(tilt),
+        );
+        let bottom = hull_collider(&shape, &hull, V::ZERO, Q::from_rotation_z(tilt));
+
+        // Direct solid::poly check with zero margin: still multi-point face manifold.
+        let mut poly_contacts = Vec::new();
+        solid::poly(
+            top.primitive(),
+            bottom.primitive(),
+            0.0,
+            Some(&mut |c| {
+                if c.gap <= 0.0 {
+                    poly_contacts.push(c);
+                }
+            }),
+        );
+        assert!(
+            poly_contacts.len() >= 3,
+            "expected multi-point face manifold from solid::poly, got {poly_contacts:?}"
+        );
+        for c in &poly_contacts {
+            assert!(c.n.y > 0.99, "expected face normal near +Y, got {c:?}");
+        }
+
+        // With 2 cm speculative margin, all 4 corners of the face patch are produced.
+        let patch = contacts(top, bottom, 0.02);
+        assert_eq!(
+            patch.contacts().len(),
+            4,
+            "expected 4-point speculative face manifold, got {:?}",
+            patch.contacts()
+        );
+        for c in patch.contacts() {
+            assert!(c.n.y > 0.99, "expected face normal near +Y, got {c:?}");
+            assert!(c.gap <= 0.02 + 1e-12, "gap exceeds margin: {c:?}");
+        }
+    }
+
+    #[test]
+    fn convex_hull_speculative_contacts_respect_margin_above_one_centimeter() {
+        let (shape, hull) = convex_box([0.5; 3]);
+
+        // 1. Parallel faces separated by 0.018 m with margin = 0.02 m.
+        let bottom = hull_collider(&shape, &hull, V::ZERO, Q::IDENTITY);
+        let top = hull_collider(&shape, &hull, dvec3(0.0, 1.018, 0.0), Q::IDENTITY);
+        let patch = contacts(top, bottom, 0.02);
+        assert_eq!(
+            patch.contacts().len(),
+            4,
+            "expected 4 speculative face contacts at 0.018 m gap, got {:?}",
+            patch.contacts()
+        );
+        for c in patch.contacts() {
+            assert!((c.gap - 0.018).abs() < 1e-9, "unexpected gap {c:?}");
+            assert!(c.n.y > 0.999999, "unexpected normal {c:?}");
+        }
+        assert!(
+            contacts(top, bottom, 0.015).contacts().is_empty(),
+            "0.018 m separation should not emit contacts for 0.015 m margin"
+        );
+
+        // 2. Regression check for hardcoded 0.01 early-exit in solid::sat:
+        //    X-face gap is 0.012 (> 0.01) while Y-face gap is 0.018 (<= 0.02).
+        //    SAT must not early-exit on X-face; it must pick the widest axis (+Y, 0.018).
+        let diag_within = hull_collider(&shape, &hull, dvec3(1.012, 1.018, 0.0), Q::IDENTITY);
+        let diag_patch = contacts(diag_within, bottom, 0.02);
+        assert!(
+            !diag_patch.contacts().is_empty(),
+            "expected speculative contact at 0.018 m separation"
+        );
+        for c in diag_patch.contacts() {
+            assert!((c.gap - 0.018).abs() < 1e-9, "should pick 0.018 Y-axis, got {c:?}");
+            assert!(c.n.y > 0.999999, "should pick +Y normal, got {c:?}");
+        }
+
+        //    X-face gap is 0.012 (> 0.01) while Y-face gap is 0.030 (> 0.02).
+        //    SAT must find the 0.030 axis and emit zero contacts.
+        let diag_outside = hull_collider(&shape, &hull, dvec3(1.012, 1.030, 0.0), Q::IDENTITY);
+        assert!(
+            contacts(diag_outside, bottom, 0.02).contacts().is_empty(),
+            "hulls separated by 0.030 m on Y must not emit contacts for 0.02 m margin"
+        );
+
+        // 3. Skew edges separated by 0.018 m with margin = 0.02 m.
+        let qa = Q::from_rotation_x(FRAC_PI_4);
+        let qb = Q::from_rotation_z(FRAC_PI_2) * Q::from_rotation_x(FRAC_PI_4);
+        let skew_a = hull_collider(&shape, &hull, dvec3(0.0, 0.0, -SQRT_2 * 0.5), qa);
+        let skew_b = hull_collider(&shape, &hull, dvec3(0.0, 0.0, SQRT_2 * 0.5 + 0.018), qb);
+        let skew_patch = contacts(skew_a, skew_b, 0.02);
+        assert_eq!(skew_patch.contacts().len(), 1);
+        let c = skew_patch.contacts()[0];
+        assert!((c.gap - 0.018).abs() < 1e-9, "unexpected skew gap {c:?}");
+        assert!(c.n.z < -0.999999, "unexpected skew normal {c:?}");
+
+        // 4. Larger swept speculative margin (0.15 m) at 0.10 m separation.
+        let far_top = hull_collider(&shape, &hull, dvec3(0.0, 1.10, 0.0), Q::IDENTITY);
+        let far_patch = contacts(far_top, bottom, 0.15);
+        assert_eq!(far_patch.contacts().len(), 4);
+        for c in far_patch.contacts() {
+            assert!((c.gap - 0.10).abs() < 1e-9, "unexpected swept gap {c:?}");
+        }
+    }
+
+    #[test]
+    fn convex_hull_genuine_skew_edge_contact_selects_edge_axis() {
+        let qa = Q::from_rotation_x(FRAC_PI_4);
+        let qb = Q::from_rotation_z(FRAC_PI_2) * Q::from_rotation_x(FRAC_PI_4);
+        for (half, penetration) in [(0.5_f32, 0.005), (0.02_f32, 0.0005)] {
+            let (shape, hull) = convex_box([half; 3]);
+            let h = f64::from(half);
+            let a = hull_collider(&shape, &hull, dvec3(0.0, 0.0, -SQRT_2 * h), qa);
+            let b = hull_collider(
+                &shape,
+                &hull,
+                dvec3(0.0, 0.0, SQRT_2 * h - penetration),
+                qb,
+            );
+            let patch = contacts(a, b, 0.0);
+            assert_eq!(patch.contacts().len(), 1, "half={half} patch={:?}", patch.contacts());
+            let c = patch.contacts()[0];
+            assert!((c.gap + penetration).abs() < 1e-9, "half={half} c={c:?}");
+            assert!(c.n.z < -0.999999, "half={half} c={c:?}");
+        }
     }
 }

@@ -875,7 +875,6 @@ fn box3d_quality_report() {
 }
 
 #[test]
-#[ignore = "Phase 1 target: Soft-Step + substepped contact solver"]
 fn quality_phase1_tall_tower_stands_and_sleeps() {
     let m = measure_tall_tower(12, 360);
     assert!(
@@ -900,7 +899,6 @@ fn quality_phase1_tall_tower_stands_and_sleeps() {
 }
 
 #[test]
-#[ignore = "Phase 1 target: Soft-Step + substepped contact solver"]
 fn quality_phase1_hundred_to_one_mass_ratio_holds() {
     let m = measure_high_mass_ratio(240);
     assert!(
@@ -923,7 +921,6 @@ fn quality_phase1_hundred_to_one_mass_ratio_holds() {
 }
 
 #[test]
-#[ignore = "Phase 1 target: Soft-Step + substepped joint solver"]
 fn quality_phase1_heavy_chain_stays_closed() {
     let m = measure_heavy_chain(32, 240);
     assert!(
@@ -936,7 +933,6 @@ fn quality_phase1_heavy_chain_stays_closed() {
 }
 
 #[test]
-#[ignore = "Phase 1 target: Soft-Step + island sleeping"]
 fn quality_phase1_sphere_pit_settles() {
     let m = measure_sphere_pit(256, 360);
     assert!(

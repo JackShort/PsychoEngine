@@ -196,12 +196,15 @@ enum Feature {
     Edge(usize, usize),
 }
 
+const FACE_REL_BIAS: f64 = 0.98;
+const FACE_ABS_BIAS: f64 = 1e-5;
+
 /// The axis of least overlap or widest gap, pointing from b to a.
 fn separating_axis(a: Poly, b: Poly) -> (V, f64, Feature) {
     let mut n = V::X;
     let mut gap = f64::NEG_INFINITY;
     let mut feature = Feature::FaceA;
-    let mut test = |axis: V, kind: Feature| {
+    let mut test_face = |axis: V, kind: Feature| {
         if axis.length_squared() < EPS * EPS {
             return;
         }
@@ -217,11 +220,35 @@ fn separating_axis(a: Poly, b: Poly) -> (V, f64, Feature) {
             feature = kind;
         }
     };
-    a.normals(|n| test(n, Feature::FaceA));
-    b.normals(|n| test(n, Feature::FaceB));
+    a.normals(|axis| test_face(axis, Feature::FaceA));
+    b.normals(|axis| test_face(axis, Feature::FaceB));
+    let best_face_gap = gap;
+    let face_threshold = FACE_REL_BIAS * best_face_gap + FACE_ABS_BIAS;
     for (i, ea) in a.edges().into_iter().enumerate() {
         for (j, eb) in b.edges().into_iter().enumerate() {
-            test(ea.cross(eb), Feature::Edge(i, j));
+            let axis = ea.cross(eb);
+            if axis.length_squared() < EPS * EPS {
+                continue;
+            }
+            let axis = axis.normalize();
+            let (amin, amax) = a.interval(axis);
+            let (bmin, bmax) = b.interval(axis);
+            let pos = amin - bmax;
+            let neg = bmin - amax;
+            let distance = pos.max(neg);
+            // When penetrating, bias toward face axes (Dirk Gregorius / Box3D SAT
+            // bias) so slight relative tilts do not collapse a 4-point face patch
+            // into a 1-point edge contact. Keep positive separations exact.
+            let threshold = if best_face_gap <= 0.0 && distance <= 0.0 {
+                (gap + EPS).max(face_threshold)
+            } else {
+                gap + EPS
+            };
+            if distance > threshold {
+                n = if pos >= neg { axis } else { -axis };
+                gap = distance;
+                feature = Feature::Edge(i, j);
+            }
         }
     }
     (n, gap, feature)
@@ -303,4 +330,104 @@ fn witnesses(a: Poly, b: Poly, n: V, gap: f64, feature: Feature, mut push: impl 
         push(deepest);
     }
     deepest
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+
+    #[test]
+    fn stacked_tilted_boxes_preserve_four_point_face_manifold() {
+        let half = V::splat(0.5);
+        for (depth, tilt_deg, margin) in [
+            (0.002_f64, 0.001_f64, 0.0_f64),
+            (0.002, 0.01, 0.0),
+            (0.002, 1.0, 0.02),
+            (0.025, 0.01, 0.0),
+            (0.025, 1.0, 0.0),
+            (0.025, 1.0, 0.02),
+        ] {
+            let tilt = tilt_deg.to_radians();
+            // Orthogonal small tilts on the two boxes create an edge-edge cross
+            // axis slightly shallower than the face normal; SAT face bias must
+            // keep the stable 4-point face contact patch.
+            let a = Poly::Box(Obb::new(
+                dvec3(0.0, 1.0 - depth, 0.0),
+                Q::from_rotation_x(tilt),
+                half,
+            ));
+            let b = Poly::Box(Obb::new(V::ZERO, Q::from_rotation_z(tilt), half));
+
+            let (n, gap, feature) = separating_axis(a, b);
+            assert!(
+                matches!(feature, Feature::FaceA | Feature::FaceB),
+                "depth={depth} tilt={tilt_deg}deg collapsed to edge feature (gap={gap})"
+            );
+            assert!(n.y > 0.98, "depth={depth} tilt={tilt_deg}deg normal={n:?}");
+
+            let mut raw_count = 0;
+            let mut patch = Patch::default();
+            manifold(a, b, margin, |c| {
+                raw_count += 1;
+                patch.add(c);
+            });
+            assert!(
+                raw_count >= 4,
+                "depth={depth} tilt={tilt_deg}deg margin={margin} raw_count={raw_count}"
+            );
+            assert_eq!(
+                patch.contacts().len(),
+                4,
+                "depth={depth} tilt={tilt_deg}deg margin={margin} contacts={:?}",
+                patch.contacts()
+            );
+            for c in patch.contacts() {
+                assert!(c.n.y > 0.98, "unexpected normal {c:?}");
+                assert!(c.gap <= margin + 1e-12, "gap exceeds margin: {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn genuine_skew_edge_contact_still_selects_edge_axis() {
+        let qa = Q::from_rotation_x(FRAC_PI_4);
+        let qb = Q::from_rotation_z(FRAC_PI_2) * Q::from_rotation_x(FRAC_PI_4);
+
+        // Penetrating skew edges at both 1 m scale (5 mm overlap) and 4 cm scale (0.5 mm overlap).
+        for (half_extent, penetration) in [(0.5, 0.005), (0.02, 0.0005)] {
+            let half = V::splat(half_extent);
+            let a = Poly::Box(Obb::new(dvec3(0.0, 0.0, -SQRT_2 * half_extent), qa, half));
+            let b = Poly::Box(Obb::new(
+                dvec3(0.0, 0.0, SQRT_2 * half_extent - penetration),
+                qb,
+                half,
+            ));
+
+            let (n, gap, feature) = separating_axis(a, b);
+            assert!(
+                matches!(feature, Feature::Edge(..)),
+                "scale={half_extent} penetration={penetration} should select edge axis"
+            );
+            assert!(
+                (gap + penetration).abs() < 1e-9,
+                "scale={half_extent} expected gap=-{penetration}, got {gap}"
+            );
+            assert!(n.z < -0.999999, "expected -Z normal, got {n:?}");
+
+            let mut contacts = Vec::new();
+            manifold(a, b, 0.0, |c| contacts.push(c));
+            assert_eq!(contacts.len(), 1);
+        }
+
+        // Positive separation on a skew-edge axis remains exact.
+        let half = V::splat(0.5);
+        let sep = 0.005;
+        let a = Poly::Box(Obb::new(dvec3(0.0, 0.0, -SQRT_2 * 0.5), qa, half));
+        let b = Poly::Box(Obb::new(dvec3(0.0, 0.0, SQRT_2 * 0.5 + sep), qb, half));
+        let (n, gap, feature) = separating_axis(a, b);
+        assert!(matches!(feature, Feature::Edge(..)));
+        assert!((gap - sep).abs() < 1e-9, "expected exact gap={sep}, got {gap}");
+        assert!(n.z < -0.999999, "expected -Z normal, got {n:?}");
+    }
 }

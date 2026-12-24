@@ -28,6 +28,9 @@ mod motion;
 mod planar;
 pub use planar::Plane;
 mod query;
+mod solver_types;
+mod contact_solver;
+mod joint_solver;
 mod solver;
 mod stream;
 pub use solver::{set_threads, threads};
@@ -58,7 +61,7 @@ const MAX_SPIN: f32 = 1000.;
 const MAX_POSITION: f32 = 100000.;
 const MAX_FORCE: f32 = 1.0e8;
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
-pub(crate) const DEFAULT_CONTACT_HERTZ: f32 = 30.0;
+pub(crate) const DEFAULT_CONTACT_HERTZ: f32 = 50.0;
 pub(crate) const DEFAULT_CONTACT_DAMPING_RATIO: f32 = 10.0;
 pub(crate) const DEFAULT_CONTACT_SPEED: f32 = 3.0;
 pub(crate) const DEFAULT_SPECULATIVE_DISTANCE: f32 = 0.02;
@@ -670,8 +673,8 @@ impl Default for PhysicsConfig {
         Self {
             plane: None,
             gravity: [0., -9.81, 0.],
-            substeps: 2,
-            iterations: 8,
+            substeps: 4,
+            iterations: 4,
             terrain_layer: 1,
             terrain_friction: 0.7,
             terrain_restitution: 0.,
