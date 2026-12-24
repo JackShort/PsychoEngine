@@ -431,7 +431,7 @@ impl Run{
         let Some(stage)=self.nav.stage.as_deref() else{return};
         let host=crate::params::ParamSource::Host;
         let (tick,parted)=(self.state.tick,&mut self.parted);
-        for command in self.inputs.range_mut(tick+1..).flat_map(|(_,v)|v){
+        for command in self.inputs.after(tick){
             if let Some(map)=command.input.get_mut("params").and_then(Value::as_object_mut){
                 map.retain(|k,v|{
                     let fits=stage.param_specs.get(k).is_some_and(|s|s.allows(host)&&s.parse_value(k,v).is_ok());
@@ -671,6 +671,7 @@ mod live_swap_tests {
 
         // The recording leads to the same state.
         let recording = run.recording();
+        assert_eq!(run.recording_text(), serde_json::to_string(&recording).unwrap());
         let mut again = run.fork_empty().unwrap();
         again.restore(&recording).unwrap();
         assert_eq!(again.state.digest(), run.state.digest());

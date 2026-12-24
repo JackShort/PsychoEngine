@@ -2,7 +2,9 @@ use crate::*;
 mod reload;
 mod numbers;
 mod kept;
+mod tape;
 pub use kept::Kept;
+pub use tape::Tape;
 pub use numbers::portable_numbers;
 mod hud;
 #[path="run/levels.rs"]mod level_runtime;
@@ -36,7 +38,7 @@ pub struct Run{
  parted:BTreeMap<String,reload::Parted>,
  native_plugins:std::sync::Arc<crate::plugin::PluginRegistry>,
  pub state:State,pub nav:Navigation,pub simulation:String,
- template:std::sync::Arc<Project>,pub initial:State,pub inputs:BTreeMap<u32,Vec<Command>>,
+ template:std::sync::Arc<Project>,pub initial:State,pub inputs:Tape,
  pub events:Vec<Event>,pub receipts:Vec<Receipt>,pub rules:Rules,
  code:Vec<u8>,keys:BTreeMap<String,u32>,cache:VecDeque<Snapshot>,temp:Scratch,
  pub horizon:u32,pub paused_error:Option<String>,
@@ -85,7 +87,7 @@ impl Run{
      let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
      let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
      let rules=Rules::new(code)?;
-     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:BTreeMap::new(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
+     let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None};
      this.opening();Ok(this)
  }
  fn opening(&mut self){
@@ -104,14 +106,11 @@ impl Run{
  }
  pub fn control(&mut self,input:Value)->Result<u32>{
     let held=crate::arcade::controls(&input)?;
-    let current=self.state.play.as_ref().ok_or("control requires a scripted scene")?;
+    if self.state.play.is_none(){return Err("control requires a scripted scene".into())}
     let tick=self.state.tick;
     if self.state.result.is_some(){return Err("match_finished".into())}
-    if tick<self.horizon{
-        self.inputs.retain(|&t,_|t<=tick);
-        self.keys.retain(|_,t|*t<=tick);
-        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
-    }
+    if tick<self.horizon{self.forget_future();}
+    let current=self.state.play.as_ref().ok_or("control requires a scripted scene")?;
     if current.controls==held&&!crate::arcade::xr::input_changes(&current.xr,input.get("xr"))&&input.get("uiEvents").is_none()&&input.get("params").is_none()&&input.get("triggers").is_none(){return Ok(tick)}
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
@@ -125,11 +124,7 @@ impl Run{
     let parsed=spec.parse_value(name,&value)?;
     if self.state.result.is_some(){return Err("match_finished".into())}
     let tick=self.state.tick;
-    if tick<self.horizon{
-        self.inputs.retain(|&t,_|t<=tick);
-        self.keys.retain(|_,t|*t<=tick);
-        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
-    }
+    if tick<self.horizon{self.forget_future();}
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
     self.issue(Command{
@@ -144,11 +139,7 @@ impl Run{
     if detail.to_string().len()>1024{return Err(format!("trigger {name:?} detail exceeds 1024 bytes"))}
     if self.state.result.is_some(){return Err("match_finished".into())}
     let tick=self.state.tick;
-    if tick<self.horizon{
-        self.inputs.retain(|&t,_|t<=tick);
-        self.keys.retain(|_,t|*t<=tick);
-        self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
-    }
+    if tick<self.horizon{self.forget_future();}
     let next=tick+1;
     let seq=self.inputs.get(&next).map_or(0,Vec::len);
     self.issue(Command{
@@ -226,13 +217,15 @@ impl Run{
     if let Some(existing)=self.inputs.get(&tick){
         if existing.len()+1>128{return Err("too_many_orders".into())}
     }
-    if self.state.tick<self.horizon{
-      self.inputs.retain(|&t,_|t<=self.state.tick);
-      self.keys.retain(|_,t|*t<=self.state.tick);
-      self.horizon=self.state.tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=self.state.tick);
-    }
+    if self.state.tick<self.horizon{self.forget_future();}
     self.keys.insert(input.id.clone(),tick);
-    self.inputs.entry(tick).or_default().push(input);Ok(tick)
+    self.inputs.push(input);Ok(tick)
+ }
+ /// Playing on from an earlier tick drops what was recorded after it.
+ fn forget_future(&mut self){
+    let tick=self.state.tick;
+    self.inputs.cut(tick);self.keys.retain(|_,t|*t<=tick);
+    self.horizon=tick;self.transitions.truncate(self.applied);self.edits.retain(|e|e.tick<=tick);
  }
  /// Optional observer for pass timing. No reading enters the authoritative state, script or replay.
  pub fn observe(&mut self,clock:Option<fn()->f64>){self.temp.clock=clock}
@@ -267,7 +260,7 @@ impl Run{
         }
     };
     self.events.extend(step.events);self.receipts.extend(step.receipts);
-    self.horizon=self.horizon.max(next);
+    self.horizon=self.horizon.max(next);self.write_inputs();
     self.cross_epoch()?;self.cross_edits()?;
     self.prefetch_level();
     if next%SNAP_INTERVAL==0{
@@ -301,10 +294,8 @@ impl Run{
     }
     self.advance(tick-self.state.tick)
  }
- pub fn recording(&self)->Recording{self.recorded(self.state.digest())}
- fn recorded(&self,digest:String)->Recording{
-   let mut r=Recording{epochs:self.epochs(),version:ENGINE_API,simulation:self.simulation.clone(),seed:self.initial.seed,seat:self.initial.player,
-     inputs:self.inputs.values().flatten().cloned().collect(),ticks:self.state.tick,digest,integrity:String::new()};
+ pub fn recording(&self)->Recording{
+   let mut r=Recording{inputs:self.inputs.values().flatten().cloned().collect(),..self.frame(self.state.digest())};
    r.integrity=fingerprint(&r);r
  }
  pub fn restore(&mut self,r:&Recording)->Result<()>{self.restore_observed(r,&mut |_|Ok(()))}
@@ -401,7 +392,7 @@ impl Run{
         &&!store.fits(stage){return Err("the scripts of the state are not those of the scene".into())}
     // So going back to a tick soon after this one does not need the state again.
     self.cache.push_back(Snapshot{state:self.state.clone(),event_count:0,receipt_count:0});
-    Ok(())
+    self.write_inputs();Ok(())
  }
  /// The tick that `seek` would replay from to reach `tick`.
  pub fn nearest(&self,tick:u32)->u32{
@@ -410,7 +401,7 @@ impl Run{
  }
  fn fork_empty(&self)->Result<Self>{
     Ok(Run{loading:None,edits:self.edits.clone(),transitions:self.transitions.clone(),applied:0,parted:BTreeMap::new(),native_plugins:self.native_plugins.clone(),template:self.template.clone(),state:self.initial.clone(),nav:self.nav.clone(),simulation:self.simulation.clone(),initial:self.initial.clone(),code:self.code.clone(),
-        rules:Rules::new(&self.code)?,inputs:BTreeMap::new(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
+        rules:Rules::new(&self.code)?,inputs:Tape::default(),events:vec![],receipts:vec![],keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None})
  }
  pub fn branch(&self,tick:u32)->Result<Self>{
     if tick>self.horizon{return Err("seek_past_recording".into())}

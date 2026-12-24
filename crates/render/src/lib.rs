@@ -205,7 +205,7 @@ impl Game{
 pub struct KeptSave(world::Kept);
 #[wasm_bindgen]
 impl KeptSave{
-    pub fn record(&self)->String{serde_json::to_string(&self.0.recording).unwrap()}
+    pub fn record(&self)->String{self.0.recording.clone()}
     /// The packed state for `openSave`. It needs the game no longer, so the desktop player
     /// makes it on another thread.
     pub fn state(&self,build:&str)->Vec<u8>{self.0.pack(build)}
@@ -433,7 +433,7 @@ impl Game{
     }
     /// The recording and the state at its end, for a save that opens at once.
     pub fn keep(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep().map_err(err)?))}
-    pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
+    pub fn save(&self)->String{self.run.recording_text()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}
     /// Configured simulation/geometry/particle budgets alongside live and peak usage for F1 telemetry.
     #[wasm_bindgen(js_name=budgetTelemetry)]

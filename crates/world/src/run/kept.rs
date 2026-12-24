@@ -18,7 +18,10 @@ const MOST: usize = 512 << 20;
 
 /// A recording and the state at its end, taken at one tick.
 pub struct Kept {
-    pub recording: Recording,
+    /// As JSON, like `Run::recording_text`.
+    pub recording: String,
+    /// Its checksum.
+    integrity: String,
     state: Vec<u8>,
     events: Vec<u8>,
     room: usize,
@@ -33,7 +36,7 @@ impl Kept {
         let size = u32::try_from(self.state.len()).unwrap_or(u32::MAX).to_le_bytes();
         let body = compress_to_vec_zlib(&[&size[..], &self.state, &self.events].concat(), 1);
         let mut out = MAGIC.to_vec();
-        out.extend(seal(build, &self.recording, &body).as_bytes());
+        out.extend(seal(build, &self.integrity, &body).as_bytes());
         out.extend(body);
         out
     }
@@ -41,9 +44,9 @@ impl Kept {
         self.state.len() + self.events.len()
     }
 }
-fn seal(build: &str, r: &Recording, body: &[u8]) -> blake3::Hash {
+fn seal(build: &str, integrity: &str, body: &[u8]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
-    for part in [build, &r.integrity] {
+    for part in [build, integrity] {
         hash.update(&(part.len() as u64).to_le_bytes());
         hash.update(part.as_bytes());
     }
@@ -53,7 +56,7 @@ fn seal(build: &str, r: &Recording, body: &[u8]) -> blake3::Hash {
 /// they say is up to the digest of the recording here and to the checks of `Run::resume`.
 fn unpack(kept: &[u8], build: &str, r: &Recording, room: usize) -> Option<(Vec<u8>, Vec<Event>)> {
     let (head, body) = kept.split_at_checked(HEAD)?;
-    if &head[..MAGIC.len()] != MAGIC || seal(build, r, body).as_bytes() != &head[MAGIC.len()..] {
+    if &head[..MAGIC.len()] != MAGIC || seal(build, &r.integrity, body).as_bytes() != &head[MAGIC.len()..] {
         return None;
     }
     let body = decompress_to_vec_zlib_with_limit(body, room).ok()?;
@@ -80,7 +83,8 @@ impl Run {
     pub fn keep(&self) -> Result<Kept> {
         let state = self.saved()?;
         let cut = state.iter().position(|b| *b == b'\n').unwrap_or(state.len());
-        Ok(Kept { recording: self.recorded(crate::digest(&state[..cut])), state, events: serde_json::to_vec(&self.events).map_err(|e| e.to_string())?, room: self.room() })
+        let (recording, integrity) = self.text(crate::digest(&state[..cut]));
+        Ok(Kept { recording, integrity, state, events: serde_json::to_vec(&self.events).map_err(|e| e.to_string())?, room: self.room() })
     }
     /// Open a save. With the state that this build kept for it, that takes no replay. Without
     /// one that fits, `restore_across` decides. Returns whether the state was used.
@@ -146,7 +150,8 @@ mod tests {
         let mut run = game(1);
         play(&mut run, 247);
         let kept = run.keep().unwrap();
-        assert_eq!(kept.recording, run.recording());
+        let r = run.recording();
+        assert_eq!(kept.recording, serde_json::to_string(&r).unwrap());
         let bytes = kept.pack("build");
         let events = json!(run.events);
         let mut after = vec![];
@@ -157,7 +162,7 @@ mod tests {
         for threads in [1, 3, 16] {
             crate::parallel::with_threads(threads, || {
                 let mut other = game(threads);
-                assert_eq!(other.open(&kept.recording, &bytes, "build"), Ok(true));
+                assert_eq!(other.open(&r, &bytes, "build"), Ok(true));
                 assert_eq!(json!(other.events), events);
                 for (i, want) in after.iter().enumerate() {
                     play(&mut other, 1);
@@ -177,7 +182,7 @@ mod tests {
         let mut run = game(1);
         play(&mut run, 60);
         let kept = run.keep().unwrap();
-        let bytes = kept.pack("build");
+        let (r, bytes) = (run.recording(), kept.pack("build"));
         let digest = run.state.digest();
         play(&mut run, 1);
         let later = run.keep().unwrap().pack("build");
@@ -195,19 +200,19 @@ mod tests {
             ("another format", &bytes[1..], "build"),
         ] {
             let mut other = game(1);
-            assert_eq!(other.open(&kept.recording, state, build), Ok(false), "{what}");
+            assert_eq!(other.open(&r, state, build), Ok(false), "{what}");
             assert_eq!(other.state.digest(), digest, "{what}");
         }
-        assert_eq!(game(1).open(&kept.recording, &bytes, "build"), Ok(true));
+        assert_eq!(game(1).open(&r, &bytes, "build"), Ok(true));
         // A recording that was changed is refused with or without its state.
-        let mut changed = kept.recording.clone();
+        let mut changed = r.clone();
         changed.seed += 1;
         assert!(game(1).open(&changed, &bytes, "build").is_err());
     }
     /// The file that somebody could write who knows the format, for any content.
     fn forged(r: &Recording, content: &[u8]) -> Vec<u8> {
         let body = compress_to_vec_zlib(content, 1);
-        [MAGIC, &seal("build", r, &body).as_bytes()[..], &body].concat()
+        [MAGIC, &seal("build", &r.integrity, &body).as_bytes()[..], &body].concat()
     }
     fn content(state: &[u8], events: &[u8]) -> Vec<u8> {
         [&(state.len() as u32).to_le_bytes(), state, events].concat()
@@ -218,7 +223,7 @@ mod tests {
         let mut run = small();
         play(&mut run, 60);
         let kept = run.keep().unwrap();
-        let (r, bytes, room) = (&kept.recording, kept.pack("build"), run.room());
+        let (r, bytes, room) = (&run.recording(), kept.pack("build"), run.room());
         let read = |bytes: &[u8]| unpack(bytes, "build", r, room);
         assert!(read(&bytes).is_some());
         for at in (0..bytes.len()).step_by(3) {
@@ -300,7 +305,7 @@ mod tests {
                     let [state, births] = next;
                     let (Ok(state), Ok(births)) = (serde_json::from_value::<State>(state), serde_json::from_value::<crate::particles::Ledger>(births)) else { continue };
                     let text = [serde_json::to_string(&state).unwrap(), serde_json::to_string(&births).unwrap()];
-                    let mut r = Recording { digest: crate::digest(text[0].as_bytes()), integrity: String::new(), ..kept.recording.clone() };
+                    let mut r = Recording { digest: crate::digest(text[0].as_bytes()), integrity: String::new(), ..run.recording() };
                     r.integrity = fingerprint(&r);
                     let file = forged(&r, &content(text.join("\n").as_bytes(), &kept.events));
                     tried += 1;
