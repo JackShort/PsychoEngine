@@ -3,7 +3,11 @@
 //!
 //! Anything may change the list of a scene, and nothing tells this table. It is
 //! therefore only a hint: what it names is compared with the ID, and what it
-//! does not know is searched for. An old table costs time and is never wrong.
+//! does not know is searched for. An old table costs time, and never misses an
+//! entity or takes one for another.
+//!
+//! Where an ID occurs twice, which validation refuses, an old table may give
+//! another entity with that ID than the first one in the list.
 use crate::Entity;
 use std::sync::{
     RwLock,
@@ -137,6 +141,55 @@ mod tests {
         for _ in 0..100 {
             let e = twice.by_id(&twice.scene.entities[20].id).unwrap();
             assert!(std::ptr::eq(e, &twice.scene.entities[20]));
+        }
+    }
+
+    /// Random edits that the table never hears of, against a search of the list,
+    /// from several threads at once.
+    #[test]
+    fn random_edits_never_change_what_is_found() {
+        for repeated in [false, true] {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut random = move |n: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 16) as usize % n
+            };
+            let (mut p, mut next, mut later) = (crate::fixtures::example(), 300, 0);
+            p.scene.entities = (0..300).map(|i| entity(format!("part-{i}"))).collect();
+            for _ in 0..400 {
+                let list = &mut p.scene.entities;
+                let (a, b) = (random(list.len()), random(list.len()));
+                let new = if repeated { list[b].id.clone() } else { format!("part-{next}") };
+                next += 1;
+                match random(7) {
+                    0 => list.push(entity(new)),
+                    1 => list.insert(a, entity(new)),
+                    2 => list[a].id = new,
+                    3 => list.swap(a, b),
+                    4 => list.sort_by(|a, b| b.id.cmp(&a.id)),
+                    5 if list.len() > 100 => drop(list.remove(a)),
+                    _ => list.truncate(list.len().max(101) - 1),
+                }
+                let p = &p;
+                later += std::thread::scope(|s| {
+                    let look = |from: usize| {
+                        let list = &p.scene.entities;
+                        let mut later = 0;
+                        for i in (from..next + 5).step_by(3) {
+                            let id = format!("part-{i}");
+                            let (found, first) = (p.by_id(&id), list.iter().find(|e| e.id == id));
+                            assert_eq!(found.map(|e| &e.id), first.map(|e| &e.id));
+                            later += usize::from(!found.zip(first).is_none_or(|(a, b)| std::ptr::eq(a, b)));
+                        }
+                        later
+                    };
+                    let threads = [0, 1, 2].map(|from| s.spawn(move || look(from)));
+                    threads.into_iter().map(|t| t.join().unwrap()).sum::<usize>()
+                });
+            }
+            assert!(repeated || later == 0, "{later} times another one than the first");
         }
     }
 
