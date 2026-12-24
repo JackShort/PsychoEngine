@@ -3,7 +3,7 @@
 use super::memory_tests::restless;
 use super::*;
 use crate::plugin::services::{WaterField, WaterSurfaceSample};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Step a world and a copy that leaves nothing out.
 fn step_twin(w: &mut Physics, t: &Terrain, level: f32, tick: u32, field: Option<&dyn WaterField>, what: &str) {
@@ -84,7 +84,7 @@ fn no_result_shows_which_groups_are_left_out() {
     let _turn = thread_turn();
     let mut woken = BTreeMap::<&str, usize>::new();
     let mut idle = 0;
-    for (threads, seed) in [(1, 1u32), (3, 2), (8, 3), (16, 4), (1, 5), (8, 6)] {
+    for (threads, seed) in [(1, 1u32), (3, 2), (8, 3), (16, 4), (1, 5), (8, 6), (1, 7), (3, 8)] {
         crate::physics::set_threads(threads);
         let (mut w, mut t, mut level) = (yard(), Terrain { water: crate::Water::Sea, ..Default::default() }, -2f32);
         let mut state = seed;
@@ -113,8 +113,9 @@ fn no_result_shows_which_groups_are_left_out() {
                 let there = w.pose("broom").unwrap().translation[0] > 0.;
                 w.apply("broom", BodyAction::Velocity([if there { -5. } else { 5. }, 0., 0.])).unwrap();
             }
-            let what = if tick < 60 || tick % 12 != 0 { "touch" } else {
-                match (roll(17), kind) {
+            let grouped = w.0.groups().is_some();
+            let what = if tick < 60 || tick % 8 != 0 { "touch" } else {
+                match (roll(25), kind) {
                     (0, BodyKind::Dynamic) => {
                         w.apply(id, BodyAction::Force([small(roll(5)) * 30., 40., 0.])).unwrap();
                         "force"
@@ -181,12 +182,53 @@ fn no_result_shows_which_groups_are_left_out() {
                         w.apply(id, BodyAction::Frame(to)).unwrap();
                         "frame"
                     }
+                    (16 | 17, _) => {
+                        // Next to a body, through it or under it, and perhaps more at once.
+                        for k in 0..=roll(3) {
+                            let part = Body { sensor: roll(5) == 0, enabled: roll(6) != 0, ..solid(cube(0.4, 0.2, 0.4)) };
+                            let at = [x + small(roll(5)), y - 0.4 + small(roll(3)), z + k as f32 * 0.5];
+                            w.insert(&format!("{}wall{tick}_{k}", roll(3)), &part, at, IDENTITY).unwrap();
+                        }
+                        "build"
+                    }
+                    (18, _) => {
+                        for k in 0..=roll(3) {
+                            let at = [x + small(roll(5)), y + 0.8 + k as f32 * 0.6, z];
+                            w.insert(&format!("{}crate{tick}_{k}", roll(3)), &body(cube(0.2, 0.2, 0.2)), at, IDENTITY).unwrap();
+                        }
+                        "drop"
+                    }
+                    (19, _) => {
+                        // Several at once, and new ones have come since the last tick.
+                        put(&mut w, &format!("{}late{tick}", roll(3)), body(sphere(0.2)), [x, y + 1., z]);
+                        let some = ids.iter().filter(|id| id.contains(['_', '1']) || *id == "table").filter(|_| roll(3) == 0);
+                        w.remove_many(&some.cloned().collect()).unwrap();
+                        "remove many"
+                    }
+                    (20, _) if kind != BodyKind::Kinematic && !w.config().joints.iter().any(|j| [&j.a, &j.b].contains(&id)) => {
+                        // Another body under the same ID, somewhere near.
+                        let next = Body { kind: [BodyKind::Static, BodyKind::Dynamic][roll(2)], ..body(cube(0.3, 0.1, 0.3)) };
+                        w.remove(id).unwrap();
+                        w.insert(id, &next, [x + small(roll(5)), y, z], pose.rotation).unwrap();
+                        "replace"
+                    }
+                    (21, _) => {
+                        w.inherit_motion(id, &pose, [x, y + 0.2, z + 0.1], pose.rotation, kind == BodyKind::Static).unwrap();
+                        "take over"
+                    }
+                    (22 | 23, _) => {
+                        let group = Some(roll(2) as u32 * 7);
+                        w.apply(id, BodyAction::CollisionFilter { layer: None, mask: None, group }).unwrap();
+                        "filter"
+                    }
                     _ => {
                         field = Some(&Swell);
                         "water field"
                     }
                 }
             };
+            let whole = ["ground", "water level", "gravity", "jump back", "water field"];
+            assert!(w.0.groups().is_some() || !grouped || whole.contains(&what), "{what} {id}, tick {tick}: forgot the groups");
             if tick % 97 == 0 {
                 past.push(w.clone());
             }
@@ -201,7 +243,7 @@ fn no_result_shows_which_groups_are_left_out() {
     crate::physics::set_threads(0);
     println!("{woken:?}, {idle} left out");
     assert!(idle > 20_000, "only {idle} bodies left out");
-    let causes = ["touch", "joint", "force", "impulse", "teleport", "enable or disable", "remove a support", "ground", "water level", "move a platform", "wheel"];
+    let causes = ["touch", "joint", "force", "impulse", "teleport", "enable or disable", "remove a support", "ground", "water level", "move a platform", "wheel", "drop", "remove many", "replace", "take over", "filter"];
     assert!(causes.iter().all(|cause| woken.get(cause).is_some_and(|&n| n >= 1)), "{woken:?}");
     assert!(woken["touch"] >= 10, "{woken:?}");
 }
@@ -245,6 +287,69 @@ fn a_tick_visits_only_what_moves_and_what_is_near() {
     assert_eq!((count_left_out(&loaded), &loaded), (0, &w));
     run(&mut loaded, 30, "touch");
     assert_eq!(count_left_out(&loaded), 20);
+}
+
+/// Streamed regions bring bodies and take them away. What rests elsewhere does
+/// not notice, however long that goes on.
+#[test]
+fn bodies_come_and_go_beside_what_rests() {
+    let _turn = thread_turn();
+    let mut w = row(20);
+    run(&mut w, 120, "touch");
+    let far = |k: u32| [k as f32 * 0.7, 0.26, -30.];
+    // Static ones take no part unless something moves near them. One that
+    // stands on a box brings in that box alone.
+    put(&mut w, "a_wall", solid(cube(0.3, 0.3, 0.3)), far(0));
+    put(&mut w, "z_wall", solid(cube(0.3, 0.3, 0.3)), [7., 0.8, 0.]);
+    put(&mut w, "box07b", body(cube(0.25, 0.25, 0.25)), far(4));
+    w.apply("box07b", BodyAction::Enabled(false)).unwrap();
+    let boxes = |w: &Physics| (0..20).filter(|k| left_out(w, &format!("box{k:02}"))).count();
+    assert!(boxes(&w) == 19 && left_out(&w, "a_wall") && !left_out(&w, "box07"));
+    run(&mut w, 5, "touch");
+    assert!(boxes(&w) == 19 && left_out(&w, "a_wall") && !left_out(&w, "box07"));
+    // Casts see it all at once, before the next tick too.
+    let hit = |w: &Physics, x: f32, z: f32| {
+        let down = PhysicsQuery::Ray { origin: [x, 3., z], direction: [0., -1., 0.], distance: 2.95, filter: QueryFilter::default() };
+        let cache = FrameQueries::default();
+        cache.expect(64);
+        let hits = w.query(&Terrain::default(), &down).unwrap();
+        assert_eq!(cache.cast(w, &Terrain::default(), &down).unwrap(), hits);
+        hits.first().map(|h| h.id.clone())
+    };
+    let names = BTreeSet::from(["a_wall".to_owned(), "box07".to_owned()]);
+    w.remove_many(&names).unwrap();
+    put(&mut w, "a_wall", solid(cube(0.3, 0.3, 0.3)), far(2));
+    put(&mut w, "c_wall", solid(cube(0.3, 0.3, 0.3)), far(6));
+    let seen = |w: &Physics| [(0., -30.), (1.4, -30.), (4.2, -30.), (7., 0.), (8., 0.)].map(|(x, z)| hit(w, x, z));
+    let expected = [None, Some("a_wall"), Some("c_wall"), Some("z_wall"), Some("box08")].map(|id| id.map(str::to_owned));
+    assert_eq!(seen(&w), expected);
+    run(&mut w, 1, "touch");
+    assert_eq!(seen(&w), expected);
+    // A body that rides takes part with what it rides on.
+    w.apply("box03", BodyAction::Frame(Some("box12".into()))).unwrap();
+    assert!(!left_out(&w, "box03") && !left_out(&w, "box12") && left_out(&w, "box04"));
+    run(&mut w, 400, "touch");
+    // The mistake is reported, although only a full tick looks for it.
+    let mut wrong = w.clone();
+    wrong.apply("box12", BodyAction::Frame(Some("box13".into()))).unwrap();
+    assert!(wrong.step(&Terrain::default(), 0.).unwrap_err().contains("cannot itself ride"));
+    w.apply("box03", BodyAction::Frame(None)).unwrap();
+    run(&mut w, 400, "touch");
+
+    for k in 0..600u32 {
+        let (new, old) = (k % 7, (k + 3) % 7);
+        if w.pose(&format!("n{old}")).is_some() {
+            w.remove(&format!("n{old}")).unwrap();
+        }
+        let name = format!("n{new}");
+        if w.pose(&name).is_none() {
+            put(&mut w, &name, if k % 2 == 0 { body(sphere(0.2)) } else { solid(cube(0.2, 0.2, 0.2)) }, far(new));
+        }
+        run(&mut w, 1, "come and go");
+        assert!(left_out(&w, "box15"), "{k}");
+        // Without a new search now and then, every tick would add to this.
+        assert!(w.0.groups().is_some_and(|g| g.size() < 200), "{k}");
+    }
 }
 
 /// A body so fast that it leaves the padding of its bounds, with every choice
@@ -348,7 +453,7 @@ fn casts_find_what_rests_and_what_moves() {
         assert!(w.0.groups().is_some(), "{what}");
         let cache = FrameQueries::default();
         cache.expect(64);
-        let mut found = std::collections::BTreeSet::new();
+        let mut found = BTreeSet::new();
         for k in 0..42 * 21 {
             let at = [(k % 42) as f32 * 0.5 - 10., 0., (k / 42) as f32 * 0.5 - 5.];
             let filter = QueryFilter { sensors: k % 2 == 0, terrain: false, ..Default::default() };

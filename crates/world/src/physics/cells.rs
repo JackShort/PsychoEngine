@@ -45,7 +45,7 @@ impl Physics {
     }
     pub(crate) fn bind_cell(&mut self, id: &str, owner: &str) -> Result<()> {
         self.validate_cell(id, owner)?;
-        self.0.cell_owners.insert(id.into(), owner.into());
+        self.0.aside().cell_owners.insert(id.into(), owner.into());
         Ok(())
     }
     pub(super) fn validate_cell(&self, id: &str, owner: &str) -> Result<()> {

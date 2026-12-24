@@ -6,7 +6,9 @@
 //! This decides nothing about when a body falls asleep or wakes: the solver
 //! found that nothing happens.
 use super::solver::{Groups, Watch};
-use super::{CachedManifold, ContactEvent, Entry, Joint, PhysicsConfig, Pose, Snapshot, Terrain};
+use super::{BodyKind, CachedManifold, ContactEvent, Entry, Joint, PhysicsConfig, Pose, Snapshot, Terrain};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::ops::{Deref, DerefMut};
 
 /// The state of a world. Whoever may change all of it wakes the world, because
@@ -56,6 +58,81 @@ impl State {
             self.watch.ended(groups.age);
         }
     }
+    /// The state, for a change that no body can notice.
+    pub(super) fn aside(&mut self) -> &mut Snapshot {
+        &mut self.data
+    }
+    /// Put a body into the world. What rests stays at rest, unless the body
+    /// reaches it.
+    pub(super) fn insert(&mut self, id: &str, entry: Entry) {
+        self.come(id, &entry);
+        self.data.bodies.insert(id.to_owned(), entry);
+        self.data.broad.invalidate();
+    }
+    fn come(&mut self, id: &str, entry: &Entry) {
+        let plane = self.data.config.plane;
+        if self.groups.as_mut().is_some_and(|groups| !groups.come(id, entry, plane)) {
+            self.forget();
+        }
+    }
+    /// Take bodies of the world out, with every contact and pending result that
+    /// names them.
+    pub(super) fn remove(&mut self, ids: &BTreeSet<String>) {
+        let Self { data, groups, .. } = self;
+        for id in ids {
+            let entry = data.bodies.remove(id);
+            data.cell_owners.remove(id);
+            data.piece_owners.remove(id);
+            if let (Some(groups), Some(entry)) = (&mut *groups, entry) {
+                groups.go(id, &entry, data.config.plane);
+            }
+        }
+        let gone = |id: &String| ids.contains(id);
+        let events = data.events.iter().map(|c| !gone(&c.a) && !gone(&c.b)).collect::<Vec<_>>();
+        let manifolds = data.contact_impulses.iter().map(|m| !gone(&m.a) && !gone(&m.b)).collect::<Vec<_>>();
+        retain(&mut data.events, &events);
+        retain(&mut data.contact_impulses, &manifolds);
+        if let Some(groups) = groups {
+            groups.drop_contacts(&events, &manifolds);
+        }
+        for (id, entry) in &mut data.bodies {
+            if entry.pose.release(gone)
+                && let Some(groups) = groups
+            {
+                groups.touch(id);
+            }
+        }
+        data.broad.invalidate();
+    }
+    /// Act on one body. Only its group wakes, and of a static one those that it
+    /// touches before or after.
+    pub(super) fn act(
+        &mut self,
+        id: &str,
+        action: impl FnOnce(&mut Entry, &PhysicsConfig) -> crate::Result<()>,
+    ) -> Option<crate::Result<()>> {
+        let fixed = self.data.bodies.get(id)?.body.kind == BodyKind::Static;
+        if !fixed {
+            return self.touch(id).map(|(entry, config)| action(entry, config));
+        }
+        let Self { data, groups, .. } = self;
+        let entry = data.bodies.get_mut(id)?;
+        if let Some(groups) = groups {
+            groups.go(id, entry, data.config.plane);
+        }
+        let done = action(entry, &data.config);
+        if self.groups.is_some() {
+            let entry = self.data.bodies.get(id)?.clone();
+            self.come(id, &entry);
+        }
+        Some(done)
+    }
+    /// Let a body take part in the next tick, because another one refers to it.
+    pub(super) fn need(&mut self, id: &str) {
+        if let Some(groups) = &mut self.groups {
+            groups.need_body(id);
+        }
+    }
     /// One body to act on, and the configuration. Only its group wakes, unless
     /// the body belongs to none.
     pub(super) fn touch(&mut self, id: &str) -> Option<(&mut Entry, &PhysicsConfig)> {
@@ -89,8 +166,20 @@ impl State {
         let holds = self.groups.as_ref().is_some_and(|g| g.hold(terrain, water_y, field));
         if !holds {
             self.forget();
+            return false;
         }
-        holds
+        match &mut self.groups {
+            Some(groups) if groups.worn() => {
+                self.groups = None;
+                self.watch.renew();
+                false
+            }
+            Some(groups) => {
+                groups.settle();
+                true
+            }
+            None => false,
+        }
     }
     /// Take a tick in which nothing happens, if this is one. Returns the
     /// bodies and pairs that a full tick would have visited.
@@ -107,8 +196,20 @@ impl State {
         self.data.water_tick = water_tick.filter(|_| self.data.config.plane.is_none());
         Some(groups.need())
     }
-    pub(super) fn groups(&self) -> Option<&Groups> {
-        self.groups.as_ref()
+    /// The groups for a look at the world between two ticks.
+    pub(super) fn groups(&self) -> Option<Cow<'_, Groups>> {
+        self.groups.as_ref().map(|groups| {
+            if groups.settled() {
+                return Cow::Borrowed(groups);
+            }
+            let mut groups = groups.clone();
+            groups.settle();
+            Cow::Owned(groups)
+        })
+    }
+    /// Whether most bodies are left out.
+    pub(super) fn few(&self) -> bool {
+        self.groups.as_ref().is_some_and(Groups::few)
     }
     /// All that a tick works on.
     pub(super) fn parts(&mut self) -> (&mut Snapshot, &mut Option<Groups>, &mut Watch) {
@@ -125,7 +226,48 @@ impl State {
     }
     #[cfg(test)]
     pub(super) fn resting(&self) -> bool {
-        self.groups.as_ref().is_some_and(Groups::resting)
+        self.groups().is_some_and(|groups| groups.resting())
+    }
+}
+
+/// Keep the items that `stay` marks.
+fn retain<T>(items: &mut Vec<T>, stay: &[bool]) {
+    if stay.contains(&false) {
+        let mut stay = stay.iter();
+        items.retain(|_| stay.next() == Some(&true));
+    }
+}
+
+impl Pose {
+    /// Let go of all bodies that are gone. Returns whether this held one.
+    fn release(&mut self, gone: impl Fn(&String) -> bool) -> bool {
+        let mut held = false;
+        if self.support.as_ref().is_some_and(&gone) {
+            self.support = None;
+            self.grounded = false;
+            held = true;
+        }
+        if self.frame.as_ref().is_some_and(&gone) {
+            self.frame = None;
+            held = true;
+        }
+        if let Some(m) = &mut self.movement {
+            let hits = m.hits.len();
+            m.hits.retain(|h| !gone(&h.id));
+            held |= m.hits.len() < hits;
+            if m.support.as_ref().is_some_and(&gone) {
+                m.support = None;
+                m.grounded = false;
+                held = true;
+            }
+        }
+        for wheel in &mut self.wheels {
+            if wheel.hit.as_ref().is_some_and(|h| gone(&h.id)) {
+                wheel.hit = None;
+                held = true;
+            }
+        }
+        held
     }
 }
 

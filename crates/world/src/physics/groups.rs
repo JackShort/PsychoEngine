@@ -10,8 +10,12 @@
 //! This is memory and not state, like the patches of resting pairs. Which
 //! groups are left out never shows in a result, so it may be decided lazily,
 //! by what pays.
+//!
+//! Bodies have the number of their ID in the order of all. When some come or
+//! go, the next tick numbers the rest anew in one pass, and nothing else wakes.
 use super::*;
 use crate::physics::query::Numbered;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const NONE: u32 = u32::MAX;
@@ -21,6 +25,9 @@ const LEAST: usize = if cfg!(any(debug_assertions, test)) { 1 } else { 16 };
 const PATIENCE: u32 = 6;
 /// A division that lasts fewer ticks than this did not pay.
 const SHORT: u32 = 16;
+/// The groups are found anew after as many bodies came or went as there are,
+/// and at least this many. Each leaves a little behind that every tick visits.
+const WORN: usize = if cfg!(any(debug_assertions, test)) { 64 } else { 1024 };
 
 /// Decides when to look for groups to leave out. A search costs about as much
 /// as visiting every body once, so it waits until idle bodies have cost that.
@@ -28,6 +35,8 @@ const SHORT: u32 = 16;
 pub(in crate::physics) struct Watch {
     spent: usize,
     patience: u32,
+    /// Search after the next tick, whatever the last searches brought.
+    now: bool,
 }
 
 impl Watch {
@@ -36,11 +45,15 @@ impl Watch {
         // Without a busy body the whole world may rest, which saves the most.
         let patience = if busy == 0 { self.patience.min(1) } else { self.patience };
         self.spent += if busy == 0 { count } else { idle };
-        if idle == 0 || self.spent < count << patience {
+        if !self.now && (idle == 0 || self.spent < count << patience) {
             return false;
         }
-        self.spent = 0;
+        (self.spent, self.now) = (0, false);
         true
+    }
+    /// A good division is given up because it is worn.
+    pub(in crate::physics) fn renew(&mut self) {
+        self.now = true;
     }
     fn judge(&mut self, paid: bool) {
         self.patience = if paid { 0 } else { (self.patience + 1).min(PATIENCE) };
@@ -63,11 +76,12 @@ struct Ids {
 impl Ids {
     fn new<'a>(ids: impl Iterator<Item = &'a String>) -> Self {
         let mut all = Self::default();
-        for id in ids {
-            all.text.push_str(id);
-            all.ends.push(all.text.len() as u32);
-        }
+        ids.for_each(|id| all.push(id));
         all
+    }
+    fn push(&mut self, id: &str) {
+        self.text.push_str(id);
+        self.ends.push(self.text.len() as u32);
     }
     fn get(&self, k: usize) -> &str {
         let start = if k == 0 { 0 } else { self.ends[k - 1] };
@@ -114,6 +128,75 @@ impl Lists {
     fn of(&self, group: usize) -> &[u32] {
         &self.items[self.starts[group] as usize..self.starts[group + 1] as usize]
     }
+    /// The groups that list an item.
+    fn with(&self, item: u32) -> impl Iterator<Item = u32> + '_ {
+        let places = (0u32..).zip(&self.items).filter(move |(_, i)| **i == item);
+        places.map(|(k, _)| self.starts.partition_point(|&start| start <= k) as u32 - 1)
+    }
+    /// The same lists with the items that `place` has for them, or without
+    /// those that have none, and with more groups of one item or none.
+    fn renumbered(&self, place: impl Fn(u32) -> u32, more: impl Iterator<Item = Option<u32>>) -> Self {
+        let mut all = Self { starts: Vec::with_capacity(self.starts.len()), items: Vec::with_capacity(self.items.len()) };
+        all.starts.push(0);
+        for g in 0..self.starts.len() - 1 {
+            all.items.extend(self.of(g).iter().map(|&i| place(i)).filter(|&i| i != NONE));
+            all.starts.push(all.items.len() as u32);
+        }
+        for item in more {
+            all.items.extend(item);
+            all.starts.push(all.items.len() as u32);
+        }
+        all
+    }
+}
+
+/// A tree over the bounds of bodies, and the numbers that they have now.
+#[derive(Clone, Debug)]
+struct Tree {
+    bounds: Arc<Numbered>,
+    numbers: Vec<u32>,
+}
+
+impl Tree {
+    fn new(items: Vec<(u32, Bounds)>) -> Self {
+        let numbers = items.iter().map(|(b, _)| *b).collect();
+        let bounds = (0..).zip(items).map(|(k, (_, bounds))| (k, bounds)).collect();
+        Self { bounds: Arc::new(Numbered::new(bounds)), numbers }
+    }
+    fn items(&self) -> impl Iterator<Item = (u32, Bounds)> + '_ {
+        let items = self.bounds.items().map(|(k, bounds)| (self.numbers[k as usize], bounds));
+        items.filter(|(b, _)| *b != NONE)
+    }
+    fn visit(&self, region: Bounds, f: &mut impl FnMut(u32)) -> usize {
+        self.bounds.visit(region, &mut |k| match self.numbers[k as usize] {
+            NONE => {}
+            b => f(b),
+        })
+    }
+}
+
+/// What came and went since the bodies got their numbers.
+#[derive(Clone, Debug, Default)]
+struct Changes {
+    come: BTreeMap<String, Newcomer>,
+    /// The numbers of those that went. One may have come back since, or
+    /// another body under its ID.
+    gone: Vec<u32>,
+    /// Bodies that have to take part, by ID, because they may be new.
+    needed: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Newcomer {
+    Mobile,
+    /// With its bounds, unless it is disabled.
+    Static { bounds: Option<Bounds>, ccd: bool },
+}
+
+/// Where others notice a static body, if it is enabled.
+fn footprint(entry: &Entry, plane: Option<Plane>) -> Option<Bounds> {
+    let bounds = || geometry::Collider::from_entry(entry).bounds_in(plane).grow(MARGIN);
+    entry.pose.enabled.then(bounds)
 }
 
 /// The groups of a world. Copies of the world share them.
@@ -131,11 +214,21 @@ struct Layout {
     /// Groups that rest only as long as the whole world does. A rider is placed
     /// anew from its frame at every impact, and rounding might show that.
     loose: Vec<u32>,
-    /// Static bodies and those left out, by their bounds.
-    tree: Numbered,
+    /// Static bodies and those left out, by their bounds. The first tree has
+    /// those of the last search, and the others have what came since.
+    trees: Vec<Tree>,
     /// Whether a body left out has `buoyancy`, or `ccd`.
     floats: bool,
     ccd: bool,
+}
+
+impl Layout {
+    fn items(&self) -> impl Iterator<Item = (u32, Bounds)> + '_ {
+        self.trees.iter().flat_map(Tree::items)
+    }
+    fn visit(&self, region: Bounds, f: &mut impl FnMut(u32)) -> usize {
+        self.trees.iter().map(|tree| tree.visit(region, f)).sum()
+    }
 }
 
 /// The static bodies and those left out, for casts. The tree over them is there
@@ -149,7 +242,7 @@ impl Resting {
     /// Report the ID of every body whose bounds meet `region`, and perhaps some
     /// near it. Returns the number of bounds that were tested.
     pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(&str)) -> usize {
-        self.layout.tree.visit(region, &mut |b| {
+        self.layout.visit(region, &mut |b| {
             let g = self.layout.group[b as usize];
             if g == NONE || !self.awake[g as usize] {
                 f(self.layout.ids.get(b as usize));
@@ -182,6 +275,9 @@ pub(in crate::physics) struct Groups {
     pub(super) idle_pairs: usize,
     /// Something was added since the lists were put in order.
     stale: bool,
+    changes: Changes,
+    /// How many bodies came or went since the groups were found.
+    wear: usize,
     /// An action was applied since the last tick.
     pub(in crate::physics) asked: bool,
     /// The only ground outside the state. What a plugin makes is static bodies.
@@ -314,6 +410,8 @@ impl Groups {
             manifolds: vec![],
             idle_pairs: 0,
             stale: true,
+            changes: Changes::default(),
+            wear: 0,
             asked: false,
             terrain: old.map_or_else(|| Arc::new(view.terrain.clone()), |old| old.terrain.clone()),
             water: view.water,
@@ -325,7 +423,7 @@ impl Groups {
                 group,
                 pairs,
                 loose,
-                tree: Numbered::default(),
+                trees: vec![],
                 floats: false,
                 ccd: false,
             }),
@@ -360,12 +458,12 @@ impl Groups {
             .map(|i| (list[i], bounds[i]))
             .collect::<Vec<_>>();
         if let Some(old) = old {
-            items.extend(old.layout.tree.items().filter(|(b, _)| !old.within[*b as usize]));
+            items.extend(old.layout.items().filter(|(b, _)| !old.within[*b as usize]));
         }
         let floats = (0..end).any(|i| apart(i) && bodies[i].body.buoyancy > 0.);
         let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
         let layout = Arc::get_mut(&mut found.layout).expect("not shared yet");
-        layout.tree = Numbered::new(items);
+        layout.trees = vec![Tree::new(items)];
         layout.floats = floats || old.is_some_and(|old| old.layout.floats);
         layout.ccd = ccd || old.is_some_and(|old| old.layout.ccd);
         Some(found)
@@ -410,6 +508,10 @@ impl Groups {
     /// Let the group of a body take part, because something acts on the body.
     /// False when it has none, so that the change may concern any group.
     pub(in crate::physics) fn touch(&mut self, id: &str) -> bool {
+        if let Some(new) = self.changes.come.get(id) {
+            // One that can move takes part from the start.
+            return matches!(new, Newcomer::Mobile);
+        }
         let Some(b) = self.layout.ids.find(id) else { return false };
         if self.layout.group[b] == NONE {
             return false;
@@ -427,6 +529,174 @@ impl Groups {
                 }
             }
             g => self.wake(g),
+        }
+    }
+    /// Let a body take part, whatever it is.
+    pub(in crate::physics) fn need_body(&mut self, id: &str) {
+        self.changes.needed.insert(id.to_owned());
+    }
+    /// Let every group take part that a static body may touch.
+    fn disturb(&mut self, bounds: Bounds) {
+        let layout = self.layout.clone();
+        layout.visit(bounds, &mut |b| match layout.group[b as usize] {
+            NONE => {}
+            g => self.wake(g),
+        });
+    }
+    /// A body comes into the world. False when that may concern any group.
+    pub(in crate::physics) fn come(&mut self, id: &str, entry: &Entry, plane: Option<Plane>) -> bool {
+        // Only a full tick checks what a body rides on.
+        if entry.pose.frame.is_some() {
+            return false;
+        }
+        let new = if entry.body.kind == BodyKind::Static {
+            // It never looks for others, so they have to look for it.
+            let bounds = footprint(entry, plane);
+            bounds.into_iter().for_each(|b| self.disturb(b));
+            Newcomer::Static { bounds, ccd: entry.body.ccd }
+        } else {
+            Newcomer::Mobile
+        };
+        self.changes.come.insert(id.to_owned(), new);
+        true
+    }
+    /// A body goes, or a static one is about to change.
+    pub(in crate::physics) fn go(&mut self, id: &str, entry: &Entry, plane: Option<Plane>) {
+        if let Some(new) = self.changes.come.remove(id) {
+            // It brought in all around it when it came.
+            debug_assert_eq!(matches!(new, Newcomer::Mobile), entry.body.kind != BodyKind::Static);
+            return;
+        }
+        let layout = self.layout.clone();
+        let b = layout.ids.find(id).expect("a known body");
+        match layout.group[b] {
+            NONE => {
+                footprint(entry, plane).into_iter().for_each(|b| self.disturb(b));
+                layout.bodies.with(b as u32).for_each(|g| self.wake(g));
+            }
+            g => self.wake(g),
+        }
+        self.changes.gone.push(b as u32);
+    }
+    /// Forget the events and manifolds that went with bodies. Both name the
+    /// ones that stay, in their order.
+    pub(in crate::physics) fn drop_contacts(&mut self, events: &[bool], manifolds: &[bool]) {
+        for (owners, stay) in [(&mut self.owners, events), (&mut self.manifold_owners, manifolds)] {
+            debug_assert_eq!(owners.len(), stay.len());
+            let mut stay = stay.iter();
+            owners.retain(|_| *stay.next().unwrap_or(&true));
+        }
+        self.stale = true;
+    }
+    /// Whether so much came and went that the groups should be found anew.
+    pub(in crate::physics) fn worn(&self) -> bool {
+        self.wear + self.changes.come.len() + self.changes.gone.len() > self.within.len().max(WORN)
+    }
+    /// Whether the numbers are still those of the bodies in the world.
+    pub(in crate::physics) fn settled(&self) -> bool {
+        let Changes { come, gone, needed } = &self.changes;
+        come.is_empty() && gone.is_empty() && needed.is_empty()
+    }
+    /// Number the bodies anew after some came or went.
+    pub(in crate::physics) fn settle(&mut self) {
+        if self.settled() {
+            return;
+        }
+        let Changes { come, gone, needed } = std::mem::take(&mut self.changes);
+        self.wear += come.len() + gone.len();
+        self.stale = true;
+        if !(come.is_empty() && gone.is_empty()) {
+            self.renumber(come, &gone);
+        }
+        for id in needed {
+            if let Some(b) = self.layout.ids.find(&id) {
+                self.include(b as u32);
+            }
+        }
+    }
+    fn renumber(&mut self, come: BTreeMap<String, Newcomer>, gone: &[u32]) {
+        let old = self.layout.clone();
+        let count = self.within.len();
+        let groups = self.awake.len() as u32;
+        let mut went = vec![false; count];
+        gone.iter().for_each(|&b| went[b as usize] = true);
+        let mut ids = Ids { text: String::with_capacity(old.ids.text.len()), ends: Vec::with_capacity(count + come.len()) };
+        let mut group = Vec::with_capacity(count + come.len());
+        let mut within = Vec::with_capacity(count + come.len());
+        // The new number of every body. One that came back, or another under its
+        // ID, keeps the place in the lists of joints.
+        let mut places = Vec::with_capacity(count);
+        let (mut mobile, mut fixed, mut ccd) = (vec![], vec![], old.ccd);
+        let mut come = come.into_iter().peekable();
+        loop {
+            let known = (places.len() < count).then(|| old.ids.get(places.len()));
+            let number = ids.ends.len() as u32;
+            if let Some((id, new)) = come.next_if(|(id, _)| known.is_none_or(|known| id.as_str() <= known)) {
+                let back = known == Some(id.as_str());
+                ids.push(&id);
+                within.push(back && self.within[places.len()]);
+                group.push(match new {
+                    Newcomer::Mobile => groups + mobile.len() as u32,
+                    Newcomer::Static { .. } => NONE,
+                });
+                match new {
+                    Newcomer::Mobile => mobile.push(number),
+                    Newcomer::Static { bounds, ccd: swept } => {
+                        fixed.extend(bounds.map(|b| (number, b)));
+                        ccd |= swept && bounds.is_some();
+                    }
+                }
+                if back {
+                    places.push(number);
+                }
+            } else if let Some(id) = known {
+                let b = places.len();
+                if went[b] {
+                    places.push(NONE);
+                    continue;
+                }
+                ids.push(id);
+                within.push(self.within[b]);
+                group.push(old.group[b]);
+                places.push(number);
+            } else {
+                break;
+            }
+        }
+        let place = |b: u32| places[b as usize];
+        for list in [&mut self.bodies, &mut self.owners, &mut self.manifold_owners] {
+            list.iter_mut().for_each(|b| *b = place(*b));
+        }
+        self.bodies.retain(|&b| b != NONE);
+        let mut trees = old.trees.clone();
+        for b in trees.iter_mut().flat_map(|tree| &mut tree.numbers).filter(|b| **b != NONE) {
+            *b = if went[*b as usize] { NONE } else { place(*b) };
+        }
+        // A tree takes in the last ones that are not larger, so few remain.
+        if !fixed.is_empty() {
+            while let Some(last) = trees.pop_if(|last| last.numbers.len() <= 2 * fixed.len()) {
+                fixed.extend(last.items());
+            }
+            trees.push(Tree::new(fixed));
+        }
+        let mut pairs = old.pairs.clone();
+        pairs.resize(old.pairs.len() + mobile.len(), 0);
+        self.within = within;
+        self.awake.resize(self.awake.len() + mobile.len(), true);
+        self.woken.extend(groups..groups + mobile.len() as u32);
+        self.layout = Arc::new(Layout {
+            ids: Arc::new(ids),
+            group,
+            bodies: old.bodies.renumbered(place, mobile.iter().map(|&b| Some(b))),
+            joints: old.joints.renumbered(|j| j, mobile.iter().map(|_| None)),
+            pairs,
+            loose: old.loose.clone(),
+            trees,
+            floats: old.floats,
+            ccd,
+        });
+        if !mobile.is_empty() {
+            self.unsettle();
         }
     }
     fn wake(&mut self, g: u32) {
@@ -460,6 +730,7 @@ impl Groups {
     }
     /// Put the lists in order for a tick.
     pub(in crate::physics) fn refresh(&mut self) {
+        self.settle();
         if !std::mem::take(&mut self.stale) {
             return;
         }
@@ -492,13 +763,13 @@ impl Groups {
     /// `bounds`, and static ones a little farther away, which come next.
     pub(super) fn reach(&self, bounds: Bounds, farther: f64, out: &mut Vec<u32>) {
         let before = out.len();
-        self.layout.tree.visit(bounds, &mut |b| {
+        self.layout.visit(bounds, &mut |b| {
             if !self.within[b as usize] {
                 out.push(b);
             }
         });
         if out.len() > before {
-            self.layout.tree.visit(bounds.grow(farther), &mut |b| {
+            self.layout.visit(bounds.grow(farther), &mut |b| {
                 if !self.within[b as usize] && self.layout.group[b as usize] == NONE {
                     out.push(b);
                 }
@@ -618,6 +889,11 @@ impl Groups {
     }
     pub(super) fn take_manifold_owners(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.manifold_owners)
+    }
+    /// How much a tick goes through even when all rest.
+    #[cfg(test)]
+    pub(in crate::physics) fn size(&self) -> usize {
+        self.awake.len() + self.layout.trees.iter().map(|tree| tree.numbers.len()).sum::<usize>()
     }
     #[cfg(test)]
     pub(in crate::physics) fn leaves_out(&self, id: &str) -> bool {

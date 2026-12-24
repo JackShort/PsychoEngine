@@ -15,7 +15,7 @@ impl Physics {
             return Err(format!("{id}: a piece needs another entity as its owner"));
         }
         self.insert(id, body, translation, rotation)?;
-        self.0.piece_owners.insert(id.into(), owner.into());
+        self.0.aside().piece_owners.insert(id.into(), owner.into());
         Ok(())
     }
     /// Take pieces away. Bodies that rested on them wake.
@@ -36,14 +36,14 @@ impl Physics {
         }
         if let Some(body) = body {
             self.insert(entity, body, translation, rotation)?;
-            self.0.piece_owners.insert(entity.into(), entity.into());
+            self.0.aside().piece_owners.insert(entity.into(), entity.into());
         }
         Ok(true)
     }
     /// Undo `replace_own` with the body that the entity had.
     pub fn return_own(&mut self, entity: &str, body: Option<&Body>, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
         if self.replace_own(entity, body, translation, rotation)? {
-            self.0.piece_owners.remove(entity);
+            self.0.aside().piece_owners.remove(entity);
         }
         Ok(())
     }

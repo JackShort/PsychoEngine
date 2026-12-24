@@ -1262,19 +1262,16 @@ impl Physics {
                 plane.angular(old.angular_velocity)?;
             }
         }
-        let entry = self
-            .0
-            .bodies
-            .get_mut(id)
-            .ok_or_else(|| format!("missing destination body {id}"))?;
-        let pose = &mut entry.pose;
-        pose.translation = translation.map(zero);
-        pose.rotation = rotation.map(zero);
-        pose.enabled = old.enabled;
-        pose.velocity = if stop { [0.; 3] } else { old.velocity };
-        pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
-        self.0.broad.invalidate();
-        Ok(())
+        let done = self.0.act(id, |Entry { pose, .. }, _| {
+            pose.translation = translation.map(zero);
+            pose.rotation = rotation.map(zero);
+            pose.enabled = old.enabled;
+            pose.velocity = if stop { [0.; 3] } else { old.velocity };
+            pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
+            Ok(())
+        });
+        self.0.invalidate_broad();
+        done.unwrap_or_else(|| Err(format!("missing destination body {id}")))
     }
     pub fn events(&self) -> &[ContactEvent] {
         &self.0.events
@@ -1340,22 +1337,19 @@ impl Physics {
             movement: None,
             wheels: vec![],
         };
-        self.0.bodies.insert(
-            id.to_owned(),
-            Entry {
-                pose,
-                body: SharedBody::new(body.clone())?,
-                force: [0.; 3],
-                torque: [0.; 3],
-                quiet: 0,
-                target: None,
-                controller: None,
-                wheels: vec![],
-                frame_motion: None,
-                lift: None,
-            },
-        );
-        self.0.broad.invalidate();
+        let entry = Entry {
+            pose,
+            body: SharedBody::new(body.clone())?,
+            force: [0.; 3],
+            torque: [0.; 3],
+            quiet: 0,
+            target: None,
+            controller: None,
+            wheels: vec![],
+            frame_motion: None,
+            lift: None,
+        };
+        self.0.insert(id, entry);
         Ok(())
     }
     fn check_links(&self) -> Result<()> {
@@ -1422,17 +1416,23 @@ impl Physics {
             action,
             BodyAction::Teleport { .. } | BodyAction::Rotation(_)
         );
-        if matches!(action, BodyAction::Frame(_) | BodyAction::CollisionFilter { .. }) {
-            // The body may join another group or collide with new neighbours.
-            self.0.forget();
+        if let BodyAction::Frame(Some(fid)) = &action {
+            // Only a full tick reports a frame that itself rides on another.
+            if self.0.bodies.values().any(|e| e.pose.frame.as_deref() == Some(id)) {
+                self.0.forget();
+            }
+            self.0.need(fid);
         }
-        let (entry, config) = self.0.touch(id).ok_or_else(|| format!("Unknown body {id}"))?;
-        let is_static = entry.body.kind == BodyKind::Static;
-        let was_frame = entry.pose.frame.clone();
-        motion::apply(entry, action, config.plane)?;
-        if entry.pose.frame != was_frame {
-            entry.frame_motion = seed_motion;
-        }
+        let is_static = self.body(id).is_some_and(|body| body.kind == BodyKind::Static);
+        let done = self.0.act(id, |entry, config| {
+            let was_frame = entry.pose.frame.clone();
+            motion::apply(entry, action, config.plane)?;
+            if entry.pose.frame != was_frame {
+                entry.frame_motion = seed_motion;
+            }
+            Ok(())
+        });
+        done.ok_or_else(|| format!("Unknown body {id}"))??;
         if is_enabled_action {
             self.0.invalidate_broad();
         } else if is_teleport_or_rot {

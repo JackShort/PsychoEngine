@@ -362,7 +362,7 @@ impl FrameQueries {
     const MIN_QUERIES: usize = 6;
     /// Whether the tree costs less than going through all bodies once.
     pub(in crate::physics) fn cheap(p: &Physics) -> bool {
-        p.0.groups().is_some_and(super::solver::Groups::few)
+        p.0.few()
     }
     pub(crate) fn expect(&self, queries: usize) {
         if queries >= Self::MIN_QUERIES {
