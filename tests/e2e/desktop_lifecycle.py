@@ -1,14 +1,15 @@
 """How an exported game closes, and what it does when the computer sleeps, a controller drops out, an error
-ended it or it is started twice. Then where its window opens.
+ended it or it is started twice. Then where its window opens, and on a Mac what a screen reader gets.
 
 It quits by its own command, asks before the window closes, and writes the saves that were asked for
 before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
 nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
-dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second,placed names
+dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged,recovered,second,placed,read names
 the parts to run.
 
 On a Mac it also closes by Command+Q, by Quit in the Dock and when the player signs out. Another program
 needs the user's consent to send those, so a small library in the game sends them to the game itself.
+It also asks for the interface as a screen reader does, which needs the same consent.
 Nothing reaches the program in front or the session.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
@@ -30,9 +31,28 @@ MAC = sys.platform == "darwin"
 if WINDOWS:
     import win32
 
-# Reads what to send from QUIT_PLAN: a file to wait for and the way to quit, one of each a line.
+# Reads what to send from QUIT_PLAN: a file to wait for and the way to quit, one of each a line. "read NAME ID" writes what
+# a screen reader finds in the window to a file beside the one it waited for, and then presses an element.
 QUITTER = r"""
 #import <Cocoa/Cocoa.h>
+static void walk(NSArray *all, NSMutableArray *out, NSString *wanted, id *found) {
+  for (NSObject<NSAccessibility> *e in all) {
+    if (![e respondsToSelector:@selector(accessibilityIdentifier)]) continue;
+    NSRect at = e.accessibilityFrame;
+    [out addObject:@[e.accessibilityIdentifier ?: @"", e.accessibilityRole ?: @"", e.accessibilityLabel ?: @"",
+      @[@(at.origin.x), @(at.origin.y), @(at.size.width), @(at.size.height)]]];
+    if ([e.accessibilityIdentifier isEqual:wanted]) *found = e;
+    walk(e.accessibilityChildren, out, wanted, found);
+  }
+}
+static void reads(NSString *folder, NSString *name, NSString *wanted) {
+  NSMutableArray *out = [NSMutableArray new];
+  id found = nil;
+  for (NSWindow *window in NSApp.windows) walk(window.accessibilityChildren, out, wanted, &found);
+  NSData *json = [NSJSONSerialization dataWithJSONObject:out options:0 error:nil];
+  [json writeToFile:[folder stringByAppendingPathComponent:name] atomically:YES];
+  [found accessibilityPerformPress];
+}
 static void quit(NSString *how) {
   if ([how isEqual:@"key"]) {
     [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:NSEventModifierFlagCommand
@@ -51,8 +71,10 @@ __attribute__((constructor)) static void start(void) {
   [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
     if (plan.count < 2) return [timer invalidate];
     if (![NSFileManager.defaultManager fileExistsAtPath:plan[0]]) return;
-    NSString *how = plan[1];
+    NSString *how = plan[1], *folder = [plan[0] stringByDeletingLastPathComponent];
     [plan removeObjectsInRange:NSMakeRange(0, 2)];
+    NSArray *words = [how componentsSeparatedByString:@" "];
+    if ([words[0] isEqual:@"read"]) return reads(folder, words[1], words[2]);
     quit(how);
   }];
 }
@@ -324,6 +346,28 @@ def placed(game):
     return dict(left=where(left), found=where(found), gone=gone, huge=huge)
 
 
+def read(game):
+    """A screen reader finds the menu in the window, starts the game with it, and reads on during play."""
+    if not MAC:
+        return "only on a Mac. Windows has its test in crates/desktop/src/screen_reader/tests/client.rs"
+    # The longer list comes with the frame after the first question.
+    plan = [("at.json", "early.json", "-"), ("next.json", "menu.json", "begin"), ("play.json", "played.json", "-")]
+    frames = {"wait": {"frames": 5}}
+    work, _, _ = game.run([
+        {"wait": {"node": "exit"}}, frames, {"inspect": "at.json"}, {"wait": {"ms": 500}}, {"inspect": "next.json"},
+        {"wait": {"phase": "playing", "tick": 20}, "within": 400}, {"inspect": "play.json"}, {"wait": {"ms": 500}}, {"exit": True}],
+        [dict(until=until, quit=f"read {name} {press}") for until, name, press in plan])
+    menu, play = ({e[0]: e[1:] for e in json.loads((work/n).read_text())} for n in ("menu.json", "played.json"))
+    shown = {n["id"]: n["bounds"] for n in json.loads((work/"next.json").read_text())["ui"]["semantics"]}
+    assert menu["begin"][:2] == ["AXButton", "Start"] and menu["exit"][:2] == ["AXButton", "Quit"], menu
+    # Points on the screen, upwards from below.
+    (x, y, width, height), (left, low, *_) = menu["begin"][2], menu["exit"][2]
+    assert abs(width-shown["begin"]["width"]) < 1 and abs(height-shown["begin"]["height"]) < 1, (menu, shown)
+    assert abs((y+height)-(low+menu["exit"][2][3])-(shown["exit"]["y"]-shown["begin"]["y"])) < 1 and abs((left-x)-(shown["exit"]["x"]-shown["begin"]["x"])) < 1, (menu, shown)
+    assert play["score"][0] == "AXStaticText" and "begin" not in play, play
+    return dict(menu=len(menu), play=len(play))
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     backend = os.environ.get("LIFECYCLE_BACKEND")
@@ -341,7 +385,7 @@ if __name__ == "__main__":
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
         only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
-        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second, placed) if only == [""] or check.__name__ in only}
+        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged, recovered, second, placed, read) if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))

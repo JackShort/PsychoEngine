@@ -143,6 +143,41 @@ impl Text {
         let nearest = (0..line.stops.len()).min_by(|&a, &b| (line.stops[a] - along).abs().total_cmp(&(line.stops[b] - along).abs()));
         line.from + nearest.unwrap_or(0)
     }
+    /// Where the caret stands at a position: a box without a width.
+    #[cfg(target_os = "macos")]
+    pub fn caret(&self, at: usize) -> Option<[f64; 4]> {
+        // Where a line wraps, the caret stands at the start of the next one.
+        let line = self.lines.iter().rev().find(|l| l.from <= at && at <= l.to)?;
+        let [x, y, width, height] = line.bounds;
+        Some([x + line.stops[at - line.from] * width, y, 0., height])
+    }
+    /// How many units of UTF-16 come before a position.
+    #[cfg(target_os = "macos")]
+    pub fn to_utf16(&self, at: usize) -> usize {
+        self.slice(0, at).encode_utf16().count()
+    }
+    /// The character that holds a unit of UTF-16, or the end.
+    #[cfg(target_os = "macos")]
+    pub fn from_utf16(&self, unit: usize) -> usize {
+        let mut seen = 0;
+        (0..self.len()).find(|&i| {
+            seen += self.slice(i, i + 1).encode_utf16().count();
+            seen > unit
+        })
+        .unwrap_or(self.len())
+    }
+    /// The number of the line at a position.
+    #[cfg(target_os = "macos")]
+    pub fn line_at(&self, at: usize) -> usize {
+        let (from, _) = self.around(at, Unit::Line);
+        self.starts(Unit::Line).iter().take_while(|&&s| s < from).count()
+    }
+    #[cfg(target_os = "macos")]
+    pub fn line(&self, number: usize) -> Option<(usize, usize)> {
+        let from = *self.starts(Unit::Line).get(number)?;
+        let line = self.around(from, Unit::Line);
+        (line.0 == from).then_some(line)
+    }
     /// The first and last position in sight.
     pub fn in_sight(&self) -> (usize, usize) {
         match (self.lines.first(), self.lines.last()) {

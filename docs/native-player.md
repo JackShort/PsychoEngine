@@ -530,21 +530,27 @@ The page shell's responsibilities, and what replaces each one:
 | Level streaming and background decoding | `levels.rs` with a loader thread. |
 | Catalogue pages and cell packages of a [streamed world](streaming.md) | `CellFeed` in `levels.rs`: up to four files read on other threads, installed between frames. |
 | Visibility and focus | Window focus and occlusion events. |
-| Accessibility mirror of the interface | `screen_reader.rs`, with an adapter for [Windows](#screen-readers) and none yet for macOS and Linux. |
+| Accessibility mirror of the interface | `screen_reader.rs`, with an adapter for [Windows and one for macOS](#screen-readers), and none yet for Linux. |
 
 Not replaced, because nothing on a desktop needs them or they belong to a page: the embedding API, sequences driven by a host page, the service-less page font loading and the touch button overlay.
 
 ## Screen readers
 
-On Windows, Narrator, NVDA, JAWS, the magnifier and voice control read the interface of the game through UI Automation. An author has nothing to add beyond [names and roles](portable-ui.md#input-and-accessibility).
+On Windows, Narrator, NVDA, JAWS, the magnifier and voice control read the interface of the game through UI Automation. On macOS, VoiceOver, Switch Control, Voice Control and the zoom do so through NSAccessibility. An author has nothing to add beyond [names and roles](portable-ui.md#input-and-accessibility).
 
 - **What they get.** Every element with its name, description, role, place, state and position in a list, in reading order and with what holds it. Sliders and meters have a value, sliders can be set. Fields have their text, caret and selection, and can be read by character, word, line and paragraph. Elements that are scrolled out of sight are part of the list too.
-- **What they can do.** Press, switch, choose, open and close, set a value, select text, move the focus and scroll. All of it becomes an interface event with the source `accessibility` and goes the way of a key or a click. Pressing something that is out of sight scrolls there first.
-- **What they hear.** Changes of the focus, a name, a state, a value or a text, what comes and goes, and messages in elements with `role="status"`, `role="alert"` or `aria-live`.
-- **What it costs.** The game leaves a pointer to a list that it has anyway, which takes less than a tenth of a microsecond a frame. The first question of a reader starts a thread, and that ends after 30 seconds without one. Answers are worked out on the threads that ask. Neither side waits for the other.
-- **While the game stands still,** for example to load a level, readers go on with the elements they know. A search that starts at the window itself waits, because Windows asks the window's own thread first. Reports of changes follow when the game goes on.
+- **What they can do.** Press, switch, choose, open and close, set a value, select text, move the focus and scroll. On macOS a slider also goes up and down by a step, and scrolling means bringing one element into sight. All of it becomes an interface event with the source `accessibility` and goes the way of a key or a click. Pressing something that is out of sight scrolls there first.
+- **What they hear.** Changes of the focus, a name, a state, a value or a text, what comes and goes, and messages in elements with `role="status"`, `role="alert"` or `aria-live`. macOS gets the words of a message with a priority: high for `assertive`, medium for `polite`. It has no report for an element that becomes disabled, so a reader learns that when it comes by.
+- **What it costs.** The game leaves a pointer to a list that it has anyway, which takes less than a tenth of a microsecond a frame. Nothing else happens before the first question of a reader, and it ends after 30 seconds without one. On macOS it goes on for as long as VoiceOver or Switch Control runs.
+- **While the game stands still,** for example to load a level, readers on Windows go on with the elements they know. A search that starts at the window itself waits, because Windows asks the window's own thread first. On macOS every question waits. Reports of changes follow when the game goes on.
 
-`crates/desktop/src/screen_reader.rs` describes the interface as a tree and finds what changed, without a word about Windows. `screen_reader/windows.rs` translates it. macOS and Linux need a file like that each. The tests run a second program that reads and plays a real interface in a hidden window. Windows reports the focus only for the window in front, so a test sees that the player reports it and not that it arrives. No person has listened to a game with a real screen reader yet.
+`crates/desktop/src/screen_reader.rs` describes the interface as a tree and finds what changed, without a word about any system. `screen_reader/windows.rs` and `screen_reader/macos.rs` translate it. Linux needs a file like that.
+
+**Windows** answers on the threads that ask, and a thread of the player compares the trees and reports what changed. Neither side waits for the other. The tests run a second program that reads and plays a real interface in a hidden window. Windows reports the focus only for the window in front, so a test sees that the player reports it and not that it arrives.
+
+**macOS** asks on the game's thread, between two frames, and wants its reports from there. While a reader asks, a frame gives it up to 8 ms, because it waits for every answer before its next question. Without that, a busy game answered about 50 questions a second. With it, it answered about 25,000 (small ones, from a thread in the player that stood in for a reader). An interface of 500 elements costs about 1 ms to compare, at most every 30 ms and only when it changed, and about 1 µs for each question about an element. A program that only waits for reports, as the zoom does, may ask nothing for a long time, and macOS doesn't say whether there is one. So the focus is still reported after the 30 seconds. The tests ask the elements in a hidden window as AppKit does, and `tests/e2e/desktop_lifecycle.py` does the same inside an exported game. Another program would need the permission to control the computer, so no test sees what arrives there.
+
+No person has listened to a game with a real screen reader yet, on either system.
 
 ## Limits and what was checked
 

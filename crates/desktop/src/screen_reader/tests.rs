@@ -6,7 +6,7 @@ use interface::{Surface, package::compiler};
 const MENU: &str = r#"
 function view(u){
   const s=u.state
-  const rows=Array.from({length:12},(_,i)=><button id={"row"+i} onPress="pick">{"Row "+i}</button>)
+  const rows=Array.from({length:s.rows},(_,i)=><button id={"row"+i} onPress="pick">{"Row "+i}</button>)
   return <screen id="menu">
     <heading id="title" level={1}>Options</heading>
     <button id="go" onPress="go"><text>Go</text><text aria-hidden>!</text></button>
@@ -63,7 +63,10 @@ pub struct Game {
 pub const RATIO: f64 = 1.5;
 impl Game {
     pub fn new() -> Self {
-        let source = json!({"jsx":MENU,"css":LOOK,"initial":{"count":0,"captions":false,"mode":"easy","music":4,"quality":"low",
+        Self::with(12)
+    }
+    pub fn with(rows: usize) -> Self {
+        let source = json!({"jsx":MENU,"css":LOOK,"initial":{"count":0,"rows":rows,"captions":false,"mode":"easy","music":4,"quality":"low",
             "name":"Ada 👩‍🚀","notes":"The quick brown fox jumps over the dog.\nIt sleeps now.","toast":"Welcome"}});
         let package = compiler::build(&source, |_| unreachable!(), |_| unreachable!()).unwrap();
         let reader = ScreenReader { board: Board::new() };
@@ -272,4 +275,417 @@ fn text_knows_where_its_letters_are() {
     assert_eq!((t.at_point(34., 5.), t.at_point(-50., 30.), t.at_point(900., 900.)), (3, 5, 20));
     assert_eq!((t.find("YOU", 0, 20, false, true), t.find("YOU", 0, 20, false, false), t.find("o", 0, 20, true, false)), (Some((6, 9)), None, Some((16, 17))));
     assert_eq!((t.find("you", 7, 20, false, false), t.find("", 0, 20, false, false)), (None, None));
+}
+
+/// The same interface behind a real window, asked as AppKit asks for a reader. Another program would need the
+/// player's permission, so the questions come from this one.
+#[cfg(target_os = "macos")]
+mod appkit {
+    use super::{super::macos, *};
+    use objc2::{ClassType, DeclaredClass, declare_class, msg_send, msg_send_id, mutability, rc::Retained, runtime::{AnyObject, Sel}, sel};
+    use objc2_app_kit::{NSBackingStoreType, NSScreen, NSView, NSWindow, NSWindowStyleMask};
+    use objc2_foundation::{MainThreadMarker, NSArray, NSAttributedString, NSNumber, NSPoint, NSRange, NSRect, NSSize, NSString};
+
+    const CHILD: &str = "PSYCHOENGINE_READER_CHILD";
+    declare_class!(
+        /// Stands in for winit's view. Its class must not be AppKit's own.
+        struct View;
+        // SAFETY: A view asks nothing more of those below it, and this has no `Drop`.
+        unsafe impl ClassType for View {
+            type Super = NSView;
+            type Mutability = mutability::MainThreadOnly;
+            const NAME: &'static str = "PsychoEngineTestView";
+        }
+        impl DeclaredClass for View {}
+        // SAFETY: The signature is that of NSView.
+        unsafe impl View {
+            #[method(isFlipped)]
+            fn is_flipped(&self) -> bool {
+                true
+            }
+        }
+    );
+    type Thing = Retained<AnyObject>;
+    type Things = Retained<NSArray<AnyObject>>;
+    /// Ask an object something that gives another one.
+    macro_rules! get {
+        ($of:expr, $($question:tt)+) => {{
+            // SAFETY: The object has this method, which gives an object or nothing.
+            let got: Option<Retained<_>> = unsafe { msg_send_id![&*$of, $($question)+] };
+            got
+        }};
+    }
+    macro_rules! ask {
+        ($of:expr, $($question:tt)+) => {
+            // SAFETY: The object has this method with this signature.
+            unsafe { msg_send![&*$of, $($question)+] }
+        };
+    }
+    /// An answer has the type of what it should be.
+    #[track_caller]
+    fn same<T: PartialEq + std::fmt::Debug>(got: T, want: T) {
+        assert_eq!(got, want);
+    }
+    fn text(of: Option<Retained<NSString>>) -> String {
+        of.map(|s| s.to_string()).unwrap_or_default()
+    }
+    fn id(of: &AnyObject) -> String {
+        text(get!(of, accessibilityIdentifier))
+    }
+    fn number(of: &AnyObject) -> f64 {
+        let value: Option<Retained<NSNumber>> = get!(of, accessibilityValue);
+        value.unwrap().as_f64()
+    }
+    fn says(of: &AnyObject) -> String {
+        text(get!(of, accessibilityValue))
+    }
+    fn ids(of: Option<Things>) -> Vec<String> {
+        of.unwrap().iter().map(id).collect()
+    }
+    fn allowed(of: &AnyObject, question: Sel) -> bool {
+        ask!(of, isAccessibilitySelectorAllowed: question)
+    }
+    struct Screen {
+        window: Retained<NSWindow>,
+        view: Retained<View>,
+        game: Game,
+        adapter: std::rc::Rc<macos::Adapter>,
+    }
+    impl Screen {
+        fn open(rows: usize) -> Self {
+            let main = MainThreadMarker::new().expect("AppKit wants the first thread");
+            let frame = NSRect::new(NSPoint::new(100., 50.), NSSize::new(640., 800.));
+            // SAFETY: Plain initializers. The window is never shown, and nobody closes it.
+            let (window, view) = unsafe {
+                let window = NSWindow::initWithContentRect_styleMask_backing_defer(main.alloc(), frame, NSWindowStyleMask::Borderless, NSBackingStoreType::NSBackingStoreBuffered, true);
+                window.setReleasedWhenClosed(false);
+                let view: Retained<View> = msg_send_id![main.alloc::<View>(), initWithFrame: NSRect::new(NSPoint::ZERO, frame.size)];
+                (window, view)
+            };
+            window.setContentView(Some(&view));
+            let game = Game::with(rows);
+            let adapter = macos::attach(&view, &game.reader.board);
+            Self { window, view, game, adapter }
+        }
+        fn all(&self) -> Vec<Thing> {
+            let mut out: Vec<Thing> = vec![];
+            let tops: Option<Things> = get!(self.view, accessibilityChildren);
+            let mut open: Vec<Thing> = tops.unwrap().iter_retained().collect();
+            open.reverse();
+            while let Some(next) = open.pop() {
+                let below: Option<Things> = get!(next, accessibilityChildren);
+                open.extend(below.unwrap().iter_retained().collect::<Vec<_>>().into_iter().rev());
+                out.push(next);
+            }
+            out
+        }
+        fn find(&self, wanted: &str) -> Thing {
+            self.all().into_iter().find(|e| id(e) == wanted).unwrap_or_else(|| panic!("no {wanted}"))
+        }
+        /// Let the game go on, and give what readers were told, with names for the numbers of elements.
+        fn told(&mut self) -> Vec<String> {
+            self.game.frame();
+            // Reports have a pace.
+            std::thread::sleep(Duration::from_millis(35));
+            self.game.frame();
+            let tree = self.game.reader.board.look().1;
+            let name = |told: String| match told.rsplit_once(':').and_then(|(what, key)| Some((what, tree.get(key.parse().ok()?)?))) {
+                Some((what, node)) if !what.starts_with("AXLayout") && !what.starts_with("AXAnnouncement") => format!("{what}:{}", node.id),
+                _ => told,
+            };
+            self.adapter.posted.take().into_iter().map(name).collect()
+        }
+    }
+
+    /// Run one of the two tests in a program of its own.
+    fn alone(test: &str) {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).env(CHILD, test).output().unwrap();
+        let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(out.status.success() && said.contains("done"), "{said}");
+        println!("{said}");
+    }
+    /// AppKit makes windows only on a program's first thread, and tests never run there. So that program goes
+    /// another way before its `main`.
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static BEFORE_MAIN: extern "C" fn() = before_main;
+    extern "C" fn before_main() {
+        let run = match std::env::var(CHILD).as_deref() {
+            Ok("play") => play,
+            Ok("measure") => measure,
+            _ => return,
+        };
+        let done = std::panic::catch_unwind(run).is_ok();
+        println!("{}", if done { "done" } else { "failed" });
+        std::process::exit(i32::from(!done));
+    }
+    #[test]
+    fn a_reader_reads_and_plays() {
+        alone("play");
+    }
+    /// What it costs, for a reader that goes through everything after each change.
+    #[test]
+    #[ignore = "figures, not a check"]
+    fn reading_costs_little() {
+        alone("measure");
+    }
+    fn play() {
+        let mut s = Screen::open(12);
+        // Nobody has asked.
+        s.game.frame();
+        assert!(s.adapter.posted.borrow().is_empty() && !s.game.reader.listening() && lock(&s.game.reader.board.read).serial == 0);
+        // The longer list comes with the frame after the first question.
+        s.all();
+        assert!(s.told().iter().any(|t| t.starts_with("AXLayoutChanged:")));
+
+        // What there is, in reading order and with what holds it.
+        let order: Vec<String> = s.all().iter().map(|e| id(e)).collect();
+        let want = ["title", "go", "count", "never", "captions", "modes", "easy", "hard", "music", "health", "quality", "visitor", "notes", "scroller", "row0"];
+        assert_eq!(order[..want.len()], want);
+        let above: Option<Things> = get!(s.window, accessibilityChildren);
+        assert!(above.unwrap().iter().any(|e| id(e) == "title"), "the window passes on what its view holds");
+        let (modes, hard) = (s.find("modes"), s.find("hard"));
+        assert_eq!(ids(get!(modes, accessibilityChildren)), ["easy", "hard"]);
+        let parent: Option<Thing> = get!(hard, accessibilityParent);
+        assert!(std::ptr::eq(&*parent.unwrap(), &*modes), "each element is one object");
+        for question in [sel!(accessibilityParent), sel!(accessibilityWindow), sel!(accessibilityTopLevelUIElement)] {
+            // SAFETY: These three take nothing and give an object.
+            let got: Option<Thing> = unsafe { msg_send_id![&*modes, performSelector: question] };
+            assert!(std::ptr::eq(&*got.unwrap(), (&raw const *s.window).cast()), "{question:?}");
+        }
+        for (name, role, subrole) in [
+            ("title", "AXHeading", ""),
+            ("go", "AXButton", ""),
+            ("count", "AXStaticText", ""),
+            ("captions", "AXCheckBox", "AXSwitch"),
+            ("modes", "AXRadioGroup", ""),
+            ("easy", "AXRadioButton", ""),
+            ("music", "AXSlider", ""),
+            ("health", "AXLevelIndicator", ""),
+            ("quality", "AXPopUpButton", ""),
+            ("visitor", "AXTextField", ""),
+            ("notes", "AXTextArea", ""),
+            ("scroller", "AXList", "AXContentList"),
+        ] {
+            let e = s.find(name);
+            assert_eq!((text(get!(e, accessibilityRole)).as_str(), text(get!(e, accessibilitySubrole)).as_str()), (role, subrole), "{name}");
+            // In the language of the computer.
+            assert!(!text(get!(e, accessibilityRoleDescription)).is_empty(), "{name}");
+        }
+        let e = |id| s.find(id);
+        assert_eq!((text(get!(e("title"), accessibilityLabel)).as_str(), number(&e("title"))), ("Options", 1.));
+        assert_eq!((says(&e("count")).as_str(), text(get!(e("count"), accessibilityLabel)).as_str()), ("Pressed 0", ""));
+        assert_eq!((text(get!(e("captions"), accessibilityHelp)).as_str(), number(&e("captions"))), ("Shows what is said", 0.));
+        assert_eq!((number(&e("easy")), number(&e("hard")), says(&e("quality")).as_str()), (1., 0., "Low"));
+        assert_eq!((number(&e("health")), text(get!(e("health"), accessibilityValueDescription)).as_str()), (20., "20 of 50"));
+        let (enabled, dimmed): (bool, bool) = (ask!(e("go"), isAccessibilityEnabled), ask!(e("never"), isAccessibilityEnabled));
+        assert!(enabled && !dimmed);
+        assert!(allowed(&e("go"), sel!(accessibilityPerformPress)) && !allowed(&e("title"), sel!(accessibilityPerformPress)));
+        assert!(allowed(&e("music"), sel!(setAccessibilityValue:)) && !allowed(&e("health"), sel!(setAccessibilityValue:)));
+        assert!(!allowed(&e("go"), sel!(accessibilityNumberOfCharacters)) && !allowed(&e("go"), sel!(accessibilityURL)));
+
+        // The hidden window lies 100 points from the left and 50 from the bottom, and is 800 high.
+        let place = |of: &AnyObject| -> NSRect { ask!(of, accessibilityFrame) };
+        assert_eq!(place(&e("title")), NSRect::new(NSPoint::new(100., 830.), NSSize::new(200., 20.)));
+        for name in ["title", "hard", "music", "notes"] {
+            let at = place(&e(name));
+            let hit: Option<Thing> = get!(s.view, accessibilityHitTest: NSPoint::new(at.origin.x + at.size.width / 2., at.origin.y + at.size.height / 2.));
+            assert_eq!(id(&hit.unwrap()), name);
+        }
+        for screen in NSScreen::screens(MainThreadMarker::new().unwrap()) {
+            let to = screen.frame().origin;
+            // SAFETY: It moves a window that nobody sees.
+            unsafe { s.window.setFrameOrigin(NSPoint::new(to.x + 7., to.y + 9.)) };
+            let from = s.window.frame().origin;
+            assert_eq!(place(&e("title")).origin, NSPoint::new(from.x, from.y + 780.), "on every monitor");
+        }
+
+        // Playing. All of it goes the way of a key or a click.
+        let press = |s: &mut Screen, name: &str| -> (bool, Vec<String>) { (ask!(s.find(name), accessibilityPerformPress), s.told()) };
+        let (done, told) = press(&mut s, "go");
+        assert!(done && told.contains(&"AXValueChanged:count".into()), "{told:?}");
+        assert_eq!(told.last().unwrap(), "AXAnnouncementRequested:Saved 1:50", "messages come last");
+        assert!(!press(&mut s, "never").0 && !press(&mut s, "title").0);
+        let told = press(&mut s, "captions").1;
+        assert_eq!(told, ["AXValueChanged:captions", "AXFocusedUIElementChanged:captions"]);
+        assert_eq!(number(&s.find("captions")), 1.);
+        let focus: Option<Thing> = get!(s.view, accessibilityFocusedUIElement);
+        assert!(id(&focus.unwrap()) == "captions" && ask!(s.find("captions"), isAccessibilityFocused));
+        press(&mut s, "hard");
+        assert_eq!((number(&s.find("easy")), number(&s.find("hard"))), (0., 1.));
+        let up: bool = ask!(s.find("music"), accessibilityPerformIncrement);
+        assert!(up && s.told().contains(&"AXValueChanged:music".into()) && number(&s.find("music")) == 6.);
+        for _ in 0..4 {
+            let up: bool = ask!(s.find("music"), accessibilityPerformIncrement);
+            assert!(up);
+            s.told();
+        }
+        assert_eq!(number(&s.find("music")), 10., "and stays at the end");
+        let _: () = ask!(s.find("music"), setAccessibilityValue: &*NSNumber::new_f64(3.));
+        s.told();
+        assert_eq!(s.game.state("music"), json!(4));
+        let _: () = ask!(s.find("go"), setAccessibilityFocused: true);
+        assert_eq!(s.told(), ["AXFocusedUIElementChanged:go"]);
+
+        // Out of sight, until it is asked for.
+        let actions = |s: &Screen, name: &str| -> Vec<String> {
+            let names: Option<Retained<NSArray<NSString>>> = get!(s.find(name), accessibilityActionNames);
+            names.unwrap().iter().map(|n| n.to_string()).collect()
+        };
+        assert!(actions(&s, "row9") == ["AXScrollToVisible"] && actions(&s, "go").is_empty());
+        let below = |s: &Screen| place(&s.find("row9")).origin.y < place(&s.find("scroller")).origin.y;
+        assert!(below(&s));
+        let _: () = ask!(s.find("row9"), accessibilityPerformAction: &*NSString::from_str("AXScrollToVisible"));
+        s.told();
+        assert!(!below(&s) && s.game.state("picked").is_null());
+
+        // A list that opens, and the choice the player is on.
+        let _: () = ask!(s.find("quality"), setAccessibilityExpanded: true);
+        let told = s.told();
+        assert!(told.contains(&"AXExpandedChanged:quality".into()) && told.last().unwrap().starts_with("AXFocusedUIElementChanged:"), "{told:?}");
+        let menu: Option<Things> = get!(s.find("quality"), accessibilityChildren);
+        let menu = menu.unwrap().get_retained(0).unwrap();
+        assert_eq!(text(get!(menu, accessibilityRole)), "AXMenu");
+        let choices: Option<Things> = get!(menu, accessibilityChildren);
+        let choices = choices.unwrap();
+        assert_eq!(choices.iter().map(|c| text(get!(c, accessibilityLabel))).collect::<Vec<_>>(), ["Low", "High", "Ultra"]);
+        let chosen: Option<Things> = get!(s.find("quality"), accessibilitySelectedChildren);
+        assert_eq!(chosen.unwrap().iter().map(|c| text(get!(c, accessibilityLabel))).collect::<Vec<_>>(), ["Low"]);
+        let high = choices.get_retained(1).unwrap();
+        same(ask!(high, accessibilityIndex), 1isize);
+        let _: () = ask!(high, setAccessibilitySelected: true);
+        let told = s.told();
+        assert!(told.iter().filter(|t| t.starts_with("AXUIElementDestroyed:")).count() == 4 && says(&s.find("quality")) == "High", "{told:?}");
+        // The choice has gone, and a reader that still holds it gets nothing.
+        assert!(text(get!(high, accessibilityLabel)).is_empty() && text(get!(high, accessibilityRole)) == "AXUnknown" && !allowed(&high, sel!(accessibilityPerformPress)));
+        let press_again: bool = ask!(high, accessibilityPerformPress);
+        assert!(!press_again);
+
+        // A field and its text, in units of UTF-16.
+        let field = s.find("visitor");
+        same(ask!(field, accessibilityNumberOfCharacters), 9isize);
+        assert_eq!(says(&field), "Ada 👩‍🚀");
+        same(ask!(field, accessibilityRangeForIndex: 6isize), NSRange::new(4, 5));
+        let _: () = ask!(field, setAccessibilityValue: &*NSString::from_str("Grace 👩‍🚀 Hopper"));
+        let told = s.told();
+        assert!(told.contains(&"AXValueChanged:visitor".into()), "{told:?}");
+        let _: () = ask!(field, setAccessibilitySelectedTextRange: NSRange::new(6, 5));
+        let told = s.told();
+        assert!(told.contains(&"AXSelectedTextChanged:visitor".into()), "{told:?}");
+        assert_eq!((text(get!(field, accessibilitySelectedText)).as_str(), s.game.state("mark")), ("👩‍🚀", json!([6, 7])));
+        same(ask!(field, accessibilitySelectedTextRange), NSRange::new(6, 5));
+        assert_eq!(text(get!(field, accessibilityStringForRange: NSRange::new(12, 6))), "Hopper");
+        assert_eq!(text(get!(field, accessibilityStringForRange: NSRange::new(12, 7))), "");
+        let styled: Option<Retained<NSAttributedString>> = get!(field, accessibilityAttributedStringForRange: NSRange::new(0, 5));
+        assert_eq!(styled.unwrap().string().to_string(), "Grace");
+        let (whole, word): (NSRect, NSRect) = (place(&field), ask!(field, accessibilityFrameForRange: NSRange::new(12, 6)));
+        assert!(word.size.width > 20. && word.origin.x > whole.origin.x && word.origin.x + word.size.width < whole.origin.x + whole.size.width, "{word:?} in {whole:?}");
+        let caret: NSRect = ask!(field, accessibilityFrameForRange: NSRange::new(12, 0));
+        assert!(caret.size.width == 0. && caret.size.height > 10. && (caret.origin.x - word.origin.x).abs() < 0.1, "{caret:?}");
+        let middle = NSPoint::new(word.origin.x + 1., word.origin.y + word.size.height / 2.);
+        same(ask!(field, accessibilityRangeForPosition: middle), NSRange::new(12, 0));
+        // It wraps, so the second of its three lines begins within a sentence.
+        let notes = s.find("notes");
+        let line = |n: isize| -> String {
+            let range: NSRange = ask!(notes, accessibilityRangeForLine: n);
+            text(get!(notes, accessibilityStringForRange: range))
+        };
+        assert!(line(0).starts_with("The quick") && line(1).ends_with("dog.\n") && line(2) == "It sleeps now." && line(3).is_empty(), "{:?}", [line(0), line(1), line(2)]);
+        same(ask!(notes, accessibilityLineForIndex: 45isize), 2isize);
+        same(ask!(notes, accessibilityLineForIndex: 0isize), 0isize);
+
+        // A question to the player.
+        let told = press(&mut s, "ask").1;
+        assert!(told.contains(&"AXFocusedUIElementChanged:no".into()) && told.iter().any(|t| t.starts_with("AXLayoutChanged:")), "{told:?}");
+        let sure = s.find("sure");
+        assert_eq!((text(get!(sure, accessibilitySubrole)).as_str(), text(get!(sure, accessibilityLabel)).as_str()), ("AXDialog", "Leave the game?"));
+        println!("the dialog is a {}", text(get!(sure, accessibilityRoleDescription)));
+        assert!(ask!(sure, isAccessibilityModal) && s.all().iter().all(|e| id(e) != "go"));
+        press(&mut s, "no");
+        assert!(s.game.errors.is_empty(), "{:?}", s.game.errors);
+
+        // A reader waits for each answer before it asks for the next thing. A frame has to answer many.
+        let view = Retained::as_ptr(&s.view) as usize;
+        let reader = std::thread::spawn(move || {
+            for _ in 0..200 {
+                // SAFETY: The view outlives the thread, and what it is asked runs on the first thread.
+                let _: () = unsafe { msg_send![view as *const AnyObject, performSelectorOnMainThread: sel!(accessibilityFocusedUIElement), withObject: std::ptr::null::<AnyObject>(), waitUntilDone: true] };
+            }
+        });
+        let mut frames = 0;
+        while !reader.is_finished() && frames < 1000 {
+            s.game.frame();
+            frames += 1;
+        }
+        println!("200 questions in {frames} frames");
+        assert!(frames < 100);
+        s.told();
+
+        // Nobody asks for a while. Only the focus is still reported, for those that wait for it.
+        let board = s.game.reader.board.clone();
+        *lock(&board.called) = Instant::now().checked_sub(macos::PATIENCE * 2).unwrap();
+        s.told();
+        assert!(!s.game.reader.listening());
+        board.press(node(&board.look().1, "captions").key).unwrap();
+        board.rest();
+        assert_eq!(s.told(), ["AXFocusedUIElementChanged:captions"]);
+        assert!(!s.game.reader.listening(), "AppKit itself asks nothing");
+        assert!(!s.find("captions").class().name().is_empty() && s.game.reader.listening());
+
+        // The window goes away, and a reader still holds something.
+        let go = s.find("go");
+        let adapter = s.adapter.clone();
+        drop(s.game);
+        assert!(adapter.posted.take().iter().any(|t| t.starts_with("AXUIElementDestroyed:")));
+        let own: Option<Things> = get!(s.view, accessibilityChildren);
+        assert_eq!(own.map_or(0, |a| a.len()), 0);
+        drop((adapter, s.adapter));
+        assert!(text(get!(go, accessibilityLabel)).is_empty());
+    }
+    fn measure() {
+        let mut s = Screen::open(486);
+        for _ in 0..200 {
+            s.game.frame();
+        }
+        // What the interface itself pays for its list, with what is out of sight only for a reader.
+        let list = |game: &Game| {
+            let begun = Instant::now();
+            for _ in 0..20 {
+                std::hint::black_box(game.surface.tree.semantics());
+            }
+            (begun.elapsed() / 20, game.rows.as_array().unwrap().len())
+        };
+        println!("nobody asks: {:?} a frame, and {:?} for the list", s.game.usual(), list(&s.game));
+        assert!(!s.game.reader.listening() && s.game.usual() < Duration::from_millis(1));
+        s.all();
+        s.told();
+        let (mut rounds, mut reports, mut still) = (vec![], vec![], vec![]);
+        for _ in 0..20 {
+            let begun = Instant::now();
+            let all = s.all();
+            for e in &all {
+                let _ = (text(get!(e, accessibilityRole)), text(get!(e, accessibilityLabel)), place_of(e), allowed(e, sel!(accessibilityPerformPress)));
+            }
+            rounds.push(begun.elapsed() / all.len() as u32);
+            let _: bool = ask!(all[1], accessibilityPerformPress);
+            std::thread::sleep(Duration::from_millis(35));
+            // Without the time that a frame gives to further questions.
+            *lock(&s.game.reader.board.called) = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            s.game.spent.clear();
+            s.game.frame();
+            reports.push(s.game.usual());
+            s.game.frame();
+            still.push(*s.game.spent.last().unwrap());
+            assert!(all.len() >= 500);
+        }
+        let middle = |mut all: Vec<Duration>| {
+            all.sort_unstable();
+            all[all.len() / 2]
+        };
+        println!("somebody asks: {:?} for the list", list(&s.game));
+        println!("a reader takes {:?} an element, a frame with a change {:?}, one without {:?}", middle(rounds), middle(reports), middle(still));
+    }
+    fn place_of(of: &AnyObject) -> NSRect {
+        ask!(of, accessibilityFrame)
+    }
 }

@@ -2,13 +2,15 @@
 //!
 //! The interface already knows the name, role, state and reading order of every element. The game leaves
 //! that list here whenever it changes, which only moves a pointer. When a reader asks, [`Board::tree`]
-//! makes a [`Tree`] of it on the reader's own thread. What a reader does comes back as interface events and
-//! waits here for the next frame. So neither side ever waits for the other.
+//! makes a [`Tree`] of it on the thread that asks. What a reader does comes back as interface events and
+//! waits here for the next frame. So neither side waits for the other, unless a system asks on the game's own
+//! thread.
 //!
 //! This file knows nothing about any system. Each system gets an adapter that translates a [`Tree`], the
-//! [`Change`]s between two of them and what its readers ask for. So far there is one for
-//! [`windows`].
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+//! [`Change`]s between two of them and what its readers ask for. There is one for Windows and one for
+//! macOS.
+// Only Windows uses all of it. Readers on macOS find the words of a text themselves, for example.
+#![cfg_attr(not(windows), allow(dead_code))]
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -19,11 +21,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(test)]
 mod tests;
 mod text;
 #[cfg(windows)]
 pub mod windows;
+#[cfg_attr(not(windows), allow(unused_imports))]
 pub use text::{Text, Unit};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -98,6 +103,13 @@ pub struct Node {
     pub range: Option<Range>,
     pub text: Option<Arc<Text>>,
     pub scroll: Option<Scroll>,
+}
+impl Node {
+    /// Whether a reader stops here. A box or picture without a name says nothing. What is in it still counts.
+    pub fn counts(&self) -> bool {
+        let plain = matches!(self.role.as_str(), "group" | "region" | "text" | "label" | "img");
+        !plain || self.press != Press::Nothing || self.live != Live::Off || !self.name.is_empty()
+    }
 }
 #[derive(Default)]
 pub struct Tree {
@@ -450,6 +462,12 @@ impl Board {
     fn quiet(&self) -> Duration {
         lock(&self.called).elapsed()
     }
+    /// What has the keyboard, by its name in the interface.
+    #[cfg(target_os = "macos")]
+    fn focused(&self) -> Option<Arc<str>> {
+        let shown = lock(&self.shown);
+        shown.1.front.then(|| shown.1.focus.clone())
+    }
     /// Give the game something to do, on an element that has to be in sight for it.
     fn ask(&self, tree: &Tree, node: &Node, events: impl IntoIterator<Item = Value>) -> Result<(), Refused> {
         // The interface refuses such an event as well, but would show it as an error of the game.
@@ -480,7 +498,7 @@ impl Board {
     pub fn focus(&self, key: u32) -> Result<(), Refused> {
         self.act(key, |n| match n.focusable {
             true => Ok(vec![json!({"type":"focus","node":n.id})]),
-            // Windows asks for this before it chooses from a list.
+            // Readers ask for this before they choose from a list.
             false if n.interactive => Ok(vec![]),
             false => Err(Refused::Unfit),
         })
@@ -533,7 +551,9 @@ impl ScreenReader {
         let board = Board::new();
         #[cfg(windows)]
         windows::open(window, &board);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        macos::open(window, &board);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = window;
         Self { board }
     }
@@ -543,6 +563,9 @@ impl ScreenReader {
     }
     pub fn show(&self, rows: &Arc<Value>, focus: &str, ratio: f64, front: bool) {
         self.board.show(rows, focus, ratio, front);
+        // There, readers ask and hear of changes on this thread.
+        #[cfg(target_os = "macos")]
+        macos::report(&self.board);
     }
     /// What readers want from the interface since the last call.
     pub fn asked(&self) -> Vec<Value> {
@@ -550,5 +573,11 @@ impl ScreenReader {
             return vec![];
         }
         std::mem::take(&mut lock(&self.board.asked))
+    }
+}
+#[cfg(target_os = "macos")]
+impl Drop for ScreenReader {
+    fn drop(&mut self) {
+        macos::close(&self.board);
     }
 }

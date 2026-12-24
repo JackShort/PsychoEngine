@@ -297,9 +297,6 @@ fn has(node: &Node, pattern: UIA_PATTERN_ID) -> bool {
 fn value(tree: &Tree, node: &Node, property: UIA_PROPERTY_ID) -> VARIANT {
     let count = |v: Option<i32>| v.map_or_else(VARIANT::default, VARIANT::from);
     let words = |s: &str| if s.is_empty() { VARIANT::default() } else { VARIANT::from(BSTR::from(s)) };
-    // A box or picture without a name says nothing. What is in it still counts.
-    let plain = matches!(node.role.as_str(), "group" | "region" | "text" | "label" | "img");
-    let counts = !plain || node.press != Press::Nothing || node.live != Live::Off || !node.name.is_empty();
     match property {
         UIA_NamePropertyId => words(&tree.spoken(node)),
         UIA_ControlTypePropertyId => control(node).0.into(),
@@ -307,7 +304,7 @@ fn value(tree: &Tree, node: &Node, property: UIA_PROPERTY_ID) -> VARIANT {
         UIA_AriaRolePropertyId => words(&node.role),
         UIA_FrameworkIdPropertyId => words("PsychoEngine"),
         UIA_HelpTextPropertyId | UIA_FullDescriptionPropertyId => words(&node.description),
-        UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => counts.into(),
+        UIA_IsControlElementPropertyId | UIA_IsContentElementPropertyId => node.counts().into(),
         UIA_IsEnabledPropertyId => (!node.disabled).into(),
         UIA_IsKeyboardFocusablePropertyId => (node.focusable && !node.disabled).into(),
         UIA_HasKeyboardFocusPropertyId => tree.focused().is_some_and(|f| f.key == node.key).into(),
