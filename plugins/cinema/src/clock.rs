@@ -6,7 +6,7 @@ use super::*;
 use glam::{DQuat, DVec3, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use timeline::{BUSES, Shot};
-use checkpoint::{Ledger, Mark, STEP, Shelf};
+use checkpoint::{Digests, Ledger, Mark, STEP, Shelf};
 use std::cell::{Cell, OnceCell, RefCell};
 
 #[path="sound.rs"]
@@ -383,6 +383,7 @@ impl Take {
         let mut states = vec![];
         levels.enter(layout, &run)?;
         ledger.note(&run, 0, tracker.as_mut(), 0);
+        ledger.hashes.push(run.state.digest());
         // A recording ends with a digest to compare. Any other take goes over
         // its last known stretch again to show that it still agrees.
         let mut proof = if order.pinned.is_none() { marks.pop() } else { None };
@@ -408,6 +409,7 @@ impl Take {
         let rows = (0..=ticks / STEP).map(|_| OnceCell::new()).collect::<Vec<_>>();
         let mut stretch = vec![Row::read(names, levels.scene(start), &run.state)?];
         let mut part = Ledger::default();
+        let mut digests = Digests::default();
         let mut shifts = ledger.shifts.last().copied().unwrap_or(0);
         for tick in start + 1..=ticks {
             let previous = run.events.len();
@@ -417,9 +419,11 @@ impl Take {
             );
             levels.enter(layout, &run)?;
             part.note(&run, previous, tracker.as_mut(), shifts);
+            digests.add(&run.state);
             levels.commit(part.visits.last().and_then(Option::as_ref))?;
             shifts = part.shifts.last().copied().unwrap_or(0);
             if tick % STEP == 0 {
+                part.hashes = digests.take();
                 let index = states.len();
                 let _ = rows[index].set(std::mem::take(&mut stretch));
                 let mark = Mark { ledger: std::mem::take(&mut part), state: checkpoint::State::of(&run)? };
@@ -434,6 +438,7 @@ impl Take {
             stretch.push(Row::read(names, levels.scene(tick), &run.state)?);
         }
         let _ = rows[(ticks / STEP) as usize].set(stretch);
+        part.hashes = digests.take();
         ledger.append(part);
         run.state.invariant().map_err(anyhow::Error::msg)?;
         let recording = run.recording();
@@ -776,7 +781,17 @@ impl Director<'_> {
         if let Some(id) = shot.camera.as_deref() {
             let fov = if id == "game" {
                 let lens = |tick| self.take.row(tick)?.lens.as_ref().context("missing game camera");
-                let lens = lens(tick)?.interpolated(lens(tick.saturating_sub(1))?, alpha as f32);
+                let last = tick.saturating_sub(1);
+                let (now, mut old) = (lens(tick)?, lens(last)?.clone());
+                // Each tick's camera counts in the frame of that tick.
+                let moved = self.take.frames[last as usize] != self.take.frames[tick as usize] && self.take.levels.continuous(last, tick);
+                if moved {
+                    let shift = self.take.moved(last, tick).as_vec3();
+                    for place in [&mut old.eye, &mut old.target] {
+                        *place = (Vec3::from_array(*place) + shift).to_array();
+                    }
+                }
+                let lens = now.across(&old, alpha as f32, moved);
                 eye = Vec3::from_array(lens.eye).as_dvec3();
                 target = Vec3::from_array(lens.target).as_dvec3();
                 roll = lens.roll as f64;

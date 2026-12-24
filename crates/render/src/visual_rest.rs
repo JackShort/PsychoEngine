@@ -1,0 +1,217 @@
+//! What the planner keeps of an actor that rests. Working out how a piece
+//! looks takes most of the time that it costs, and gives the same answer in
+//! every frame. Culling, drawing and the wind still ask about every frame.
+//!
+//! A kept piece is made again when
+//! - the `Look` of its actor differs from that of the last frame: it moved,
+//!   changed its colour, faded, was hidden or has overrides or an animation,
+//! - its part changes to or from the detailed mesh, or leaves the traced scene,
+//! - `Planner::forget` runs: the origin of the world moved, materials were
+//!   read again or a detailed mesh has loaded.
+use super::*;
+
+/// All that decides how the parts of an actor look, apart from the parts
+/// themselves. Equal looks give equal pieces.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Look {
+    parent: Mat4,
+    tag: u32,
+    tint: [f32; 3],
+    emission: f32,
+    opacity: f32,
+    section_mask: Option<u32>,
+    roughness: Option<f32>,
+    metallic: Option<f32>,
+    wetness: Option<f32>,
+    wetness_direct: Option<bool>,
+    layer_blend: Option<f32>,
+    layer_blend_offset: Option<f32>,
+    beyond: bool,
+}
+impl Look {
+    /// `None` for an actor whose look is more than plain numbers.
+    pub fn new(root: &Root, state: &world::Presentation, parent: Mat4, driven: bool) -> Option<Self> {
+        (state.materials.is_empty() && state.animation.is_none()).then(|| Self {
+            parent,
+            tag: root.tag,
+            tint: state.tint,
+            emission: state.emission,
+            opacity: state.opacity,
+            section_mask: driven.then_some(state.section_mask),
+            roughness: state.roughness,
+            metallic: state.metallic,
+            wetness: state.wetness,
+            wetness_direct: state.wetness_direct,
+            layer_blend: state.layer_blend,
+            layer_blend_offset: state.layer_blend_offset,
+            beyond: root.home.as_ref().is_some_and(|h| h.far),
+        })
+    }
+}
+/// A box of the bounce light and the planes that tighten it.
+pub(super) type Leaf = (BoxProxy, Option<BoxProxy>);
+/// How a piece stands in the bounce light: as one box, or as several while
+/// there is room for them.
+#[derive(Default)]
+pub(super) struct Leaves {
+    pub whole: Option<Leaf>,
+    pub split: Vec<Leaf>,
+    /// The room that the split ones ask for. The largest number keeps it whole.
+    pub count: usize,
+}
+/// A piece as it is drawn, whether it is in view or not.
+#[derive(Clone, Copy)]
+pub(super) struct Made {
+    /// With its place as that of the last frame, and glowing steadily.
+    pub object: Object,
+    pub start: u32,
+    pub count: u32,
+    pub program: Program,
+    pub masked: bool,
+    pub deferred: bool,
+    /// Drawn after everything solid.
+    pub clear: bool,
+    pub foliage: bool,
+    pub strand: bool,
+    pub slab: bool,
+    pub wind: bool,
+    /// Its material moves its vertices.
+    pub bulges: bool,
+    pub custom_masked: bool,
+    pub shadow_masked: bool,
+    pub shadow_master: u32,
+    pub family: usize,
+    pub weight: f32,
+    pub roughness: f32,
+    pub glow_map: u32,
+    pub texture: Option<u32>,
+    pub emissive: Option<u32>,
+    pub relief: Option<u32>,
+    pub second: Option<u32>,
+    /// Of all that shapes its shadow, but for the wind and what bends it.
+    pub stamp: u64,
+}
+/// Where a piece is seen this frame.
+#[derive(Clone, Copy)]
+pub(super) struct Hits {
+    pub visible: bool,
+    /// By the shadow maps of lamps.
+    pub near: bool,
+    pub cascades: [bool; crate::cascades::CASCADES],
+}
+impl Hits {
+    pub fn sun(&self) -> bool {
+        self.cascades.contains(&true)
+    }
+    pub fn any(&self) -> bool {
+        self.visible || self.near || self.sun()
+    }
+}
+/// A piece on its way to the lists of this frame.
+pub(super) struct Sent {
+    pub made: Made,
+    pub hits: Hits,
+    pub matrix: Mat4,
+    pub old: Mat4,
+    pub bounds: Bounds,
+    /// The bounds with the plants pressed down.
+    pub reach: Bounds,
+    pub joints: u32,
+    pub morph: u32,
+    pub sim: bool,
+}
+/// A piece worked out in this frame that nobody keeps. One that is out of
+/// view still stands in the bounce light.
+pub(super) struct Fresh {
+    pub index: usize,
+    pub leaves: Option<Leaves>,
+    pub made: Option<Sent>,
+}
+pub(super) struct Row {
+    /// The box of a piece that sways, in still air.
+    still: Option<(Bounds, art::visual::wind::Wind)>,
+    /// In the world and in the wind of this frame, without and with the bends.
+    pub bounds: Bounds,
+    pub reach: Bounds,
+    /// Whether the rest of the row is known.
+    pub ready: bool,
+    pub leaves: Option<Leaves>,
+    /// `None` for a piece that cannot be seen at all.
+    pub made: Option<Made>,
+}
+impl Row {
+    /// Its one box in the bounce light, which grows with the wind.
+    pub fn whole(&self, mut proxy: BoxProxy) -> BoxProxy {
+        if self.still.is_some() {
+            let (lo, hi) = thick(self.bounds);
+            proxy.min[..3].copy_from_slice(&lo.to_array());
+            proxy.max[..3].copy_from_slice(&hi.to_array());
+        }
+        proxy
+    }
+}
+/// The corners of a box that the bounce light cannot miss.
+pub(super) fn thick(b: Bounds) -> (Vec3, Vec3) {
+    let half = ((b.hi - b.lo) * 0.5).max(Vec3::splat(0.015));
+    (b.center() - half, b.center() + half)
+}
+/// The pieces of a part without a skeleton.
+pub(super) struct Rest {
+    bounds: Bounds,
+    sways: bool,
+    /// What the rows were made for: where the detailed mesh starts if that is
+    /// drawn, and whether the traced scene holds the part.
+    made_for: (Option<u32>, bool),
+    pub rows: Vec<Row>,
+}
+impl Rest {
+    /// Keep the boxes of a part whose pieces stay as they are for as long as
+    /// its actor does. `now` has them as they are in this wind.
+    pub fn new(model: &Model, volume: &[Volume], place: Mat4, pose: &Pose, now: &[(Mat4, Bounds, Option<Bounds>, Bounds)], wind: f32) -> Option<Self> {
+        let suits = model.rig.is_empty() && model.strand_pixels <= 0.
+            && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
+        let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach))| Row {
+            still: piece.material.wind.map(|w| (volume.in_world(place, pose, None, None), w)),
+            bounds, reach, ready: false, leaves: None, made: None,
+        }).collect();
+        let sways = rows.iter().any(|r| r.still.is_some());
+        let mut all = Bounds::default();
+        rows.iter().for_each(|r| all.union(r.bounds));
+        // More than the wind moves a piece that this does not lead back to.
+        // One that small may be too small for the bounce light at times.
+        let holds = rows.iter().all(|r| r.still.is_none_or(|(b, w)| b.radius() > 0.015 && blown(b, w, wind) == r.bounds));
+        (suits && holds).then_some(Self { bounds: all, sways, made_for: (None, false), rows })
+    }
+    /// Move the plants to this wind. Returns the bounds without and with the bends.
+    pub fn blow(&mut self, wind: f32, bends: &[crate::bends::Row]) -> (Bounds, Bounds) {
+        if !self.sways {
+            return (self.bounds, self.bounds);
+        }
+        let (mut all, mut seen) = (Bounds::default(), Bounds::default());
+        for row in &mut self.rows {
+            if let Some((still, w)) = row.still {
+                row.bounds = blown(still, w, wind);
+                let (lo, hi) = crate::bends::pad(bends, row.bounds.lo, row.bounds.hi);
+                row.reach = Bounds { lo, hi };
+            }
+            all.union(row.bounds);
+            seen.union(row.reach);
+        }
+        (all, seen)
+    }
+    /// Forget the rows when they were made for something else.
+    pub fn fit(&mut self, high: Option<u32>, traced: bool) {
+        if std::mem::replace(&mut self.made_for, (high, traced)) != (high, traced) {
+            self.rows.iter_mut().for_each(|r| r.ready = false);
+        }
+    }
+}
+/// The box of a piece in still air, as far as this wind can move it.
+pub(super) fn blown(mut still: Bounds, by: art::visual::wind::Wind, wind: f32) -> Bounds {
+    let reach = by.max_displacement(wind);
+    if reach > 0. {
+        still.lo -= Vec3::splat(reach);
+        still.hi += Vec3::splat(reach);
+    }
+    still
+}

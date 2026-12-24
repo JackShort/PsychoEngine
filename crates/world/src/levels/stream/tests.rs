@@ -965,12 +965,19 @@ fn a_run_resumes_from_the_state_that_a_digest_covered() {
         r
     };
     let (mut whole, mut rooms) = (start(), tracker());
-    let mut rows = vec![];
+    let (mut rows, mut states) = (vec![], vec![]);
     for tick in 0..=560 {
         if tick > 0 {
             whole.step().unwrap()
         }
+        states.push(whole.state.clone());
         rows.push((whole.saved().unwrap(), rooms.tick(&whole, tick), whole.frame_shift(), whole.events.len()));
+    }
+    // Bodies are formatted once and copied from then on, and neither a save nor a digest shows it.
+    for ((state, digest), row) in states.iter().zip(crate::State::digests(&states)).zip(&rows) {
+        let plain = serde_json::to_vec(state).unwrap();
+        assert!(row.0.strip_prefix(&plain[..]).is_some_and(|rest| rest[0] == b'\n'), "{}", state.tick);
+        assert_eq!((&digest, &state.digest()), (&crate::digest(&plain), &digest), "{}", state.tick);
     }
     let fades = (1..560).filter(|&t| rows[t].1.first().is_some_and(|r| r.level < 1.)).collect::<Vec<_>>();
     assert!(fades.len() > 10 && rows[100].2 != rows[300].2);
@@ -1275,6 +1282,11 @@ fn plugins_move_their_places_with_the_frame_origin() {
     let mut again = open(40., false);
     again.restore(&recording).unwrap();
     assert_eq!((again.state.digest(), buoy(&again).at), (end, buoy(&r).at));
+    // The renderer reads the settings of every plugin from the shell.
+    let mut p = world(IDLE, [0, 0, 0], 4, 32, [0.; 3]);
+    p.game.plugin_configs = ["test.harbour", "ocean"].map(|id| (id.to_string(), json!({}))).into();
+    let w = Arc::new(World::new(Arc::new(p.clone())).unwrap());
+    assert_eq!(region::shell(&w, "start").unwrap().game.plugin_configs, p.game.plugin_configs);
     // Nothing is called in a world that stays where it is.
     let mut still = open(0., false);
     still.advance(120).unwrap();

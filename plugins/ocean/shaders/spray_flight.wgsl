@@ -17,7 +17,7 @@
 var<workgroup> readings: array<atomic<u32>, 13>;
 
 fn spraySeafloor(p: vec2f) -> f32 {
-    let g = clamp((p + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
+    let g = clamp((p - sea[7].xy + 64.0) * 2.0, vec2f(0.0), vec2f(255.0));
     let i = min(vec2u(g), vec2u(254u));
     let a = g - vec2f(i);
     let j = i.y * 256u + i.x;
@@ -37,7 +37,7 @@ fn sprayRand(n: u32) -> f32 {
 fn sprayLevel(p: vec2f) -> f32 {
     return sea[0].x
         + wavesSample(fftLong, fftMid, fftShort, oRepeat, p).x
-        + coastalSample(coast, oClamp, p).x;
+        + coastalSample(coast, oClamp, p - sea[7].xy).x;
 }
 
 fn sprayWind() -> vec2f {
@@ -130,8 +130,9 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
     }
 
     let wave = wavesSample(fftLong, fftMid, fftShort, oRepeat, p);
-    let shore = coastalSample(coast, oClamp, p);
-    let coupled = interactionSample(wake, oClamp, p);
+    let near = p - sea[7].xy;
+    let shore = coastalSample(coast, oClamp, near);
+    let coupled = interactionSample(wake, oClamp, near);
     let waterY = sea[0].x + wave.x + shore.x;
     let bedY = spraySeafloor(p);
     if (waterY <= bedY + 0.006) { return; }
@@ -144,7 +145,7 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
     if (source == 0u) {
         let steep = length(wave.zw) + 0.048 * max(0.0, wave.y);
         let offshore = smoothstep(0.125, 0.34, steep) * smoothstep(0.015, 0.27, wave.x);
-        let outside = smoothstep(57.5, 63.75, max(abs(p.x + 0.25), abs(p.y + 0.25)));
+        let outside = smoothstep(57.5, 63.75, max(abs(near.x + 0.25), abs(near.y + 0.25)));
         intensity = max(shore.y, outside * offshore);
         intensity *= 0.48 + 0.52 * smoothstep(-0.32, 1.2, vertical);
         if (intensity < 0.035) { return; }
@@ -201,6 +202,10 @@ fn emitSpray(index: u32, source: u32, dt: f32) {
 
 fn advanceSpray(index: u32, source: u32) {
     let dt = ocean.clock.y;
+    if (any(ocean.moved.xyz != vec3f(0.0))) {
+        drops[index].positionAge += vec4f(ocean.moved.xyz, 0.0);
+        drops[index].color += vec4f(ocean.moved.xyz, 0.0);
+    }
     let prev = drops[index];
     if (prev.velocityLife.w > 0.0) {
         let mist = prev.data.y > 0.5;

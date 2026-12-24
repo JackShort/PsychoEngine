@@ -111,7 +111,8 @@ struct Frame {
     grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
     grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
     terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
-    origin:vec4f,        // how far the origin of a streamed world has moved since the level opened, in metres
+    origin:vec4f,        // xyz: how far the origin of a streamed world has moved since the level opened, in metres
+                         // w: how far away the ground of a streamed world is drawn, 0 in other worlds
     shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
@@ -327,7 +328,9 @@ fn environment_diffuse(n:vec3f)->vec3f{
         // Hemispherical approximation outside the diffuse probe grids.
         // A solid earth occludes the lower hemisphere, a void does not.
         let openness=select(.5+.5*n.y,1.,f.trail.w>.5);
-        return sky_ambient()*mix(.22,1.,sat(openness));
+        // What sky_ambient is without a sky image. Don't call it: with its read of
+        // sky_diffuse in this branch, Apple's compiler fails on streamed ground.
+        return f.zenith.rgb*f.sky.z*mix(.22,1.,sat(openness));
     }
     let yaw=f.sky.y*TAU;
     let turned=vec3f(cos(yaw)*n.x-sin(yaw)*n.z,n.y,sin(yaw)*n.x+cos(yaw)*n.z);

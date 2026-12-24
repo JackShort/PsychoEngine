@@ -365,7 +365,7 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
     // Two sounds 10 m ahead of the hero, before and after its frame has moved.
     p.game.play.as_mut().unwrap().audio = json!({"cues":{"tap":{"preset":"tap"}}});
     let source = r#"return {step(f){const [x,y,z]=f.actors.hero.translation
-        return {state:{},sounds:f.tick===70||f.tick===170?[{cue:"tap",at:[x+10,y,z]}]:[]}}}"#;
+        return {state:{},camera:{eye:[x,y+3,z+8],target:[x,y+1,z],fov:55},sounds:f.tick===70||f.tick===170?[{cue:"tap",at:[x+10,y,z]}]:[]}}}"#;
     p.scripts.insert(p.game.rules.clone(), source.into());
     let code = world::cook_rules(source).unwrap();
     let mut run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
@@ -376,6 +376,7 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
         ("fixed", json!({"tracks":{"eye":[40,6,9],"target":[30,0,0]},
             "lights":{"key":{"tracks":{"position":[35,4,0],"target":[30,0,0],"lumens":900}}}})),
         ("damped", json!({"follow":"hero","lookAt":"hero","dampingFrames":6,"tracks":{"eye":[0,3,8],"target":[0,1,0]}})),
+        ("game", json!({"camera":"game"})),
     ] {
         let mut shot = shot;
         shot["id"] = json!("a");
@@ -389,15 +390,16 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
         let director = clock::Director { p: &p, seq: &seq, take: &take, width: 1280, height: 720 };
         let cameras = (0..48).map(|f| director.camera(&seq.shots[0], f64::from(f)).unwrap()).collect::<Vec<_>>();
         // At 40 m/s the hero is a frame further in 1.67 m.
-        let step = if label == "damped" { 40. / 24. } else { 0. };
+        let step = if matches!(label, "damped" | "game") { 40. / 24. } else { 0. };
+        // The damping window is cut off at the ends of the shot.
+        let slack = if label == "damped" { step * 0.6 } else { 0. } + 1e-3;
         let mut shifts = 0;
         for pair in cameras.windows(2) {
             let moved = take.moved(pair[0].tick, pair[1].tick);
             shifts += usize::from(moved.x != 0.);
             for (a, b) in [(pair[0].eye, pair[1].eye), (pair[0].target, pair[1].target)] {
                 let way = b - (a + moved);
-                // The damping window is cut off at the ends of the shot.
-                assert!((way.x - step).abs() <= step * 0.6 + 1e-3 && way.y.abs() < 1e-3, "{label} {}: {way}", pair[1].tick);
+                assert!((way.x - step).abs() <= slack && way.y.abs() < 1e-3, "{label} {}: {way}", pair[1].tick);
             }
         }
         assert!(shifts >= 1, "{label}: the frame never moved");
@@ -406,7 +408,7 @@ fn film_cameras_keep_their_place_when_the_frame_origin_moves() {
         let mix = director.audio(&settings).unwrap();
         let ears = mix["listeners"].as_array().unwrap().iter().map(|l| l["eye"][0].as_f64().unwrap()).collect::<Vec<_>>();
         for (i, pair) in ears.windows(2).enumerate().take(46) {
-            assert!((pair[1] - pair[0] - step).abs() <= step * 0.6 + 1e-3, "{label} {i}: {pair:?}");
+            assert!((pair[1] - pair[0] - step).abs() <= slack, "{label} {i}: {pair:?}");
         }
         assert!(mix["listeners"].as_array().unwrap()[1..].iter().all(|l| l["cut"] == false), "{label}");
         let taps = mix["events"].as_array().unwrap().iter().map(|e| e["at"][0].as_f64().unwrap()).collect::<Vec<_>>();

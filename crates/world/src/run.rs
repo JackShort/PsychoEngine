@@ -341,7 +341,7 @@ impl Run{
  /// What `resume` needs to go on from here: the JSON that the digest covers, and after a line
  /// break the births of particles, which it leaves out.
  pub fn saved(&self)->Result<Vec<u8>>{
-    let mut out=serde_json::to_vec(&self.state).map_err(|e|e.to_string())?;
+    let mut out=self.state.text().map_err(|e|e.to_string())?;
     out.push(b'\n');
     if let Some(play)=&self.state.play{serde_json::to_writer(&mut out,&play.emission).map_err(|e|e.to_string())?;}
     Ok(out)
@@ -367,7 +367,7 @@ impl Run{
     self.rewind_rules(None)?;
     self.horizon=self.horizon.max(next.tick);self.state=next;
     self.loading=None;self.cache.clear();self.events.clear();self.receipts.clear();self.paused_error=None;
-    self.sync_level()?;
+    self.sync_level()?;self.state.refresh_plugins(&self.nav)?;
     // So going back to a tick soon after this one does not need the state again.
     self.cache.push_back(Snapshot{state:self.state.clone(),event_count:0,receipt_count:0});
     Ok(())

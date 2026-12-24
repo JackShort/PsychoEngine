@@ -130,6 +130,9 @@ pub struct OceanState {
     pub bodies_frame: [f32; 3],
     /// The same since `config.dry` was given.
     pub dry_frame: [f32; 3],
+    /// The middle in XZ of the 128 m where the coast, foam and wakes are worked out. It stays
+    /// at the origin unless the world is streamed, and follows `cells.focus` there.
+    pub coast: [f32; 2],
 
     // --- Derived deterministic caches (rebuilt on init/tick/restore) ---
     pub basis: Modes,
@@ -138,8 +141,11 @@ pub struct OceanState {
     pub hull_packet: hydro::Packet,
     pub hull_owners: Vec<String>,
     pub compiled_hydrology: CompiledHydrology,
+    /// The ground under the sea.
     pub terrain_snapshot: Terrain,
     pub terrain_digest: String,
+    /// The ground of the live cells, for lakes and rivers, if the sea needs another.
+    pub live_ground: Option<Terrain>,
 }
 
 impl OceanState {
@@ -235,6 +241,7 @@ impl OceanState {
             frame: [0.0; 3],
             bodies_frame: [0.0; 3],
             dry_frame: [0.0; 3],
+            coast: [0.0; 2],
             basis: Modes::EMPTY,
             sea_packet: waves::empty_sea(),
             modes_packet: [[0.0; 4]; 823],
@@ -243,6 +250,7 @@ impl OceanState {
             compiled_hydrology,
             terrain_snapshot,
             terrain_digest,
+            live_ground: None,
         };
         state.rebuild_derived(physics);
         Ok(state)
@@ -288,6 +296,7 @@ impl OceanState {
             rock_off as f32,
             imp_tick_off as f32,
         ];
+        self.sea_packet[7][..2].copy_from_slice(&self.coast);
         self.sea_packet[hull_off..hull_off + hull_count * 4]
             .copy_from_slice(&self.hull_packet[..hull_count * 4]);
         for (i, imp) in self.impulses.iter().enumerate() {
@@ -323,6 +332,7 @@ impl OceanState {
         for frame in [&mut self.frame, &mut self.bodies_frame, &mut self.dry_frame] {
             shift_place(frame, delta);
         }
+        self.coast = (Vec2::from(self.coast) + add.xz()).to_array();
         self.spectral.level += add.y;
         if let Some(authored) = &mut self.config.spectral {
             authored.level += add.y;
@@ -354,6 +364,69 @@ impl OceanState {
         self.rebuild_derived(None);
         self.compiled_hydrology.dry = dry;
         self.compiled_hydrology.wakes = wakes;
+    }
+
+    /// Take the ground as it is now. That of a streamed world comes and goes with its cells: it
+    /// ends with the live ones, and it is that of the layer the frame's origin is in. The sea
+    /// belongs to the layer that the level opened in, and its shore reaches farther.
+    fn take_ground(&mut self, stage: &world::Stage) -> Result<()> {
+        let Some(region) = stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
+            self.terrain_snapshot = stage.terrain.clone();
+            return Ok(());
+        };
+        let (world, origin) = (&region.world, region.origin);
+        let size = world.grid.size as f32;
+        let layer = origin[1] + (self.frame[1] / size).round() as i32;
+        let live = region.cells.iter().map(|c| c[0].abs_diff(origin[0]).max(c[2].abs_diff(origin[2])));
+        let near = world.stream.recenter() + (shelf::SIGHT / size).ceil() as u32;
+        let reach = live.fold(near, u32::max);
+        if !self.spectral_active || layer == origin[1] && region.span / 2 >= reach {
+            self.terrain_snapshot = stage.terrain.clone();
+            self.terrain_digest = format!("{origin:?}+{}", region.span);
+            self.live_ground = None;
+            return Ok(());
+        }
+        let digest = format!("{origin:?}+{layer}+{reach}");
+        if self.terrain_digest != digest {
+            self.terrain_snapshot = world.ground_of(origin, layer, reach)?;
+            self.terrain_digest = digest;
+        }
+        self.live_ground = Some(stage.terrain.clone());
+        Ok(())
+    }
+    pub(crate) fn live_ground(&self) -> &Terrain {
+        self.live_ground.as_ref().unwrap_or(&self.terrain_snapshot)
+    }
+
+    /// Keep the coast around what the cells of a streamed world follow, in steps of 2 m so that
+    /// its half-metre grid lies the same in the world after every step.
+    fn follow(&mut self, ctx: &TickCtx<'_>) {
+        let Some(region) = ctx.stage.level.as_ref().and_then(|level| level.stream.as_ref()) else {
+            return;
+        };
+        let focus = region.world.grid.focus.as_ref().and_then(|id| ctx.poses.get(id));
+        let at = focus.map_or(Vec2::ZERO, |pose| Vec3::from(pose.translation).xz());
+        if (at - Vec2::from(self.coast)).abs().max_element() > 3.0 {
+            let frame = Vec2::from(self.frame_xz());
+            self.coast = (((at - frame) * 0.5).round() * 2.0 + frame).to_array();
+        }
+    }
+
+    /// Take the decks, the wakes and the hulls from the bodies as they are now. Answers with the
+    /// owners of the hulls, which `rebuild_sea_packet` puts into the packet.
+    fn read_bodies(&mut self, terrain: &Terrain, physics: &Physics, tick: u32) -> Vec<u64> {
+        let seconds = tick as f32 / world::HZ as f32;
+        self.compiled_hydrology.update_decks(|id| {
+            let pose = physics.pose(id)?;
+            pose.enabled.then_some((pose.translation, pose.rotation))
+        });
+        self.compiled_hydrology.update_wakes(terrain, Some(physics), seconds);
+        if !self.spectral_active {
+            return Vec::new();
+        }
+        let (keys, owners) = hydro::refresh(&mut self.hull_packet, physics, &self.hulls);
+        self.hull_owners = owners;
+        keys
     }
 
     fn pack_impulses(&mut self) {
@@ -530,7 +603,7 @@ impl WaterField for OceanState {
         if !self.spectral_active && !self.compiled_hydrology.configured {
             return self
                 .compiled_hydrology
-                .for_body(&self.terrain_snapshot, point.xz(), seconds, owner, deck_pose)
+                .for_body(self.live_ground(), point.xz(), seconds, owner, deck_pose)
                 .map(|s| bounded_to_sample(&s));
         }
 
@@ -563,7 +636,7 @@ impl WaterField for OceanState {
         if self.compiled_hydrology.configured {
             best = self
                 .compiled_hydrology
-                .rest_height(&self.terrain_snapshot, x, z);
+                .rest_height(self.live_ground(), x, z);
         }
         if self.spectral_active {
             let h = self.spectral.level;
@@ -578,18 +651,18 @@ impl WaterField for OceanState {
         if !self.compiled_hydrology.configured && !self.spectral_active {
             return self
                 .compiled_hydrology
-                .rest_height(&self.terrain_snapshot, x, z);
+                .rest_height(self.live_ground(), x, z);
         }
         best
     }
 
     fn bank(&self, x: f32, z: f32) -> f32 {
         if !self.compiled_hydrology.configured && !self.spectral_active {
-            return self.compiled_hydrology.bank(&self.terrain_snapshot, x, z);
+            return self.compiled_hydrology.bank(self.live_ground(), x, z);
         }
         let mut best = 1000.0f32;
         if self.compiled_hydrology.configured {
-            best = best.min(self.compiled_hydrology.bank(&self.terrain_snapshot, x, z));
+            best = best.min(self.compiled_hydrology.bank(self.live_ground(), x, z));
         }
         if self.spectral_active {
             let h = self.spectral.level;
@@ -608,12 +681,12 @@ impl WaterField for OceanState {
         if !self.compiled_hydrology.configured && !self.spectral_active {
             return self
                 .compiled_hydrology
-                .sand_fraction(&self.terrain_snapshot, x, z, height, noise);
+                .sand_fraction(self.live_ground(), x, z, height, noise);
         }
         let mut best = 0.0f32;
         if self.compiled_hydrology.configured {
             best = best.max(self.compiled_hydrology.sand_fraction(
-                &self.terrain_snapshot,
+                self.live_ground(),
                 x,
                 z,
                 height,
@@ -920,10 +993,11 @@ impl PluginState for OceanState {
             w.f32s(&rock.position);
         }
 
-        // Only a world whose origin has moved has these.
+        // Only a streamed world has these.
         let frames = [self.frame, self.bodies_frame, self.dry_frame];
-        if frames != [[0.0; 3]; 3] {
+        if frames != [[0.0; 3]; 3] || self.coast != [0.0; 2] {
             frames.iter().for_each(|frame| w.f32s(frame));
+            w.f32s(&self.coast);
         }
 
         w.0
@@ -1162,6 +1236,7 @@ impl PluginState for OceanState {
                 *frame = r.f32_array()?;
             }
         }
+        let coast = if r.pos < r.data.len() { r.f32_array()? } else { [0.0; 2] };
         if r.pos != r.data.len() {
             return Err("trailing bytes in pe-ocean snapshot".into());
         }
@@ -1180,6 +1255,7 @@ impl PluginState for OceanState {
         self.piece_parts = piece_parts;
         self.rocks = rocks;
         [self.frame, self.bodies_frame, self.dry_frame] = frames;
+        self.coast = coast;
         self.rebuild_derived(None);
         Ok(())
     }
@@ -1245,7 +1321,7 @@ impl SimPlugin for OceanPlugin {
             .ok_or("invalid OceanState")?;
         ocean.tick = ctx.tick;
         ocean.water_y = ctx.stage.water_y;
-        ocean.terrain_snapshot = ctx.stage.terrain.clone();
+        ocean.take_ground(ctx.stage)?;
         let seconds = ctx.tick as f32 / world::HZ as f32;
 
         // 1. Update bounded hydrology dry decks & cosmetic wakes.
@@ -1271,6 +1347,8 @@ impl SimPlugin for OceanPlugin {
         if ocean.hulls.len() > MAX_HULLS {
             return Err(format!("ocean supports at most {MAX_HULLS} Hull entities"));
         }
+
+        ocean.follow(ctx);
 
         // Refresh rock world positions from physics / presentation poses.
         for (id, rock) in ocean.rocks.iter_mut() {
@@ -1324,7 +1402,7 @@ impl SimPlugin for OceanPlugin {
         let sea_copy = ocean.sea_packet.clone();
         let basis_copy = ocean.basis;
         let trail_copy = ocean.trail.clone();
-        let terrain_ref = &ctx.stage.terrain;
+        let terrain_ref = &ocean.terrain_snapshot;
         let hydrology_ref = &ocean.compiled_hydrology;
 
         let (hulls_packet, owners) = hydro::step(
@@ -1366,28 +1444,10 @@ impl SimPlugin for OceanPlugin {
             .as_any_mut()
             .downcast_mut::<OceanState>()
             .ok_or("invalid OceanState")?;
-        let seconds = ctx.tick as f32 / world::HZ as f32;
-
-        // Refresh moving dry decks and wakes from newly committed poses.
-        {
-            let physics_ref = &*ctx.physics;
-            ocean.compiled_hydrology.update_decks(|id| {
-                let pose = physics_ref.pose(id)?;
-                pose.enabled.then_some((pose.translation, pose.rotation))
-            });
-            ocean
-                .compiled_hydrology
-                .update_wakes(&ctx.stage.terrain, Some(physics_ref), seconds);
-        }
-
+        let owner_keys = ocean.read_bodies(&ctx.stage.terrain, ctx.physics, ctx.tick);
         if !ocean.spectral_active {
             return Ok(());
         }
-
-        let mut hulls_packet = Vec::new();
-        let (owner_keys, owners) = hydro::refresh(&mut hulls_packet, ctx.physics, &ocean.hulls);
-        ocean.hull_packet = hulls_packet;
-        ocean.hull_owners = owners;
 
         for (id, rock) in ocean.rocks.iter_mut() {
             if let Some(pose) = ctx.physics.pose(id) {
@@ -1408,6 +1468,17 @@ impl SimPlugin for OceanPlugin {
             .downcast_mut::<OceanState>()
             .ok_or("invalid OceanState")?;
         ocean.shift(delta);
+        Ok(())
+    }
+
+    fn refresh(&self, state: &mut dyn PluginState, stage: &world::Stage, physics: &Physics) -> Result<()> {
+        let ocean = state
+            .as_any_mut()
+            .downcast_mut::<OceanState>()
+            .ok_or("invalid OceanState")?;
+        ocean.take_ground(stage)?;
+        ocean.read_bodies(&stage.terrain, physics, ocean.tick);
+        ocean.rebuild_sea_packet();
         Ok(())
     }
 

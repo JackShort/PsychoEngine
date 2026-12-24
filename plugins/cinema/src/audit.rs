@@ -390,7 +390,7 @@ pub(super) fn replay(db: &Db, s: &Session, args: &Value) -> Result<Value> {
         None
     };
     let saved = ledger.as_ref().and_then(|data| data["digests"].as_array());
-    let mut hashes = Vec::with_capacity(total);
+    let mut digests = checkpoint::Digests::default();
     let mut rows = Vec::new();
     let mut first = None;
     let mut compared = 0;
@@ -406,15 +406,7 @@ pub(super) fn replay(db: &Db, s: &Session, args: &Value) -> Result<Value> {
                 "world ended before tick {tick}"
             );
         }
-        let digest = run.state.digest();
-        let index = tick as usize;
-        let recorded = saved.and_then(|v| v.get(index)).and_then(Value::as_str);
-        let matches = recorded.map(|old| old == digest);
-        compared += usize::from(recorded.is_some());
-        if ledger.is_some() && matches != Some(true) {
-            differences += 1;
-            first.get_or_insert_with(|| json!({"tick":tick,"recorded":recorded,"headless":digest}));
-        }
+        digests.add(&run.state);
         let room = run.active_level();
         if let Some(active) = room
             && active.entered == tick
@@ -424,15 +416,29 @@ pub(super) fn replay(db: &Db, s: &Session, args: &Value) -> Result<Value> {
                 tick,
             });
         }
-        if (offset..end).contains(&index) {
-            let mut row = json!({"tick":tick,"digest":digest,"recorded":recorded,"match":matches,"eventCount":run.events.len()});
+        if (offset..end).contains(&(tick as usize)) {
+            let mut row = json!({"tick":tick,"eventCount":run.events.len()});
             if let Some(active) = room {
                 row["level"] = json!(&active.id);
                 row["levelSince"] = json!(active.entered);
             }
             rows.push(row);
         }
-        hashes.push(digest);
+    }
+    let hashes = digests.take();
+    for (index, digest) in hashes.iter().enumerate() {
+        let recorded = saved.and_then(|v| v.get(index)).and_then(Value::as_str);
+        let matches = recorded.map(|old| old == digest);
+        compared += usize::from(recorded.is_some());
+        if ledger.is_some() && matches != Some(true) {
+            differences += 1;
+            first.get_or_insert_with(|| json!({"tick":index,"recorded":recorded,"headless":digest}));
+        }
+        if let Some(row) = index.checked_sub(offset).and_then(|i| rows.get_mut(i)) {
+            row["digest"] = json!(digest);
+            row["recorded"] = json!(recorded);
+            row["match"] = json!(matches);
+        }
     }
     run.state.invariant().map_err(anyhow::Error::msg)?;
     let state_hash = world::fingerprint(&hashes);

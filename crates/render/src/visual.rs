@@ -25,6 +25,8 @@ mod samples;
 mod morph;
 #[path="visual_traced.rs"]
 mod traced;
+#[path = "visual_rest.rs"]
+mod rest;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
 #[path="visual_rows.rs"]
@@ -206,7 +208,7 @@ fn strand_fade(now: f32, wanted: bool, cut: bool) -> f32 {
 fn rows(m: Mat4) -> [Vec4; 3] {
     [m.row(0), m.row(1), m.row(2)]
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Bounds {
     lo: Vec3,
     hi: Vec3,
@@ -664,6 +666,12 @@ struct Part {
     last_non_lod_stamp: u64,
     dynamic_ttl: u8,
     dynamic_reason: crate::shadow_attribution::CasterReasons,
+    /// Whether the two stamps were taken since the actor came to rest.
+    stamped: bool,
+    rest: Option<Box<rest::Rest>>,
+    /// What the traced scene was told since the actor came to rest, and the
+    /// value of `Planner::traced_sent` then.
+    told: Option<(u64, bool)>,
 }
 fn movable<'a>(entity: &'a world::Entity, by_id: impl Fn(&str) -> Option<&'a world::Entity>) -> bool {
     let mut current = Some(entity);
@@ -692,6 +700,10 @@ struct Root {
     /// Set for a root that a streamed cell owns.
     home: Option<cells::Home>,
     parts: Vec<Part>,
+    /// How it looked in the last frame, when that can be told from numbers.
+    look: Option<rest::Look>,
+    /// Since it is hidden, the value of `Planner::traced_sent` at the start.
+    hidden: Option<u64>,
 }
 impl Root {
     fn new(p: &Project, index: usize) -> Result<Self, String> {
@@ -708,6 +720,8 @@ impl Root {
             visible,
             home: None,
             parts: vec![],
+            look: None,
+            hidden: None,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -863,6 +877,9 @@ impl Root {
                 last_non_lod_stamp: 0,
                 dynamic_ttl: 0,
                 dynamic_reason: crate::shadow_attribution::CasterReasons::EMPTY,
+                stamped: false,
+                rest: None,
+                told: None,
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
@@ -1262,6 +1279,8 @@ struct Planner {
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
     traced_updates: Vec<crate::traced::DynamicUpdate>,
+    /// How many of these lists have reached the traced scene.
+    traced_sent: u64,
     planes: planes::Rigid,
     shadow_keys: Option<Vec<crate::shadows::Caster>>,
     requests: BTreeSet<u32>,
@@ -1286,6 +1305,10 @@ struct Planner {
     surface_slots: BTreeMap<String, u32>,
 }
 impl Planner {
+    /// Work out every actor again in the next frame.
+    fn forget(&mut self) {
+        self.roots.iter_mut().for_each(|r| r.look = None);
+    }
     fn set_origin(&mut self, origin: Vec3) {
         self.pres_sim.set_origin(origin);
         let by = origin - std::mem::replace(&mut self.origin, origin);
@@ -1294,6 +1317,7 @@ impl Planner {
         }
         let to = Mat4::from_translation(by);
         for (i, root) in self.roots.iter_mut().enumerate() {
+            root.look = None;
             for part in &mut root.parts {
                 part.last_shadow_stamp = 0;
                 // `sync_cells` moves the ones in cells.
@@ -1532,6 +1556,7 @@ impl Planner {
             marks: vec![],
             proxies: vec![],
             traced_updates: vec![],
+            traced_sent: 0,
             planes: planes::Rigid::default(),
             shadow_keys: has_local_shadow_maps(p).then(Vec::new),
             requests: BTreeSet::new(),
@@ -1564,6 +1589,7 @@ impl Planner {
             .map(|m| (m.id.clone(), m.slot))
             .collect();
         for root in &mut self.roots {
+            root.look = None;
             for part in &mut root.parts {
                 let model = &manifest.visuals.models[part.slot];
                 part.piece_materials = resolve_piece_materials(
@@ -1650,6 +1676,7 @@ impl Planner {
         }
         let sun_frustums = self.sun_frustums;
         let mut current = vec![];
+        let mut fresh = vec![];
         let has_any_pres_sim = !self.pres_sim.is_empty();
         // Between the pictures of a film only the simulation runs. It needs
         // the actors that wear cloth and hair, and whatever sparks can hit.
@@ -1677,7 +1704,11 @@ impl Planner {
             let lost = root.home.is_some() && root.movable && !driven;
             if lost || !state.visible || (!direct && !root.visible) || state.opacity <= 0. {
                 self.stats.hidden += 1;
-                for part in &mut root.parts {
+                root.look = None;
+                // All of this holds until it shows again, once the traced
+                // scene has heard of it.
+                let known = *root.hidden.get_or_insert(self.traced_sent) < self.traced_sent;
+                for part in root.parts.iter_mut().filter(|_| !known) {
                     part.drawn = false;
                     part.last_shadow_stamp = 0;
                     part.last_non_lod_stamp = 0;
@@ -1701,6 +1732,12 @@ impl Planner {
                 }
                 continue;
             }
+            root.hidden = None;
+            // What rested in the last frame as well is drawn as it was then.
+            let look = if advancing { None } else { rest::Look::new(root, &state, parent, driven) };
+            let rests = look.is_some() && root.look == look;
+            root.look = look;
+            let simulated = has_any_pres_sim && self.pres_sim.moves_root(root_index);
             let before = self.stats.submitted;
             let mut clips = vec![];
             let mut shape_weights = vec![];
@@ -1729,6 +1766,8 @@ impl Planner {
                 let cut = reset;
                 let reset = reset || !part.drawn;
                 let world = parent * part.local;
+                part.stamped &= rests;
+                let mut kept = part.rest.take().filter(|_| rests && !simulated);
                 std::mem::swap(&mut part.pose.joints, &mut part.previous_joints);
                 std::mem::swap(&mut part.pose.morphs, &mut part.previous_morphs);
                 let mut clock=None;
@@ -1798,7 +1837,10 @@ impl Planner {
                 let mut bounds = Bounds::default();
                 let mut seen = Bounds::default();
                 current.clear();
-                for (i, piece) in model.pieces.iter().enumerate() {
+                if let Some(k) = &mut kept {
+                    (bounds, seen) = k.blow(self.wind, &self.bends);
+                }
+                for (i, piece) in model.pieces.iter().enumerate().filter(|_| kept.is_none()) {
                     let matrix = match (piece.skin, piece.node) {
                         (None, Some(index)) => world * part.pose.world[index],
                         _ => world,
@@ -1809,11 +1851,7 @@ impl Planner {
                         .map(|s| s.offset(part.pose.weights(piece.node)));
                     let mut aabb = gpu.volume[i].in_world(matrix, &part.pose, piece.skin, offset);
                     if let Some(w) = piece.material.wind {
-                        let reach = w.max_displacement(self.wind);
-                        if reach > 0. {
-                            aabb.lo -= Vec3::splat(reach);
-                            aabb.hi += Vec3::splat(reach);
-                        }
+                        aabb = rest::blown(aabb, w, self.wind);
                     }
                     let piece_shading = part.finish.shading.or(piece.material.shading).unwrap_or_default();
                     if let Some(disp) = piece_shading.displacement_scale.filter(|&d| d > 0.) {
@@ -1827,7 +1865,7 @@ impl Planner {
                         aabb.lo -= Vec3::splat(pm.max_displacement);
                         aabb.hi += Vec3::splat(pm.max_displacement);
                     }
-                    if has_any_pres_sim {
+                    if simulated {
                         let sim_travel = self
                             .pres_sim
                             .piece_travel(crate::gpu_sim::SimPieceKey {
@@ -1859,6 +1897,9 @@ impl Planner {
                     current.push((matrix, aabb, offset, reach));
                     bounds.union(aabb);
                     seen.union(reach);
+                }
+                if kept.is_none() && rests && !simulated {
+                    kept = rest::Rest::new(model, &gpu.volume, world, &part.pose, &current, self.wind).map(Box::new);
                 }
                 if advancing {
                     for (i, &(matrix, ..)) in current.iter().enumerate() {
@@ -1933,13 +1974,18 @@ impl Planner {
                     true
                 } else if root.controller.is_some() && any_sun {
                     use std::hash::Hasher;
-                    let mut h = samples::Fold::default();
-                    h.write(bytemuck::bytes_of(&world));
-                    h.write_u32(state.opacity.to_bits());
-                    h.write_u32(section_mask);
-                    let non_lod_stamp = h.finish().max(1);
-                    h.write_u8(part.high as u8);
-                    let stamp = h.finish().max(1);
+                    let (non_lod_stamp, stamp) = if part.stamped && part.high == last_high {
+                        (part.last_non_lod_stamp, part.last_shadow_stamp)
+                    } else {
+                        let mut h = samples::Fold::default();
+                        h.write(bytemuck::bytes_of(&world));
+                        h.write_u32(state.opacity.to_bits());
+                        h.write_u32(section_mask);
+                        let non_lod_stamp = h.finish().max(1);
+                        h.write_u8(part.high as u8);
+                        (non_lod_stamp, h.finish().max(1))
+                    };
+                    part.stamped = true;
                     if reset {
                         part.last_shadow_stamp = stamp;
                         part.last_non_lod_stamp = non_lod_stamp;
@@ -1997,8 +2043,10 @@ impl Planner {
                     && world.is_finite()
                     && world.determinant().abs() >= 1e-12
                     && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
+                part.told = part.told.filter(|t| rests && t.1 == part_traced_active);
                 if let Some(slot) = part.traced_slot
                     && root.controller.is_some()
+                    && part.told.get_or_insert((self.traced_sent, part_traced_active)).0 >= self.traced_sent
                 {
                     self.traced_updates.push(crate::traced::DynamicUpdate {
                         slot,
@@ -2008,8 +2056,35 @@ impl Planner {
                         active: part_traced_active,
                     });
                 }
+                // First work out the pieces that are not known from the last frame.
+                fresh.clear();
+                if let Some(k) = &mut kept {
+                    k.fit(if part.high { gpu.loaded } else { None }, part_traced_active);
+                }
+                let in_view = |b: Bounds| visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(b.lo, b.hi, 0.04));
+                let in_shadow = |b: Bounds, reach: Bounds| {
+                    let (center, radius) = (b.center(), b.radius());
+                    let near = shadow
+                        && (sight.distance(center) <= 140. + radius
+                            || self.pair > 0. && center.distance(self.focus) <= self.pair + radius);
+                    let mut hits = [false; crate::cascades::CASCADES];
+                    if let Some(frustums) = sun_frustums
+                        && any_sun
+                    {
+                        for (k, frustum) in frustums.iter().enumerate() {
+                            hits[k] = part_cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, pad);
+                        }
+                    }
+                    (near, hits)
+                };
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    let (matrix, b, offset, reach) = current[i];
+                    if kept.as_ref().is_some_and(|k| k.rows[i].ready) {
+                        continue;
+                    }
+                    let (matrix, b, offset, reach) = match &kept {
+                        Some(k) => (world, k.rows[i].bounds, None, k.rows[i].reach),
+                        None => current[i],
+                    };
                     let old = if reset { matrix } else { part.previous[i] };
                     part.previous[i] = matrix;
                     #[cfg(not(fault = "section_mask_ignore_hide"))]
@@ -2276,7 +2351,14 @@ impl Planner {
                             1.
                         }
                         * override_opacity;
+                    // A material with a program of its own can change at any time,
+                    // and slabs take rows of a table that is filled in every frame.
+                    let own = piece_mat.is_some_and(|m| m.programmable) || has_wpo || shading.has_slab();
+                    let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
                     if opacity <= 0. || cutoff > 1. {
+                        if let Some(row) = row {
+                            (row.ready, row.leaves, row.made) = (true, None, None);
+                        }
                         continue;
                     }
                     // A strand has no test of its own. The slot tells the
@@ -2313,6 +2395,7 @@ impl Planner {
                         response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
                     } else { 1. };
                     let coverage = coverage * (1. - transmission);
+                    let mut leaves = None;
                     if part.gi && !beyond && coverage > 0. && opacity > 0.45 && b.radius() > 0.015 {
                         let emitted = if eff_rtt_slot.is_some() {
                             color * part.emission * state.emission * override_emission
@@ -2335,31 +2418,28 @@ impl Planner {
                         };
                         // The rest size is stable over a clip. Switching the
                         // number of leaves per frame would invalidate probes.
-                        let split = proxies > 1
-                            && volume.rest.transform(matrix).radius() > 0.4
-                            && self.proxies.len() + proxies <= proxy_limit;
+                        let divides = proxies > 1 && volume.rest.transform(matrix).radius() > 0.4;
                         let sim_key = crate::gpu_sim::SimPieceKey {
                             root_index,
                             part_index,
                             piece_index: i,
                             high_lod: part.high,
                         };
-                        let piece_has_sim = has_any_pres_sim
+                        let piece_has_sim = simulated
                             && self.pres_sim.has_piece(sim_key);
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
                             && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
                         // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
                         let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
-                        let mut push = |b: Bounds, fill: f32, local: Option<Bounds>| {
+                        let leaf = |b: Bounds, fill: f32, local: Option<Bounds>| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
-                                return;
+                                return None;
                             }
-                            let half = ((b.hi - b.lo) * 0.5).max(Vec3::splat(0.015));
-                            let a = b.center();
+                            let (lo, hi) = rest::thick(b);
                             let mut proxy = BoxProxy::bounds(
-                                a - half,
-                                a + half,
+                                lo,
+                                hi,
                                 albedo.clamp(Vec3::ZERO, Vec3::ONE),
                                 root.tag,
                                 power,
@@ -2373,82 +2453,44 @@ impl Planner {
                             if piece.skin.is_some() {
                                 proxy = proxy.envelope(root.tag);
                             }
-                            if rigid && coverage>=1. && let Some(local)=local {
-                                self.planes.consider(self.proxies.len(),local,matrix,&mut proxy);
-                            }
-                            self.proxies.push(proxy);
+                            let planes = local.filter(|_| rigid && coverage>=1.).and_then(|local| planes::Rigid::planes(local, matrix, &mut proxy));
+                            Some((proxy, planes))
                         };
-                        if let Some(skin) = piece.skin.filter(|_| split) {
+                        let split = if !divides {
+                            vec![]
+                        } else if let Some(skin) = piece.skin {
                             let start = part.pose.starts[skin];
-                            for &(bone, bounds, fill) in &volume.occluders {
-                                push(
+                            volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
+                                leaf(
                                     bounds
                                         .displaced(offset)
                                         .transform(matrix * part.pose.joints[start + bone]),
                                     fill, None,
-                                );
-                            }
-                        } else if split {
-                            for &[lo, hi] in &piece.boxes {
-                                let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-                                push(local.displaced(offset).transform(matrix),1.,Some(local));
-                            }
+                                )
+                            }).collect()
                         } else {
-                            push(b, volume.coverage,Some(volume.rest))
-                        }
+                            piece.boxes.iter().filter_map(|&[lo, hi]| {
+                                let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
+                                leaf(local.displaced(offset).transform(matrix),1.,Some(local))
+                            }).collect()
+                        };
+                        leaves = Some(rest::Leaves { whole: leaf(b, volume.coverage, Some(volume.rest)), split, count: if divides { proxies } else { usize::MAX } });
                     }
                     if advancing {
+                        fresh.push(rest::Fresh { index: i, leaves, made: None });
                         continue;
                     }
-                    let bc = b.center();
-                    let br = b.radius();
-                    let piece_visible = show && visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
-                    let piece_away = bc.distance(self.focus);
-                    let piece_shadow = shadow
-                        && casts
-                        && (sight.distance(bc) <= 140. + br
-                            || self.pair > 0. && piece_away <= self.pair + br);
-                    let mut piece_cascades = [false; crate::cascades::CASCADES];
-                    if let Some(frustums) = sun_frustums
-                        && any_sun
-                        && casts
-                    {
-                        for (k, frustum) in frustums.iter().enumerate() {
-                            if part_cascades[k] && frustum.intersects_aabb(reach.lo, reach.hi, pad) {
-                                piece_cascades[k] = true;
-                            }
-                        }
-                    }
-                    let piece_any_sun = piece_cascades.iter().any(|&v| v);
-                    if !piece_visible && !piece_shadow && !piece_any_sun {
+                    let hits = {
+                        let (near, cascades) = if casts { in_shadow(b, reach) } else { Default::default() };
+                        rest::Hits { visible: show && in_view(reach), near, cascades }
+                    };
+                    if row.is_none() && !hits.any() {
                         self.stats.culled += 1;
+                        fresh.push(rest::Fresh { index: i, leaves, made: None });
                         continue;
                     }
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
-                    if piece_visible {
-                        let is_translucent = response.blend || opacity < 0.9999 || transmission > 0.;
-                        self.demand.include(b, 0., opacity, response.texture,
-                            if eff_rtt_slot.is_some() {
-                                None
-                            } else {
-                                response.emissive_map.filter(|_| glow.max_element() > 0.)
-                            },
-                            is_translucent);
-                        // Relief and secondary layered maps are read where their colour map is.
-                        self.demand.include(b, 0., opacity, relief, None, is_translucent);
-                        self.demand.include(b, 0., opacity, second, None, is_translucent);
-                        // A custom surface samples the layers its parameters name.
-                        if custom_mat[0] != 0
-                            && let Some(cm) = custom.as_deref()
-                        {
-                            for layer in cm.surfaces(custom_mat[0], custom_mat[1]) {
-                                if response.texture != Some(layer) {
-                                    self.demand.include(b, 0., opacity, Some(layer), None, is_translucent);
-                                }
-                            }
-                        }
-                    }
                     let joints = piece
                         .skin
                         .map_or(0, |k| (joint_base + part.pose.starts[k] + 1) as u32);
@@ -2495,7 +2537,7 @@ impl Planner {
                     }
                     let mut has_pres_sim = false;
                     let mut meta = morph;
-                    if has_any_pres_sim {
+                    if simulated {
                         let sim_key = crate::gpu_sim::SimPieceKey {
                             root_index,
                             part_index,
@@ -2567,12 +2609,6 @@ impl Planner {
                             world::shading::Family::Standard | world::shading::Family::Foliage
                         )
                     });
-                    let wind_moving = wind_cfg.is_some() && self.wind != 0.;
-                    if wind_cfg.is_some() {
-                        self.has_wind = true;
-                    }
-                    let bent = wind_cfg.is_some()
-                        && crate::bends::over(&self.bends, reach.lo, reach.hi).next().is_some();
                     let mut shading_bits = shading.packed() << 8;
                     if shading.family == world::shading::Family::Foliage {
                         // Foliage does not read roughness/IOR bits (18..32); reserve them for wind.
@@ -2586,13 +2622,6 @@ impl Planner {
                         || response.emissive_map.unwrap_or(NO_LAYER),
                         |r| RTT_SLOT_BASE + r,
                     );
-                    let moving = matrix != old
-                        || piece.skin.is_some()
-                        || morph != 0
-                        || has_pres_sim
-                        || wind_moving
-                        || has_wpo;
-                    let live = part.glow[i].live(glow, uv_xform, glow_map, moving, cut);
                     let (meta2, meta3, cm2) = pack_material_slots(
                         response.texture.unwrap_or(NO_LAYER),
                         glow_map,
@@ -2603,12 +2632,12 @@ impl Planner {
                     custom_mat[2] = cm2 | if part.decals { 0 } else { NO_DECALS };
                     let object = Object {
                         current: rows(matrix),
-                        previous: rows(old),
+                        previous: rows(matrix),
                         tint: color.extend(opacity),
                         glow: glow.extend(cutoff),
                         response: vec4(
                             response.roughness,
-                            response.metallic + if live && glow.max_element() > 0. { LIVE_GLOW } else { 0. },
+                            response.metallic,
                             repeat,
                             // Glass adds its depth in metres, for
                             // refraction: a quarter per metre keeps the
@@ -2624,108 +2653,31 @@ impl Planner {
                         uv_xform,
                         custom_mat,
                     };
-                    let object_row = self.objects.len() as u32;
-                    self.objects.push(object);
                     let (start, count) = if part.high {
                         let [idx, n] = model.detail.as_ref().unwrap().ranges[i];
                         (gpu.loaded.unwrap() + idx, n)
                     } else {
                         (piece.first, piece.count)
                     };
-                    if piece_visible {
-                        let program = Program::of(shading.family as usize, relief.is_some());
-                        let has_lightmap = response
-                            .emissive_map
-                            .is_some_and(|slot| self.lightmapped.get(slot as usize).copied().unwrap_or(false));
-                        let has_second_layer = response
-                            .texture
-                            .and_then(|slot| self.second_layer.get(slot as usize).copied().flatten())
-                            .is_some();
-                        let deferred_eligible = custom_mat[0] != 0
-                            && program == Program::Plain
-                            && !has_non_deferred_slab(shading)
-                            && !has_lightmap
-                            && eff_rtt_slot.is_none()
-                            && !has_second_layer
-                            && !(shading.family == world::shading::Family::Glass && shading.weight > 0.0);
-                        let item = Pending {
-                            start,
-                            count,
-                            distance: bc.distance_squared(view.eye),
-                            object: object_row,
-                            program,
-                            masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
-                            deferred: deferred_eligible,
-                            custom_master: custom_mat[0],
-                            reach: Vec4::ZERO,
-                        };
-                        self.stats.families[shading.family as usize] += 1;
-                        if strand {
-                            self.stats.strand_parts += 1;
-                            self.stats.strand_triangles += count as usize / 3;
-                        }
-                        if !part.viewmodel && shading.family as usize == 3 {
-                            // The nearest the piece can be to the eye bounds
-                            // how far its light spreads on screen.
-                            let nearest = b.center().distance(view.eye) - b.radius();
-                            self.stats.flesh = self.stats.flesh.max(crate::skin::reach(shading.weight, view.px, nearest.max(0.05)));
-                        }
-                        let mut used_cluster = false;
-                        if part.viewmodel {
-                            if response.blend || opacity < 0.9999 || transmission > 0. {
-                                self.viewmodel_transparent.pending.push(item);
-                                self.stats.viewmodel_transparent += 1;
-                                self.stats.transparent += 1;
-                                self.stats.transparent_triangles += count as usize / 3;
-                                self.stats.viewmodel_triangles += count as usize / 3;
-                            } else {
-                                self.stats.programs[program as usize] += 1;
-                                self.stats.viewmodel_opaque += 1;
-                                self.stats.opaque_triangles += count as usize / 3;
-                                self.stats.viewmodel_triangles += count as usize / 3;
-                                self.viewmodel_opaque.pending.push(item);
-                            }
-                        } else if response.blend || opacity < 0.9999 || transmission > 0. {
-                            self.transparent.pending.push(item);
-                            self.stats.transparent += 1;
-                            self.stats.transparent_triangles += count as usize / 3;
-                            self.stats.refractive += usize::from(shading.family as usize == 2);
-                            let scene = if custom_mat[0] != 0 { custom_mat[2] } else { 0 };
-                            self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
-                            self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
-                        } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
-                            used_cluster = true;
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && wind_cfg.is_none() && !has_slab;
-                            let foliage = cutoff != 0. || shading.family == world::shading::Family::Foliage;
-                            // A skinned cluster poses its node bounds on the GPU from
-                            // the same `model_joints` slice the vertex shader reads.
-                            if let Some(skin)=piece.skin {
-                                let a=part.pose.starts[skin];
-                                let n=model.rig.skins[skin].joints.len();
-                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,joints,vis_eligible,foliage,&part.pose.joints[a..a+n]);
-                            } else {
-                                self.jobs.submit_cluster(job,self.instances.len(),matrix,program as u32,0,vis_eligible,foliage);
-                            }
-                            self.jobs.set_wind(job, wind_cfg.is_some());
-                            self.instances.push(object);
-                            self.stats.cut_programs[program as usize] += 1;
-                            self.stats.programs[program as usize] += 1;
-                        } else {
-                            self.stats.programs[program as usize] += 1;
-                            self.stats.opaque_triangles += count as usize / 3;
-                            self.opaque.pending.push(item);
-                        }
-                        self.stats.submitted += 1;
-                        self.stats.high += part.high as usize;
-                        if !used_cluster {
-                            self.stats.triangles += count as usize / 3;
-                        }
-                        self.stats.skinned += piece.skin.is_some() as usize;
-                    } else {
-                        self.stats.culled += 1;
-                    }
-                    let mut piece_stamp = 0u64;
-                    let compute_stamp = |stamps: &mut samples::Stamps, wind_moving: bool| {
+                    let program = Program::of(shading.family as usize, relief.is_some());
+                    let has_lightmap = response
+                        .emissive_map
+                        .is_some_and(|slot| self.lightmapped.get(slot as usize).copied().unwrap_or(false));
+                    let has_second_layer = response
+                        .texture
+                        .and_then(|slot| self.second_layer.get(slot as usize).copied().flatten())
+                        .is_some();
+                    let deferred_eligible = custom_mat[0] != 0
+                        && program == Program::Plain
+                        && !has_non_deferred_slab(shading)
+                        && !has_lightmap
+                        && eff_rtt_slot.is_none()
+                        && !has_second_layer
+                        && !(shading.family == world::shading::Family::Glass && shading.weight > 0.0);
+                    let shadow_master = if has_wpo || custom_masked_prog { custom_mat[0] } else { 0 };
+                    let shadow_masked = custom_masked_prog
+                        || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
+                    let stamp = if row.is_some() || hits.near || hits.sun() {
                         // Track draw data that can affect depth, including
                         // alpha testing and LOD. A previous matrix never
                         // influences the current shadow.
@@ -2753,22 +2705,13 @@ impl Planner {
                         if let Some(skin) = piece.skin {
                             let a = part.pose.starts[skin];
                             let n = model.rig.skins[skin].joints.len();
-                            hash.write_u64(stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
+                            hash.write_u64(self.stamps.skin(joint_base + a, &part.pose.joints[a..a + n]));
                         }
                         if has_morph {
                             hash.write(bytemuck::cast_slice(part.pose.weights(piece.node)));
                         }
                         if has_slab {
                             hash.write(bytemuck::cast_slice(&slab_words));
-                        }
-                        if wind_moving {
-                            hash.write_u32(self.wind.to_bits());
-                            hash.write_u32(self.wind_clock.to_bits());
-                        }
-                        if bent {
-                            for row in crate::bends::over(&self.bends, reach.lo, reach.hi) {
-                                hash.write(bytemuck::bytes_of(row));
-                            }
                         }
                         for v in [opacity, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
@@ -2786,13 +2729,203 @@ impl Planner {
                             }
                         }
                         hash.finish()
+                    } else {
+                        0
                     };
-                    let shadow_master = if has_wpo || custom_masked_prog { custom_mat[0] } else { 0 };
-                    let shadow_masked = custom_masked_prog
-                        || (has_wpo && (cutoff != 0. || gpu.volume[i].has_low_alpha || response.blend || opacity < 0.9999));
+                    let made = rest::Made {
+                        object,
+                        start,
+                        count,
+                        program,
+                        masked: cutoff != 0. || gpu.volume[i].has_low_alpha || custom_masked,
+                        deferred: deferred_eligible,
+                        clear: response.blend || opacity < 0.9999 || transmission > 0.,
+                        foliage: cutoff != 0. || shading.family == world::shading::Family::Foliage,
+                        strand,
+                        slab: has_slab,
+                        wind: wind_cfg.is_some(),
+                        bulges: has_wpo,
+                        custom_masked: custom_masked_prog,
+                        shadow_masked,
+                        shadow_master,
+                        family: shading.family as usize,
+                        weight: shading.weight,
+                        roughness: shading.roughness,
+                        glow_map,
+                        texture: response.texture,
+                        emissive: if eff_rtt_slot.is_some() {
+                            None
+                        } else {
+                            response.emissive_map.filter(|_| glow.max_element() > 0.)
+                        },
+                        relief,
+                        second,
+                        stamp,
+                    };
+                    if let Some(row) = &mut row {
+                        (row.ready, row.leaves, row.made) = (true, leaves, Some(made));
+                    } else {
+                        let made = Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim });
+                        fresh.push(rest::Fresh { index: i, leaves, made });
+                    }
+                }
+                // Then draw all of them, in the order of the model.
+                let mut fresh = fresh.drain(..).peekable();
+                for (i, piece) in model.pieces.iter().enumerate() {
+                    let new = fresh.next_if(|f| f.index == i);
+                    let row = kept.as_ref().map(|k| &k.rows[i]).filter(|r| r.ready);
+                    if let Some(leaves) = new.as_ref().map_or_else(|| row.and_then(|r| r.leaves.as_ref()), |n| n.leaves.as_ref()) {
+                        let split = leaves.count.checked_add(self.proxies.len()).is_some_and(|n| n <= proxy_limit);
+                        for &(proxy, planes) in if split { leaves.split.as_slice() } else { leaves.whole.as_slice() } {
+                            self.planes.0.extend(planes.map(|p| (self.proxies.len(), p)));
+                            self.proxies.push(row.filter(|_| !split).map_or(proxy, |r| r.whole(proxy)));
+                        }
+                    }
+                    let sent = match (new, row) {
+                        (Some(new), _) => new.made,
+                        (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
+                            let (near, cascades) = in_shadow(bounds, reach);
+                            let hits = rest::Hits { visible: in_view(reach), near, cascades };
+                            if !hits.any() {
+                                self.stats.culled += 1;
+                                continue;
+                            }
+                            Some(rest::Sent { made, hits, matrix: world, old: world, bounds, reach, joints: 0, morph: 0, sim: false })
+                        }
+                        _ => None,
+                    };
+                    let Some(rest::Sent { made, hits, matrix, old, bounds: b, reach, joints, morph, sim: has_pres_sim }) = sent else { continue };
+                    let rest::Made { mut object, start, count, program, shadow_master, shadow_masked, .. } = made;
+                    let (has_wpo, custom_masked_prog) = (made.bulges, made.custom_masked);
+                    let (piece_shadow, piece_cascades, piece_any_sun) = (hits.near, hits.cascades, hits.sun());
+                    let bc = b.center();
+                    self.has_wind |= made.wind;
+                    let wind_moving = made.wind && self.wind != 0.;
+                    let bent = made.wind && crate::bends::over(&self.bends, reach.lo, reach.hi).next().is_some();
+                    if hits.visible {
+                        let opacity = object.tint.w;
+                        self.demand.include(b, 0., opacity, made.texture, made.emissive, made.clear);
+                        // Relief and secondary layered maps are read where their colour map is.
+                        self.demand.include(b, 0., opacity, made.relief, None, made.clear);
+                        self.demand.include(b, 0., opacity, made.second, None, made.clear);
+                        // A custom surface samples the layers its parameters name.
+                        if object.custom_mat[0] != 0
+                            && let Some(cm) = custom.as_deref()
+                        {
+                            for layer in cm.surfaces(object.custom_mat[0], object.custom_mat[1]) {
+                                if made.texture != Some(layer) {
+                                    self.demand.include(b, 0., opacity, Some(layer), None, made.clear);
+                                }
+                            }
+                        }
+                    }
+                    let moving = matrix != old
+                        || piece.skin.is_some()
+                        || morph != 0
+                        || has_pres_sim
+                        || wind_moving
+                        || has_wpo;
+                    let glow = object.glow.truncate();
+                    if part.glow[i].live(glow, object.uv_xform, made.glow_map, moving, cut) && glow.max_element() > 0. {
+                        object.response.y += LIVE_GLOW;
+                    }
+                    object.previous = rows(old);
+                    let object_row = self.objects.len() as u32;
+                    self.objects.push(object);
+                    if hits.visible {
+                        let item = Pending {
+                            start,
+                            count,
+                            distance: bc.distance_squared(view.eye),
+                            object: object_row,
+                            program,
+                            masked: made.masked,
+                            deferred: made.deferred,
+                            custom_master: object.custom_mat[0],
+                            reach: Vec4::ZERO,
+                        };
+                        self.stats.families[made.family] += 1;
+                        if made.strand {
+                            self.stats.strand_parts += 1;
+                            self.stats.strand_triangles += count as usize / 3;
+                        }
+                        if !part.viewmodel && made.family == 3 {
+                            // The nearest the piece can be to the eye bounds
+                            // how far its light spreads on screen.
+                            let nearest = b.center().distance(view.eye) - b.radius();
+                            self.stats.flesh = self.stats.flesh.max(crate::skin::reach(made.weight, view.px, nearest.max(0.05)));
+                        }
+                        let mut used_cluster = false;
+                        if part.viewmodel {
+                            if made.clear {
+                                self.viewmodel_transparent.pending.push(item);
+                                self.stats.viewmodel_transparent += 1;
+                                self.stats.transparent += 1;
+                                self.stats.transparent_triangles += count as usize / 3;
+                                self.stats.viewmodel_triangles += count as usize / 3;
+                            } else {
+                                self.stats.programs[program as usize] += 1;
+                                self.stats.viewmodel_opaque += 1;
+                                self.stats.opaque_triangles += count as usize / 3;
+                                self.stats.viewmodel_triangles += count as usize / 3;
+                                self.viewmodel_opaque.pending.push(item);
+                            }
+                        } else if made.clear {
+                            self.transparent.pending.push(item);
+                            self.stats.transparent += 1;
+                            self.stats.transparent_triangles += count as usize / 3;
+                            self.stats.refractive += usize::from(made.family == 2);
+                            let scene = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
+                            self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
+                            self.stats.frosted += usize::from(made.family == 2 && made.roughness > 0.);
+                        } else if object.custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
+                            used_cluster = true;
+                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && !made.wind && !made.slab;
+                            // A skinned cluster poses its node bounds on the GPU from
+                            // the same `model_joints` slice the vertex shader reads.
+                            if let Some(skin)=piece.skin {
+                                let a=part.pose.starts[skin];
+                                let n=model.rig.skins[skin].joints.len();
+                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,joints,vis_eligible,made.foliage,&part.pose.joints[a..a+n]);
+                            } else {
+                                self.jobs.submit_cluster(job,self.instances.len(),matrix,program as u32,0,vis_eligible,made.foliage);
+                            }
+                            self.jobs.set_wind(job, made.wind);
+                            self.instances.push(object);
+                            self.stats.cut_programs[program as usize] += 1;
+                            self.stats.programs[program as usize] += 1;
+                        } else {
+                            self.stats.programs[program as usize] += 1;
+                            self.stats.opaque_triangles += count as usize / 3;
+                            self.opaque.pending.push(item);
+                        }
+                        self.stats.submitted += 1;
+                        self.stats.high += part.high as usize;
+                        if !used_cluster {
+                            self.stats.triangles += count as usize / 3;
+                        }
+                        self.stats.skinned += piece.skin.is_some() as usize;
+                    } else {
+                        self.stats.culled += 1;
+                    }
+                    let mut piece_stamp = 0u64;
+                    let compute_stamp = |wind_moving: bool| {
+                        use std::hash::Hasher;
+                        let mut hash = samples::Fold::after(made.stamp);
+                        if wind_moving {
+                            hash.write_u32(self.wind.to_bits());
+                            hash.write_u32(self.wind_clock.to_bits());
+                        }
+                        if bent {
+                            for row in crate::bends::over(&self.bends, reach.lo, reach.hi) {
+                                hash.write(bytemuck::bytes_of(row));
+                            }
+                        }
+                        hash.finish()
+                    };
                     if piece_shadow {
                         if let Some(keys) = &mut self.shadow_keys {
-                            piece_stamp = compute_stamp(&mut self.stamps, wind_moving);
+                            piece_stamp = compute_stamp(wind_moving);
                             keys.push(crate::shadows::Caster {
                                 center: reach.center(),
                                 radius: reach.radius(),
@@ -2890,10 +3023,10 @@ impl Planner {
                             let piece_dynamic = piece_non_wind_dynamic || wind_moving;
                             if sun_stamps[calm as usize] == 0 {
                                 let stamp = if calm {
-                                    compute_stamp(&mut self.stamps, false)
+                                    compute_stamp(false)
                                 } else {
                                     if piece_stamp == 0 {
-                                        piece_stamp = compute_stamp(&mut self.stamps, wind_moving);
+                                        piece_stamp = compute_stamp(wind_moving);
                                     }
                                     piece_stamp
                                 };
@@ -2970,6 +3103,7 @@ impl Planner {
                         }
                     }
                 }
+                part.rest = kept;
                 part.drawn = visible;
                 if advancing {
                     (part.high,part.tress)=drawn;
@@ -3643,6 +3777,7 @@ impl Visuals {
         );
         self.planner.models[slot].detail_base=self.vertex_count as u32;
         self.planner.models[slot].loaded = Some(self.index_count as u32);
+        self.planner.forget();
         self.vertex_count += stream.vertices.len();
         self.index_count += stream.indices.len();
         Ok(true)
@@ -3758,7 +3893,10 @@ impl Visuals {
     }
     /// Match the placements to the live cells of a streamed world.
     pub fn sync_cells(&mut self, project: &Project, manifest: &Manifest, region: &world::levels::stream::Region, live: &world::levels::stream::Live, beyond: &[cells::Beyond], tick: u32) -> Result<bool, String> {
-        self.planner.frame = Some(world::levels::stream::offset(live.origin, [0; 3], region.world.size()));
+        let frame = Some(world::levels::stream::offset(live.origin, [0; 3], region.world.size()));
+        if std::mem::replace(&mut self.planner.frame, frame) != frame {
+            self.planner.forget();
+        }
         self.planner.sync_cells(project, manifest, region, live, beyond, tick)
     }
     /// Whether the planner draws this entry of a cell package.
@@ -4156,7 +4294,8 @@ impl Visuals {
     pub fn proxies(&self) -> &[BoxProxy] {
         &self.planner.proxies
     }
-    pub fn traced_updates(&self) -> &[crate::traced::DynamicUpdate] {
+    pub fn take_traced_updates(&mut self) -> &[crate::traced::DynamicUpdate] {
+        self.planner.traced_sent += 1;
         &self.planner.traced_updates
     }
     /// Whether the last update put glass or a surface that bends the scene

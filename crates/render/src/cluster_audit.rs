@@ -113,14 +113,16 @@ impl Snapshot {
             let [wanted,least,first,mode,sw_grant]=grants[j];
             let total_span=spans[j]+sw_spans[j];
             let apex=mode&APEX!=0&&total_span>0;
-            // An apex draw names its level; a shed draw takes the floor.
+            // An apex draw names its level. A shed draw takes the floor,
+            // whatever it wanted.
             let level=(mode&APEX!=0).then(||draw.apex.get((mode>>13&7) as usize).copied()).flatten();
-            let source=level.unwrap_or(draw.floor);
-            let floor=draw.floor[1];
-            let expect=if apex{[source[1],source[1],0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
-            let bucket=mode>>8&31;
             let shedding=mode&SHED!=0;
-            let count=if shedding||apex{least}else{wanted.saturating_sub(sw_grant)};
+            let full=level.unwrap_or(draw.floor);
+            let source=if shedding{draw.floor}else{full};
+            let floor=draw.floor[1];
+            let expect=if apex{[full[1],full[1].min(floor),0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
+            let bucket=mode>>8&31;
+            let count=if shedding{least}else{wanted.saturating_sub(sw_grant)};
             if total_span>draw.capacity||[wanted,least,sw_grant]!=expect||mode&APEX!=0&&(level.is_none()||total_span==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
                 first!=next||args!=[count,1,first,0,0]{
@@ -129,7 +131,7 @@ impl Snapshot {
             if !whole(j)&&count>0{
                 let instance=draw.instance.ok_or("Floor drawn for an inactive cluster")?;
                 result.push((first,j,(source[0]..source[0]+count,instance..instance+1)));
-                apexes+=u32::from(apex);
+                apexes+=u32::from(apex&&!shedding);
                 shed+=u32::from(shedding);
                 hw_clusters+=1;
             }
@@ -217,9 +219,9 @@ impl Renderer {
                 // only that range, from its first node's workgroup.
                 let grant=data.grants.get(command as usize*crate::refinement::GRANT/4..).unwrap_or(&[]);
                 let mode=grant.get(3).copied().unwrap_or(0);
-                let floor=(mode&(APEX|SHED)!=0).then(||if mode&APEX!=0{"apex"}else{"roots"});
+                let floor=(mode&(APEX|SHED)!=0).then(||if mode&SHED==0{"apex"}else{"roots"});
                 let drawn=match floor{
-                    Some(_)=>if i as u32==item.nodes[0]{grant.get(1).copied().unwrap_or(0)}else{0},
+                    Some(_)=>if i as u32==item.nodes[0]{grant.get(if mode&SHED!=0{1}else{0}).copied().unwrap_or(0)}else{0},
                     None=>if active {indices+if v[2]==2{support}else{0}} else {0},
                 };
                 let tally=counts.entry(page).or_default();
@@ -386,6 +388,11 @@ mod tests{
         s.grants=vec![3,3,0,1<<13|5<<8|APEX,0,0,0,0];
         s.feedback[18]=3;s.feedback[19]=32;
         assert_eq!(audit_within(8,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);
+        // Over budget, a finer level gives way to the floor like a cut.
+        s.grants=vec![6,3,0,5<<8|APEX|SHED,0,0,0,0];
+        s.feedback[16]=0;s.feedback[17]=1;s.feedback[18]=6;s.feedback[19]=0;
+        assert_eq!(audit_within(5,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);
+        s.feedback[16]=1;s.feedback[17]=0;s.feedback[18]=3;s.feedback[19]=32;
         // A level whose count differs from the grant's is a wrong choice.
         s.grants=vec![3,3,0,5<<8|APEX,0,0,0,0];
         assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());

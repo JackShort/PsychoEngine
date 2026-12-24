@@ -129,7 +129,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     var hit = 0.0;
     if ((u32(sea[4].y) & 8u) != 0u && sea[5].y > 0.0) {
         let span = max(1u, ocean.ids.y);
-        let p = vec2f(cell) * 0.5 - 64.0;
+        let p = vec2f(cell) * 0.5 - 64.0 + sea[7].xy;
         let imp_count = u32(sea[5].y);
         let imp_off = u32(sea[6].y);
         let imp_tick_off = u32(sea[6].w);

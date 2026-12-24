@@ -267,17 +267,17 @@ mod cooker{
         assert!(detail.len()>=tree.indices[i].len());
     }
     assert_eq!(boundary(mesh,&bases),boundary(mesh,&leaves));
-    // Below the roots, the apex keeps the group's outer border exactly, so
-    // it meets a neighbour at any level. It is coarser and no more exact.
-    assert!(!tree.apex.is_empty()&&tree.apex.len()<=MAX_APEX,"the grid simplifies below its roots");
-    let (mut last,mut worst)=(bases.len(),0f32);
+    // The apex keeps the group's outer border exactly, so it meets a
+    // neighbour at any level. Each level is coarser and no more exact.
+    assert!(!tree.apex.is_empty()&&tree.apex.len()<=MAX_APEX,"the grid simplifies as a whole");
+    assert!(tree.apex[0].0.len()*4<=mesh.indices.len());
+    let (mut last,mut worst)=(mesh.indices.len(),0f32);
     for (apex,error) in &tree.apex{
         assert_eq!(boundary(mesh,apex),boundary(mesh,&bases));
         assert!(apex.len()*4<=last*3&&*error>=worst);
         (last,worst)=(apex.len(),*error);
     }
-    let (_,error)=tree.apex.last().unwrap();
-    assert!(*error>=tree.group.nodes[..root].iter().fold(0f32,|e,n|e.max(n.error)));
+    assert!(last<bases.len(),"the last level is coarser than the roots");
     // Each original face appears exactly once in the complete leaf cut.
     // Compare full vertex records, including both copies of the UV seam.
     let faces=|indices:&[u32]|{
@@ -288,6 +288,103 @@ mod cooker{
         list
     };
     assert_eq!(faces(&leaves),faces(&mesh.indices));
+ }
+
+ /// A box with a normal, a texture lane and paint of its own on each face,
+ /// so no two faces share a vertex.
+ fn crate_box(mesh:&mut Stream,at:Vec3,size:Vec3,lane:f32,paint:u8){
+    for axis in 0..3{
+        for side in [0.,1.]{
+            let (u,v)=(Vec3::AXES[(axis+1)%3],Vec3::AXES[(axis+2)%3]);
+            let n=Vec3::AXES[axis]*(side*2.-1.);
+            let first=mesh.vertices.len() as u32;
+            for (a,b) in [(0.,0.),(1.,0.),(1.,1.),(0.,1.)]{
+                let mut vertex=ModelVertex::new(at+size*(Vec3::AXES[axis]*side+u*a+v*b),n,Vec2::new(0.,lane));
+                vertex.color=[paint,paint,paint,255];
+                mesh.vertices.push(vertex);
+            }
+            let quad=if side==1.{[0,1,2,0,2,3]}else{[0,2,1,0,3,2]};
+            mesh.indices.extend(quad.map(|k|first+k));
+        }
+    }
+ }
+
+ #[test]
+ fn hard_edges_and_paint_collapse_while_texture_seams_hold(){
+    // Steps of one block each, every face split from its neighbours by its
+    // normal and its paint. The two halves differ in texture as well.
+    let mut mesh=Stream::default();
+    let (w,h)=(48i32,48i32);
+    let height=|x:i32,y:i32|if x<0||y<0||x>=w||y>=h{0.}else{1.+((x*7+y*13)%5) as f32*0.004};
+    let quad=|mesh:&mut Stream,p:[Vec3;4],lane:f32,paint:u8|{
+        let n=(p[1]-p[0]).cross(p[2]-p[0]).normalize();
+        let first=mesh.vertices.len() as u32;
+        for at in p{
+            let mut v=ModelVertex::new(at,n,Vec2::new(0.,lane));
+            v.color=[paint,paint,paint,255];
+            mesh.vertices.push(v);
+        }
+        mesh.indices.extend([0,1,2,0,2,3].map(|k|first+k));
+    };
+    for y in 0..h{
+        for x in 0..w{
+            let (z,lane,paint)=(height(x,y),if x<w/2{0.}else{256.},90+((x*31+y*17)%90) as u8);
+            let c=|a:i32,b:i32,z:f32|Vec3::new((x+a) as f32*0.1,(y+b) as f32*0.1,z);
+            quad(&mut mesh,[c(0,0,z),c(1,0,z),c(1,1,z),c(0,1,z)],lane,paint);
+            for (a,b,next) in [([1,0],[1,1],height(x+1,y)),([1,1],[0,1],height(x,y+1))]{
+                if next!=z{quad(&mut mesh,[c(a[0],a[1],z),c(a[0],a[1],next),c(b[0],b[1],next),c(b[0],b[1],z)],lane,paint)}
+            }
+        }
+    }
+    let tree=builder::build(&mesh.vertices,&mesh.indices,64,Settings::default(),0,0).unwrap();
+    let (least,error)=tree.apex.last().unwrap();
+    assert!(least.len()*12<mesh.indices.len(),"{} of {} indices at {error}",least.len(),mesh.indices.len());
+    assert!(*error<0.3);
+    for ids in tree.indices.iter().chain(tree.apex.iter().map(|a|&a.0)){
+        for face in ids.chunks_exact(3){
+            let lane=|k:usize|mesh.vertices[face[k] as usize].uv[1];
+            assert!(lane(0)==lane(1)&&lane(1)==lane(2),"a triangle spans two textures");
+        }
+    }
+ }
+
+ #[test]
+ fn a_loose_piece_goes_once_its_size_is_within_the_error(){
+    // Boxes from 2 cm to 1 m on a slab, and one far away on its own.
+    let mut mesh=Stream::default();
+    crate_box(&mut mesh,Vec3::new(0.,0.,-1.),Vec3::new(40.,40.,1.),0.,120);
+    let mut sizes=vec![40f32];
+    for k in 0..400{
+        let size=0.02*50f32.powf((k%40) as f32/39.);
+        crate_box(&mut mesh,Vec3::new(1.+(k%20) as f32*1.9,1.+(k/20) as f32*1.9,0.),Vec3::splat(size),0.,60);
+        sizes.push(size);
+    }
+    crate_box(&mut mesh,Vec3::new(20.,20.,30.),Vec3::splat(0.02),0.,200);
+    let alone=sizes.len();
+    let tree=builder::build(&mesh.vertices,&mesh.indices,64,Settings::default(),0,0).unwrap();
+    assert!(tree.apex.last().unwrap().1>=1.,"the levels reach past the largest box");
+    let mut dropped=0;
+    for (ids,error) in &tree.apex{
+        // Twenty-four vertices to a box.
+        let mut left=vec![false;alone+1];
+        for &i in ids{left[i as usize/24]=true}
+        assert!(left[alone],"a piece with nothing near it stays");
+        for (k,&size) in sizes.iter().enumerate(){
+            // The box's middle side, within rounding.
+            assert!(left[k]||size<=error*1.001,"a box of {size} went at {error}");
+            dropped+=usize::from(!left[k]);
+        }
+    }
+    assert!(dropped>400);
+    // A cutout's pieces are the cards that cover its picture.
+    let settings=Settings{cutout:true,..Default::default()};
+    if let Some(tree)=builder::build(&mesh.vertices,&mesh.indices,64,settings,0,0){
+        let roots=tree.indices[..tree.group.roots as usize].iter().flatten().collect::<Vec<_>>();
+        for ids in std::iter::once(roots).chain(tree.apex.iter().map(|a|a.0.iter().collect())){
+            let left=ids.into_iter().map(|i|i/24).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(left.len(),alone+1);
+        }
+    }
  }
 
  #[test]

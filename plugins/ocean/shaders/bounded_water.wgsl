@@ -397,7 +397,7 @@ fn caustic_layer(p: vec2f, t: f32) -> f32 {
 fn water_caustics(world_p: vec3f, water_y: f32, t: f32, dist_filter: f32) -> f32 {
     let col_depth = max(0.0, water_y - world_p.y);
     if (col_depth <= 0.005 || f.sun.y <= 0.04 || dist_filter <= 0.01) { return 0.0; }
-    let proj = world_p.xz - f.sun.xyz.xz * (col_depth / max(0.22, f.sun.y));
+    let proj = opening_place(world_p).xz - f.sun.xyz.xz * (col_depth / max(0.22, f.sun.y));
     let c0 = caustic_layer(proj * 1.35 + vec2f(t * 0.18, -t * 0.13), t);
     let c1 = caustic_layer(proj * 1.92 * mat2x2f(0.8, -0.6, 0.6, 0.8) + vec2f(-t * 0.15, t * 0.21) + 7.3, t * 1.17);
     let net = sat((c0 + c1) * 0.62 + c0 * c1 * 1.4);
@@ -421,7 +421,7 @@ fn submerged_medium(c: vec3f, dir: vec3f, depth: f32, immersion: f32) -> vec3f {
     let at = f.eye.xyz + dir * min(depth, 22.0);
     let surface_y = f.eye.y + immersion;
     let caustic = water_caustics(at, surface_y, f.eye.w, exp(-0.0035 * depth * depth)) * cloud_shadow(at);
-    let filaments = noise(at.xz * 1.4 + vec2f(0.3, 0.48) * f.eye.w);
+    let filaments = noise(opening_place(at).xz * 1.4 + vec2f(0.3, 0.48) * f.eye.w);
     let lit_c = c * (vec3f(1.0) + sunlight() * (caustic * 0.55));
     return lit_c * attenuation * (1.0 + 0.09 * filaments)
         + (1.0 - attenuation) * sky * (tint + shafts * vec3f(0.24, 0.82, 1.0) * (0.55 + filaments));
@@ -435,7 +435,8 @@ fn shade_water(hit: HydroHit, dir: vec3f, d: f32, opaque: vec3f, uv: vec2f, imme
     let face = select(tilt, -tilt, dot(tilt, dir) > 0.0);
     let tangent = normalize(cross(select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), sheet), face));
     let bitangent = cross(tangent, face);
-    let q = select(pos.xz, vec2f(dot(pos, tangent), pos.y * 0.24), sheet);
+    let place = opening_place(pos);
+    let q = select(place.xz, vec2f(dot(place, tangent), place.y * 0.24), sheet);
     let flow = select(hit.velocity.xz + vec2f(0.046, 0.086) * f.weather.x, vec2f(0.01, hit.velocity.y * 0.19), sheet);
     let cosine = select(abs(dir.y), abs(dot(face, dir)), sheet || hit.kind == 3u);
     let pixel = hit.distance / (max(f.lens.x, 1.0) * max(0.001, cosine));
@@ -493,7 +494,8 @@ fn shade_water(hit: HydroHit, dir: vec3f, d: f32, opaque: vec3f, uv: vec2f, imme
             select(transmitted.b, source(uv_b).b, ok_b),
         );
     }
-    let bed_pos = select(point(uv, z_at(uv)), candidate, valid_refract);
+    var bed_pos = select(point(uv, z_at(uv)), candidate, valid_refract);
+    if (f.origin.w > 0.0 && d > camera_far()) { bed_pos = f.eye.xyz + dir * d; }
     let col_depth = select(max(0.0, pos.y - bed_pos.y), 0.18, sheet);
     let tint = max(vec3f(0.008, 0.031, 0.037), f.lake.rgb);
     let sun = sunlight() * cloud_shadow(pos);
@@ -573,8 +575,13 @@ fn legacy_water(p: vec3f, dir: vec3f, surface_p: vec3f, under: vec3f, uv: vec2f)
     let z = textureLoad(depth_map, ipx, 0);
     let direction = camera_ray(uv) * camera_axial(z);
     let p = f.eye.xyz + direction;
-    let d = max(0.001, length(direction));
+    var d = max(0.001, length(direction));
     let ray = direction / d;
+    // Ground past the far plane of a streamed world. Match behind in far_field.wgsl.
+    if (f.origin.w > 0.0 && z > 0.0 && z < exp2(-24.0)) {
+        let start = max(1.0, camera_far() * 0.82);
+        d = max(d, mix(start, f.origin.w, (-24.0 - log2(z)) / 12.0));
+    }
     var c = max(raw.rgb, vec3f(0.0));
     let first = near_along(ray);
     if (hydro_enabled()) {

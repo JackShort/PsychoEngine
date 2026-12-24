@@ -20,7 +20,7 @@
 @compute @workgroup_size(8, 8, 1)
 fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
     let cell = gid.xy;
-    let p = vec2f(cell) * 0.5 - 64.0;
+    let p = vec2f(cell) * 0.5 - 64.0 + sea[7].xy;
     let uv = (vec2f(cell) + 0.5) / 256.0;
     let dt = min(0.35, ocean.clock.y);
     let flags = u32(sea[4].y);

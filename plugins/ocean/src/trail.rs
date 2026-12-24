@@ -4,7 +4,7 @@
 //! using the exact Q15 spherical-mean propagator tables in `propagator.rs`.
 
 use crate::propagator::{MEAN, MOMENTUM};
-use crate::shelf::smooth;
+use crate::shelf::{reach, smooth};
 use crate::waves::{Row, Sample, bearing, exp_f32, sqrt_f32};
 
 const GROUP: u32 = 15;
@@ -318,7 +318,7 @@ impl TrailState {
             let [velx, _, velz, b] = sea[base + 1];
             let [fx, _, fz, _] = sea[base + 2];
             let force = sea[base + 3][3].min(3.0);
-            if force <= 0.001 || x.abs().max(z.abs()) > 64.0 {
+            if force <= 0.001 || (x - sea[7][0]).abs().max((z - sea[7][1]).abs()) > 64.0 {
                 continue;
             }
             let u = velx - cx;
@@ -354,7 +354,7 @@ impl TrailState {
 
     pub fn sample(&self, sea: &[Row], x: f32, z: f32, s: &mut Sample, bottom: f32) {
         let depth = sea[0][0] - bottom;
-        let edge = (x + 0.25).abs().max((z + 0.25).abs());
+        let edge = reach(sea, x, z);
         if depth <= 1.65 || edge >= 63.75 {
             return;
         }
@@ -437,7 +437,7 @@ impl TrailState {
         fade: &[Factors],
     ) {
         let depth = sea[0][0] - bottom;
-        let edge = (x + 0.25).abs().max((z + 0.25).abs());
+        let edge = reach(sea, x, z);
         if depth <= 1.65 || edge >= 63.75 {
             return;
         }

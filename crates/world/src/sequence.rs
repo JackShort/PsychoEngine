@@ -607,7 +607,7 @@ impl SequencePlayer {
             if cam_id == "game"
                 && let Some(play) = &run.state.play
             {
-                let lens = play.camera.interpolated(&play.previous_camera, alpha);
+                let lens = play.camera_across(alpha, run.origin_moved());
                 eye = glam::Vec3::from_array(lens.eye).as_dvec3();
                 target = glam::Vec3::from_array(lens.target).as_dvec3();
                 fov = f64::from(lens.fov);

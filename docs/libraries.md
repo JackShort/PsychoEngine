@@ -15,6 +15,7 @@ Script source, fixed data and saved state have separate limits:
 | Opening state | 32 KiB of JSON. This covers `play.state`, a level's opening state (`play.state` with the level's `state` laid over it) and the `state` of a preview series. |
 | State returned by a step | 64 KiB of JSON |
 | State of one behavior binding | 16 KiB of JSON |
+| Nesting of any value a script gets or returns | 100 levels, counted from the outside of what the engine passes |
 
 State limits are small because every save and checkpoint copies the state. An error over the 32 KiB or 64 KiB limit gives the actual size and the largest top-level keys.
 

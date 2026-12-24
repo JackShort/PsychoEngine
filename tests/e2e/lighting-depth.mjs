@@ -146,7 +146,8 @@ for(const compact of [false,true]){
     check(far.regions.pool.on>.02,'A lamp beyond row 64 must light the ground')
     check(far.regions.pool.off<far.regions.pool.on*.05,'The fixed grid cannot hold light 113')
     const share=ring.regions.pool.off/ring.regions.pool.on
-    check(Math.abs(share-8/12)<.04,'Twelve equal lamps in one cell must all contribute, eight in the control: '+share)
+    // The control keeps the eight that are strongest in the middle of the cell, so a little more than 8/12.
+    check(share>8/12-.02&&share<8/12+.08,'Twelve equal lamps in one cell must all contribute, eight in the control: '+share)
 
     // Sun shadows. The fixture has no sun of its own, so each draw sets one
     // from the west. The fin's shadow edge is sharp at its base and wide at

@@ -141,7 +141,10 @@ pub fn path(d: &w::Device) -> Path {
 /// On Metal they are not. They take 0.7 GB more memory (M3 Max, macOS 27),
 /// and the probes, which now rest most of the time, are a little slower with
 /// them in small scenes and at most 0.25 ms a frame faster in a large game.
-/// See docs/mesh-tracing.md. Vulkan and Direct3D 12 have not been measured.
+///
+/// On Vulkan and Direct3D 12 they are (RTX 4090 Laptop, Windows 11). The
+/// probes take a sixth to a half of the walk's time, and at most 45 MiB more
+/// of the card's memory. See docs/mesh-tracing.md.
 fn pays(backend: w::Backend, switch: Switch) -> bool {
     match switch {
         Switch::Off => false,
@@ -163,6 +166,9 @@ pub fn enabled(d: &w::Device) -> bool {
 /// driver sets aside 1.4 to 1.5 GB (M3 Max, macOS 27), whatever the scene or
 /// the size of the picture, and the first frame has to find it. The pass is
 /// also slower than with the walk in every scene measured.
+///
+/// On Vulkan and Direct3D 12 it saves up to 3.6 ms of a frame with many
+/// reflections, and costs 0.3 ms at most where there are hardly any.
 fn forward_pays(backend: w::Backend, switch: Switch) -> bool {
     backend != w::Backend::Metal || switch == Switch::Forward
 }

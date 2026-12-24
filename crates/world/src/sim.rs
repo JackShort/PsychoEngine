@@ -80,7 +80,10 @@ impl State{
     Ok(Self{play,tick:0,limit:p.game.tick_limit,seed,player:0,result:None,orders:0})
  }
  pub fn active(&self)->Vec<usize>{vec![1]}
- pub fn digest(&self)->String{fingerprint(self)}
+ pub fn digest(&self)->String{crate::digest(&self.text().expect("serializable state"))}
+ /// The digest of each of `states`, on all threads of the world.
+ pub fn digests(states:&[Self])->Vec<String>{crate::parallel::par_map_indexed(states,2,|_,s|s.digest())}
+ pub(crate) fn text(&self)->serde_json::Result<Vec<u8>>{crate::physics::text(self)}
  pub fn invariant(&self)->Result<()>{
     if let Some(game)=&self.play{
         game.camera.validate()?;

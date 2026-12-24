@@ -34,6 +34,8 @@ const SLOT_DRAW: u32 = 5;
 
 const COAST_N: u32 = 256;
 const FFT_N: u32 = 128;
+/// The coast's grid may go on by this many cells between two pictures and keep its foam.
+const COAST_SCROLL: u32 = 16;
 const SURFACE_SECTORS: u32 = 256;
 const SURFACE_BANDS: u32 = 192;
 const SURFACE_VERTICES: u32 = SURFACE_SECTORS * SURFACE_BANDS * 6;
@@ -47,7 +49,7 @@ pub struct OceanUniform {
     pub params: [u32; 4],
     pub eye: [f32; 4],
     pub sun: [f32; 4],
-    pub pad: [u32; 4],
+    pub moved: [f32; 4],
 }
 
 const _: () = assert!(size_of::<OceanUniform>() == 96);
@@ -300,20 +302,28 @@ fn create_compute(
     })
 }
 
-fn sample_terrain_bed(terrain: &Terrain) -> Vec<f32> {
-    let mut out = vec![-10_000.0f32; (COAST_N * COAST_N) as usize];
+/// The ground on the coast's grid around `middle`. A grid that went on by `by` cells keeps what
+/// `bed` has of it.
+fn sample_terrain_bed(bed: &mut Vec<f32>, terrain: &Terrain, middle: [f32; 2], by: Option<[i32; 2]>) {
+    let n = COAST_N as i32;
+    let old = std::mem::replace(bed, vec![-10_000.0f32; (n * n) as usize]);
     if !terrain.has_ground() {
-        return out;
+        return;
     }
-    for row in 0..COAST_N {
-        let wz = -64.0 + row as f32 * 0.5;
-        let base = (row * COAST_N) as usize;
-        for col in 0..COAST_N {
-            let wx = -64.0 + col as f32 * 0.5;
-            out[base + col as usize] = terrain.ground(wx, wz).unwrap_or(-10_000.0);
+    for row in 0..n {
+        let wz = middle[1] - 64.0 + row as f32 * 0.5;
+        for col in 0..n {
+            let kept = by.map(|by| [col + by[0], row + by[1]]);
+            let kept = kept.filter(|at| at.iter().all(|i| (0..n).contains(i)));
+            bed[(row * n + col) as usize] = match kept {
+                Some([col, row]) => old[(row * n + col) as usize],
+                None => {
+                    let wx = middle[0] - 64.0 + col as f32 * 0.5;
+                    terrain.ground(wx, wz).unwrap_or(-10_000.0)
+                }
+            };
         }
     }
-    out
 }
 
 fn compute_fft_roots() -> [[f32; 2]; 64] {
@@ -411,7 +421,14 @@ struct SpectralGpu {
     spray_draw_bg: wgpu::BindGroup,
 
     // Runtime state tracking
+    /// What `bed` holds, the ground it is from and where its grid lies. Grids are counted in half
+    /// metres from where the level opened.
+    bed_cells: Vec<f32>,
     bed_digest: String,
+    bed_grid: [i32; 2],
+    /// The coast's grid and the frame's origin at the last update on the card, and at the next.
+    stepped: ([i32; 2], [f32; 3]),
+    next: ([i32; 2], [f32; 3]),
     froth_ready: bool,
     history_ready: bool,
     stepped_once: bool,
@@ -499,6 +516,7 @@ impl SpectralGpu {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
         let coast_usage = wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST;
 
         let (fft_long, fft_long_view) =
@@ -1154,7 +1172,11 @@ impl SpectralGpu {
             spray_draw_pipe,
             spray_draw_bgl,
             spray_draw_bg,
+            bed_cells: default_bed,
             bed_digest: String::new(),
+            bed_grid: [0; 2],
+            stepped: Default::default(),
+            next: Default::default(),
             froth_ready: false,
             history_ready: false,
             stepped_once: false,
@@ -1455,6 +1477,32 @@ impl SpectralGpu {
         );
     }
 
+    /// Move what the coast remembers along with its grid, which went on by `by` cells. The rows
+    /// that come in keep what the edge had: the picture has faded to the open sea there.
+    fn scroll_history(&self, encoder: &mut wgpu::CommandEncoder, by: [i32; 2]) {
+        let size = wgpu::Extent3d {
+            width: COAST_N - by[0].unsigned_abs(),
+            height: COAST_N - by[1].unsigned_abs(),
+            depth_or_array_layers: 1,
+        };
+        let part = |texture, sign: i32| wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: (sign * by[0]).max(0) as u32,
+                y: (sign * by[1]).max(0) as u32,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        };
+        // The next step fills this one anew.
+        let spare = &self.coast_surf_b;
+        for kept in [&self.coast, &self.coast_wave_b, &self.coast_surf_a] {
+            encoder.copy_texture_to_texture(part(kept, 1), part(spare, -1), size);
+            encoder.copy_texture_to_texture(part(spare, -1), part(kept, -1), size);
+        }
+    }
+
     fn zero_history_textures(&self, queue: &wgpu::Queue) {
         let zero = vec![0u8; (COAST_N * COAST_N * 8) as usize];
         let layout = wgpu::TexelCopyBufferLayout {
@@ -1679,6 +1727,7 @@ impl OceanRenderInstance {
         reset: bool,
         holes: bool,
         spray_capacity: u32,
+        moved: [f32; 3],
     ) {
         let flags = (reset as u32)
             | ((frame.offline as u32) << 1)
@@ -1701,7 +1750,7 @@ impl OceanRenderInstance {
                 frame.sun_dir.z,
                 frame.sun_strength,
             ],
-            pad: [0; 4],
+            moved: [moved[0], moved[1], moved[2], 0.0],
         };
         let mut staged = [0u8; UNIFORM_STRIDE as usize * UNIFORM_SLOTS];
         let write_slot = |buf: &mut [u8], slot: usize, params: [u32; 4]| {
@@ -1750,7 +1799,7 @@ impl RenderPluginInstance for OceanRenderInstance {
         if let Some(o) = ocean {
             if o.compiled_hydrology.configured {
                 let packed = o.compiled_hydrology.pack_gpu(
-                    &o.terrain_snapshot,
+                    o.live_ground(),
                     frame.time_seconds,
                     frame.eye.to_array(),
                 );
@@ -1827,7 +1876,13 @@ impl RenderPluginInstance for OceanRenderInstance {
         let tick = o.tick;
         let same_gpu_frame = self.last_gpu_frame == Some(frame.gpu_frame);
         let rewind = self.last_tick.is_some_and(|prev| tick < prev);
-        let reset = frame.reset || rewind || !sp.history_ready || spray_resized;
+        // The coast's grid lies the same in the world when the origin moves.
+        let [x, _, z] = o.frame;
+        let grid = [o.coast[0] - x, o.coast[1] - z].map(|v| (v * 2.0) as i32);
+        let went_on = [0, 1].map(|i| grid[i].saturating_sub(sp.stepped.0[i]));
+        let jumped = went_on.iter().any(|by| by.unsigned_abs() > COAST_SCROLL);
+        // The shore, the foam and the spray go on through a camera cut.
+        let reset = frame.restart || rewind || !sp.history_ready || spray_resized || jumped;
         let delta_ticks = if reset {
             1
         } else if let Some(prev) = self.last_tick {
@@ -1842,6 +1897,7 @@ impl RenderPluginInstance for OceanRenderInstance {
         }
 
         let holes = o.terrain_snapshot.has_holes();
+        let moved = [0, 1, 2].map(|i| o.frame[i] - sp.stepped.1[i]);
         Self::upload_uniform_slots(
             gpu.queue,
             &sp.uniform,
@@ -1851,17 +1907,22 @@ impl RenderPluginInstance for OceanRenderInstance {
             reset,
             holes,
             sp.spray_capacity,
+            moved,
         );
+        sp.next = (grid, o.frame);
         gpu.queue
             .write_buffer(&sp.sea, 0, bytemuck::cast_slice(&o.sea_packet));
         gpu.queue
             .write_buffer(&sp.modes, 0, bytemuck::cast_slice(&o.modes_packet));
 
-        if sp.bed_digest != o.terrain_digest {
-            let bed = sample_terrain_bed(&o.terrain_snapshot);
+        let same_ground = sp.bed_digest == o.terrain_digest;
+        if !same_ground || sp.bed_grid != grid {
+            let by = same_ground.then(|| [0, 1].map(|i| grid[i].saturating_sub(sp.bed_grid[i])));
+            sample_terrain_bed(&mut sp.bed_cells, &o.terrain_snapshot, o.coast, by);
             gpu.queue
-                .write_buffer(&sp.bed, 0, bytemuck::cast_slice(&bed));
+                .write_buffer(&sp.bed, 0, bytemuck::cast_slice(&sp.bed_cells));
             sp.bed_digest = o.terrain_digest.clone();
+            sp.bed_grid = grid;
         }
 
         if reset {
@@ -1911,6 +1972,12 @@ impl RenderPluginInstance for OceanRenderInstance {
                 if self.needs_spectral_step {
                     let draw_off = SLOT_DRAW * UNIFORM_STRIDE as u32;
                     let spray_off = SLOT_SPRAY_FLIGHT * UNIFORM_STRIDE as u32;
+
+                    let went_on = [0, 1].map(|i| sp.next.0[i].saturating_sub(sp.stepped.0[i]));
+                    if went_on != [0; 2] && went_on.iter().all(|by| by.unsigned_abs() <= COAST_SCROLL) {
+                        sp.scroll_history(encoder, went_on);
+                    }
+                    sp.stepped = sp.next;
 
                     // 1. FFT rows
                     {

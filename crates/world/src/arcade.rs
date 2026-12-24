@@ -1005,7 +1005,17 @@ impl Arcade{
         if let Some(plan)=&stage.npc{game.npc=Some(crate::npc::Storage::start(plan,&game,&stage.terrain)?)}
         game.center_cells(stage)?;
         game.record_emitter_trails(stage,0);
+        if stage.level.as_ref().is_some_and(|l|l.stream.is_some()){game.refresh_plugins(stage)?}
         Ok(game)
+    }
+    /// See `SimPlugin::refresh`.
+    pub(crate) fn refresh_plugins(&mut self,stage:&Stage)->Result<()>{
+        for plugin in stage.native_plugins.iter(){
+            if let Some(state)=self.native_states.get_raw_mut(plugin.id()){
+                plugin.refresh(state,stage,&self.physics).map_err(|e|format!("plugin {}.refresh: {e}",plugin.id()))?;
+            }
+        }
+        Ok(())
     }
     /// Direct read access to the first active compiled plugin providing a `WaterField`.
     pub fn native_water_field<'a>(&'a self,stage:&'a Stage)->Option<&'a dyn crate::plugin::services::WaterField>{
@@ -1875,6 +1885,11 @@ pub fn controls(input:&Value)->Result<BTreeMap<String,i16>>{
     crate::network_view::parse_controls(input).map(|p|p.flat)
 }
 impl State{
+    /// See `SimPlugin::refresh`.
+    pub(crate) fn refresh_plugins(&mut self,nav:&Navigation)->Result<()>{
+        let (Some(game),Some(stage))=(&mut self.play,nav.stage.as_deref()) else{return Ok(())};
+        game.refresh_plugins(stage)
+    }
     pub(crate) fn script_tick(&mut self,mut game:Arcade,commands:&[Command],nav:&Navigation,rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Step>{
         // A private write set contains all effects, including contacts. On any
         // script or validation error the publicly observable state stays put.

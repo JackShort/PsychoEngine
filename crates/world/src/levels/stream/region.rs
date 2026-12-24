@@ -427,7 +427,6 @@ pub fn shell(w: &Arc<World>, id: &str) -> Result<Project> {
     terrain.surfaces = None;
     terrain.water = crate::Water::Dry;
     game.terrain = Some(terrain);
-    game.plugin_configs.remove("ocean");
     if let Some(play) = game.play.as_mut() {
         play.navigation = None;
     }

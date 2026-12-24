@@ -227,7 +227,7 @@ pub fn build_partition(
         vertices: opt_vertices,
         indices: opt_indices,
         keys: Vec::new(),
-        deltas: Vec::new(),
+        ..Default::default()
     };
     stream
         .validate()

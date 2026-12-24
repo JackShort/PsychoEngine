@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// Rows the standard profile may spend on model parts. Buffers grow
 /// dynamically on demand proportional to actual scene rows rather than
 /// eagerly allocating the full budget.
-pub const VISUAL_ROWS: usize = 1_048_576;
+pub use art::trace::MODEL_ROWS as VISUAL_ROWS;
 pub use art::trace::{MODEL_TRIANGLES, SCENERY_ROWS};
 
 /// Maximum edge of CPU coarse diffuse thumbnails kept for traced triangle
@@ -1031,7 +1031,7 @@ mod tests {
 
     #[test]
     fn lifted_row_budgets_accept_models_over_65536_triangles_without_eager_allocation() {
-        assert_eq!(VISUAL_ROWS, 1_048_576);
+        assert_eq!(VISUAL_ROWS, 1_572_864);
         assert_eq!(SCENERY_ROWS, 262_144);
         assert_eq!(MODEL_TRIANGLES, 524_288);
 

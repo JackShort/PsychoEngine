@@ -335,6 +335,23 @@ impl World {
                 return Ok(t.clone());
             }
         }
+        let result = self.patch(origin, span)?;
+        if span > 1 {
+            *self.ground_cache.lock().unwrap() = Some((origin, span, result.clone()));
+        }
+        Ok(result)
+    }
+    /// The ground of another `layer` of cells, or of more cells than are live, in the frame of
+    /// `origin`: up to `reach` cells to each side, or as many as a patch can have.
+    pub fn ground_of(&self, origin: Cell, layer: i32, reach: u32) -> Result<Terrain> {
+        let most = (510 / self.tiles.segments - 1) / 2;
+        let mut result = self.patch([origin[0], layer, origin[2]], 2 * reach.min(most) + 1)?;
+        if let Some(patch) = &mut result.cell_patch {
+            patch.lift = ((i64::from(layer) - i64::from(origin[1])) * i64::from(self.grid.size)) as f32;
+        }
+        Ok(result)
+    }
+    fn patch(&self, origin: Cell, span: u32) -> Result<Terrain> {
         let base = self.project.game.terrain();
         let mut result = self.source(origin).map_or_else(|| base.clone(), |(_, t)| t.clone());
         result.paths.clear();
@@ -350,9 +367,6 @@ impl World {
             |c| self.source(c).map(|(n, t)| (if n.is_empty() { "base" } else { n }, t)),
             &mut result,
         )?;
-        if span > 1 {
-            *self.ground_cache.lock().unwrap() = Some((origin, span, result.clone()));
-        }
         Ok(result)
     }
     /// Cached content of one cell. The first caller derives it.

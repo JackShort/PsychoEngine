@@ -56,11 +56,16 @@ pub(super) fn leaped(from:[[f32;3];2],to:[[f32;3];2])->bool{
     let [[a,b],[c,d]]=[from,to].map(|v|v.map(Vec3::from_array));
     a.distance(c)>8.||(b-a).normalize_or_zero().dot((d-c).normalize_or_zero())<0.866
 }
+impl Lens{
+    /// The camera between two ticks, with `moved` as in `seat_views_across`. `old` counts in the frame of `self`.
+    pub fn across(&self,old:&Self,alpha:f32,moved:bool)->Self{
+        Self{cut:self.cut&&(!moved||leaped([old.eye,old.target],[self.eye,self.target])),..self.clone()}.interpolated(old,alpha)
+    }
+}
 impl Arcade{
     /// The camera for a display frame, with `moved` as in `seat_views_across`.
     pub fn camera_across(&self,alpha:f32,moved:bool)->Lens{
-        let (now,old)=(&self.camera,&self.previous_camera);
-        Lens{cut:now.cut&&(!moved||leaped([old.eye,old.target],[now.eye,now.target])),..now.clone()}.interpolated(old,alpha)
+        self.camera.across(&self.previous_camera,alpha,moved)
     }
     /// Carry the cameras into the next tick and apply a step's replacement.
     /// A camera lock holds the current list, as it holds `camera`.

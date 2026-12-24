@@ -2,14 +2,19 @@
 //! error is monotone, the original vertex attributes survive, and the edge
 //! shared by independently refined siblings is identical at every cut.
 use super::*;
-use meshopt::{SimplifyOptions as S, VertexDataAdapter};
+use meshopt::{SimplifyOptions as S, VertexDataAdapter, ffi};
 use std::collections::VecDeque;
 
 pub(super) trait Vertex: Point + bytemuck::Pod {
     fn attributes(&self) -> [f32; 5];
+    /// Vertex colour, 0 to 1.
+    fn paint(&self) -> [f32; 3];
     fn section(&self) -> u8 {
         0
     }
+    /// Texture place and skin weights agree, so the two differ in shading or
+    /// paint alone: the two sides of a hard edge.
+    fn creased(&self, other: &Self) -> bool;
     /// Joints and weights of a skinned vertex. Zero weights for rigid ones.
     fn influences(&self) -> [(u16, u8); 4] {
         [(0, 0); 4]
@@ -38,6 +43,9 @@ fn dominant<V: Vertex>(v: &V) -> Option<u16> {
     v.influences().into_iter().filter(|i| i.1 > 0).max_by_key(|&(j, w)| (w, std::cmp::Reverse(j))).map(|i| i.0)
 }
 impl Vertex for crate::visual::ModelVertex {
+    fn paint(&self) -> [f32; 3] {
+        std::array::from_fn(|k| f32::from(self.color[k]) / 255.)
+    }
     fn attributes(&self) -> [f32; 5] {
         [
             self.normal[0] as f32 / 127.,
@@ -47,11 +55,18 @@ impl Vertex for crate::visual::ModelVertex {
             self.uv[1],
         ]
     }
+    fn creased(&self, other: &Self) -> bool {
+        self.uv.iter().zip(other.uv).all(|(a, b)| (a - b).abs() <= 1e-3)
+            && (self.joints, self.weights) == (other.joints, other.weights)
+    }
     fn influences(&self) -> [(u16, u8); 4] {
         std::array::from_fn(|k| (self.joints[k], self.weights[k]))
     }
 }
 impl Vertex for crate::Vertex {
+    fn paint(&self) -> [f32; 3] {
+        std::array::from_fn(|k| f32::from(self.color[k]) / 255.)
+    }
     fn attributes(&self) -> [f32; 5] {
         [
             self.normal[0] as f32 / 127.,
@@ -63,6 +78,10 @@ impl Vertex for crate::Vertex {
     }
     fn section(&self) -> u8 {
         self.finish[2]
+    }
+    fn creased(&self, other: &Self) -> bool {
+        self.uv.iter().zip(other.uv).all(|(&a, b)| a.abs_diff(b) <= 32)
+            && (self.finish, self.tag) == (other.finish, other.tag)
     }
 }
 
@@ -80,10 +99,199 @@ struct Patch {
 pub(super) struct Draft {
     pub group: Group,
     pub indices: Vec<Vec<u32>>,
-    /// Indices into the source vertices and accumulated error of a mesh
-    /// coarser than all roots together, when one reduces them enough.
+    /// Indices into the source vertices and the error of each level of the
+    /// whole group, finest first.
     pub apex: Vec<(Vec<u32>, f32)>,
 }
+
+/// Pieces of a mesh that share no position with one another, such as the
+/// boards of a fence or the bricks of a heap. A cutout keeps all of them:
+/// its cards are what covers the picture.
+struct Islands {
+    /// Island of each source vertex the mesh uses.
+    of: Vec<u32>,
+    triangles: Vec<u32>,
+    /// The error at which an island can go: its second largest side, or the
+    /// way to the nearest larger island if that is farther. A board in front
+    /// of a wall goes once its width is too small to see. A board on its own,
+    /// or one of the many that make up a floor, stays.
+    alone: Vec<f32>,
+}
+impl Islands {
+    fn new<V: Vertex>(vertices: &[V], faces: &[Triangle]) -> Self {
+        let mut parent = (0..vertices.len() as u32).collect::<Vec<_>>();
+        let mut at = BTreeMap::new();
+        for f in faces {
+            for &i in &f.v {
+                let v = &vertices[i as usize];
+                let first = *at.entry((v.position().to_array().map(f32::to_bits), v.section())).or_insert(i);
+                let (a, b) = (component(&mut parent, first), component(&mut parent, i));
+                parent[b as usize] = a;
+            }
+            let a = component(&mut parent, f.v[0]);
+            for &k in &f.v[1..] {
+                let b = component(&mut parent, k);
+                parent[b as usize] = a;
+            }
+        }
+        drop(at);
+        let mut names = BTreeMap::new();
+        let mut of = vec![u32::MAX; vertices.len()];
+        let mut lists: Vec<Vec<u32>> = vec![];
+        for (k, f) in faces.iter().enumerate() {
+            let root = component(&mut parent, f.v[0]);
+            let id = *names.entry(root).or_insert(lists.len() as u32);
+            if id as usize == lists.len() {
+                lists.push(vec![])
+            }
+            for &i in &f.v {
+                of[i as usize] = id
+            }
+            lists[id as usize].push(k as u32);
+        }
+        let corners = |k: u32| faces[k as usize].v.map(|i| vertices[i as usize].position());
+        let around = |list: &[u32]| {
+            list.iter().flat_map(|&k| corners(k)).fold((Vec3::splat(f32::MAX), Vec3::splat(-f32::MAX)), |b, p| (b.0.min(p), b.1.max(p)))
+        };
+        let bounds = lists.iter().map(|l| around(l)).collect::<Vec<_>>();
+        let size = bounds.iter().map(|(lo, hi)| {
+            let mut e = (*hi - *lo).to_array();
+            e.sort_by(f32::total_cmp);
+            e[1]
+        }).collect::<Vec<_>>();
+        let mut order = (0..lists.len()).collect::<Vec<_>>();
+        order.sort_by(|&a, &b| size[b].total_cmp(&size[a]).then(a.cmp(&b)));
+        // Boxes around short runs of triangles, largest island first.
+        let mut runs: Vec<(f32, Vec3, Vec3, &[u32])> = vec![];
+        for &i in &order {
+            for run in lists[i].chunks(32) {
+                let (lo, hi) = around(run);
+                runs.push((size[i], lo, hi, run));
+            }
+        }
+        let mut alone = vec![f32::INFINITY; lists.len()];
+        for &i in &order {
+            let (lo, hi) = bounds[i];
+            let center = (lo + hi) * 0.5;
+            let mut near = f32::INFINITY;
+            for (larger, lo, hi, run) in &runs {
+                if *larger < size[i] * 1.25 || near <= size[i] {
+                    break;
+                }
+                if center.clamp(*lo, *hi).distance_squared(center) >= near * near {
+                    continue;
+                }
+                for &k in *run {
+                    near = near.min(closest(center, corners(k)).distance(center));
+                }
+            }
+            alone[i] = size[i].max(near);
+        }
+        Self { of, triangles: lists.iter().map(|l| l.len() as u32).collect(), alone }
+    }
+    /// The triangles left without the islands that can go at this error, and
+    /// the error of the ones that went.
+    fn drop(&self, indices: &[u32], limit: f32, may: impl Fn(u32) -> bool) -> (Vec<u32>, f32) {
+        let mut kept = Vec::with_capacity(indices.len());
+        let mut lost = 0f32;
+        for t in indices.chunks_exact(3) {
+            let island = self.of[t[0] as usize];
+            let alone = self.alone[island as usize];
+            if alone <= limit && may(island) {
+                lost = lost.max(alone);
+            } else {
+                kept.extend_from_slice(t);
+            }
+        }
+        (kept, lost)
+    }
+    /// The islands with every triangle among these, in order.
+    fn whole(&self, faces: &[Triangle]) -> Vec<u32> {
+        let mut ids = faces.iter().map(|f| self.of[f.v[0] as usize]).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.chunk_by(|a, b| a == b).filter(|run| run.len() == self.triangles[run[0] as usize] as usize).map(|run| run[0]).collect()
+    }
+}
+
+/// The point of a triangle closest to `p`.
+fn closest(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0. && d2 <= 0. {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0. && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0. && d1 >= 0. && d3 <= 0. {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0. && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0. && d2 >= 0. && d6 <= 0. {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0. && d4 - d3 >= 0. && d5 - d6 >= 0. {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let sum = va + vb + vc;
+    if sum == 0. {
+        return a;
+    }
+    a + ab * (vb / sum) + ac * (vc / sum)
+}
+
+/// One run of the edge collapser. The binding's locks are booleans, which
+/// cannot say that a seam is protected, so this calls the library directly.
+#[allow(clippy::too_many_arguments)]
+fn reduce(indices: &[u32], points: &VertexDataAdapter, attributes: &[f32], locks: &[u8], target: usize, limit: f32, open: bool, error: &mut f32) -> Vec<u32> {
+    // Across a hard edge the shading of a whole face is at stake.
+    // Crossing a hard edge turns the shading of what is left and spreads one
+    // side's paint, so both count toward the error.
+    let (shade, paint) = if open { (0.03, 0.1) } else { (0.012, 0.) };
+    let weights = [shade, shade, shade, 0.037, 0.037, paint, paint, paint];
+    let mut options = S::LockBorder | S::Regularize | S::ErrorAbsolute;
+    if open {
+        options |= S::Permissive
+    }
+    let mut out = vec![0u32; indices.len()];
+    assert!(attributes.len() == points.vertex_count * weights.len() && locks.len() == points.vertex_count);
+    // SAFETY: the library writes at most `indices.len()` indices and reads
+    // `vertex_count` positions, locks and attribute rows, checked above.
+    let count = unsafe {
+        ffi::meshopt_simplifyWithAttributes(
+            out.as_mut_ptr(),
+            indices.as_ptr(),
+            indices.len(),
+            points.pos_ptr(),
+            points.vertex_count,
+            points.vertex_stride,
+            attributes.as_ptr(),
+            weights.len() * 4,
+            weights.as_ptr(),
+            weights.len(),
+            locks.as_ptr(),
+            target,
+            limit,
+            options.bits(),
+            error,
+        )
+    };
+    out.truncate(count);
+    out
+}
+
+/// `meshopt_SimplifyVertex_Lock` and `_Protect`, which the binding leaves out.
+const LOCK: u8 = 1;
+const PROTECT: u8 = 2;
 
 struct Builder<'a, V> {
     vertices: &'a [V],
@@ -94,6 +302,9 @@ struct Builder<'a, V> {
     // Scratch map remaps sparse source indices locally for each simplifier
     // invocation. Never allocate the complete asset's vertex set per patch.
     remap: Vec<u32>,
+    /// Pieces that share no position with any other.
+    islands: Islands,
+    edges: Edges,
     target: usize,
     limit:f32,
 }
@@ -122,31 +333,154 @@ fn component(parent: &mut [u32], mut i: u32) -> u32 {
     i
 }
 
-fn split(faces: &mut [Triangle], count: usize) -> (&mut [Triangle], &mut [Triangle]) {
-    let mut low = Vec3::splat(f32::MAX);
-    let mut high = -low;
-    for t in &*faces {
-        low = low.min(t.center);
-        high = high.max(t.center)
+/// Triangles that share an edge by position, for each source triangle.
+struct Edges {
+    first: Vec<u32>,
+    other: Vec<u32>,
+    /// Which half each triangle is in while a set is being split, else 0.
+    side: Vec<u8>,
+}
+impl Edges {
+    fn new<V: Vertex>(vertices: &[V], faces: &[Triangle]) -> Self {
+        let mut at = BTreeMap::new();
+        let mut same = vec![u32::MAX; vertices.len()];
+        for &i in faces.iter().flat_map(|f| &f.v) {
+            if same[i as usize] == u32::MAX {
+                same[i as usize] = *at.entry(vertices[i as usize].position().to_array().map(f32::to_bits)).or_insert(i);
+            }
+        }
+        drop(at);
+        let mut edges = Vec::with_capacity(faces.len() * 3);
+        for f in faces {
+            let v = f.v.map(|i| same[i as usize]);
+            for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+                edges.push((a.min(b), a.max(b), f.ordinal as u32));
+            }
+        }
+        edges.sort_unstable();
+        // An edge many triangles meet at joins each to the few beside it.
+        let mut pairs = vec![];
+        for run in edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            for (k, a) in run.iter().enumerate() {
+                for b in run[k + 1..].iter().take(3) {
+                    if a.2 != b.2 {
+                        pairs.push((a.2, b.2));
+                        pairs.push((b.2, a.2));
+                    }
+                }
+            }
+        }
+        pairs.sort_unstable();
+        let mut first = vec![0u32; faces.len() + 1];
+        for p in &pairs {
+            first[p.0 as usize + 1] += 1
+        }
+        for k in 0..faces.len() {
+            first[k + 1] += first[k]
+        }
+        Self { first, other: pairs.into_iter().map(|p| p.1).collect(), side: vec![0; faces.len()] }
     }
-    let e = high - low;
-    let axis = if e.x >= e.y && e.x >= e.z {
-        0
-    } else if e.y >= e.z {
-        1
-    } else {
-        2
-    };
+    fn around(&self, t: usize) -> &[u32] {
+        &self.other[self.first[t] as usize..self.first[t + 1] as usize]
+    }
+    /// Neighbours in the other half less those in the same one. Moving the
+    /// triangle over shortens the border by this many edges.
+    fn gain(&self, t: usize) -> i32 {
+        let own = self.side[t];
+        self.around(t).iter().map(|&o| match self.side[o as usize] {
+            0 => 0,
+            s if s == own => -1,
+            _ => 1,
+        }).sum()
+    }
+    /// Halve the triangles near `count`, along the axis whose middle cuts the
+    /// fewest edges, then move triangles over while that shortens the border.
+    /// The points on a border cannot move in either half, so a short one
+    /// leaves more to simplify. `slack` is how far the halves may drift.
+    fn split<'t>(&mut self, faces: &'t mut [Triangle], count: usize, slack: usize) -> (&'t mut [Triangle], &'t mut [Triangle]) {
+        let mut best: Option<(usize, usize)> = None;
+        for axis in 0..3 {
+            halve(faces, count, axis);
+            self.mark(faces, count);
+            let cut = faces[..count].iter().map(|f| self.around(f.ordinal).iter().filter(|&&o| self.side[o as usize] == 2).count()).sum();
+            if best.is_none_or(|b| cut < b.0) {
+                best = Some((cut, axis));
+            }
+        }
+        halve(faces, count, best.map_or(0, |b| b.1));
+        self.mark(faces, count);
+        let mut low = count;
+        for _ in 0..8 {
+            let mut moved = false;
+            for f in &*faces {
+                let t = f.ordinal;
+                let leaving = self.side[t] == 1;
+                let next = if leaving { low - 1 } else { low + 1 };
+                if next.abs_diff(count) > slack || next == 0 || next == faces.len() {
+                    continue;
+                }
+                let gain = self.gain(t);
+                if gain > 0 || gain == 0 && next.abs_diff(count) < low.abs_diff(count) {
+                    self.side[t] = if leaving { 2 } else { 1 };
+                    low = next;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        faces.sort_unstable_by_key(|f| (self.side[f.ordinal], f.ordinal));
+        for f in &*faces {
+            self.side[f.ordinal] = 0
+        }
+        faces.split_at_mut(low)
+    }
+    fn mark(&mut self, faces: &[Triangle], count: usize) {
+        for (k, f) in faces.iter().enumerate() {
+            self.side[f.ordinal] = if k < count { 1 } else { 2 }
+        }
+    }
+}
+fn halve(faces: &mut [Triangle], count: usize, axis: usize) {
     faces.select_nth_unstable_by(count, |a, b| {
         a.center[axis]
             .total_cmp(&b.center[axis])
             .then(a.ordinal.cmp(&b.ordinal))
     });
-    faces.split_at_mut(count)
 }
 
 impl<V: Vertex> Builder<'_, V> {
-    fn simplify(&mut self, indices: &[u32]) -> Option<(Vec<u32>, f32)> {
+    /// Reduce the triangles of one patch toward the target. `whole` marks the
+    /// islands that lie in this patch entirely and `inherited` is the error
+    /// its children already carry. Returns the triangles and their error.
+    fn simplify(&mut self, indices: &[u32], whole: &[u32], inherited: f32) -> Option<(Vec<u32>, f32)> {
+        let target = (self.target * 3).min((indices.len() / 6) * 3);
+        let mut best: Option<(Vec<u32>, f32)> = None;
+        // Spend the error in steps, so that a piece too small to see goes
+        // before a larger one loses its shape.
+        for budget in [self.limit * 0.25, self.limit] {
+            let dropped = inherited.max(budget);
+            let (kept, lost) = self.islands.drop(indices, dropped, |island| !self.cutout && whole.binary_search(&island).is_ok());
+            if kept.is_empty() {
+                break;
+            }
+            let reduced = self.collapse(&kept, target, budget, false);
+            let (next, error) = reduced.unwrap_or((kept, 0.));
+            let error = (inherited + error).max(lost);
+            if next.len() < best.as_ref().map_or(indices.len(), |b| b.0.len()) {
+                best = Some((next, error));
+            }
+            if best.as_ref().is_some_and(|b| b.0.len() <= target) {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Collapse edges until `target` indices or `limit` is reached.
+    /// `open` allows collapses across hard edges from the start.
+    fn collapse(&mut self, indices: &[u32], target: usize, limit: f32, open: bool) -> Option<(Vec<u32>, f32)> {
         let mut original = Vec::new();
         let mut local = Vec::with_capacity(indices.len());
         for &v in indices {
@@ -157,15 +491,16 @@ impl<V: Vertex> Builder<'_, V> {
             }
             local.push(*slot);
         }
-        let mut attrs = Vec::with_capacity(original.len() * 5);
+        let mut attrs = Vec::with_capacity(original.len() * 8);
         let mut points = Vec::with_capacity(original.len());
         for &i in &original {
             self.remap[i as usize] = u32::MAX;
             let v = &self.vertices[i as usize];
             attrs.extend(v.attributes());
+            attrs.extend(v.paint());
             points.push(v.position().to_array());
         }
-        let mut locks = vec![false; original.len()];
+        let mut locks = vec![0u8; original.len()];
         // A UV seam inside a patch is not a geometric boundary. The
         // simplifier retains separate attribute vertices on either side.
         // Lock every copy of each exposed *position* and reject the result
@@ -180,15 +515,23 @@ impl<V: Vertex> Builder<'_, V> {
         let topology=geometric(&local);
         let edges = border(&topology);
         for &(a, b) in edges.keys() {
-            locks[a as usize] = true;
-            locks[b as usize] = true
+            locks[a as usize] = LOCK;
+            locks[b as usize] = LOCK
         }
+        // Two sides of a hard edge may collapse together. Where the texture
+        // place jumps as well, the seam holds.
+        let mut creases = false;
         for (i,&equiv) in equivalents.iter().enumerate(){
-            locks[i]=locks[equiv as usize];
+            locks[i]=locks[equiv as usize]&LOCK;
+            if i as u32!=equiv{
+                let same=self.vertices[original[i] as usize].creased(&self.vertices[original[equiv as usize] as usize]);
+                creases|=same;
+                if !same{locks[i]|=PROTECT}
+            }
         }
         // Preserve every connected island, including closed ones that have
         // no open edges. A disconnected trim piece cannot disappear silently.
-        let mut parent = (0..original.len() as u32).collect::<Vec<_>>();
+        let mut parent = equivalents.clone();
         for v in local.chunks_exact(3) {
             let a = component(&mut parent, v[0]);
             for &k in &v[1..] {
@@ -202,7 +545,7 @@ impl<V: Vertex> Builder<'_, V> {
             if !seen[k] {
                 seen[k] = true;
                 for &i in v {
-                    locks[i as usize] = true
+                    locks[i as usize] |= LOCK
                 }
             }
         }
@@ -214,32 +557,27 @@ impl<V: Vertex> Builder<'_, V> {
                 for k in 0..3 {
                     let (a, b) = (t[k] as usize, t[(k + 1) % 3] as usize);
                     if dominant(&self.vertices[original[a] as usize]) != dominant(&self.vertices[original[b] as usize]) {
-                        locks[a] = true;
-                        locks[b] = true;
+                        locks[a] |= LOCK;
+                        locks[b] |= LOCK;
                     }
                 }
             }
         }
-        if locks.iter().all(|v| *v) {
+        if locks.iter().all(|v| v & LOCK != 0) {
             return None;
         }
         let adapter = VertexDataAdapter::new(bytemuck::cast_slice(&points), 12, 0).ok()?;
         let mut error = 0.;
-        let mut target = (self.target * 3).min((local.len() / 6) * 3);
+        let mut target = target.min((local.len() / 6) * 3);
+        let mut open = open && creases && !self.cutout;
         let source = self.cutout.then(|| self.area(&original, &local));
         let reduced = loop {
-            let reduced = meshopt::simplify_with_attributes_and_locks(
-                &local,
-                &adapter,
-                &attrs,
-                &[0.012, 0.012, 0.012, 0.037, 0.037],
-                20,
-                &locks,
-                target,
-                self.limit,
-                S::LockBorder | S::Regularize | S::ErrorAbsolute,
-                Some(&mut error),
-            );
+            let reduced = reduce(&local, &adapter, &attrs, &locks, target, limit, open, &mut error);
+            // Hard edges hold until nothing else is left to collapse.
+            if creases && !open && source.is_none() && reduced.len() > target {
+                open = true;
+                continue;
+            }
             // An alpha test passes on a fixed share of texture area, so a
             // cutout keeps its covered area while the surface keeps its
             // area and the texture area it spans, without folds. Back off
@@ -293,48 +631,39 @@ impl<V: Vertex> Builder<'_, V> {
         area(self.vertices, local.iter().map(|&i| original[i as usize]))
     }
 
-    /// Simplify the union of the roots with only the group's own border
-    /// and islands locked. Borders between roots no longer bind, so this
-    /// can fall well below the roots. Each pass halves the triangles and
-    /// may lose at most `limit`, six times the usual step, until a third of
-    /// the conventional coarse level. A pass that saves a
-    /// quarter of the last kept level becomes the next level, so the error
-    /// grows in steps and a far view can stop at the first that suffices.
-    fn apex(&mut self, roots: &[Patch], coarse: usize) -> Vec<(Vec<u32>, f32)> {
-        let all = roots.iter().flat_map(|r| r.indices.iter().copied()).collect::<Vec<_>>();
-        let mut indices = all.clone();
-        let inherited = roots.iter().fold(0f32, |e, r| e.max(r.node.error));
+    /// Whole levels of the group, for views where all of it may be coarse.
+    /// Borders between patches do not bind here, so at the same error a
+    /// level holds far fewer triangles than the patches together. Each is
+    /// simplified from the source, not from the level before, so its error
+    /// is its own. Each may lose half as much again as the last, from a
+    /// quarter of the source down to a third of the conventional coarse
+    /// level.
+    fn apex(&mut self, source: &[u32], coarse: usize) -> Vec<(Vec<u32>, f32)> {
         let goal = (coarse / 3).max(4) * 3;
-        let (target, limit) = (self.target, self.limit);
-        self.limit = limit * 6.;
-        // Each pass keeps a cutout's covered area against its input; the
-        // passes together must also stay within that bound of the roots.
-        let covered = self.cutout.then(|| self.covered(&all));
-        let mut error = 0f32;
+        // A cutout's covered area is held against the source.
+        let covered = self.cutout.then(|| self.covered(source));
         let mut levels: Vec<(Vec<u32>, f32)> = vec![];
-        // A pass that barely reduces would otherwise repeat for long.
-        for _ in 0..12 {
-            if indices.len() <= goal {
+        let mut limit = self.limit * 0.5;
+        for _ in 0..16 {
+            let (kept, lost) = self.islands.drop(source, limit, |_| !self.cutout);
+            if kept.is_empty() {
                 break;
             }
-            // Half the triangles each pass, so the error grows in steps.
-            self.target = indices.len() / 6;
-            let Some((next, lost)) = self.simplify(&indices) else { break };
+            let (next, error) = self.collapse(&kept, goal, limit, true).unwrap_or((kept, 0.));
+            limit *= 1.5;
             if covered.is_some_and(|before| !covers(before, self.covered(&next))) {
                 break;
             }
-            error += lost;
-            indices = next;
-            let last = levels.last().map_or(all.len(), |l| l.0.len());
-            if indices.len() * 4 <= last * 3 {
-                levels.push((indices.clone(), inherited + error));
+            let (last, floor) = levels.last().map_or((source.len(), 0.), |l| (l.0.len(), l.1));
+            let done = next.len() <= goal;
+            // Every level stays in memory, so the patches serve views that
+            // need more than a quarter.
+            if next.len() * 4 <= last * 3 && next.len() * 4 <= source.len() {
+                levels.push((next, error.max(lost).max(floor)));
             }
-        }
-        self.target = target;
-        self.limit = limit;
-        // The first levels and the coarsest one.
-        if levels.len() > MAX_APEX {
-            levels.drain(MAX_APEX - 1..levels.len() - 1);
+            if done || levels.len() == MAX_APEX {
+                break;
+            }
         }
         levels
     }
@@ -345,7 +674,12 @@ impl<V: Vertex> Builder<'_, V> {
             return;
         }
         let middle = parts / 2;
-        let (left, right) = split(faces, faces.len() * middle / parts);
+        // Leaves hold at most `target` triangles, so the halves of the last
+        // splits drift only into the room their leaves have left.
+        let count = faces.len() * middle / parts;
+        let slack = (self.target * middle).saturating_sub(count).min((self.target * (parts - middle)).saturating_sub(faces.len() - count));
+        let slack = if faces.len() > self.target * parts { count / 8 } else { slack };
+        let (left, right) = self.edges.split(faces, count, slack);
         self.partition(left, middle, out);
         self.partition(right, parts - middle, out);
     }
@@ -374,8 +708,9 @@ impl<V: Vertex> Builder<'_, V> {
                 .flat_map(|child| child.indices.iter().copied())
                 .collect::<Vec<_>>();
             let inherited = children.iter().fold(0f32, |e, c| e.max(c.node.error));
-            let (indices, err) = self.simplify(&indices).unwrap_or((indices, 0.));
-            node.error = inherited + err;
+            let whole = self.islands.whole(faces);
+            let (indices, error) = self.simplify(&indices, &whole, inherited).unwrap_or((indices, inherited));
+            node.error = error;
             // With identical geometry and no descendants, keep one leaf.
             // Dropping a redundant level also reduces page dependencies.
             if children.iter().all(|c| c.children.is_empty())
@@ -478,6 +813,8 @@ pub(super) fn build<V: Vertex>(
         })
         .collect::<Vec<_>>();
     drop(canonical);
+    let islands = Islands::new(vertices, &faces);
+    let edges = Edges::new(vertices, &faces);
     // Keep root patches bounded, while respecting the requested startup
     // triangle budget as closely as shared boundaries permit.
     let roots = coarse
@@ -491,15 +828,19 @@ pub(super) fn build<V: Vertex>(
         skinned,
         cutout,
         remap: vec![u32::MAX; vertices.len()],
+        islands,
+        edges,
         target,
         // Bound the per-step simplification error even when a patch is
         // pinned as the only available representation for many frames.
         // This is a QEM target, not a bound on screen-space coverage.
         limit:(bounds.1-bounds.0).length()*0.008,
     };
+    let source = faces.iter().flat_map(|f| f.v).collect::<Vec<_>>();
     let mut front = Vec::with_capacity(roots);
     builder.partition(&mut faces, roots, &mut front);
-    let apex = builder.apex(&front, coarse);
+    let apex = builder.apex(&source, coarse);
+    drop(source);
     let mut q: VecDeque<_> = front.into();
     let mut group = Group {
         slot,

@@ -8,7 +8,7 @@ struct OceanUniform {
     params: vec4u, // pass-specific parameters
     eye: vec4f,    // [eye.x, eye.y, eye.z, time_seconds]
     sun: vec4f,    // [sun.x, sun.y, sun.z, sun_strength]
-    pad: vec4u,
+    moved: vec4f,  // how far the origin of a streamed world moved since the last update, in xyz
 }
 
 struct SprayDrop {
@@ -28,6 +28,7 @@ struct SurfaceLight {
     specular: vec3f,
 }
 
+// Places on the coast's grid are measured from its middle, `sea[7].xy`.
 fn coastUV(p: vec2f) -> vec2f {
     return (p + 64.25) / 128.0;
 }
@@ -135,7 +136,8 @@ fn entrained(footprint: f32, wash: f32, bubblesAt: f32) -> f32 {
 
 fn washFilmSample(
     color: vec3f,
-    atShell: vec3f,
+    p: vec2f,       // on the coast's grid
+    pattern: vec2f, // where bubbles are looked up, which stays when the origin moves
     dh: f32,
     power: f32,
     metres: f32,
@@ -149,8 +151,7 @@ fn washFilmSample(
     oRepeat: sampler,
     oClamp: sampler,
 ) -> vec3f {
-    let p = atShell.xz;
-    let at = p - seconds * drift;
+    let at = pattern - seconds * drift;
     let flowAt = washCurrentSample(flow, oClamp, p, exposed);
     let trace = washTrace(seconds);
     let a = textureSampleLevel(bubbles, oRepeat, (at - flowAt * trace.x) * 0.151, 0.0);
