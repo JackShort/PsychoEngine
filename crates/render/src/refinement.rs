@@ -17,9 +17,11 @@ pub(crate) use casters::{Cast,for_camera};
 
 /// Counters before the request keys, as `FIELDS` in refinement.wgsl.
 /// 16 apex draws, 17 floors drawn for lack of room, 18 indices wanted by
-/// every placement together, 19 distance buckets served whole,
+/// every placement together before hidden ones go, 19 distance buckets served whole,
 /// 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
 pub(crate) const FIELDS:usize=24;
+/// The first of the two counters that tell what a frame asked of the output.
+const ASKED:usize=18;
 /// Bytes of one per-placement grant: wanted, least, first, mode, floor
 /// source index, first node, instance index, and SW index count.
 pub(crate) const GRANT:usize=32;
@@ -232,14 +234,18 @@ struct Pipelines{
     casters:w::ComputePipeline,
     rank:w::ComputePipeline,
     allocate:w::ComputePipeline,
+    /// The same for the second run of a frame, which keeps what the first chose.
+    rank_again:w::ComputePipeline,
+    allocate_again:w::ComputePipeline,
     compact:w::ComputePipeline,
     reject:w::ComputePipeline,
 }
 struct Bindings{
     depth:w::TextureView,
     classify:BindGroup,
-    rank:BindGroup,
-    allocate:BindGroup,
+    /// For the first run and the second.
+    rank:[BindGroup;2],
+    allocate:[BindGroup;2],
     compact:BindGroup,
     reject:BindGroup,
     skinned:Option<(BindGroup,BindGroup)>,
@@ -500,7 +506,7 @@ impl Cuts{
         let mut extent=vec![0u32;offsets.len()];extent[0]=u32::MAX;
         let module=shader(device,"static cluster refinement",include_str!("shaders/refinement.wgsl"),false);
         let pipelines=Pipelines{classify:cs(device,&module,"assess"),casters:cs(device,&module,"assess_casters"),rank:cs(device,&module,"rank_cut"),allocate:cs(device,&module,"allocate"),
-            compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
+            rank_again:cs(device,&module,"rank_again"),allocate_again:cs(device,&module,"allocate_again"),compact:cs(device,&module,"pack_cut"),reject:cs(device,&module,"test_depth")};
         // A world whose cells hold every clustered model starts with none.
         let (kept,none)=(B::STORAGE|B::COPY_DST|B::COPY_SRC,(records.is_empty(),[Record::default()],[Floor::default()]));
         let (start,lows)=if none.0{(&none.1[..],&none.2[..])}else{(&records[..],&floor_rows[..])};
@@ -585,7 +591,7 @@ impl Cuts{
         let s=self.readback.lock().unwrap();
         if pixels>=0.||s.latest.len()<FIELDS{return}
         // An output that holds every whole cut cannot fill, however small it is.
-        let demand=if self.cap>=self.sizing.whole{0.}else{s.latest[18] as f32};
+        let demand=if self.cap>=self.sizing.whole{0.}else{s.latest[ASKED] as f32};
         self.valve.follow(demand/(self.cap as f32).max(1.),self.crowd[0],s.frame,self.frame);
         // The casters give way first. What they still hold at their own limit
         // is what the camera needs as well.
@@ -649,6 +655,18 @@ impl Cuts{
         self.cpu_ms=(crate::timestamp()-begin) as f32;
     }
 
+    /// Empty the counters before a run. The second run of a frame leaves what the
+    /// first asked of the shared output, since the depth pass draws all of that.
+    pub fn clear(&self,e:&mut w::CommandEncoder,again:bool){
+        let asked=ASKED as u64*4;
+        if again{
+            e.clear_buffer(&self.feedback,0,Some(asked));
+            e.clear_buffer(&self.feedback,asked+8,None);
+        }else{e.clear_buffer(&self.feedback,0,None);}
+        e.clear_buffer(&self.sw_queue,0,Some(16));
+    }
+    /// `occlusion` marks the second run of a frame. It leaves out what the depth of
+    /// the first run hides, and draws the rest exactly as the first did.
     /// `view` selects which cached bindings to use, so several views with
     /// their own depth pyramids do not rebuild them every frame.
     #[allow(clippy::too_many_arguments)]
@@ -660,8 +678,8 @@ impl Cuts{
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
-            let rank=group(device,&p.rank,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(11,&self.floors),buf(12,&self.grants)]);
-            let allocate=group(device,&p.allocate,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]);
+            let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(11,&self.floors),buf(12,&self.grants)]));
+            let allocate=[&p.allocate,&p.allocate_again].map(|p|group(device,p,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
                 buf(6,indices),buf(7,&self.compacted),buf(9,&self.feedback),buf(12,&self.grants),buf(13,&self.sw_queue)]);
@@ -694,11 +712,12 @@ impl Cuts{
             pass.set_bind_group(0,&bindings.classify,&[]);
         }
         pass.dispatch_workgroups(gx,gy,1);
-        pass.set_pipeline(&p.rank);
-        pass.set_bind_group(0,&bindings.rank,&[]);
+        let run=usize::from(occlusion);
+        pass.set_pipeline([&p.rank,&p.rank_again][run]);
+        pass.set_bind_group(0,&bindings.rank[run],&[]);
         pass.dispatch_workgroups(self.elements.len()as u32,1,1);
-        pass.set_pipeline(&p.allocate);
-        pass.set_bind_group(0,&bindings.allocate,&[]);
+        pass.set_pipeline([&p.allocate,&p.allocate_again][run]);
+        pass.set_bind_group(0,&bindings.allocate[run],&[]);
         pass.dispatch_workgroups(1,1,1);
         pass.set_pipeline(&p.compact);
         pass.set_bind_group(0,&bindings.compact,&[]);

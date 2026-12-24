@@ -3238,10 +3238,7 @@ impl Renderer{
     let separate_depth=depth_cut||has_custom_gbuf;
     // Keep each timer pair inside a single pass. Splitting its begin and
     // end across passes can lose dispatches on the WebGPU Metal backend.
-    for (cut,_) in geo.cuts(){
-        e.clear_buffer(&cut.feedback,0,None);
-        e.clear_buffer(&cut.sw_queue,0,Some(16));
-    }
+    for (cut,_) in geo.cuts(){cut.clear(e,false)}
     {
         journal.add(Pass::Visibility);
         encoded|=1<<0;
@@ -3263,10 +3260,7 @@ impl Renderer{
         self.record_coverage(&mut pass,false);
         drop(pass);
         if depth_cut{
-            for (cut,_) in geo.cuts(){
-                e.clear_buffer(&cut.feedback,0,None);
-                e.clear_buffer(&cut.sw_queue,0,Some(16));
-            }
+            for (cut,_) in geo.cuts(){cut.clear(e,true)}
             journal.add(Pass::Refine);
             // Split storage-texture writes (hiz, wide) from subsequent sampled reads into
             // separate compute passes to guarantee explicit cross-pass synchronization on Metal/Vulkan.

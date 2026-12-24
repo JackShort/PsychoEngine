@@ -1199,8 +1199,7 @@ impl Renderer {
         let cloud_idx = slot.history_idx;
 
         for (cut, _) in geo.cuts() {
-            e.clear_buffer(&cut.feedback, 0, None);
-            e.clear_buffer(&cut.sw_queue, 0, Some(16));
+            cut.clear(e, false);
         }
         {
             let mut pass = e.begin_compute_pass(&w::ComputePassDescriptor {
@@ -1241,8 +1240,7 @@ impl Renderer {
             drop(pass);
             if depth_cut {
                 for (cut, _) in geo.cuts() {
-                    e.clear_buffer(&cut.feedback, 0, None);
-                    e.clear_buffer(&cut.sw_queue, 0, Some(16));
+                    cut.clear(e, true);
                 }
                 dispatch(
                     e,

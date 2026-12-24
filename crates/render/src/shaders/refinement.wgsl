@@ -340,8 +340,12 @@ fn classification(i:u32,flags:u32)->u32{
 var<workgroup> offsets:array<u32,64>;
 var<workgroup> sw_offsets:array<u32,64>;
 @compute @workgroup_size(64)
-fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
-  let draw=id.x;
+fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,false);}
+// The same once the depth of the first run has shown what is hidden. The colours
+// are drawn against that depth, so a placement keeps the detail it was drawn at.
+@compute @workgroup_size(64)
+fn rank_again(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,true);}
+fn rank(draw:u32,lane:u32,again:bool){
   let place=placements[draw];
   let block=(place.span.y+63u)/64u;
   let a=place.span.x+block*lane;
@@ -394,8 +398,10 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
     // whole cut, unless what is left of the cut in view is smaller. A level
     // as coarse as last frame's holds until its error passes the full
     // limit; a coarser one needs 80%.
-    if total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
-      let before=grants[draw].mode;
+    let first=grants[draw];
+    let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
+    if !again&&total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
+      let before=first.mode;
       let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
       var limit=pixel_limit(low.upper.w,place);
       if !inside{limit*=loose(place);}
@@ -415,7 +421,7 @@ fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
       }
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
-    grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));
+    if !kept{grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));}
   }
   workgroupBarrier();
   for(var i=a;i<b;i++){
@@ -443,7 +449,12 @@ fn scan_lanes(lane:u32){
   workgroupBarrier();
 }
 @compute @workgroup_size(256)
-fn allocate(@builtin(local_invocation_index) lane:u32){
+fn allocate(@builtin(local_invocation_index) lane:u32){share_out(lane,false);}
+// No placement asks for more than the first run gave it, so all of them fit. The
+// demand and the edge that the CPU reads stay those of the first run.
+@compute @workgroup_size(256)
+fn allocate_again(@builtin(local_invocation_index) lane:u32){share_out(lane,true);}
+fn share_out(lane:u32,again:bool){
   let n=arrayLength(&grants);
   let block=(n+255u)/256u;
   let a=min(lane*block,n);
@@ -474,8 +485,10 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
       room=select(0u,budget-cost,cost<=budget);
     }
     edge=vec2u(cut,room);
-    atomicStore(&feedback[18],demand);
-    atomicStore(&feedback[19],cut);
+    if !again{
+      atomicStore(&feedback[18],demand);
+      atomicStore(&feedback[19],cut);
+    }
   }
   workgroupBarrier();
   let cut=edge.x;
@@ -497,7 +510,7 @@ fn allocate(@builtin(local_invocation_index) lane:u32){
       whole=before+extra<=edge.y;
       before+=extra;
     }
-    let shedding=!whole&&g.least<g.wanted;
+    let shedding=select(!whole&&g.least<g.wanted,(g.mode&SHED)!=0u,again);
     g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
     if shedding{g.floor=floors[e].range.x;}
     let hw_count=select(g.wanted-g.pad.y,g.least,shedding);

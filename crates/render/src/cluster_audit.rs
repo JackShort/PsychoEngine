@@ -123,7 +123,9 @@ impl Snapshot {
             let expect=if apex{[full[1],full[1].min(floor),0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
             let bucket=mode>>8&31;
             let count=if shedding{least}else{wanted.saturating_sub(sw_grant)};
-            if total_span>draw.capacity||[wanted,least,sw_grant]!=expect||mode&APEX!=0&&(level.is_none()||total_span==0)||
+            // A shed draw still names what it wanted before hidden parts went.
+            let honest=if shedding&&!apex{total_span>0&&least==floor&&wanted>=total_span&&wanted<=draw.capacity}else{[wanted,least,sw_grant]==expect};
+            if total_span>draw.capacity||!honest||mode&APEX!=0&&(level.is_none()||total_span==0)||
                 shedding&&(least>=wanted||bucket<edge)||edge<32&&bucket>edge&&least<wanted&&!shedding||
                 first!=next||args!=[count,1,first,0,0]{
                 return Err(format!("Invalid indirect arguments at command {j}"))
@@ -144,8 +146,9 @@ impl Snapshot {
             if ends[*j]!=*offset{return Err(format!("Gap or overlap in indirect draw {j}"))}
             ends[*j]+=indices.len() as u32;
         }
+        // The demand is that of the first run, which drew hidden parts as well.
         let demand=grants.iter().map(|g|g[0]).sum::<u32>();
-        if (next+sw_indices) as usize>cuts.output||shed>0&&demand as usize<=cuts.output||v[18]!=demand{
+        if (next+sw_indices) as usize>cuts.output||shed>0&&v[18] as usize<=cuts.output||v[18]<demand{
             return Err("Cluster output grants exceed or misuse the shared output".into())
         }
         if v[7]!=0||v[10]!=next||v[0]!=counts[1]+counts[2]+counts[3]||v[13]!=drawn||[v[16],v[17]]!=[apexes,shed]||

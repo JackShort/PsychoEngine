@@ -11,7 +11,7 @@ fn block<F: Future>(f: F) -> F::Output {
         std::thread::yield_now();
     }
 }
-fn gpu() -> Option<(Device, Queue)> {
+pub(super) fn gpu() -> Option<(Device, Queue)> {
     let mut options = w::InstanceDescriptor::new_without_display_handle();
     options.backends = w::Backends::from_env().unwrap_or(options.backends);
     let instance = w::Instance::new(options);
@@ -20,7 +20,7 @@ fn gpu() -> Option<(Device, Queue)> {
     let required_limits = adapter.limits();
     block(adapter.request_device(&w::DeviceDescriptor { required_limits, ..Default::default() })).ok()
 }
-fn read<T: Pod>(d: &Device, q: &Queue, b: &Buffer) -> Vec<T> {
+pub(super) fn read<T: Pod>(d: &Device, q: &Queue, b: &Buffer) -> Vec<T> {
     let copy = empty(d, "read", B::MAP_READ | B::COPY_DST, b.size() as usize);
     let mut e = d.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(b, 0, &copy, 0, b.size());
