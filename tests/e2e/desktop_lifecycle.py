@@ -1,9 +1,9 @@
-"""How an exported game closes, and what it does when the computer sleeps.
+"""How an exported game closes, and what it does when the computer sleeps or a controller drops out.
 
 It quits by its own command, asks before the window closes, and writes the saves that were asked for
 before. On Windows it also closes when the player signs out. There all of it runs on a desktop that
 nobody sees and with Windows' own renderer, so it needs no graphics card. LIFECYCLE_BACKEND=vulkan or
-dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping names the parts to run.
+dx12 takes the card instead. LIFECYCLE_ONLY=closing,sleeping,unplugged names the parts to run.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
@@ -143,6 +143,19 @@ def sleeping(game):
     return dict(paused=paused["tick"], again=again["tick"], kept=kept)
 
 
+def unplugged(game):
+    """The game waits when the controller in use is gone, and not for one that only lay there."""
+    pad = lambda button=0: {"pad": {"buttons": [0, 0, 0, button], "axes": [0, 0, 0, 0]}}
+    frames = {"wait": {"frames": 2}}
+    work, _, _ = game.run([
+        *PLAY, pad(), frames, {"key": "KeyW", "down": True}, frames, {"key": "KeyW", "down": False}, {"pad": None}, frames, {"inspect": "idle.json"},
+        pad(), frames, pad(1), frames, pad(), frames, {"pad": None}, frames, {"inspect": "used.json"},
+        pad(), platform("resume"), frames, {"inspect": "again.json"}, {"exit": True}])
+    phases = [json.loads((work/n).read_text())["phase"] for n in ("idle.json", "used.json", "again.json")]
+    assert phases == ["playing", "paused", "playing"], phases
+    return phases
+
+
 if __name__ == "__main__":
     assert PLAYER.is_file(), "build the desktop player with scripts/native.sh"
     backend = os.environ.get("LIFECYCLE_BACKEND")
@@ -158,7 +171,7 @@ if __name__ == "__main__":
         assert not proc.returncode, (proc.stdout, proc.stderr)
         game = Game(Path(json.loads(proc.stdout)["executable"]), p.temp)
         only = os.environ.get("LIFECYCLE_ONLY", "").split(",")
-        report = {check.__name__: check(game) for check in (closing, sleeping) if only == [""] or check.__name__ in only}
+        report = {check.__name__: check(game) for check in (closing, sleeping, unplugged) if only == [""] or check.__name__ in only}
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2)+"\n", encoding="utf-8")
     print(json.dumps(report))

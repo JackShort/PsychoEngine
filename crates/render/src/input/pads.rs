@@ -73,6 +73,8 @@ struct PadAdapter {
     /// Renames every action and stick to the local seat the controller owns.
     suffix: String,
     used: bool,
+    /// The last poll found a new press or a stick away from its centre.
+    moved: bool,
 }
 impl PadAdapter {
     fn reset(&mut self) {
@@ -91,6 +93,7 @@ impl PadAdapter {
     }
     /// Raises analog levels. Menu keys go to `routes` as interface events.
     fn poll(&mut self, pad: &Pad, controls: &Controls, menu: bool, order: Order, queue: &mut ActionQueue, levels: &mut Levels, routes: &mut Vec<&'static str>) {
+        self.moved = false;
         let device = format!("{}-{}", pad.index, pad.id);
         if self.id.as_ref() != Some(&device) || self.menu != Some(menu) {
             self.detach(queue, order);
@@ -111,6 +114,7 @@ impl PadAdapter {
             }
             self.pressed[i] = down;
             self.used |= down;
+            self.moved |= down;
             let action = controls.bindings.iter().find(|b| b.button == Some(i as u32)).filter(|_| !menu);
             if let Some(action) = action {
                 let action = action.seated(&self.suffix);
@@ -140,6 +144,7 @@ impl PadAdapter {
                 continue;
             }
             self.used = true;
+            self.moved = true;
             levels.raise(&format!("{name}X{}", self.suffix), x);
             levels.raise(&format!("{name}Y{}", self.suffix), if invert { y } else { -y });
         }
@@ -217,6 +222,9 @@ struct Slot {
 pub struct PadHub {
     order: Order,
     slots: Vec<Slot>,
+    /// The controllers somebody plays with. With one seat that is the one that
+    /// gave the last input, unless a key or the pointer did.
+    in_use: Vec<usize>,
     /// Seats kept for controllers that left, the longest wait first.
     reserved: Vec<(usize, String)>,
     suffixes: Vec<String>,
@@ -233,6 +241,7 @@ impl PadHub {
         Self {
             order,
             slots: vec![],
+            in_use: vec![],
             reserved: vec![],
             suffixes: vec![String::new()],
             changes: VecDeque::new(),
@@ -260,6 +269,7 @@ impl PadHub {
         // An effect was meant for a seat that may now be someone else's.
         self.stop();
         self.suffixes = list;
+        self.in_use.clear();
         self.reserved.clear();
         let seat = (self.seats() == 1).then_some(0);
         for at in 0..self.slots.len() {
@@ -311,6 +321,7 @@ impl PadHub {
             // A returning controller resumes its own seat without a press.
             let (seat, _) = self.reserved.remove(i);
             self.seat(at, Some(seat));
+            self.uses(pad.index);
             self.note("rejoin", at);
         }
         at
@@ -328,13 +339,29 @@ impl PadHub {
         if let Some(seat) = seat {
             self.reserved.retain(|(s, _)| *s != seat);
             self.seat(at, Some(seat));
+            self.uses(self.slots[at].index);
             self.note("join", at);
         }
     }
+    /// A key or the pointer is in use now.
+    pub(super) fn set_aside(&mut self) {
+        if self.seats() == 1 {
+            self.in_use.clear();
+        }
+    }
+    fn uses(&mut self, index: usize) {
+        self.set_aside();
+        if !self.in_use.contains(&index) {
+            self.in_use.push(index);
+        }
+    }
     /// Release what a controller held and keep its seat for it. The rumble of
-    /// other controllers goes on.
-    pub fn drop_pad(&mut self, index: usize, queue: &mut ActionQueue) {
-        let Some(at) = self.slots.iter().position(|s| s.index == index) else { return };
+    /// other controllers goes on. Returns whether somebody played with it, so
+    /// that the player pauses the game.
+    pub fn drop_pad(&mut self, index: usize, queue: &mut ActionQueue) -> bool {
+        let used = self.in_use.iter().position(|i| *i == index).map(|at| self.in_use.remove(at)).is_some();
+        // Without the focus no controller has a slot.
+        let Some(at) = self.slots.iter().position(|s| s.index == index) else { return used };
         self.note("disconnect", at);
         let mut slot = self.slots.remove(at);
         slot.adapter.detach(queue, self.order);
@@ -350,6 +377,7 @@ impl PadHub {
                 None => self.reserved.push((seat, slot.name)),
             }
         }
+        used
     }
     /// Read every controller. Sticks raise the analog levels and menu keys go
     /// to `routes`. One that is missing from the list has gone away.
@@ -375,12 +403,19 @@ impl PadHub {
             let slot = &mut self.slots[at];
             if slot.seat.is_some() {
                 slot.adapter.poll(pad, controls, menu, self.order, queue, levels, routes);
+                if slot.adapter.moved {
+                    self.uses(pad.index);
+                }
             }
         }
         let gone: Vec<usize> = self.slots.iter().map(|s| s.index).filter(|i| !present.contains(i)).collect();
+        let in_use = self.in_use.clone();
         for index in gone {
             self.drop_pad(index, queue);
         }
+        // Without the focus the list is empty, though no controller has left.
+        // For one that has left the player calls `drop_pad`.
+        self.in_use = in_use;
     }
     fn cancel(&mut self, index: usize) {
         if !self.batch.cancelled.contains(&index) {

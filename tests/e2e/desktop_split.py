@@ -42,7 +42,7 @@ SCRIPT = [
     # The keyboard stays player one, with plain action names.
     {"key": "Space", "down": True}, {"wait": {"frames": 5}}, {"key": "Space", "down": False}, {"wait": {"frames": 10}},
     {"inspect": "one.json"},
-    # Unplugging reserves seat two for the same controller, which resumes it without a press.
+    # Unplugging pauses and reserves seat two for the same controller, which resumes it without a press.
     {"pads": []}, {"wait": {"frames": 5}}, {"inspect": "gone.json"},
     {"pads": [pad()]}, {"wait": {"frames": 5}}, {"inspect": "back.json"},
     {"exit": True},
@@ -126,7 +126,7 @@ def check(args, work):
 
     gone = read("gone.json")
     assert gone["input"]["pads"]["pads"] == [] and gone["input"]["pads"]["reserved"] == {"1": "virtual B"}, gone["input"]["pads"]
-    assert gone["phase"] == "playing"
+    assert gone["phase"] == "paused"
     back = read("back.json")["input"]["pads"]
     assert back["pads"][0]["seat"] == 1 and back["changes"][-1]["kind"] == "rejoin", back
 

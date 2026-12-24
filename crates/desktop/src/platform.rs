@@ -1343,9 +1343,14 @@ impl Platform {
         for added in list.iter().map(|p| p.index).filter(|i| !self.pads.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
             self.device(json!({"kind":"connect","source":"pad","owner":"platform","index":added}));
         }
+        let mut in_use = false;
         for gone in self.pads.iter().map(|p| p.index).filter(|i| !list.iter().any(|p| p.index == *i)).collect::<Vec<_>>() {
             self.device(json!({"kind":"disconnect","source":"pad","owner":"platform","index":gone}));
-            self.input.hub.drop_pad(gone, &mut self.input.queue);
+            in_use |= self.input.hub.drop_pad(gone, &mut self.input.queue);
+        }
+        // Its battery may be empty, and the game would go on without its player.
+        if in_use && self.phase == "playing" {
+            self.change("paused");
         }
         // Without the focus a controller plays another game.
         if self.focused && list.iter().any(held) {

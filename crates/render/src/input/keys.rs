@@ -67,6 +67,7 @@ impl PlayerInput {
             }
             return;
         }
+        self.hub.set_aside();
         if let Some(modifier) = Modifiers::code(code) {
             self.modifiers = self.modifiers.union(modifier);
         }
@@ -85,6 +86,7 @@ impl PlayerInput {
             self.queue.release(&source);
             return;
         }
+        self.hub.set_aside();
         let matching = self.controls.keys.matching(held, |c| c.mouse == Some(button));
         if let Some((index, required)) = matching {
             self.queue.set_with(&source, &self.controls.bindings[index], true, required);

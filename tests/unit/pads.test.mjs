@@ -11,7 +11,7 @@ function rig(){
     pad(...args){read.push(args)}
     poll(menu){read.push(menu);return keys}
     changes(){const list=changes;changes=undefined;return list}
-    dropPad(index){read.push('drop '+index)}
+    dropPad(index){read.push('drop '+index);return index===this.used}
     rumble(...args){read.push(args);return this.effects}
     rumbleRefused(){read.push('refused')}
     acceptHaptics(...args){read.push(args);return JSON.stringify(this.cues??[])}
@@ -32,7 +32,7 @@ function pad(index,extra){
 }
 
 test('each connected gamepad is read once and its keys and changes are reported',()=>{
-  const {hub,poll,take,answer,log,routed}=rig()
+  const {hub,poll,take,answer,log,routed,rules}=rig()
   answer(['Accept','Back'],[['pad0','fire+','fire',true,1]])
   // The browser keeps a hole in the list where a controller was pulled.
   poll([pad(0),null,pad(2,{connected:false}),pad(3,{vibrationActuator:undefined}),pad(0,{id:'again'})],true)
@@ -40,8 +40,10 @@ test('each connected gamepad is read once and its keys and changes are reported'
   assert.deepEqual(routed,[{type:'gamepad',key:'Accept'},{type:'gamepad',key:'Back'}])
   assert.deepEqual(log,[['pad0','fire+','fire',true,1]])
   answer()
-  hub.drop(3);hub.drop(3);hub.drop(undefined)
-  assert.deepEqual(take(),['drop 3'])
+  // The rules know whether somebody played with it, also when a poll missed it first.
+  rules.used=3
+  assert.deepEqual([hub.drop(0),hub.drop(3),hub.drop(3),hub.drop(undefined)],[false,true,true,false])
+  assert.deepEqual(take(),['drop 0','drop 3','drop 3'])
 })
 
 test('effects reach the motors, and one that a device refuses is counted',()=>{

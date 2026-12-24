@@ -9,6 +9,7 @@ mod bundle;
 mod clipboard;
 mod closing;
 mod console;
+mod controllers;
 mod crash;
 mod display;
 mod frame_time;
@@ -28,7 +29,7 @@ mod system;
 mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
-use input::{Pad, RumbleBatch};
+use input::Pad;
 use platform::{Mods, Options, Platform};
 use runtime::PROFILES;
 use serde_json::{Value, json};
@@ -191,10 +192,8 @@ struct Live {
     icon: &'static str,
     window: Arc<Window>,
     shell: Box<Platform>,
-    pads: Option<gilrs::Gilrs>,
-    /// Rumble effects still playing, keyed by controller index with end time.
-    /// gilrs stops an effect when its handle is dropped.
-    effects: Vec<(usize, gilrs::ff::Effect, Instant)>,
+    /// A scripted run has none. It brings its own.
+    pads: Option<controllers::Controllers>,
     mods: Mods,
     touches: input::Touches<DeviceId>,
     at: [f64; 2],
@@ -241,86 +240,6 @@ fn button(b: MouseButton) -> i64 {
         MouseButton::Other(n) => n as i64,
     }
 }
-/// Every connected controller in the browser's standard layout.
-fn pads(pads: &mut gilrs::Gilrs) -> Vec<Pad> {
-    while pads.next_event().is_some() {}
-    pads.gamepads().filter(|(_, g)| g.is_connected()).map(|(id, g)| pad(usize::from(id), &g)).collect()
-}
-fn pad(index: usize, g: &gilrs::Gamepad) -> Pad {
-    use gilrs::{Axis, Button};
-    const BUTTONS: [Button; 16] = [
-        Button::South, Button::East, Button::West, Button::North, Button::LeftTrigger, Button::RightTrigger, Button::LeftTrigger2, Button::RightTrigger2,
-        Button::Select, Button::Start, Button::LeftThumb, Button::RightThumb, Button::DPadUp, Button::DPadDown, Button::DPadLeft, Button::DPadRight,
-    ];
-    let level = |b: Button| g.button_data(b).map_or(if g.is_pressed(b) { 1. } else { 0. }, |d| (d.value() as f64).max(if d.is_pressed() { 1. } else { 0. }));
-    Pad {
-        index,
-        id: g.name().to_string(),
-        buttons: BUTTONS.map(level).to_vec(),
-        // Sticks read down and right as positive, as the page's do.
-        axes: [g.value(Axis::LeftStickX) as f64, -g.value(Axis::LeftStickY) as f64, g.value(Axis::RightStickX) as f64, -g.value(Axis::RightStickY) as f64],
-        rumble: g.is_ff_supported(),
-    }
-}
-/// Play rumble on the real controllers. Both motors run for the duration;
-/// a controller without force feedback was already counted as unsupported.
-/// Per-pad cancellations (on disconnect or zero-level stop) drop only that
-/// controller's active effect, and a new pulse replaces any prior effect on
-/// the same controller.
-fn rumble(
-    pads: &mut gilrs::Gilrs,
-    effects: &mut Vec<(usize, gilrs::ff::Effect, Instant)>,
-    batch: RumbleBatch,
-) {
-    use gilrs::ff::{BaseEffect, BaseEffectType, EffectBuilder, Repeat, Replay, Ticks};
-    let now = Instant::now();
-    if batch.stop {
-        effects.clear();
-    }
-    effects.retain(|(_, _, end)| *end > now);
-    if !batch.cancelled.is_empty() {
-        effects.retain(|(index, _, _)| !batch.cancelled.contains(index));
-    }
-    for pulse in batch.pulses {
-        effects.retain(|(index, _, _)| *index != pulse.index);
-        if pulse.strong <= 0. && pulse.weak <= 0. {
-            continue;
-        }
-        let Some(id) = pads
-            .gamepads()
-            .filter(|(_, g)| g.is_connected() && g.is_ff_supported())
-            .map(|(id, _)| id)
-            .find(|id| usize::from(*id) == pulse.index)
-        else {
-            continue;
-        };
-        let duration = Ticks::from_ms(pulse.ms);
-        let motor = |kind| BaseEffect {
-            kind,
-            scheduling: Replay {
-                after: Ticks::from_ms(0),
-                play_for: duration,
-                with_delay: Ticks::from_ms(0),
-            },
-            envelope: Default::default(),
-        };
-        let magnitude = |level: f64| (level.clamp(0., 1.) * u16::MAX as f64).round() as u16;
-        let built = EffectBuilder::new()
-            .add_effect(motor(BaseEffectType::Strong { magnitude: magnitude(pulse.strong) }))
-            .add_effect(motor(BaseEffectType::Weak { magnitude: magnitude(pulse.weak) }))
-            .gamepads(&[id])
-            .repeat(Repeat::For(duration))
-            .finish(pads);
-        match built.and_then(|effect| effect.play().map(|_| effect)) {
-            Ok(effect) => effects.push((
-                pulse.index,
-                effect,
-                now + std::time::Duration::from_millis(pulse.ms as u64 + 50),
-            )),
-            Err(e) => render::journal::say(&format!("rumble: {e}")),
-        }
-    }
-}
 fn png(path: &Path, image: &render::Image8) -> Res<()> {
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), image.width, image.height);
@@ -359,7 +278,9 @@ impl Host {
     /// Write what the player still waits for and let go of the devices.
     fn finish(&mut self) {
         if let Some(live) = self.live.as_mut().filter(|_| !self.closed) {
-            live.effects.clear();
+            if let Some(pads) = &mut live.pads {
+                pads.still();
+            }
             finish_shell(&mut live.shell);
         }
         self.closed = true;
@@ -407,7 +328,7 @@ impl Host {
         let shell = open_shell(bundle, window.clone(), options).inspect_err(|reason| {
             let _ = storage::last_error(&data, reason, &build);
         })?;
-        Ok(Live { icon: icon.source, window, shell, pads: gilrs::Gilrs::new().ok(), effects: vec![], mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
+        Ok(Live { icon: icon.source, window, shell, pads: self.script.is_none().then(controllers::Controllers::new), mods: Mods::default(), touches: Default::default(), at: [0.; 2], held: vec![], dragging_window: false, composing: false, occluded: false, ask_covered: self.script.is_none().then(|| Instant::now() + std::time::Duration::from_millis(500)) })
     }
     /// Returns false when the script has finished and the player should exit.
     fn script(&mut self, presented: bool) -> Res<bool> {
@@ -535,8 +456,6 @@ impl Host {
                     (Some(state), None) if state.is_object() => vec![scripted(state, 0)],
                     _ => vec![],
                 };
-                live.pads = None;
-                live.effects.clear();
                 live.shell.set_pads(list);
             }
             if let Some(focused) = step["focus"].as_bool() {
@@ -768,9 +687,8 @@ impl ApplicationHandler for Host {
             WindowEvent::RedrawRequested => {
                 let begin = Instant::now();
                 live.shell.runtime.times.callback(begin);
-                if let Some(gilrs) = &mut live.pads {
-                    let list = pads(gilrs);
-                    live.shell.set_pads(list);
+                if let Some(pads) = &mut live.pads {
+                    live.shell.set_pads(pads.read());
                 }
                 let time = begin.duration_since(self.origin).as_secs_f64() * 1000.;
                 let presented = match live.shell.frame(time) {
@@ -782,8 +700,8 @@ impl ApplicationHandler for Host {
                     trial.run(|| live.shell.runtime.lose_device());
                 }
                 let batch = live.shell.input.hub.take_rumble();
-                if let Some(gilrs) = &mut live.pads {
-                    rumble(gilrs, &mut live.effects, batch);
+                if let Some(pads) = &mut live.pads {
+                    pads.rumble(batch);
                 }
                 let from = self.script.is_some().then(Instant::now);
                 let next = self.script(presented);
@@ -825,7 +743,9 @@ impl ApplicationHandler for Host {
         if let Some(live) = &mut self.live {
             if slept {
                 live.shell.runtime.times.restart();
-                live.effects.clear();
+                if let Some(pads) = &mut live.pads {
+                    pads.still();
+                }
                 live.shell.slept();
             }
             system::watched(live.shell.watched());
