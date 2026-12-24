@@ -106,7 +106,7 @@ pub(super) fn inspect(
         return Ok(base);
     }
     let s = source.for_lookup(&o, quality, at);
-    let map = Lookup::integrate(&o, s, quality);
+    let map = Lookup::integrate(&o, s, quality, None);
     let ground = (p.game.terrain().form != world::Landform::Void).then(|| {
         Vec3::from_array(o.ground_albedo)
             * (map.ambient + direct * source.primary.y.max(0.) / std::f32::consts::PI)

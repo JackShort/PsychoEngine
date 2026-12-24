@@ -6,7 +6,7 @@ use glam::{Vec3, Vec4};
 use serde_json::{Value, json};
 use world::climate::{
     ResolvedClouds, Weather,
-    light::{self, Lookup, Optics, Source},
+    light::{self, Air, Lookup, Optics, Source},
 };
 
 #[derive(Clone, Copy)]
@@ -50,6 +50,7 @@ impl Illumination {
 pub(super) struct Solution {
     quality: Quality,
     lookup: Option<(Optics, Source, Quality, Lookup)>,
+    air: Option<Air>,
     cloud_sh_key: Option<Vec<u32>>,
     cloud_sh: ([Vec4; 9], Vec3),
     source: Option<Source>,
@@ -65,6 +66,7 @@ impl Solution {
         Self {
             quality,
             lookup: None,
+            air: None,
             cloud_sh_key: None,
             cloud_sh: ([Vec4::ZERO; 9], Vec3::ZERO),
             source: None,
@@ -109,7 +111,12 @@ impl Solution {
         };
         let start = crate::timestamp();
         let s = source.for_lookup(optics, quality, at_height);
-        let map = Lookup::integrate(optics, s, quality);
+        // Films keep the exact integral.
+        if quality != Quality::Offline && !self.air.as_ref().is_some_and(|a| a.fits(optics)) {
+            self.air = Some(Air::new(optics));
+        }
+        let air = self.air.as_ref().filter(|_| quality != Quality::Offline);
+        let map = Lookup::integrate(optics, s, quality, air);
         let [width, height] = map.size;
         let values = map
             .pixels

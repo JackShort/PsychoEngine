@@ -225,6 +225,62 @@ fn transmission(o: &Optics, c: Spectrum, h: f32, y: f32, steps: u32) -> Vec3 {
     let t = c.tau(lengths(o, h, y, steps));
     (-t).exp() * vis
 }
+
+/// What the air takes from the light of the sun or moon on its way to each
+/// height. It depends on nothing but the atmosphere, so it serves for as long
+/// as that stays the same, while the sun moves in every frame.
+#[derive(Clone)]
+pub struct Air {
+    optics: Optics,
+    /// Logarithm of the optical depth, by height and then by the sine of the
+    /// elevation. Both are spaced for the thin layer that holds most of it.
+    depth: Vec<Vec3>,
+}
+impl Air {
+    const HEIGHTS: usize = 40;
+    const ANGLES: usize = 96;
+    pub fn new(o: &Optics) -> Self {
+        let c = Spectrum::new(o);
+        let rows = crate::parallel::par_map_indexed(&(0..Self::HEIGHTS).collect::<Vec<_>>(), 4, |_, &k| {
+            // Even steps in the distance to the horizon.
+            let far = (k as f32 / (Self::HEIGHTS - 1) as f32) * Self::horizon(o, o.top_m);
+            let r = o.planet_radius_m;
+            let h = (far * far / ((r * r + far * far).sqrt() + r)).min(o.top_m - 0.5);
+            let low = Self::lowest(o, h);
+            std::array::from_fn::<Vec3, { Self::ANGLES }, _>(|i| {
+                let u = i as f32 / (Self::ANGLES - 1) as f32;
+                let tau = c.tau(lengths(o, h, (low + (1. - low) * u * u).min(1.), 24));
+                tau.max(Vec3::splat(1e-9)).map(f32::ln)
+            })
+        });
+        Self { optics: *o, depth: rows.concat() }
+    }
+    pub fn fits(&self, o: &Optics) -> bool {
+        self.optics == *o
+    }
+    fn horizon(o: &Optics, h: f32) -> f32 {
+        (h * (2. * o.planet_radius_m + h)).sqrt()
+    }
+    /// Below this no part of the sun or moon is seen.
+    fn lowest(o: &Optics, h: f32) -> f32 {
+        -dip(o, h) - 0.00465
+    }
+    fn transmission(&self, o: &Optics, h: f32, y: f32) -> Vec3 {
+        let vis = visible(o, h, y);
+        if vis == 0. {
+            return Vec3::ZERO;
+        }
+        let low = Self::lowest(o, h);
+        let row = (Self::horizon(o, h) / Self::horizon(o, o.top_m)).min(1.) * (Self::HEIGHTS - 1) as f32;
+        let column = ((y - low) / (1. - low)).clamp(0., 1.).sqrt() * (Self::ANGLES - 1) as f32;
+        let (j, i) = ((row as usize).min(Self::HEIGHTS - 2), (column as usize).min(Self::ANGLES - 2));
+        let at = |j: usize| {
+            let k = j * Self::ANGLES + i;
+            self.depth[k].lerp(self.depth[k + 1], column - i as f32)
+        };
+        (-at(j).lerp(at(j + 1), row - j as f32).exp()).exp() * vis
+    }
+}
 fn phase(g: f32, mu: f32) -> (f32, f32) {
     let ray = 3. * (1. + mu * mu) * (INV_PI / 16.);
     let denom = (1. + g * g - 2. * g * mu).max(1e-5);
@@ -387,7 +443,7 @@ fn fraction(t: Vec3, trans: Vec3) -> Vec3 {
 }
 
 impl Row {
-    fn integrate(o: &Optics, c: Spectrum, s: Source, y: f32, quality: Quality) -> Self {
+    fn integrate(o: &Optics, c: Spectrum, s: Source, y: f32, quality: Quality, air: Option<&Air>) -> Self {
         let mut out = Row {
             transmittance: Vec3::ONE,
             ..Default::default()
@@ -413,7 +469,12 @@ impl Row {
             out.incoming += segment.ray + segment.particles;
             let energy = |direction: Vec3, mu: f32, source: Vec3| {
                 let local = (direction.y * r + t * mu) / (o.planet_radius_m + h);
-                source * transmission(o, c, h, local.clamp(-1., 1.), light_steps)
+                let local = local.clamp(-1., 1.);
+                source
+                    * match air {
+                        Some(air) => air.transmission(o, h, local),
+                        None => transmission(o, c, h, local, light_steps),
+                    }
             };
             for (k, q) in [-1., 0., 1.].into_iter().enumerate() {
                 if s.sun.y > -0.66 {
@@ -447,7 +508,8 @@ pub struct Lookup {
     pub orders: u32,
 }
 impl Lookup {
-    pub fn integrate(o: &Optics, s: Source, q: Quality) -> Self {
+    /// With `air`, which has to fit `o`, a third of the work is left.
+    pub fn integrate(o: &Optics, s: Source, q: Quality, air: Option<&Air>) -> Self {
         let [width, height] = q.size();
         let c = Spectrum::new(o);
         let n = (height - 1) as f32;
@@ -455,7 +517,7 @@ impl Lookup {
         // the work. A moving sun asks for them again in every frame.
         let rows = crate::parallel::par_map_indexed(&(0..height).collect::<Vec<_>>(), 8, |_, &k| {
             let u = k as f32 / n;
-            (Row::integrate(o, c, s, u * u, q), u * u)
+            (Row::integrate(o, c, s, u * u, q, air), u * u)
         });
         let mut average = Vec3::ZERO;
         let mut feedback = Vec3::ZERO;

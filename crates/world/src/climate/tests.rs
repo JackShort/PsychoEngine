@@ -15,7 +15,7 @@ fn solar_spectrum_twilight_and_lunar_baseline() {
         let w = weather(y);
         w.validate().unwrap();
         let s = Source::evaluate(&o, &w, 2., 0., 0.);
-        let g = Lookup::integrate(&o, s, Quality::Standard);
+        let g = Lookup::integrate(&o, s, Quality::Standard, None);
         assert!(
             g.pixels
                 .iter()
@@ -108,12 +108,13 @@ fn exposure_dusk_and_explicit_control() {
 #[test]
 fn offline_reference_keeps_the_same_spectrum() {
     let o = Optics::default();
+    let air = light::Air::new(&o);
     for elevation in [0.86, 0.21, 0.07, -0.02, -0.41] {
         let w = weather(elevation);
         let s = Source::evaluate(&o, &w, 8., 0., 0.);
-        let reference = Lookup::integrate(&o, s, Quality::Offline);
+        let reference = Lookup::integrate(&o, s, Quality::Offline, None);
         for profile in [Quality::Standard, Quality::Compact] {
-            let map = Lookup::integrate(&o, s, profile);
+            let map = Lookup::integrate(&o, s, profile, None);
             let energy = luma(map.ambient);
             let full = luma(reference.ambient);
             assert!(
@@ -123,9 +124,17 @@ fn offline_reference_keeps_the_same_spectrum() {
             assert_eq!(map.optical_depth, reference.optical_depth);
             assert!(map.pixels.iter().all(|c| c.is_finite()));
             // The rows are shared out, and one thread makes the same table.
-            let alone = crate::parallel::with_threads(1, || Lookup::integrate(&o, s, profile));
-            let shared = crate::parallel::with_threads(4, || Lookup::integrate(&o, s, profile));
+            let alone = crate::parallel::with_threads(1, || Lookup::integrate(&o, s, profile, None));
+            let shared = crate::parallel::with_threads(4, || Lookup::integrate(&o, s, profile, None));
             assert_eq!((&alone.pixels, alone.ambient), (&shared.pixels, shared.ambient));
+            // Read from a table, the way through the air comes out as in the
+            // finer integral, which is a little longer with a low sun.
+            let read = Lookup::integrate(&o, s, profile, Some(&air));
+            assert!((luma(read.ambient) - energy).abs() < 0.04 * energy, "{profile:?} y {elevation}");
+            for (a, b) in read.pixels.iter().zip(&map.pixels) {
+                let (a, b) = (luma(a.truncate()), luma(b.truncate()));
+                assert!((a - b).abs() < 0.1 * b.max(1e-3 * full), "{profile:?} y {elevation}: {a} for {b}");
+            }
         }
     }
 }
