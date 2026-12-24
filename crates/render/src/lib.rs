@@ -228,7 +228,7 @@ impl Game{
     pub fn with_navigation(project:&str,code:&[u8],tiles:&[u8])->JsResult<Game>{
         #[cfg(target_arch="wasm32")]
         std::panic::set_hook(Box::new(|info|web_sys::console::error_1(&info.to_string().into())));
-        let project:Project=world::parse_json(project).map_err(err)?;
+        let project=Project::from_text(project).map_err(err)?;
         let mut run=Run::new_with_navigation(&project,code,project.game.seed,PLAYER_NONE,tiles).map_err(err)?;
         run.rules.preflight().map_err(err)?;
         let mut game=Game{renderer_epoch:scene_epoch(),base_revision:String::new(),shell_source:Default::default(),project,run,metrics:Vec::new(),monitoring:false,spans:vec![],preview_params:Default::default(),sequence:None};
@@ -403,7 +403,7 @@ impl Game{
     }
     #[wasm_bindgen(js_name=swapScene)]
     pub fn swap_scene(&mut self,project_json:&str,from_rev:&str,to_rev:&str,pose_mode:&str)->JsResult<String>{
-        let next_project:Project=world::parse_json(project_json).map_err(err)?;
+        let next_project=Project::from_text(project_json).map_err(err)?;
         let mode=world::PoseMode::parse(pose_mode).map_err(err)?;
         let (epoch,baked_ops)=self.run.swap_scene(&next_project,from_rev,to_rev,mode).map_err(err)?;
         self.project=self.run.template().clone();
@@ -414,7 +414,7 @@ impl Game{
     }
     #[wasm_bindgen(js_name=reloadProgram)]
     pub fn reload_program(&mut self,project_json:&str,code:&[u8],from_rev:&str,to_rev:&str)->JsResult<String>{
-        let next_project:Project=world::parse_json(project_json).map_err(err)?;
+        let next_project=Project::from_text(project_json).map_err(err)?;
         let epoch=self.run.reload_program(&next_project,code,from_rev,to_rev).map_err(err)?;
         self.project=self.run.template().clone();
         self.shell_source=Default::default();

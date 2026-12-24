@@ -32,6 +32,7 @@ pub mod arcade;
 pub mod shared;
 pub mod network_view;
 mod progress;
+mod project_text;
 pub mod debug_draw;
 pub mod climate;
 pub mod graphics;

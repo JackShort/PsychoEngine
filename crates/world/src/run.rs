@@ -116,13 +116,14 @@ impl Run{
  )->Result<Self>{
      native_plugins.validate_enabled(project.game.plugin_configs.keys())?;
      let template=std::sync::Arc::new(project.clone());
+     let simulation=project.simulation_id();
      let source=if !tiles.is_empty() && crate::levels::stream::enabled(project){
          let mut w=crate::levels::stream::World::new(template.clone())?;
-         w.install_navigation(tiles);
+         w.install_navigation(&simulation,tiles);
          Some(std::sync::Arc::new(w))
      }else{None};
      let (state,nav)=crate::levels::start_with_plugins(&template,seed,seat,source,native_plugins.clone())?;
-     let id=fingerprint(&(project.simulation_id(),digest(code),"world-6"));
+     let id=fingerprint(&(simulation,digest(code),"world-6"));
      let rules=Rules::new(code)?;
      let mut this=Self{loading:None,edits:vec![],transitions:vec![],applied:0,parted:BTreeMap::new(),native_plugins,template,state:state.clone(),nav,simulation:id,initial:state,inputs:Tape::default(),events:vec![],receipts:vec![],rules,code:code.to_vec(),keys:BTreeMap::new(),cache:VecDeque::new(),temp:Scratch::default(),horizon:0,paused_error:None,exchange:Default::default()};
      this.opening();Ok(this)

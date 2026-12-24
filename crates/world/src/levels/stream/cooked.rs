@@ -6,7 +6,7 @@ use content::Tile;
 
 pub const FILE: &str = "navigation.tiles";
 // Bump for changes to terrain sampling, static geometry, tile baking or encoding.
-const MAGIC: &[u8; 8] = b"PEWALK03";
+const MAGIC: &[u8; 8] = b"PEWALK04";
 const HASH: usize = 64;
 const HEADER: usize = MAGIC.len() + 2 * HASH;
 const ROW: usize = 5 * 4;
@@ -35,14 +35,14 @@ fn word(src: &mut &[u8]) -> Option<u32> {
 }
 
 impl Catalog {
-    fn parse(world: &World, bytes: &[u8]) -> Option<Self> {
+    fn parse(world: &World, simulation: &str, bytes: &[u8]) -> Option<Self> {
         let limit = budget(&world.project);
         if bytes.len() > limit || bytes.len() < HEADER + ROW || !bytes.starts_with(MAGIC) {
             return None;
         }
         let (source, rest) = bytes[MAGIC.len()..].split_at(HASH);
         let (hash, mut rows) = rest.split_at(HASH);
-        if source != crate::fingerprint(&*world.project).as_bytes()
+        if source != simulation.as_bytes()
             || hash != crate::digest(rows).as_bytes()
         {
             return None;
@@ -96,9 +96,10 @@ impl Catalog {
 }
 
 impl World {
-    /// Accept only complete, matching archives, before publishing the world.
-    pub(crate) fn install_navigation(&mut self, bytes: &[u8]) -> usize {
-        self.cooked = Catalog::parse(self, bytes).unwrap_or_default();
+    /// Accept only complete, matching archives, before publishing the world. `simulation` is
+    /// the project's `simulation_id`, which covers all that a tile is baked from.
+    pub(crate) fn install_navigation(&mut self, simulation: &str, bytes: &[u8]) -> usize {
+        self.cooked = Catalog::parse(self, simulation, bytes).unwrap_or_default();
         self.cooked.0.len()
     }
 }
@@ -118,7 +119,7 @@ pub fn bake(p: &Project) -> Result<Option<Vec<u8>>> {
     let mut cells: Vec<_> = w.named.keys().copied().collect();
     cells.sort_unstable_by_key(|&c| (cells::distance(c, w.initial), c));
     let mut bytes = Vec::from(MAGIC);
-    bytes.extend_from_slice(crate::fingerprint(p).as_bytes());
+    bytes.extend_from_slice(p.simulation_id().as_bytes());
     bytes.resize(HEADER, 0);
     'batch: for batch in cells.chunks(16) {
         let rows = crate::parallel::par_try_map_indexed(batch, 2, |_, &c| -> Result<_> {
