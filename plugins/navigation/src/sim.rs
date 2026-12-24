@@ -38,6 +38,12 @@ pub const DEFAULT_AGENT_RADIUS: f32 = 0.3;
 /// Default agent standing height in metres when no `play.navigation` profile is configured.
 pub const DEFAULT_AGENT_HEIGHT: f32 = 1.8;
 
+/// The cosine of a slope limit. It is part of the state, so it must have the same bits on every
+/// platform. The cosine of the standard library does not.
+fn slope_cos(degrees: f32) -> f32 {
+    glam::Vec2::from_angle(degrees.to_radians()).x
+}
+
 #[inline]
 fn canon_f32(v: f32) -> f32 {
     if v == 0.0 { 0.0 } else { v }
@@ -591,7 +597,7 @@ impl Default for NavPluginState {
             config: NavConfig::default(),
             bounds: DEFAULT_BOUNDS,
             water_y: -0.6,
-            max_slope_cos: DEFAULT_MAX_SLOPE_DEGREES.to_radians().cos(),
+            max_slope_cos: slope_cos(DEFAULT_MAX_SLOPE_DEGREES),
             wade_depth: 0.35,
             height_tolerance: DEFAULT_HEIGHT_TOLERANCE,
             agent_radius: DEFAULT_AGENT_RADIUS,
@@ -755,7 +761,7 @@ impl NavPluginState {
             config,
             bounds,
             water_y: canon_f32(water_y),
-            max_slope_cos: canon_f32(max_slope_degrees.to_radians().cos()),
+            max_slope_cos: canon_f32(slope_cos(max_slope_degrees)),
             wade_depth: canon_f32(wade_depth),
             height_tolerance,
             agent_radius: canon_f32(agent_radius),
@@ -1410,6 +1416,14 @@ mod tests {
             material_functions: BTreeMap::new(),
             materials: BTreeMap::new(),
             material_instances: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_slope_limit_has_the_same_bits_on_every_platform() {
+        // The standard cosine of Windows gives another last bit for these.
+        for (degrees, bits) in [(36.67, 0x3f4d55ac_u32), (46.5, 0x3f303801), (51.11, 0x3f20b948)] {
+            assert_eq!(super::slope_cos(degrees).to_bits(), bits, "{degrees}");
         }
     }
 
