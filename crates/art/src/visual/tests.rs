@@ -44,7 +44,9 @@ fn a_shape_of_many_groups_stays_closed() {
     let (mut catalog, mut stream) = (Catalog::default(), Stream::default());
     compile(&p, &BTreeMap::new(), BTreeMap::new(), &mut catalog, &mut stream).unwrap();
     let words = pack::vertices(&stream.vertices);
-    let card: Vec<_> = pack::heads(&words).flat_map(|h| (0..h.count).map(move |k| h.vertex(k).pos.map(|v| (v + 0.).to_bits()))).collect();
+    let mut card = vec![];
+    pack::heads(&words).for_each(|h| h.unpack(&mut card));
+    let card: Vec<_> = card.iter().map(|v| v.pos.map(|v| (v + 0.).to_bits())).collect();
     assert!(pack::heads(&words).count() > 1);
     let mut edges = BTreeMap::<_, i32>::new();
     for t in stream.indices.chunks_exact(3) {
