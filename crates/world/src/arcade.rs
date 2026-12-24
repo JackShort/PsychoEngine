@@ -237,6 +237,10 @@ pub struct SceneHierarchy{
     pub initial_locals:BTreeMap<String,Transform>,
     /// Topological order (parents strictly before children) over stage actors
     pub order:Vec<String>,
+    /// Actors with a model and neither a `Driver` nor a `Body`, and where they
+    /// were placed. A script may move one, but its model follows the nearest
+    /// ancestor that has either, or stays.
+    pub followers:BTreeMap<String,Transform>,
 }
 impl SceneHierarchy{
     pub fn from_project(p:&Project,actor_ids:&std::collections::BTreeSet<String>)->Self{
@@ -248,8 +252,15 @@ impl SceneHierarchy{
         let mut names=BTreeMap::new();
         let mut tags=BTreeMap::new();
         let mut initial_locals=BTreeMap::new();
+        let mut followers=BTreeMap::new();
         for e in entities{
             if !actor_ids.contains(&e.id){continue}
+            let c=&e.components;
+            if c.visual.is_some()&&c.driver.is_none()&&c.body.is_none(){
+                let mut at=c.transform.clone();
+                at.rotation=Quat::from_array(at.rotation).normalize().to_array();
+                followers.insert(e.id.clone(),at);
+            }
             names.insert(e.id.clone(),e.name.clone());
             tags.insert(e.id.clone(),e.tags.clone());
             if let Some(pid)=&e.parent{
@@ -281,7 +292,7 @@ impl SceneHierarchy{
         for id in actor_ids{
             if !visited.contains(id){visit(id,&children,&mut visited,&mut order);}
         }
-        Self{enabled,parents,children,names,tags,initial_locals,order}
+        Self{enabled,parents,children,names,tags,initial_locals,order,followers}
     }
     pub fn is_descendant_of(&self,id:&str,ancestor:&str)->bool{
         let mut cur=id;
@@ -1270,6 +1281,20 @@ impl Arcade{
     pub fn query_hit_regions(&self,stage:&Stage,tick:u32,actor:&str)->Result<Vec<physics::hit_region::PosedHitRegion>>{
         let pose_cache=physics::animated::PoseCache::default();
         physics::animated::query_hit_regions(stage,&self.physics,&self.poses,tick,&pose_cache,actor)
+    }
+    /// What a script changed without an effect on the picture.
+    pub fn notices(&self,stage:&Stage)->Vec<String>{
+        let h=&stage.hierarchy;
+        let rest=Presentation::default();
+        h.followers.iter().filter_map(|(id,at)|{
+            let pose=self.poses.get(id)?;
+            let moved=if let Some(local)=self.locals.get(id){local!=at}else if h.parents.contains_key(id){false}else{
+                let [x,y,z]=at.translation;
+                (pose.translation,pose.rotation,pose.scale)!=([x,y+stage.terrain.height(x,z),z],at.rotation,at.scale)
+            };
+            let what=if moved{"place"}else if pose.tint!=rest.tint||pose.opacity!=rest.opacity||pose.emission!=rest.emission{"look"}else{return None};
+            Some(format!("{id}: a script changed its {what}, but the picture doesn't show that. A model follows the nearest Driver or Body, its own or an ancestor's. Give {id} a Driver, which can be empty."))
+        }).collect()
     }
     pub fn actor(&self,key:&str)->Option<Value>{
         let mut actor=self.raw_actor(key)?;

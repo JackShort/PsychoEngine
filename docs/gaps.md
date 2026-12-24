@@ -161,7 +161,6 @@ What a solution needs, read from the code and not tried:
 ### Smaller character items
 
 - **A crowd poses every character in every frame.** The native player poses on all threads since 24 December: 500 characters of 81 joints take 0.8 ms instead of 3.1. The bounce light cost far more than that, about half of a frame, see the boxes of a crowd under [startup and long frames](#startup-and-long-frames). A budget of poses per frame, nearest and largest first, with the others blending between two, is worth it only after that, and first in the browser, which has one thread. Hit regions and ragdolls must not notice, because the simulation poses on its own. *Medium.*
-- **A script's pose for a child that has neither `Driver` nor `Body`** *Owner: Claude (gaps-work), in progress.* isn't drawn, and nothing says so. The child follows the nearest ancestor that has one, as [models](models.md) says (`Anchor::resolve` in `crates/world/src/visual/placement.rs`). Seen with the doors of a car, where an empty `Driver` on the child helps. A notice from the script or a check in `scene.patch` would do. *Small.*
 - **What is left of the cost of a crowd in the simulation.** Avoidance, perception and followers without avoidance no longer compare everybody with everybody. In ms a tick on a Windows laptop whose speed drifts, 1,000 characters before and now, measured in turns, and 3,000 now. Differences under about a third can be the drift:
 
   | Scene | 1 thread: 1,000 before, now, 3,000 now | 16 threads: 1,000 before, now, 3,000 now |

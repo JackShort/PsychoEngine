@@ -340,6 +340,10 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         if let Some(t)=scheduled{result["scheduled"]=json!(t);}
         if matches!(op,"run.step"|"run.until"){
             result["receipts"]=json!(live.run.receipts.iter().skip(first).take(24).collect::<Vec<_>>());
+            if let Some((game,stage))=live.run.state.play.as_ref().zip(live.run.nav.stage.as_ref()){
+                let notices=game.notices(stage);
+                if !notices.is_empty(){result["notices"]=json!(notices);}
+            }
             if let Some(err)=&live.run.paused_error{result["failure"]=json!({"message":err,"lastValidTick":live.run.state.tick,"retry":"run.seek"})}
         }
         if op=="run.stop"{result["stopped"]=json!(true)}
@@ -453,12 +457,14 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     sight.push(line);
                 }
             }
-            let report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
+            let mut report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
                 "lines":sight,"optics":optics,"source":"Height fog and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
                 "cameraSource":"scripted",
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
                 "outcome":run.state.result,"hits":game.hits,"digest":run.state.digest()});
+            let notices=game.notices(stage);
+            if !notices.is_empty(){report["notices"]=json!(notices);}
             return Ok(report)
         }
         let near:Option<[f32;3]>=a.get("near").cloned().map(serde_json::from_value).transpose()?;

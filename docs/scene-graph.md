@@ -110,6 +110,7 @@ When `sceneGraph` is enabled, root-only restrictions are lifted so child entitie
 - `c.read(target, "Transform")` returns authoritative world `translation`, `rotation`, and `scale` plus `local: { translation, rotation, scale }`.
 - Behaviors on any node automatically control all descendants in their own subtree without hardcoding child entity IDs in `Driver.bindings[].controls`, while component `write` capabilities remain strictly enforced.
 - Child `Driver` behaviors, `Body` colliders & sensors, `Light`s, and `Emitter`s work identically whether at the root or nested under rotated/moving parents.
+- A child with a `Visual` needs a `Driver` or `Body` for its model to show what a script writes to it. An empty `Driver` is enough. Without one, the model [follows the nearest ancestor](models.md) that has one, and `play.inspect` and `run.step` say so in `notices`.
 
 ## Atomic runtime subtree spawning
 

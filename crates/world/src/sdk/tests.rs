@@ -776,6 +776,28 @@ fn scene_graph_sliding_door_end_to_end_and_replay() {
     r.restore(&saved).unwrap();
     r.advance(6).unwrap();
     assert_eq!(r.state.digest(), end);
+
+    // A script may move a child without a Driver or Body, but its model stays with the door, and a notice says so.
+    let notices = |r: &Run| r.state.play.as_ref().unwrap().notices(r.nav.stage.as_ref().unwrap());
+    assert!(notices(&r).is_empty());
+    let mut play = serde_json::to_value(p.game.play.as_ref().unwrap()).unwrap();
+    play["sdk"]["behaviors"]["doorCtrl"]["write"] = json!(["Light", "Transform"]);
+    p.game.play = Some(serde_json::from_value(play).unwrap());
+    let ctrl = p.scripts["doorCtrl"].replace("if (lamp) {", "c.write(c.findChild(\"handle\"), \"Transform\", { translation: [0, 1.2, 0.3] })\n if (lamp) {");
+    p.scripts.insert("doorCtrl".into(), ctrl);
+    p.scene.entities.push(serde_json::from_value(json!({"id":"vaultDoor--handle","name":"handle","parent":"vaultDoor","components":{
+        "Transform":{"translation":[0,1,0.3]},
+        "Visual":{"kind":"box","size":[0.1,0.1,0.1]}
+    }})).unwrap());
+    let mut r = run(&p);
+    assert!(notices(&r).is_empty());
+    r.advance(4).unwrap();
+    let said = notices(&r);
+    assert!(said.len() == 1 && said[0].starts_with("vaultDoor--handle: a script changed its place"), "{said:?}");
+    p.scene.entities.last_mut().unwrap().components.driver = Some(Default::default());
+    let mut r = run(&p);
+    r.advance(4).unwrap();
+    assert!(notices(&r).is_empty());
 }
 
 /// Whatever a script asks of its own object reaches its last part.
