@@ -90,7 +90,7 @@ fn width(code: u32) -> f32 {
 fn width_code(need: f32) -> u32 {
     let e = (0..15).find(|&e| need > f32::from_bits((126 - e) << 23)).unwrap_or(15);
     let steps = (need * f32::from_bits((127 + 5 + e) << 23)).ceil() as u32;
-    e << 4 | steps.clamp(17, 32) - 17
+    (e << 4) | (steps.clamp(17, 32) - 17)
 }
 /// One step of a component with that many bits, as a share of the width.
 const SHARE: [f32; MAX_BITS as usize + 1] = {

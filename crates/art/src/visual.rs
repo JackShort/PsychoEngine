@@ -25,6 +25,8 @@ mod shape;
 #[cfg(feature = "cook")]
 pub use shape::build as primitive;
 #[cfg(feature = "cook")]
+pub mod clips;
+#[cfg(feature = "cook")]
 mod cook;
 #[cfg(feature = "cook")]
 mod proxy;
@@ -46,6 +48,9 @@ const MAGIC: u32 = u32::from_le_bytes(*b"VIZ3");
 const MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ4");
 /// Opens the part of a stream that holds triangles for rays.
 const TRACED_MAGIC: u32 = u32::from_le_bytes(*b"RAY1");
+/// Written only with packed clips: their word count and words stand before a
+/// morph record count, which may be zero.
+const PACKED_MAGIC: u32 = u32::from_le_bytes(*b"VIZ5");
 /// Streams written before vertices carried a tangent: 40-byte vertices,
 /// read with no tangent.
 const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
@@ -97,6 +102,8 @@ pub struct Stream {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
     pub keys: Vec<Key>,
+    /// Blocks of [`packed`] clips. `Rig::packed` holds their ranges.
+    pub packed: Vec<u32>,
     pub deltas: Vec<MorphDelta>,
     /// Coarser triangles of large models for rays only, over the same
     /// vertices. `trace::Coarse` says which model each run belongs to. They
@@ -114,7 +121,15 @@ fn addressable_geometry(vertices: usize, indices: usize) -> bool {
         && indices <= isize::MAX as usize / size_of::<u32>()
 }
 
+/// Words of packed clips in a scene: as many bytes as its keys may take.
+const fn max_packed(native: bool) -> usize {
+    max_keys(native) * (size_of::<Key>() / 4)
+}
+
 impl Stream {
+    pub fn tracks(&self) -> Keys<'_> {
+        Keys { exact: &self.keys, packed: &self.packed }
+    }
     pub fn byte_len(&self) -> usize {
         if self.vertices.is_empty() {
             return 0;
@@ -122,7 +137,8 @@ impl Stream {
         16 + self.vertices.len() * std::mem::size_of::<ModelVertex>()
             + self.indices.len() * 4
             + self.keys.len() * std::mem::size_of::<Key>()
-            + if self.deltas.is_empty() {
+            + if self.packed.is_empty() { 0 } else { 4 + self.packed.len() * 4 }
+            + if self.deltas.is_empty() && self.packed.is_empty() {
                 0
             } else {
                 4 + self.deltas.len() * std::mem::size_of::<MorphDelta>()
@@ -134,7 +150,9 @@ impl Stream {
             return;
         }
         let header = [
-            if self.deltas.is_empty() {
+            if !self.packed.is_empty() {
+                PACKED_MAGIC
+            } else if self.deltas.is_empty() {
                 MAGIC
             } else {
                 MORPH_MAGIC
@@ -147,7 +165,11 @@ impl Stream {
         out.extend_from_slice(bytemuck::cast_slice(&self.vertices));
         out.extend_from_slice(bytemuck::cast_slice(&self.indices));
         out.extend_from_slice(bytemuck::cast_slice(&self.keys));
-        if !self.deltas.is_empty() {
+        if !self.packed.is_empty() {
+            out.extend_from_slice(&(self.packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&self.packed));
+        }
+        if !self.deltas.is_empty() || !self.packed.is_empty() {
             out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
         }
@@ -176,7 +198,7 @@ impl Stream {
             Ok(items)
         }
         let h = read::<u32>(&mut bytes, 4)?;
-        if !matches!(h[0], MAGIC | MORPH_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
+        if !matches!(h[0], MAGIC | MORPH_MAGIC | PACKED_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
             || !addressable_geometry(h[1] as usize, h[2] as usize)
             || h[3] as usize > max_keys(native)
             || h[1] == 0
@@ -204,9 +226,18 @@ impl Stream {
             vertices,
             indices: read(&mut bytes, h[2] as usize)?,
             keys: read(&mut bytes, h[3] as usize)?,
-            deltas: if matches!(h[0], MORPH_MAGIC | LEGACY_MORPH_MAGIC) {
+            packed: if h[0] == PACKED_MAGIC {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
-                if !(1..=morph_cap).contains(&count) {
+                if !(1..=max_packed(native)).contains(&count) {
+                    return Err("invalid packed clip size".into());
+                }
+                read(&mut bytes, count)?
+            } else {
+                vec![]
+            },
+            deltas: if matches!(h[0], MORPH_MAGIC | PACKED_MAGIC | LEGACY_MORPH_MAGIC) {
+                let count = read::<u32>(&mut bytes, 1)?[0] as usize;
+                if !(usize::from(h[0] != PACKED_MAGIC)..=morph_cap).contains(&count) {
                     return Err("invalid morph delta count".into());
                 }
                 read(&mut bytes, count)?
@@ -235,6 +266,7 @@ impl Stream {
     pub fn validate_for(&self, native: bool) -> Result<(), String> {
         if !addressable_geometry(self.vertices.len(), self.indices.len())
             || self.keys.len() > max_keys(native)
+            || self.packed.len() > max_packed(native)
             || self.deltas.len() > max_morph_deltas(native)
             || self.indices.len() % 3 != 0
             || self.traced.len() % 3 != 0
@@ -448,7 +480,7 @@ impl Model {
             }
             return Ok(());
         };
-        if detail.ranges.len() != self.pieces.len() || !stream.keys.is_empty() {
+        if detail.ranges.len() != self.pieces.len() || !stream.keys.is_empty() || !stream.packed.is_empty() {
             return Err("detail coverage mismatch".into());
         }
         let mut next = 0usize;
@@ -505,7 +537,7 @@ impl Model {
         {
             return Err("invalid model geometry or coordinate transform".into());
         }
-        self.rig.validate(&stream.keys)?;
+        self.rig.validate(stream.tracks())?;
         if !self.rig.morphs.is_empty() {
             let bound = self
                 .pieces

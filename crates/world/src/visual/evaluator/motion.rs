@@ -65,7 +65,8 @@ impl Channel {
         }
         Ok(())
     }
-    fn sample(&self, keys: &[Key], time: f32) -> Vec4 {
+    /// The value at `time`, for keys that [`Rig::validate`] accepted.
+    pub fn sample(&self, keys: &[Key], time: f32) -> Vec4 {
         let keys = self.records(keys).expect("validated clip");
         let stride = self.stride();
         let middle = stride / 2;
