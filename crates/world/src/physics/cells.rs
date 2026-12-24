@@ -152,15 +152,26 @@ impl Physics {
                 after.lift = source.lift;
             }
         }
+        let pair = |a: &str, b: &str| carried.contains(a) && common.contains(b);
         for contact in old.events() {
             if contact.phase == ContactPhase::End {
                 continue;
             }
-            let pair = |a: &str, b: &str| carried.contains(a) && common.contains(b);
             if pair(&contact.a, &contact.b) || pair(&contact.b, &contact.a) {
                 let mut contact = contact.clone();
                 contact.point = rebase(contact.point)?.map(zero);
                 state.events.push(contact);
+            }
+        }
+        for manifold in &old.0.contact_impulses {
+            if pair(&manifold.a, &manifold.b) || pair(&manifold.b, &manifold.a) {
+                let mut manifold = manifold.clone();
+                if manifold.b == GROUND_ID {
+                    for pt in &mut manifold.points {
+                        pt.local_b = rebase(pt.local_b)?.map(zero);
+                    }
+                }
+                state.contact_impulses.push(manifold);
             }
         }
         state.callbacks_consumed = old.0.callbacks_consumed && !state.events.is_empty();

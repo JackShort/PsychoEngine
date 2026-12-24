@@ -4,7 +4,7 @@
 //! receive equal and opposite forces at the contact point.
 use super::geometry::Collider;
 use super::motion::{rotation_delta, transform_tensor};
-use super::query::ScanTime;
+use super::query::{FrameTree, ScanTime};
 use super::*;
 
 pub const MAX_WHEELS: usize = 64;
@@ -252,25 +252,18 @@ impl Physics {
         if wheeled.is_empty() {
             return Ok(plan);
         }
-        let index = (wheeled.len() >= 2 && self.len() >= 32).then(|| self.query_index());
-        let index_ref = index.as_ref();
+        let tree = (self.len() >= 32 && (wheeled.len() >= 2 || FrameQueries::cheap(self))).then(|| FrameTree::build(self));
+        let tree = tree.as_ref();
+        let contacts = |&(id, e): &(&String, &Entry)| {
+            let time = tree.map_or(ScanTime::Current, |tree| ScanTime::SharedTree(tree, false));
+            self.wheel_contacts_at(terrain, id, &e.wheels, time)
+        };
         let all_contacts = if wheeled.len() >= WHEEL_PARALLEL_THRESHOLD
             && crate::parallel::configured_threads() > 1
         {
-            crate::parallel::par_try_map_indexed(
-                &wheeled,
-                WHEEL_PARALLEL_THRESHOLD,
-                |_, &(id, e)| {
-                    let time = index_ref.map_or(ScanTime::Current, ScanTime::Indexed);
-                    self.wheel_contacts_at(terrain, id, &e.wheels, time)
-                },
-            )?
+            crate::parallel::par_try_map_indexed(&wheeled, WHEEL_PARALLEL_THRESHOLD, |_, e| contacts(e))?
         } else {
-            let time = index_ref.map_or(ScanTime::Current, ScanTime::Indexed);
-            wheeled
-                .iter()
-                .map(|&(id, e)| self.wheel_contacts_at(terrain, id, &e.wheels, time))
-                .collect::<Result<Vec<_>>>()?
+            wheeled.iter().map(contacts).collect::<Result<Vec<_>>>()?
         };
         for ((id, e), contacts) in wheeled.into_iter().zip(all_contacts) {
             for wheel in &contacts {

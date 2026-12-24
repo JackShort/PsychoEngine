@@ -30,8 +30,8 @@ struct Instance{pos:Vec4,color:Vec4,shape:Vec4}
 pub struct Effects{
     pub buffer:Buffer,
     pub simulation:emission::Simulation,
-    /// The first sprite behind those of all emitters.
-    pub spare:u32,
+    /// Sprites behind those of all emitters, for the sorted copies.
+    pub spare:std::ops::Range<u32>,
     pub count:u32,
     sources:Vec<Source>,mounts:Vec<Mount>,
     data:Vec<Instance>,
@@ -73,7 +73,7 @@ impl Effects{
         let spare=(capacity+simulation.capacity as usize).min(max_slots);
         let total_slots=(spare+simulation.sheet_capacity() as usize).max(1).min(max_slots);
         let buffer=gpu::empty(d,"effects",Usage::STORAGE|Usage::COPY_DST,total_slots*std::mem::size_of::<Instance>());
-        Self{simulation,buffer,spare:spare as u32,count:0,sources,mounts,data:Vec::with_capacity(capacity.min(DEFAULT_AMBIENT_FLOOR)),dropped:0,emitted:0,capacity,per_source_limit}
+        Self{simulation,buffer,spare:spare as u32..total_slots as u32,count:0,sources,mounts,data:Vec::with_capacity(capacity.min(DEFAULT_AMBIENT_FLOOR)),dropped:0,emitted:0,capacity,per_source_limit}
     }
     /// Marks on the ground. They come first in the buffer.
     pub fn marks(&self)->u32{0}

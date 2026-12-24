@@ -14,7 +14,8 @@ pub extern "C" fn digest(scene: u32, bodies: u32, ticks: u32) -> u64 {
     let Some(name) = scenes::NAMES.get(scene as usize) else { return 0 };
     let mut w = scenes::scene(name, bodies as usize);
     let terrain = Terrain::default();
-    for _ in 0..ticks {
+    for tick in 0..ticks as usize {
+        scenes::drive(name, bodies as usize, tick, &mut w);
         if w.step(&terrain, 0.).is_err() {
             return 0;
         }

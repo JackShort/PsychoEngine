@@ -4,12 +4,9 @@ use crate::{Emitter, Project, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub const MAX_EMITTERS: usize = 128;
 pub const MAX_CAPACITY: u32 = 32768;
 pub const MAX_SOURCE: u32 = 8192;
 pub const MAX_TRAIL_SAMPLES: usize = 4096;
-/// Particles in a scene that play a sheet. They are drawn sorted, in one GPU pass over all.
-pub const MAX_SHEET_PARTICLES: u32 = 4096;
 /// Metres. A sheet of a large explosion or a dust storm fills most of a view.
 pub const MAX_RADIUS: f32 = 200.;
 /// Births per second. A one-tick pulse at this rate throws 333 particles, and an emitter that

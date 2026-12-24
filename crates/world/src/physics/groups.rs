@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 const NONE: u32 = u32::MAX;
 /// Fewer bodies than this are not worth leaving out while others move.
-const LEAST: usize = if cfg!(debug_assertions) { 1 } else { 16 };
+const LEAST: usize = if cfg!(any(debug_assertions, test)) { 1 } else { 16 };
 /// Most doublings of the wait after searches that brought little.
 const PATIENCE: u32 = 6;
 /// A division that lasts fewer ticks than this did not pay.
@@ -34,7 +34,7 @@ impl Watch {
     /// Note a tick that visited this many idle and busy bodies of a world.
     pub(super) fn due(&mut self, idle: usize, busy: usize, count: usize) -> bool {
         // Without a busy body the whole world may rest, which saves the most.
-        let patience = if busy == 0 { self.patience.min(2) } else { self.patience };
+        let patience = if busy == 0 { self.patience.min(1) } else { self.patience };
         self.spent += if busy == 0 { count } else { idle };
         if idle == 0 || self.spent < count << patience {
             return false;
@@ -138,6 +138,26 @@ struct Layout {
     ccd: bool,
 }
 
+/// The static bodies and those left out, for casts. The tree over them is there
+/// already, so a cast needs a new one only over the rest.
+pub(in crate::physics) struct Resting {
+    layout: Arc<Layout>,
+    awake: Vec<bool>,
+}
+
+impl Resting {
+    /// Report the ID of every body whose bounds meet `region`, and perhaps some
+    /// near it. Returns the number of bounds that were tested.
+    pub(in crate::physics) fn visit(&self, region: Bounds, f: &mut impl FnMut(&str)) -> usize {
+        self.layout.tree.visit(region, &mut |b| {
+            let g = self.layout.group[b as usize];
+            if g == NONE || !self.awake[g as usize] {
+                f(self.layout.ids.get(b as usize));
+            }
+        })
+    }
+}
+
 /// Which bodies the next tick visits.
 #[derive(Clone, Debug)]
 pub(in crate::physics) struct Groups {
@@ -154,6 +174,10 @@ pub(in crate::physics) struct Groups {
     owners: Vec<u32>,
     /// The events of the groups that take part.
     pub(super) events: Vec<u32>,
+    /// A body that can move for every cached warm-start manifold of the world.
+    manifold_owners: Vec<u32>,
+    /// The cached warm-start manifolds of the groups that take part.
+    pub(super) manifolds: Vec<u32>,
     /// Candidate pairs of the groups left out.
     pub(super) idle_pairs: usize,
     /// Something was added since the lists were put in order.
@@ -175,9 +199,10 @@ pub(super) struct View<'v, 'a> {
     pub joints: &'v [u32],
     pub bodies: &'v [Rigid<'a>],
     pub outputs: &'v [(Pose, u16, Option<f32>)],
-    /// Bodies with a changed state, event or joint.
+    /// Bodies with a changed state, event, manifold or joint.
     pub changed: &'v [bool],
-    pub near: &'v Near,
+    /// Exact collision bounds for every visited body (with static/speculative padding).
+    pub bounds: &'v [Bounds],
     pub seen: &'v Observations,
     pub links: &'v [Link<'v>],
     pub patches: &'v [Witnessed],
@@ -191,7 +216,7 @@ impl Groups {
     /// Divide the world into groups and choose those that the next ticks visit.
     /// None when hardly any can be left out.
     pub(super) fn find(view: &View, old: Option<&Self>, idle: usize, watch: &mut Watch) -> Option<Self> {
-        let View { list, bodies, near, links, .. } = *view;
+        let View { list, bodies, bounds, links, .. } = *view;
         let count = view.world.len();
         let end = bodies.len() - 1;
         let place = |i: usize| list[i] as usize;
@@ -215,10 +240,11 @@ impl Groups {
             }
         }
         (0..end).for_each(|i| mover[place(i)] = mobile(i));
+        let nearby = view.patches.iter().map(|w| w.pair).filter(|&(_, j)| j != end);
         let touching = view.seen.0.iter().map(|(pair, _)| *pair);
         let linked = links.iter().map(|l| l.pair);
         let riding = (0..end).filter_map(|i| Some((i, bodies[i].frame?)));
-        for (i, j) in near.pairs.iter().copied().chain(touching).chain(linked).chain(riding) {
+        for (i, j) in nearby.chain(touching).chain(linked).chain(riding) {
             if mobile(i) && mobile(j) {
                 join(place(i), place(j));
             }
@@ -284,6 +310,8 @@ impl Groups {
             joints: vec![],
             owners: vec![],
             events: vec![],
+            manifold_owners: vec![],
+            manifolds: vec![],
             idle_pairs: 0,
             stale: true,
             asked: false,
@@ -306,7 +334,11 @@ impl Groups {
         };
         if !found.woken.is_empty() {
             found.unsettle();
-            for &(i, j) in &near.pairs {
+            for w in view.patches {
+                let (i, j) = w.pair;
+                if j == end {
+                    continue;
+                }
                 // Statics around a busy body take part from the start.
                 let (mover, other) = if mobile(i) { (i, j) } else { (j, i) };
                 let g = found.layout.group[place(mover)];
@@ -325,7 +357,7 @@ impl Groups {
         let apart = |i: usize| bodies[i].enabled && !found.within[place(i)];
         let mut items = (0..end)
             .filter(|&i| bodies[i].enabled && (!mobile(i) || apart(i)))
-            .map(|i| (list[i], near.bounds[i]))
+            .map(|i| (list[i], bounds[i]))
             .collect::<Vec<_>>();
         if let Some(old) = old {
             items.extend(old.layout.tree.items().filter(|(b, _)| !old.within[*b as usize]));
@@ -359,6 +391,21 @@ impl Groups {
     /// Whether a body left out may ask for swept tests.
     pub(super) fn ccd(&self) -> bool {
         self.layout.ccd
+    }
+    /// The static bodies and those left out.
+    pub(in crate::physics) fn rest(&self) -> Resting {
+        Resting { layout: self.layout.clone(), awake: self.awake.clone() }
+    }
+    /// The entries of all that `rest` lacks, and perhaps some static bodies.
+    pub(in crate::physics) fn movers<'w>(&self, world: &'w BTreeMap<String, Entry>) -> Vec<(&'w String, &'w Entry)> {
+        let mut movers = self.entries(world);
+        let woken = self.woken.iter().flat_map(|&g| self.layout.bodies.of(g as usize));
+        movers.extend(woken.filter_map(|&b| world.get_key_value(self.layout.ids.get(b as usize))));
+        movers
+    }
+    /// Whether most bodies are left out.
+    pub(in crate::physics) fn few(&self) -> bool {
+        self.bodies.len() * 4 < self.within.len()
     }
     /// Let the group of a body take part, because something acts on the body.
     /// False when it has none, so that the change may concern any group.
@@ -420,6 +467,8 @@ impl Groups {
         let group = |b: u32| self.layout.group[b as usize] as usize;
         let events = (0u32..).zip(&self.owners).filter(|(_, o)| self.awake[group(**o)]);
         self.events = events.map(|(k, _)| k).collect();
+        let manifolds = (0u32..).zip(&self.manifold_owners).filter(|(_, o)| self.awake[group(**o)]);
+        self.manifolds = manifolds.map(|(k, _)| k).collect();
     }
     /// The entries of the bodies that take part, in order.
     pub(in crate::physics) fn entries<'w>(&self, world: &'w BTreeMap<String, Entry>) -> Vec<(&'w String, &'w Entry)> {
@@ -507,6 +556,61 @@ impl Groups {
     }
     pub(super) fn owners(&mut self) -> Vec<u32> {
         std::mem::take(&mut self.owners)
+    }
+    /// Take the cached manifolds of the bodies that took part out of the list of all.
+    pub(super) fn take_manifolds(&self, all: &mut [CachedManifold]) -> Vec<CachedManifold> {
+        let empty = || CachedManifold {
+            a: String::new(),
+            b: String::new(),
+            normal: [0.; 3],
+            points: vec![],
+        };
+        self.manifolds.iter().map(|&k| std::mem::replace(&mut all[k as usize], empty())).collect()
+    }
+    /// Put the new cached manifolds in their place, preserving canonical sorted order.
+    pub(super) fn put_manifolds(
+        &mut self,
+        all: &mut Vec<CachedManifold>,
+        new: Vec<CachedManifold>,
+        owners: &[u32],
+        same: bool,
+    ) {
+        if same {
+            for (&k, m) in self.manifolds.iter().zip(new) {
+                all[k as usize] = m;
+            }
+            return;
+        }
+        let manifolds = std::mem::take(&mut self.manifolds);
+        let mut taken = manifolds.iter().copied().peekable();
+        let old = std::mem::take(all);
+        let known = std::mem::take(&mut self.manifold_owners);
+        let idle = (0u32..).zip(old.into_iter().zip(known));
+        let mut idle = idle
+            .filter(|(k, _)| taken.next_if_eq(k).is_none())
+            .map(|(_, m)| m)
+            .peekable();
+        for (m, &owner) in new.into_iter().zip(owners) {
+            while let Some((im, io)) = idle.next_if(|(im, _)| im.key() < m.key()) {
+                all.push(im);
+                self.manifold_owners.push(io);
+            }
+            self.manifolds.push(all.len() as u32);
+            all.push(m);
+            self.manifold_owners.push(self.bodies[owner as usize]);
+        }
+        for (im, io) in idle {
+            all.push(im);
+            self.manifold_owners.push(io);
+        }
+    }
+    /// Note a body for every cached manifold of the world, after groups were found.
+    pub(super) fn own_manifolds(&mut self, owners: Vec<u32>) {
+        self.manifold_owners = owners;
+        self.stale = true;
+    }
+    pub(super) fn take_manifold_owners(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.manifold_owners)
     }
     #[cfg(test)]
     pub(in crate::physics) fn leaves_out(&self, id: &str) -> bool {

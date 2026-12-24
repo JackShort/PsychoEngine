@@ -146,6 +146,18 @@ Vertex normals are stored in eight bits, which is too coarse to size a solid fro
 
 The blend keeps the scene straight behind, scaled by what the glass lets through in its darkest channel. The shader adds the scene along the bent ray, less that share of the straight one. Blended surfaces farther back therefore stay visible through the glass, unbent. Panes behind each other multiply their tint. Where a tint is strong, the brighter channels come out up to about a third too bright through two panes. A tap that lands on a surface in front of the glass is replaced by the straight view, so a post in front of a glass ball does not appear inside it. The far side of a solid adds its reflections but hides next to nothing, because the near side already replaces what is behind it. Near the frame border the bent ray returns to the straight one.
 
+Both broad sides of a thin pane get the same light, because the normal of the far side is turned to the eye. So the near side draws what the two add up to, and the far side is dropped before it is lit. From the place of a pixel on the pane, the shader works out where the view ray leaves the glass. Where it enters or leaves through the narrow rim, both faces draw as before.
+
+The player finds these panes itself when the level loads (`crates/art/src/visual/pane.rs`), so a project has nothing to set. A pane is a closed mesh with two equal, parallel rectangles across one of its axes. It is at most 5 cm deep, at least 12 times as wide as that, and has at most 12 percent of its surface in its rim. A unit box that the scene stretches into a window counts. Every other piece still draws both of its sides:
+
+* a single sheet, a bent, round or arched pane, a thick block, and a pane that stands askew in its own axes
+* a piece of several panes, such as a lantern or double glazing, so give each large window a piece of its own
+* glass with a texture, changing vertex colours, a second layer, a custom material or a skin, and glass that a simulation or a morph bends
+* a piece whose detail page has loaded, and a view model
+* a pane within a few centimetres of an eye, where the near plane could cut its near side away
+
+On an RTX 4090 Laptop GPU at 2560 × 1440, a pane 3 cm deep that nearly fills the frame takes 2.8 ms instead of 5.5 ms in Chrome, and 2.3 ms instead of 6 ms in the compact profile. In the native player it takes 2.7 ms instead of 4.9 ms with ray queries, and 2.6 ms instead of 4.5 ms with rays in software.
+
 Coloured glass absorbs the scene it shows. Its colour, times the base colour of its texture if it has one, is raised to a power that sets how much light passes: 0.43 × the path length at full layer weight, down to 0.18 × the path length at weight 0. The path length is how far the bent ray travels through the piece relative to its thickness, at most 3. Head on through a flat piece it is 1, so a red pane at full weight keeps `color^0.43`. A slanted view through a flat piece travels farther and absorbs more. The rim of a curved piece is thinner and absorbs less.
 
 Where a glass pixel reads the scene in a single tap, the red and blue channels bend with an index lower and higher than `ior` by 0.024 × weight × (1 − roughness). Sharp glass therefore splits colours slightly where it bends the view most, and a flat pane seen head on does not.
@@ -170,7 +182,7 @@ Most of the frame with the full-screen pane is the shading of the glass itself, 
 
 ### Limits
 
-Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
+Only the opaque scene is refracted. Another transparent surface, a particle or water seen through glass keeps its straight position. A thin flat pane does not show the offset of a real pane's two faces at its edges. A thin pane that draws one side for both shows the highlight of a lamp once, not twice side by side. Pieces that draw both sides draw them in the order of the mesh, so from one side the far face covers the near one. The thickness comes from bounds, so a piece that is thin along no axis of its own, such as a pane modelled on a diagonal, refracts as a thicker one. Geometry outside the frame cannot be refracted into it or reflected in it. Absorption applies only to the opaque scene: a blended surface farther back keeps its colour. With `refraction: false`, glass neither tints nor reflects the scene.
 
 ## Decals
 

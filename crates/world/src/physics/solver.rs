@@ -1,26 +1,32 @@
-//! Fixed-rate, kick–drift–kick integration with swept impact barriers. A local
+//! Fixed-rate Box3D Soft Step (`TGS_Soft`) rigid-body integrator. A local
 //! array stages the tick. Nothing that decides a result survives publication or
-//! has to be recovered when seeking a replay. Only buffers and the contacts of
-//! pairs that have not moved stay in memory, and a tick without them computes
-//! the same.
+//! has to be recovered when seeking a replay. Only reusable buffers and derived
+//! broadphase/group caches stay in memory, and a tick without them computes
+//! the exact same result bit for bit.
+use super::broad::Interval;
+use super::broad_tree::BroadPhaseCache;
 use super::geometry::{self, Bounds, Cast, Collider, Contact, Motion, Patch, surface};
 use super::motion::rotation_delta;
+use super::solver_types::SolverBody;
 use super::*;
 use glam::DMat3 as Mat;
+use std::sync::Mutex;
 
+#[path = "ccd.rs"]
+mod ccd;
 #[path = "constraints.rs"]
 mod constraints;
 #[path = "fluid.rs"]
 mod fluid;
 #[path = "groups.rs"]
 mod groups;
-pub(super) use groups::{Groups, Watch};
+pub(super) use groups::{Groups, Resting, Watch};
 
 const MARGIN: f64 = 0.00025;
-const MAX_IMPACTS: usize = 65_536;
 /// Change of lift, in multiples of its weight, that wakes a sleeping body.
 const LIFT_CHANGE: f32 = 0.01;
 const MAX_CANDIDATES: usize = crate::budgets::SAFE_MAX_COUNT;
+const MAX_EXTENDED_SPECULATIVE: f64 = 0.25;
 type Pair = (usize, usize);
 
 /// All externally visible poses have a fixed precision floor, including near
@@ -34,6 +40,22 @@ fn vector(v: V) -> [f32; 3] {
 }
 fn rotation(q: Q) -> [f32; 4] {
     q.to_array().map(|x| snap(x, 8388608.))
+}
+
+fn check_state(id: &str, origin: V, q: Q, v: V, w: V) -> Result<()> {
+    if !origin.is_finite()
+        || !q.is_finite()
+        || !v.is_finite()
+        || !w.is_finite()
+        || origin.abs().max_element() > f64::from(MAX_POSITION)
+        || v.abs().max_element() > f64::from(MAX_SPEED) + 1e-6
+        || w.abs().max_element() > f64::from(MAX_SPIN) + 1e-6
+    {
+        return Err(format!(
+            "Physics state outside position or speed bounds for {id}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -59,11 +81,12 @@ pub(super) struct Rigid<'a> {
     /// Asleep on its joints alone, with nothing under it.
     hangs: bool,
     support: Option<(usize, f64)>,
+    /// True when any touched solid contact pushes upward (`n · up > 0.05`) so
+    /// bodies wedged in pits or steep valleys can sleep without changing
+    /// gameplay `grounded` (`y >= 0.55`).
+    supported_up: bool,
     frame: Option<usize>,
     up: V,
-    // A split position impulse changes the pose without adding kinetic energy.
-    linear_bias: V,
-    angular_bias: V,
 }
 
 impl<'a> Rigid<'a> {
@@ -93,7 +116,7 @@ impl<'a> Rigid<'a> {
             id,
             body,
             plane,
-            p: plane.map_or(p, |axis| axis.project(p)) + q*vec(body.center_of_mass),
+            p: plane.map_or(p, |axis| axis.project(p)) + q * vec(body.center_of_mass),
             q,
             v: plane.map_or(v, |axis| axis.project(v)),
             w,
@@ -116,22 +139,66 @@ impl<'a> Rigid<'a> {
             lift: entry.lift,
             hangs: pose.sleeping && !pose.grounded,
             support: None,
+            supported_up: false,
             frame: None,
             up: V::Y,
-            linear_bias: V::ZERO,
-            angular_bias: V::ZERO,
         };
         r.refresh();
         r
     }
+    fn inv_inertia_for(&self, q: Q) -> Mat {
+        if self.moments == V::ZERO {
+            return Mat::ZERO;
+        }
+        if let Some(plane) = self.plane {
+            return Mat::from_diagonal(plane.normal() / self.moments.x);
+        }
+        let r = Mat::from_quat(self.body.principal_rotation(q));
+        r * Mat::from_diagonal(self.moments.recip()) * r.transpose()
+    }
     fn refresh(&mut self) {
         if self.moments != V::ZERO {
-            if let Some(plane) = self.plane {
-                self.inverse = Mat::from_diagonal(plane.normal() / self.moments.x);
-                return;
-            }
-            let r = Mat::from_quat(self.body.principal_rotation(self.q));
-            self.inverse = r * Mat::from_diagonal(self.moments.recip()) * r.transpose();
+            self.inverse = self.inv_inertia_for(self.q);
+        }
+    }
+    fn to_solver_body(&self, global: usize) -> SolverBody {
+        SolverBody {
+            v: self.v,
+            w: self.w,
+            dp: V::ZERO,
+            p0: self.p,
+            q: self.q,
+            q0: self.q,
+            mass_inv: self.mass_inv,
+            inv_inertia: self.inverse,
+            com: vec(self.body.center_of_mass),
+            plane: self.plane,
+            up: self.up,
+            global: global as u32,
+            dynamic: self.dynamic(),
+            sleeping: self.sleeping,
+            woken: false,
+        }
+    }
+    /// Clone a sleeping dynamic body as a read-only immovable obstacle for an
+    /// active island solving a gently-moving neighbor against it.
+    fn to_immovable_solver_body(&self, global: usize) -> SolverBody {
+        SolverBody {
+            v: V::ZERO,
+            w: V::ZERO,
+            dp: V::ZERO,
+            p0: self.p,
+            q: self.q,
+            q0: self.q,
+            mass_inv: 0.0,
+            inv_inertia: Mat::ZERO,
+            com: vec(self.body.center_of_mass),
+            plane: self.plane,
+            up: self.up,
+            global: global as u32,
+            dynamic: false,
+            sleeping: true,
+            woken: false,
         }
     }
     fn origin(&self) -> V {
@@ -150,10 +217,27 @@ impl<'a> Rigid<'a> {
             q: self.q,
         }
     }
+    fn collider_at(&self, sb: &SolverBody) -> Collider<'_> {
+        Collider {
+            shape: &self.body.shape,
+            tree: self.body.tree(),
+            hull: self.body.hull(),
+            p: sb.origin(),
+            q: sb.q,
+        }
+    }
     fn motion(&self, dt: f64) -> Motion<'_> {
         Motion {
             collider: self.collider(),
             travel: self.v * dt,
+            spin: self.w * dt,
+            center: vec(self.body.center_of_mass),
+        }
+    }
+    fn motion_with_accel(&self, accel: V, dt: f64) -> Motion<'_> {
+        Motion {
+            collider: self.collider(),
+            travel: self.v * dt + accel * (0.5 * dt * dt),
             spin: self.w * dt,
             center: vec(self.body.center_of_mass),
         }
@@ -184,25 +268,15 @@ impl<'a> Rigid<'a> {
         false
     }
     fn mark_support(&mut self, index: usize, y: f64) {
+        if y > 0.05 {
+            self.supported_up = true;
+        }
         if y >= 0.55 && self.support.is_none_or(|(_, old)| y > old) {
             self.support = Some((index, y));
         }
     }
     fn check(&self) -> Result<()> {
-        if !self.p.is_finite()
-            || !self.q.is_finite()
-            || !self.v.is_finite()
-            || !self.w.is_finite()
-            || self.origin().abs().max_element() > f64::from(MAX_POSITION)
-            || self.v.abs().max_element() > f64::from(MAX_SPEED) + 1e-6
-            || self.w.abs().max_element() > f64::from(MAX_SPIN) + 1e-6
-        {
-            return Err(format!(
-                "Physics state outside position or speed bounds for {}",
-                self.id
-            ));
-        }
-        Ok(())
+        check_state(self.id, self.origin(), self.q, self.v, self.w)
     }
     fn kick(&mut self, gravity: V, terrain: &Terrain, water: f64, dt: f64) -> Result<()> {
         let floats = self.body.buoyancy > 0.;
@@ -248,12 +322,57 @@ impl<'a> Rigid<'a> {
         let acceleration =
             local_gravity * f64::from(self.body.gravity_scale) + self.force * self.mass_inv;
         v_rel = (v_rel + acceleration * dt) / (1. + dt * f64::from(self.body.linear_damping));
-        w_rel =
-            (w_rel + (self.inverse * self.torque) * dt) / (1. + dt * f64::from(self.body.angular_damping));
+        w_rel = (w_rel + (self.inverse * self.torque) * dt)
+            / (1. + dt * f64::from(self.body.angular_damping));
         self.v = v_f + v_rel;
         self.w = frame_w + w_rel;
         self.up = (frame_q * V::Y).normalize();
         self.check()
+    }
+    fn kick_solver_body(
+        &self,
+        sb: &mut SolverBody,
+        gravity: V,
+        terrain: &Terrain,
+        water: f64,
+        frame: Option<(V, Q, V, V)>,
+        dt: f64,
+    ) -> Result<()> {
+        if !self.enabled || !sb.dynamic || (sb.sleeping && !sb.woken) {
+            return Ok(());
+        }
+        if let Some((frame_p, frame_q, frame_v, frame_w)) = frame {
+            #[cfg(fault = "frame_skip_local_gravity")]
+            let local_gravity = gravity;
+            #[cfg(not(fault = "frame_skip_local_gravity"))]
+            let local_gravity = frame_q * gravity;
+            let p_cur = sb.com_pos();
+            let v_f = frame_v + frame_w.cross(p_cur - frame_p);
+            let mut v_rel = sb.v - v_f;
+            let mut w_rel = sb.w - frame_w;
+            let acceleration =
+                local_gravity * f64::from(self.body.gravity_scale) + self.force * sb.mass_inv;
+            v_rel = (v_rel + acceleration * dt) / (1. + dt * f64::from(self.body.linear_damping));
+            w_rel = (w_rel + (sb.inv_inertia * self.torque) * dt)
+                / (1. + dt * f64::from(self.body.angular_damping));
+            sb.v = v_f + v_rel;
+            sb.w = frame_w + w_rel;
+            sb.up = (frame_q * V::Y).normalize();
+        } else {
+            let fraction = if self.body.buoyancy > 0. {
+                surface::immersion(self.collider_at(sb), terrain, water)
+            } else {
+                0.
+            };
+            let lift = fraction * f64::from(self.body.buoyancy);
+            let acceleration = gravity * f64::from(self.body.gravity_scale) * (1. - lift)
+                + self.force * sb.mass_inv;
+            sb.v = (sb.v + acceleration * dt)
+                / (1. + dt * (f64::from(self.body.linear_damping) + fraction * 2.5));
+            sb.w = (sb.w + (sb.inv_inertia * self.torque) * dt)
+                / (1. + dt * (f64::from(self.body.angular_damping) + fraction * 1.5));
+        }
+        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
     }
     fn drift(&mut self, dt: f64) -> Result<()> {
         if !self.enabled || self.sleeping || self.body.kind == BodyKind::Static {
@@ -266,29 +385,106 @@ impl<'a> Rigid<'a> {
         }
         self.check()
     }
-    fn correct(&mut self) -> Result<()> {
-        if self.linear_bias != V::ZERO || self.angular_bias != V::ZERO {
-            self.p += self.linear_bias;
-            if self.angular_bias != V::ZERO {
-                self.q = (Q::from_scaled_axis(self.angular_bias.clamp_length_max(0.3)) * self.q)
-                    .normalize();
-                self.refresh();
-            }
-            self.linear_bias = V::ZERO;
-            self.angular_bias = V::ZERO;
-            self.wake();
+    fn drift_in_frame(
+        &mut self,
+        (p0, q0, v0, w0): (V, Q, V, V),
+        (p1, q1, v1, w1): (V, Q, V, V),
+        dt: f64,
+    ) -> Result<()> {
+        if !self.enabled || !self.dynamic() {
+            return Ok(());
         }
+        let dq = (q1 * q0.conjugate()).normalize();
+        self.up = (q1 * V::Y).normalize();
+        if self.sleeping {
+            self.p = p1 + dq * (self.p - p0);
+            self.q = (dq * self.q).normalize();
+            self.v = v1 + w1.cross(self.p - p1);
+            self.w = w1;
+            self.refresh();
+            return self.check();
+        }
+        let p_loc = q0.conjugate() * (self.p - p0);
+        let q_loc = (q0.conjugate() * self.q).normalize();
+        let v_f0 = v0 + w0.cross(self.p - p0);
+        let v_loc = q0.conjugate() * (self.v - v_f0);
+        let w_loc = q0.conjugate() * (self.w - w0);
+        let p_loc_next = p_loc + v_loc * dt;
+        let (q_loc_next, w_loc_next) = if w_loc != V::ZERO {
+            self.body.drift_rotation(q_loc, w_loc, self.moments, dt)
+        } else {
+            (q_loc, V::ZERO)
+        };
+        self.p = p1 + q1 * p_loc_next;
+        self.q = (q1 * q_loc_next).normalize();
+        self.refresh();
+        self.v = v1 + w1.cross(self.p - p1) + q1 * v_loc;
+        self.w = w1 + q1 * w_loc_next;
         self.check()
+    }
+    fn drift_solver_body(
+        &self,
+        sb: &mut SolverBody,
+        frame: Option<((V, Q, V, V), (V, Q, V, V))>,
+        dt: f64,
+    ) -> Result<()> {
+        if !self.enabled || !sb.dynamic {
+            return Ok(());
+        }
+        if let Some(((p0, q0, v0, w0), (p1, q1, v1, w1))) = frame {
+            let dq = (q1 * q0.conjugate()).normalize();
+            sb.up = (q1 * V::Y).normalize();
+            let p_cur = sb.com_pos();
+            if sb.sleeping && !sb.woken {
+                let p_new = p1 + dq * (p_cur - p0);
+                sb.dp = p_new - sb.p0;
+                sb.q = (dq * sb.q).normalize();
+                sb.v = v1 + w1.cross(p_new - p1);
+                sb.w = w1;
+                sb.inv_inertia = self.inv_inertia_for(sb.q);
+                return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+            }
+            let p_loc = q0.conjugate() * (p_cur - p0);
+            let q_loc = (q0.conjugate() * sb.q).normalize();
+            let v_f0 = v0 + w0.cross(p_cur - p0);
+            let v_loc = q0.conjugate() * (sb.v - v_f0);
+            let w_loc = q0.conjugate() * (sb.w - w0);
+            let p_loc_next = p_loc + v_loc * dt;
+            let (q_loc_next, w_loc_next) = if w_loc != V::ZERO {
+                self.body.drift_rotation(q_loc, w_loc, self.moments, dt)
+            } else {
+                (q_loc, V::ZERO)
+            };
+            let p_new = p1 + q1 * p_loc_next;
+            sb.dp = p_new - sb.p0;
+            sb.q = (q1 * q_loc_next).normalize();
+            sb.inv_inertia = self.inv_inertia_for(sb.q);
+            sb.v = v1 + w1.cross(p_new - p1) + q1 * v_loc;
+            sb.w = w1 + q1 * w_loc_next;
+            return check_state(self.id, sb.origin(), sb.q, sb.v, sb.w);
+        }
+        if sb.sleeping && !sb.woken {
+            return Ok(());
+        }
+        sb.dp += sb.v * dt;
+        if sb.w != V::ZERO {
+            (sb.q, sb.w) = self.body.drift_rotation(sb.q, sb.w, self.moments, dt);
+            sb.inv_inertia = self.inv_inertia_for(sb.q);
+        }
+        check_state(self.id, sb.origin(), sb.q, sb.v, sb.w)
     }
     /// The farthest a point of the collider lies from the body origin.
     fn reach(&self) -> f64 {
         match self.body.shape {
             Shape::Sphere { radius } => f64::from(radius),
-            Shape::Capsule { half_height, radius } => f64::from(half_height + radius),
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => f64::from(half_height + radius),
             _ => self.collider().angular_radius(),
         }
     }
-    fn quiet_ticks(&self, bodies: &[Self], gravity: V, held: bool, jointed: bool) -> u16 {
+    fn quiet_ticks(&self, bodies: &[Self], gravity: V, held: bool) -> u16 {
         let under_gravity = gravity != V::ZERO && self.body.gravity_scale != 0.;
         let (v_check, w_check) = if let Some(fi) = self.frame {
             let f = &bodies[fi];
@@ -296,17 +492,16 @@ impl<'a> Rigid<'a> {
         } else {
             (self.v, self.w)
         };
-        // A light limb at rest between loaded joints keeps a residual spin
-        // that moves its surface by micrometres. Judge a jointed body by how
-        // fast its farthest point travels, as its linear motion is judged.
+        // Judge small bodies and jointed limbs by surface rim speed as well as
+        // raw angular rate, matching the linear sleep speed threshold (0.025 m/s).
         let spin = w_check.length_squared();
-        let turning = spin < 0.0016 || (jointed && spin * self.reach().powi(2) < 0.000625);
+        let turning = spin < 0.0016 || spin * self.reach().powi(2) < 0.000625;
         let low_motion = v_check.length_squared() < 0.000625 && turning;
         if self.enabled
             && self.body.can_sleep
             && self.dynamic()
             && low_motion
-            && (!under_gravity || self.support.is_some() || held)
+            && (!under_gravity || self.support.is_some() || self.supported_up || held)
             && self.force == V::ZERO
             && self.torque == V::ZERO
         {
@@ -380,6 +575,55 @@ impl<'a> Rigid<'a> {
     }
 }
 
+/// Precomputed substep poses `(p, q, v, w)` of kinematic/static reference frames
+/// across `0..=substeps` so parallel island workers can read frame poses lock-free.
+struct FrameTraj {
+    stride: usize,
+    slot: Vec<u32>,
+    states: Vec<(V, Q, V, V)>,
+}
+
+impl FrameTraj {
+    fn build(bodies: &[Rigid], substeps: usize, h: f64) -> Self {
+        let stride = substeps + 1;
+        let mut slot = vec![u32::MAX; bodies.len()];
+        let mut states = Vec::new();
+        for r in bodies {
+            let Some(fi) = r.frame else { continue };
+            if slot[fi] != u32::MAX {
+                continue;
+            }
+            slot[fi] = (states.len() / stride) as u32;
+            let f = &bodies[fi];
+            let mut p = f.p;
+            let mut q = f.q;
+            let v = f.v;
+            let w = f.w;
+            states.push((p, q, v, w));
+            for _ in 0..substeps {
+                if f.enabled && f.body.kind != BodyKind::Static && !f.sleeping {
+                    p += v * h;
+                    if w != V::ZERO {
+                        q = (Q::from_scaled_axis(w * h) * q).normalize();
+                    }
+                }
+                states.push((p, q, v, w));
+            }
+        }
+        Self {
+            stride,
+            slot,
+            states,
+        }
+    }
+
+    #[inline]
+    fn at(&self, frame_idx: usize, substep: usize) -> (V, Q, V, V) {
+        let base = (self.slot[frame_idx] as usize) * self.stride;
+        self.states[base + substep]
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Observation {
     contact: Contact,
@@ -415,7 +659,17 @@ impl Observations {
     fn record(&mut self, pair: Pair, contact: Contact, sensor: bool) -> Result<()> {
         match self.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
             Ok(k) => self.0[k].1.deepen(contact),
-            Err(k) => self.0.insert(k, (pair, Observation { contact, sensor, impulse: 0. })),
+            Err(k) => self.0.insert(
+                k,
+                (
+                    pair,
+                    Observation {
+                        contact,
+                        sensor,
+                        impulse: 0.,
+                    },
+                ),
+            ),
         }
         self.check()
     }
@@ -424,12 +678,6 @@ impl Observations {
             return Err(format!("Exceeded {MAX_CONTACTS} contact pairs in a tick"));
         }
         Ok(())
-    }
-    /// Move a cursor to `pair` or, if it is not recorded, to the next one.
-    fn advance(&self, cursor: &mut usize, pair: Pair) {
-        while self.0.get(*cursor).is_some_and(|(known, _)| *known < pair) {
-            *cursor += 1;
-        }
     }
     fn finite(&self, bodies: &[Rigid]) -> Result<()> {
         for &((i, j), obs) in &self.0 {
@@ -446,7 +694,12 @@ impl Observations {
     }
     /// The events of the tick, sorted by the two IDs like the previous ones.
     /// Pairs that stay in contact keep the strings they have.
-    fn events(&self, bodies: &[Rigid], previous: Vec<ContactEvent>, mut notes: Option<&mut Notes>) -> Vec<ContactEvent> {
+    fn events(
+        &self,
+        bodies: &[Rigid],
+        previous: Vec<ContactEvent>,
+        mut notes: Option<&mut Notes>,
+    ) -> Vec<ContactEvent> {
         // Bodies are sorted by ID except for the ground, which is the last.
         let end = bodies.len() - 1;
         let ground = 2 * bodies[..end].partition_point(|r| r.id < GROUND_ID);
@@ -464,16 +717,24 @@ impl Observations {
             if !same {
                 (notes.changed[i], notes.changed[j]) = (true, true);
             }
-            let owner = [i, j].into_iter().find(|&k| k != end && bodies[k].body.kind != BodyKind::Static);
+            let owner = [i, j]
+                .into_iter()
+                .find(|&k| k != end && bodies[k].body.kind != BodyKind::Static);
             notes.lost |= owner.is_none();
             notes.owners.push(owner.unwrap_or(end) as u32);
         };
         let ended = |old: ContactEvent, notes: &mut Option<&mut Notes>| {
             if let Some(notes) = notes {
-                let find = |id: &str| bodies[..end].binary_search_by(|r| r.id.cmp(id)).unwrap_or(end);
+                let find =
+                    |id: &str| bodies[..end].binary_search_by(|r| r.id.cmp(id)).unwrap_or(end);
                 own(notes, [find(&old.a), find(&old.b)], false);
             }
-            ContactEvent { phase: ContactPhase::End, impulse: 0., penetration: 0., ..old }
+            ContactEvent {
+                phase: ContactPhase::End,
+                impulse: 0.,
+                penetration: 0.,
+                ..old
+            }
         };
         let mut previous =
             previous.into_iter().filter(|e| e.phase != ContactPhase::End).peekable();
@@ -510,20 +771,70 @@ impl Observations {
     }
 }
 
+struct ManifoldNotes {
+    owners: Vec<u32>,
+    same: bool,
+    lost: bool,
+}
+
+/// Compare previous and next canonical-sorted warm-start manifolds for resting
+/// group verification and incremental ownership updates.
+fn diff_manifolds(
+    bodies: &[Rigid],
+    previous: &[CachedManifold],
+    next: &[CachedManifold],
+    mut changed: Option<&mut [bool]>,
+) -> ManifoldNotes {
+    let end = bodies.len() - 1;
+    let find = |id: &str| bodies[..end].binary_search_by(|r| r.id.cmp(id)).unwrap_or(end);
+    let mut notes = ManifoldNotes {
+        owners: Vec::with_capacity(next.len()),
+        same: true,
+        lost: false,
+    };
+    let mut prev = previous.iter().peekable();
+    for m in next {
+        let key = m.key();
+        while let Some(old) = prev.next_if(|o| o.key() < key) {
+            notes.same = false;
+            if let Some(ch) = &mut changed {
+                let (i, j) = (find(&old.a), find(&old.b));
+                (ch[i], ch[j]) = (true, true);
+            }
+        }
+        let (i, j) = (find(&m.a), find(&m.b));
+        let old = prev.next_if(|o| o.key() == key);
+        notes.same &= old.is_some();
+        let stays = old.is_some_and(|o| o.stays(m));
+        if !stays
+            && let Some(ch) = &mut changed
+        {
+            (ch[i], ch[j]) = (true, true);
+        }
+        let owner = [i, j]
+            .into_iter()
+            .find(|&k| k != end && bodies[k].body.kind != BodyKind::Static);
+        notes.lost |= owner.is_none();
+        notes.owners.push(owner.unwrap_or(end) as u32);
+    }
+    for old in prev {
+        notes.same = false;
+        if let Some(ch) = &mut changed {
+            let (i, j) = (find(&old.a), find(&old.b));
+            (ch[i], ch[j]) = (true, true);
+        }
+    }
+    notes
+}
+
 struct Link<'a> {
     pair: Pair,
     joint: &'a Joint,
 }
 
-/// Joint scratch for one tick. Motor budgets restart every substep. The
-/// world linear and angular impulse of each joint carries from solve to
-/// solve and is published with the tick.
+/// Per-tick joint warm-start impulses and reusable constraint scratch.
 struct Memory {
-    motors: Vec<f64>,
     impulses: Vec<[V; 2]>,
-    /// The previous solve's contact patches in pair order. A pair whose two
-    /// poses are bit for bit unchanged has the same patch, so a sleeping
-    /// stack is examined once a tick, not once a solve.
     patches: Vec<Witnessed>,
     scratch: constraints::Scratch,
 }
@@ -531,7 +842,10 @@ struct Memory {
 /// Use the memory of a list again for bodies with another lifetime.
 fn recycle<'b>(mut bodies: Vec<Rigid>) -> Vec<Rigid<'b>> {
     bodies.clear();
-    bodies.into_iter().map(|_| unreachable!("the list is empty")).collect()
+    bodies
+        .into_iter()
+        .map(|_| unreachable!("the list is empty"))
+        .collect()
 }
 
 /// What a thread keeps from tick to tick, so a tick need not ask the system
@@ -553,7 +867,7 @@ struct Kept {
 /// different size that take turns on a thread never wait that long.
 const SLACK_TICKS: u32 = 2 * crate::HZ;
 /// Buffers for this many bodies and pairs are too small to give back.
-const SLACK_LEAST: usize = if cfg!(debug_assertions) { 64 } else { 1024 };
+const SLACK_LEAST: usize = if cfg!(any(debug_assertions, test)) { 64 } else { 1024 };
 
 impl Kept {
     /// Give the buffers back when many ticks in a row needed less than a
@@ -608,6 +922,7 @@ const BODIES_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 64 } else {
 /// A pair involving a box, hull, mesh or compound costs about this many
 /// pairs of spheres and capsules.
 const POLYHEDRAL: usize = 16;
+
 #[cfg(test)]
 thread_local! {
     /// Contact passes this thread split between workers, so a test can show
@@ -629,8 +944,11 @@ pub fn set_threads(count: usize) {
 }
 
 /// Run `f` on every body. Returns the error of the lowest index.
-fn each<'a>(bodies: &mut [Rigid<'a>], f: impl Fn(usize, &mut Rigid<'a>) -> Result<()> + Sync) -> Result<()> {
-    let failed = std::sync::Mutex::new(None::<(usize, String)>);
+fn each<'a>(
+    bodies: &mut [Rigid<'a>],
+    f: impl Fn(usize, &mut Rigid<'a>) -> Result<()> + Sync,
+) -> Result<()> {
+    let failed = Mutex::new(None::<(usize, String)>);
     crate::parallel::par_for_each_mut_chunks(bodies, BODIES_PARALLEL_THRESHOLD, 128, |start, chunk| {
         for (k, r) in (start..).zip(chunk) {
             if let Err(e) = f(k, r) {
@@ -656,54 +974,52 @@ fn pose_bits(r: &Rigid) -> [u64; 7] {
     [p[0], p[1], p[2], q[0], q[1], q[2], q[3]].map(f64::to_bits)
 }
 
-use super::broad::{self, Interval};
-
-/// Pairs that may touch during one tick. They are found once with padded
-/// bounds and hold while every body stays inside its own padding.
-#[derive(Default)]
-struct Near {
-    valid: bool,
-    /// The exact bounds of this solve and the padded ones, by body index.
-    bounds: Vec<Bounds>,
-    padded: Vec<Bounds>,
-    /// Pairs of bodies in order, without the ground.
-    pairs: Vec<Pair>,
-    /// Bodies whose bounds reach the ground, in order.
-    ground: Vec<usize>,
+#[derive(Clone, Copy)]
+enum BroadMode {
+    /// Current-pose AABB grown by `pad`.
+    Static(f64),
+    /// Swept tick AABB (velocity + acceleration estimate) grown by `pad` for all mobile pairs.
+    TickSwept(f64),
+    /// Swept CCD AABB over `dt`, restricting to pairs with at least one `ccd: true` body.
+    Ccd(f64),
 }
 
 struct Scene<'a> {
     fixed: Vec<Interval>,
     mobile: Vec<usize>,
+    broad: Option<Mutex<&'a mut BroadPhaseCache>>,
     terrain: &'a Terrain,
     config: &'a PhysicsConfig,
     links: Vec<Link<'a>>,
-    /// Bodies with at least one joint, by index.
-    jointed: Vec<bool>,
     /// Sorted pairs whose joint turns their contacts off.
     excluded: Vec<Pair>,
-    dt: f64,
-    /// Pairs in contact last tick, their normal and expected impulse.
-    warm: Vec<(Pair, V, f64)>,
+    tick_dt: f64,
+    h: f64,
+    bias_iters: usize,
+    gravity: V,
+    water_y: f64,
     /// Which bodies are left out, if any.
     part: Option<&'a Groups>,
     /// Those of them that a body of this tick reached, by their place in the
     /// world. The tick has to start over with them.
-    reached: std::sync::Mutex<Vec<u32>>,
+    reached: Mutex<Vec<u32>>,
 }
 
 impl<'a> Scene<'a> {
-    fn new<'e>(
+    #[allow(clippy::too_many_arguments)]
+    fn new(
         config: &'a PhysicsConfig,
         terrain: &'a Terrain,
         bodies: &[Rigid],
-        previous: impl Iterator<Item = &'e ContactEvent>,
+        broad: Option<&'a mut BroadPhaseCache>,
         joints: impl Iterator<Item = &'a Joint>,
         part: Option<&'a Groups>,
+        gravity: V,
+        water_y: f64,
     ) -> Result<Self> {
         let mut links = vec![];
         let mut excluded = vec![];
-        // Contacts and joints mostly name bodies close to the last one found.
+        // Joints mostly name bodies close to the last one found.
         // Search from there in growing steps before the plain search.
         let near = |from: usize, id: &str| {
             let above = |k: usize| bodies.get(k).is_none_or(|r| r.id > id);
@@ -724,7 +1040,6 @@ impl<'a> Scene<'a> {
                 .map(|k| low.min(high) + k)
                 .map_err(|_| format!("Missing physics body {id}"))
         };
-        let mut jointed = vec![false; bodies.len()];
         let mut last = 0;
         for joint in joints {
             let i = near(last, &joint.a)?;
@@ -734,61 +1049,49 @@ impl<'a> Scene<'a> {
                 excluded.push((pair.0.min(pair.1), pair.0.max(pair.1)));
             }
             links.push(Link { pair, joint });
-            jointed[pair.0] = true;
-            jointed[pair.1] = true;
         }
         excluded.sort_unstable();
-        let mut warm = vec![];
-        let mut from = 0;
-        for e in previous {
-            if e.phase != ContactPhase::Stay || e.sensor || e.impulse <= 0. {
-                continue;
-            }
-            let i = near(from, &e.a)?;
-            from = i;
-            let j = if e.b == GROUND_ID {
-                bodies.len()
-            } else {
-                near(i, &e.b)?
-            };
-            // Estimate one half-kick's support load using only already
-            // serialized contacts. Large impact impulses are excluded below.
-            let impulse = f64::from(e.impulse) * 0.9 / (2. * f64::from(config.substeps));
-            warm.push(((i, j), vec(e.normal), impulse));
-        }
-        warm.sort_unstable_by_key(|(pair, ..)| *pair);
-        // Static geometry cannot move between substeps. Bound it once for
-        // the entire tick, even with many impact barriers.
         let mut fixed = vec![];
         let mut mobile = vec![];
+        let need_fixed = part.is_some();
         for (i, r) in bodies.iter().enumerate() {
             if !r.enabled {
                 continue;
             }
             if r.body.kind == BodyKind::Static {
-                fixed.push((i, r.collider().bounds_in(config.plane).grow(MARGIN)));
+                if need_fixed {
+                    fixed.push((i, r.collider().bounds_in(config.plane).grow(MARGIN)));
+                }
             } else {
                 mobile.push(i);
             }
         }
+        let tick_dt = 1. / f64::from(crate::HZ);
+        let substeps = usize::from(config.substeps);
+        let bias_iters = usize::from(config.iterations).div_ceil(substeps).max(1);
         Ok(Self {
             fixed,
             mobile,
-            warm,
+            broad: broad.map(Mutex::new),
             terrain,
             config,
             links,
-            jointed,
             excluded,
-            dt: 1. / f64::from(crate::HZ) / f64::from(config.substeps),
+            tick_dt,
+            h: tick_dt / substeps as f64,
+            bias_iters,
+            gravity,
+            water_y,
             part,
-            reached: Default::default(),
+            reached: Mutex::default(),
         })
     }
     /// Fail when bodies of this tick reach some that were left out. `farther`
     /// is how much later static ones may be reached.
     fn alone(&self, bounds: impl Iterator<Item = (Bounds, f64)>) -> Result<()> {
-        let Some(part) = self.part else { return Ok(()) };
+        let Some(part) = self.part else {
+            return Ok(());
+        };
         let mut reached = vec![];
         bounds.for_each(|(b, farther)| part.reach(b, farther, &mut reached));
         if reached.is_empty() {
@@ -800,6 +1103,62 @@ impl<'a> Scene<'a> {
     /// Pairs of the bodies left out, which count toward the limit too.
     fn idle_pairs(&self) -> usize {
         self.part.map_or(0, |p| p.idle_pairs)
+    }
+    /// Whether the filters of two bodies allow contact.
+    fn allowed(&self, bodies: &[Rigid], pair: Pair) -> bool {
+        let (a, b) = (bodies[pair.0].body, bodies[pair.1].body);
+        a.layer & b.mask != 0
+            && b.layer & a.mask != 0
+            && (a.group == 0 || a.group != b.group)
+            && self.excluded.binary_search(&pair).is_err()
+    }
+    /// Populate static AABB intervals only when `ccd::travel_islands` needs
+    /// direct static obstacle scans during per-island bullet TOI.
+    fn populate_fixed(&mut self, bodies: &[Rigid]) {
+        if !self.fixed.is_empty() {
+            return;
+        }
+        let end = bodies.len() - 1;
+        for (i, r) in bodies[..end].iter().enumerate() {
+            if r.enabled && r.body.kind == BodyKind::Static {
+                self.fixed
+                    .push((i, r.collider().bounds_in(self.config.plane).grow(MARGIN)));
+            }
+        }
+    }
+    fn sync_static_locked(&self, cache: &mut BroadPhaseCache, bodies: &[Rigid]) {
+        cache.sync_static_versioned(1, || {
+            let end = bodies.len() - 1;
+            let mut items = Vec::new();
+            for (i, r) in bodies[..end].iter().enumerate() {
+                if r.enabled && r.body.kind == BodyKind::Static {
+                    items.push((i, r.collider().bounds_in(self.config.plane).grow(MARGIN)));
+                }
+            }
+            items
+        });
+    }
+    #[inline]
+    fn mobile_bounds(&self, bodies: &[Rigid], i: usize, mode: BroadMode) -> (Bounds, V) {
+        let r = &bodies[i];
+        match mode {
+            BroadMode::Static(pad) => {
+                (r.collider().bounds_in(self.config.plane).grow(pad), V::ZERO)
+            }
+            BroadMode::TickSwept(pad) => {
+                let accel = self.estimated_accel(bodies, r);
+                let b = r
+                    .motion_with_accel(accel, self.tick_dt)
+                    .bounds_in(self.config.plane)
+                    .grow(pad);
+                let disp = r.v * self.tick_dt + accel * (0.5 * self.tick_dt * self.tick_dt);
+                (b, disp)
+            }
+            BroadMode::Ccd(dt) => (
+                r.motion(dt).bounds_in(self.config.plane).grow(MARGIN),
+                r.v * dt,
+            ),
+        }
     }
     /// A body hanging from joints is held up when its jointed group contains
     /// a supported body or an immovable one. Only then may it sleep without
@@ -824,7 +1183,11 @@ impl<'a> Scene<'a> {
             parent[a.max(b)] = r;
             anchored[r] = anchored[a] || anchored[b];
         }
-        Some((0..bodies.len()).map(|i| anchored[root(&mut parent, i)]).collect())
+        Some(
+            (0..bodies.len())
+                .map(|i| anchored[root(&mut parent, i)])
+                .collect(),
+        )
     }
     fn ground(&self, r: &Rigid) -> bool {
         self.config.plane.is_none()
@@ -834,150 +1197,167 @@ impl<'a> Scene<'a> {
             && self.terrain.form != crate::Landform::Void
             && self.config.terrain_layer & r.body.mask != 0
     }
-    /// Whether the filters of two bodies allow contact.
-    fn allowed(&self, bodies: &[Rigid], pair: Pair) -> bool {
-        let (a, b) = (bodies[pair.0].body, bodies[pair.1].body);
-        a.layer & b.mask != 0
-            && b.layer & a.mask != 0
-            && (a.group == 0 || a.group != b.group)
-            && self.excluded.binary_search(&pair).is_err()
-    }
-    /// Pairs whose bounds intersect at the current poses and whose filters
-    /// allow contact, in the stable-ID order in which constraints are always
-    /// emitted. The ground comes last among the partners of a body.
-    fn touching(&self, bodies: &[Rigid], near: &mut Near, out: &mut Vec<Pair>) -> Result<()> {
-        out.clear();
-        let end = bodies.len() - 1;
-        let empty = Bounds { min: V::ZERO, max: V::ZERO };
-        if !near.valid {
-            near.bounds.clear();
-            near.bounds.resize(end, empty);
-            near.padded.clear();
-            near.padded.resize(end, empty);
-            for &(i, b) in &self.fixed {
-                near.bounds[i] = b;
-            }
+    fn estimated_accel(&self, bodies: &[Rigid], r: &Rigid) -> V {
+        if !r.dynamic() || r.sleeping {
+            return V::ZERO;
         }
-        let left = std::sync::atomic::AtomicBool::new(!near.valid);
-        let slots = crate::parallel::SyncMutPtr::new(&mut near.bounds);
-        crate::parallel::par_ranges(self.mobile.len(), BODIES_PARALLEL_THRESHOLD, 128, |range| {
-            for &i in &self.mobile[range] {
-                let b = bodies[i].collider().bounds_in(self.config.plane).grow(MARGIN);
-                if !near.padded[i].contains(b) {
-                    left.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                // SAFETY: Every moving body is listed once.
-                unsafe { *slots.add(i) = b };
-            }
-        });
-        if left.into_inner() {
-            near.valid = self.search(bodies, near)?;
-        }
-        let flat = surface::plane(self.terrain);
-        near.ground.clear();
-        near.ground.extend(self.mobile.iter().copied().filter(|&i| {
-            self.ground(&bodies[i])
-                && (!flat || near.bounds[i].min.y <= f64::from(self.terrain.elevation))
-        }));
-        let mut ground = near.ground.iter().copied().peekable();
-        let mut paired = false;
-        for &(i, j) in &near.pairs {
-            if !near.bounds[i].intersects(near.bounds[j]) {
-                continue;
-            }
-            while let Some(k) = ground.next_if(|&k| k < i) {
-                out.push((k, end));
-            }
-            out.push((i, j));
-            paired = true;
-        }
-        let count = out.len().saturating_add(ground.len()).saturating_add(self.idle_pairs());
-        if (paired || self.part.is_some()) && count > MAX_CANDIDATES {
-            return Err("Physics broad-phase pair budget exceeded".into());
-        }
-        out.extend(ground.map(|k| (k, end)));
-        Ok(())
-    }
-    /// List the pairs whose padded bounds intersect. Returns false when they
-    /// were too many and the list holds for the current poses only.
-    fn search(&self, bodies: &[Rigid], near: &mut Near) -> Result<bool> {
-        let tick = 1. / f64::from(crate::HZ);
-        let mut intervals = Vec::with_capacity(self.mobile.len());
-        let pad = |i: usize| {
-            let (r, b) = (&bodies[i], near.bounds[i]);
-            // Enough for a free tick and small pushes. A body that leaves its
-            // padding costs another search, not a contact.
-            let size = (b.max - b.min).max_element();
-            let pad = 0.01 + (r.v.length() + r.w.length() * size) * tick;
-            pad.min(0.5 * size + 0.01)
+        let g = if let Some(fi) = r.frame {
+            bodies[fi].q * self.gravity
+        } else {
+            self.gravity
         };
-        for &i in &self.mobile {
-            near.padded[i] = near.bounds[i].grow(pad(i));
-            intervals.push((i, near.padded[i]));
-        }
-        // Bring static bodies in some ticks early, so few ticks start over.
-        self.alone(intervals.iter().map(|&(i, b)| (b, 8. * pad(i))))?;
-        let Near { bounds, pairs, .. } = near;
-        for (padded, most) in [(true, MAX_CANDIDATES.saturating_mul(2)), (false, MAX_CANDIDATES)] {
-            pairs.clear();
-            if !padded {
-                intervals.iter_mut().for_each(|(i, b)| *b = bounds[*i]);
-            }
-            let allow = |i, j| Some((usize::min(i, j), usize::max(i, j))).filter(|&p| self.allowed(bodies, p));
-            let fits = broad::collect(&intervals, &self.fixed, pairs, most, allow);
-            if fits || !padded {
-                pairs.sort_unstable();
-                return if fits { Ok(padded) } else { Err("Physics broad-phase pair budget exceeded".into()) };
-            }
-        }
-        unreachable!("the exact search returns")
+        g * f64::from(r.body.gravity_scale) + r.force * r.mass_inv
     }
-    /// Pairs whose bounds meet during a drift, where one of them asks for
-    /// swept tests, in stable-ID order.
-    fn swept(&self, bodies: &[Rigid], dt: f64, near: &Near) -> Result<Vec<Pair>> {
+    /// Pairs whose bounds intersect and whose filters allow contact, emitted in
+    /// canonical sorted `(lo, hi)` order. Full ticks use the derived two-tree
+    /// Dynamic BVH; partial ticks sweep the active subset and check `alone`.
+    fn candidates(&self, bodies: &[Rigid], mode: BroadMode) -> Result<Vec<Pair>> {
+        if self.mobile.is_empty() {
+            return Ok(Vec::new());
+        }
         let end = bodies.len() - 1;
-        let mut intervals = Vec::with_capacity(self.mobile.len());
-        let mut pairs = vec![];
         let flat = surface::plane(self.terrain);
+        let elev = f64::from(self.terrain.elevation);
+        let ccd_only = matches!(mode, BroadMode::Ccd(_));
+
+        if let Some(broad_lock) = &self.broad {
+            let mut cache = broad_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.sync_static_locked(&mut cache, bodies);
+
+            let target_spec = match mode {
+                BroadMode::TickSwept(pad) => Some(pad.to_bits()),
+                BroadMode::Static(_) | BroadMode::Ccd(_) => None,
+            };
+            let mode_matches = target_spec.is_some()
+                && cache.tick_swept_spec() == target_spec
+                && !cache.mobile_tree().is_empty();
+
+            let compute_item = |i: usize| -> (usize, Bounds, V, bool) {
+                let r = &bodies[i];
+                let (b, disp) = self.mobile_bounds(bodies, i, mode);
+                let awake_or_moved = match mode {
+                    BroadMode::TickSwept(_) => {
+                        !mode_matches
+                            || !r.sleeping
+                            || r.v != V::ZERO
+                            || r.w != V::ZERO
+                            || r.frame.is_some()
+                    }
+                    BroadMode::Static(_) | BroadMode::Ccd(_) => true,
+                };
+                (i, b, disp, awake_or_moved)
+            };
+
+            let mobile_items: Vec<(usize, Bounds, V, bool)> =
+                if self.mobile.len() >= 512 && threads() > 1 {
+                    crate::parallel::par_map_chunks(&self.mobile, 512, 64, |_, chunk| {
+                        chunk.iter().map(|&i| compute_item(i)).collect()
+                    })
+                } else {
+                    self.mobile.iter().map(|&i| compute_item(i)).collect()
+                };
+
+            let _ = cache.sync_mobile(&mobile_items);
+            cache.set_tick_swept_spec(target_spec);
+
+            let any_static_ccd = ccd_only
+                && bodies[..end]
+                    .iter()
+                    .any(|r| r.enabled && r.body.kind == BodyKind::Static && r.body.ccd);
+            let mut pairs = Vec::new();
+            let mut active_query = Vec::with_capacity(mobile_items.len());
+            for &(i, b, _, _) in &mobile_items {
+                let r = &bodies[i];
+                if ccd_only && !r.body.ccd && !any_static_ccd {
+                    continue;
+                }
+                if (!ccd_only || r.body.ccd)
+                    && self.ground(r)
+                    && (!flat || b.min.y <= elev + MARGIN)
+                {
+                    pairs.push((i, end));
+                }
+                active_query.push((i, b));
+            }
+
+            cache.collect_sorted_pairs(
+                &active_query,
+                |lo, hi| {
+                    if ccd_only && !bodies[lo].body.ccd && !bodies[hi].body.ccd {
+                        return false;
+                    }
+                    self.allowed(bodies, (lo, hi))
+                },
+                MAX_CANDIDATES,
+                &mut pairs,
+            )?;
+            return Ok(pairs);
+        }
+
+        // Partial tick (`self.part.is_some()`): sweep active mobile bodies
+        // against active statics and check `alone` against left-out groups.
+        let mut intervals: Vec<Interval> = Vec::with_capacity(self.mobile.len());
+        let mut pairs = Vec::new();
         for &i in &self.mobile {
             let r = &bodies[i];
-            let b = r.motion(dt).bounds_in(self.config.plane).grow(MARGIN);
-            if self.ground(r)
-                && r.body.ccd
-                && (!flat || b.min.y <= f64::from(self.terrain.elevation))
+            let (b, _) = self.mobile_bounds(bodies, i, mode);
+            if (!ccd_only || r.body.ccd)
+                && self.ground(r)
+                && (!flat || b.min.y <= elev + MARGIN)
             {
                 pairs.push((i, end));
             }
             intervals.push((i, b));
         }
-        if intervals.is_empty() {
-            return Ok(pairs);
+        if ccd_only {
+            self.alone(intervals.iter().map(|&(_, b)| (b, 0.0)))?;
+        } else {
+            let tick = self.tick_dt;
+            self.alone(intervals.iter().map(|&(i, b)| {
+                let r = &bodies[i];
+                let size = (b.max - b.min).max_element();
+                let pad = (0.01 + (r.v.length() + r.w.length() * size) * tick)
+                    .min(0.5 * size + 0.01);
+                (b, 8. * pad)
+            }))?;
         }
-        self.alone(intervals.iter().filter(|(i, b)| !near.padded[*i].contains(*b)).map(|(_, b)| (*b, 0.)))?;
-        broad::overlaps(&intervals, &self.fixed, |(i, _), (j, _)| {
+        let budget = MAX_CANDIDATES.saturating_sub(self.idle_pairs());
+        let allow = |i: usize, j: usize| {
             let pair = (i.min(j), i.max(j));
-            if (!bodies[i].body.ccd && !bodies[j].body.ccd) || !self.allowed(bodies, pair) {
-                return Ok(());
+            if ccd_only && !bodies[pair.0].body.ccd && !bodies[pair.1].body.ccd {
+                return None;
             }
-            pairs.push(pair);
-            if pairs.len().saturating_add(self.idle_pairs()) > MAX_CANDIDATES {
-                return Err("Physics broad-phase pair budget exceeded".into());
-            }
-            Ok(())
-        })?;
+            self.allowed(bodies, pair).then_some(pair)
+        };
+        if !broad::collect(&intervals, &self.fixed, &mut pairs, budget, allow) {
+            return Err("Physics broad-phase pair budget exceeded".into());
+        }
         pairs.sort_unstable();
         Ok(pairs)
     }
-    /// Fill in the patches listed in `fresh`. Each is a pure function of
-    /// its two poses, so the split between threads cannot show in the result.
-    fn examine(&self, bodies: &[Rigid], patches: &mut [Witnessed], fresh: &[usize]) {
+    fn examine_with(
+        &self,
+        bodies: &[Rigid],
+        patches: &mut [Witnessed],
+        fresh: &[usize],
+        eval: impl Fn(Pair) -> Patch + Sync,
+    ) {
         // The load decides only how the work is split, never what it yields.
-        let round = |k: usize| matches!(bodies[k].body.shape, Shape::Sphere { .. } | Shape::Capsule { .. });
+        let round = |k: usize| {
+            matches!(
+                bodies[k].body.shape,
+                Shape::Sphere { .. } | Shape::Capsule { .. }
+            )
+        };
         let load = fresh
             .iter()
             .map(|&k| {
                 let (i, j) = patches[k].pair;
-                if round(i) && (j == bodies.len() - 1 || round(j)) { 1 } else { POLYHEDRAL }
+                if round(i) && (j == bodies.len() - 1 || round(j)) {
+                    1
+                } else {
+                    POLYHEDRAL
+                }
             })
             .sum::<usize>();
         let workers = threads().min(load / WORKER_LOAD);
@@ -991,7 +1371,7 @@ impl<'a> Scene<'a> {
                     for &k in &fresh[range] {
                         // SAFETY: Every index is listed once and in bounds.
                         let w = unsafe { &mut *slots.add(k) };
-                        w.patch = self.patch(bodies, w.pair);
+                        w.patch = eval(w.pair);
                     }
                 });
             });
@@ -999,16 +1379,99 @@ impl<'a> Scene<'a> {
         }
         let _ = workers;
         for &k in fresh {
-            patches[k].patch = self.patch(bodies, patches[k].pair);
+            patches[k].patch = eval(patches[k].pair);
         }
     }
-    fn patch(&self, bodies: &[Rigid], (i, j): Pair) -> Patch {
+    /// Parallel narrow phase for the fast once-per-tick Soft Step path.
+    fn examine_tick(&self, bodies: &[Rigid], patches: &mut [Witnessed], fresh: &[usize]) {
+        self.examine_with(bodies, patches, fresh, |pair| self.patch_tick(bodies, pair));
+    }
+    /// Parallel narrow phase with uniform `margin` for the per-substep path.
+    /// Sensors always use `MARGIN`; when `ccd_exact` is true, pairs involving
+    /// any `ccd: true` body also use `MARGIN` so bullet TOI is never damped
+    /// prematurely by speculative contacts while unrelated non-CCD pairs keep
+    /// full speculative margins.
+    fn examine_at(
+        &self,
+        bodies: &[Rigid],
+        patches: &mut [Witnessed],
+        fresh: &[usize],
+        margin: f64,
+        ccd_exact: bool,
+    ) {
+        self.examine_with(bodies, patches, fresh, |pair| {
+            let (i, j) = pair;
+            let m = if bodies[i].body.sensor
+                || bodies[j].body.sensor
+                || (ccd_exact && (bodies[i].body.ccd || bodies[j].body.ccd))
+            {
+                MARGIN
+            } else {
+                margin
+            };
+            self.patch_at(bodies, pair, m)
+        });
+    }
+    fn patch_at(&self, bodies: &[Rigid], (i, j): Pair, margin: f64) -> Patch {
         let a = bodies[i].collider();
         if j == bodies.len() - 1 {
-            surface::contacts(a, self.terrain, MARGIN)
+            surface::contacts(a, self.terrain, margin)
         } else {
-            geometry::contacts_in(a, bodies[j].collider(), MARGIN, self.config.plane)
+            geometry::contacts_in(a, bodies[j].collider(), margin, self.config.plane)
         }
+    }
+    /// Narrow phase for one candidate pair in the once-per-tick path.
+    ///
+    /// Sensors use exact `MARGIN`. Solid pairs query `speculative_distance`
+    /// first (so resting/sliding manifolds never let distant speculative
+    /// triangles evict real corners) and only extend up to `0.25 m` when empty
+    /// and the pair is closing faster than `speculative_distance` over the tick.
+    fn patch_tick(&self, bodies: &[Rigid], pair @ (i, j): Pair) -> Patch {
+        let (a, b) = (&bodies[i], &bodies[j]);
+        if a.body.sensor || b.body.sensor {
+            return self.patch_at(bodies, pair, MARGIN);
+        }
+        let spec_cfg = f64::from(self.config.speculative_distance);
+        let spec = if spec_cfg > 0.0 {
+            spec_cfg.max(MARGIN)
+        } else {
+            MARGIN
+        };
+        let patch = self.patch_at(bodies, pair, spec);
+        if !patch.contacts().is_empty() || spec_cfg <= 0.0 || self.config.plane.is_some() {
+            return patch;
+        }
+        // Only extend speculative margin for shapes whose narrow-phase distance
+        // tolerance stays exact at larger margins (avoiding curved-shape cap inflation).
+        let exact_margin = |body: &Body| {
+            matches!(
+                body.shape,
+                Shape::Sphere { .. }
+                    | Shape::Capsule { .. }
+                    | Shape::Box { .. }
+                    | Shape::Convex { .. }
+                    | Shape::Mesh { .. }
+            )
+        };
+        let is_terrain = j == bodies.len() - 1;
+        if !(is_terrain || (exact_margin(a.body) && exact_margin(b.body))) {
+            return patch;
+        }
+        let va = a.v + self.estimated_accel(bodies, a) * self.tick_dt;
+        let vb = b.v + self.estimated_accel(bodies, b) * self.tick_dt;
+        let dv = (va - vb).length().max((a.v - b.v).length());
+        let spin = a.w.length() * a.reach()
+            + if is_terrain {
+                0.0
+            } else {
+                b.w.length() * b.reach()
+            };
+        let close = (dv + spin) * self.tick_dt;
+        if close <= spec {
+            return patch;
+        }
+        let ext = (spec + close).min(MAX_EXTENDED_SPECULATIVE);
+        self.patch_at(bodies, pair, ext)
     }
     fn cast(&self, bodies: &[Rigid], (i, j): Pair, dt: f64) -> Option<Cast> {
         let a = bodies[i].motion(dt);
@@ -1020,152 +1483,75 @@ impl<'a> Scene<'a> {
             })
         }
     }
-
-    /// The earliest solid impact partitions the time interval. Sensor hits
-    /// beyond it are discarded and recomputed after the response, so a wall
-    /// cannot trigger a sensor behind it merely by intercepting a fast body.
-    fn travel(
-        &self,
-        bodies: &mut [Rigid],
-        seen: &mut Observations,
-        memory: &mut Memory,
-    ) -> Result<()> {
-        let ccd = bodies.iter().any(|r| r.enabled && r.body.ccd) || self.part.is_some_and(Groups::ccd);
-        let mut left = self.dt;
-        for impact in 0..=MAX_IMPACTS {
-            let mut fraction = 1.;
-            if ccd && impact < MAX_IMPACTS {
-                let mut touches = vec![];
-                let candidates = self.swept(bodies, left, memory.scratch.near())?;
-                let eval_cast = |pair @ (i, j): Pair| -> Option<(Pair, Cast, bool, bool)> {
-                    let a = &bodies[i];
-                    let b = &bodies[j];
-                    if a.v == b.v && a.w == V::ZERO && b.w == V::ZERO {
-                        return None;
-                    }
-                    let hit = self.cast(bodies, pair, left)?;
-                    if hit.fraction <= 1e-10 {
-                        return None;
-                    }
-                    let sensor = a.body.sensor || b.body.sensor;
-                    let passthrough = sensor || (!a.dynamic() && !b.dynamic());
-                    Some((pair, hit, sensor, passthrough))
-                };
-                if candidates.len() >= CCD_PARALLEL_THRESHOLD && threads() > 1 {
-                    let hits = crate::parallel::par_map_indexed(
-                        &candidates,
-                        CCD_PARALLEL_THRESHOLD,
-                        |_, &pair| eval_cast(pair),
-                    );
-                    for (pair, hit, sensor, passthrough) in hits.into_iter().flatten() {
-                        if passthrough {
-                            touches.push((pair, hit, sensor));
-                        } else if hit.fraction < fraction {
-                            fraction = hit.fraction;
-                        }
-                    }
-                } else {
-                    for pair in candidates {
-                        if let Some((pair, hit, sensor, passthrough)) = eval_cast(pair) {
-                            if passthrough {
-                                touches.push((pair, hit, sensor));
-                            } else if hit.fraction < fraction {
-                                fraction = hit.fraction;
-                            }
-                        }
-                    }
-                }
-                for (pair, hit, sensor) in touches {
-                    if hit.fraction <= fraction + 1e-10 {
-                        seen.record(pair, hit.contact, sensor)?;
-                    }
-                }
+    fn drift_all(&self, bodies: &mut [Rigid], step_dt: f64) -> Result<()> {
+        let any_frame = bodies.iter().any(|r| r.frame.is_some());
+        if !any_frame {
+            return each(bodies, |_, r| r.drift(step_dt));
+        }
+        let before: Vec<(V, Q, V, V)> = bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
+        for r in bodies.iter_mut() {
+            if r.frame.is_none() || !r.dynamic() {
+                r.drift(step_dt)?;
             }
-            let step_dt = left * fraction;
-            let any_frame = bodies.iter().any(|r| r.frame.is_some());
-            if !any_frame {
-                each(bodies, |_, r| r.drift(step_dt))?;
-            } else {
-                let before: Vec<(V, Q, V, V)> =
-                    bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
-                for r in bodies.iter_mut() {
-                    if r.frame.is_none() || !r.dynamic() {
-                        r.drift(step_dt)?;
-                    }
-                }
-                let after: Vec<(V, Q, V, V)> =
-                    bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
-                for r in bodies.iter_mut() {
-                    let Some(fi) = r.frame else { continue };
-                    if !r.enabled || !r.dynamic() {
-                        continue;
-                    }
-                    let (p0, q0, v0, w0) = before[fi];
-                    let (p1, q1, v1, w1) = after[fi];
-                    let dq = (q1 * q0.conjugate()).normalize();
-                    r.up = (q1 * V::Y).normalize();
-                    if r.sleeping {
-                        r.p = p1 + dq * (r.p - p0);
-                        r.q = (dq * r.q).normalize();
-                        r.refresh();
-                        r.check()?;
-                        continue;
-                    }
-                    let p_loc = q0.conjugate() * (r.p - p0);
-                    let q_loc = (q0.conjugate() * r.q).normalize();
-                    let v_f0 = v0 + w0.cross(r.p - p0);
-                    let v_loc = q0.conjugate() * (r.v - v_f0);
-                    let w_loc = q0.conjugate() * (r.w - w0);
-                    let p_loc_next = p_loc + v_loc * step_dt;
-                    let (q_loc_next, w_loc_next) = if w_loc != V::ZERO {
-                        r.body.drift_rotation(q_loc, w_loc, r.moments, step_dt)
-                    } else {
-                        (q_loc, V::ZERO)
-                    };
-                    r.p = p1 + q1 * p_loc_next;
-                    r.q = (q1 * q_loc_next).normalize();
-                    r.refresh();
-                    r.v = v1 + w1.cross(r.p - p1) + q1 * v_loc;
-                    r.w = w1 + q1 * w_loc_next;
-                    r.check()?;
-                }
+        }
+        let after: Vec<(V, Q, V, V)> = bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect();
+        for r in bodies.iter_mut() {
+            let Some(fi) = r.frame else { continue };
+            if !r.enabled || !r.dynamic() {
+                continue;
             }
-            if fraction >= 1. {
-                return Ok(());
-            }
-            left *= 1. - fraction;
-            constraints::solve(self, bodies, seen, memory, false)?;
-            if left < 1e-12 {
-                return Ok(());
-            }
+            r.drift_in_frame(before[fi], after[fi], step_dt)?;
         }
         Ok(())
     }
 }
 
-/// Drift bodies in small steps and compare the padded pair list, kept as
-/// within a tick, with a search of all pairs.
+/// Drift bodies in small steps and compare the derived dynamic-BVH broadphase
+/// (with fat AABBs and displacement prediction) against an exhaustive O(N²) scan.
 #[cfg(test)]
-pub(super) fn check_pairs(config: &PhysicsConfig, terrain: &Terrain, mut bodies: Vec<Rigid>) {
-    let scene = Scene::new(config, terrain, &bodies, [].iter(), [].iter(), None).unwrap();
+pub(super) fn check_pairs(config: &PhysicsConfig, _terrain: &Terrain, mut bodies: Vec<Rigid>) {
+    let mut cache = BroadPhaseCache::new();
+    let count = bodies.len();
     let ground = bodies[0].clone();
     bodies.push(ground);
-    let (mut near, mut found) = (Near::default(), vec![]);
-    let mut kept = 0;
+    let dt = 1. / f64::from(crate::HZ) / f64::from(config.substeps);
+    let mut reused_proxies = 0usize;
+    let mut moved_proxies = 0usize;
     for step in 0..12 {
-        let valid = near.valid;
-        let padded = near.padded.clone();
-        scene.touching(&bodies, &mut near, &mut found).unwrap();
-        kept += usize::from(valid && padded.iter().zip(&near.padded).all(|(a, b)| a.min == b.min && a.max == b.max));
+        let mobile_items: Vec<(usize, Bounds, V, bool)> = (0..count)
+            .map(|i| {
+                let r = &bodies[i];
+                let b = r.collider().bounds().grow(MARGIN);
+                (i, b, r.v * dt, true)
+            })
+            .collect();
+        cache.sync_mobile(&mobile_items);
+        if step > 0 {
+            moved_proxies += cache.last_mobile_moves();
+            reused_proxies += count - cache.last_mobile_moves();
+        }
+        let query_items: Vec<(usize, Bounds)> =
+            mobile_items.iter().map(|&(i, b, _, _)| (i, b)).collect();
+        let mut found = Vec::new();
+        cache
+            .collect_sorted_pairs(&query_items, |_, _| true, MAX_CANDIDATES, &mut found)
+            .unwrap();
         let bounds = |i: usize| bodies[i].collider().bounds().grow(MARGIN);
         let mut expected = vec![];
-        for i in 0..bodies.len() - 1 {
-            expected.extend((i + 1..bodies.len() - 1).filter(|&j| bounds(i).intersects(bounds(j))).map(|j| (i, j)));
+        for i in 0..count {
+            expected.extend(
+                (i + 1..count)
+                    .filter(|&j| bounds(i).intersects(bounds(j)))
+                    .map(|j| (i, j)),
+            );
         }
         assert_eq!(found, expected, "step {step}");
-        bodies.iter_mut().for_each(|r| r.drift(scene.dt).unwrap());
+        bodies.iter_mut().for_each(|r| r.drift(dt).unwrap());
     }
-    assert!((1..11).contains(&kept), "the list was kept {kept} times of 11");
+    assert!(
+        reused_proxies > 0 && moved_proxies > 0,
+        "fat-AABB broadphase reused={reused_proxies}, moved={moved_proxies}"
+    );
 }
 
 /// Let contacting dynamic bodies become dormant as one connected island.
@@ -1182,44 +1568,72 @@ fn quiet_islands(
     bodies: &[Rigid],
     links: &[Link],
     held: Option<&[bool]>,
-    jointed: &[bool],
     seen: &Observations,
     gravity: V,
 ) -> Vec<u16> {
-    let mut parent = (0..bodies.len()).collect::<Vec<_>>();
     let mut quiet = bodies
         .iter()
         .enumerate()
-        .map(|(i, r)| {
-            r.quiet_ticks(
-                bodies,
-                gravity,
-                held.is_some_and(|h| h[i]),
-                jointed.get(i) == Some(&true),
-            )
-        })
+        .map(|(i, r)| r.quiet_ticks(bodies, gravity, held.is_some_and(|h| h[i])))
         .collect::<Vec<_>>();
-    let mut join = |(i, j): Pair| {
-        if !bodies[i].dynamic() || !bodies[j].dynamic() || !bodies[i].enabled || !bodies[j].enabled
-        {
-            return;
+    // Propagate quiet-tick upper bounds deterministically:
+    // - Jointed pairs ALWAYS share `min(quiet)` bidirectionally so linkages and
+    //   ragdolls sleep together as one mechanism.
+    // - Contacting dynamic pairs propagate quiet bounds upward from supporting
+    //   bodies to supported bodies, from heavier bodies (`> 2x` mass) to lighter
+    //   bodies, and bidirectionally within moving `Body.frame` stacks, while
+    //   allowing settled lower layers of large granular piles to sleep even if a
+    //   single top-layer body is still gently rolling.
+    loop {
+        let mut changed = false;
+        for link in links {
+            let (i, j) = link.pair;
+            if !bodies[i].dynamic()
+                || !bodies[j].dynamic()
+                || !bodies[i].enabled
+                || !bodies[j].enabled
+            {
+                continue;
+            }
+            let m = quiet[i].min(quiet[j]);
+            if quiet[i] != m {
+                quiet[i] = m;
+                changed = true;
+            }
+            if quiet[j] != m {
+                quiet[j] = m;
+                changed = true;
+            }
         }
-        let a = root(&mut parent, i);
-        let b = root(&mut parent, j);
-        let r = a.min(b);
-        parent[a.max(b)] = r;
-        quiet[r] = quiet[a].min(quiet[b]);
-    };
-    for &(pair, obs) in &seen.0 {
-        if !obs.sensor {
-            join(pair);
+        for &((i, j), obs) in &seen.0 {
+            if obs.sensor
+                || !bodies[i].dynamic()
+                || !bodies[j].dynamic()
+                || !bodies[i].enabled
+                || !bodies[j].enabled
+            {
+                continue;
+            }
+            let framed = bodies[i].frame.is_some() || bodies[j].frame.is_some();
+            // `obs.contact.n` points from `j` toward `i`.
+            let j_holds_i = framed
+                || obs.contact.n.dot(bodies[i].up) > 0.05
+                || bodies[j].mass_inv < 0.5 * bodies[i].mass_inv;
+            let i_holds_j = framed
+                || (-obs.contact.n).dot(bodies[j].up) > 0.05
+                || bodies[i].mass_inv < 0.5 * bodies[j].mass_inv;
+            if j_holds_i && quiet[i] > quiet[j] {
+                quiet[i] = quiet[j];
+                changed = true;
+            }
+            if i_holds_j && quiet[j] > quiet[i] {
+                quiet[j] = quiet[i];
+                changed = true;
+            }
         }
-    }
-    for link in links {
-        join(link.pair);
-    }
-    for i in 0..bodies.len() {
-        quiet[i] = quiet[root(&mut parent, i)];
+        if !changed {
+            break;
+        }
     }
     quiet
 }
@@ -1235,6 +1649,7 @@ pub(super) enum Done {
 
 /// Advance one tick. It visits only the bodies in `part`, if there is one.
 /// `watch` decides whether to look for groups that later ticks may leave out.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn step(
     world: &mut Snapshot,
     part: Option<&mut Groups>,
@@ -1252,10 +1667,17 @@ pub(super) fn step(
     }
     let gravity = vec(config.effective_gravity());
     let shared = part.as_deref();
-    let entries = shared.map_or_else(|| world.bodies.iter().collect::<Vec<_>>(), |p| p.entries(&world.bodies));
+    let entries = shared.map_or_else(
+        || world.bodies.iter().collect::<Vec<_>>(),
+        |p| p.entries(&world.bodies),
+    );
     // The place of every body and joint of this tick in the world.
-    let list = shared.map_or_else(|| (0..entries.len() as u32).collect(), |p| p.bodies.clone());
-    let joints = shared.map_or_else(|| (0..config.joints.len() as u32).collect(), |p| p.joints.clone());
+    let list: Vec<u32> =
+        shared.map_or_else(|| (0..entries.len() as u32).collect(), |p| p.bodies.clone());
+    let joints: Vec<u32> = shared.map_or_else(
+        || (0..config.joints.len() as u32).collect(),
+        |p| p.joints.clone(),
+    );
     let mut kept = KEPT.take();
     let mut bodies = recycle(std::mem::take(&mut kept.bodies));
     bodies.reserve(entries.len() + 1);
@@ -1277,13 +1699,12 @@ pub(super) fn step(
             })
         })
         .collect();
-    let frame_starts: Vec<(V, Q, V, V)> =
-        bodies.iter().filter(|_| framed).map(|r| (r.p, r.q, r.v, r.w)).collect();
-    for ((r, (_, e)), fi) in bodies
-        .iter_mut()
-        .zip(&entries)
-        .zip(frame_indices)
-    {
+    let frame_starts: Vec<(V, Q, V, V)> = bodies
+        .iter()
+        .filter(|_| framed)
+        .map(|r| (r.p, r.q, r.v, r.w))
+        .collect();
+    for ((r, (_, e)), fi) in bodies.iter_mut().zip(&entries).zip(frame_indices) {
         if let Some(fi) = fi {
             r.frame = Some(fi);
             let (fp, fq, fv, fw) = frame_starts[fi];
@@ -1310,9 +1731,37 @@ pub(super) fn step(
             body.wake();
         }
     }
-    let events = (0..shared.map_or(world.events.len(), |p| p.events.len()))
-        .map(|k| &world.events[shared.map_or(k, |p| p.events[k] as usize)]);
-    let scene = Scene::new(config, terrain, &bodies, events, joints.iter().map(|&j| &config.joints[j as usize]), shared)?;
+
+    // On full ticks, remember which mobile bodies started active so resting
+    // proxies can be synchronized cleanly after publish.
+    let was_active: Vec<bool> = if shared.is_none() {
+        bodies
+            .iter()
+            .map(|r| {
+                r.enabled
+                    && r.body.kind != BodyKind::Static
+                    && (!r.sleeping
+                        || r.v != V::ZERO
+                        || r.w != V::ZERO
+                        || r.frame.is_some()
+                        || moves.contains_key(r.id))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let broad_cache = shared.is_none().then(|| world.broad.get_or_init());
+    let mut scene = Scene::new(
+        config,
+        terrain,
+        &bodies,
+        broad_cache,
+        joints.iter().map(|&j| &config.joints[j as usize]),
+        shared,
+        gravity,
+        f64::from(water_y),
+    )?;
     let ground = Entry {
         body: SharedBody::new(Body {
             kind: BodyKind::Static,
@@ -1346,8 +1795,8 @@ pub(super) fn step(
     let mut seen = Observations::default();
     let stored = &world.joint_impulses;
     let mut scratch = std::mem::take(&mut kept.scratch);
+    let patches = scratch.take_patches();
     let mut memory = Memory {
-        motors: vec![0.; scene.links.len()],
         impulses: joints
             .iter()
             .map(|&j| {
@@ -1355,100 +1804,163 @@ pub(super) fn step(
                 [vec([x, y, z]), vec([u, v, w])]
             })
             .collect(),
-        patches: scratch.recall(&scene, &bodies, &list),
+        patches,
         scratch,
     };
+
     let water = if config.plane.is_none() { water } else { None };
-    let kick = |bodies: &mut [Rigid], index: u8| -> Result<()> {
-        let dt = 0.5 * scene.dt;
-        let frame_kin: Option<Vec<(V, Q, V, V)>> = bodies
+    let any_ccd = bodies.iter().any(|r| r.enabled && r.body.ccd);
+    let any_water_field = water.is_some()
+        && bodies
             .iter()
-            .any(|r| r.frame.is_some())
-            .then(|| bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect());
-        if let Some(field) = water {
-            let poses: Vec<(&str, glam::Vec3, glam::Quat)> = bodies[..entries.len()]
+            .any(|r| r.enabled && r.dynamic() && r.body.buoyancy > 0.);
+    let has_dynamic_frame = bodies
+        .iter()
+        .any(|r| r.frame.is_some_and(|fi| bodies[fi].dynamic()));
+    let needs_ccd_toi = (any_ccd
+        && (config.plane.is_some()
+            || any_water_field
+            || has_dynamic_frame
+            || ccd::needs_bullet_toi(&scene, &bodies)))
+        || (scene.part.is_some_and(Groups::ccd)
+            && (config.plane.is_some() || any_water_field || has_dynamic_frame));
+    let fast_once_per_tick =
+        !needs_ccd_toi && !any_water_field && config.plane.is_none() && !has_dynamic_frame;
+    if needs_ccd_toi {
+        scene.populate_fixed(&bodies);
+    }
+
+    let entry_count = entries.len();
+    let ran: Result<Vec<CachedManifold>> = if fast_once_per_tick {
+        let frame_traj = FrameTraj::build(&bodies, usize::from(config.substeps), scene.h);
+        constraints::step_tick(
+            &scene,
+            &mut bodies,
+            &mut seen,
+            &mut memory,
+            &world.contact_impulses,
+            &frame_traj,
+        )
+    } else {
+        let kick = |bodies: &mut [Rigid], substep: u8| -> Result<()> {
+            let dt = scene.h;
+            let frame_kin: Option<Vec<(V, Q, V, V)>> = bodies
                 .iter()
-                .filter(|r| r.enabled)
-                .map(|r| {
-                    (
-                        r.id,
-                        glam::Vec3::from_array(arr(r.origin())),
-                        glam::Quat::from_array(r.q.to_array().map(|x| x as f32)),
-                    )
-                })
-                .collect();
-            let deck_pose = |id: &str| -> Option<(glam::Vec3, glam::Quat)> {
-                let place = |r: &Rigid| {
-                    let rot = glam::Quat::from_array(r.q.to_array().map(|x| x as f32));
-                    (glam::Vec3::from_array(arr(r.origin())), rot)
+                .any(|r| r.frame.is_some())
+                .then(|| bodies.iter().map(|r| (r.p, r.q, r.v, r.w)).collect());
+            if let Some(field) = water {
+                let poses: Vec<(&str, glam::Vec3, glam::Quat)> = bodies[..entry_count]
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .map(|r| {
+                        (
+                            r.id,
+                            glam::Vec3::from_array(arr(r.origin())),
+                            glam::Quat::from_array(r.q.to_array().map(|x| x as f32)),
+                        )
+                    })
+                    .collect();
+                let deck_pose = |id: &str| -> Option<(glam::Vec3, glam::Quat)> {
+                    let place = |r: &Rigid| {
+                        let rot = glam::Quat::from_array(r.q.to_array().map(|x| x as f32));
+                        (glam::Vec3::from_array(arr(r.origin())), rot)
+                    };
+                    match poses.binary_search_by_key(&id, |&(bid, _, _)| bid) {
+                        Ok(idx) => Some((poses[idx].1, poses[idx].2)),
+                        // The deck may be a body that this tick left out.
+                        Err(_) => {
+                            let (id, e) = world
+                                .bodies
+                                .get_key_value(id)
+                                .filter(|(_, e)| shared.is_some() && e.pose.enabled)?;
+                            Some(place(&Rigid::new(id, e, None, config.plane)))
+                        }
+                    }
                 };
-                match poses.binary_search_by_key(&id, |&(bid, _, _)| bid) {
-                    Ok(idx) => Some((poses[idx].1, poses[idx].2)),
-                    // The deck may be a body that this tick left out.
-                    Err(_) => {
-                        let (id, e) = world.bodies.get_key_value(id).filter(|(_, e)| shared.is_some() && e.pose.enabled)?;
-                        Some(place(&Rigid::new(id, e, None, config.plane)))
+                let seconds = ((f64::from(end_tick - 1)
+                    + (f64::from(substep) + 0.5) / f64::from(config.substeps))
+                    / f64::from(crate::HZ)) as f32;
+                for r in bodies {
+                    if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
+                        let (fp, fq, fv, fw) = kin[fi];
+                        r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
+                    } else if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
+                        r.water_kick(gravity, terrain, field, &deck_pose, seconds, dt)?;
+                    } else {
+                        r.kick(gravity, terrain, f64::from(water_y), dt)?;
                     }
                 }
-            };
-            let seconds = ((f64::from(end_tick - 1)
-                + f64::from(index) / f64::from(config.substeps))
-                / f64::from(crate::HZ)) as f32;
-            for r in bodies {
-                if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
-                    let (fp, fq, fv, fw) = kin[fi];
-                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)?;
-                } else if r.enabled && r.dynamic() && r.body.buoyancy > 0. {
-                    r.water_kick(gravity, terrain, field, &deck_pose, seconds, dt)?;
-                } else {
-                    r.kick(gravity, terrain, f64::from(water_y), dt)?;
-                }
+            } else {
+                each(bodies, |_, r| {
+                    if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
+                        let (fp, fq, fv, fw) = kin[fi];
+                        r.kick_in_frame(gravity, fp, fq, fv, fw, dt)
+                    } else {
+                        r.kick(gravity, terrain, f64::from(water_y), dt)
+                    }
+                })?;
             }
-        } else {
-            each(bodies, |_, r| {
-                if let (Some(fi), Some(kin)) = (r.frame, frame_kin.as_ref()) {
-                    let (fp, fq, fv, fw) = kin[fi];
-                    r.kick_in_frame(gravity, fp, fq, fv, fw, dt)
-                } else {
-                    r.kick(gravity, terrain, f64::from(water_y), dt)
-                }
-            })?;
-        }
-        Ok(())
-    };
-    let mut run = || {
+            Ok(())
+        };
+
+        let mut substep_cache: Vec<CachedManifold> = match shared {
+            Some(p) => p
+                .manifolds
+                .iter()
+                .map(|&k| world.contact_impulses[k as usize].clone())
+                .collect(),
+            None => world.contact_impulses.clone(),
+        };
+        let mut res = Ok(());
         for substep in 0..config.substeps {
-            memory.motors.fill(0.);
-            kick(&mut bodies, substep)?;
-            constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
-            scene.travel(&mut bodies, &mut seen, &mut memory)?;
-            kick(&mut bodies, substep + 1)?;
-            constraints::solve(&scene, &mut bodies, &mut seen, &mut memory, true)?;
+            if let Err(e) = kick(&mut bodies, substep) {
+                res = Err(e);
+                break;
+            }
+            if let Err(e) = constraints::step_substep(
+                &scene,
+                &mut bodies,
+                &mut seen,
+                &mut memory,
+                &mut substep_cache,
+                substep == 0,
+                substep + 1 == config.substeps,
+                needs_ccd_toi,
+            ) {
+                res = Err(e);
+                break;
+            }
         }
-        Ok(())
+        res.map(|()| substep_cache)
     };
-    let ran = run();
+
     let need = bodies.len() + memory.patches.len();
-    if let Err(e) = ran {
-        let reached = std::mem::take(&mut *scene.reached.lock().unwrap_or_else(|e| e.into_inner()));
-        if reached.is_empty() {
-            return Err(e);
+    let contact_impulses = match ran {
+        Ok(manifolds) => manifolds,
+        Err(e) => {
+            let reached =
+                std::mem::take(&mut *scene.reached.lock().unwrap_or_else(|e| e.into_inner()));
+            if reached.is_empty() {
+                return Err(e);
+            }
+            memory.scratch.keep(std::mem::take(&mut memory.patches));
+            kept.scratch = std::mem::take(&mut memory.scratch);
+            drop(scene);
+            kept.bodies = recycle(bodies);
+            KEPT.set(kept);
+            if let Some(part) = part {
+                reached.into_iter().for_each(|b| part.include(b));
+            }
+            return Ok(Done::Again);
         }
-        memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies, &list);
-        kept.scratch = std::mem::take(&mut memory.scratch);
-        drop(scene);
-        kept.bodies = recycle(bodies);
-        KEPT.set(kept);
-        if let Some(part) = part {
-            reached.into_iter().for_each(|b| part.include(b));
-        }
-        return Ok(Done::Again);
-    }
+    };
+
     if shared.is_some_and(|p| seen.0.len() + p.idle_events() > MAX_CONTACTS) {
-        return Err("Too many contact pairs in a tick".into());
+        return Err(format!("Exceeded {MAX_CONTACTS} contact pairs in a tick"));
     }
+
     let held = scene.held(&bodies);
-    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &scene.jointed, &seen, gravity);
+    let quiet = quiet_islands(&bodies, &scene.links, held.as_deref(), &seen, gravity);
     let mut joint_impulses = Vec::with_capacity(memory.impulses.len());
     for [push, twist] in &memory.impulses {
         let [x, y, z] = arr(*push);
@@ -1459,6 +1971,7 @@ pub(super) fn step(
         }
         joint_impulses.push(stored);
     }
+
     let outputs = crate::parallel::par_try_map_indexed(
         &entries,
         BODIES_PARALLEL_THRESHOLD,
@@ -1474,34 +1987,83 @@ pub(super) fn step(
         let v_f = f.v + f.w.cross(r.p - f.p);
         Some((vector(v_f), vector(f.w)))
     };
-    let frame_motions =
-        bodies[..entries.len()].iter().filter(|_| framed).map(frame_motion).collect::<Vec<_>>();
+    let frame_motions = bodies[..entry_count]
+        .iter()
+        .filter(|_| framed)
+        .map(frame_motion)
+        .collect::<Vec<_>>();
     seen.finite(&bodies)?;
+
     // Nothing fails from here on, so the tick may use up the old state.
     let busy = bodies.iter().zip(&outputs).filter(|(r, (pose, ..))| {
-        let moves = if r.dynamic() { !pose.sleeping } else { r.v != V::ZERO || r.w != V::ZERO };
+        let moves = if r.dynamic() {
+            !pose.sleeping
+        } else {
+            r.v != V::ZERO || r.w != V::ZERO
+        };
         r.enabled && moves && r.body.kind != BodyKind::Static
     });
     let (busy, count) = (busy.count(), world.bodies.len());
-    let idle = entries.len() - busy;
-    let watch = watch.and_then(|w| (!world.callbacks_consumed && w.due(idle, busy, count)).then_some(w));
-    let mut notes = (watch.is_some() || shared.is_some())
-        .then(|| Notes { changed: vec![false; bodies.len()], owners: Vec::with_capacity(seen.0.len()), same: true, lost: false });
+    let idle = entry_count - busy;
+    let watch =
+        watch.and_then(|w| (!world.callbacks_consumed && w.due(idle, busy, count)).then_some(w));
+    let mut notes = (watch.is_some() || shared.is_some()).then(|| Notes {
+        changed: vec![false; bodies.len()],
+        owners: Vec::with_capacity(seen.0.len()),
+        same: true,
+        lost: false,
+    });
     let previous = match shared {
         Some(part) => part.take_events(&mut world.events),
         None => std::mem::take(&mut world.events),
     };
     let events = seen.events(&bodies, previous, notes.as_mut());
+    let prev_manifolds = match shared {
+        Some(part) => part.take_manifolds(&mut world.contact_impulses),
+        None => std::mem::take(&mut world.contact_impulses),
+    };
+    let m_notes = (watch.is_some() || shared.is_some()).then(|| {
+        let changed = notes.as_mut().map(|n| n.changed.as_mut_slice());
+        diff_manifolds(&bodies, &prev_manifolds, &contact_impulses, changed)
+    });
+    if let (Some(n), Some(mn)) = (&mut notes, &m_notes) {
+        n.lost |= mn.lost;
+    }
+
     let mut found = None;
-    if let (Some(watch), Some(Notes { changed, .. })) = (watch, notes.as_mut().filter(|n| !n.lost)) {
-        for (((_, e), (pose, quiet, lift)), changed) in entries.iter().zip(&outputs).zip(&mut *changed) {
+    if let (Some(watch), Some(Notes { changed, .. })) = (watch, notes.as_mut().filter(|n| !n.lost))
+    {
+        for (((_, e), (pose, quiet, lift)), changed) in
+            entries.iter().zip(&outputs).zip(&mut *changed)
+        {
             *changed |= !e.stays(pose, *quiet, *lift);
         }
         for ((link, &joint), new) in scene.links.iter().zip(&joints).zip(&joint_impulses) {
-            if !stored.get(joint as usize).is_some_and(|old| rest::same(*old, *new)) {
+            if !stored
+                .get(joint as usize)
+                .is_some_and(|old| rest::same(*old, *new))
+            {
                 (changed[link.pair.0], changed[link.pair.1]) = (true, true);
             }
         }
+        let spec_margin = if config.plane.is_some() {
+            MARGIN
+        } else if config.speculative_distance > 0.0 {
+            f64::from(config.speculative_distance).max(MARGIN)
+        } else {
+            MARGIN
+        };
+        let bounds: Vec<Bounds> = (0..entry_count)
+            .map(|i| {
+                let r = &bodies[i];
+                let pad = if r.body.kind == BodyKind::Static {
+                    MARGIN
+                } else {
+                    spec_margin
+                };
+                r.collider().bounds_in(config.plane).grow(pad)
+            })
+            .collect();
         let view = groups::View {
             world: &world.bodies,
             list: &list,
@@ -1509,7 +2071,7 @@ pub(super) fn step(
             bodies: &bodies,
             outputs: &outputs,
             changed,
-            near: memory.scratch.near(),
+            bounds: &bounds,
             seen: &seen,
             links: &scene.links,
             patches: &memory.patches,
@@ -1519,13 +2081,16 @@ pub(super) fn step(
         };
         found = Groups::find(&view, shared, idle, watch);
     }
+
     let all = shared.map_or(need, |p| need + p.need() - list.len() - 1);
-    memory.scratch.keep(std::mem::take(&mut memory.patches), &scene, &bodies, &list);
+    memory.scratch.keep(std::mem::take(&mut memory.patches));
     kept.scratch = std::mem::take(&mut memory.scratch);
+    drop(entries);
     drop(scene);
     kept.bodies = recycle(bodies);
     kept.settle(all);
     KEPT.set(kept);
+
     let mut frame_motions = frame_motions.into_iter();
     let mut outputs = outputs.into_iter();
     let publish = |entry: &mut Entry| {
@@ -1549,16 +2114,49 @@ pub(super) fn step(
         if let Some(Notes { owners, same, .. }) = notes {
             part.put_events(&mut world.events, events, &owners, same);
         }
+        if let Some(ManifoldNotes { owners, same, .. }) = m_notes {
+            part.put_manifolds(&mut world.contact_impulses, contact_impulses, &owners, same);
+        }
         if let Some(found) = &mut found {
             found.own(part.owners());
+            found.own_manifolds(part.take_manifold_owners());
         }
+        world.broad.invalidate();
     } else {
         world.bodies.values_mut().for_each(publish);
         world.events = events;
+        world.contact_impulses = contact_impulses;
         world.joint_impulses = joint_impulses;
-        if let (Some(found), Some(notes)) = (&mut found, notes) {
-            // In a full tick the index of a body is its place.
-            found.own(notes.owners);
+        if let Some(found) = &mut found {
+            if let Some(notes) = notes {
+                found.own(notes.owners);
+            }
+            if let Some(mn) = m_notes {
+                found.own_manifolds(mn.owners);
+            }
+        }
+        // Synchronize post-publish resting AABBs for any mobile body that was active
+        // on this tick and transitioned to sleeping or stationary kinematic.
+        if fast_once_per_tick && world.broad.is_initialized() {
+            let spec = if world.config.speculative_distance > 0.0 {
+                f64::from(world.config.speculative_distance).max(MARGIN)
+            } else {
+                MARGIN
+            };
+            let cache = world.broad.get_or_init();
+            for (i, entry) in world.bodies.values().enumerate() {
+                if !was_active[i] || !entry.pose.enabled || entry.body.kind == BodyKind::Static {
+                    continue;
+                }
+                let now_still = entry.pose.sleeping
+                    || (entry.body.kind == BodyKind::Kinematic
+                        && entry.pose.velocity == [0.; 3]
+                        && entry.pose.angular_velocity == [0.; 3]);
+                if now_still {
+                    let resting = geometry::Collider::from_entry(entry).bounds().grow(spec);
+                    cache.update_mobile(i, resting, V::ZERO);
+                }
+            }
         }
     }
     world.callbacks_consumed = false;

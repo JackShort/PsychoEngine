@@ -73,7 +73,7 @@ const RULES:&[(&str,&str,&str)]=&[
  ("emitter.simulation","Check lifetime, spread, collision and presentation bounds. A floor needs downward acceleration.","component.Emitter"),
  ("terrain.surface","Import named surface tiles before setting terrain.surfaces. Cover requires an alpha atlas.","terrain.configure"),
  ("terrain.build","Preflight with terrain.plan and author Partitioned 3D Mesh Terrain chunks with terrain.build; query multi-surface heights with terrain.sample3d and clear with terrain.remove.","terrain.build"),
- ("emitter.sheet","Name an imported surface in simulation.sheet.surface. The emitters with a sheet hold at most 4096 particles in a scene, the sum of their capacity.","component.Emitter"),
+ ("emitter.sheet","Name an imported surface in simulation.sheet.surface.","component.Emitter"),
  ("emitter.bounds","Use a supported emitter kind, valid hex color, and a finite non-negative particle rate.","component.Emitter"),
  ("decal.bounds","Give each size axis 0.01–64 metres, an sRGB hex triplet, shape box or disc, and opacity, edge and roughness within 0–1.","component.Decal"),
  ("decal.capacity","Scenes may author any number of decals; the renderer culls to the nearest 256 active GPU decals per frame.","component.Decal"),

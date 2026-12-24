@@ -282,6 +282,15 @@ impl<'a> Collider<'a> {
         self.triangles_indexed(filter, |_, tri| visit(tri));
     }
     fn triangles_indexed(self, filter: Bounds, mut visit: impl FnMut(usize, Primitive)) {
+        self.visit_mesh_triangles(filter, |index, _, _, world| {
+            visit(index, Primitive::Poly(Poly::Tri(world)));
+        });
+    }
+    fn visit_mesh_triangles(
+        self,
+        filter: Bounds,
+        mut visit: impl FnMut(usize, [u16; 3], [V; 3], [V; 3]),
+    ) {
         if let Shape::Mesh {
             vertices,
             triangles,
@@ -291,9 +300,15 @@ impl<'a> Collider<'a> {
             let local = filter.transform(inv, -(inv * self.p)).grow(CAST_EPS);
             let tree = self.tree.expect("validated mesh index");
             tree.visit(local, &mut |index| {
-                let p = triangles[index].map(|i| self.p + self.q * vec(vertices[usize::from(i)]));
-                if Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
-                    visit(index, Primitive::Poly(Poly::Tri(p)));
+                let verts = triangles[index];
+                let tri_local = verts.map(|i| vec(vertices[usize::from(i)]));
+                let tri_world = tri_local.map(|v| self.p + self.q * v);
+                if Bounds::point(tri_world[0])
+                    .with(tri_world[1])
+                    .with(tri_world[2])
+                    .intersects(filter)
+                {
+                    visit(index, verts, tri_local, tri_world);
                 }
             });
         }
@@ -345,6 +360,19 @@ impl Feature {
     }
     pub fn part(self) -> Option<u32> {
         (self.part != u32::MAX).then_some(self.part)
+    }
+    /// Deterministically pack `(part, triangle, slot)` into a stable 64-bit
+    /// warm-start feature key:
+    /// - bits 40..64 (24 bits): compound part (`0` = none, `part + 1` = present)
+    /// - bits  8..40 (32 bits): mesh triangle (`0` = none, `triangle + 1` = present)
+    /// - bits  0..8  ( 8 bits): contact slot within the manifold (`0..=255`)
+    #[allow(dead_code)]
+    pub(super) fn key(self, slot: u8) -> u64 {
+        let part = self
+            .part()
+            .map_or(0u64, |p| (u64::from(p) + 1).min(0x00FF_FFFF));
+        let tri = self.triangle().map_or(0u64, |t| u64::from(t) + 1);
+        (part << 40) | (tri << 8) | u64::from(slot)
     }
 }
 
@@ -600,7 +628,7 @@ fn round_box(round: Round, obb: Obb) -> Contact {
     }
 }
 
-fn round_triangle(round: Round, tri: [V; 3]) -> Contact {
+fn round_triangle_closest(round: Round, tri: [V; 3]) -> (V, V, f64, V, f64, f64) {
     let [a, b, c] = tri;
     let plane = (b - a).cross(c - a).normalize();
     let d0 = plane.dot(round.a - a);
@@ -636,22 +664,262 @@ fn round_triangle(round: Round, tri: [V; 3]) -> Contact {
             test(p, p);
         }
     }
+    (pair.0, pair.1, d2, plane, d0, d1)
+}
+
+fn round_triangle(round: Round, tri: [V; 3]) -> Contact {
+    let (u, q, d2, plane, d0, d1) = round_triangle_closest(round, tri);
     if d2 > EPS * EPS {
         let len = d2.sqrt();
-        let n = (pair.0 - pair.1) / len;
+        let n = (u - q) / len;
         Contact {
             n,
             gap: len - round.r,
-            p: (pair.0 + pair.1 - n * round.r) * 0.5,
+            p: (u + q - n * round.r) * 0.5,
         }
     } else {
         let n = if d0 + d1 < 0. { -plane } else { plane };
-        let gap = n.dot(round.a - a).min(n.dot(round.b - a)) - round.r;
+        let gap = n.dot(round.a - tri[0]).min(n.dot(round.b - tri[0])) - round.r;
         Contact {
             n,
-            p: pair.1 + n * (gap * 0.5),
+            p: q + n * (gap * 0.5),
             gap,
         }
+    }
+}
+
+struct MeshFilter<'a> {
+    tree: &'a mesh::MeshTree,
+    p: V,
+    q: Q,
+    inv_q: Q,
+}
+
+impl<'a> MeshFilter<'a> {
+    fn new(mesh: Collider<'a>) -> Self {
+        Self {
+            tree: mesh.tree.expect("validated mesh index"),
+            p: mesh.p,
+            q: mesh.q,
+            inv_q: mesh.q.conjugate(),
+        }
+    }
+    fn filter(
+        &self,
+        tri_idx: usize,
+        tri_verts: [u16; 3],
+        tri_local: [V; 3],
+        q_world: V,
+        n_world: V,
+        ref_world: V,
+    ) -> Option<V> {
+        let q_local = self.inv_q * (q_world - self.p);
+        let n_local = self.inv_q * n_world;
+        let ref_local = self.inv_q * (ref_world - self.p);
+        self.tree
+            .filter_normal(tri_idx, tri_verts, tri_local, q_local, n_local, ref_local)
+            .map(|n| (self.q * n).normalize())
+    }
+}
+
+fn round_mesh_triangle(
+    round: Round,
+    tri_world: [V; 3],
+    tri_idx: usize,
+    tri_verts: [u16; 3],
+    tri_local: [V; 3],
+    mesh: &MeshFilter<'_>,
+) -> Contact {
+    let (u, q, d2, plane, d0, d1) = round_triangle_closest(round, tri_world);
+    if d2 > EPS * EPS {
+        let len = d2.sqrt();
+        let n_raw = (u - q) / len;
+        let gap = len - round.r;
+        if let Some(n_filt) = mesh.filter(tri_idx, tri_verts, tri_local, q, n_raw, u) {
+            // Place the filtered contact along `-n_filt` directly beneath `u` so
+            // `r_a = p - u` stays parallel to `n_filt` (zero spurious rolling torque).
+            Contact {
+                n: n_filt,
+                gap,
+                p: u - n_filt * (round.r + 0.5 * gap),
+            }
+        } else {
+            Contact {
+                n: n_raw,
+                gap,
+                p: (u + q - n_raw * round.r) * 0.5,
+            }
+        }
+    } else {
+        let n_raw = if d0 + d1 < 0. { -plane } else { plane };
+        let ref_pt = (round.a + round.b) * 0.5;
+        let n = mesh
+            .filter(tri_idx, tri_verts, tri_local, q, n_raw, ref_pt)
+            .unwrap_or(n_raw);
+        let gap = n.dot(round.a - q).min(n.dot(round.b - q)) - round.r;
+        Contact {
+            n,
+            p: q + n * (gap * 0.5),
+            gap,
+        }
+    }
+}
+
+fn primitive_min_projection(other: Primitive<'_>, dir: V) -> f64 {
+    match other {
+        Primitive::Round(r) => r.a.dot(dir).min(r.b.dot(dir)) - r.r,
+        Primitive::Poly(Poly::Box(b)) => b.support(-dir).dot(dir),
+        Primitive::Hull(c) => {
+            let hull = c.hull.expect("validated convex");
+            let local = c.q.conjugate() * dir;
+            let min_local = hull
+                .points
+                .iter()
+                .map(|p| p.dot(local))
+                .fold(f64::INFINITY, f64::min);
+            c.p.dot(dir) + min_local
+        }
+        Primitive::Curved(f) => f.support(-dir).dot(dir),
+        Primitive::Poly(Poly::Tri(t)) => t[0].dot(dir).min(t[1].dot(dir)).min(t[2].dot(dir)),
+    }
+}
+
+fn primitive_center(other: Primitive<'_>, collider: Collider<'_>) -> V {
+    match other {
+        Primitive::Hull(c) => c.p + c.q * c.hull.expect("validated convex").centroid(),
+        Primitive::Curved(f) => f.c,
+        _ => collider.p,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gather_mesh_pair(
+    other_collider: Collider<'_>,
+    other: Primitive<'_>,
+    tri_world: [V; 3],
+    tri_idx: usize,
+    tri_verts: [u16; 3],
+    tri_local: [V; 3],
+    mesh: &MeshFilter<'_>,
+    margin: f64,
+    out: &mut Patch,
+    flip: bool,
+    feature: Feature,
+) {
+    let mut emit = |c: Contact| {
+        out.add_feature(if flip { c.flipped() } else { c }, feature);
+    };
+    match other {
+        Primitive::Round(r) => {
+            let c = round_mesh_triangle(r, tri_world, tri_idx, tri_verts, tri_local, mesh);
+            if c.gap > margin {
+                return;
+            }
+            let mut add = |candidate: Contact| {
+                if candidate.gap <= margin && candidate.n.dot(c.n) > 0.9999 {
+                    emit(candidate);
+                }
+            };
+            add(c);
+            if r.a != r.b {
+                for p in [r.a, r.b] {
+                    add(round_mesh_triangle(
+                        Round { a: p, b: p, ..r },
+                        tri_world,
+                        tri_idx,
+                        tri_verts,
+                        tri_local,
+                        mesh,
+                    ));
+                }
+            }
+        }
+        Primitive::Poly(Poly::Box(obb)) => {
+            let ref_pt = other_collider.p;
+            polygons::manifold_mesh(
+                Poly::Box(obb),
+                Poly::Tri(tri_world),
+                margin,
+                |q, n| mesh.filter(tri_idx, tri_verts, tri_local, q, n, ref_pt),
+                emit,
+            );
+        }
+        Primitive::Hull(_) | Primitive::Curved(_) => {
+            let ref_pt = primitive_center(other, other_collider);
+            let tri_prim = Primitive::Poly(Poly::Tri(tri_world));
+            let mut batch = Vec::with_capacity(8);
+            match other {
+                Primitive::Hull(_) => {
+                    solid::poly(
+                        other,
+                        tri_prim,
+                        margin,
+                        Some(&mut |c: Contact| {
+                            if c.gap <= margin {
+                                batch.push(c);
+                            }
+                        }),
+                    );
+                }
+                Primitive::Curved(_) => {
+                    support::manifold(other, tri_prim, margin, &mut |c: Contact| {
+                        if c.gap <= margin {
+                            batch.push(c);
+                        }
+                    });
+                }
+                _ => unreachable!(),
+            }
+            if batch.is_empty() {
+                return;
+            }
+            let mut clamped = None;
+            let mut min_gap = f64::INFINITY;
+            for &c in &batch {
+                min_gap = min_gap.min(c.gap);
+                if clamped.is_none()
+                    && let Some(n_filt) =
+                        mesh.filter(tri_idx, tri_verts, tri_local, c.on_b(), c.n, ref_pt)
+                {
+                    clamped = Some(n_filt);
+                }
+            }
+            let Some(n_filt) = clamped else {
+                for c in batch {
+                    emit(c);
+                }
+                return;
+            };
+            if min_gap > 0.0 {
+                return;
+            }
+            let amin = primitive_min_projection(other, n_filt);
+            let bmax = tri_world[0]
+                .dot(n_filt)
+                .max(tri_world[1].dot(n_filt))
+                .max(tri_world[2].dot(n_filt));
+            let sep = amin - bmax;
+            if sep > margin {
+                return;
+            }
+            let is_curved = matches!(other, Primitive::Curved(_));
+            for c in batch {
+                let q = c.on_b();
+                let gap = if is_curved && c.n.dot(n_filt) > 0.7 {
+                    c.gap.max(sep)
+                } else {
+                    sep
+                };
+                if gap <= margin {
+                    emit(Contact {
+                        p: q + n_filt * (0.5 * gap),
+                        n: n_filt,
+                        gap,
+                    });
+                }
+            }
+        }
+        Primitive::Poly(Poly::Tri(_)) => {}
     }
 }
 
@@ -671,14 +939,16 @@ fn separation(a: Primitive, b: Primitive) -> Contact {
         (Primitive::Round(r), Primitive::Hull(c)) => solid::round(r,c),
         (Primitive::Hull(c), Primitive::Round(r)) => solid::round(r,c).flipped(),
         (Primitive::Curved(_), _) | (_, Primitive::Curved(_)) => support::separate(a, b),
-        _ => solid::poly(a,b,None),
+        _ => solid::poly(a, b, 0.0, None),
     }
 }
 
 fn gather_pair(a: Primitive, b: Primitive, margin: f64, out: &mut Patch, flip: bool, feature: Feature) {
     if matches!((a,b), (Primitive::Hull(_), Primitive::Hull(_) | Primitive::Poly(_)) | (Primitive::Poly(_), Primitive::Hull(_))) {
-        solid::poly(a,b,Some(&mut |c:Contact| {
-            if c.gap<=margin {out.add_feature(if flip{c.flipped()}else{c}, feature)}
+        solid::poly(a, b, margin, Some(&mut |c: Contact| {
+            if c.gap <= margin {
+                out.add_feature(if flip { c.flipped() } else { c }, feature)
+            }
         }));
         return;
     }
@@ -741,14 +1011,40 @@ pub(super) fn contacts(a: Collider, b: Collider, margin: f64) -> Patch {
         (Shape::Mesh { .. }, Shape::Mesh { .. }) => {}
         (Shape::Mesh { .. }, _) => {
             let p = b.primitive();
-            a.triangles(b.bounds().grow(margin), |t| {
-                gather_pair(p, t, margin, &mut patch, true, Feature::NONE)
+            let filter = MeshFilter::new(a);
+            a.visit_mesh_triangles(b.bounds().grow(margin), |index, verts, local, world| {
+                gather_mesh_pair(
+                    b,
+                    p,
+                    world,
+                    index,
+                    verts,
+                    local,
+                    &filter,
+                    margin,
+                    &mut patch,
+                    true,
+                    Feature::NONE,
+                );
             });
         }
         (_, Shape::Mesh { .. }) => {
             let p = a.primitive();
-            b.triangles_indexed(a.bounds().grow(margin), |index, t| {
-                gather_pair(p, t, margin, &mut patch, false, Feature::NONE.with_triangle(index))
+            let filter = MeshFilter::new(b);
+            b.visit_mesh_triangles(a.bounds().grow(margin), |index, verts, local, world| {
+                gather_mesh_pair(
+                    a,
+                    p,
+                    world,
+                    index,
+                    verts,
+                    local,
+                    &filter,
+                    margin,
+                    &mut patch,
+                    false,
+                    Feature::NONE.with_triangle(index),
+                );
             });
         }
         _ => gather_pair(a.primitive(), b.primitive(), margin, &mut patch, false, Feature::NONE),
@@ -1235,5 +1531,483 @@ impl Physics {
             }
         }
         (bodies, count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2};
+
+    fn convex_box(h: [f32; 3]) -> (Shape, Box<convex::Hull>) {
+        let [x, y, z] = h;
+        let shape = Shape::Convex {
+            vertices: vec![
+                [-x, -y, -z],
+                [x, -y, -z],
+                [x, y, -z],
+                [-x, y, -z],
+                [-x, -y, z],
+                [x, -y, z],
+                [x, y, z],
+                [-x, y, z],
+            ],
+            triangles: vec![
+                [0, 2, 1],
+                [0, 3, 2],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [3, 7, 6],
+                [3, 6, 2],
+                [0, 4, 7],
+                [0, 7, 3],
+                [1, 2, 6],
+                [1, 6, 5],
+            ],
+        };
+        let hull = convex::prepare(&shape).unwrap().unwrap();
+        (shape, hull)
+    }
+
+    fn hull_collider<'a>(shape: &'a Shape, hull: &'a convex::Hull, p: V, q: Q) -> Collider<'a> {
+        Collider {
+            shape,
+            tree: None,
+            hull: Some(hull),
+            p,
+            q,
+        }
+    }
+
+    #[test]
+    fn stacked_tilted_convex_hulls_produce_multipoint_face_manifold() {
+        let (shape, hull) = convex_box([0.5; 3]);
+        let tilt = 0.5_f64.to_radians();
+        let top = hull_collider(
+            &shape,
+            &hull,
+            dvec3(0.0, 1.0 - 0.002, 0.0),
+            Q::from_rotation_x(tilt),
+        );
+        let bottom = hull_collider(&shape, &hull, V::ZERO, Q::from_rotation_z(tilt));
+
+        // Direct solid::poly check with zero margin: still multi-point face manifold.
+        let mut poly_contacts = Vec::new();
+        solid::poly(
+            top.primitive(),
+            bottom.primitive(),
+            0.0,
+            Some(&mut |c| {
+                if c.gap <= 0.0 {
+                    poly_contacts.push(c);
+                }
+            }),
+        );
+        assert!(
+            poly_contacts.len() >= 3,
+            "expected multi-point face manifold from solid::poly, got {poly_contacts:?}"
+        );
+        for c in &poly_contacts {
+            assert!(c.n.y > 0.99, "expected face normal near +Y, got {c:?}");
+        }
+
+        // With 2 cm speculative margin, all 4 corners of the face patch are produced.
+        let patch = contacts(top, bottom, 0.02);
+        assert_eq!(
+            patch.contacts().len(),
+            4,
+            "expected 4-point speculative face manifold, got {:?}",
+            patch.contacts()
+        );
+        for c in patch.contacts() {
+            assert!(c.n.y > 0.99, "expected face normal near +Y, got {c:?}");
+            assert!(c.gap <= 0.02 + 1e-12, "gap exceeds margin: {c:?}");
+        }
+    }
+
+    #[test]
+    fn convex_hull_speculative_contacts_respect_margin_above_one_centimeter() {
+        let (shape, hull) = convex_box([0.5; 3]);
+
+        // 1. Parallel faces separated by 0.018 m with margin = 0.02 m.
+        let bottom = hull_collider(&shape, &hull, V::ZERO, Q::IDENTITY);
+        let top = hull_collider(&shape, &hull, dvec3(0.0, 1.018, 0.0), Q::IDENTITY);
+        let patch = contacts(top, bottom, 0.02);
+        assert_eq!(
+            patch.contacts().len(),
+            4,
+            "expected 4 speculative face contacts at 0.018 m gap, got {:?}",
+            patch.contacts()
+        );
+        for c in patch.contacts() {
+            assert!((c.gap - 0.018).abs() < 1e-9, "unexpected gap {c:?}");
+            assert!(c.n.y > 0.999999, "unexpected normal {c:?}");
+        }
+        assert!(
+            contacts(top, bottom, 0.015).contacts().is_empty(),
+            "0.018 m separation should not emit contacts for 0.015 m margin"
+        );
+
+        // 2. Regression check for hardcoded 0.01 early-exit in solid::sat:
+        //    X-face gap is 0.012 (> 0.01) while Y-face gap is 0.018 (<= 0.02).
+        //    SAT must not early-exit on X-face; it must pick the widest axis (+Y, 0.018).
+        let diag_within = hull_collider(&shape, &hull, dvec3(1.012, 1.018, 0.0), Q::IDENTITY);
+        let diag_patch = contacts(diag_within, bottom, 0.02);
+        assert!(
+            !diag_patch.contacts().is_empty(),
+            "expected speculative contact at 0.018 m separation"
+        );
+        for c in diag_patch.contacts() {
+            assert!((c.gap - 0.018).abs() < 1e-9, "should pick 0.018 Y-axis, got {c:?}");
+            assert!(c.n.y > 0.999999, "should pick +Y normal, got {c:?}");
+        }
+
+        //    X-face gap is 0.012 (> 0.01) while Y-face gap is 0.030 (> 0.02).
+        //    SAT must find the 0.030 axis and emit zero contacts.
+        let diag_outside = hull_collider(&shape, &hull, dvec3(1.012, 1.030, 0.0), Q::IDENTITY);
+        assert!(
+            contacts(diag_outside, bottom, 0.02).contacts().is_empty(),
+            "hulls separated by 0.030 m on Y must not emit contacts for 0.02 m margin"
+        );
+
+        // 3. Skew edges separated by 0.018 m with margin = 0.02 m.
+        let qa = Q::from_rotation_x(FRAC_PI_4);
+        let qb = Q::from_rotation_z(FRAC_PI_2) * Q::from_rotation_x(FRAC_PI_4);
+        let skew_a = hull_collider(&shape, &hull, dvec3(0.0, 0.0, -SQRT_2 * 0.5), qa);
+        let skew_b = hull_collider(&shape, &hull, dvec3(0.0, 0.0, SQRT_2 * 0.5 + 0.018), qb);
+        let skew_patch = contacts(skew_a, skew_b, 0.02);
+        assert_eq!(skew_patch.contacts().len(), 1);
+        let c = skew_patch.contacts()[0];
+        assert!((c.gap - 0.018).abs() < 1e-9, "unexpected skew gap {c:?}");
+        assert!(c.n.z < -0.999999, "unexpected skew normal {c:?}");
+
+        // 4. Larger swept speculative margin (0.15 m) at 0.10 m separation.
+        let far_top = hull_collider(&shape, &hull, dvec3(0.0, 1.10, 0.0), Q::IDENTITY);
+        let far_patch = contacts(far_top, bottom, 0.15);
+        assert_eq!(far_patch.contacts().len(), 4);
+        for c in far_patch.contacts() {
+            assert!((c.gap - 0.10).abs() < 1e-9, "unexpected swept gap {c:?}");
+        }
+    }
+
+    #[test]
+    fn convex_hull_genuine_skew_edge_contact_selects_edge_axis() {
+        let qa = Q::from_rotation_x(FRAC_PI_4);
+        let qb = Q::from_rotation_z(FRAC_PI_2) * Q::from_rotation_x(FRAC_PI_4);
+        for (half, penetration) in [(0.5_f32, 0.005), (0.02_f32, 0.0005)] {
+            let (shape, hull) = convex_box([half; 3]);
+            let h = f64::from(half);
+            let a = hull_collider(&shape, &hull, dvec3(0.0, 0.0, -SQRT_2 * h), qa);
+            let b = hull_collider(
+                &shape,
+                &hull,
+                dvec3(0.0, 0.0, SQRT_2 * h - penetration),
+                qb,
+            );
+            let patch = contacts(a, b, 0.0);
+            assert_eq!(patch.contacts().len(), 1, "half={half} patch={:?}", patch.contacts());
+            let c = patch.contacts()[0];
+            assert!((c.gap + penetration).abs() < 1e-9, "half={half} c={c:?}");
+            assert!(c.n.z < -0.999999, "half={half} c={c:?}");
+        }
+    }
+
+    fn mesh_collider<'a>(
+        shape: &'a Shape,
+        tree: &'a mesh::MeshTree,
+        p: V,
+        q: Q,
+    ) -> Collider<'a> {
+        Collider {
+            shape,
+            tree: Some(tree),
+            hull: None,
+            p,
+            q,
+        }
+    }
+
+    fn simple_collider(shape: &Shape, p: V, q: Q) -> Collider<'_> {
+        Collider {
+            shape,
+            tree: None,
+            hull: None,
+            p,
+            q,
+        }
+    }
+
+    #[test]
+    fn mesh_internal_edge_and_vertex_contacts_produce_exact_up_normals() {
+        // 2x2 quad grid (8 triangles) centered at origin with a 4-triangle interior vertex
+        // at (0, 0, 0) plus interior grid edges along x = 0 and z = 0.
+        let shared_vertices = vec![
+            [-2.0_f32, 0.0, -2.0], // 0
+            [0.0, 0.0, -2.0],      // 1
+            [2.0, 0.0, -2.0],      // 2
+            [-2.0, 0.0, 0.0],      // 3
+            [0.0, 0.0, 0.0],       // 4: interior flat vertex
+            [2.0, 0.0, 0.0],       // 5
+            [-2.0, 0.0, 2.0],      // 6
+            [0.0, 0.0, 2.0],       // 7
+            [2.0, 0.0, 2.0],       // 8
+        ];
+        let shared_triangles = vec![
+            [0u16, 3, 4],
+            [0, 4, 1],
+            [1, 4, 5],
+            [1, 5, 2],
+            [3, 6, 7],
+            [3, 7, 4],
+            [4, 7, 8],
+            [4, 8, 5],
+        ];
+        // Build an equivalent UV-seam-split mesh with zero shared vertex indices.
+        let mut split_vertices = Vec::with_capacity(shared_triangles.len() * 3);
+        let mut split_triangles = Vec::with_capacity(shared_triangles.len());
+        for t in &shared_triangles {
+            let base = split_vertices.len() as u16;
+            for &vi in t {
+                split_vertices.push(shared_vertices[usize::from(vi)]);
+            }
+            split_triangles.push([base, base + 1, base + 2]);
+        }
+
+        let meshes = [
+            ("shared", Shape::Mesh { vertices: shared_vertices, triangles: shared_triangles }),
+            ("split-uv", Shape::Mesh { vertices: split_vertices, triangles: split_triangles }),
+        ];
+
+        let sphere = Shape::Sphere { radius: 0.2 };
+        let capsule = Shape::Capsule {
+            radius: 0.15,
+            half_height: 0.25,
+        };
+        let box_shape = Shape::Box {
+            half_extents: [0.2, 0.2, 0.2],
+        };
+        let (convex_shape, convex_hull) = convex_box([0.2, 0.2, 0.2]);
+        let cylinder = Shape::Cylinder {
+            radius: 0.2,
+            half_height: 0.2,
+            center: [0.0; 3],
+            axis: [0.0, 1.0, 0.0],
+        };
+
+        // Test positions:
+        // - approaching/crossing an interior edge at x = 0, z = 0.8 (both penetrating and speculative)
+        // - approaching/crossing the 4-triangle interior vertex at (0, 0, 0)
+        // - box approaching seam before crossing (`x = -0.205`, `gap_x = +0.005`, `gap_y = -0.001`)
+        // - box just past seam (`x = -0.1995`, `gap_x = -0.0005`, `gap_y = -0.001`)
+        // - hovering box above seam (`x = -0.210`, `y = 0.205`, speculative!)
+        let test_offsets = [
+            (-0.01, -0.001, 0.8),
+            (-0.002, -0.001, 0.8),
+            (0.0, -0.001, 0.8),
+            (-0.01, -0.001, -0.01),
+            (0.0, -0.001, 0.0),
+            (-0.205, -0.001, 0.8),
+            (-0.1995, -0.001, 0.8),
+            (-0.210, 0.005, 0.8),
+            (-0.1995, -0.001, -0.1995),
+        ];
+
+        for (mesh_label, mesh_shape) in &meshes {
+            let Shape::Mesh { vertices, triangles } = mesh_shape else {
+                unreachable!()
+            };
+            let tree = mesh::MeshTree::new(vertices, triangles);
+            let floor = mesh_collider(mesh_shape, &tree, V::ZERO, Q::IDENTITY);
+
+            for &(x, dy, z) in &test_offsets {
+                let cases: [(&str, Collider<'_>); 5] = [
+                    ("sphere", simple_collider(&sphere, dvec3(x, 0.2 + dy, z), Q::IDENTITY)),
+                    ("capsule", simple_collider(&capsule, dvec3(x, 0.4 + dy, z), Q::IDENTITY)),
+                    ("box", simple_collider(&box_shape, dvec3(x, 0.2 + dy, z), Q::IDENTITY)),
+                    ("convex", hull_collider(&convex_shape, &convex_hull, dvec3(x, 0.2 + dy, z), Q::IDENTITY)),
+                    ("cylinder", simple_collider(&cylinder, dvec3(x, 0.2 + dy, z), Q::IDENTITY)),
+                ];
+                for (name, body) in cases {
+                    let patch = contacts(body, floor, 0.02);
+                    assert!(
+                        !patch.contacts().is_empty(),
+                        "{mesh_label}/{name} at ({x}, {dy}, {z}) lost floor contact"
+                    );
+                    for c in patch.contacts() {
+                        assert!(
+                            c.n.x.abs() < 1e-9 && c.n.z.abs() < 1e-9 && c.n.y > 0.999999,
+                            "{mesh_label}/{name} at ({x}, {dy}, {z}) had tilted ghost normal {c:?}"
+                        );
+                    }
+                    // Verify reverse argument order `(Mesh, Other)` produces exact negated normals.
+                    let rev = contacts(floor, body, 0.02);
+                    assert!(!rev.contacts().is_empty());
+                    for c in rev.contacts() {
+                        assert!(
+                            c.n.x.abs() < 1e-9 && c.n.z.abs() < 1e-9 && c.n.y < -0.999999,
+                            "{mesh_label}/{name} reversed at ({x}, {dy}, {z}) had tilted ghost normal {c:?}"
+                        );
+                    }
+                }
+            }
+
+            // Also verify rotated + translated mesh pose keeps exact transformed face normal.
+            let rot = Q::from_rotation_z(0.25) * Q::from_rotation_y(0.4);
+            let pos = dvec3(3.0, -1.5, 2.0);
+            let expected_up = (rot * V::Y).normalize();
+            let rotated_floor = mesh_collider(mesh_shape, &tree, pos, rot);
+            let local_pt = dvec3(-0.01, 0.199, -0.01);
+            let world_pt = pos + rot * local_pt;
+            let patch = contacts(simple_collider(&sphere, world_pt, Q::IDENTITY), rotated_floor, 0.02);
+            assert!(!patch.contacts().is_empty());
+            for c in patch.contacts() {
+                assert!(
+                    c.n.dot(expected_up) > 0.999999,
+                    "{mesh_label} rotated mesh normal mismatch: got {:?}, expected {:?}",
+                    c.n,
+                    expected_up
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mesh_convex_step_preserves_corner_normals_and_avoids_ledge_backface_snag() {
+        // 90 deg convex step: top tread x in [-2, 0], y = 0 (+Y); vertical riser x = 0, y in [-2, 0] (+X).
+        let step_shape = Shape::Mesh {
+            vertices: vec![
+                [-2.0, 0.0, -2.0], // 0
+                [-2.0, 0.0, 2.0],  // 1
+                [0.0, 0.0, 2.0],   // 2
+                [0.0, 0.0, -2.0],  // 3
+                [0.0, -2.0, 2.0],  // 4
+                [0.0, -2.0, -2.0], // 5
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [3, 2, 4], [3, 4, 5]],
+        };
+        let Shape::Mesh { vertices, triangles } = &step_shape else {
+            unreachable!()
+        };
+        let tree = mesh::MeshTree::new(vertices, triangles);
+        let step = mesh_collider(&step_shape, &tree, V::ZERO, Q::IDENTITY);
+
+        // 1. Sphere rolling past the 90 deg corner at (+0.12, +0.15, 0) (r = 0.2):
+        //    must preserve the angled corner normal inside [+Y, +X].
+        let sphere = Shape::Sphere { radius: 0.2 };
+        let over_patch = contacts(
+            simple_collider(&sphere, dvec3(0.12, 0.15, 0.0), Q::IDENTITY),
+            step,
+            0.02,
+        );
+        assert!(!over_patch.contacts().is_empty());
+        let expected_corner = dvec3(0.12, 0.15, 0.0).normalize();
+        assert!(
+            over_patch
+                .contacts()
+                .iter()
+                .any(|c| c.n.dot(expected_corner) > 0.999999),
+            "convex step corner normal was not preserved: {:?}",
+            over_patch.contacts()
+        );
+
+        // 2. Sphere approaching the step ledge on top tread (`x = -0.05, y = 0.199`):
+        //    must NOT get a backward `-X` snag from the vertical riser!
+        let before_patch = contacts(
+            simple_collider(&sphere, dvec3(-0.05, 0.199, 0.0), Q::IDENTITY),
+            step,
+            0.02,
+        );
+        assert!(!before_patch.contacts().is_empty());
+        for c in before_patch.contacts() {
+            assert!(
+                c.n.x >= -1e-9 && c.n.y > 0.999999,
+                "sphere before convex ledge got backward snag normal {c:?}"
+            );
+        }
+
+        // 3. Box sliding on top tread overhanging the riser by 0.5 mm (`x = -0.1995, y = 0.199`):
+        //    must NOT hit the riser's `-X` backface!
+        let box_shape = Shape::Box {
+            half_extents: [0.2, 0.2, 0.2],
+        };
+        let ledge_box = contacts(
+            simple_collider(&box_shape, dvec3(-0.1995, 0.199, 0.0), Q::IDENTITY),
+            step,
+            0.02,
+        );
+        assert!(!ledge_box.contacts().is_empty());
+        for c in ledge_box.contacts() {
+            assert!(
+                c.n.x >= -1e-9 && c.n.y > 0.999999,
+                "box overhanging convex ledge got backward backface snag {c:?}"
+            );
+        }
+
+        // 4. Rotated box hitting the convex corner diagonally (both penetrating at
+        //    (0.14, 0.14) where 0.14*sqrt(2) - 0.2 = -2 mm and speculative at
+        //    (0.148, 0.148) where gap = +9.3 mm): angled corner normal in [+Y, +X] is preserved.
+        for coord in [0.14_f64, 0.148_f64] {
+            let diag_box = contacts(
+                simple_collider(
+                    &box_shape,
+                    dvec3(coord, coord, 0.0),
+                    Q::from_rotation_z(-FRAC_PI_4),
+                ),
+                step,
+                0.02,
+            );
+            assert!(
+                diag_box
+                    .contacts()
+                    .iter()
+                    .any(|c| c.n.x > 0.7 && c.n.y > 0.7),
+                "rotated box at ({coord}, {coord}) on convex step should preserve angled corner normal: {:?}",
+                diag_box.contacts()
+            );
+        }
+    }
+
+    #[test]
+    fn mesh_concave_floor_and_wall_produces_clean_floor_up_and_wall_stop() {
+        // 90 deg concave L-mesh: floor x in [-2, 0], y = 0 (+Y); wall x = 0, y in [0, 2] (-X).
+        let room_shape = Shape::Mesh {
+            vertices: vec![
+                [-2.0, 0.0, -2.0], // 0
+                [-2.0, 0.0, 2.0],  // 1
+                [0.0, 0.0, 2.0],   // 2
+                [0.0, 0.0, -2.0],  // 3
+                [0.0, 2.0, 2.0],   // 4
+                [0.0, 2.0, -2.0],  // 5
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [3, 2, 4], [3, 4, 5]],
+        };
+        let Shape::Mesh { vertices, triangles } = &room_shape else {
+            unreachable!()
+        };
+        let tree = mesh::MeshTree::new(vertices, triangles);
+        let room = mesh_collider(&room_shape, &tree, V::ZERO, Q::IDENTITY);
+
+        // Sphere resting on floor and touching the concave wall (`x = -0.198, y = 0.199, r = 0.2`).
+        let sphere = Shape::Sphere { radius: 0.2 };
+        let patch = contacts(
+            simple_collider(&sphere, dvec3(-0.198, 0.199, 0.0), Q::IDENTITY),
+            room,
+            0.02,
+        );
+        let has_floor = patch
+            .contacts()
+            .iter()
+            .any(|c| c.n.y > 0.999999 && c.n.x.abs() < 1e-9);
+        let has_wall = patch
+            .contacts()
+            .iter()
+            .any(|c| c.n.x < -0.999999 && c.n.y.abs() < 1e-9);
+        assert!(
+            has_floor && has_wall,
+            "concave corner must yield exact +Y floor and -X wall contacts: {:?}",
+            patch.contacts()
+        );
     }
 }

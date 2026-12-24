@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod broad;
+mod broad_tree;
 mod checkpoint;
 mod cells;
 mod controller;
@@ -29,6 +30,11 @@ mod planar;
 pub use planar::Plane;
 mod query;
 mod rest;
+mod solver_types;
+mod contact_solver;
+mod joint_solver;
+mod graph;
+mod wide;
 mod solver;
 mod stream;
 pub use solver::{set_threads, threads};
@@ -59,6 +65,10 @@ const MAX_SPIN: f32 = 1000.;
 const MAX_POSITION: f32 = 100000.;
 const MAX_FORCE: f32 = 1.0e8;
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
+pub(crate) const DEFAULT_CONTACT_HERTZ: f32 = 50.0;
+pub(crate) const DEFAULT_CONTACT_DAMPING_RATIO: f32 = 10.0;
+pub(crate) const DEFAULT_CONTACT_SPEED: f32 = 3.0;
+pub(crate) const DEFAULT_SPECULATIVE_DISTANCE: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -641,6 +651,18 @@ pub struct PhysicsConfig {
     /// `terrain.surfaces` is not configured.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terrain_surface: Option<String>,
+    /// Contact stiffness frequency in Hz for soft-constraint contact solving.
+    #[serde(skip_serializing_if = "is_default_contact_hertz")]
+    pub contact_hertz: f32,
+    /// Contact damping ratio for soft-constraint contact solving.
+    #[serde(skip_serializing_if = "is_default_contact_damping_ratio")]
+    pub contact_damping_ratio: f32,
+    /// Maximum position-recovery push-out speed in m/s for overlapping contacts.
+    #[serde(skip_serializing_if = "is_default_contact_speed")]
+    pub contact_speed: f32,
+    /// Speculative contact generation distance in metres.
+    #[serde(skip_serializing_if = "is_default_speculative_distance")]
+    pub speculative_distance: f32,
     pub joints: Vec<Joint>,
     /// Actors whose animated ragdolls these bodies simulate.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -655,12 +677,16 @@ impl Default for PhysicsConfig {
         Self {
             plane: None,
             gravity: [0., -9.81, 0.],
-            substeps: 2,
-            iterations: 8,
+            substeps: 4,
+            iterations: 4,
             terrain_layer: 1,
             terrain_friction: 0.7,
             terrain_restitution: 0.,
             terrain_surface: None,
+            contact_hertz: DEFAULT_CONTACT_HERTZ,
+            contact_damping_ratio: DEFAULT_CONTACT_DAMPING_RATIO,
+            contact_speed: DEFAULT_CONTACT_SPEED,
+            speculative_distance: DEFAULT_SPECULATIVE_DISTANCE,
             joints: vec![],
             ragdolls: vec![],
             hit_regions: vec![],
@@ -687,6 +713,13 @@ impl PhysicsConfig {
             || self.joints.len() > MAX_JOINTS
         {
             return Err(format!("Expected gravity ±1000, 1–8 substeps, 1–32 iterations, nonzero terrainLayer, terrainFriction 0–8, terrainRestitution 0–1 and at most {MAX_JOINTS} joints"));
+        }
+        if !(1.0..=240.0).contains(&self.contact_hertz)
+            || !(0.1..=100.0).contains(&self.contact_damping_ratio)
+            || !(0.01..=100.0).contains(&self.contact_speed)
+            || !(0.0..=1.0).contains(&self.speculative_distance)
+        {
+            return Err("Expected contactHertz 1–240, contactDampingRatio 0.1–100, contactSpeed 0.01–100 and speculativeDistance 0–1".into());
         }
         if let Some(s) = &self.terrain_surface
             && !valid_surface(s)
@@ -824,6 +857,72 @@ pub struct ContactEvent {
     pub impulse: f32,
 }
 
+/// One persisted contact point in a warm-start manifold.
+///
+/// Local anchors are expressed in each body's origin frame (`pose.translation`,
+/// `pose.rotation`, i.e. `q^{-1} * (world_point - origin)`). For `@terrain`
+/// (`b == GROUND_ID`), ground sits at the world origin with identity rotation,
+/// so `local_b` is in world coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CachedPoint {
+    /// Contact anchor in body A's local frame (relative to body A's origin).
+    pub local_a: [f32; 3],
+    /// Contact anchor in body B's local frame (relative to body B's origin,
+    /// or world coordinates when `b == GROUND_ID`).
+    pub local_b: [f32; 3],
+    /// Stable feature key packing `(part, triangle, slot)`.
+    pub feature: u64,
+    /// Non-negative accumulated normal impulse from the last solve.
+    pub normal_impulse: f32,
+    /// World-space accumulated tangential friction impulse vector.
+    /// Projected onto the active `(t, u)` tangent basis on warm-start so it is
+    /// invariant to tangent-basis rotations.
+    pub tangent_impulse: [f32; 3],
+}
+
+impl CachedPoint {
+    /// Convert a world-space point into a body's local origin frame
+    /// (`q^{-1} * (point - origin)`).
+    #[allow(dead_code)]
+    pub(super) fn to_local(point: V, origin: V, q: Q) -> [f32; 3] {
+        arr(q.conjugate() * (point - origin))
+    }
+    /// Reconstruct body A's contact anchor in world space from its current
+    /// origin and orientation.
+    #[allow(dead_code)]
+    pub(super) fn world_a(&self, origin: V, q: Q) -> V {
+        origin + q * vec(self.local_a)
+    }
+    /// Reconstruct body B's contact anchor in world space from its current
+    /// origin and orientation. For `@terrain`, pass `(V::ZERO, Q::IDENTITY)`.
+    #[allow(dead_code)]
+    pub(super) fn world_b(&self, origin: V, q: Q) -> V {
+        origin + q * vec(self.local_b)
+    }
+}
+
+/// Persisted warm-start contact manifold for one colliding body pair.
+///
+/// Pairs follow the canonical `ContactEvent` ordering (`a < b`, or
+/// `b == GROUND_ID`). `points` contains between 1 and 4 contact points.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct CachedManifold {
+    pub a: String,
+    pub b: String,
+    /// Unit contact normal pointing from B toward A.
+    pub normal: [f32; 3],
+    pub points: Vec<CachedPoint>,
+}
+
+impl CachedManifold {
+    #[allow(dead_code)]
+    pub(super) fn key(&self) -> (&str, &str) {
+        (&self.a, &self.b)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -862,6 +961,11 @@ struct Snapshot {
     /// restored checkpoint continues exactly like the uninterrupted run.
     #[serde(default, rename = "jointImpulses", skip_serializing_if = "Vec::is_empty")]
     joint_impulses: Vec<[f32; 6]>,
+    /// Per-point contact warm-start manifolds in canonical `(a, b)` order.
+    /// Seeds the next tick's first solve across ticks and restored checkpoints.
+    /// Omitted when empty so existing serialized snapshots remain byte-identical.
+    #[serde(default, rename = "contactImpulses", skip_serializing_if = "Vec::is_empty")]
+    contact_impulses: Vec<CachedManifold>,
     // Only a paused experiment can consume a callback batch without
     // replacing it with another solver step. Omit this in ordinary saves.
     #[serde(default, rename = "callbacksConsumed", skip_serializing_if = "std::ops::Not::not")]
@@ -870,8 +974,31 @@ struct Snapshot {
     /// Omitted when unconstrained (`UNLIMITED_COUNT`) to preserve v1 checkpoint byte parity.
     #[serde(default, rename = "bodyLimit", skip_serializing_if = "Option::is_none")]
     body_limit: Option<usize>,
+    /// Derived non-serialized two-tree BVH broadphase cache. Ignored by serde
+    /// and `PartialEq`, and reset to empty on `Clone`.
+    #[serde(skip)]
+    broad: broad_tree::DerivedBroadPhase,
     #[serde(skip)]
     fixed: query::FixedCache,
+}
+
+impl Snapshot {
+    /// Look up a cached warm-start manifold by canonical pair `(a, b)`.
+    #[allow(dead_code)]
+    fn cached_manifold(&self, a: &str, b: &str) -> Option<&CachedManifold> {
+        self.contact_impulses
+            .binary_search_by(|m| m.key().cmp(&(a, b)))
+            .ok()
+            .map(|i| &self.contact_impulses[i])
+    }
+    #[allow(dead_code)]
+    fn contact_impulses(&self) -> &[CachedManifold] {
+        &self.contact_impulses
+    }
+    #[allow(dead_code)]
+    fn set_contact_impulses(&mut self, manifolds: Vec<CachedManifold>) {
+        self.contact_impulses = manifolds;
+    }
 }
 
 /// A complete, ordered checkpoint. All scalar fields are finite by construction,
@@ -1028,10 +1155,15 @@ impl Physics {
         pose.enabled = old.enabled;
         pose.velocity = if stop { [0.; 3] } else { old.velocity };
         pose.angular_velocity = if stop { [0.; 3] } else { old.angular_velocity };
+        self.0.broad.invalidate();
         Ok(())
     }
     pub fn events(&self) -> &[ContactEvent] {
         &self.0.events
+    }
+    #[allow(dead_code)]
+    pub(crate) fn contact_impulses(&self) -> &[CachedManifold] {
+        &self.0.contact_impulses
     }
     /// Count `(total, active_non_static, sleeping, static_bodies)` across enabled/authored bodies.
     pub fn body_counts(&self) -> (usize, usize, usize, usize) {
@@ -1102,6 +1234,7 @@ impl Physics {
                 lift: None,
             },
         );
+        self.0.broad.invalidate();
         Ok(())
     }
     fn check_links(&self) -> Result<()> {
@@ -1160,15 +1293,30 @@ impl Physics {
         } else {
             None
         };
+        let is_enabled_action = matches!(action, BodyAction::Enabled(_));
+        let is_teleport_or_rot = matches!(
+            action,
+            BodyAction::Teleport { .. } | BodyAction::Rotation(_)
+        );
         if matches!(action, BodyAction::Frame(_)) {
             // The body may join another group.
             self.0.forget();
         }
         let (entry, config) = self.0.touch(id).ok_or_else(|| format!("Unknown body {id}"))?;
+        let is_static = entry.body.kind == BodyKind::Static;
         let was_frame = entry.pose.frame.clone();
         motion::apply(entry, action, config.plane)?;
         if entry.pose.frame != was_frame {
             entry.frame_motion = seed_motion;
+        }
+        if is_enabled_action {
+            self.0.invalidate_broad();
+        } else if is_teleport_or_rot {
+            if is_static {
+                self.0.mark_static_broad_dirty();
+            } else {
+                self.0.clear_broad_mobile_mode();
+            }
         }
         Ok(())
     }
@@ -1289,6 +1437,18 @@ fn is_zero_group(x: &u32) -> bool {
 }
 fn is_zero(x: &f32) -> bool {
     *x == 0.
+}
+fn is_default_contact_hertz(x: &f32) -> bool {
+    *x == DEFAULT_CONTACT_HERTZ
+}
+fn is_default_contact_damping_ratio(x: &f32) -> bool {
+    *x == DEFAULT_CONTACT_DAMPING_RATIO
+}
+fn is_default_contact_speed(x: &f32) -> bool {
+    *x == DEFAULT_CONTACT_SPEED
+}
+fn is_default_speculative_distance(x: &f32) -> bool {
+    *x == DEFAULT_SPECULATIVE_DISTANCE
 }
 fn upward() -> [f32; 3] {
     [0., 1., 0.]
@@ -1422,6 +1582,7 @@ impl Physics {
         for (key, entry) in keep {
             scratch.0.bodies.insert(key, entry);
         }
+        scratch.0.broad.invalidate();
         *self = scratch;
         Ok(())
     }

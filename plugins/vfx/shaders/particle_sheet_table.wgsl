@@ -13,10 +13,9 @@ struct Sheet{
     // width grows, bits of the exponent by which the film slows down.
     ids:vec4u,
 }
-// `head`: first sorted sprite, how many there are, runs. A run is a stretch of unsorted sprites:
-// its first sprite, its length, and the place of its first one in the count over all runs.
-struct SheetTable{head:vec4u,runs:array<vec4u,128>,at:array<Sheet,128>}
-@group(0) @binding(9) var<uniform> sheets:SheetTable;
+// `head`: first sorted sprite, how many there are, and how many stretches of unsorted ones.
+struct SheetTable{head:vec4u,at:array<Sheet>}
+@group(0) @binding(9) var<storage,read> sheets:SheetTable;
 // A sprite type holds one plus the row of its sheet above these bits.
 const SHEET_SHIFT:u32=4u;
 const SHEET_LOOP:u32=1u;

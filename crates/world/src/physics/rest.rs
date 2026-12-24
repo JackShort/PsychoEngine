@@ -6,7 +6,7 @@
 //! This decides nothing about when a body falls asleep or wakes: the solver
 //! found that nothing happens.
 use super::solver::{Groups, Watch};
-use super::{ContactEvent, Entry, PhysicsConfig, Pose, Snapshot, Terrain};
+use super::{CachedManifold, ContactEvent, Entry, PhysicsConfig, Pose, Snapshot, Terrain};
 use std::ops::{Deref, DerefMut};
 
 /// The state of a world. Whoever may change all of it wakes the world, because
@@ -35,6 +35,7 @@ impl Deref for State {
 impl DerefMut for State {
     fn deref_mut(&mut self) -> &mut Snapshot {
         self.forget();
+        self.data.broad.invalidate();
         &mut self.data
     }
 }
@@ -97,6 +98,15 @@ impl State {
     pub(super) fn parts(&mut self) -> (&mut Snapshot, &mut Option<Groups>, &mut Watch) {
         (&mut self.data, &mut self.groups, &mut self.watch)
     }
+    pub(super) fn invalidate_broad(&mut self) {
+        self.data.broad.invalidate();
+    }
+    pub(super) fn mark_static_broad_dirty(&mut self) {
+        self.data.broad.mark_static_dirty();
+    }
+    pub(super) fn clear_broad_mobile_mode(&mut self) {
+        self.data.broad.clear_mobile_mode();
+    }
     #[cfg(test)]
     pub(super) fn resting(&self) -> bool {
         self.groups.as_ref().is_some_and(Groups::resting)
@@ -141,5 +151,20 @@ impl ContactEvent {
             && same(self.point, next.point)
             && same(self.normal, next.normal)
             && same([self.penetration, self.impulse], [next.penetration, next.impulse])
+    }
+}
+
+impl CachedManifold {
+    /// Whether the next cached warm-start manifold of the same pair is bit-identical.
+    pub(super) fn stays(&self, next: &Self) -> bool {
+        same(self.normal, next.normal)
+            && self.points.len() == next.points.len()
+            && self.points.iter().zip(&next.points).all(|(a, b)| {
+                a.feature == b.feature
+                    && same(a.local_a, b.local_a)
+                    && same(a.local_b, b.local_b)
+                    && a.normal_impulse.to_bits() == b.normal_impulse.to_bits()
+                    && same(a.tangent_impulse, b.tangent_impulse)
+            })
     }
 }

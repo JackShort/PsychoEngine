@@ -3,9 +3,11 @@
 //! scene is the same on every platform.
 use world::physics::ragdoll::{Bone, Options, Ragdoll};
 use world::physics::{Joint, JointKind, Spring};
+use world::physics::{BodyAction, CharacterMove};
 use world::{Body, BodyKind, Physics, PhysicsConfig, Shape};
 
-pub const NAMES: [&str; 7] = ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles"];
+pub const NAMES: [&str; 10] =
+    ["boxes", "spheres", "chains", "ragdolls", "machines", "roller", "skittles", "walkers", "street", "hall"];
 
 const IDENTITY: [f32; 4] = [0., 0., 0., 1.];
 
@@ -68,6 +70,44 @@ fn skittles(n: usize) -> Physics {
         w.insert(&id, &ball, [-0.6, 0.2, 0.6 + k as f32 * side as f32 * 0.03], IDENTITY).unwrap();
     }
     w
+}
+
+/// Characters that walk to and fro in lanes: on bare ground, over 4,096 static
+/// tiles, or between as many boxes that sleep. `n` counts the characters.
+fn walkers(n: usize, around: Option<BodyKind>) -> Physics {
+    const SIDE: usize = 64;
+    let mut w = world(vec![]);
+    for i in 0..around.map_or(0, |_| SIDE * SIDE) {
+        let (x, z) = ((i % SIDE) as f32 * 1.2, (i / SIDE) as f32 * 1.2);
+        let (body, y) = match around {
+            Some(BodyKind::Static) => (fixed(Shape::Box { half_extents: [0.6, 0.05, 0.6] }), 0.05),
+            _ => (dynamic(Shape::Box { half_extents: [0.24, 0.25, 0.24] }), 0.25),
+        };
+        w.insert(&format!("b{i:05}"), &body, [x, y, z], IDENTITY).unwrap();
+    }
+    let floor = if around == Some(BodyKind::Static) { 0.1 } else { 0. };
+    for k in 0..n {
+        let body = Body { kind: BodyKind::Kinematic, shape: Shape::Capsule { radius: 0.2, half_height: 0.6 }, ..Default::default() };
+        let at = [3. + (k / 60) as f32 * 16., floor + 0.801, 0.6 + (k % 60) as f32 * 1.2];
+        w.insert(&walker(k), &body, at, IDENTITY).unwrap();
+    }
+    w
+}
+fn walker(k: usize) -> String {
+    // Half of the IDs sort before the boxes and half after them.
+    format!("{}{k:04}", if k % 2 == 0 { "a" } else { "z" })
+}
+
+/// What a game does before a tick. Only the characters need orders.
+pub fn drive(name: &str, n: usize, tick: usize, w: &mut Physics) {
+    if !matches!(name, "walkers" | "street" | "hall") {
+        return;
+    }
+    let step = if tick / 90 % 2 == 0 { 0.025 } else { -0.025 };
+    for k in 0..n {
+        let walk = CharacterMove { displacement: [step, 0., 0.], ..Default::default() };
+        w.apply(&walker(k), BodyAction::MoveAndSlide(walk)).unwrap();
+    }
 }
 
 /// Spheres poured into a walled pit. Dense, constantly changing contacts.
@@ -274,6 +314,9 @@ pub fn scene(name: &str, n: usize) -> Physics {
         "machines" => machines(n),
         "roller" => roller(n),
         "skittles" => skittles(n),
+        "walkers" => walkers(n, None),
+        "street" => walkers(n, Some(BodyKind::Static)),
+        "hall" => walkers(n, Some(BodyKind::Dynamic)),
         other => panic!("unknown scene {other}. Expected one of {NAMES:?}"),
     }
 }

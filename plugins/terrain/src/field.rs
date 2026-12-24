@@ -14,9 +14,9 @@ use anyhow::{Result, bail};
 use glam::Vec3;
 use std::f32::consts::{PI, TAU};
 
-/// Hard ceiling on per-axis authoring grid samples (`8193 × 8193`, matching UE5
-/// 8129+ heightmap tiles) so huge worlds automatically widen `step_x` / `step_z`
-/// instead of exhausting memory.
+/// Hard ceiling on per-axis authoring grid samples (`8193 × 8193`)
+/// so huge worlds automatically widen `step_x` / `step_z` instead of exhausting
+/// memory.
 pub const MAX_FIELD_AXIS_SAMPLES: usize = 8193;
 
 /// Interpolated physical erosion and occlusion masks sampled at a world `(x, z)` point.

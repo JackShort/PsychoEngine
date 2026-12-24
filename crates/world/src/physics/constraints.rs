@@ -1,602 +1,195 @@
-//! Projected Gauss–Seidel constraints. Contacts and joint rows share a common
-//! Jacobian. Separate position accumulators fix penetration without injecting
-//! artificial bounce. The two tangential impulses share one Coulomb disk.
+//! Box3D Soft Step (`TGS_Soft`) island constraint pipeline.
+//!
+//! Replaces legacy split-impulse PGS, `JOINT_SWEEPS = 3`, and coplanar centroid
+//! hacks with per-point `ContactConstraint` manifolds and Schur-complement
+//! `JointWorkspace` rows operating on L1-hot [`SolverBody`] slices.
+//!
+//! - Fast path (`step_tick`): broadphase + parallel narrowphase once per tick
+//!   with speculative margins, island-level sleeping, and all `config.substeps`
+//!   substeps solved in-place per parallel island task (including 3D worlds
+//!   whose `ccd: true` bodies stay inside the speculative envelope).
+//! - Substepped path (`step_substep` + `ccd::travel_islands`): used when fast
+//!   `ccd: true` bullet TOI, custom `WaterField`, planar mode, or dynamic
+//!   `Body.frame` requires per-substep narrowphase or per-island CCD barriers.
+use super::contact_solver::{ContactConstraint, ContactPoint};
+use super::graph::{COLOR_COUNT, ColorGraph};
+use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
+use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
+use super::wide::{self, WIDE_LANES, WideColorBatch, WideContact1};
 use super::*;
-use crate::parallel::SyncMutPtr;
-use crate::physics::joints::{self, Frames};
+use crate::parallel::{
+    SyncMutPtr, par_for_each_mut_chunks, par_for_each_mut_dynamic, par_ranges, with_threads,
+};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Mutex;
 
-/// Two indices into the moving bodies of one island.
-type Local = (u32, u32);
-
-const SLOP: f64 = 0.00005;
-const BOUNCE_SPEED: f64 = 0.5;
-/// A joint between two bodies at rest stays dormant within this error, in
-/// metres or radians. Checkpoint rounding alone must not wake a sleeper.
-const REST: f64 = 0.0005;
-const JOINT_SWEEPS: usize = 3;
-/// How far past a limit a loaded stop may rest, in metres or radians.
-const LIMIT_SLOP: f64 = 0.0002;
-/// Least work worth waking other threads for, in contact rows.
+/// Least work worth waking other threads for, in weighted substep rows.
 const ISLAND_WORK_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 128 };
-/// Small islands share a task up to about this many contact rows.
+/// Small islands share a task up to about this many weighted substep rows.
 const TASK_WEIGHT: usize = if cfg!(debug_assertions) { 1 } else { 64 };
-/// An island with this many rows builds them on all threads.
-const ROWS_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 64 } else { 1024 };
+/// Minimum contact count in an active island to route through the deterministic
+/// Box3D graph-colored 4-wide SoA solver instead of the in-place per-island solver.
+/// Must NEVER depend on `threads()`.
+const LARGE_ISLAND_GRAPH_THRESHOLD: usize = if cfg!(debug_assertions) { 32 } else { 128 };
+/// Minimum joint count in a single active island to route through the outer
+/// graph-colored solver (medium ragdoll clusters parallelize better across islands).
+const LARGE_JOINT_ISLAND_GRAPH_THRESHOLD: usize = if cfg!(debug_assertions) { 64 } else { 512 };
+/// Minimum dynamic bodies in a large island before parallelizing kick / drift.
+const LARGE_BODY_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 256 } else { 1024 };
+/// Minimum touches in a large island before parallelizing `ContactConstraint::prepare`.
+const LARGE_PREPARE_PARALLEL_THRESHOLD: usize = 128;
+/// Minimum total packed 4-wide blocks across all colors before parallelizing
+/// single-barrier Jacobian refresh or Stage 2 unpack.
+const LARGE_WIDE_FLAT_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } else { 64 };
+/// Minimum touches in a large island before parallelizing manifold/event export.
+const LARGE_EXPORT_PARALLEL_THRESHOLD: usize = 256;
+/// Target 4-wide SoA blocks per worker for per-color `solve_parallel` / `apply_restitution_parallel`.
+/// Keeps tiny tail colors serial (0 barriers) while scaling workers proportionally to color size.
+const WIDE_SOLVE_BLOCKS_PER_WORKER: usize = if cfg!(debug_assertions) { 4 } else { 12 };
+/// Target 4-wide SoA blocks per worker for lighter per-color `warm_start_parallel`.
+const WIDE_WARM_BLOCKS_PER_WORKER: usize = if cfg!(debug_assertions) { 4 } else { 128 };
+/// Target multi-point contacts per worker for per-color multi-point passes.
+const MULTI_CONTACTS_PER_WORKER: usize = 16;
+/// Minimum joint groups in a color before dispatching parallel joint passes.
+const JOINT_COLOR_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } else { 128 };
+/// Minimum chunk of joint groups per worker in a parallel joint color pass.
+const JOINT_COLOR_MIN_CHUNK: usize = if cfg!(debug_assertions) { 4 } else { 16 };
 
 #[cfg(test)]
 thread_local! {
     /// Constraint passes this thread solved across parallel dynamic islands.
     pub(crate) static ISLAND_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Large-island graph-colored wide-SoA solves this thread dispatched in parallel.
+    pub(crate) static GRAPH_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The part of a body that the iterations change. Rows read and write only
-/// this, so the state of a small island fits the processor's nearest cache.
-#[derive(Clone, Copy)]
-struct Moving {
-    v: V,
-    w: V,
-    linear_bias: V,
-    angular_bias: V,
-    mass_inv: f64,
-    /// The body index in the world.
-    global: u32,
-    /// An impulse reached the body, so it wakes.
-    woken: bool,
-}
-impl Moving {
-    fn new(r: &Rigid, global: usize) -> Self {
-        Self {
-            v: r.v,
-            w: r.w,
-            linear_bias: r.linear_bias,
-            angular_bias: r.angular_bias,
-            mass_inv: r.mass_inv,
-            global: global as u32,
-            woken: false,
-        }
-    }
+#[cfg(test)]
+#[unsafe(no_mangle)]
+extern "C" fn __pe_world_test_graph_splits() -> usize {
+    GRAPH_SPLITS.with(std::cell::Cell::get)
 }
 
-#[derive(Clone)]
-struct Axis {
-    n: V,
-    ra: V,
-    rb: V,
-    ia: V,
-    ib: V,
-    inverse_mass: f64,
-}
-impl Axis {
-    fn new(a: &Rigid, b: &Rigid, n: V, ra: V, rb: V) -> Self {
-        let ia = a.inverse * ra;
-        let ib = b.inverse * rb;
-        let inverse_mass = (a.mass_inv + b.mass_inv) * n.length_squared() + ra.dot(ia) + rb.dot(ib);
-        Self {
-            n,
-            ra,
-            rb,
-            ia,
-            ib,
-            inverse_mass,
-        }
-    }
-    fn linear(a: &Rigid, b: &Rigid, u: V, v: V, n: V) -> Self {
-        Self::new(a, b, n, u.cross(n), v.cross(n))
-    }
-    fn angular(a: &Rigid, b: &Rigid, n: V) -> Self {
-        Self::new(a, b, V::ZERO, n, n)
-    }
-    fn speed(&self, a: &Moving, b: &Moving) -> f64 {
-        self.n.dot(a.v - b.v) + self.ra.dot(a.w) - self.rb.dot(b.w)
-    }
-    fn position(&self, a: &Moving, b: &Moving) -> f64 {
-        self.n.dot(a.linear_bias - b.linear_bias) + self.ra.dot(a.angular_bias)
-            - self.rb.dot(b.angular_bias)
-    }
-    fn apply(&self, a: &mut Moving, b: &mut Moving, j: f64) {
-        if j.abs() < 1e-14 {
-            return;
-        }
-        a.v += self.n * (j * a.mass_inv);
-        b.v -= self.n * (j * b.mass_inv);
-        a.w += self.ia * j;
-        b.w -= self.ib * j;
-        a.woken = true;
-        b.woken = true;
-    }
-    fn apply_position(&self, a: &mut Moving, b: &mut Moving, j: f64) {
-        if j == 0. {
-            return;
-        }
-        a.linear_bias += self.n * (j * a.mass_inv);
-        b.linear_bias -= self.n * (j * b.mass_inv);
-        a.angular_bias += self.ia * j;
-        b.angular_bias -= self.ib * j;
-    }
-}
-
-struct Row {
-    axis: Axis,
-    min: f64,
-    max: f64,
-    target: f64,
-    position: Option<f64>,
-    impulse: f64,
-    correction: f64,
-    /// Compliance of an implicit spring row. Zero for a rigid row.
-    gamma: f64,
-}
-
-impl Row {
-    fn new(axis: Axis, error: f64) -> Self {
-        Self {
-            axis,
-            min: f64::NEG_INFINITY,
-            max: f64::INFINITY,
-            target: 0.,
-            position: Some(error),
-            impulse: 0.,
-            correction: 0.,
-            gamma: 0.,
-        }
-    }
-    fn solve(&mut self, a: &mut Moving, b: &mut Moving) {
-        if self.axis.inverse_mass < 1e-14 {
-            return;
-        }
-        let dv = (self.target - self.axis.speed(a, b) - self.gamma * self.impulse)
-            / (self.axis.inverse_mass + self.gamma);
-        let next = (self.impulse + dv).clamp(self.min, self.max);
-        self.axis.apply(a, b, next - self.impulse);
-        self.impulse = next;
-        if let Some(target) = self.position {
-            let dp = (target - self.axis.position(a, b)) / self.axis.inverse_mass;
-            let next = (self.correction + dp).clamp(self.min, self.max);
-            self.axis.apply_position(a, b, next - self.correction);
-            self.correction = next;
-        }
-    }
-}
-
-struct ContactRow {
-    pair: Local,
-    normal: Row,
-    t: Axis,
-    u: Axis,
-    friction: f64,
-    inverse: [f64; 3],
-    tangent: [f64; 2],
-}
-
-impl ContactRow {
-    fn new(pair: Local, a: &Rigid, b: &Rigid, c: Contact, slop: f64, closing: Option<f64>) -> Self {
-        let ra = c.p - a.p;
-        let rb = c.p - b.p;
-        let axis = |n| Axis::linear(a, b, ra, rb, n);
-        let mut normal = Row::new(axis(c.n), (-c.gap - slop).max(0.));
-        normal.min = 0.;
-        // A contact inside the skin stops all approach, so a body that is
-        // nudged upward comes to rest at the skin's outer edge, where its
-        // contact comes and goes. Joint corrections nudge. A jointed body
-        // may instead close the gap within the substep.
-        if let Some(dt) = closing.filter(|_| c.gap > 0.) {
-            normal.target = -c.gap / dt;
-        }
-        let speed = normal.axis.n.dot(a.v - b.v) + normal.axis.ra.dot(a.w) - normal.axis.rb.dot(b.w);
-        if speed < -BOUNCE_SPEED {
-            let e = f64::from(a.body.restitution.max(b.body.restitution));
-            normal.target = -e * speed;
-        }
-        let friction = (f64::from(a.body.friction) * f64::from(b.body.friction)).sqrt();
-        // One tangent lies on the active plane. Its orthogonal partner
-        // has identically zero speed, preserving the two-dimensional solve.
-        let n = if let Some(plane) = a.plane {
-            plane.normal().cross(c.n)
-        } else {
-            c.n.any_orthonormal_vector()
-        };
-        let t = axis(n);
-        let u = axis(c.n.cross(n));
-        let coupling = t.ra.dot(u.ia) + t.rb.dot(u.ib);
-        let determinant = t.inverse_mass * u.inverse_mass - coupling * coupling;
-        let inverse = if determinant > 1e-24 {
-            [
-                u.inverse_mass / determinant,
-                -coupling / determinant,
-                t.inverse_mass / determinant,
-            ]
-        } else {
-            [0.; 3]
-        };
-        Self {
-            pair,
-            normal,
-            t,
-            u,
-            friction,
-            inverse,
-            tangent: [0.; 2],
-        }
-    }
-    fn solve(&mut self, a: &mut Moving, b: &mut Moving) {
-        self.normal.solve(a, b);
-        if self.friction == 0. {
-            return;
-        }
-        let x = self.t.speed(a, b);
-        let y = self.u.speed(a, b);
-        let [aa, ab, bb] = self.inverse;
-        let mut u = self.tangent[0] - aa * x - ab * y;
-        let mut v = self.tangent[1] - ab * x - bb * y;
-        let limit = self.normal.impulse * self.friction;
-        let norm = u * u + v * v;
-        if norm > limit * limit {
-            let scale = limit / norm.sqrt();
-            u *= scale;
-            v *= scale;
-        }
-        self.t.apply(a, b, u - self.tangent[0]);
-        self.u.apply(a, b, v - self.tangent[1]);
-        self.tangent = [u, v];
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Role {
-    /// Remembered across solves and ticks as a warm start.
-    Rigid,
-    Motor,
-    Spring,
-}
-
-struct JointRow {
-    pair: Local,
-    row: Row,
-    joint: u32,
-    role: Role,
-}
-
-/// A one-sided row stopping a joint coordinate at a limit. The axis speed
-/// must be the coordinate's rate. `slack` is the distance still available
-/// and `sign` is +1 when the limit pushes the coordinate up. Like a slack
-/// rope, the coordinate may close exactly the remaining gap in the next
-/// drift. A stop under load rests within LIMIT_SLOP past its limit, so the
-/// row stays engaged instead of releasing and catching the load every step.
-fn stop(axis: Axis, slack: f64, sign: f64, dt: f64) -> Row {
-    // Short of the limit, a position correction elsewhere may use up the
-    // slack. Past it, push back only as far as the resting band.
-    let correction = if slack > 0. { -slack } else { (-slack - LIMIT_SLOP).max(0.) };
-    let mut row = Row::new(axis, sign * correction);
-    row.target = -sign * slack.max(0.) / dt;
-    if sign > 0. {
-        row.min = 0.;
-    } else {
-        row.max = 0.;
-    }
-    row
-}
-
-/// Rows keeping a joint coordinate within its range. An angle is read as
-/// the turn nearest the middle of its range, which may lie beyond ±π.
-fn limit(axis: Axis, value: f64, [low, high]: [f32; 2], dt: f64, turns: bool) -> [Option<Row>; 2] {
-    let (low, high) = (f64::from(low), f64::from(high));
-    if turns && high - low >= std::f64::consts::TAU {
-        return [None, None];
-    }
-    let middle = 0.5 * (low + high);
-    let value = if turns { middle + joints::wrap(value - middle) } else { value };
-    if low == high {
-        return [Some(Row::new(axis, low - value)), None];
-    }
-    [
-        Some(stop(axis.clone(), value - low, 1., dt)),
-        Some(stop(axis, high - value, -1., dt)),
-    ]
-}
-
-/// An implicit spring and damper over one half-kick of length h. The error
-/// must grow at the axis speed. Any stiffness contracts toward rest.
-fn spring(axis: Axis, error: f64, s: Spring, h: f64) -> Row {
-    let k = f64::from(s.stiffness);
-    let scale = f64::from(s.damping) + h * k;
-    let mut row = Row::new(axis, 0.);
-    row.position = None;
-    row.gamma = 1. / (h * scale);
-    row.target = -error * k / scale;
-    if s.max_force > 0. {
-        row.max = f64::from(s.max_force) * h;
-        row.min = -row.max;
-    }
-    row
-}
-
-/// A timed solve follows a half-kick. It applies springs and both reads and
-/// replaces the remembered impulses. An impact solve inside a substep takes
-/// no time, so it does neither.
-fn joint_rows(pass: &Pass, links: &[u32], locals: &[Local], moving: &[Moving], rows: &mut Vec<JointRow>) {
-    let (scene, timed) = (pass.scene, pass.timed);
-    let half = 0.5 * scene.dt;
-    let still = |r: &Rigid, m: &Moving| {
-        (r.sleeping && !m.woken) || (!r.dynamic() && r.v == V::ZERO && r.w == V::ZERO)
-    };
-    for (&index, &pair) in links.iter().zip(locals) {
-        let link = &scene.links[index as usize];
-        let (a, b) = (pass.body(link.pair.0), pass.body(link.pair.1));
-        // SAFETY: A joint belongs to one island, and one worker solves it.
-        let motor = unsafe { *pass.motors.add(index as usize) };
-        let first = rows.len();
-        let joint = link.joint;
-        let u = a.q * (vec(joint.anchor_a)-vec(a.body.center_of_mass));
-        let v = b.q * (vec(joint.anchor_b)-vec(b.body.center_of_mass));
-        let delta = (a.p + u) - (b.p + v);
-        let linear = |n| Axis::linear(a, b, u, v, n);
-        let angular = |n| Axis::angular(a, b, n);
-        let mut add = |row, role| {
-            rows.push(JointRow {
-                pair,
-                row,
-                joint: index,
-                role,
-            })
-        };
-        let budget = |mut row: Row, speed: f32, most: f32| {
-            let max = f64::from(most) * scene.dt;
-            row.min = -max - motor;
-            row.max = max - motor;
-            row.position = None;
-            row.target = f64::from(speed);
-            row
-        };
-        let xyz = [V::X, V::Y, V::Z];
-        match joint.kind {
-            JointKind::Distance {
-                distance,
-                spring: Some(s),
-            } => {
-                if timed {
-                    let n = delta.try_normalize().unwrap_or(V::X);
-                    let stretch = delta.length() - f64::from(distance);
-                    add(spring(linear(n), stretch, s, half), Role::Spring);
-                }
-            }
-            JointKind::Rope { length } | JointKind::Distance { distance: length, .. }
-                if length > 0. =>
-            {
-                let d = delta.length();
-                let n = delta.try_normalize().unwrap_or(V::X);
-                let error = f64::from(length) - d;
-                let mut row = Row::new(linear(n), error);
-                if matches!(joint.kind, JointKind::Rope { .. }) {
-                    // A slack rope can still become taut during this substep.
-                    // Permit exactly the remaining slack as separating speed.
-                    row.max = 0.;
-                    row.target = error.max(0.) / scene.dt;
-                }
-                add(row, Role::Rigid);
-            }
-            JointKind::Slider {
-                axis_b,
-                limits,
-                motor_speed,
-                max_force,
-                spring: soft,
-                ..
-            } => {
-                let axis = (b.q * vec(axis_b)).normalize();
-                // Take B's velocity at A's anchor. The rail turns with B, so
-                // these rows are then the exact rates of the offsets.
-                let rail = |n| Axis::linear(a, b, u, v + delta, n);
-                let t = a
-                    .plane
-                    .map_or_else(|| axis.any_orthonormal_vector(), |p| p.normal().cross(axis));
-                for n in [t, axis.cross(t)] {
-                    if a.plane.is_some_and(|p| p.normal().dot(n).abs() > 0.5) {
-                        continue;
-                    }
-                    add(Row::new(rail(n), -delta.dot(n)), Role::Rigid);
-                }
-                let travel = delta.dot(axis);
-                if let Some(range) = limits {
-                    for row in limit(rail(axis), travel, range, scene.dt, false).into_iter().flatten() {
-                        add(row, Role::Rigid);
-                    }
-                }
-                if max_force > 0. {
-                    let row = budget(Row::new(rail(axis), 0.), motor_speed, max_force);
-                    add(row, Role::Motor);
-                }
-                if let Some(s) = soft.filter(|_| timed) {
-                    let row = spring(rail(axis), travel - f64::from(s.rest), s, half);
-                    add(row, Role::Spring);
-                }
-            }
-            _ => {
-                for n in xyz {
-                    if a.plane.is_some_and(|p| p.normal() == n) {
-                        continue;
-                    }
-                    add(Row::new(linear(n), -delta.dot(n)), Role::Rigid);
-                }
-            }
-        }
-        match joint.kind {
-            JointKind::Fixed { rotation } | JointKind::Slider { rotation, .. } => {
-                // The rest orientation stores b in a's local frame.
-                let target = rotation_delta(a.q * quat(rotation), b.q);
-                for n in xyz {
-                    add(Row::new(angular(n), target.dot(n)), Role::Rigid);
-                }
-            }
-            JointKind::Hinge {
-                axis_a,
-                axis_b,
-                motor_speed,
-                max_torque,
-                limits,
-                spring: soft,
-            } => {
-                let aa = (a.q * vec(axis_a)).normalize();
-                let ab = (b.q * vec(axis_b)).normalize();
-                let t = aa.any_orthonormal_vector();
-                let cross = aa.cross(ab);
-                let angle = glam::DVec2::new(aa.dot(ab), cross.length()).to_angle();
-                let target = cross.try_normalize().unwrap_or(t) * angle;
-                for n in [t, aa.cross(t)] {
-                    add(Row::new(angular(n), target.dot(n)), Role::Rigid);
-                }
-                let turned = (limits.is_some() || soft.is_some())
-                    .then(|| Frames::new(a.q, b.q, axis_a, axis_b).hinge());
-                if let (Some(range), Some(turned)) = (limits, turned) {
-                    for row in limit(angular(aa), turned, range, scene.dt, true).into_iter().flatten() {
-                        add(row, Role::Rigid);
-                    }
-                }
-                if max_torque > 0. {
-                    let row = budget(Row::new(angular(aa), 0.), motor_speed, max_torque);
-                    add(row, Role::Motor);
-                }
-                if let (Some(s), Some(turned)) = (soft.filter(|_| timed), turned) {
-                    let error = joints::wrap(turned - f64::from(s.rest));
-                    add(spring(angular(aa), error, s, half), Role::Spring);
-                }
-            }
-            JointKind::ConeTwist {
-                axis_a,
-                axis_b,
-                swing,
-                twist,
-                spring: soft,
-                target,
-            } => {
-                let cone = Frames::new(a.q, b.q, axis_a, axis_b).cone();
-                if let Some(n) = cone.swing_axis.filter(|_| swing < std::f32::consts::PI) {
-                    let slack = f64::from(swing) - cone.swing;
-                    add(stop(angular(n), slack, -1., scene.dt), Role::Rigid);
-                }
-                if let Some(range) = twist {
-                    let axis = angular(cone.twist_axis);
-                    for row in limit(axis, cone.twist, range, scene.dt, true).into_iter().flatten() {
-                        add(row, Role::Rigid);
-                    }
-                }
-                if let Some(s) = soft.filter(|_| timed) {
-                    let rest = target.map_or_else(|| joints::rest_arc(axis_a, axis_b), quat);
-                    let error = rotation_delta(a.q * rest, b.q);
-                    for n in xyz {
-                        add(spring(angular(n), -error.dot(n), s, half), Role::Spring);
-                    }
-                }
-            }
-            _ => {}
-        }
-        if still(a, &moving[pair.0 as usize]) && still(b, &moving[pair.1 as usize]) {
-            let active = rows[first..].iter().any(|r| match r.role {
-                Role::Rigid => r
-                    .row
-                    .position
-                    .is_some_and(|p| p.clamp(r.row.min, r.row.max).abs() > REST),
-                Role::Motor => r.row.target != 0.,
-                Role::Spring => false,
-            });
-            if !active {
-                // Keep the remembered load for the moment the pair wakes.
-                rows.truncate(first);
-                continue;
-            }
-        }
-        if timed {
-            // Split the remembered world impulse over this solve's rows.
-            // Rows of one joint that share a memory are mutually orthogonal.
-            // SAFETY: As above.
-            let [push, twist] = std::mem::take(unsafe { &mut *pass.impulses.add(index as usize) });
-            for r in rows[first..].iter_mut().filter(|r| r.role == Role::Rigid) {
-                let (n, stored) = if r.row.axis.n == V::ZERO {
-                    (r.row.axis.ra, twist)
-                } else {
-                    (r.row.axis.n, push)
-                };
-                let scale = n.length_squared();
-                if scale == 0. {
-                    continue;
-                }
-                r.row.impulse = (stored.dot(n) / scale).clamp(r.row.min, r.row.max);
-            }
-        }
-    }
-}
-
-fn pair_mut(moving: &mut [Moving], (i, j): Local) -> (&mut Moving, &mut Moving) {
-    let [a, b] = moving
-        .get_disjoint_mut([i as usize, j as usize])
-        .expect("distinct validated body indices");
-    (a, b)
-}
-
-/// The contacts of one touching pair that this pass has to solve.
+/// One candidate solid dynamic contact pair entering island construction.
 #[derive(Clone, Copy)]
 struct Touch {
-    /// Index of the pair's patch.
+    /// Index of the pair's patch in `Memory::patches`.
     patch: u32,
-    /// Index of the pair's observation.
-    seen: u32,
+    /// Index of the pair's cached warm-start manifold, or `u32::MAX` if none.
+    cached: u32,
+    /// Contact point count in `patch` (1..=4).
     rows: u32,
-    slop: f64,
 }
 
 /// A group of dynamic bodies connected by contacts and joints. No impulse
-/// leaves it, so groups are solved in any order, or at once, with the same
-/// result. Bodies that are not dynamic never connect two groups.
+/// leaves an island, so islands solve in parallel with bit-identical results.
 #[derive(Clone, Default)]
 struct Island {
     bodies: Range<usize>,
     touches: Range<usize>,
     links: Range<usize>,
-    /// Contact rows plus three for every joint.
+    weight: usize,
+    dormant: bool,
+}
+
+/// Reusable per-island working buffers for the Soft Step substep loop.
+#[derive(Default)]
+struct IslandRows {
+    moving: Vec<SolverBody>,
+    contacts: Vec<ContactConstraint>,
+    joint_states: Vec<JointState>,
+    joint_ws: JointWorkspace,
+    /// Maps each contact slot in `contacts` back to its global `touch` index.
+    touch_indices: Vec<u32>,
+}
+
+/// Consecutive active islands dispatched together to one worker thread.
+struct Task {
+    islands: Range<usize>,
     weight: usize,
 }
 
-/// Rows and moving bodies of the island being solved.
+/// Sparse cross-island results merged deterministically after workers join.
 #[derive(Default)]
-struct Rows {
-    moving: Vec<Moving>,
-    /// Local indices of every touch, then of every link.
-    locals: Vec<Local>,
-    contacts: Vec<ContactRow>,
-    joints: Vec<JointRow>,
+struct Shared {
+    /// `(touch_idx, body_global, support_global, normal_toward_body)` for
+    /// kinematic bodies touched by multiple islands.
+    supports: Vec<(u32, u32, u32, V)>,
+    /// Earliest failing `(body_global, message)` across parallel islands.
+    error: Option<(usize, String)>,
 }
 
-/// Buffers that keep their memory from solve to solve and from tick to tick.
-/// They carry no state: every pass fills them anew. Without them each solve
-/// asks the system for megabytes of fresh memory.
+impl Shared {
+    fn record_error(&mut self, body_idx: usize, err: String) {
+        if self.error.as_ref().is_none_or(|(old, _)| body_idx < *old) {
+            self.error = Some((body_idx, err));
+        }
+    }
+}
+
+/// Reusable per-color joint batch for large jointed islands.
+#[derive(Default)]
+struct JointColorBatch {
+    /// Contiguous [`JointRow`]s for all active joints in this color, with
+    /// `row.pair` mapped to `(0, 1)` for conflict-free 2-body local solves.
+    rows: Vec<JointRow>,
+    /// `(row_range, orig_pair, local_joint_state_index)` per active joint in this color.
+    groups: Vec<(Range<usize>, LocalPair, u32)>,
+}
+
+/// Reusable large-island graph-colored wide-SoA solver workspace retained inside
+/// [`Scratch`] across ticks for zero per-tick heap allocations after warmup.
+#[derive(Default)]
+struct LargeIslandScratch {
+    rows: IslandRows,
+    color_graph: ColorGraph,
+    /// One reusable [`WideColorBatch`] per active parallel contact color.
+    wide_batches: Vec<WideColorBatch>,
+    /// One reusable [`JointColorBatch`] per active parallel joint color.
+    joint_batches: Vec<JointColorBatch>,
+    /// Serial fallback bucket for overflow joints.
+    joint_overflow: JointColorBatch,
+    /// Pre-resolved local `(a, b)` body indices for every touch in the large island.
+    touch_pairs: Vec<LocalPair>,
+    /// Pre-resolved local `(a, b)` body indices for every joint in the large island.
+    joint_pairs: Vec<LocalPair>,
+    /// `global_body_idx -> local_moving_idx` lookup for non-active bodies in a
+    /// large island (`NONE` when unmapped). Always reset via `non_active_dirty`.
+    non_active_local: Vec<u32>,
+    /// Global indices touched in `non_active_local` so reset is `O(K)`.
+    non_active_dirty: Vec<u32>,
+}
+
+/// Reusable scratch memory kept on the calling thread between ticks.
+/// Carries zero simulation state: every tick refills all buffers from scratch.
 #[derive(Default)]
 pub(super) struct Scratch {
-    /// The memory of `Memory::patches` between ticks, with the patches of the
-    /// last solve. `recall` drops those that no longer hold.
-    patches: Vec<Witnessed>,
-    /// The bodies and the ground those patches belong to.
-    known: Vec<mesh::Identity>,
-    /// The place of each of those bodies in the world.
-    list: Vec<u32>,
-    ground: Option<Ground>,
-    plane: Option<Plane>,
-    near: Near,
-    candidates: Vec<Pair>,
+    /// Memory of `Memory::patches` between ticks (always cleared).
+    pub(super) patches: Vec<Witnessed>,
     earlier: Vec<Witnessed>,
     fresh: Vec<usize>,
     unseen: Vec<(Pair, Observation)>,
+    pending_sensors: Vec<Pair>,
+    pending_kinematic: Vec<Pair>,
     touches: Vec<Touch>,
+    has_resting_support: Vec<bool>,
     parent: Vec<usize>,
-    /// The island of each body, then its index among the island's bodies.
+    /// Island index of each body, then its local index inside that island.
     slot: Vec<u32>,
     islands: Vec<Island>,
     island_bodies: Vec<u32>,
     island_touches: Vec<u32>,
     island_links: Vec<u32>,
     tasks: Vec<Task>,
-    large: Vec<Rows>,
+    large_island_indices: Vec<usize>,
+    large_scratch: LargeIslandScratch,
+    check_rows: Vec<JointRow>,
+    touch_results: Vec<Option<(Pair, Contact, f64)>>,
+    exported: Vec<Option<CachedManifold>>,
+    dormant_manifolds: Vec<CachedManifold>,
+    /// Per-active-island state held across drift in the per-substep path.
+    substep_islands: Vec<IslandRows>,
+    active_island_indices: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -606,485 +199,470 @@ impl Scratch {
         fn of<T>(list: &Vec<T>) -> usize {
             list.capacity() * size_of::<T>()
         }
+        fn island_rows(r: &IslandRows) -> usize {
+            let IslandRows {
+                moving,
+                contacts,
+                joint_states,
+                joint_ws,
+                touch_indices,
+            } = r;
+            of(moving) + of(contacts) + of(joint_states) + of(&joint_ws.rows) + of(touch_indices)
+        }
+        fn joint_batch(b: &JointColorBatch) -> usize {
+            of(&b.rows) + of(&b.groups)
+        }
+        fn wide_batch(b: &WideColorBatch) -> usize {
+            of(&b.blocks) + of(&b.multi)
+        }
         let Self {
-            patches, known, list, ground: _, plane: _, near, candidates, earlier, fresh, unseen, touches, parent, slot,
-            islands, island_bodies, island_touches, island_links, tasks, large,
+            patches,
+            earlier,
+            fresh,
+            unseen,
+            pending_sensors,
+            pending_kinematic,
+            touches,
+            has_resting_support,
+            parent,
+            slot,
+            islands,
+            island_bodies,
+            island_touches,
+            island_links,
+            tasks,
+            large_island_indices,
+            large_scratch,
+            check_rows,
+            touch_results,
+            exported,
+            dormant_manifolds,
+            substep_islands,
+            active_island_indices,
         } = self;
-        let Near { valid: _, bounds, padded, pairs, ground } = near;
-        let rows = |Rows { moving, locals, contacts, joints }: &Rows| {
-            of(moving) + of(locals) + of(contacts) + of(joints)
-        };
-        of(patches) + of(known) + of(list) + of(candidates) + of(earlier) + of(fresh) + of(unseen) + of(touches)
-            + of(parent) + of(slot) + of(islands) + of(island_bodies) + of(island_touches) + of(island_links)
-            + of(tasks) + of(large) + of(bounds) + of(padded) + of(pairs) + of(ground)
-            + large.iter().map(rows).sum::<usize>()
-    }
-}
-
-/// Flat ground as far as contacts depend on it. Other ground has none, so
-/// nothing about it is remembered.
-#[derive(Clone, Copy, PartialEq)]
-struct Ground(u32);
-
-impl Ground {
-    fn of(terrain: &Terrain) -> Option<Self> {
-        surface::plane(terrain).then(|| Self(terrain.elevation.to_bits()))
+        let LargeIslandScratch {
+            rows,
+            color_graph,
+            wide_batches,
+            joint_batches,
+            joint_overflow,
+            touch_pairs,
+            joint_pairs,
+            non_active_local,
+            non_active_dirty,
+        } = large_scratch;
+        of(patches)
+            + of(earlier)
+            + of(fresh)
+            + of(unseen)
+            + of(pending_sensors)
+            + of(pending_kinematic)
+            + of(touches)
+            + of(has_resting_support)
+            + of(parent)
+            + of(slot)
+            + of(islands)
+            + of(island_bodies)
+            + of(island_touches)
+            + of(island_links)
+            + of(tasks)
+            + of(large_island_indices)
+            + island_rows(rows)
+            + color_graph.bytes()
+            + of(wide_batches)
+            + wide_batches.iter().map(wide_batch).sum::<usize>()
+            + of(joint_batches)
+            + joint_batches.iter().map(joint_batch).sum::<usize>()
+            + joint_batch(joint_overflow)
+            + of(touch_pairs)
+            + of(joint_pairs)
+            + of(non_active_local)
+            + of(non_active_dirty)
+            + of(check_rows)
+            + of(touch_results)
+            + of(exported)
+            + of(dormant_manifolds)
+            + of(substep_islands)
+            + substep_islands.iter().map(island_rows).sum::<usize>()
+            + of(active_island_indices)
     }
 }
 
 impl Scratch {
-    /// The patches that still hold at the start of a tick. A patch follows
-    /// from two definitions and two poses, and the poses are compared later.
-    /// So this is a memory of results, not state: with none of it, after a
-    /// restore or in another world, the tick computes the same patches.
-    /// `list` holds the place of each body in the world. A tick that visits
-    /// other bodies than the last one finds them by it.
-    pub(super) fn recall(&mut self, scene: &Scene, bodies: &[Rigid], list: &[u32]) -> Vec<Witnessed> {
-        self.near.valid = false;
-        self.earlier.clear();
+    /// Take the retained patch buffer for this tick (cleared, keeping capacity).
+    pub(super) fn take_patches(&mut self) -> Vec<Witnessed> {
         let mut patches = std::mem::take(&mut self.patches);
-        if self.plane != scene.config.plane {
-            patches.clear();
-            return patches;
-        }
-        let end = bodies.len() - 1;
-        let grounded = self.ground.is_some() && self.ground == Ground::of(scene.terrain);
-        // The present index of every earlier body that is still what it was.
-        let mut next = 0;
-        let mut now = Vec::with_capacity(self.known.len() + 1);
-        for (known, &place) in self.known.iter().zip(&self.list) {
-            while list.get(next).is_some_and(|&p| p < place) {
-                next += 1;
-            }
-            let same = list.get(next) == Some(&place) && bodies[next].body.is(known);
-            now.push(same.then_some(next));
-        }
-        now.push(grounded.then_some(end));
-        patches.retain_mut(|w| {
-            let (Some(i), Some(j)) = (now[w.pair.0], now[w.pair.1]) else { return false };
-            w.pair = (i, j);
-            true
-        });
+        patches.clear();
+        self.earlier.clear();
         patches
     }
-    pub(super) fn near(&self) -> &Near {
-        &self.near
-    }
-    pub(super) fn keep(&mut self, patches: Vec<Witnessed>, scene: &Scene, bodies: &[Rigid], list: &[u32]) {
+    /// Take patch memory back at the end of a tick without retaining any patch.
+    pub(super) fn keep(&mut self, mut patches: Vec<Witnessed>) {
+        patches.clear();
         self.patches = patches;
-        self.list.clear();
-        self.list.extend_from_slice(list);
-        self.ground = Ground::of(scene.terrain);
-        self.plane = scene.config.plane;
-        let end = bodies.len() - 1;
-        self.known.truncate(end);
-        for (k, r) in bodies[..end].iter().enumerate() {
-            match self.known.get_mut(k) {
-                Some(known) if r.body.is(known) => {}
-                Some(known) => *known = r.body.identity(),
-                None => self.known.push(r.body.identity()),
-            }
-        }
+        self.earlier.clear();
     }
-}
-
-/// Consecutive islands that one worker solves in one go.
-struct Task {
-    islands: Range<usize>,
-    weight: usize,
-    /// The prepared rows of a single large island.
-    large: Option<usize>,
-}
-
-/// What a worker leaves for the caller, because it concerns bodies that
-/// several islands touch. Both are rare.
-#[derive(Default)]
-struct Shared {
-    woken: Vec<u32>,
-    /// Touch, body, its partner and the normal toward the body.
-    supports: Vec<(u32, u32, u32, V)>,
-}
-
-/// One solve, as every worker sees it.
-struct Pass<'s, 'a> {
-    scene: &'s Scene<'s>,
-    /// Read the timed solve's note at `joint_rows`.
-    timed: bool,
-    bodies: SyncMutPtr<Rigid<'a>>,
-    seen: SyncMutPtr<(Pair, Observation)>,
-    motors: SyncMutPtr<f64>,
-    impulses: SyncMutPtr<[V; 2]>,
-    patches: &'s [Witnessed],
-    touches: &'s [Touch],
-    slot: &'s [u32],
-    island_bodies: &'s [u32],
-    island_touches: &'s [u32],
-    island_links: &'s [u32],
-    shared: Mutex<Shared>,
 }
 
 thread_local! {
     /// Kept by every worker for as long as it lives. Only islands below
-    /// `ROWS_PARALLEL_THRESHOLD` come here, so it stays below two megabytes.
-    static ROWS: RefCell<Rows> = RefCell::default();
+    /// `LARGE_ISLAND_GRAPH_THRESHOLD` come here, so it stays small.
+    static ISLAND_ROWS: RefCell<IslandRows> = RefCell::default();
 }
 
-impl<'a> Pass<'_, 'a> {
-    /// Workers write only to the dynamic bodies of the island they solve, at
-    /// its end, and read no dynamic body of another island.
-    fn body(&self, i: usize) -> &Rigid<'a> {
-        // SAFETY: Indices come from the validated scene. See above for races.
-        unsafe { &*self.bodies.add(i) }
-    }
+const NONE: u32 = u32::MAX;
+const ACTIVE: u32 = NONE - 1;
 
-    fn touching(&self, island: &Island) -> impl ExactSizeIterator<Item = (u32, &Touch)> {
-        self.island_touches[island.touches.clone()]
-            .iter()
-            .map(|&t| (t, &self.touches[t as usize]))
-    }
+#[inline]
+fn find_cached(cached: &[CachedManifold], a: &str, b: &str) -> u32 {
+    cached
+        .binary_search_by(|m| m.key().cmp(&(a, b)))
+        .ok()
+        .map_or(u32::MAX, |i| i as u32)
+}
 
-    /// Gather the moving bodies of an island and build its contact rows.
-    fn prepare(&self, island: &Island, rows: &mut Rows) {
-        let Rows { moving, locals, contacts, joints } = rows;
-        moving.clear();
-        locals.clear();
-        contacts.clear();
-        joints.clear();
-        for &i in &self.island_bodies[island.bodies.clone()] {
-            moving.push(Moving::new(self.body(i as usize), i as usize));
+#[inline]
+fn body_still(sb: &SolverBody) -> bool {
+    if sb.dynamic {
+        sb.sleeping && !sb.woken
+    } else {
+        sb.v == V::ZERO && sb.w == V::ZERO
+    }
+}
+
+/// Build `SolverBody` array, `ContactConstraint`s, and `JointState`s for one island.
+#[allow(clippy::too_many_arguments)]
+unsafe fn prepare_island_ptr<'a>(
+    scene: &Scene,
+    bodies: &SyncMutPtr<Rigid<'a>>,
+    patches: &[Witnessed],
+    touches: &[Touch],
+    slot: &[u32],
+    island_bodies: &[u32],
+    island_touches: &[u32],
+    island_links: &[u32],
+    impulses: &SyncMutPtr<[V; 2]>,
+    cached_manifolds: &[CachedManifold],
+    island: &Island,
+    hertz: f64,
+    h: f64,
+    rows: &mut IslandRows,
+) {
+    let body = |i: usize| -> &Rigid<'a> {
+        // SAFETY: Dynamic bodies belong exclusively to this island; non-dynamic are read-only.
+        unsafe { &*bodies.add(i) }
+    };
+    let IslandRows {
+        moving,
+        contacts,
+        joint_states,
+        joint_ws,
+        touch_indices,
+    } = rows;
+    moving.clear();
+    contacts.clear();
+    joint_states.clear();
+    joint_ws.clear();
+    touch_indices.clear();
+
+    for &i in &island_bodies[island.bodies.clone()] {
+        moving.push(body(i as usize).to_solver_body(i as usize));
+    }
+    let dynamic_count = moving.len();
+    let local = |i: usize, moving: &mut Vec<SolverBody>| -> u32 {
+        let r = body(i);
+        if r.dynamic() && !r.sleeping {
+            return slot[i];
         }
-        // A body that is not dynamic has no inverse mass, so no row changes
-        // it. Any number of copies stand for it equally well.
-        let dynamic = moving.len();
-        let mut local = |i: usize| {
-            let r = self.body(i);
-            if r.dynamic() {
-                return self.slot[i];
+        // Reuse existing non-active slot if already cloned for this island.
+        for (idx, m) in moving[dynamic_count..].iter().enumerate() {
+            if m.global == i as u32 {
+                return (dynamic_count + idx) as u32;
             }
-            if moving.len() == dynamic || moving.last().is_some_and(|m| m.global != i as u32) {
-                moving.push(Moving::new(r, i));
-            }
-            (moving.len() - 1) as u32
-        };
-        let mut count = 0;
-        for (_, touch) in self.touching(island) {
-            let (i, j) = self.patches[touch.patch as usize].pair;
-            locals.push((local(i), local(j)));
-            count += touch.rows as usize;
         }
-        for &l in &self.island_links[island.links.clone()] {
-            let (i, j) = self.scene.links[l as usize].pair;
-            locals.push((local(i), local(j)));
-        }
-        contacts.reserve(count);
-        let touches = &self.island_touches[island.touches.clone()];
-        if count >= ROWS_PARALLEL_THRESHOLD && threads() > 1 {
-            // One island may hold most of the scene. Its rows are solved in
-            // order, but each is built from the bodies alone.
-            let first = touches
-                .iter()
-                .scan(0, |next, &t| {
-                    let first = *next;
-                    *next += self.touches[t as usize].rows as usize;
-                    Some(first)
-                })
-                .collect::<Vec<_>>();
-            let out = SyncMutPtr::new(contacts.spare_capacity_mut());
-            crate::parallel::par_ranges(touches.len(), 2, 16, |range| {
-                for k in range {
-                    let mut at = first[k];
-                    self.rows(&self.touches[touches[k] as usize], locals[k], |row| {
-                        // SAFETY: Every touch owns the rows from its first on.
-                        unsafe { (*out.add(at)).write(row) };
-                        at += 1;
-                    });
-                }
-            });
-            // SAFETY: The ranges covered every touch, so every row is written.
-            // `rows` makes exactly as many as the touch announces.
-            unsafe { contacts.set_len(count) };
+        let sb = if r.dynamic() {
+            r.to_immovable_solver_body(i)
         } else {
-            for (&t, &pair) in touches.iter().zip(&*locals) {
-                self.rows(&self.touches[t as usize], pair, |row| contacts.push(row));
-            }
-        }
-        // With zero initial bias and no positional error, every correction
-        // remains zero in every pass. Keep the velocity solve unchanged.
-        if island.links.is_empty() && contacts.iter().all(|c| c.normal.position == Some(0.)) {
-            for contact in contacts {
-                contact.normal.position = None;
-            }
-        }
+            r.to_solver_body(i)
+        };
+        moving.push(sb);
+        (moving.len() - 1) as u32
+    };
+
+    let damping_ratio = f64::from(scene.config.contact_damping_ratio);
+    let contact_speed = f64::from(scene.config.contact_speed);
+
+    for &t_idx in &island_touches[island.touches.clone()] {
+        let touch = &touches[t_idx as usize];
+        let Witnessed {
+            pair: (i, j),
+            ref patch,
+            ..
+        } = patches[touch.patch as usize];
+        let pair = (local(i, moving), local(j, moving));
+        let (a_rig, b_rig) = (body(i), body(j));
+        let friction = (f64::from(a_rig.body.friction) * f64::from(b_rig.body.friction)).sqrt();
+        let restitution = f64::from(a_rig.body.restitution.max(b_rig.body.restitution));
+        let cached = (touch.cached != u32::MAX).then(|| &cached_manifolds[touch.cached as usize]);
+        let c = ContactConstraint::prepare(
+            pair,
+            (i, j),
+            t_idx,
+            &moving[pair.0 as usize],
+            &moving[pair.1 as usize],
+            patch,
+            friction,
+            restitution,
+            hertz,
+            damping_ratio,
+            contact_speed,
+            SLOP,
+            h,
+            cached,
+        );
+        contacts.push(c);
+        touch_indices.push(t_idx);
     }
 
-    fn rows(&self, touch: &Touch, local: Local, mut add: impl FnMut(ContactRow)) {
-        let Witnessed { pair: (i, j), ref patch, .. } = self.patches[touch.patch as usize];
-        let (a, b) = (self.body(i), self.body(j));
-        let jointed = |k: usize| self.scene.jointed.get(k) == Some(&true);
-        let closing = (jointed(i) || jointed(j)).then_some(self.scene.dt);
-        let mut add = |contact| add(ContactRow::new(local, a, b, contact, touch.slop, closing));
-        let witnesses = patch.contacts();
-        if touch.rows as usize > witnesses.len()
-            && let Some(c) = patch.deepest()
-        {
-            let p = witnesses.iter().map(|w| w.p).sum::<V>() / (witnesses.len() as f64);
-            add(Contact { p, ..c });
-        }
-        for &contact in witnesses {
-            add(contact);
-        }
-    }
-
-    /// Solve a prepared island and write its bodies back.
-    fn finish(&self, island: &Island, rows: &mut Rows) {
-        let Rows { moving, locals, contacts, joints } = rows;
-        if self.timed && !self.scene.warm.is_empty() {
-            let mut first = 0;
-            for (_, touch) in self.touching(island) {
-                let contact = &mut contacts[first];
-                first += touch.rows as usize;
-                let warm = &self.scene.warm;
-                let pair = self.patches[touch.patch as usize].pair;
-                let Ok(k) = warm.binary_search_by(|w| w.0.cmp(&pair)) else {
-                    continue;
-                };
-                let (_, normal, load) = warm[k];
-                let (a, b) = pair_mut(moving, contact.pair);
-                let row = &mut contact.normal;
-                if normal.dot(row.axis.n) > 0.999
-                    && row.axis.speed(a, b).abs() < 0.25
-                    && load * row.axis.inverse_mass < 1.
-                {
-                    row.axis.apply(a, b, load);
-                    row.impulse = load;
-                }
-            }
-        }
-        let links = &self.island_links[island.links.clone()];
-        joint_rows(self, links, &locals[island.touches.len()..], moving, joints);
-        for joint in &*joints {
-            if joint.row.impulse != 0. {
-                let (a, b) = pair_mut(moving, joint.pair);
-                joint.row.axis.apply(a, b, joint.row.impulse);
-            }
-        }
-        for _ in 0..self.scene.config.iterations {
-            // Angular rows are strongly coupled to the pin through the two
-            // bodies: a stop turns a limb about its own centre and the pin
-            // must pull the anchor back. Relax such a joint a few times
-            // before moving on. A plain ball or rope needs one pass.
-            for group in joints.chunk_by_mut(|x, y| x.joint == y.joint) {
-                let (a, b) = pair_mut(moving, group[0].pair);
-                let sweeps = if group.len() > 3 { JOINT_SWEEPS } else { 1 };
-                for _ in 0..sweeps {
-                    for joint in group.iter_mut() {
-                        joint.row.solve(a, b);
-                    }
-                }
-            }
-            for contact in &mut *contacts {
-                let (a, b) = pair_mut(moving, contact.pair);
-                contact.solve(a, b);
-            }
-        }
-        for joint in &*joints {
-            let axis = &joint.row.axis;
-            let k = joint.joint as usize;
-            // SAFETY: A joint belongs to one island, and one worker solves it.
-            match joint.role {
-                Role::Motor => unsafe { *self.motors.add(k) += joint.row.impulse },
-                Role::Rigid if self.timed => {
-                    let [push, twist] = unsafe { &mut *self.impulses.add(k) };
-                    *push += axis.n * joint.row.impulse;
-                    if axis.n == V::ZERO {
-                        *twist += axis.ra * joint.row.impulse;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let dynamic = island.bodies.len();
-        for m in &moving[..dynamic] {
-            // SAFETY: A dynamic body belongs to one island, and nothing else
-            // reads or writes it during the pass.
-            let r = unsafe { &mut *self.bodies.add(m.global as usize) };
-            (r.v, r.w) = (m.v, m.w);
-            (r.linear_bias, r.angular_bias) = (m.linear_bias, m.angular_bias);
-            if m.woken {
-                r.wake();
-            }
-        }
-        for m in &moving[dynamic..] {
-            if m.woken && self.body(m.global as usize).sleeping {
-                self.share(|s| s.woken.push(m.global));
-            }
-        }
-        let mut contacts = contacts.iter();
-        for (t, touch) in self.touching(island) {
-            let (i, j) = self.patches[touch.patch as usize].pair;
-            for contact in contacts.by_ref().take(touch.rows as usize) {
-                let (a, b) = contact.pair;
-                let axis = &contact.normal.axis;
-                if axis.speed(&moving[a as usize], &moving[b as usize]) <= 0.10 {
-                    for (i, j, n) in [(i, j, axis.n), (j, i, -axis.n)] {
-                        let r = self.body(i);
-                        if r.dynamic() {
-                            let y = n.dot(r.up);
-                            // SAFETY: As for the write above.
-                            unsafe { &mut *self.bodies.add(i) }.mark_support(j, y);
-                        } else if r.body.kind == BodyKind::Kinematic {
-                            self.share(|s| s.supports.push((t, i as u32, j as u32, n)));
-                        }
-                    }
-                }
-                // SAFETY: Only this island holds the pair.
-                unsafe { (*self.seen.add(touch.seen as usize)).1.impulse += contact.normal.impulse };
-            }
-        }
-    }
-
-    fn share(&self, add: impl FnOnce(&mut Shared)) {
-        add(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()));
+    for &l_idx in &island_links[island.links.clone()] {
+        let link = &scene.links[l_idx as usize];
+        let pair = (local(link.pair.0, moving), local(link.pair.1, moving));
+        // SAFETY: Each joint belongs exclusively to this island.
+        let stored = unsafe { *impulses.add(l_idx as usize) };
+        joint_states.push(JointState::from_impulses(pair, l_idx, stored));
     }
 }
 
-pub(super) fn solve(
+/// Propagate wakefulness deterministically before island construction:
+/// - Any enabled joint that violates `JOINT_REST`, drives a motor, or has one
+///   awake dynamic end wakes both dynamic ends transitively.
+/// - Moving non-frame kinematic partners approaching a sleeper wake it.
+/// - Awake dynamic bodies wake touching sleepers when supporting the sleeper,
+///   moving/closing fast enough (`|v| > 0.20 m/s` or closing `> 0.08 m/s`),
+///   heavier (`> 2x` mass), or sharing a `Body.frame`. Gently rolling top-layer
+///   bodies (`|v| <= 0.20 m/s`) solve cleanly against sleeping supports below
+///   without waking an entire settled granular pile.
+fn propagate_wake(
     scene: &Scene,
     bodies: &mut [Rigid],
-    seen: &mut Observations,
-    memory: &mut Memory,
-    timed: bool,
-) -> Result<()> {
-    for r in bodies.iter_mut() {
-        r.support = None;
-    }
-    let Memory { patches, scratch, .. } = memory;
-    scene.touching(bodies, &mut scratch.near, &mut scratch.candidates)?;
-    let Scratch { earlier, fresh, candidates, .. } = scratch;
-    std::mem::swap(patches, earlier);
-    patches.clear();
-    fresh.clear();
-    patches.reserve(candidates.len());
-    let mut cursor = 0;
-    for &mut pair @ (i, j) in candidates {
-        let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
-        while earlier.get(cursor).is_some_and(|w| w.pair < pair) {
-            cursor += 1;
-        }
-        let patch = match earlier.get(cursor) {
-            Some(w) if w.pair == pair && w.poses == poses => w.patch,
-            _ => {
-                fresh.push(patches.len());
-                Patch::default()
-            }
-        };
-        patches.push(Witnessed { pair, poses, patch });
-    }
-    // Contact generation reads poses and writes nothing shared, so the
-    // pairs that moved may be examined on any number of threads.
-    scene.examine(bodies, patches, fresh);
-    touch(bodies, seen, patches, scratch)?;
-    islands(scene, bodies, memory, timed);
-    solve_islands(scene, bodies, seen, memory, timed);
-    finish_solve(scene, bodies)
-}
-
-/// Record every touching pair and list those whose contacts need solving.
-/// Pairs are visited in order, because a moving platform wakes bodies here.
-fn touch(
-    bodies: &mut [Rigid],
-    seen: &mut Observations,
     patches: &[Witnessed],
-    scratch: &mut Scratch,
-) -> Result<()> {
-    let Scratch { unseen, touches, .. } = scratch;
-    unseen.clear();
-    touches.clear();
-    let mut cursor = 0;
-    for (k, Witnessed { pair, patch, .. }) in patches.iter().enumerate() {
-        let (pair @ (i, j), Some(c)) = (*pair, patch.deepest()) else { continue };
-        let [a, b] = bodies.get_disjoint_mut([i, j]).expect("distinct validated body indices");
-        let sensor = a.body.sensor || b.body.sensor;
-        seen.advance(&mut cursor, pair);
-        match seen.0.get_mut(cursor) {
-            Some((known, obs)) if *known == pair => obs.deepen(c),
-            _ => unseen.push((pair, Observation { contact: c, sensor, impulse: 0. })),
-        }
-        if sensor {
+    touches: &[Touch],
+    check_rows: &mut Vec<JointRow>,
+) {
+    // 1. Wake sleeping jointed pairs when a motor, spring, or snapped kinematic
+    //    violates dormancy.
+    for link in &scene.links {
+        let (i, j) = link.pair;
+        if !bodies[i].enabled || !bodies[j].enabled {
             continue;
         }
-        if b.body.kind == BodyKind::Kinematic
-            && (b.v != V::ZERO || b.w != V::ZERO)
-            && a.frame != Some(j)
-        {
-            a.wake();
+        let any_sleeper = (bodies[i].dynamic() && bodies[i].sleeping)
+            || (bodies[j].dynamic() && bodies[j].sleeping);
+        if !any_sleeper {
+            continue;
         }
-        if a.body.kind == BodyKind::Kinematic
-            && (a.v != V::ZERO || a.w != V::ZERO)
-            && b.frame != Some(i)
-        {
-            b.wake();
-        }
-        let resting = (!a.dynamic() || a.sleeping) && (!b.dynamic() || b.sleeping);
-        let witnesses = patch.contacts();
-        if (a.dynamic() || b.dynamic()) && (!resting || c.gap < -MARGIN) {
-            // A redundant row through a coplanar patch's centroid handles a
-            // symmetric load before corner rows. This reduces the tendency of
-            // sequential corner impulses to rotate a balanced box stack.
-            let flat = witnesses.len() > 1
-                && witnesses
-                    .iter()
-                    .all(|w| w.n.dot(c.n) > 0.99999 && (w.gap - c.gap).abs() < SLOP);
-            touches.push(Touch {
-                patch: k as u32,
-                seen: 0,
-                rows: witnesses.len() as u32 + u32::from(flat),
-                // A checkpoint rounds the last micrometre of separation.
-                // Preserve a sleeping pair within the contact skin instead of
-                // waking every frame.
-                slop: if a.sleeping || b.sleeping { MARGIN } else { SLOP },
-            });
-        } else {
-            for w in witnesses {
-                a.mark_support(j, w.n.dot(a.up));
-                b.mark_support(i, (-w.n).dot(b.up));
+        let sa = bodies[i].to_solver_body(i);
+        let sb = bodies[j].to_solver_body(j);
+        if joint_solver::wakes_dormant(link.joint, &sa, &sb, scene.h, scene.tick_dt, check_rows) {
+            if bodies[i].dynamic() {
+                bodies[i].wake();
+            }
+            if bodies[j].dynamic() {
+                bodies[j].wake();
             }
         }
     }
-    if !unseen.is_empty() {
-        seen.0.append(unseen);
-        seen.0.sort_unstable_by_key(|(pair, _)| *pair);
-        seen.check()?;
-    }
-    let mut cursor = 0;
+
+    // 2. Wake sleepers approached within tick_dt by moving non-frame kinematics.
+    let wake_speed_sq = 0.20 * 0.20;
+    let wake_closing = 0.08;
     for t in touches {
-        seen.advance(&mut cursor, patches[t.patch as usize].pair);
-        t.seen = cursor as u32;
+        let Witnessed {
+            pair: (i, j),
+            patch,
+            ..
+        } = &patches[t.patch as usize];
+        let Some(c) = patch.deepest() else { continue };
+        let (a_dyn, b_dyn) = (bodies[*i].dynamic(), bodies[*j].dynamic());
+        if a_dyn && !b_dyn && bodies[*i].sleeping && bodies[*i].frame != Some(*j) {
+            let b = &bodies[*j];
+            if b.v != V::ZERO || b.w != V::ZERO {
+                let vb = b.v + b.w.cross(c.p - b.p);
+                if c.gap <= MARGIN || vb.dot(c.n) * scene.tick_dt >= c.gap - MARGIN {
+                    bodies[*i].wake();
+                }
+            }
+        } else if b_dyn && !a_dyn && bodies[*j].sleeping && bodies[*j].frame != Some(*i) {
+            let a = &bodies[*i];
+            if a.v != V::ZERO || a.w != V::ZERO {
+                let va = a.v + a.w.cross(c.p - a.p);
+                if c.gap <= MARGIN || va.dot(-c.n) * scene.tick_dt >= c.gap - MARGIN {
+                    bodies[*j].wake();
+                }
+            }
+        }
     }
-    Ok(())
+
+    // 3. Deterministic fixed-point wake propagation across joints and contacts.
+    let wakes_sleeper = |awake: &Rigid, sleeper: &Rigid, c: Contact, n_to_sleeper: V| -> bool {
+        let touching = c.gap <= MARGIN;
+        let va = awake.v + awake.w.cross(c.p - awake.p);
+        let closing = va.dot(n_to_sleeper);
+        let will_hit = touching || (closing > 0.0 && closing * scene.tick_dt >= c.gap - MARGIN);
+        if !will_hit {
+            return false;
+        }
+        let fast = awake.v.length_squared() > wake_speed_sq
+            || awake.w.length_squared() * awake.reach().powi(2) > wake_speed_sq
+            || closing > wake_closing;
+        if fast {
+            return true;
+        }
+        if !touching {
+            return false;
+        }
+        let supports_sleeper = n_to_sleeper.dot(sleeper.up) > 0.05;
+        let much_heavier = awake.mass_inv < 0.5 * sleeper.mass_inv;
+        let framed = awake.frame.is_some() || sleeper.frame.is_some();
+        supports_sleeper || much_heavier || framed
+    };
+
+    loop {
+        let mut changed = false;
+        for link in &scene.links {
+            let (i, j) = link.pair;
+            if !bodies[i].enabled
+                || !bodies[j].enabled
+                || !bodies[i].dynamic()
+                || !bodies[j].dynamic()
+            {
+                continue;
+            }
+            if !bodies[i].sleeping && bodies[j].sleeping {
+                bodies[j].wake();
+                changed = true;
+            } else if !bodies[j].sleeping && bodies[i].sleeping {
+                bodies[i].wake();
+                changed = true;
+            }
+        }
+        for t in touches {
+            let Witnessed {
+                pair: (i, j),
+                patch,
+                ..
+            } = &patches[t.patch as usize];
+            if !bodies[*i].dynamic() || !bodies[*j].dynamic() {
+                continue;
+            }
+            let (si, sj) = (bodies[*i].sleeping, bodies[*j].sleeping);
+            if si == sj {
+                continue;
+            }
+            let Some(c) = patch.deepest() else { continue };
+            if !si && sj {
+                // `i` awake, `j` sleeping; `c.n` points `j -> i`, so `-c.n` points toward `j`.
+                if wakes_sleeper(&bodies[*i], &bodies[*j], c, -c.n) {
+                    bodies[*j].wake();
+                    changed = true;
+                }
+            } else if si && !sj {
+                // `j` awake, `i` sleeping; `c.n` points `j -> i`, toward `i`.
+                if wakes_sleeper(&bodies[*j], &bodies[*i], c, c.n) {
+                    bodies[*i].wake();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
-/// Split the touching and jointed bodies into islands. Every island lists its
-/// bodies, touches and joints in the order of the whole scene.
-fn islands(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) {
-    let Scratch { touches, parent, slot, islands, island_bodies, island_touches, island_links, .. } =
-        &mut memory.scratch;
+/// Wake sleeping dynamic bodies under gravity that have neither a resting
+/// contact support nor an anchored joint chain holding them up.
+fn wake_unsupported_sleepers(
+    scene: &Scene,
+    bodies: &mut [Rigid],
+    has_resting_support: &[bool],
+    parent: &mut Vec<usize>,
+) {
+    if scene.gravity == V::ZERO {
+        return;
+    }
+    let n = bodies.len();
+    let held = if scene.links.is_empty() {
+        None
+    } else {
+        parent.clear();
+        parent.extend(0..n);
+        let mut anchored = bodies
+            .iter()
+            .enumerate()
+            .map(|(i, r)| r.enabled && (!r.dynamic() || has_resting_support[i]))
+            .collect::<Vec<_>>();
+        for link in &scene.links {
+            let (i, j) = link.pair;
+            if !bodies[i].enabled || !bodies[j].enabled {
+                continue;
+            }
+            let a = root(parent, i);
+            let b = root(parent, j);
+            let r = a.min(b);
+            parent[a.max(b)] = r;
+            anchored[r] = anchored[a] || anchored[b];
+        }
+        Some((0..n).map(|i| anchored[root(parent, i)]).collect::<Vec<_>>())
+    };
+    for (i, r) in bodies.iter_mut().enumerate() {
+        if r.enabled
+            && r.dynamic()
+            && r.sleeping
+            && r.body.gravity_scale != 0.0
+            && !has_resting_support[i]
+            && !held.as_ref().is_some_and(|h| h[i])
+        {
+            r.wake();
+        }
+    }
+}
+
+/// Partition touching and jointed dynamic bodies into connected islands.
+/// Every island lists its bodies, touches, and joints in scene order.
+#[allow(clippy::too_many_arguments)]
+fn build_islands(
+    scene: &Scene,
+    bodies: &[Rigid],
+    memory: &mut Memory,
+    weight_scale: usize,
+    timed: bool,
+) {
+    let Scratch {
+        touches,
+        parent,
+        slot,
+        islands,
+        island_bodies,
+        island_touches,
+        island_links,
+        ..
+    } = &mut memory.scratch;
     let patches = &memory.patches;
     let n = bodies.len();
     parent.clear();
     parent.extend(0..n);
-    // Marks a body of some island until the islands have numbers.
-    const NONE: u32 = u32::MAX;
-    const ACTIVE: u32 = NONE - 1;
     slot.clear();
     slot.resize(n, NONE);
+
+    let active_dyn = |k: usize| bodies[k].dynamic() && !bodies[k].sleeping;
     let mut unite = |(i, j): Pair| {
         let both = [i, j].map(|k| {
-            let dynamic = bodies[k].dynamic();
-            if dynamic {
+            let active = active_dyn(k);
+            if active {
                 slot[k] = ACTIVE;
             }
-            dynamic
+            active
         });
         if both == [true; 2] {
             let (a, b) = (root(parent, i), root(parent, j));
@@ -1102,7 +680,7 @@ fn islands(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) {
             memory.impulses[index] = [V::ZERO; 2];
         }
     }
-    // A root is the lowest index of its island, so it comes first.
+
     islands.clear();
     for i in 0..n {
         if slot[i] == NONE {
@@ -1116,37 +694,40 @@ fn islands(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) {
             slot[i] = slot[r];
         }
     }
-    // Count first, then give every island its ranges and fill them in order.
+
     let links = || (0u32..).zip(&scene.links).filter(|(_, l)| enabled(l.pair));
-    // A locked actor cannot move for the tick, so a joint may have no end that
-    // can. Its rows change no body, but they carry its remembered load through
-    // the solve. All such joints share one last island without bodies.
-    let still = islands.len();
-    let moves = |(i, j): Pair| bodies[i].dynamic() || bodies[j].dynamic();
-    if links().any(|(_, l)| !moves(l.pair)) {
+    let still_idx = islands.len();
+    let moves = |(i, j): Pair| active_dyn(i) || active_dyn(j);
+    if links().any(|(_, l)| !moves(l.pair))
+        || touches
+            .iter()
+            .any(|t| !moves(patches[t.patch as usize].pair))
+    {
         islands.push(Island::default());
     }
-    let island = |(i, j): Pair| match [i, j].into_iter().find(|&k| bodies[k].dynamic()) {
+    let island_of = |(i, j): Pair| match [i, j].into_iter().find(|&k| active_dyn(k)) {
         Some(k) => slot[k] as usize,
-        None => still,
+        None => still_idx,
     };
-    let mut active = 0;
+
+    let mut active = 0usize;
     for &k in slot.iter().filter(|&&k| k != NONE) {
         islands[k as usize].bodies.end += 1;
         active += 1;
     }
     for t in &*touches {
-        let island = &mut islands[island(patches[t.patch as usize].pair)];
+        let island = &mut islands[island_of(patches[t.patch as usize].pair)];
         island.touches.end += 1;
-        island.weight += t.rows as usize;
+        island.weight += (t.rows as usize) * weight_scale;
     }
-    let mut linked = 0;
+    let mut linked = 0usize;
     for (_, link) in links() {
-        let island = &mut islands[island(link.pair)];
+        let island = &mut islands[island_of(link.pair)];
         island.links.end += 1;
-        island.weight += 9;
+        island.weight += 9 * weight_scale;
         linked += 1;
     }
+
     let (mut b, mut t, mut l) = (0, 0, 0);
     for island in islands.iter_mut() {
         for (range, next) in [
@@ -1159,129 +740,2441 @@ fn islands(scene: &Scene, bodies: &[Rigid], memory: &mut Memory, timed: bool) {
             *next += count;
         }
     }
+
     fn fill(list: &mut [u32], range: &mut Range<usize>, value: u32) {
         list[range.end] = value;
         range.end += 1;
     }
-    for (list, count) in [(&mut *island_bodies, active), (&mut *island_touches, touches.len()), (&mut *island_links, linked)] {
+
+    for (list, count) in [
+        (&mut *island_bodies, active),
+        (&mut *island_touches, touches.len()),
+        (&mut *island_links, linked),
+    ] {
         list.clear();
         list.resize(count, 0);
     }
-    for (k, t) in (0u32..).zip(&*touches) {
-        fill(island_touches, &mut islands[island(patches[t.patch as usize].pair)].touches, k);
+    for (k, touch) in (0u32..).zip(&*touches) {
+        fill(
+            island_touches,
+            &mut islands[island_of(patches[touch.patch as usize].pair)].touches,
+            k,
+        );
     }
     for (k, link) in links() {
-        fill(island_links, &mut islands[island(link.pair)].links, k);
+        fill(island_links, &mut islands[island_of(link.pair)].links, k);
     }
-    for (i, slot) in (0u32..).zip(slot.iter_mut()).filter(|(_, s)| **s != NONE) {
-        let bodies = &mut islands[*slot as usize].bodies;
-        *slot = bodies.len() as u32;
-        fill(island_bodies, bodies, i);
+    for (i, s) in (0u32..).zip(slot.iter_mut()).filter(|(_, s)| **s != NONE) {
+        let b_range = &mut islands[*s as usize].bodies;
+        *s = b_range.len() as u32;
+        fill(island_bodies, b_range, i);
     }
 }
 
-/// Solve every island. All floating-point operations of one island run in the
-/// order of the whole scene, so neither the threads nor the order of the
-/// islands can show in the result.
-fn solve_islands(
+/// Mark dormant islands (all dynamic bodies asleep, no moving non-dynamic
+/// partners outside their reference frame, no waking joints), recording their
+/// resting observations/supports and preserving their cached warm-start manifolds.
+#[allow(clippy::too_many_arguments)]
+fn classify_dormant_islands(
+    scene: &Scene,
+    bodies: &mut [Rigid],
+    memory: &mut Memory,
+    cached_manifolds: &[CachedManifold],
+    frame_traj: Option<&FrameTraj>,
+) -> Result<()> {
+    let Scratch {
+        touches,
+        islands,
+        island_bodies,
+        island_touches,
+        island_links,
+        unseen,
+        check_rows,
+        dormant_manifolds,
+        ..
+    } = &mut memory.scratch;
+    let patches = &memory.patches;
+    dormant_manifolds.clear();
+
+    for island in islands.iter_mut() {
+        if !island.bodies.is_empty() {
+            // Active islands contain only awake dynamic bodies (sleeping bodies
+            // were partitioned into the dormant `island.bodies.is_empty()` bucket).
+            island.dormant = false;
+            continue;
+        }
+        // Dormant bucket: sleeping-only contacts and sleeping/immovable joints.
+        // Record resting observations, supports, and preserve cached manifolds
+        // and joint impulses verbatim with zero solver work.
+        island.dormant = true;
+        island.weight = 0;
+        for &t_idx in &island_touches[island.touches.clone()] {
+            let touch = &touches[t_idx as usize];
+            let Witnessed {
+                pair: pair @ (i, j),
+                ref patch,
+                ..
+            } = patches[touch.patch as usize];
+            if let Some(c) = patch.deepest()
+                && c.gap <= MARGIN
+            {
+                unseen.push((
+                    pair,
+                    Observation {
+                        contact: c,
+                        sensor: false,
+                        impulse: 0.0,
+                    },
+                ));
+                let [a, b] = bodies
+                    .get_disjoint_mut([i, j])
+                    .expect("distinct validated body indices");
+                for w in patch.contacts() {
+                    if w.gap <= MARGIN {
+                        a.mark_support(j, w.n.dot(a.up));
+                        b.mark_support(i, (-w.n).dot(b.up));
+                    }
+                }
+                if touch.cached != u32::MAX && (a.dynamic() || b.dynamic()) {
+                    dormant_manifolds.push(cached_manifolds[touch.cached as usize].clone());
+                }
+            }
+        }
+    }
+    let _ = (scene, frame_traj, island_bodies, island_links, check_rows);
+    Ok(())
+}
+
+/// Record touching pairs from `patches` into `unseen` (sensors / non-dynamic),
+/// `pending_*` (end-of-tick checks), `has_resting_support`, and `touches`.
+#[allow(clippy::too_many_arguments)]
+fn collect_touches(
+    bodies: &mut [Rigid],
+    patches: &[Witnessed],
+    cached_manifolds: &[CachedManifold],
+    scratch: &mut Scratch,
+    allow_deferred_checks: bool,
+) {
+    let Scratch {
+        unseen,
+        pending_sensors,
+        pending_kinematic,
+        touches,
+        has_resting_support,
+        ..
+    } = scratch;
+    unseen.clear();
+    pending_sensors.clear();
+    pending_kinematic.clear();
+    touches.clear();
+    has_resting_support.clear();
+    has_resting_support.resize(bodies.len(), false);
+
+    for (k, Witnessed { pair, patch, .. }) in patches.iter().enumerate() {
+        let pair @ (i, j) = *pair;
+        let sensor = bodies[i].body.sensor || bodies[j].body.sensor;
+        if sensor {
+            if let Some(c) = patch.deepest()
+                && c.gap <= MARGIN
+            {
+                unseen.push((
+                    pair,
+                    Observation {
+                        contact: c,
+                        sensor: true,
+                        impulse: 0.0,
+                    },
+                ));
+            } else if allow_deferred_checks {
+                pending_sensors.push(pair);
+            }
+            continue;
+        }
+
+        let any_dynamic = bodies[i].dynamic() || bodies[j].dynamic();
+        if !any_dynamic {
+            if let Some(c) = patch.deepest()
+                && c.gap <= MARGIN
+            {
+                unseen.push((
+                    pair,
+                    Observation {
+                        contact: c,
+                        sensor: false,
+                        impulse: 0.0,
+                    },
+                ));
+                let [a, b] = bodies
+                    .get_disjoint_mut([i, j])
+                    .expect("distinct validated body indices");
+                for w in patch.contacts() {
+                    if w.gap <= MARGIN {
+                        a.mark_support(j, w.n.dot(a.up));
+                        b.mark_support(i, (-w.n).dot(b.up));
+                    }
+                }
+            } else if allow_deferred_checks
+                && (bodies[i].v != V::ZERO
+                    || bodies[i].w != V::ZERO
+                    || bodies[j].v != V::ZERO
+                    || bodies[j].w != V::ZERO)
+            {
+                pending_kinematic.push(pair);
+            }
+            continue;
+        }
+
+        let Some(c) = patch.deepest() else {
+            continue;
+        };
+        let cached = find_cached(cached_manifolds, bodies[i].id, bodies[j].id);
+        if c.gap <= MARGIN {
+            let [a, b] = bodies
+                .get_disjoint_mut([i, j])
+                .expect("distinct validated body indices");
+            if b.body.kind == BodyKind::Kinematic
+                && (b.v != V::ZERO || b.w != V::ZERO)
+                && a.frame != Some(j)
+            {
+                a.wake();
+            }
+            if a.body.kind == BodyKind::Kinematic
+                && (a.v != V::ZERO || a.w != V::ZERO)
+                && b.frame != Some(i)
+            {
+                b.wake();
+            }
+            if c.gap < -MARGIN && (a.sleeping || b.sleeping) {
+                let changed = if cached == u32::MAX {
+                    true
+                } else {
+                    let m = &cached_manifolds[cached as usize];
+                    let ao = a.origin();
+                    let bo = b.origin();
+                    let tol = 4.0 * MARGIN;
+                    c.n.dot(vec(m.normal)) < 0.999
+                        || !m.points.iter().any(|pt| {
+                            let wa = pt.world_a(ao, a.q);
+                            let wb = pt.world_b(bo, b.q);
+                            (c.p - wa).dot(c.n).abs() <= tol
+                                && (c.p - wb).dot(c.n).abs() <= tol
+                        })
+                };
+                if changed {
+                    a.wake();
+                    b.wake();
+                }
+            }
+            for w in patch.contacts() {
+                if w.gap <= MARGIN {
+                    if w.n.dot(a.up) > 0.05 {
+                        has_resting_support[i] = true;
+                    }
+                    if (-w.n).dot(b.up) > 0.05 {
+                        has_resting_support[j] = true;
+                    }
+                }
+            }
+        }
+        touches.push(Touch {
+            patch: k as u32,
+            cached,
+            rows: patch.contacts().len() as u32,
+        });
+    }
+}
+
+/// Merge `unseen` and solved `touch_results` into `seen` in canonical pair order.
+fn merge_observations(
+    seen: &mut Observations,
+    unseen: &mut Vec<(Pair, Observation)>,
+    touch_results: &mut [Option<(Pair, Contact, f64)>],
+) -> Result<()> {
+    for item in touch_results.iter_mut() {
+        if let Some((pair, contact, impulse)) = item.take() {
+            unseen.push((
+                pair,
+                Observation {
+                    contact,
+                    sensor: false,
+                    impulse,
+                },
+            ));
+        }
+    }
+    if unseen.is_empty() {
+        return Ok(());
+    }
+    unseen.sort_unstable_by_key(|(pair, _)| *pair);
+    for (pair, obs) in unseen.drain(..) {
+        match seen.0.binary_search_by(|(known, _)| known.cmp(&pair)) {
+            Ok(k) => {
+                seen.0[k].1.deepen(obs.contact);
+                seen.0[k].1.impulse += obs.impulse;
+            }
+            Err(k) => seen.0.insert(k, (pair, obs)),
+        }
+    }
+    seen.check()
+}
+
+/// Shared read/write view of a parallel `step_tick` pass.
+struct TickPass<'s, 'sc, 'a> {
+    scene: &'s Scene<'sc>,
+    bodies: SyncMutPtr<Rigid<'a>>,
+    impulses: SyncMutPtr<[V; 2]>,
+    touch_results: SyncMutPtr<Option<(Pair, Contact, f64)>>,
+    exported: SyncMutPtr<Option<CachedManifold>>,
+    patches: &'s [Witnessed],
+    touches: &'s [Touch],
+    cached_manifolds: &'s [CachedManifold],
+    slot: &'s [u32],
+    island_bodies: &'s [u32],
+    island_touches: &'s [u32],
+    island_links: &'s [u32],
+    frame_traj: &'s FrameTraj,
+    shared: Mutex<Shared>,
+}
+
+impl<'a> TickPass<'_, '_, 'a> {
+    fn body(&self, i: usize) -> &Rigid<'a> {
+        // SAFETY: Dynamic bodies are partitioned across islands; non-dynamic bodies are read-only.
+        unsafe { &*self.bodies.add(i) }
+    }
+
+    fn share(&self, f: impl FnOnce(&mut Shared)) {
+        f(&mut self.shared.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn solve_island(&self, island: &Island, rows: &mut IslandRows) {
+        let substeps = usize::from(self.scene.config.substeps);
+        let h = self.scene.h;
+        let inv_h = 1.0 / h;
+        let hertz = f64::from(self.scene.config.contact_hertz);
+
+        // SAFETY: Reading `self.bodies` slice header only for read-only non-disjoint refs;
+        // every index touched is either in `island.bodies` (exclusive to this island) or
+        // non-dynamic (read-only across all islands).
+        let IslandRows {
+            moving,
+            contacts,
+            joint_states,
+            joint_ws,
+            touch_indices,
+        } = rows;
+        moving.clear();
+        contacts.clear();
+        joint_states.clear();
+        joint_ws.clear();
+        touch_indices.clear();
+
+        for &i in &self.island_bodies[island.bodies.clone()] {
+            moving.push(self.body(i as usize).to_solver_body(i as usize));
+        }
+        let dynamic_count = moving.len();
+        let local = |i: usize, moving: &mut Vec<SolverBody>| -> u32 {
+            let r = self.body(i);
+            if r.dynamic() && !r.sleeping {
+                return self.slot[i];
+            }
+            for (idx, m) in moving[dynamic_count..].iter().enumerate() {
+                if m.global == i as u32 {
+                    return (dynamic_count + idx) as u32;
+                }
+            }
+            let sb = if r.dynamic() {
+                r.to_immovable_solver_body(i)
+            } else {
+                r.to_solver_body(i)
+            };
+            moving.push(sb);
+            (moving.len() - 1) as u32
+        };
+
+        let damping_ratio = f64::from(self.scene.config.contact_damping_ratio);
+        let contact_speed = f64::from(self.scene.config.contact_speed);
+        for &t_idx in &self.island_touches[island.touches.clone()] {
+            let touch = &self.touches[t_idx as usize];
+            let Witnessed {
+                pair: (i, j),
+                ref patch,
+                ..
+            } = self.patches[touch.patch as usize];
+            let pair = (local(i, moving), local(j, moving));
+            let (a_rig, b_rig) = (self.body(i), self.body(j));
+            let friction = (f64::from(a_rig.body.friction) * f64::from(b_rig.body.friction)).sqrt();
+            let restitution = f64::from(a_rig.body.restitution.max(b_rig.body.restitution));
+            let cached =
+                (touch.cached != u32::MAX).then(|| &self.cached_manifolds[touch.cached as usize]);
+            contacts.push(ContactConstraint::prepare(
+                pair,
+                (i, j),
+                t_idx,
+                &moving[pair.0 as usize],
+                &moving[pair.1 as usize],
+                patch,
+                friction,
+                restitution,
+                hertz,
+                damping_ratio,
+                contact_speed,
+                SLOP,
+                h,
+                cached,
+            ));
+            touch_indices.push(t_idx);
+        }
+
+        for &l_idx in &self.island_links[island.links.clone()] {
+            let link = &self.scene.links[l_idx as usize];
+            let pair = (local(link.pair.0, moving), local(link.pair.1, moving));
+            // SAFETY: Each joint belongs to exactly one island.
+            let stored = unsafe { *self.impulses.add(l_idx as usize) };
+            joint_states.push(JointState::from_impulses(pair, l_idx, stored));
+        }
+
+        // Execute all substeps of the tick in L1 cache for this island.
+        for s in 0..substeps {
+            // 1. Velocity kick (gravity / frame-local gravity / buoyancy / external forces / damping).
+            for sb in &mut moving[..dynamic_count] {
+                if sb.sleeping && !sb.woken {
+                    continue;
+                }
+                let rigid = self.body(sb.global as usize);
+                let frame = rigid.frame.map(|fi| self.frame_traj.at(fi, s));
+                if let Err(err) = rigid.kick_solver_body(
+                    sb,
+                    self.scene.gravity,
+                    self.scene.terrain,
+                    self.scene.water_y,
+                    frame,
+                    h,
+                ) {
+                    self.share(|sh| sh.record_error(sb.global as usize, err));
+                    return;
+                }
+            }
+
+            // 2. Refresh contact Jacobians after prior substep rotations.
+            if s > 0 {
+                for c in &mut *contacts {
+                    c.refresh_jacobians(&moving[c.pair.0 as usize], &moving[c.pair.1 as usize]);
+                }
+            }
+
+            // 3. Build substep joint rows and warm-start joints & contacts.
+            if !joint_states.is_empty() {
+                joint_ws.build_substep_with(
+                    |idx| self.scene.links[idx as usize].joint,
+                    joint_states,
+                    moving,
+                    h,
+                    self.scene.tick_dt,
+                    s == 0,
+                );
+                joint_ws.warm_start(moving);
+            }
+            for c in &mut *contacts {
+                c.warm_start(moving, 1.0);
+            }
+
+            // 4. Biased Soft Step symmetric Gauss–Seidel solve passes.
+            let joint_iters = if joint_ws.rows.is_empty() {
+                0
+            } else {
+                self.scene.bias_iters.max(16)
+            };
+            let contact_iters = self.scene.bias_iters;
+            let passes = contact_iters.max(joint_iters);
+            for p in 0..passes {
+                let run_joints = !joint_ws.rows.is_empty();
+                let run_contacts =
+                    p < contact_iters || (run_joints && p + 1 == passes);
+                if run_joints {
+                    joint_ws.solve_dir(moving, inv_h, true, true);
+                }
+                if run_contacts {
+                    for c in &mut *contacts {
+                        c.solve(moving, inv_h, true);
+                    }
+                    if contacts.len() > 1 {
+                        for c in contacts.iter_mut().rev() {
+                            c.solve(moving, inv_h, true);
+                        }
+                    }
+                }
+                if run_joints {
+                    joint_ws.solve_dir(moving, inv_h, true, false);
+                }
+            }
+
+            // 5. Integrate positions & orientations (dynamic + kinematic partners).
+            for sb in &mut moving[..dynamic_count] {
+                let rigid = self.body(sb.global as usize);
+                let frame = rigid
+                    .frame
+                    .map(|fi| (self.frame_traj.at(fi, s), self.frame_traj.at(fi, s + 1)));
+                if let Err(err) = rigid.drift_solver_body(sb, frame, h) {
+                    self.share(|sh| sh.record_error(sb.global as usize, err));
+                    return;
+                }
+            }
+            for sb in &mut moving[dynamic_count..] {
+                if sb.v != V::ZERO || sb.w != V::ZERO {
+                    sb.dp += sb.v * h;
+                    if sb.w != V::ZERO {
+                        sb.q = (Q::from_scaled_axis(sb.w * h) * sb.q).normalize();
+                    }
+                }
+            }
+
+            // 6. Refresh contact Jacobians for rotating pairs before velocity relaxation.
+            for c in &mut *contacts {
+                let a = &moving[c.pair.0 as usize];
+                let b = &moving[c.pair.1 as usize];
+                if a.w != V::ZERO || b.w != V::ZERO {
+                    c.refresh_jacobians(a, b);
+                }
+            }
+
+            // 7. Bias-free velocity relaxation (symmetric pass).
+            if !joint_ws.rows.is_empty() {
+                for _ in 0..12 {
+                    joint_ws.solve_dir(moving, inv_h, false, false);
+                    joint_ws.solve_dir(moving, inv_h, false, true);
+                }
+            }
+            for c in contacts.iter_mut().rev() {
+                c.solve(moving, inv_h, false);
+            }
+            if contacts.len() > 1 {
+                for c in &mut *contacts {
+                    c.solve(moving, inv_h, false);
+                }
+            }
+
+            // 8. Post-relaxation restitution.
+            for c in &mut *contacts {
+                c.apply_restitution(moving);
+            }
+
+            // 9. Commit substep impulses into JointState and event totals.
+            if !joint_states.is_empty() {
+                joint_ws.commit_impulses(joint_states);
+            }
+            for c in &mut *contacts {
+                c.record_substep_impulse();
+            }
+        }
+
+        // Write back solved dynamic bodies.
+        for sb in &moving[..dynamic_count] {
+            // SAFETY: Dynamic bodies belong exclusively to this island.
+            let r = unsafe { &mut *self.bodies.add(sb.global as usize) };
+            r.p = sb.com_pos();
+            r.q = sb.q;
+            r.v = sb.v;
+            r.w = sb.w;
+            r.inverse = sb.inv_inertia;
+            r.up = sb.up;
+            if sb.woken {
+                r.wake();
+            }
+            if r.body.buoyancy > 0. && r.frame.is_none() {
+                let fraction =
+                    surface::immersion(r.collider(), self.scene.terrain, self.scene.water_y);
+                r.lift = Some(zero((fraction * f64::from(r.body.buoyancy)) as f32));
+            }
+        }
+
+        // Write back joint warm-start impulses.
+        for state in joint_states.iter() {
+            // SAFETY: Each joint belongs exclusively to this island.
+            unsafe { *self.impulses.add(state.joint_index as usize) = state.impulses };
+        }
+
+        // Export touched contact events, supports, and next-tick cached manifolds.
+        for (&t_idx, c) in touch_indices.iter().zip(contacts.iter()) {
+            let touch = &self.touches[t_idx as usize];
+            let a = &moving[c.pair.0 as usize];
+            let b = &moving[c.pair.1 as usize];
+            if !c.any_touched() {
+                continue;
+            }
+            if let Some(contact) = c.deepest_touched(moving) {
+                // SAFETY: Each touch belongs exclusively to this island.
+                unsafe {
+                    *self.touch_results.add(t_idx as usize) =
+                        Some((c.global_pair, contact, c.total_event_impulse()));
+                }
+            }
+            c.check_supports(moving, |body_g, sup_g, n| {
+                let r = self.body(body_g);
+                if r.dynamic() && !r.sleeping {
+                    let y = n.dot(r.up);
+                    // SAFETY: Awake dynamic body belongs exclusively to this island.
+                    unsafe { &mut *self.bodies.add(body_g) }.mark_support(sup_g, y);
+                } else if r.dynamic() || r.body.kind == BodyKind::Kinematic {
+                    self.share(|sh| sh.supports.push((t_idx, body_g as u32, sup_g as u32, n)));
+                }
+            });
+
+            let manifold = if body_still(a) && body_still(b) {
+                (touch.cached != u32::MAX && (a.dynamic || b.dynamic))
+                    .then(|| self.cached_manifolds[touch.cached as usize].clone())
+            } else {
+                c.export_manifold(
+                    self.body(c.global_pair.0).id,
+                    self.body(c.global_pair.1).id,
+                    a,
+                    b,
+                )
+            };
+            // SAFETY: Each touch belongs exclusively to this island.
+            unsafe { *self.exported.add(t_idx as usize) = manifold };
+        }
+    }
+}
+
+#[inline]
+fn dummy_contact() -> ContactConstraint {
+    ContactConstraint {
+        pair: (0, 0),
+        global_pair: (0, 0),
+        seen_index: 0,
+        friction: 0.0,
+        restitution: 0.0,
+        softness: Softness::RIGID,
+        contact_speed: 0.0,
+        slop: SLOP,
+        points: [ContactPoint::default(); 4],
+        count: 0,
+    }
+}
+
+/// Unpack a single [`WideContact1`] block back into its disjoint
+/// [`ContactConstraint`] slots through a [`SyncMutPtr`] (for single-barrier
+/// parallel Stage 2 unpack across all graph colors).
+///
+/// # Safety
+/// Every active lane's `block.contact_index[k]` must be strictly unique across
+/// all concurrently executing blocks and in bounds of the slice backing `contacts`.
+#[inline]
+unsafe fn unpack_block_ptr(block: &WideContact1, contacts: &SyncMutPtr<ContactConstraint>) {
+    let lanes = (block.lane_count as usize).min(WIDE_LANES);
+    for k in 0..lanes {
+        let idx = block.contact_index[k] as usize;
+        // SAFETY: `ColorGraph` partitions contact indices into strictly disjoint sets.
+        let cp = unsafe { &mut (*contacts.add(idx)).points[0] };
+        cp.normal_impulse = block.normal_impulse[k];
+        cp.tangent_impulse = [block.tangent_0[k], block.tangent_1[k]];
+        cp.twist_impulse = block.twist_impulse[k];
+        cp.roll_impulse = [block.roll_0[k], block.roll_1[k]];
+        cp.accumulated_event_impulse = block.accumulated_event_impulse[k];
+        cp.bounced = block.bounced[k];
+        cp.touched = block.touched[k];
+
+        cp.ra_n = dvec3(block.ra_n_x[k], block.ra_n_y[k], block.ra_n_z[k]);
+        cp.rb_n = dvec3(block.rb_n_x[k], block.rb_n_y[k], block.rb_n_z[k]);
+        cp.ia_n = dvec3(block.ia_n_x[k], block.ia_n_y[k], block.ia_n_z[k]);
+        cp.ib_n = dvec3(block.ib_n_x[k], block.ib_n_y[k], block.ib_n_z[k]);
+        cp.normal_mass = block.normal_mass[k];
+
+        cp.ra_t = dvec3(block.ra_t_x[k], block.ra_t_y[k], block.ra_t_z[k]);
+        cp.rb_t = dvec3(block.rb_t_x[k], block.rb_t_y[k], block.rb_t_z[k]);
+        cp.ia_t = dvec3(block.ia_t_x[k], block.ia_t_y[k], block.ia_t_z[k]);
+        cp.ib_t = dvec3(block.ib_t_x[k], block.ib_t_y[k], block.ib_t_z[k]);
+
+        cp.ra_u = dvec3(block.ra_u_x[k], block.ra_u_y[k], block.ra_u_z[k]);
+        cp.rb_u = dvec3(block.rb_u_x[k], block.rb_u_y[k], block.rb_u_z[k]);
+        cp.ia_u = dvec3(block.ia_u_x[k], block.ia_u_y[k], block.ia_u_z[k]);
+        cp.ib_u = dvec3(block.ib_u_x[k], block.ib_u_y[k], block.ib_u_z[k]);
+
+        cp.tangent_inv = [block.t_inv_aa[k], block.t_inv_ab[k], block.t_inv_bb[k]];
+    }
+}
+
+/// Compute load-proportional worker count (`1..=max_threads`) for a single
+/// conflict-free color batch so small tail colors stay serial (0 barriers)
+/// while large colors saturate available cores.
+#[inline]
+fn color_workers(
+    batch: &WideColorBatch,
+    max_threads: usize,
+    blocks_per_worker: usize,
+) -> usize {
+    if max_threads <= 1 {
+        return 1;
+    }
+    let wb = batch.blocks.len() / blocks_per_worker;
+    let wm = batch.multi.len() / MULTI_CONTACTS_PER_WORKER;
+    wb.max(wm).min(max_threads).max(1)
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_joint_color_disjoint(batch: &JointColorBatch, bodies: &[SolverBody]) {
+    let mut dyn_ids = Vec::with_capacity(batch.groups.len() * 2);
+    for &(_, (ai, bi), _) in &batch.groups {
+        debug_assert_ne!(ai, bi, "joint pair must reference two distinct bodies");
+        if bodies[ai as usize].dynamic {
+            dyn_ids.push(ai);
+        }
+        if bodies[bi as usize].dynamic {
+            dyn_ids.push(bi);
+        }
+    }
+    dyn_ids.sort_unstable();
+    for w in dyn_ids.windows(2) {
+        debug_assert_ne!(
+            w[0], w[1],
+            "parallel JointColorBatch has conflicting dynamic body {}",
+            w[0]
+        );
+    }
+}
+
+impl JointColorBatch {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.groups.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        bucket: &[u32],
+        links: &[Link],
+        states: &mut [JointState],
+        bodies: &[SolverBody],
+        h: f64,
+        dt: f64,
+        is_first_substep: bool,
+    ) {
+        self.clear();
+        for &ji in bucket {
+            let state = &mut states[ji as usize];
+            let orig_pair = state.pair;
+            let a = &bodies[orig_pair.0 as usize];
+            let b = &bodies[orig_pair.1 as usize];
+            let start = self.rows.len();
+            state.pair = (0, 1);
+            joint_solver::build_substep_rows(
+                links[state.joint_index as usize].joint,
+                state,
+                a,
+                b,
+                h,
+                dt,
+                is_first_substep,
+                &mut self.rows,
+            );
+            state.pair = orig_pair;
+            let end = self.rows.len();
+            if end > start {
+                self.groups.push((start..end, orig_pair, ji));
+            }
+        }
+    }
+
+    /// Build rows for a conflict-free color using disjoint `SyncMutPtr<JointState>` access.
+    ///
+    /// # Safety
+    /// Every `ji` in `bucket` must be unique and in bounds of `states`, and no
+    /// concurrent thread may access the same `JointState` indices.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_ptr(
+        &mut self,
+        bucket: &[u32],
+        links: &[Link],
+        states: &SyncMutPtr<JointState>,
+        bodies: &[SolverBody],
+        h: f64,
+        dt: f64,
+        is_first_substep: bool,
+    ) {
+        self.clear();
+        for &ji in bucket {
+            // SAFETY: Caller guarantees unique in-bounds `ji` per color.
+            let state = unsafe { &mut *states.add(ji as usize) };
+            let orig_pair = state.pair;
+            let a = &bodies[orig_pair.0 as usize];
+            let b = &bodies[orig_pair.1 as usize];
+            let start = self.rows.len();
+            state.pair = (0, 1);
+            joint_solver::build_substep_rows(
+                links[state.joint_index as usize].joint,
+                state,
+                a,
+                b,
+                h,
+                dt,
+                is_first_substep,
+                &mut self.rows,
+            );
+            state.pair = orig_pair;
+            let end = self.rows.len();
+            if end > start {
+                self.groups.push((start..end, orig_pair, ji));
+            }
+        }
+    }
+
+    fn warm_start(&self, bodies: &mut [SolverBody], parallel: bool) {
+        if self.groups.is_empty() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if parallel {
+            debug_assert_joint_color_disjoint(self, bodies);
+        }
+        if parallel && self.groups.len() >= JOINT_COLOR_PARALLEL_THRESHOLD {
+            let body_ptr = SyncMutPtr::new(bodies);
+            let rows = &self.rows;
+            let groups = &self.groups;
+            par_ranges(
+                groups.len(),
+                JOINT_COLOR_PARALLEL_THRESHOLD,
+                JOINT_COLOR_MIN_CHUNK,
+                |range| {
+                    for (row_range, (ai, bi), _) in &groups[range] {
+                        // SAFETY: Dynamic bodies in this color are strictly disjoint;
+                        // non-dynamic bodies are read-only across all threads.
+                        let mut pair_bodies = unsafe {
+                            [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
+                        };
+                        joint_solver::warm_start_rows(&rows[row_range.clone()], &mut pair_bodies);
+                        if pair_bodies[0].dynamic {
+                            unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
+                        }
+                        if pair_bodies[1].dynamic {
+                            unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
+                        }
+                    }
+                },
+            );
+        } else {
+            for (row_range, (ai, bi), _) in &self.groups {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::warm_start_rows(&self.rows[row_range.clone()], &mut pair_bodies);
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        }
+    }
+
+    fn solve(
+        &mut self,
+        bodies: &mut [SolverBody],
+        inv_h: f64,
+        use_bias: bool,
+        forward: bool,
+        parallel: bool,
+    ) {
+        if self.groups.is_empty() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if parallel {
+            debug_assert_joint_color_disjoint(self, bodies);
+        }
+        if parallel && self.groups.len() >= JOINT_COLOR_PARALLEL_THRESHOLD {
+            let body_ptr = SyncMutPtr::new(bodies);
+            let rows_ptr = SyncMutPtr::new(&mut self.rows);
+            let groups = &self.groups;
+            par_ranges(
+                groups.len(),
+                JOINT_COLOR_PARALLEL_THRESHOLD,
+                JOINT_COLOR_MIN_CHUNK,
+                |range| {
+                    for (row_range, (ai, bi), _) in &groups[range] {
+                        // SAFETY: Each group owns a disjoint contiguous sub-slice of
+                        // `self.rows` and strictly disjoint dynamic body indices.
+                        let group_rows = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                rows_ptr.add(row_range.start),
+                                row_range.len(),
+                            )
+                        };
+                        let mut pair_bodies = unsafe {
+                            [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
+                        };
+                        joint_solver::solve_rows_dir(
+                            group_rows,
+                            &mut pair_bodies,
+                            inv_h,
+                            use_bias,
+                            true,
+                        );
+                        if pair_bodies[0].dynamic {
+                            unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
+                        }
+                        if pair_bodies[1].dynamic {
+                            unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
+                        }
+                    }
+                },
+            );
+        } else if forward {
+            for (row_range, (ai, bi), _) in &self.groups {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::solve_rows_dir(
+                    &mut self.rows[row_range.clone()],
+                    &mut pair_bodies,
+                    inv_h,
+                    use_bias,
+                    true,
+                );
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        } else {
+            for (row_range, (ai, bi), _) in self.groups.iter().rev() {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::solve_rows_dir(
+                    &mut self.rows[row_range.clone()],
+                    &mut pair_bodies,
+                    inv_h,
+                    use_bias,
+                    true,
+                );
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        }
+    }
+
+    fn commit(&self, states: &mut [JointState]) {
+        for (row_range, _, ji) in &self.groups {
+            joint_solver::commit_substep_impulses(
+                &self.rows[row_range.clone()],
+                &mut states[*ji as usize],
+            );
+        }
+    }
+}
+
+/// Deterministic Box3D graph-colored 4-wide SoA solver for large connected islands.
+///
+/// Always executes on the outer thread (outside `IN_PARALLEL_SCOPE`) so every
+/// stage — contact preparation, color packing, body integration, per-color
+/// warm-start/bias/relax/restitution, Jacobian refresh, and manifold export —
+/// uses the full worker pool. The choice to enter this path depends solely on
+/// deterministic scene geometry (`touches + links >= LARGE_ISLAND_GRAPH_THRESHOLD`),
+/// and every parallel color executes the exact IEEE-754 operation sequence of
+/// serial execution (`1T == 2T == 4T == 8T == 16T == wasm32`).
+#[allow(clippy::too_many_arguments)]
+fn solve_large_island(
+    scene: &Scene,
+    bodies: &mut [Rigid],
+    impulses: &mut [[V; 2]],
+    touch_results: &mut [Option<(Pair, Contact, f64)>],
+    exported: &mut [Option<CachedManifold>],
+    patches: &[Witnessed],
+    touches: &[Touch],
+    cached_manifolds: &[CachedManifold],
+    slot: &[u32],
+    island_bodies: &[u32],
+    island_touches: &[u32],
+    island_links: &[u32],
+    frame_traj: &FrameTraj,
+    island: &Island,
+    large: &mut LargeIslandScratch,
+    shared_supports: &mut Vec<(u32, u32, u32, V)>,
+) -> Result<()> {
+    let substeps = usize::from(scene.config.substeps);
+    let h = scene.h;
+    let inv_h = 1.0 / h;
+    let hertz = f64::from(scene.config.contact_hertz);
+    let max_threads = threads();
+    let use_parallel = max_threads > 1;
+
+    let LargeIslandScratch {
+        rows,
+        color_graph,
+        wide_batches,
+        joint_batches,
+        joint_overflow,
+        touch_pairs,
+        joint_pairs,
+        non_active_local,
+        non_active_dirty,
+    } = large;
+
+    let body_ids = &island_bodies[island.bodies.clone()];
+    let touch_ids = &island_touches[island.touches.clone()];
+    let link_ids = &island_links[island.links.clone()];
+    let dynamic_count = body_ids.len();
+    let touch_count = touch_ids.len();
+
+    // -----------------------------------------------------------------------
+    // Stage 0: Gather SolverBodies, prepare contacts (parallel), color & pack
+    // -----------------------------------------------------------------------
+    rows.moving.clear();
+    rows.moving.reserve(dynamic_count);
+    let mut has_frame = false;
+    for &i in body_ids {
+        let r = &bodies[i as usize];
+        has_frame |= r.frame.is_some();
+        rows.moving.push(r.to_solver_body(i as usize));
+    }
+
+    if non_active_local.len() < bodies.len() {
+        non_active_local.resize(bodies.len(), NONE);
+    }
+    debug_assert!(non_active_dirty.is_empty());
+
+    let mut resolve_local = |i: usize, moving: &mut Vec<SolverBody>| -> u32 {
+        let r = &bodies[i];
+        if r.dynamic() && !r.sleeping {
+            return slot[i];
+        }
+        let existing = non_active_local[i];
+        if existing != NONE {
+            return existing;
+        }
+        let idx = moving.len() as u32;
+        let sb = if r.dynamic() {
+            r.to_immovable_solver_body(i)
+        } else {
+            r.to_solver_body(i)
+        };
+        moving.push(sb);
+        non_active_local[i] = idx;
+        non_active_dirty.push(i as u32);
+        idx
+    };
+
+    rows.touch_indices.clear();
+    rows.touch_indices.extend_from_slice(touch_ids);
+    touch_pairs.clear();
+    touch_pairs.reserve(touch_count);
+    let mut any_restitution = false;
+    for &t_idx in touch_ids {
+        let touch = &touches[t_idx as usize];
+        let (i, j) = patches[touch.patch as usize].pair;
+        any_restitution |=
+            bodies[i].body.restitution > 0.0 || bodies[j].body.restitution > 0.0;
+        let la = resolve_local(i, &mut rows.moving);
+        let lb = resolve_local(j, &mut rows.moving);
+        touch_pairs.push((la, lb));
+    }
+
+    rows.joint_states.clear();
+    rows.joint_states.reserve(link_ids.len());
+    rows.joint_ws.clear();
+    joint_pairs.clear();
+    joint_pairs.reserve(link_ids.len());
+    for &l_idx in link_ids {
+        let link = &scene.links[l_idx as usize];
+        let la = resolve_local(link.pair.0, &mut rows.moving);
+        let lb = resolve_local(link.pair.1, &mut rows.moving);
+        rows.joint_states
+            .push(JointState::from_impulses((la, lb), l_idx, impulses[l_idx as usize]));
+        joint_pairs.push((la, lb));
+    }
+
+    // Reset O(K) non-active lookup entries immediately so early error returns stay clean.
+    for g in non_active_dirty.drain(..) {
+        non_active_local[g as usize] = NONE;
+    }
+
+    // Build ContactConstraints in parallel into reusable buffer without redundant zero-fill.
+    if rows.contacts.len() < touch_count {
+        rows.contacts.resize(touch_count, dummy_contact());
+    }
+    let contacts = &mut rows.contacts[..touch_count];
+    {
+        let bodies_ref: &[Rigid] = bodies;
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let touch_pairs_ref: &[LocalPair] = touch_pairs;
+        let damping_ratio = f64::from(scene.config.contact_damping_ratio);
+        let contact_speed = f64::from(scene.config.contact_speed);
+        let prepare_one = |k: usize, slot_c: &mut ContactConstraint| {
+            let t_idx = touch_ids[k];
+            let touch = &touches[t_idx as usize];
+            let Witnessed {
+                pair: (i, j),
+                ref patch,
+                ..
+            } = patches[touch.patch as usize];
+            let pair = touch_pairs_ref[k];
+            let (a_rig, b_rig) = (&bodies_ref[i], &bodies_ref[j]);
+            let friction =
+                (f64::from(a_rig.body.friction) * f64::from(b_rig.body.friction)).sqrt();
+            let restitution = f64::from(a_rig.body.restitution.max(b_rig.body.restitution));
+            let cached =
+                (touch.cached != u32::MAX).then(|| &cached_manifolds[touch.cached as usize]);
+            *slot_c = ContactConstraint::prepare(
+                pair,
+                (i, j),
+                t_idx,
+                &moving_ref[pair.0 as usize],
+                &moving_ref[pair.1 as usize],
+                patch,
+                friction,
+                restitution,
+                hertz,
+                damping_ratio,
+                contact_speed,
+                SLOP,
+                h,
+                cached,
+            );
+        };
+        if use_parallel && touch_count >= LARGE_PREPARE_PARALLEL_THRESHOLD {
+            par_for_each_mut_chunks(
+                contacts,
+                LARGE_PREPARE_PARALLEL_THRESHOLD,
+                64,
+                |start, chunk| {
+                    for (off, slot_c) in chunk.iter_mut().enumerate() {
+                        prepare_one(start + off, slot_c);
+                    }
+                },
+            );
+        } else {
+            for (k, slot_c) in contacts.iter_mut().enumerate() {
+                prepare_one(k, slot_c);
+            }
+        }
+    }
+
+    // Build deterministic ColorGraph once for the tick (independent of `threads()`).
+    let body_count = rows.moving.len();
+    let use_colored_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
+    {
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let is_dynamic = |idx: u32| moving_ref[idx as usize].dynamic;
+        if use_colored_joints {
+            color_graph.build(body_count, is_dynamic, touch_pairs, joint_pairs);
+        } else {
+            color_graph.build_contacts_only(body_count, is_dynamic, touch_pairs);
+        }
+    }
+
+    let active_contact_colors = color_graph.contact_parallel_colors();
+    if wide_batches.len() < active_contact_colors {
+        wide_batches.resize_with(active_contact_colors, WideColorBatch::new);
+    }
+    if use_parallel
+        && active_contact_colors > 1
+        && touch_count >= LARGE_PREPARE_PARALLEL_THRESHOLD
+    {
+        let cg_ref = &*color_graph;
+        let contacts_ref: &[ContactConstraint] = contacts;
+        par_for_each_mut_dynamic(&mut wide_batches[..active_contact_colors], 2, |c, batch| {
+            batch.pack(cg_ref.contact_bucket(c), contacts_ref);
+        });
+    } else {
+        for c in 0..active_contact_colors {
+            wide_batches[c].pack(color_graph.contact_bucket(c), contacts);
+        }
+    }
+    let overflow_contacts = color_graph.overflow_contacts();
+
+    // Prefix sum of 4-wide block counts across active colors so Jacobian refresh
+    // and Stage 2 unpack run in ONE single parallel dispatch across all colors.
+    let mut color_block_offsets = [0usize; COLOR_COUNT + 1];
+    let mut total_blocks = 0usize;
+    let mut any_multi = false;
+    for (c, batch) in wide_batches[..active_contact_colors].iter().enumerate() {
+        color_block_offsets[c] = total_blocks;
+        total_blocks += batch.blocks.len();
+        any_multi |= !batch.multi.is_empty();
+    }
+    color_block_offsets[active_contact_colors] = total_blocks;
+
+    let active_joint_colors = if use_colored_joints {
+        let n = color_graph.joint_parallel_colors();
+        if joint_batches.len() < n {
+            joint_batches.resize_with(n, JointColorBatch::default);
+        }
+        n
+    } else {
+        0
+    };
+    let overflow_joints = color_graph.overflow_joints();
+
+    #[cfg(test)]
+    if use_parallel {
+        let any_wide_parallel = wide_batches[..active_contact_colors]
+            .iter()
+            .any(|b| color_workers(b, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER) > 1);
+        let any_joint_parallel = use_colored_joints
+            && (0..active_joint_colors)
+                .any(|c| color_graph.joint_bucket(c).len() >= JOINT_COLOR_PARALLEL_THRESHOLD);
+        if any_wide_parallel || any_joint_parallel {
+            GRAPH_SPLITS.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 1: Substep loop (all stages parallel across the full worker pool)
+    // -----------------------------------------------------------------------
+    for s in 0..substeps {
+        // 1. Integrate dynamic body velocities (parallel when dynamic_count >= 1024).
+        {
+            let bodies_ref: &[Rigid] = bodies;
+            if use_parallel && dynamic_count >= LARGE_BODY_PARALLEL_THRESHOLD {
+                let kick_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+                par_for_each_mut_chunks(
+                    &mut rows.moving[..dynamic_count],
+                    LARGE_BODY_PARALLEL_THRESHOLD,
+                    32,
+                    |_, chunk| {
+                        for sb in chunk {
+                            if sb.sleeping && !sb.woken {
+                                continue;
+                            }
+                            let rigid = &bodies_ref[sb.global as usize];
+                            let frame = rigid.frame.map(|fi| frame_traj.at(fi, s));
+                            if let Err(err) = rigid.kick_solver_body(
+                                sb,
+                                scene.gravity,
+                                scene.terrain,
+                                scene.water_y,
+                                frame,
+                                h,
+                            ) {
+                                let mut guard =
+                                    kick_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard
+                                    .as_ref()
+                                    .is_none_or(|(old, _)| (sb.global as usize) < *old)
+                                {
+                                    *guard = Some((sb.global as usize, err));
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some((_, err)) = kick_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+            } else {
+                for sb in &mut rows.moving[..dynamic_count] {
+                    if sb.sleeping && !sb.woken {
+                        continue;
+                    }
+                    let rigid = &bodies_ref[sb.global as usize];
+                    let frame = rigid.frame.map(|fi| frame_traj.at(fi, s));
+                    rigid.kick_solver_body(
+                        sb,
+                        scene.gravity,
+                        scene.terrain,
+                        scene.water_y,
+                        frame,
+                        h,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Build substep joint rows (if any) & warm-start joints and contacts.
+        let has_joint_rows = if rows.joint_states.is_empty() {
+            false
+        } else if use_colored_joints {
+            if use_parallel && active_joint_colors > 1 {
+                let states_ptr = SyncMutPtr::new(&mut rows.joint_states);
+                let moving_ref: &[SolverBody] = &rows.moving;
+                let cg_ref = &*color_graph;
+                par_for_each_mut_dynamic(
+                    &mut joint_batches[..active_joint_colors],
+                    2,
+                    |c, batch| {
+                        // SAFETY: Each color bucket contains disjoint `JointState` indices.
+                        unsafe {
+                            batch.build_ptr(
+                                cg_ref.joint_bucket(c),
+                                &scene.links,
+                                &states_ptr,
+                                moving_ref,
+                                h,
+                                scene.tick_dt,
+                                s == 0,
+                            );
+                        }
+                    },
+                );
+            } else {
+                for c in 0..active_joint_colors {
+                    joint_batches[c].build(
+                        color_graph.joint_bucket(c),
+                        &scene.links,
+                        &mut rows.joint_states,
+                        &rows.moving,
+                        h,
+                        scene.tick_dt,
+                        s == 0,
+                    );
+                }
+            }
+            if !overflow_joints.is_empty() {
+                joint_overflow.build(
+                    overflow_joints,
+                    &scene.links,
+                    &mut rows.joint_states,
+                    &rows.moving,
+                    h,
+                    scene.tick_dt,
+                    s == 0,
+                );
+            } else {
+                joint_overflow.clear();
+            }
+
+            for batch in &joint_batches[..active_joint_colors] {
+                batch.warm_start(&mut rows.moving, use_parallel);
+            }
+            joint_overflow.warm_start(&mut rows.moving, false);
+
+            joint_batches[..active_joint_colors]
+                .iter()
+                .any(|b| !b.groups.is_empty())
+                || !joint_overflow.groups.is_empty()
+        } else {
+            rows.joint_ws.build_substep_with(
+                |idx| scene.links[idx as usize].joint,
+                &mut rows.joint_states,
+                &rows.moving,
+                h,
+                scene.tick_dt,
+                s == 0,
+            );
+            rows.joint_ws.warm_start(&mut rows.moving);
+            !rows.joint_ws.rows.is_empty()
+        };
+
+        for batch in &mut wide_batches[..active_contact_colors] {
+            let workers = color_workers(batch, max_threads, WIDE_WARM_BLOCKS_PER_WORKER);
+            if workers > 1 {
+                // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color
+                // and unique in-bounds contact indices in `batch.multi`.
+                with_threads(workers, || unsafe {
+                    batch.warm_start_parallel(contacts, &mut rows.moving, 1.0);
+                });
+            } else {
+                batch.warm_start(contacts, &mut rows.moving, 1.0);
+            }
+        }
+        for &idx in overflow_contacts {
+            contacts[idx as usize].warm_start(&mut rows.moving, 1.0);
+        }
+
+        // 3. Bias solve (`use_bias = true`): color-by-color parallel contacts + joints.
+        let joint_iters = if !has_joint_rows {
+            0
+        } else {
+            scene.bias_iters.max(16)
+        };
+        let contact_iters = scene.bias_iters;
+        let passes = contact_iters.max(joint_iters);
+        for p in 0..passes {
+            let run_joints = has_joint_rows;
+            let run_contacts = p < contact_iters || (run_joints && p + 1 == passes);
+            if run_joints {
+                if use_colored_joints {
+                    for batch in &mut joint_batches[..active_joint_colors] {
+                        batch.solve(&mut rows.moving, inv_h, true, true, use_parallel);
+                    }
+                    joint_overflow.solve(&mut rows.moving, inv_h, true, true, false);
+                } else {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
+                }
+            }
+            if run_contacts {
+                for batch in &mut wide_batches[..active_contact_colors] {
+                    let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+                    if workers > 1 {
+                        // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                        with_threads(workers, || unsafe {
+                            batch.solve_parallel(contacts, &mut rows.moving, inv_h, true);
+                        });
+                    } else {
+                        batch.solve(contacts, &mut rows.moving, inv_h, true);
+                    }
+                }
+                for &idx in overflow_contacts {
+                    contacts[idx as usize].solve(&mut rows.moving, inv_h, true);
+                }
+            }
+            if run_joints {
+                if use_colored_joints {
+                    joint_overflow.solve(&mut rows.moving, inv_h, true, false, false);
+                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
+                        batch.solve(&mut rows.moving, inv_h, true, false, use_parallel);
+                    }
+                } else {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, false);
+                }
+            }
+        }
+
+        // 4. Integrate positions & orientations (parallel when dynamic_count >= 1024).
+        {
+            let bodies_ref: &[Rigid] = bodies;
+            if use_parallel && dynamic_count >= LARGE_BODY_PARALLEL_THRESHOLD {
+                let drift_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+                par_for_each_mut_chunks(
+                    &mut rows.moving[..dynamic_count],
+                    LARGE_BODY_PARALLEL_THRESHOLD,
+                    32,
+                    |_, chunk| {
+                        for sb in chunk {
+                            let rigid = &bodies_ref[sb.global as usize];
+                            let frame = rigid.frame.map(|fi| {
+                                (frame_traj.at(fi, s), frame_traj.at(fi, s + 1))
+                            });
+                            if let Err(err) = rigid.drift_solver_body(sb, frame, h) {
+                                let mut guard =
+                                    drift_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard
+                                    .as_ref()
+                                    .is_none_or(|(old, _)| (sb.global as usize) < *old)
+                                {
+                                    *guard = Some((sb.global as usize, err));
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some((_, err)) = drift_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+            } else {
+                for sb in &mut rows.moving[..dynamic_count] {
+                    let rigid = &bodies_ref[sb.global as usize];
+                    let frame = rigid
+                        .frame
+                        .map(|fi| (frame_traj.at(fi, s), frame_traj.at(fi, s + 1)));
+                    rigid.drift_solver_body(sb, frame, h)?;
+                }
+            }
+        }
+        for sb in &mut rows.moving[dynamic_count..] {
+            if sb.v != V::ZERO || sb.w != V::ZERO {
+                sb.dp += sb.v * h;
+                if sb.w != V::ZERO {
+                    sb.q = (Q::from_scaled_axis(sb.w * h) * sb.q).normalize();
+                }
+            }
+        }
+
+        // Refresh contact Jacobians after rotation in ONE single parallel dispatch
+        // across all colors (`rows.moving` is read-only and blocks are disjoint).
+        if use_parallel && total_blocks >= LARGE_WIDE_FLAT_PARALLEL_THRESHOLD {
+            let moving_ref: &[SolverBody] = &rows.moving;
+            let mut block_ptrs: [Option<SyncMutPtr<WideContact1>>; COLOR_COUNT] =
+                std::array::from_fn(|_| None);
+            for (c, batch) in wide_batches[..active_contact_colors].iter_mut().enumerate() {
+                if !batch.blocks.is_empty() {
+                    block_ptrs[c] = Some(SyncMutPtr::new(&mut batch.blocks));
+                }
+            }
+            let offsets = &color_block_offsets[..=active_contact_colors];
+            par_ranges(
+                total_blocks,
+                LARGE_WIDE_FLAT_PARALLEL_THRESHOLD,
+                16,
+                |range| {
+                    let mut c = 0usize;
+                    while c + 1 < active_contact_colors && offsets[c + 1] <= range.start {
+                        c += 1;
+                    }
+                    let mut idx = range.start;
+                    while idx < range.end {
+                        while idx >= offsets[c + 1] {
+                            c += 1;
+                        }
+                        let end_in_color = range.end.min(offsets[c + 1]);
+                        let ptr = block_ptrs[c].as_ref().expect("non-empty color block ptr");
+                        let base = offsets[c];
+                        for flat in idx..end_in_color {
+                            // SAFETY: Disjoint flat ranges map to unique `(c, flat - base)` blocks.
+                            let block = unsafe { &mut *ptr.add(flat - base) };
+                            if has_frame {
+                                wide::refresh_jacobians_block(block, moving_ref);
+                            } else {
+                                wide::refresh_rotating_jacobians_block(block, moving_ref);
+                            }
+                        }
+                        idx = end_in_color;
+                    }
+                },
+            );
+            if any_multi {
+                for batch in &mut wide_batches[..active_contact_colors] {
+                    for &idx in &batch.multi {
+                        let c = &mut contacts[idx as usize];
+                        let a = &rows.moving[c.pair.0 as usize];
+                        let b = &rows.moving[c.pair.1 as usize];
+                        if has_frame || a.w != V::ZERO || b.w != V::ZERO {
+                            c.refresh_jacobians(a, b);
+                        }
+                    }
+                }
+            }
+        } else {
+            for batch in &mut wide_batches[..active_contact_colors] {
+                if has_frame {
+                    batch.refresh_jacobians(contacts, &rows.moving);
+                } else {
+                    batch.refresh_rotating_jacobians(contacts, &rows.moving);
+                }
+            }
+        }
+        for &idx in overflow_contacts {
+            let c = &mut contacts[idx as usize];
+            let a = &rows.moving[c.pair.0 as usize];
+            let b = &rows.moving[c.pair.1 as usize];
+            if has_frame || a.w != V::ZERO || b.w != V::ZERO {
+                c.refresh_jacobians(a, b);
+            }
+        }
+
+        // 5. Bias-free velocity relaxation (`use_bias = false`): joints + reverse color sweep.
+        if has_joint_rows {
+            if use_colored_joints {
+                for _ in 0..12 {
+                    joint_overflow.solve(&mut rows.moving, inv_h, false, false, false);
+                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
+                        batch.solve(&mut rows.moving, inv_h, false, false, use_parallel);
+                    }
+                    for batch in &mut joint_batches[..active_joint_colors] {
+                        batch.solve(&mut rows.moving, inv_h, false, true, use_parallel);
+                    }
+                    joint_overflow.solve(&mut rows.moving, inv_h, false, true, false);
+                }
+            } else {
+                for _ in 0..12 {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, false);
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, true);
+                }
+            }
+        }
+        for &idx in overflow_contacts.iter().rev() {
+            contacts[idx as usize].solve(&mut rows.moving, inv_h, false);
+        }
+        for batch in wide_batches[..active_contact_colors].iter_mut().rev() {
+            let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+            if workers > 1 {
+                // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                with_threads(workers, || unsafe {
+                    batch.solve_parallel(contacts, &mut rows.moving, inv_h, false);
+                });
+            } else {
+                batch.solve(contacts, &mut rows.moving, inv_h, false);
+            }
+        }
+
+        // 6. Post-relaxation restitution (skipped completely when all pairs have restitution == 0).
+        if any_restitution {
+            for batch in &mut wide_batches[..active_contact_colors] {
+                let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+                if workers > 1 {
+                    // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                    with_threads(workers, || unsafe {
+                        batch.apply_restitution_parallel(contacts, &mut rows.moving);
+                    });
+                } else {
+                    batch.apply_restitution(contacts, &mut rows.moving);
+                }
+            }
+            for &idx in overflow_contacts {
+                contacts[idx as usize].apply_restitution(&mut rows.moving);
+            }
+        }
+
+        // 7. Record substep impulses & commit joint impulses.
+        if !rows.joint_states.is_empty() {
+            if use_colored_joints {
+                for batch in &joint_batches[..active_joint_colors] {
+                    batch.commit(&mut rows.joint_states);
+                }
+                joint_overflow.commit(&mut rows.joint_states);
+            } else {
+                rows.joint_ws.commit_impulses(&mut rows.joint_states);
+            }
+        }
+        for batch in &mut wide_batches[..active_contact_colors] {
+            batch.record_substep_impulse(contacts);
+        }
+        for &idx in overflow_contacts {
+            contacts[idx as usize].record_substep_impulse();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 2: Unpack wide batches & write back bodies, joints, events, supports
+    // -----------------------------------------------------------------------
+    if use_parallel && total_blocks >= LARGE_WIDE_FLAT_PARALLEL_THRESHOLD {
+        let contacts_ptr = SyncMutPtr::new(contacts);
+        let batches_ref: &[WideColorBatch] = &wide_batches[..active_contact_colors];
+        let offsets = &color_block_offsets[..=active_contact_colors];
+        par_ranges(
+            total_blocks,
+            LARGE_WIDE_FLAT_PARALLEL_THRESHOLD,
+            16,
+            |range| {
+                let mut c = 0usize;
+                while c + 1 < active_contact_colors && offsets[c + 1] <= range.start {
+                    c += 1;
+                }
+                let mut idx = range.start;
+                while idx < range.end {
+                    while idx >= offsets[c + 1] {
+                        c += 1;
+                    }
+                    let end_in_color = range.end.min(offsets[c + 1]);
+                    let base = offsets[c];
+                    let blocks = &batches_ref[c].blocks;
+                    for flat in idx..end_in_color {
+                        // SAFETY: Every lane across all colors owns a distinct `contact_index`.
+                        unsafe { unpack_block_ptr(&blocks[flat - base], &contacts_ptr) };
+                    }
+                    idx = end_in_color;
+                }
+            },
+        );
+    } else {
+        for batch in &wide_batches[..active_contact_colors] {
+            batch.unpack_back(contacts);
+        }
+    }
+
+    for sb in &rows.moving[..dynamic_count] {
+        let r = &mut bodies[sb.global as usize];
+        r.p = sb.com_pos();
+        r.q = sb.q;
+        r.v = sb.v;
+        r.w = sb.w;
+        r.inverse = sb.inv_inertia;
+        r.up = sb.up;
+        if sb.woken {
+            r.wake();
+        }
+        if r.body.buoyancy > 0. && r.frame.is_none() {
+            let fraction = surface::immersion(r.collider(), scene.terrain, scene.water_y);
+            r.lift = Some(zero((fraction * f64::from(r.body.buoyancy)) as f32));
+        }
+    }
+
+    for state in &rows.joint_states {
+        impulses[state.joint_index as usize] = state.impulses;
+    }
+
+    // Export touched contact events & cached manifolds in parallel (disjoint `t_idx` slots).
+    {
+        let bodies_ref: &[Rigid] = bodies;
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let contacts_ref: &[ContactConstraint] = contacts;
+        let touch_indices_ref: &[u32] = &rows.touch_indices;
+        let results_ptr = SyncMutPtr::new(touch_results);
+        let exported_ptr = SyncMutPtr::new(exported);
+        let export_one = |k: usize| {
+            let t_idx = touch_indices_ref[k];
+            let c = &contacts_ref[k];
+            if !c.any_touched() {
+                return;
+            }
+            let touch = &touches[t_idx as usize];
+            let a = &moving_ref[c.pair.0 as usize];
+            let b = &moving_ref[c.pair.1 as usize];
+            if let Some(contact) = c.deepest_touched(moving_ref) {
+                // SAFETY: Every `k` maps to a distinct `t_idx` owned exclusively by this island.
+                unsafe {
+                    *results_ptr.add(t_idx as usize) =
+                        Some((c.global_pair, contact, c.total_event_impulse()));
+                }
+            }
+            let manifold = if body_still(a) && body_still(b) {
+                (touch.cached != u32::MAX && (a.dynamic || b.dynamic))
+                    .then(|| cached_manifolds[touch.cached as usize].clone())
+            } else {
+                c.export_manifold(
+                    bodies_ref[c.global_pair.0].id,
+                    bodies_ref[c.global_pair.1].id,
+                    a,
+                    b,
+                )
+            };
+            // SAFETY: Every `k` maps to a distinct `t_idx` owned exclusively by this island.
+            unsafe { *exported_ptr.add(t_idx as usize) = manifold };
+        };
+        if use_parallel && touch_count >= LARGE_EXPORT_PARALLEL_THRESHOLD {
+            par_ranges(touch_count, LARGE_EXPORT_PARALLEL_THRESHOLD, 128, |range| {
+                for k in range {
+                    export_one(k);
+                }
+            });
+        } else {
+            for k in 0..touch_count {
+                export_one(k);
+            }
+        }
+    }
+
+    // Record supports in canonical `touch_indices` order so equal-normal tie-breaking
+    // (`y > old`) is 100% bit-identical across all thread counts.
+    for (&t_idx, c) in rows.touch_indices.iter().zip(contacts.iter()) {
+        if !c.any_touched() {
+            continue;
+        }
+        c.check_supports(&rows.moving, |body_g, sup_g, n| {
+            let r = &mut bodies[body_g];
+            if r.dynamic() && !r.sleeping {
+                let y = n.dot(r.up);
+                r.mark_support(sup_g, y);
+            } else if r.dynamic() || r.body.kind == BodyKind::Kinematic {
+                shared_supports.push((t_idx, body_g as u32, sup_g as u32, n));
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Fast once-per-tick Box3D Soft Step pipeline for 3D non-CCD worlds.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_tick(
     scene: &Scene,
     bodies: &mut [Rigid],
     seen: &mut Observations,
     memory: &mut Memory,
-    timed: bool,
-) {
-    let Scratch { touches, slot, islands, island_bodies, island_touches, island_links, tasks, large, .. } =
-        &mut memory.scratch;
-    let pass = Pass {
-        scene,
-        timed,
-        bodies: SyncMutPtr::new(bodies),
-        seen: SyncMutPtr::new(&mut seen.0),
-        motors: SyncMutPtr::new(&mut memory.motors),
-        impulses: SyncMutPtr::new(&mut memory.impulses),
-        patches: &memory.patches,
-        touches,
-        slot,
-        island_bodies,
-        island_touches,
-        island_links,
-        shared: Mutex::default(),
+    cached_manifolds: &[CachedManifold],
+    frame_traj: &FrameTraj,
+) -> Result<Vec<CachedManifold>> {
+    for r in bodies.iter_mut() {
+        r.support = None;
+        r.supported_up = false;
+    }
+    // Check water immersion for buoyant dynamic bodies (not in a frame) so
+    // water_y changes wake sleeping buoyant bodies before island building.
+    let end = bodies.len() - 1;
+    for r in &mut bodies[..end] {
+        if r.enabled && r.dynamic() && r.body.buoyancy > 0. && r.frame.is_none() {
+            let fraction = surface::immersion(r.collider(), scene.terrain, scene.water_y);
+            let lift = fraction * f64::from(r.body.buoyancy);
+            r.sleeps_on(lift);
+        }
+    }
+
+    let spec = if scene.config.speculative_distance > 0.0 {
+        f64::from(scene.config.speculative_distance).max(MARGIN)
+    } else {
+        MARGIN
     };
-    tasks.clear();
-    let mut total = 0;
-    let mut wide = 0;
-    for (k, island) in islands.iter().enumerate() {
-        total += island.weight;
-        if island.weight >= ROWS_PARALLEL_THRESHOLD {
-            if large.len() == wide {
-                large.push(Rows::default());
+
+    let candidates = scene.candidates(bodies, BroadMode::TickSwept(spec))?;
+    {
+        let Memory {
+            patches, scratch, ..
+        } = memory;
+        let Scratch { fresh, .. } = scratch;
+        patches.clear();
+        fresh.clear();
+        patches.reserve(candidates.len());
+        for pair @ (i, j) in candidates {
+            let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
+            fresh.push(patches.len());
+            patches.push(Witnessed {
+                pair,
+                poses,
+                patch: Patch::default(),
+            });
+        }
+        scene.examine_tick(bodies, patches, fresh);
+    }
+
+    collect_touches(
+        bodies,
+        &memory.patches,
+        cached_manifolds,
+        &mut memory.scratch,
+        true,
+    );
+    wake_unsupported_sleepers(
+        scene,
+        bodies,
+        &memory.scratch.has_resting_support,
+        &mut memory.scratch.parent,
+    );
+    propagate_wake(
+        scene,
+        bodies,
+        &memory.patches,
+        &memory.scratch.touches,
+        &mut memory.scratch.check_rows,
+    );
+    build_islands(scene, bodies, memory, usize::from(scene.config.substeps), true);
+    classify_dormant_islands(
+        scene,
+        bodies,
+        memory,
+        cached_manifolds,
+        Some(frame_traj),
+    )?;
+
+    let touch_count = memory.scratch.touches.len();
+    memory.scratch.touch_results.clear();
+    memory.scratch.touch_results.resize(touch_count, None);
+    memory.scratch.exported.clear();
+    memory.scratch.exported.resize(touch_count, None);
+
+    {
+        let Scratch {
+            touches,
+            slot,
+            islands,
+            island_bodies,
+            island_touches,
+            island_links,
+            tasks,
+            large_island_indices,
+            large_scratch,
+            touch_results,
+            exported,
+            ..
+        } = &mut memory.scratch;
+
+        tasks.clear();
+        large_island_indices.clear();
+        let mut small_total = 0usize;
+        for (k, island) in islands.iter().enumerate() {
+            if island.dormant {
+                continue;
             }
-            tasks.push(Task { islands: k..k + 1, weight: island.weight, large: Some(wide) });
-            wide += 1;
+            if island.touches.len() >= LARGE_ISLAND_GRAPH_THRESHOLD
+                || island.links.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD
+            {
+                large_island_indices.push(k);
+                continue;
+            }
+            small_total += island.weight;
+            match tasks.last_mut() {
+                Some(t) if t.islands.end == k && t.weight < TASK_WEIGHT => {
+                    t.islands.end = k + 1;
+                    t.weight += island.weight;
+                }
+                _ => tasks.push(Task {
+                    islands: k..k + 1,
+                    weight: island.weight,
+                }),
+            }
+        }
+        // Heaviest small tasks first (LPT scheduling) so longer islands start immediately.
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.weight));
+
+        // 1. Solve all small independent islands in parallel via L1-hot in-place tasks.
+        let mut supports = Vec::new();
+        if !tasks.is_empty() {
+            let pass = TickPass {
+                scene,
+                bodies: SyncMutPtr::new(bodies),
+                impulses: SyncMutPtr::new(&mut memory.impulses),
+                touch_results: SyncMutPtr::new(touch_results),
+                exported: SyncMutPtr::new(exported),
+                patches: &memory.patches,
+                touches,
+                cached_manifolds,
+                slot,
+                island_bodies,
+                island_touches,
+                island_links,
+                frame_traj,
+                shared: Mutex::default(),
+            };
+
+            let run = |task: &mut Task| {
+                ISLAND_ROWS.with_borrow_mut(|rows| {
+                    for island in &islands[task.islands.clone()] {
+                        if !island.dormant {
+                            pass.solve_island(island, rows);
+                        }
+                    }
+                });
+            };
+            if small_total >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
+                #[cfg(test)]
+                ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
+                par_for_each_mut_dynamic(tasks, 2, |_, task| run(task));
+            } else {
+                tasks.iter_mut().for_each(run);
+            }
+
+            let Shared {
+                supports: small_supports,
+                error,
+            } = pass.shared.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, err)) = error {
+                return Err(err);
+            }
+            supports = small_supports;
+        }
+
+        // 2. Solve each large island on the outer thread using deterministic Box3D
+        //    graph coloring + 4-wide SoA batches across the full worker pool.
+        for &k in &*large_island_indices {
+            solve_large_island(
+                scene,
+                bodies,
+                &mut memory.impulses,
+                touch_results,
+                exported,
+                &memory.patches,
+                touches,
+                cached_manifolds,
+                slot,
+                island_bodies,
+                island_touches,
+                island_links,
+                frame_traj,
+                &islands[k],
+                large_scratch,
+                &mut supports,
+            )?;
+        }
+
+        supports.sort_by_key(|s| s.0);
+        for (_, i, j, n) in supports {
+            let r = &mut bodies[i as usize];
+            r.mark_support(j as usize, n.dot(r.up));
+        }
+    }
+
+    merge_observations(
+        seen,
+        &mut memory.scratch.unseen,
+        &mut memory.scratch.touch_results,
+    )?;
+
+    // Step free-flying dynamic bodies (not in any island) and all kinematic bodies.
+    let substeps = usize::from(scene.config.substeps);
+    let h = scene.h;
+    for (i, r) in bodies.iter_mut().enumerate() {
+        if !r.enabled {
             continue;
         }
-        match tasks.last_mut() {
-            Some(t) if t.large.is_none() && t.weight < TASK_WEIGHT => {
-                t.islands.end = k + 1;
-                t.weight += island.weight;
+        if r.dynamic() {
+            if memory.scratch.slot[i] != NONE {
+                continue;
             }
-            _ => tasks.push(Task { islands: k..k + 1, weight: island.weight, large: None }),
-        }
-    }
-    let large = &mut large[..wide];
-    for task in tasks.iter() {
-        if let Some(l) = task.large {
-            pass.prepare(&islands[task.islands.start], &mut large[l]);
-        }
-    }
-    // The heaviest first, so none starts when the others are done.
-    tasks.sort_by_key(|t| std::cmp::Reverse(t.weight));
-    let large = SyncMutPtr::new(large);
-    let run = |task: &mut Task| {
-        if let Some(l) = task.large {
-            // SAFETY: Every large island is one task with its own rows.
-            pass.finish(&islands[task.islands.start], unsafe { &mut *large.add(l) });
-            return;
-        }
-        ROWS.with_borrow_mut(|rows| {
-            for island in &islands[task.islands.clone()] {
-                pass.prepare(island, rows);
-                pass.finish(island, rows);
+            if r.sleeping {
+                if let Some(fi) = r.frame {
+                    for s in 0..substeps {
+                        let (p0, q0, _, _) = frame_traj.at(fi, s);
+                        let (p1, q1, v1, w1) = frame_traj.at(fi, s + 1);
+                        let dq = (q1 * q0.conjugate()).normalize();
+                        r.p = p1 + dq * (r.p - p0);
+                        r.q = (dq * r.q).normalize();
+                        r.v = v1 + w1.cross(r.p - p1);
+                        r.w = w1;
+                        r.up = (q1 * V::Y).normalize();
+                        r.refresh();
+                        r.check()?;
+                    }
+                }
+                continue;
             }
-        });
-    };
-    if total >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
-        #[cfg(test)]
-        ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
-        crate::parallel::par_for_each_mut_dynamic(tasks, 2, |_, task| run(task));
-    } else {
-        tasks.iter_mut().for_each(run);
+            for s in 0..substeps {
+                let half_h = 0.5 * h;
+                if let Some(fi) = r.frame {
+                    let (p0, q0, v0, w0) = frame_traj.at(fi, s);
+                    let (p1, q1, v1, w1) = frame_traj.at(fi, s + 1);
+                    r.kick_in_frame(scene.gravity, p0, q0, v0, w0, half_h)?;
+                    r.drift_in_frame((p0, q0, v0, w0), (p1, q1, v1, w1), h)?;
+                    r.kick_in_frame(scene.gravity, p1, q1, v1, w1, half_h)?;
+                } else {
+                    r.kick(scene.gravity, scene.terrain, scene.water_y, half_h)?;
+                    r.drift(h)?;
+                    r.kick(scene.gravity, scene.terrain, scene.water_y, half_h)?;
+                }
+            }
+        } else if r.body.kind == BodyKind::Kinematic {
+            for _ in 0..substeps {
+                r.drift(h)?;
+            }
+        }
     }
-    let Shared { woken, mut supports } = pass.shared.into_inner().unwrap_or_else(|e| e.into_inner());
-    for i in woken {
-        bodies[i as usize].wake();
+
+    // In a partial tick, verify no post-solve drifted mobile body reached a
+    // left-out static or resting group before end-of-tick checks.
+    if scene.part.is_some() {
+        scene.alone(scene.mobile.iter().map(|&i| {
+            (
+                bodies[i]
+                    .collider()
+                    .bounds_in(scene.config.plane)
+                    .grow(MARGIN),
+                0.0,
+            )
+        }))?;
     }
-    // The first of two equal supports counts, so keep the scene's order. One
-    // touch lists its supports in order already.
-    supports.sort_by_key(|s| s.0);
-    for (_, i, j, n) in supports {
-        let r = &mut bodies[i as usize];
-        r.mark_support(j as usize, n.dot(r.up));
+
+    // Re-check deferred sensor and moving kinematic-static candidate pairs at end-of-tick poses.
+    for &pair in &memory.scratch.pending_sensors {
+        let patch = scene.patch_at(bodies, pair, MARGIN);
+        if let Some(c) = patch.deepest()
+            && c.gap <= MARGIN
+        {
+            seen.record(pair, c, true)?;
+        }
     }
+    for &pair @ (i, j) in &memory.scratch.pending_kinematic {
+        let patch = scene.patch_at(bodies, pair, MARGIN);
+        if let Some(c) = patch.deepest()
+            && c.gap <= MARGIN
+        {
+            seen.record(pair, c, false)?;
+            let [a, b] = bodies
+                .get_disjoint_mut([i, j])
+                .expect("distinct validated body indices");
+            for w in patch.contacts() {
+                if w.gap <= MARGIN {
+                    a.mark_support(j, w.n.dot(a.up));
+                    b.mark_support(i, (-w.n).dot(b.up));
+                }
+            }
+        }
+    }
+
+    // Collect exported manifolds in canonical `(a, b)` order.
+    let mut out = Vec::with_capacity(
+        memory.scratch.dormant_manifolds.len() + memory.scratch.exported.len(),
+    );
+    out.append(&mut memory.scratch.dormant_manifolds);
+    for m in memory.scratch.exported.drain(..).flatten() {
+        out.push(m);
+    }
+    out.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+    Ok(out)
 }
 
-fn finish_solve(scene: &Scene, bodies: &mut [Rigid]) -> Result<()> {
-    let held = scene.held(bodies);
-    let weightless = scene.config.effective_gravity() == [0.; 3];
-    each(bodies, |i, r| {
-        if r.sleeping
-            && r.support.is_none()
-            && !held.as_ref().is_some_and(|h| h[i])
-            && r.body.gravity_scale != 0.
-            && !weightless
-        {
-            r.wake();
+/// Per-substep Soft Step solve (used when `ccd: true`, `WaterField`, planar
+/// mode, or dynamic `Body.frame` is active).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_substep(
+    scene: &Scene,
+    bodies: &mut [Rigid],
+    seen: &mut Observations,
+    memory: &mut Memory,
+    substep_cache: &mut Vec<CachedManifold>,
+    is_first_substep: bool,
+    is_last_substep: bool,
+    any_ccd: bool,
+) -> Result<()> {
+    for r in bodies.iter_mut() {
+        r.support = None;
+        r.supported_up = false;
+    }
+    let margin = if scene.config.plane.is_some() {
+        MARGIN
+    } else if scene.config.speculative_distance > 0.0 {
+        f64::from(scene.config.speculative_distance).max(MARGIN)
+    } else {
+        MARGIN
+    };
+    let candidates = scene.candidates(bodies, BroadMode::Static(margin))?;
+    {
+        let Memory {
+            patches, scratch, ..
+        } = memory;
+        let Scratch { earlier, fresh, .. } = scratch;
+        std::mem::swap(patches, earlier);
+        patches.clear();
+        fresh.clear();
+        patches.reserve(candidates.len());
+        let mut cursor = 0;
+        for pair @ (i, j) in candidates {
+            let poses = [pose_bits(&bodies[i]), pose_bits(&bodies[j])];
+            while earlier.get(cursor).is_some_and(|w| w.pair < pair) {
+                cursor += 1;
+            }
+            let patch = match earlier.get(cursor) {
+                Some(w) if w.pair == pair && w.poses == poses => w.patch,
+                _ => {
+                    fresh.push(patches.len());
+                    Patch::default()
+                }
+            };
+            patches.push(Witnessed { pair, poses, patch });
         }
-        r.correct()
-    })
+        scene.examine_at(bodies, patches, fresh, margin, any_ccd);
+    }
+
+    collect_touches(bodies, &memory.patches, substep_cache, &mut memory.scratch, false);
+    wake_unsupported_sleepers(
+        scene,
+        bodies,
+        &memory.scratch.has_resting_support,
+        &mut memory.scratch.parent,
+    );
+    propagate_wake(
+        scene,
+        bodies,
+        &memory.patches,
+        &memory.scratch.touches,
+        &mut memory.scratch.check_rows,
+    );
+    build_islands(scene, bodies, memory, 1, true);
+    classify_dormant_islands(scene, bodies, memory, substep_cache, None)?;
+
+    let h = scene.h;
+    let inv_h = 1.0 / h;
+    let hertz = f64::from(scene.config.contact_hertz);
+
+    // Prepare active islands and run pre-drift warm-start + symmetric bias solve (parallel).
+    let mut total_weight = 0usize;
+    {
+        let Scratch {
+            touches,
+            slot,
+            islands,
+            island_bodies,
+            island_touches,
+            island_links,
+            tasks,
+            substep_islands,
+            active_island_indices,
+            ..
+        } = &mut memory.scratch;
+
+        active_island_indices.clear();
+        tasks.clear();
+        for (k, island) in islands.iter().enumerate() {
+            if island.dormant {
+                continue;
+            }
+            let slot_idx = active_island_indices.len();
+            active_island_indices.push(k);
+            total_weight += island.weight;
+            match tasks.last_mut() {
+                Some(t) if t.islands.end == slot_idx && t.weight < TASK_WEIGHT => {
+                    t.islands.end = slot_idx + 1;
+                    t.weight += island.weight;
+                }
+                _ => tasks.push(Task {
+                    islands: slot_idx..slot_idx + 1,
+                    weight: island.weight,
+                }),
+            }
+        }
+        while substep_islands.len() < active_island_indices.len() {
+            substep_islands.push(IslandRows::default());
+        }
+        tasks.sort_by_key(|t| std::cmp::Reverse(t.weight));
+
+        let bodies_ptr = SyncMutPtr::new(bodies);
+        let impulses_ptr = SyncMutPtr::new(&mut memory.impulses);
+        let substep_ptr = SyncMutPtr::new(substep_islands);
+        let patches_ref = &memory.patches;
+        let touches_ref = &*touches;
+        let slot_ref = &*slot;
+        let islands_ref = &*islands;
+        let island_bodies_ref = &*island_bodies;
+        let island_touches_ref = &*island_touches;
+        let island_links_ref = &*island_links;
+        let active_ref = &*active_island_indices;
+        let cache_ref = &*substep_cache;
+
+        let run_pre = |task: &mut Task| {
+            for slot_idx in task.islands.clone() {
+                let island = &islands_ref[active_ref[slot_idx]];
+                // SAFETY: Each `slot_idx` belongs to one task; dynamic bodies are disjoint per island.
+                let rows = unsafe { &mut *substep_ptr.add(slot_idx) };
+                unsafe {
+                    prepare_island_ptr(
+                        scene,
+                        &bodies_ptr,
+                        patches_ref,
+                        touches_ref,
+                        slot_ref,
+                        island_bodies_ref,
+                        island_touches_ref,
+                        island_links_ref,
+                        &impulses_ptr,
+                        cache_ref,
+                        island,
+                        hertz,
+                        h,
+                        rows,
+                    );
+                }
+                if !rows.joint_states.is_empty() {
+                    rows.joint_ws.build_substep_with(
+                        |idx| scene.links[idx as usize].joint,
+                        &mut rows.joint_states,
+                        &rows.moving,
+                        h,
+                        scene.tick_dt,
+                        is_first_substep,
+                    );
+                    rows.joint_ws.warm_start(&mut rows.moving);
+                }
+                for c in &mut rows.contacts {
+                    c.warm_start(&mut rows.moving, 1.0);
+                }
+                let joint_iters = if rows.joint_ws.rows.is_empty() {
+                    0
+                } else {
+                    scene.bias_iters.max(16)
+                };
+                let contact_iters = scene.bias_iters;
+                let passes = contact_iters.max(joint_iters);
+                for p in 0..passes {
+                    let run_joints = !rows.joint_ws.rows.is_empty();
+                    let run_contacts =
+                        p < contact_iters || (run_joints && p + 1 == passes);
+                    if run_joints {
+                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
+                    }
+                    if run_contacts {
+                        for c in &mut rows.contacts {
+                            c.solve(&mut rows.moving, inv_h, true);
+                        }
+                        if rows.contacts.len() > 1 {
+                            for c in rows.contacts.iter_mut().rev() {
+                                c.solve(&mut rows.moving, inv_h, true);
+                            }
+                        }
+                    }
+                    if run_joints {
+                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, false);
+                    }
+                }
+                let dynamic_count = island.bodies.len();
+                for sb in &rows.moving[..dynamic_count] {
+                    // SAFETY: Dynamic bodies belong exclusively to this island.
+                    let r = unsafe { &mut *bodies_ptr.add(sb.global as usize) };
+                    r.v = sb.v;
+                    r.w = sb.w;
+                    if sb.woken {
+                        r.wake();
+                    }
+                }
+            }
+        };
+
+        if total_weight >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
+            #[cfg(test)]
+            ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
+            crate::parallel::par_for_each_mut_dynamic(tasks, 2, |_, task| run_pre(task));
+        } else {
+            tasks.iter_mut().for_each(run_pre);
+        }
+    }
+
+    // Drift all bodies over substep `h` (with per-island swept CCD barriers if `any_ccd`).
+    if any_ccd {
+        ccd::travel_islands(scene, bodies, seen, memory)?;
+    } else {
+        scene.drift_all(bodies, h)?;
+    }
+
+    // Post-drift bias-free velocity relaxation, restitution, impulse commit & export (parallel).
+    let touch_count = memory.scratch.touches.len();
+    memory.scratch.touch_results.clear();
+    memory.scratch.touch_results.resize(touch_count, None);
+    memory.scratch.exported.clear();
+    memory.scratch.exported.resize(touch_count, None);
+
+    {
+        let Scratch {
+            touches,
+            islands,
+            tasks,
+            substep_islands,
+            active_island_indices,
+            touch_results,
+            exported,
+            ..
+        } = &mut memory.scratch;
+
+        let bodies_ptr = SyncMutPtr::new(bodies);
+        let impulses_ptr = SyncMutPtr::new(&mut memory.impulses);
+        let substep_ptr = SyncMutPtr::new(substep_islands);
+        let results_ptr = SyncMutPtr::new(touch_results);
+        let exported_ptr = SyncMutPtr::new(exported);
+        let touches_ref = &*touches;
+        let islands_ref = &*islands;
+        let active_ref = &*active_island_indices;
+        let cache_ref = &*substep_cache;
+        let shared = Mutex::new(Shared::default());
+
+        let run_post = |task: &mut Task| {
+            for slot_idx in task.islands.clone() {
+                let island = &islands_ref[active_ref[slot_idx]];
+                // SAFETY: Each `slot_idx` belongs to one task; dynamic bodies are disjoint per island.
+                let rows = unsafe { &mut *substep_ptr.add(slot_idx) };
+                let dynamic_count = island.bodies.len();
+
+                // Sync drifted body states into `SolverBody`s and refresh contact Jacobians.
+                for sb in &mut rows.moving {
+                    let r = unsafe { &*bodies_ptr.add(sb.global as usize) };
+                    sb.dp = r.p - sb.p0;
+                    sb.q = r.q;
+                    sb.up = r.up;
+                    if sb.dynamic || !r.dynamic() {
+                        sb.v = r.v;
+                        sb.w = r.w;
+                        sb.inv_inertia = r.inverse;
+                        if !r.sleeping {
+                            sb.woken = true;
+                        }
+                    }
+                }
+                for c in &mut rows.contacts {
+                    c.refresh_jacobians(
+                        &rows.moving[c.pair.0 as usize],
+                        &rows.moving[c.pair.1 as usize],
+                    );
+                }
+
+                // Bias-free velocity relaxation (symmetric pass).
+                if !rows.joint_ws.rows.is_empty() {
+                    for _ in 0..12 {
+                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, false);
+                        rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, true);
+                    }
+                }
+                for c in rows.contacts.iter_mut().rev() {
+                    c.solve(&mut rows.moving, inv_h, false);
+                }
+                if rows.contacts.len() > 1 {
+                    for c in &mut rows.contacts {
+                        c.solve(&mut rows.moving, inv_h, false);
+                    }
+                }
+                for c in &mut rows.contacts {
+                    c.apply_restitution(&mut rows.moving);
+                }
+                if !rows.joint_states.is_empty() {
+                    rows.joint_ws.commit_impulses(&mut rows.joint_states);
+                    for state in &rows.joint_states {
+                        // SAFETY: Each joint belongs exclusively to this island.
+                        unsafe { *impulses_ptr.add(state.joint_index as usize) = state.impulses };
+                    }
+                }
+                for sb in &rows.moving[..dynamic_count] {
+                    // SAFETY: Dynamic bodies belong exclusively to this island.
+                    let r = unsafe { &mut *bodies_ptr.add(sb.global as usize) };
+                    r.v = sb.v;
+                    r.w = sb.w;
+                    if sb.woken {
+                        r.wake();
+                    }
+                }
+                for (&t_idx, c) in rows.touch_indices.iter().zip(rows.contacts.iter_mut()) {
+                    c.record_substep_impulse();
+                    if !c.any_touched() {
+                        continue;
+                    }
+                    if let Some(contact) = c.deepest_touched(&rows.moving) {
+                        // SAFETY: Each touch belongs exclusively to this island.
+                        unsafe {
+                            *results_ptr.add(t_idx as usize) =
+                                Some((c.global_pair, contact, c.total_event_impulse()));
+                        }
+                    }
+                    c.check_supports(&rows.moving, |body_g, sup_g, n| {
+                        let r = unsafe { &*bodies_ptr.add(body_g) };
+                        if r.dynamic() && !r.sleeping {
+                            let y = n.dot(r.up);
+                            unsafe { &mut *bodies_ptr.add(body_g) }.mark_support(sup_g, y);
+                        } else if r.dynamic() || r.body.kind == BodyKind::Kinematic {
+                            shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .supports
+                                .push((t_idx, body_g as u32, sup_g as u32, n));
+                        }
+                    });
+                    let touch = &touches_ref[t_idx as usize];
+                    let a = &rows.moving[c.pair.0 as usize];
+                    let b = &rows.moving[c.pair.1 as usize];
+                    let manifold = if body_still(a) && body_still(b) {
+                        (touch.cached != u32::MAX && (a.dynamic || b.dynamic))
+                            .then(|| cache_ref[touch.cached as usize].clone())
+                    } else {
+                        let a_id = unsafe { (&*bodies_ptr.add(c.global_pair.0)).id };
+                        let b_id = unsafe { (&*bodies_ptr.add(c.global_pair.1)).id };
+                        c.export_manifold(a_id, b_id, a, b)
+                    };
+                    // SAFETY: Each touch belongs exclusively to this island.
+                    unsafe { *exported_ptr.add(t_idx as usize) = manifold };
+                }
+            }
+        };
+
+        if total_weight >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
+            crate::parallel::par_for_each_mut_dynamic(tasks, 2, |_, task| run_post(task));
+        } else {
+            tasks.iter_mut().for_each(run_post);
+        }
+
+        let Shared { mut supports, .. } = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+        supports.sort_by_key(|s| s.0);
+        for (_, i, j, n) in supports {
+            let r = &mut bodies[i as usize];
+            r.mark_support(j as usize, n.dot(r.up));
+        }
+    }
+
+    merge_observations(
+        seen,
+        &mut memory.scratch.unseen,
+        &mut memory.scratch.touch_results,
+    )?;
+
+    // Update `substep_cache` from this substep's dormant + active exported manifolds.
+    substep_cache.clear();
+    substep_cache.append(&mut memory.scratch.dormant_manifolds);
+    for m in memory.scratch.exported.drain(..).flatten() {
+        substep_cache.push(m);
+    }
+    substep_cache.sort_unstable_by(|a, b| a.key().cmp(&b.key()));
+
+    // On the final substep, also detect any sensor or non-dynamic contacts reached
+    // during the last drift so end-of-tick observations match legacy timing.
+    if is_last_substep {
+        let end_candidates = scene.candidates(bodies, BroadMode::Static(MARGIN))?;
+        for pair @ (i, j) in end_candidates {
+            let sensor = bodies[i].body.sensor || bodies[j].body.sensor;
+            let non_dynamic = !bodies[i].dynamic() && !bodies[j].dynamic();
+            if !sensor && !non_dynamic {
+                continue;
+            }
+            let patch = scene.patch_at(bodies, pair, MARGIN);
+            if let Some(c) = patch.deepest()
+                && c.gap <= MARGIN
+            {
+                seen.record(pair, c, sensor)?;
+                if !sensor {
+                    let [a, b] = bodies
+                        .get_disjoint_mut([i, j])
+                        .expect("distinct validated body indices");
+                    for w in patch.contacts() {
+                        if w.gap <= MARGIN {
+                            a.mark_support(j, w.n.dot(a.up));
+                            b.mark_support(i, (-w.n).dot(b.up));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }

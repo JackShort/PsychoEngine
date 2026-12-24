@@ -117,7 +117,7 @@ interface EmitterAttractor { center?:Vec3, strength?:number, radial?:number, swi
 /** Velocity-stretched sparks (segments === 1) or connected multi-segment 3D ribbons (segments 2..16). */
 interface EmitterRibbon { enabled?:boolean, width?:number, segments?:number, stretch?:number }
 /** Secondary impact burst emitter triggered via GPU atomic sub-spawn on collision or water entry. */
-/** Frames of a film on one surface, in rows from the top left. At most 4,096 particles in a scene may play one. */
+/** Frames of a film on one surface, in rows from the top left. Any number of emitters may play one. */
 interface EmitterSheet {
   /** Asset ID of the surface. */
   surface:string,

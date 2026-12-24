@@ -20,7 +20,7 @@ Each particle plays the film from its own birth. Its size, turn, start frame and
 
 - **Time.** The film takes the particle's `lifetime`, or `seconds` if you set it. `loop` starts it over, otherwise the last frame stays. With `ease` above 1 the film starts fast and slows to rest, as a blast does whose smoke hangs in the air. `blend` mixes each frame into the next, so 64 frames last several seconds without a visible step.
 - **Place.** `foot` says where on the frame the particle sits. At 0 the picture stands on the particle, which suits a blast on the ground.
-- **Order.** These particles are sorted from back to front over all emitters of the scene and drawn before other particles, so sparks show on top of smoke. A scene holds at most 4,096 of them, the sum of the emitters' `capacity`. Translucent models, such as the card of a filmed explosion, are drawn before all particles. A particle behind them is hidden by as much as they hide, judged by the mean distance of what hangs at that pixel.
+- **Order.** These particles are sorted from back to front over all emitters of the scene and drawn before other particles, so sparks show on top of smoke. They count toward the scene's particle budget like any others, with no limit of their own. Translucent models, such as the card of a filmed explosion, are drawn before all particles. A particle behind them is hidden by as much as they hide, judged by the mean distance of what hangs at that pixel.
 - **Rings.** Dust that a blast drives over the ground leaves in every direction at one speed. Set `outward` on the simulation, with `drag` to slow it down, and let a `burst` start it.
 - **Contact.** The picture fades where it meets geometry. `soft` sets the depth of the fade in metres.
 
@@ -45,6 +45,6 @@ An explosion starts small and ends large, so a fixed view wastes most of the ear
 
 ## Cost
 
-One compute pass of a single workgroup sorts the particles, and only while there are any. The draw reads the surface up to four times a pixel. Large pictures on top of one another cost the most: prefer ten particles of a rich film to a hundred of a poor one. A scene without a sheet binds no surfaces and compiles none of this.
+Compute passes sort the particles, and only while there are any: two for up to 2,048 of them, four for up to 4,096 and 22 for 65,536. The draw reads the surface up to four times a pixel. Large pictures on top of one another cost the most: prefer ten particles of a rich film to a hundred of a poor one. A scene without a sheet binds no surfaces and compiles none of this.
 
 Transparent surfaces are at most 2,048 texels wide, 256 for each frame of an 8 by 8 sheet.
