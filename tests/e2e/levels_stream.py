@@ -122,6 +122,23 @@ def simulate(project, rev):
                  "msPerSimulatedTick": {"max": max(cost), "mean": round(sum(cost) / len(cost), 3)}}
 
 
+def film(project, run, ticks):
+    """Two frames from the end of the walk. The pillar's file is not there when
+    the film starts, and the runner stops when a picture lacks a model of its cells."""
+    c = project.call
+    end = (ticks - 60) * 24 // 60
+    frames = [end - 2, end - 1]
+    shot = {"id": "walk", "range": [0, end], "camera": "game"}
+    sequence = {"version": 1, "title": "Walk", "aspect": [16, 9], "fps": [24, 1], "shots": [shot]}
+    plan = c("film.plan", build=project.build, recording=c("run.recording", run=run)["recording"], sequence=sequence,
+             preset="preview", outputs=["png"], frames=frames, width=320, height=180, requestKey="film")["id"]
+    ready = project.wait_job(c("film.render", plan=plan, requestKey="render")["id"])
+    assert ready["state"] == "succeeded", ready
+    pictures = [(project.root / ".engine/films" / plan / f"png/{n:06}.png").read_bytes() for n in frames]
+    assert pictures[0] != pictures[1], "the camera follows the walk"
+    return {"frames": frames, "bytes": [len(p) for p in pictures]}
+
+
 def exercise(project, graphical):
     rev, authored = author(project)
     run, travel = simulate(project, rev)
@@ -143,6 +160,7 @@ def exercise(project, graphical):
                               "cellBytes": sum(p.stat().st_size for p in packages),
                               "pageBytes": sum(p.stat().st_size for p in pages)}
         report["ledger"] = project.compare(run)
+        report["film"] = film(project, run, travel["ticks"])
     else:
         print("SKIPPED the export and its replay in WebAssembly, pass --client target/client", file=sys.stderr)
     if os.environ.get("STREAM_DIST"):

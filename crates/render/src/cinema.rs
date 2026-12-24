@@ -120,8 +120,11 @@ impl Renderer {
             shadows > self.device.limits().max_texture_dimension_2d {
             return Err(err("unsupported film resolution or shadow size"));
         }
-        if self.steady.world.resident.len() != self.steady.world.manifest.pages.len() {
-            return Err(err("all geometry pages must be resident before film capture"));
+        // Models that only the cells of a streamed world place come with the pictures that show them.
+        let world = &self.steady.world;
+        let later = |id| world.visuals.as_ref().is_some_and(|v| v.of_cells(id));
+        if world.manifest.pages.iter().any(|p| !world.resident.contains(&p.id) && !later(p.id)) {
+            return Err(err("all other geometry pages must be resident before film capture"));
         }
         self.clock = None;
         let d = &self.device;

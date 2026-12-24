@@ -195,6 +195,10 @@ impl Visuals {
     pub(crate) fn lacking(&mut self, catalog: &Catalog, region: &world::levels::stream::Region, live: &world::levels::stream::Live) -> Result<Vec<u32>, String> {
         self.planner.lacking(catalog, region, live)
     }
+    /// Whether a page holds a model that only cells place.
+    pub(crate) fn of_cells(&self, page: u32) -> bool {
+        self.planner.pages.owns(page)
+    }
     /// The page that this model still waits for.
     pub(crate) fn awaited(&self, catalog: &Catalog, slot: usize) -> Option<u32> {
         catalog.models[slot].page.filter(|&page| !self.planner.pages.loaded(page))

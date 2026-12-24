@@ -47,8 +47,9 @@ class Project:
             home = temp / "engine"
             (home / "target").mkdir(parents=True)
             link_folder(home / "target" / "client", self.client)
+            # Copies, as a film plan takes no links.
             for folder in ["web", "tests", "tools"]:
-                link_folder(home / folder, ROOT / folder)
+                shutil.copytree(ROOT / folder, home / folder, ignore=shutil.ignore_patterns("__pycache__", "node_modules"))
             self.env["ENGINE_HOME"] = str(home)
         self.session = None
         self.call("project.create", path=str(self.root), template=template, requestKey="new")
