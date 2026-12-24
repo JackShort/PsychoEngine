@@ -17,12 +17,10 @@ use super::joint_solver::{JointRow, RowKind, size};
 use super::joint_tree::own_softness;
 use super::solver_types::{LocalPair, SolverBody};
 use super::*;
-use crate::parallel::{par_for_each_mut_chunks, par_for_each_mut_dynamic};
+use crate::parallel::par_for_each_mut_at_home;
 
-/// Lists of at least this many rows or bodies are shared between threads, in
-/// chunks of at least so many.
-const SHARED: usize = if cfg!(debug_assertions) { 16 } else { 512 };
-const CHUNK: usize = if cfg!(debug_assertions) { 4 } else { 64 };
+/// Threads share the bodies in chunks of so many.
+const BODIES: usize = if cfg!(debug_assertions) { 8 } else { 64 };
 
 /// What a row does to its bodies.
 #[derive(Clone, Copy, Debug)]
@@ -35,18 +33,16 @@ struct Axis {
 
 impl Axis {
     #[inline]
-    fn speed(&self, speeds: &[[V; 2]]) -> f64 {
-        let ([va, wa], [vb, wb]) = (speeds[self.pair.0 as usize], speeds[self.pair.1 as usize]);
+    fn speed(&self, of: impl Fn(usize) -> [V; 2]) -> f64 {
+        let ([va, wa], [vb, wb]) = (of(self.pair.0 as usize), of(self.pair.1 as usize));
         self.n.dot(va - vb) + self.ra.dot(wa) - self.rb.dot(wb)
     }
 }
 
-/// A way to go: the impulses, the speeds they give the bodies, and what both
-/// take from what is left to do.
+/// A way to go: the impulses, and what they take from what is left to do.
 #[derive(Clone, Debug, Default)]
 struct Step {
     impulses: Vec<f64>,
-    speeds: Vec<[V; 2]>,
     taken: Vec<f64>,
 }
 
@@ -59,15 +55,14 @@ impl Step {
         for (step, guess) in self.taken.iter_mut().zip(&guess.taken) {
             *step = guess + mix * *step;
         }
-        for (step, [v, w]) in self.speeds.iter_mut().zip(&guess.speeds) {
-            *step = [*v + step[0] * mix, *w + step[1] * mix];
-        }
     }
 }
 
-/// The steps of one island from pass to pass. Nothing in it outlives a substep.
+/// Some joints of an island, always the same ones. One thread works on them at a
+/// time. Sums run over each chunk first, and then over the chunks in order, so
+/// they do not depend on the number of threads.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Gradient {
+struct Chunk {
     axes: Vec<Axis>,
     /// Rows with bounds, by their place, and the bounds.
     bounds: Vec<(u32, [f64; 2])>,
@@ -77,18 +72,143 @@ pub(super) struct Gradient {
     /// each gives under the impulses of the others.
     joints: Vec<(u32, u32)>,
     shared: Vec<f64>,
-    /// Whether the five above are those of the rows.
-    ready: bool,
-    /// Where the pass starts: impulses, speeds, and how far each row is from
-    /// its target.
+    /// Where the pass starts: impulses, and how far each row is from its target.
     impulses: Vec<f64>,
-    speeds: Vec<[V; 2]>,
     rest: Vec<f64>,
-    /// Whether the three above are those of the rows and bodies.
-    known: bool,
     guess: Step,
     /// The step before.
     step: Step,
+    /// What the guess would do to what is left, see [`Gradient::after`].
+    slope: f64,
+    stiff: f64,
+    mixed: f64,
+    /// How far the guess alone may go until a row meets a bound, if a thread
+    /// found that out already.
+    until: Option<f64>,
+}
+
+impl Chunk {
+    /// Note how the rows of these joints act on their bodies.
+    fn list<'a>(&mut self, joints: impl Iterator<Item = (LocalPair, &'a [JointRow])>, bodies: &[SolverBody]) {
+        self.axes.clear();
+        self.bounds.clear();
+        self.soft.clear();
+        self.joints.clear();
+        self.shared.clear();
+        for (pair, rows) in joints {
+            let soft = own_softness(pair, rows, bodies);
+            if rows.len() > 1 {
+                self.joints.push((self.axes.len() as u32, rows.len() as u32));
+            }
+            for (r, row) in rows.iter().enumerate() {
+                self.soft.push(soft[r][r]);
+                if rows.len() > 1 {
+                    self.shared.extend((0..rows.len()).map(|c| if c == r { 0. } else { soft[r][c] }));
+                }
+                if row.kind != RowKind::Rigid {
+                    self.bounds.push((self.axes.len() as u32, [row.min, row.max]));
+                }
+                self.axes.push(Axis { pair, n: row.axis.n, ra: row.axis.ra, rb: row.axis.rb });
+            }
+        }
+    }
+
+    /// The place of its first joint among the bodies.
+    fn place(&self) -> u32 {
+        self.axes.first().map_or(0, |axis| axis.pair.0.min(axis.pair.1))
+    }
+
+    /// Note the impulses, and how far each row is from its target.
+    fn start<'a>(&mut self, rows: impl Iterator<Item = &'a JointRow>, bodies: &[SolverBody], inv_h: f64, bias: bool) {
+        self.impulses.clear();
+        self.rest.clear();
+        for ((row, axis), soft) in rows.zip(&self.axes).zip(&self.soft) {
+            let target = if bias { row.target(inv_h) - soft * row.impulse } else { 0. };
+            self.rest.push(target - axis.speed(|i| [bodies[i].v, bodies[i].w]));
+            self.impulses.push(row.impulse);
+        }
+        if bias {
+            share(&self.joints, &self.shared, &self.impulses, &mut self.rest, -1.);
+        }
+    }
+
+    /// Take what the pass did to these `rows` as the guess.
+    fn guess(&mut self, rows: &[JointRow], bodies: &[SolverBody], speeds: &[[V; 2]], mix: bool) {
+        let guess = &mut self.guess;
+        guess.impulses.clear();
+        guess.impulses.extend(rows.iter().zip(&self.impulses).map(|(row, before)| row.impulse - before));
+        let change = |i: usize| [bodies[i].v - speeds[i][0], bodies[i].w - speeds[i][1]];
+        guess.taken.clear();
+        let own = self.axes.iter().zip(&self.soft).zip(&guess.impulses);
+        guess.taken.extend(own.map(|((axis, soft), impulse)| axis.speed(change) + soft * impulse));
+        share(&self.joints, &self.shared, &guess.impulses, &mut guess.taken, 1.);
+        self.slope = dot(&self.rest, &guess.impulses);
+        self.stiff = dot(&guess.taken, &guess.impulses);
+        self.mixed = if mix { dot(&self.step.taken, &guess.impulses) } else { 0. };
+        self.until = if mix { None } else { Some(self.reach(0.)) };
+    }
+
+    /// How far the guess and `mix` times the step before may go until a row
+    /// meets a bound.
+    fn reach(&self, mix: f64) -> f64 {
+        let mut length = f64::INFINITY;
+        for &(k, [min, max]) in &self.bounds {
+            let k = k as usize;
+            let step = self.guess.impulses[k] + if mix > 0. { mix * self.step.impulses[k] } else { 0. };
+            let bound = if step < 0. { min } else { max };
+            // A row that stays gives no number or one without end.
+            let until = (bound - self.impulses[k]) / step;
+            length = if until < length { until } else { length };
+        }
+        length
+    }
+
+    /// Go `length` times the guess and `mix` times the step before.
+    fn go(&mut self, rows: &mut [JointRow], mix: f64, length: f64) {
+        if mix > 0. {
+            self.step.follow(&self.guess, mix);
+        } else {
+            std::mem::swap(&mut self.step, &mut self.guess);
+        }
+        for (impulse, step) in self.impulses.iter_mut().zip(&self.step.impulses) {
+            *impulse += length * step;
+        }
+        for &(k, [min, max]) in &self.bounds {
+            let impulse = &mut self.impulses[k as usize];
+            *impulse = impulse.clamp(min, max);
+        }
+        for (rest, taken) in self.rest.iter_mut().zip(&self.step.taken) {
+            *rest -= length * taken;
+        }
+        for (row, impulse) in rows.iter_mut().zip(&self.impulses) {
+            row.impulse = *impulse;
+        }
+    }
+}
+
+/// What threads share at the end of a step.
+enum Work<'a> {
+    Rows(&'a mut Chunk, &'a mut [JointRow]),
+    /// Bodies, their speeds before the pass, and those of the step before. Last
+    /// the largest change of the pass.
+    Bodies(&'a mut [SolverBody], &'a mut [[V; 2]], &'a mut [[V; 2]], f64),
+}
+
+/// The steps of one island from pass to pass. Nothing in it outlives a substep.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Gradient {
+    /// Those in use come first.
+    chunks: Vec<Chunk>,
+    used: usize,
+    /// Whether the chunks know their rows.
+    ready: bool,
+    /// The speeds of the bodies where the pass starts.
+    speeds: Vec<[V; 2]>,
+    /// Whether the speeds, and the impulses of the chunks, are those of the
+    /// bodies and rows.
+    known: bool,
+    /// The speeds that the step before gives the bodies.
+    step: Vec<[V; 2]>,
     /// What the step before took from `rest`, times its impulses, or zero to
     /// start anew.
     last: f64,
@@ -101,24 +221,28 @@ impl Gradient {
         fn of<T>(list: &Vec<T>) -> usize {
             list.capacity() * size_of::<T>()
         }
-        let Self {
-            axes,
-            bounds,
-            soft,
-            joints,
-            shared,
-            ready: _,
-            impulses,
-            speeds,
-            rest,
-            known: _,
-            guess,
-            step,
-            last: _,
-        } = self;
-        let steps = [guess, step].map(|step| of(&step.impulses) + of(&step.speeds) + of(&step.taken));
-        let numbers = [soft, shared, impulses, rest].map(of).iter().sum::<usize>();
-        numbers + steps[0] + steps[1] + of(axes) + of(bounds) + of(joints) + of(speeds)
+        let chunk = |chunk: &Chunk| {
+            let Chunk {
+                axes,
+                bounds,
+                soft,
+                joints,
+                shared,
+                impulses,
+                rest,
+                guess,
+                step,
+                slope: _,
+                stiff: _,
+                mixed: _,
+                until: _,
+            } = chunk;
+            let steps = [guess, step].map(|step| of(&step.impulses) + of(&step.taken));
+            let numbers = [soft, shared, impulses, rest].map(of).iter().sum::<usize>();
+            numbers + steps[0] + steps[1] + of(axes) + of(bounds) + of(joints)
+        };
+        let Self { chunks, used: _, ready: _, speeds, known: _, step, last: _ } = self;
+        of(chunks) + chunks.iter().map(chunk).sum::<usize>() + of(speeds) + of(step)
     }
 
     /// The rows are others now.
@@ -133,170 +257,128 @@ impl Gradient {
         self.last = 0.;
     }
 
-    /// Note where a pass starts. `joints` are the rows of each joint with its
-    /// bodies, always in the same order.
-    pub fn before<'a>(
+    /// Note where a pass starts. Each of `parts` gives the rows of some joints
+    /// with their bodies. The parts and their joints are always the same ones in
+    /// the same order. If `parallel`, threads share the parts.
+    pub fn before<'a, J>(
         &mut self,
-        joints: impl Iterator<Item = (LocalPair, &'a [JointRow])> + Clone,
+        parts: impl Iterator<Item = J>,
         bodies: &[SolverBody],
         inv_h: f64,
         bias: bool,
-    ) {
-        if !self.ready {
-            self.ready = true;
-            self.axes.clear();
-            self.bounds.clear();
-            self.soft.clear();
-            self.joints.clear();
-            self.shared.clear();
-            for (pair, rows) in joints.clone() {
-                let soft = own_softness(pair, rows, bodies);
-                if rows.len() > 1 {
-                    self.joints.push((self.axes.len() as u32, rows.len() as u32));
-                }
-                for (r, row) in rows.iter().enumerate() {
-                    self.soft.push(soft[r][r]);
-                    if rows.len() > 1 {
-                        self.shared.extend((0..rows.len()).map(|c| if c == r { 0. } else { soft[r][c] }));
-                    }
-                    if row.kind != RowKind::Rigid {
-                        self.bounds.push((self.axes.len() as u32, [row.min, row.max]));
-                    }
-                    self.axes.push(Axis { pair, n: row.axis.n, ra: row.axis.ra, rb: row.axis.rb });
-                }
-            }
-        }
+        parallel: bool,
+    ) where
+        J: Iterator<Item = (LocalPair, &'a [JointRow])> + Clone + Send,
+    {
         if self.known {
             return;
         }
+        let ready = std::mem::replace(&mut self.ready, true);
         self.known = true;
         self.speeds.clear();
         self.speeds.extend(bodies.iter().map(|body| [body.v, body.w]));
-        self.impulses.clear();
-        self.rest.clear();
-        for ((row, axis), soft) in joints.flat_map(|(_, rows)| rows).zip(&self.axes).zip(&self.soft) {
-            let target = if bias { row.target(inv_h) - soft * row.impulse } else { 0. };
-            self.rest.push(target - axis.speed(&self.speeds));
-            self.impulses.push(row.impulse);
+        self.step.resize(bodies.len(), [V::ZERO; 2]);
+        let parts: Vec<_> = parts.collect();
+        self.used = parts.len();
+        if self.chunks.len() < self.used {
+            self.chunks.resize_with(self.used, Chunk::default);
         }
-        if bias {
-            share(&self.joints, &self.shared, &self.impulses, &mut self.rest, -1.);
-        }
+        let mut work: Vec<_> = self.chunks.iter_mut().zip(parts).collect();
+        par_for_each_mut_at_home(&mut work, parallel, |(chunk, joints)| {
+            if !ready {
+                chunk.list(joints.clone(), bodies);
+            }
+            chunk.start(joints.clone().flat_map(|(_, rows)| rows), bodies, inv_h, bias);
+        });
     }
 
     /// Replace the pass that ran since [`Self::before`] by a better step. `parts`
-    /// hold the rows in the same order. If `parallel`, threads share the work.
+    /// hold the rows as they were there. If `parallel`, threads share the work.
     /// Returns the largest change of the pass, as [`solve_rows_dir`] does.
-    pub fn after(&mut self, parts: &mut [&mut [JointRow]], bodies: &mut [SolverBody], parallel: bool) -> f64 {
-        let shared = if parallel { SHARED } else { usize::MAX };
-        let guess = &mut self.guess;
-        guess.speeds.resize(bodies.len(), [V::ZERO; 2]);
-        par_for_each_mut_chunks(&mut guess.speeds, shared, CHUNK, |at, speeds| {
-            for ((speeds, body), [v, w]) in speeds.iter_mut().zip(&bodies[at..]).zip(&self.speeds[at..]) {
-                *speeds = [body.v - *v, body.w - *w];
-            }
+    pub fn after<'a>(
+        &mut self,
+        parts: impl Iterator<Item = &'a mut [JointRow]>,
+        bodies: &mut [SolverBody],
+        parallel: bool,
+    ) -> f64 {
+        let mut work: Vec<_> = self.chunks[..self.used].iter_mut().zip(parts).collect();
+        // Joints that lie together go to the same thread, whatever their colour.
+        work.sort_by_key(|(chunk, _)| chunk.place());
+        let (all, speeds, last) = (&*bodies, &self.speeds, self.last);
+        par_for_each_mut_at_home(&mut work, parallel, |(chunk, rows)| {
+            chunk.guess(rows, all, speeds, last > 0.);
         });
-        let change = guess.speeds.iter().fold(0f64, |change, [v, w]| change.max(size(*v, *w)));
-        guess.impulses.clone_from(&self.impulses);
-        each_part(parts, &mut guess.impulses, parallel, |row, impulse| *impulse = row.impulse - *impulse);
-        guess.taken.resize(self.axes.len(), 0.);
-        par_for_each_mut_chunks(&mut guess.taken, shared, CHUNK, |at, taken| {
-            let own = self.axes[at..].iter().zip(&self.soft[at..]).zip(&guess.impulses[at..]);
-            for (taken, ((axis, soft), impulse)) in taken.iter_mut().zip(own) {
-                *taken = axis.speed(&guess.speeds) + soft * impulse;
-            }
-        });
-        share(&self.joints, &self.shared, &guess.impulses, &mut guess.taken, 1.);
         // What a step leaves to do is a parabola over its length. The step before
         // went to the lowest point of its own, so it has no slope any more, and
         // is mixed in so that this one does not climb it again.
-        let slope = dot(&self.rest, &guess.impulses);
-        let stiff = dot(&guess.taken, &guess.impulses);
+        let sum = |f: fn(&Chunk) -> f64| work.iter().map(|(chunk, _)| f(chunk)).sum::<f64>();
+        let (slope, stiff) = (sum(|chunk| chunk.slope), sum(|chunk| chunk.stiff));
+        let least_of = |f: &dyn Fn(&Chunk) -> f64| work.iter().fold(f64::INFINITY, |least, (chunk, _)| least.min(f(chunk)));
         let mut mix = 0.;
         let mut best = slope / stiff;
-        if self.last > 0. {
-            let shared = dot(&self.step.taken, &guess.impulses);
-            mix = -shared / self.last;
-            best = slope / (stiff + mix * shared);
-        }
-        let mut length = best;
-        if mix > 0. {
-            length = self.reach(best, mix);
+        let mut length = 0.;
+        if last > 0. {
+            let mixed = sum(|chunk| chunk.mixed);
+            mix = -mixed / last;
+            best = slope / (stiff + mix * mixed);
+            if mix > 0. && useful(slope, best) {
+                length = best.min(least_of(&|chunk| chunk.reach(mix)));
+            }
         }
         if !(mix > 0. && useful(slope, best) && length == best) {
             mix = 0.;
             best = slope / stiff;
-            length = self.reach(best, mix);
+            length = best.min(least_of(&|chunk| chunk.until.unwrap_or_else(|| chunk.reach(0.)))).max(0.);
         }
-        if !useful(slope, best) {
+        let useful = useful(slope, best);
+        let go = useful.then_some([mix, length]);
+        let mut change = 0f64;
+        if parallel {
+            let rows = work.into_iter().filter(|_| useful).map(|(chunk, rows)| (chunk.place(), Work::Rows(chunk, rows)));
+            let lists = bodies.chunks_mut(BODIES).zip(self.speeds.chunks_mut(BODIES)).zip(self.step.chunks_mut(BODIES));
+            let bodies = lists.enumerate().map(|(k, ((bodies, speeds), step))| {
+                ((k * BODIES) as u32, Work::Bodies(bodies, speeds, step, 0.))
+            });
+            let mut work: Vec<_> = rows.chain(bodies).collect();
+            work.sort_by_key(|(place, _)| *place);
+            par_for_each_mut_at_home(&mut work, true, |(_, work)| match work {
+                Work::Rows(chunk, rows) => chunk.go(rows, mix, length),
+                Work::Bodies(bodies, speeds, step, change) => *change = go_bodies(bodies, speeds, step, go),
+            });
+            for (_, work) in &work {
+                if let Work::Bodies(.., x) = work {
+                    change = change.max(*x);
+                }
+            }
+        } else {
+            work.into_iter().filter(|_| useful).for_each(|(chunk, rows)| chunk.go(rows, mix, length));
+            change = go_bodies(bodies, &mut self.speeds, &mut self.step, go);
+        }
+        if useful {
+            self.last = if length < best { 0. } else { slope / best };
+        } else {
             // Nothing to gain that numbers this small can tell.
             self.interrupt();
-            return change;
         }
-        if mix > 0. {
-            self.step.follow(&self.guess, mix);
-        } else {
-            std::mem::swap(&mut self.step, &mut self.guess);
-        }
-        self.last = if length < best { 0. } else { slope / best };
-        let step = &self.step;
-        for (impulse, step) in self.impulses.iter_mut().zip(&step.impulses) {
-            *impulse += length * step;
-        }
-        for &(k, [min, max]) in &self.bounds {
-            let impulse = &mut self.impulses[k as usize];
-            *impulse = impulse.clamp(min, max);
-        }
-        for (rest, taken) in self.rest.iter_mut().zip(&step.taken) {
-            *rest -= length * taken;
-        }
-        for (speeds, step) in self.speeds.iter_mut().zip(&step.speeds) {
-            *speeds = [speeds[0] + step[0] * length, speeds[1] + step[1] * length];
-        }
-        par_for_each_mut_chunks(bodies, shared, CHUNK, |at, bodies| {
-            for (body, speeds) in bodies.iter_mut().zip(&self.speeds[at..]) {
-                [body.v, body.w] = *speeds;
-            }
-        });
-        each_part(parts, &mut self.impulses, parallel, |row, impulse| row.impulse = *impulse);
         change
-    }
-
-    /// How far the guess and `mix` times the step before may go until a row
-    /// meets a bound, at most `length`.
-    fn reach(&self, length: f64, mix: f64) -> f64 {
-        let mut length = length;
-        for &(k, [min, max]) in &self.bounds {
-            let k = k as usize;
-            let step = self.guess.impulses[k] + if mix > 0. { mix * self.step.impulses[k] } else { 0. };
-            let bound = if step < 0. { min } else { max };
-            // A row that stays gives no number or one without end.
-            let until = (bound - self.impulses[k]) / step;
-            length = if until < length { until } else { length };
-        }
-        length.max(0.)
     }
 }
 
-/// Call `f` with every row and its place in `list`.
-fn each_part(
-    parts: &mut [&mut [JointRow]],
-    mut list: &mut [f64],
-    parallel: bool,
-    f: impl Fn(&mut JointRow, &mut f64) + Sync,
-) {
-    let run = |rows: &mut [JointRow], list: &mut [f64]| rows.iter_mut().zip(list).for_each(|(row, x)| f(row, x));
-    let mut shared = vec![];
-    for rows in parts {
-        let part;
-        (part, list) = std::mem::take(&mut list).split_at_mut(rows.len());
-        if parallel {
-            shared.push((&mut **rows, part));
-        } else {
-            run(rows, part);
+/// Return the largest change of these bodies in the pass that ran, and if there is
+/// a step to `go`, give them its speeds: `mix` times the `step` before, and the
+/// length.
+fn go_bodies(bodies: &mut [SolverBody], speeds: &mut [[V; 2]], step: &mut [[V; 2]], go: Option<[f64; 2]>) -> f64 {
+    let mut change = 0f64;
+    for ((body, speeds), step) in bodies.iter_mut().zip(speeds).zip(step) {
+        let guess = [body.v - speeds[0], body.w - speeds[1]];
+        change = change.max(size(guess[0], guess[1]));
+        if let Some([mix, length]) = go {
+            *step = if mix > 0. { [guess[0] + step[0] * mix, guess[1] + step[1] * mix] } else { guess };
+            *speeds = [speeds[0] + step[0] * length, speeds[1] + step[1] * length];
+            [body.v, body.w] = *speeds;
         }
     }
-    par_for_each_mut_dynamic(&mut shared, 2, |_, (rows, part)| run(rows, part));
+    change
 }
 
 /// Whether a step of this length leaves less to do.

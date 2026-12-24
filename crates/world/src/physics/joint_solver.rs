@@ -15,6 +15,7 @@ use super::joints::{self, Frames};
 use super::motion::rotation_delta;
 use super::solver_types::*;
 use super::*;
+use std::iter::once;
 
 /// Maximum linear error-recovery velocity (m/s) applied by rigid/limit bias rows.
 pub(super) const MAX_LINEAR_BIAS: f64 = 10.0;
@@ -543,7 +544,7 @@ impl JointWorkspace {
     pub fn solve_there(&mut self, bodies: &mut [SolverBody], inv_h: f64, joints_only: bool) {
         self.guided = joints_only && self.tangled(bodies);
         if self.guided {
-            self.gradient.before(joints(&self.rows), bodies, inv_h, true);
+            self.gradient.before(once(joints(&self.rows)), bodies, inv_h, true, false);
         } else {
             self.gradient.interrupt();
         }
@@ -574,7 +575,7 @@ impl JointWorkspace {
     ) -> f64 {
         if self.guided {
             solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, true, false);
-            return self.gradient.after(&mut [&mut self.rows], bodies, false);
+            return self.gradient.after(once(&mut self.rows[..]), bodies, false);
         }
         let change = solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, true, false);
         if !passes.settled(change) && self.solve_trees(bodies, inv_h, true, pass, alone) {
@@ -610,10 +611,10 @@ impl JointWorkspace {
         let guided = self.tangled(bodies);
         for pass in 0..passes.relax {
             let settled = if guided {
-                self.gradient.before(joints(&self.rows), bodies, inv_h, false);
+                self.gradient.before(once(joints(&self.rows)), bodies, inv_h, false, false);
                 solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, false);
                 solve_rows_dir::<false>(&mut self.rows, bodies, inv_h, false, true);
-                passes.settled(self.gradient.after(&mut [&mut self.rows], bodies, false))
+                passes.settled(self.gradient.after(once(&mut self.rows[..]), bodies, false))
             } else {
                 passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, false))
                     || passes.settled(solve_rows_dir::<true>(&mut self.rows, bodies, inv_h, false, true))
@@ -1091,14 +1092,25 @@ fn solve_group<const MEASURE: bool>(
     inv_h: f64,
     use_bias: bool,
 ) -> f64 {
+    let (a, b) = pair_mut(bodies, group[0].pair);
+    solve_joint::<MEASURE>(group, a, b, inv_h, use_bias)
+}
+
+/// Solve the rows of one joint between `a` and `b`. See [`solve_rows_dir`].
+#[inline]
+pub(super) fn solve_joint<const MEASURE: bool>(
+    rows: &mut [JointRow],
+    a: &mut SolverBody,
+    b: &mut SolverBody,
+    inv_h: f64,
+    use_bias: bool,
+) -> f64 {
     if !MEASURE {
-        solve_joint_group(group, bodies, inv_h, use_bias);
+        solve_joint_group(rows, a, b, inv_h, use_bias);
         return 0.;
     }
-    let (i, j) = (group[0].pair.0 as usize, group[0].pair.1 as usize);
-    let [av, aw, bv, bw] = [bodies[i].v, bodies[i].w, bodies[j].v, bodies[j].w];
-    solve_joint_group(group, bodies, inv_h, use_bias);
-    let (a, b) = (&bodies[i], &bodies[j]);
+    let [av, aw, bv, bw] = [a.v, a.w, b.v, b.w];
+    solve_joint_group(rows, a, b, inv_h, use_bias);
     size(a.v - av, a.w - aw).max(size(b.v - bv, b.w - bw))
 }
 
@@ -1572,18 +1584,10 @@ fn solve_scalar_row_pair(
     }
 }
 
-#[inline]
-fn solve_scalar_row(row: &mut JointRow, bodies: &mut [SolverBody], inv_h: f64, use_bias: bool) {
-    if row.axis.eff_mass == 0.0 {
-        return;
-    }
-    let (a, b) = pair_mut(bodies, row.pair);
-    solve_scalar_row_pair(row, a, b, inv_h, use_bias);
-}
-
 fn solve_joint_group(
     group: &mut [JointRow],
-    bodies: &mut [SolverBody],
+    a: &mut SolverBody,
+    b: &mut SolverBody,
     inv_h: f64,
     use_bias: bool,
 ) {
@@ -1606,14 +1610,12 @@ fn solve_joint_group(
     };
 
     if leading_pin_dim > 0 {
-        let pair = group[0].pair;
         let ms_p = if use_bias {
             group[0].softness.mass_scale
         } else {
             1.0
         };
         let (pin, rest) = group.split_at_mut(leading_pin_dim);
-        let (a, b) = pair_mut(bodies, pair);
         let k_inv = if leading_pin_dim == 3 {
             let [p0, p1, p2] = pin else { unreachable!() };
             solve_rigid_block_3(p0, p1, p2, a, b, use_bias)
@@ -1670,8 +1672,6 @@ fn solve_joint_group(
             && same_rigid_block(&group[i], &group[i + 1])
             && same_rigid_block(&group[i], &group[i + 2])
         {
-            let pair = group[i].pair;
-            let (a, b) = pair_mut(bodies, pair);
             let [r0, r1, r2] = &mut group[i..i + 3] else {
                 unreachable!()
             };
@@ -1680,8 +1680,6 @@ fn solve_joint_group(
                 continue;
             }
         } else if i + 2 <= group.len() && same_rigid_block(&group[i], &group[i + 1]) {
-            let pair = group[i].pair;
-            let (a, b) = pair_mut(bodies, pair);
             let [r0, r1] = &mut group[i..i + 2] else {
                 unreachable!()
             };
@@ -1690,7 +1688,7 @@ fn solve_joint_group(
                 continue;
             }
         }
-        solve_scalar_row(&mut group[i], bodies, inv_h, use_bias);
+        solve_scalar_row_pair(&mut group[i], a, b, inv_h, use_bias);
         i += 1;
     }
 }

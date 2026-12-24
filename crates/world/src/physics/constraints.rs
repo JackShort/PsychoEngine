@@ -13,14 +13,13 @@
 //!   `Body.frame` requires per-substep narrowphase or per-island CCD barriers.
 use super::contact_solver::{ContactConstraint, ContactPoint};
 use super::graph::{COLOR_COUNT, ColorGraph};
-use super::joint_gradient::Gradient;
 use super::joint_solver::{self, JointPasses, JointRow, JointState, JointWorkspace};
 use super::joint_tree::{self, Bonds};
 use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
 use super::wide::{self, WIDE_LANES, WideColorBatch, WideContact1};
 use super::*;
 use crate::parallel::{
-    SyncMutPtr, par_for_each_mut_chunks, par_for_each_mut_dynamic, par_ranges, with_threads,
+    SyncMutPtr, par_for_each_mut_chunks, par_for_each_mut_dynamic, par_ranges, par_stages, with_threads,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -58,6 +57,10 @@ const MULTI_CONTACTS_PER_WORKER: usize = 16;
 const JOINT_COLOR_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } else { 128 };
 /// Minimum chunk of joint groups per worker in a parallel joint color pass.
 const JOINT_COLOR_MIN_CHUNK: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+/// Threads share a colour in pieces of so many joints.
+const JOINTS_PER_SHARE: usize = if cfg!(debug_assertions) { 4 } else { 16 };
+/// So many joints of one colour make a part of the gradient step.
+const JOINTS_PER_PART: usize = if cfg!(debug_assertions) { 8 } else { 128 };
 
 #[cfg(test)]
 thread_local! {
@@ -1599,108 +1602,6 @@ impl JointColorBatch {
         }
     }
 
-    /// Solve every joint of the colour. If `MEASURE`, return the largest change,
-    /// which does not depend on the number of threads, otherwise zero.
-    fn solve<const MEASURE: bool>(
-        &mut self,
-        bodies: &mut [SolverBody],
-        inv_h: f64,
-        use_bias: bool,
-        forward: bool,
-        parallel: bool,
-    ) -> f64 {
-        if self.groups.is_empty() {
-            return 0.;
-        }
-        #[cfg(debug_assertions)]
-        if parallel {
-            debug_assert_joint_color_disjoint(self, bodies);
-        }
-        if parallel && self.groups.len() >= JOINT_COLOR_PARALLEL_THRESHOLD {
-            let body_ptr = SyncMutPtr::new(bodies);
-            let rows_ptr = SyncMutPtr::new(&mut self.rows);
-            let groups = &self.groups;
-            // Squares are never negative, so their bits order as they do.
-            let change = AtomicU64::new(0);
-            par_ranges(
-                groups.len(),
-                JOINT_COLOR_PARALLEL_THRESHOLD,
-                JOINT_COLOR_MIN_CHUNK,
-                |range| {
-                    let mut largest = 0f64;
-                    for (row_range, (ai, bi), _) in &groups[range] {
-                        // SAFETY: Each group owns a disjoint contiguous sub-slice of
-                        // `self.rows` and strictly disjoint dynamic body indices.
-                        let group_rows = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                rows_ptr.add(row_range.start),
-                                row_range.len(),
-                            )
-                        };
-                        let mut pair_bodies = unsafe {
-                            [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
-                        };
-                        largest = largest.max(joint_solver::solve_rows_dir::<MEASURE>(
-                            group_rows,
-                            &mut pair_bodies,
-                            inv_h,
-                            use_bias,
-                            true,
-                        ));
-                        if pair_bodies[0].dynamic {
-                            unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
-                        }
-                        if pair_bodies[1].dynamic {
-                            unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
-                        }
-                    }
-                    if MEASURE {
-                        change.fetch_max(largest.to_bits(), Ordering::Relaxed);
-                    }
-                },
-            );
-            f64::from_bits(change.into_inner())
-        } else if forward {
-            let mut change = 0f64;
-            for (row_range, (ai, bi), _) in &self.groups {
-                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
-                change = change.max(joint_solver::solve_rows_dir::<MEASURE>(
-                    &mut self.rows[row_range.clone()],
-                    &mut pair_bodies,
-                    inv_h,
-                    use_bias,
-                    true,
-                ));
-                if pair_bodies[0].dynamic {
-                    bodies[*ai as usize] = pair_bodies[0];
-                }
-                if pair_bodies[1].dynamic {
-                    bodies[*bi as usize] = pair_bodies[1];
-                }
-            }
-            change
-        } else {
-            let mut change = 0f64;
-            for (row_range, (ai, bi), _) in self.groups.iter().rev() {
-                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
-                change = change.max(joint_solver::solve_rows_dir::<MEASURE>(
-                    &mut self.rows[row_range.clone()],
-                    &mut pair_bodies,
-                    inv_h,
-                    use_bias,
-                    true,
-                ));
-                if pair_bodies[0].dynamic {
-                    bodies[*ai as usize] = pair_bodies[0];
-                }
-                if pair_bodies[1].dynamic {
-                    bodies[*bi as usize] = pair_bodies[1];
-                }
-            }
-            change
-        }
-    }
-
     fn commit(&self, states: &mut [JointState]) {
         for (row_range, _, ji) in &self.groups {
             joint_solver::commit_substep_impulses(
@@ -1711,13 +1612,104 @@ impl JointColorBatch {
     }
 }
 
-/// The rows of each coloured joint with its bodies, in a fixed order.
+/// Solve the joints of these colours one after the other, each forwards or
+/// backwards. The colour after the last is the overflow, whose joints share
+/// bodies. If `MEASURE`, return the largest change, otherwise zero. Neither
+/// depends on the number of threads.
+fn sweep_joints<const MEASURE: bool>(
+    batches: &mut [JointColorBatch],
+    overflow: &mut JointColorBatch,
+    order: &[(usize, bool)],
+    bodies: &mut [SolverBody],
+    inv_h: f64,
+    use_bias: bool,
+    parallel: bool,
+) -> f64 {
+    #[cfg(debug_assertions)]
+    if parallel {
+        batches.iter().for_each(|batch| debug_assert_joint_color_disjoint(batch, bodies));
+    }
+    let colors = batches.len();
+    let bodies = SyncMutPtr::new(bodies);
+    let lists: Vec<_> = batches
+        .iter_mut()
+        .chain([overflow])
+        .map(|batch| (SyncMutPtr::new(&mut batch.rows), &batch.groups[..]))
+        .collect();
+    let solve = |color: usize, (range, (a, b), _): &(Range<usize>, LocalPair, u32)| {
+        // SAFETY: Each joint has rows of its own. Threads share only joints of one
+        // colour, which have no moving body in common, and a body that cannot move
+        // is copied, not written.
+        unsafe {
+            let rows = std::slice::from_raw_parts_mut(lists[color].0.add(range.start), range.len());
+            let [a, b] = [a, b].map(|&i| bodies.add(i as usize));
+            match ((*a).dynamic, (*b).dynamic) {
+                (true, true) => joint_solver::solve_joint::<MEASURE>(rows, &mut *a, &mut *b, inv_h, use_bias),
+                (true, false) => joint_solver::solve_joint::<MEASURE>(rows, &mut *a, &mut { *b }, inv_h, use_bias),
+                (false, _) => joint_solver::solve_joint::<MEASURE>(rows, &mut { *a }, &mut *b, inv_h, use_bias),
+            }
+        }
+    };
+    if !parallel {
+        let mut change = 0f64;
+        for &(color, forward) in order {
+            let groups = lists[color].1.iter();
+            let solve = |group| solve(color, group);
+            change = if forward {
+                groups.map(solve).fold(change, f64::max)
+            } else {
+                groups.rev().map(solve).fold(change, f64::max)
+            };
+        }
+        return change;
+    }
+    let share = |color: usize| if color < colors { JOINTS_PER_SHARE } else { usize::MAX };
+    let stages: Vec<_> = order.iter().map(|&(color, _)| lists[color].1.len().div_ceil(share(color))).collect();
+    // Squares are never negative, so their bits order as they do.
+    let change = AtomicU64::new(0);
+    par_stages(&stages, |stage, item| {
+        let (color, forward) = order[stage];
+        let groups = lists[color].1.chunks(share(color)).nth(item).unwrap_or(&[]).iter();
+        let solve = |group| solve(color, group);
+        let largest = if forward {
+            groups.map(solve).fold(0f64, f64::max)
+        } else {
+            groups.rev().map(solve).fold(0f64, f64::max)
+        };
+        if MEASURE {
+            change.fetch_max(largest.to_bits(), Ordering::Relaxed);
+        }
+    });
+    f64::from_bits(change.into_inner())
+}
+
+/// The rows of each coloured joint with its bodies, in parts of a fixed size and
+/// order.
 fn colored_joints<'a>(
     batches: &'a [JointColorBatch],
     overflow: &'a JointColorBatch,
-) -> impl Iterator<Item = (LocalPair, &'a [JointRow])> + Clone {
+) -> impl Iterator<Item: Iterator<Item = (LocalPair, &'a [JointRow])> + Clone + Send> {
     batches.iter().chain([overflow]).flat_map(|batch| {
-        batch.groups.iter().map(|(range, pair, _)| (*pair, &batch.rows[range.clone()]))
+        let part = |groups: &'a [(Range<usize>, LocalPair, u32)]| {
+            groups.iter().map(|(range, pair, _)| (*pair, &batch.rows[range.clone()]))
+        };
+        batch.groups.chunks(JOINTS_PER_PART).map(part)
+    })
+}
+
+/// The rows of the parts of [`colored_joints`].
+fn colored_rows<'a>(
+    batches: &'a mut [JointColorBatch],
+    overflow: &'a mut JointColorBatch,
+) -> impl Iterator<Item = &'a mut [JointRow]> {
+    batches.iter_mut().chain([overflow]).flat_map(|batch| {
+        let mut rest = &mut batch.rows[..];
+        batch.groups.chunks(JOINTS_PER_PART).map(move |groups| {
+            let count = groups[groups.len() - 1].0.end - groups[0].0.start;
+            let part;
+            (part, rest) = std::mem::take(&mut rest).split_at_mut(count);
+            part
+        })
     })
 }
 
@@ -1919,19 +1911,6 @@ fn solve_contacts(
     for &idx in overflow {
         contacts[idx as usize].solve(moving, inv_h, true);
     }
-}
-
-/// Replace the pass over coloured joints that has run by a better step. Returns
-/// the largest change of the pass.
-fn improve_colored(
-    gradient: &mut Gradient,
-    batches: &mut [JointColorBatch],
-    overflow: &mut JointColorBatch,
-    bodies: &mut [SolverBody],
-    parallel: bool,
-) -> f64 {
-    let mut parts: Vec<_> = batches.iter_mut().chain([overflow]).map(|batch| &mut batch.rows[..]).collect();
-    gradient.after(&mut parts, bodies, parallel)
 }
 
 /// Fewer joints than this are not worth waking other threads for.
@@ -2393,6 +2372,14 @@ fn solve_large_island(
             contacts[idx as usize].warm_start(&mut rows.moving, 1.0);
         }
 
+        // The colours of a pass there and back. The way back begins with the one
+        // that came last, which has nothing left to do if nothing ran since.
+        let there: Vec<_> = (0..=active_joint_colors).map(|color| (color, true)).collect();
+        let back: Vec<_> = (0..=active_joint_colors).rev().map(|color| (color, false)).collect();
+        let again = if joint_overflow.groups.is_empty() { 2 } else { 0 };
+        let around: Vec<_> = there.iter().chain(back.iter().skip(again)).copied().collect();
+        let around_again: Vec<_> = back.iter().chain(&there[1..]).copied().collect();
+
         // 3. Bias solve (`use_bias = true`): color-by-color parallel contacts + joints.
         let (contact_iters, joint_passes) = (scene.bias_iters, &scene.joint_passes);
         let mut solve = |moving: &mut [SolverBody]| {
@@ -2412,24 +2399,23 @@ fn solve_large_island(
                 let guided = loops && (!run_contacts || free);
                 if guided {
                     let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
-                    gradient.before(joints, &rows.moving, inv_h, true);
+                    gradient.before(joints, &rows.moving, inv_h, true, use_parallel);
                 } else {
                     gradient.interrupt();
                 }
-                for batch in &mut joint_batches[..active_joint_colors] {
-                    batch.solve::<false>(&mut rows.moving, inv_h, true, true, use_parallel);
-                }
-                joint_overflow.solve::<false>(&mut rows.moving, inv_h, true, true, false);
-                if run_contacts {
-                    solve(&mut rows.moving);
-                }
-                let mut change = joint_overflow.solve::<true>(&mut rows.moving, inv_h, true, false, false);
-                for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
-                    change = change.max(batch.solve::<true>(&mut rows.moving, inv_h, true, false, use_parallel));
-                }
                 let batches = &mut joint_batches[..active_joint_colors];
+                let mut change = 0f64;
+                if guided && !run_contacts {
+                    sweep_joints::<false>(batches, joint_overflow, &around, &mut rows.moving, inv_h, true, use_parallel);
+                } else {
+                    sweep_joints::<false>(batches, joint_overflow, &there, &mut rows.moving, inv_h, true, use_parallel);
+                    if run_contacts {
+                        solve(&mut rows.moving);
+                    }
+                    change = sweep_joints::<true>(batches, joint_overflow, &back, &mut rows.moving, inv_h, true, use_parallel);
+                }
                 if guided {
-                    change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
+                    change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, use_parallel);
                 } else if trees && !joint_passes.settled(change) {
                     solve_colored_trees(&mut rows.joint_ws, batches, joint_overflow, &mut rows.moving, inv_h, true, p);
                 }
@@ -2574,20 +2560,18 @@ fn solve_large_island(
                 for pass in 0..scene.joint_passes.relax {
                     if loops {
                         let joints = colored_joints(&joint_batches[..active_joint_colors], joint_overflow);
-                        rows.joint_ws.gradient.before(joints, &rows.moving, inv_h, false);
+                        rows.joint_ws.gradient.before(joints, &rows.moving, inv_h, false, use_parallel);
                     }
-                    joint_overflow.solve::<false>(&mut rows.moving, inv_h, false, false, false);
-                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
-                        batch.solve::<false>(&mut rows.moving, inv_h, false, false, use_parallel);
-                    }
+                    let batches = &mut joint_batches[..active_joint_colors];
                     let mut change = 0f64;
-                    for batch in &mut joint_batches[..active_joint_colors] {
-                        change = change.max(batch.solve::<true>(&mut rows.moving, inv_h, false, true, use_parallel));
-                    }
-                    change = change.max(joint_overflow.solve::<true>(&mut rows.moving, inv_h, false, true, false));
                     if loops {
-                        let batches = &mut joint_batches[..active_joint_colors];
-                        change = improve_colored(&mut rows.joint_ws.gradient, batches, joint_overflow, &mut rows.moving, use_parallel);
+                        sweep_joints::<false>(batches, joint_overflow, &around_again, &mut rows.moving, inv_h, false, use_parallel);
+                    } else {
+                        sweep_joints::<false>(batches, joint_overflow, &back, &mut rows.moving, inv_h, false, use_parallel);
+                        change = sweep_joints::<true>(batches, joint_overflow, &there, &mut rows.moving, inv_h, false, use_parallel);
+                    }
+                    if loops {
+                        change = rows.joint_ws.gradient.after(colored_rows(batches, joint_overflow), &mut rows.moving, use_parallel);
                     }
                     if scene.joint_passes.settled(change) {
                         break;
