@@ -201,6 +201,12 @@ What a solution needs, read from the code and not tried:
 - **Crashes on Windows without a report.** A heap that Windows finds damaged, a call to `abort` in a library and an allocation the system refuses end a program past its own handler. Catching them needs a second process that watches the game. *Investigation.*
 - **The message box after a crash is in English,** whatever language the game has. *Decision.*
 - **Crash reports on Linux.** Nothing of them has been compiled or run there. *Check only:* `cargo test -p desktop crash::`, then an exported game with `--crash-test panic`.
+- **Closing a game.** *Owner: Claude (Windows), in progress.* A game's menu has no command that ends the game. Closing the window, signing out and shutting down end it at once: a save that was asked for in the last frame can be lost, and the game is not asked. *Medium.*
+- **Screen and sleep.** *Owner: Claude (Windows), in progress.* Nothing tells Windows that somebody plays with a controller or watches a film, so the display goes dark. A game does not notice that the computer slept. *Small.*
+- **Controllers that drop out, and other makes.** *Owner: Claude (Windows), in progress.* The game goes on when the controller in use is gone. On Windows only controllers of the XInput kind are read. *Medium.*
+- **Two copies and the recovery save.** *Owner: Claude (Windows), in progress.* A second copy of a game writes to the same saves. After an error the player keeps a recovery save and never offers it. *Medium.*
+- **The window.** *Owner: Claude (Windows), in progress.* Its size, place and monitor are forgotten, and an author cannot make full screen the default. *Small to medium.*
+- **Sign-in, certificates.** Players do not sign in anywhere, and the engine signs nothing. *Decision.*
 - **Installer.** The engine makes a zip and no installer. [The reasons and what one would need](native-player.md#ship-it-sign-then-zip). *Decision.*
 
 ## Not checked yet
