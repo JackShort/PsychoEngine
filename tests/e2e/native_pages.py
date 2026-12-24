@@ -159,7 +159,8 @@ function handle(e){if(e.action==="begin")command("start")}""")),
     scenery = json.loads(next(Path(first["path"]).rglob("scenery.json")).read_text())
     assert scenery["visuals"].get("hierarchy") and not scenery["visuals"].get("conventional"), scenery["visuals"].get("conventional")
     pages = [p for p in scenery["pages"] if p["id"] >= 32]
-    held = sum(p["visualVertices"] * 44 + p["visualIndices"] * 4 for p in pages) / MIB
+    # Blocks of 256 bytes, a word per triangle and one more for every 256 of them.
+    held = sum(p["visualBlocks"] * 256 + p["visualIndices"] // 3 * 4 + -(-p["visualIndices"] // 768) * 4 for p in pages) / MIB
     print("For the desktop alone:", len(pages), "pages,", round(held), "MiB", flush=True)
     assert len(pages) > BROWSER_PAGES, len(pages)
 
