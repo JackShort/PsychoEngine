@@ -361,7 +361,7 @@ pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     s.require("execute")?;
     let (stop,watch)=mpsc::channel();
     let key=id.to_string();let ticket=lease.to_string();
-    let file=project::local(root,".engine/journal.sqlite")?;
+    let file=project::for_library(project::local(root,".engine/journal.sqlite")?);
     let pulse=thread::spawn(move||->Result<()>{
         let sql=rusqlite::Connection::open(file)?;
         while matches!(watch.recv_timeout(Duration::from_secs(2)),Err(mpsc::RecvTimeoutError::Timeout)){

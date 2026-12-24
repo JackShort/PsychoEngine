@@ -270,3 +270,23 @@ fn a_large_scenery_index_reads_like_a_small_one() -> Result<()> {
     assert!(project::cooked::<Value>(&dir.0, "../scenery.json").is_err());
     Ok(())
 }
+/// Windows programs meet files past 260 characters only if they ask for them in a special way.
+#[test]
+fn a_project_lies_as_deep_as_it_likes() -> Result<()> {
+    let top = std::env::temp_dir().join(format!("engine-deep-{}", std::process::id()));
+    let folder = (0..5).fold(top.clone(), |at, i| at.join(format!("{i} tief für 日本 {}", "x".repeat(50))));
+    std::fs::create_dir_all(&folder)?;
+    let mut service = crate::service::Service::local();
+    service.state = top.join("state");
+    let path = folder.join("game");
+    assert!(path.as_os_str().len() > 300);
+    service.call("project.create", json!({"path":path,"template":"blank","requestKey":"new"}))?;
+    let open = service.call("session.open", json!({"project":path,"requestKey":"open"}))?;
+    let ops = json!([{"op":"game.set","field":"environment.sunStrength","value":3.2}]);
+    let made = service.call("scene.patch", json!({"session":open["session"],"base":open["revision"],"ops":ops,"requestKey":"sun"}))?;
+    let run = service.call("run.start", json!({"session":open["session"],"revision":made["revision"],"seat":0,"requestKey":"run"}))?;
+    let step = json!({"session":open["session"],"run":run["run"],"expectedTick":0,"ticks":40,"requestKey":"step"});
+    assert_eq!(service.call("run.step", step)?["tick"], 40);
+    std::fs::remove_dir_all(top)?;
+    Ok(())
+}

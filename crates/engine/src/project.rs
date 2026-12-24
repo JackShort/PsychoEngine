@@ -98,6 +98,18 @@ pub fn canonical(path:impl AsRef<Path>)->std::io::Result<PathBuf>{
     }
     Ok(full)
 }
+/// The path of a file for a library that opens it by itself. Unlike Rust's own functions, SQLite
+/// finds no file on Windows whose ordinary path has 260 characters or more, and it adds up to
+/// eight for the files beside it.
+pub fn for_library(file:PathBuf)->PathBuf{
+    #[cfg(windows)]
+    if file.as_os_str().len()>=250
+        && let (Some(folder),Some(name))=(file.parent(),file.file_name())
+        && let Ok(folder)=folder.canonicalize() {
+        return folder.join(name)
+    }
+    file
+}
 #[test]
 fn fresh_files_arrive_whole_and_replace_what_is_there()->Result<()>{
     let dir=std::env::temp_dir().join(format!("engine-fresh-{}",std::process::id()));

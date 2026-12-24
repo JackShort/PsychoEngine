@@ -104,7 +104,7 @@ impl Db {
         ensure!(project::local(&root,"game.json")?.is_file(),"expected game.json in project");
         let private=project::local(&root,".engine")?;
         private_dir(&private)?;
-        let mut sql=Connection::open(project::local(&root,".engine/journal.sqlite")?)?;
+        let mut sql=Connection::open(project::for_library(project::local(&root,".engine/journal.sqlite")?))?;
         sql.busy_timeout(Duration::from_secs(12))?;
         let version:i64=sql.pragma_query_value(None,"user_version",|r|r.get(0))?;
         ensure!((0..=pieces::FORMAT).contains(&version),"journal format {version} is newer than this engine. Open the project with the engine that saved it, or a later one");
