@@ -66,7 +66,14 @@ An actor fixture, which left with the original walking controller, walked that c
 
 ## Soft local shadows
 
-A mapped light with a source casts shadows that are sharp where the caster meets the receiver and widen with distance from the caster. The filter searches the light's view around each shaded point for blockers. It reaches twice the source's radius at the receiver, which covers a blocker a third of the way from the source, and at most 16 texels. The mean blocker distance `b` and the receiver distance `d` set the penumbra radius `radius × (d − b) / b`, and comparison taps cover a disk of that radius. Each tap compares against the depth where its ray meets the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself. The pattern rotates per pixel, and live frames turn it with the temporal jitter.
+A mapped light with a source casts shadows that are sharp where the caster meets the receiver and widen with distance from the caster. The filter searches the light's view around each shaded point for blockers. It reaches twice the source's radius at the receiver, which covers a blocker a third of the way from the source, and at most an eighth of the view, or 16 texels of a small tile. The mean blocker distance `b` and the receiver distance `d` set the penumbra radius `radius × (d − b) / b`, and comparison taps cover a disk of that radius. A disk wider than 16 texels takes up to twice the taps in the table.
+
+- Each tap compares against the depth where its ray meets the plane of the receiving surface, so a wide disk on a slope does not shadow the slope itself.
+- A surface counts as a blocker only inside the cone from the shaded point to the source. The floor before a wall is nearer to the lamp than the wall, but shades nothing there.
+- If the search finds nothing, four taps around the point itself look for a small blocker between the others. It shades as much as its size does, not as a hard shadow.
+- A tap past the edge of a cube face reads the next face.
+
+The pattern rotates per pixel, and live frames turn it with the temporal jitter.
 
 | | Compact and mobile | Standard | Film |
 | --- | --- | --- | --- |
