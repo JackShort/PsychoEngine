@@ -173,6 +173,16 @@ The cooker simplifies the union of each group's roots, locking only the group's 
 
 The relief's first piece has 1,992 root triangles with an error of 0.118 object units. Its levels have 996 triangles at 0.176 and 498 at 0.31. At the relief route's coarsest setting, the roots in view held 9,264 triangles. Six placements drew their coarsest level instead and the view drew 3,086 triangles.
 
+### Copies in live cells
+
+In a [streamed world](streaming.md#models-in-cells) the tables of nodes, placements and the shared output hold the copies that stand now, not every copy the world could place. A copy borrows its rows when its cell goes live and hands them back when the cell leaves. The next copy of the same model takes them over as they are. The limits above therefore count the live cells and the shared scene, and models in other regions cost no table space.
+
+- The tables have a quarter more room than the live cells need. They grow before they are full: the player makes larger buffers beside the old ones, fills them over a few frames and changes over between two frames. They shrink when less than half was used for ten seconds at 60 frames per second. A walk back and forth across a border of cells changes nothing.
+- At most about 2 MiB of new rows are written in one frame. After a jump to another place, copies past that draw their coarsest mesh for a few frames, the farthest longest. Captures and the opening frame wait for all of them.
+- When the limits or the graphics card leave no room for every copy, the nearest ones keep their clusters and the others draw their coarsest mesh. No copy goes missing.
+
+`visuals.refinement.room` reports the room as placements, nodes and output indices, `moves` how often it changed and `moving` whether a change is on its way.
+
 ## Moving placements
 
 A placement that the simulation moves keeps the shared hierarchy. This covers a `Driver`, a kinematic or dynamic body and any child of either: doors, vehicles and debris. Each copy has its own cut. The cooker output is identical to the static cook of the same model. Moving copies need no new page data, only the placement matrix.

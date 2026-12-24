@@ -5,6 +5,7 @@
 //! it may take on the GPU are reserved when the scene opens. A placement that
 //! finds none is left to the cell renderer's stand-ins.
 use super::*;
+use crate::refinement::rows::Ledger;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use world::levels::cells::Cell;
@@ -53,7 +54,10 @@ pub(super) struct Cells {
     free: Vec<u32>,
     /// Placed pieces that still fit the largest instance buffer.
     pieces: usize,
-    jobs: BTreeMap<(usize, usize), Vec<usize>>,
+    /// The cluster rows that copies in live cells borrow, see `visual_rows`.
+    pub rows: Ledger,
+    /// Some copies still wait for rows, or the live set changed.
+    pub unsettled: bool,
     tags: VecDeque<u32>,
     next: u32,
     /// Entities the planner draws. One that also holds a prop keeps the
@@ -87,34 +91,18 @@ impl Want {
 }
 
 impl Cells {
-    /// Reserve cluster rows and count the room that `catalog` sets aside.
-    /// A clustered copy past `nodes` draws its coarsest mesh.
-    pub(super) fn new(catalog: &Catalog, shared: usize, first_tag: u32, jobs: &mut Jobs) -> Result<Self, String> {
+    /// Count the room that `catalog` sets aside. `jobs` are the cluster rows of
+    /// the scene itself.
+    pub(super) fn new(catalog: &Catalog, shared: usize, first_tag: u32, jobs: &Jobs) -> Result<Self, String> {
         let copies = catalog.copies()?;
-        let mut out = Self {
+        let reserved = (0..catalog.hierarchy.len()).filter(|&i| copies[catalog.hierarchy[i].slot as usize][1] > 0).collect();
+        Ok(Self {
             shared,
+            rows: Ledger::new(&catalog.hierarchy, reserved, jobs),
             next: first_tag,
             free: copies.iter().map(|c| c[1].min(u64::from(u32::MAX)) as u32).collect(),
             ..Default::default()
-        };
-        let groups: Vec<_> = catalog.hierarchy.iter().enumerate().filter(|(_, g)| out.free[g.slot as usize] > 0).collect();
-        let placed = |f: &dyn Fn(&art::refinement::Group) -> usize| {
-            catalog.hierarchy.iter().map(|g| copies[g.slot as usize][0] as usize * f(g)).sum::<usize>()
-        };
-        use art::refinement::{MAX_CUT_INDICES, MAX_PLACED_GROUPS, MAX_PLACED_NODES};
-        let largest = catalog.hierarchy.iter().map(|g| g.capacity()).max().unwrap_or(0);
-        let floor = |g: &art::refinement::Group| g.floor().min(g.capacity());
-        // Every group gets an equal part of what the shared scene leaves.
-        let share = groups.len().max(1);
-        let rows = MAX_PLACED_GROUPS.saturating_sub(placed(&|_| 1)) / share;
-        let nodes = MAX_PLACED_NODES.saturating_sub(placed(&|g| g.nodes.len())) / share;
-        let floors = MAX_CUT_INDICES.saturating_sub(placed(&floor) + largest) / share;
-        for (index, g) in groups {
-            let most = rows.min(nodes / g.nodes.len().max(1)).min(floors / floor(g).max(1));
-            let count = (out.free[g.slot as usize] as usize).min(most).max(1);
-            out.jobs.insert((g.slot as usize, g.piece as usize), (0..count).map(|_| jobs.add(index, 0)).collect());
-        }
-        Ok(out)
+        })
     }
     /// Cap placed pieces by the largest instance buffer the device allows.
     pub(super) fn limit_pieces(&mut self, count: usize) {
@@ -138,8 +126,8 @@ impl Cells {
         let mut pieces = 0;
         let far = root.home.as_ref().is_some_and(|h| h.far);
         for part in &root.parts {
-            // Reserved are poses and cluster rows, which none past the live
-            // cells takes. Their only limit is the instance buffer.
+            // Reserved are poses, which none past the live cells takes. Their
+            // only limit is the instance buffer.
             if !far {
                 *need.entry(part.slot).or_default() += 1;
             }
@@ -152,27 +140,19 @@ impl Cells {
         for (slot, n) in need {
             self.free[slot] -= n;
         }
-        for part in root.parts.iter_mut().filter(|p| !p.viewmodel && !far) {
-            let rows: Vec<_> = (0..catalog.models[part.slot].pieces.len())
-                .map(|piece| self.jobs.get_mut(&(part.slot, piece)).and_then(Vec::pop))
-                .collect();
-            if rows.iter().any(Option::is_some) {
-                part.cluster_jobs = rows;
-            }
-        }
         root.tag = self.tags.pop_front().unwrap_or_else(|| {
             self.next += 1;
             self.next - 1
         });
         true
     }
-    fn release(&mut self, catalog: &Catalog, root: Root) {
+    pub(super) fn release(&mut self, catalog: &Catalog, root: Root) {
         self.tags.push_back(root.tag);
         let far = root.home.as_ref().is_some_and(|h| h.far);
         for part in root.parts {
             self.free[part.slot] += u32::from(!far);
             self.pieces += catalog.models[part.slot].pieces.len();
-            self.give_back(part.slot, part.cluster_jobs);
+            self.give_back(part.cluster_jobs);
         }
     }
     /// Hand a standing root from the live cells to the ones past them, or back.
@@ -183,18 +163,14 @@ impl Cells {
         for (part, jobs) in root.parts.iter().zip(bare) {
             self.pieces += catalog.models[part.slot].pieces.len();
             self.free[part.slot] += u32::from(far);
-            self.give_back(part.slot, jobs);
+            self.give_back(jobs);
         }
         self.tags.push_front(tag);
         root.home.as_mut()?.far = far;
         self.claim(catalog, &mut root).then_some(root)
     }
-    fn give_back(&mut self, slot: usize, rows: Vec<Option<usize>>) {
-        for (piece, job) in rows.into_iter().enumerate() {
-            if let Some(job) = job {
-                self.jobs.get_mut(&(slot, piece)).expect("reserved cluster rows").push(job);
-            }
-        }
+    fn give_back(&mut self, rows: Vec<Option<usize>>) {
+        rows.into_iter().flatten().for_each(|row| self.rows.release(row));
     }
     pub(super) fn report(&self, roots: usize) -> Value {
         json!({"placements":roots-self.shared,"beyond":self.beyond.len(),"standIns":self.omitted,"free":self.free.iter().map(|&n|u64::from(n)).sum::<u64>()})
@@ -316,6 +292,7 @@ impl Planner {
             }
         }
         self.cells.key = Some(key);
+        self.cells.unsettled = true;
         self.cells.origin = live.origin;
         Ok(true)
     }

@@ -274,6 +274,56 @@ fn live_cells_place_shared_models_that_survive_rebases_and_leave_with_their_cell
     let parts = planner.roots.iter().map(|r| r.parts.len() as u64).sum::<u64>();
     assert_eq!(room(&planner) + parts - 1, whole);
 
+    // Clustered copies borrow rows. In a full room the nearest have them, whichever
+    // cell came first, and the others draw their coarsest mesh.
+    use crate::refinement::{Jobs, rows::{Ledger, Room}};
+    use art::refinement::{Group, Limits, Node};
+    let slots = manifest.visuals.cells.values().map(|c| c.slot).collect::<std::collections::BTreeSet<_>>();
+    let node = Node { min: [-1.; 3], max: [1.; 3], geometry: [0, 0, 3], children: [0; 2], error: 0. };
+    let groups = slots.iter().map(|&slot| Group { slot, roots: 1, nodes: vec![node; 100], ..Default::default() }).collect::<Vec<_>>();
+    for (nodes, all) in [(1 << 20, true), (1_500, false)] {
+        for c in manifest.visuals.cells.values_mut() {
+            c.places = 99;
+        }
+        let mut planner = Planner::new(&shell, &manifest, &mut stream).unwrap();
+        planner.cells.limit_pieces(1 << 20);
+        planner.cells.rows = Ledger::new(&groups, (0..groups.len()).collect(), &Jobs::default());
+        let limits = Limits { placed_nodes: nodes, ..Limits::PORTABLE };
+        planner.cells.rows.open(Room::default(), (limits, 1 << 30, 1 << 20));
+        planner.sync_cells(&shell, &manifest, &region, live, &[], run.state.tick).unwrap();
+        for focus in [vec3(60., 0., 0.), vec3(-60., 0., 0.)] {
+            planner.focus = focus;
+            // As when a border was crossed.
+            planner.cells.unsettled = true;
+            for _ in 0..4 {
+                planner.lend(true);
+                if let Some(plan) = planner.cells.rows.plan() {
+                    planner.cells.rows.moved(&plan);
+                }
+            }
+            assert!(!planner.cells.unsettled);
+            let away = |r: &&Root| r.fallback.w_axis.truncate().distance(focus);
+            let (with, without): (Vec<&Root>, Vec<_>) = planner.roots[planner.cells.shared..].iter()
+                .partition(|r| r.parts.iter().all(|p| p.cluster_jobs.iter().any(Option::is_some)));
+            let rows = with.iter().flat_map(|r| &r.parts).flat_map(|p| p.cluster_jobs.iter().flatten()).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(rows.len(), with.iter().map(|r| r.parts.len()).sum::<usize>(), "two copies share rows");
+            assert_eq!(without.is_empty(), all, "{} {}", with.len(), without.len());
+            assert_eq!(planner.jobs.rows.len(), planner.cells.rows.len());
+            if !all {
+                // One of two parts can hold the last of the fifteen.
+                assert!(rows.len() >= 14 && planner.cells.rows.held().whole == 15 * 300, "{}", rows.len());
+                let far = with.iter().map(away).fold(0., f32::max);
+                assert!(without.iter().all(|r| away(r) >= far));
+            }
+        }
+        // Rows go back with their cell.
+        let held = planner.cells.rows.held();
+        assert!(held.whole > 0);
+        let roots = planner.roots.split_off(planner.cells.shared);
+        roots.into_iter().for_each(|r| planner.cells.release(&manifest.visuals, r));
+        assert_eq!(planner.cells.rows.held().whole, 0);
+    }
+
     // The renderer hears of no cut, and every camera glides on in the tick that moves the origin.
     drop(region);
     while run.active_level().unwrap().stream.as_ref().unwrap().rebases == rebases {

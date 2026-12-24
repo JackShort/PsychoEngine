@@ -73,7 +73,7 @@ impl Instances{
             for v in &g.instances{jobs.add(group,v.tag);}
             Some(base)
         }).collect();
-        let cuts=Cuts::new(d,forest,&jobs,true,output,native)?;
+        let cuts=Cuts::new(d,forest,&jobs,&[],true,output,native)?;
         Ok(Self{
             device:d.clone(),buffer,cuts,jobs,cluster_base,items:Vec::with_capacity(n*2+1),
             batches:vec![],shadows:vec![],

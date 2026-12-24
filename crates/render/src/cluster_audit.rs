@@ -23,14 +23,14 @@ struct Plan<'a>{
     committed_extent:&'a [u32],
     output:usize,
 }
-impl<'a> From<&'a Cuts> for Plan<'a>{
-    fn from(c:&'a Cuts)->Self{
-        Plan{records:&c.records,elements:&c.elements,committed:&c.committed,committed_extent:&c.committed_extent,output:c.cap}
+impl<'a> Plan<'a>{
+    fn of(c:&'a Cuts,records:&'a [Record])->Self{
+        Plan{records,elements:&c.elements,committed:&c.committed,committed_extent:&c.committed_extent,output:c.cap}
     }
 }
 impl Snapshot {
-    fn selected(&self,cuts:&Cuts)->Result<Vec<Batch>, String>{
-        self.check(Plan::from(cuts))
+    fn selected(&self,cuts:&Cuts,records:&[Record])->Result<Vec<Batch>, String>{
+        self.check(Plan::of(cuts,records))
     }
     fn check(&self,cuts:Plan<'_>)->Result<Vec<Batch>, String>{
         let mut result=Vec::with_capacity((self.feedback[0] as usize).min(cuts.records.len()));
@@ -40,7 +40,7 @@ impl Snapshot {
         let (mut sw_clusters,mut sw_indices,mut hw_clusters)=(0u32,0u32,0u32);
         // [wanted, least, first, mode, sw_size] per element, as allocate left them.
         let grants=self.grants.chunks_exact(crate::refinement::GRANT/4).map(|g|[g[0],g[1],g[2],g[3],g[7]]).collect::<Vec<_>>();
-        if grants.len()!=cuts.elements.len(){return Err("Missing output grants".into())}
+        if grants.len()<cuts.elements.len(){return Err("Missing output grants".into())}
         let whole=|j:usize|grants[j][3]&(APEX|SHED)==0;
         let mut counts=[0u32;9];
         // Evicted pages hand their range to later pages. Two live pages may
@@ -52,6 +52,8 @@ impl Snapshot {
             return Err(format!("Pages {} and {} share index storage",w[0].2,w[1].2))
         }
         for (i,(node,choice)) in cuts.records.iter().zip(self.decisions.chunks_exact(4)).enumerate(){
+            // Nobody holds this place.
+            if node.mesh[2]==0{continue}
             let [parent,index,extra,packed]=node.tree;
             let draw=&cuts.elements[index as usize];
             let reason=choice[2];
@@ -173,7 +175,9 @@ impl Renderer {
         Ok(Snapshot{feedback:words(feedback),commands:words(commands),decisions:words(decisions),grants:words(&grants[..c.grants.size() as usize])})
     }
     pub(super) async fn cluster_list(&self,c:&Cuts)->JsResult<Vec<Batch>>{
-        self.read_cluster_cut(c).await?.selected(c).map_err(err)
+        let catalog=&self.steady.world.manifest;
+        let records=c.records(if c.prototype{&catalog.prototype_hierarchy}else{&catalog.visuals.hierarchy});
+        self.read_cluster_cut(c).await?.selected(c,&records).map_err(err)
     }
     pub(super) async fn cluster_summary(&self,from:usize,limit:usize)->JsResult<Value>{
         let geo=&self.steady.world;
@@ -188,19 +192,21 @@ impl Renderer {
         for (cut,_) in geo.cuts(){
             let data=self.read_cluster_cut(cut).await?;
             let name=if cut.prototype{"prototype"}else{"visual"};
-            match data.selected(cut){
+            let records=cut.records(if cut.prototype{&manifest.prototype_hierarchy}else{&manifest.visuals.hierarchy});
+            match data.selected(cut,&records){
                 Ok(_)=>selected+=data.feedback[0] as usize,
                 Err(error)=>errors.push(format!("{name}: {error}")),
             }
             let mut decisions=cut.stats(&data.feedback);
             decisions["domain"]=json!(name);
-            decisions["supportIndices"]=json!(cut.records.iter().zip(data.decisions.chunks_exact(4))
-                .filter(|(_,v)|v[2]==2).map(|(node,_)|node.tree[3]>>8).sum::<u32>());
+            decisions["supportIndices"]=json!(records.iter().zip(data.decisions.chunks_exact(4))
+                .filter(|(node,v)|node.mesh[2]!=0&&v[2]==2).map(|(node,_)|node.tree[3]>>8).sum::<u32>());
             decisions["gpu"]=cut.report();
             domains.push(decisions);
             capacity+=cut.bytes;
             let mut counts=BTreeMap::<u32,[u32;3]>::new();
-            for (i,(node,v)) in cut.records.iter().zip(data.decisions.chunks_exact(4)).enumerate(){
+            for (i,(node,v)) in records.iter().zip(data.decisions.chunks_exact(4)).enumerate(){
+                if node.mesh[2]==0{continue}
                 let [page,first,indices,detail]=node.mesh;
                 let [parent,command,extra,packed]=node.tree;
                 let level=packed&255;
@@ -318,7 +324,7 @@ mod tests{
     fn plan()->(Vec<Record>,Vec<Element>,Vec<[u32;2]>,Vec<u32>,Snapshot){
         let node=|mesh,tree|Record{lower:[-1.,-1.,-1.,0.],upper:[1.,1.,1.,1.25],mesh,tree};
         let records=vec![node([0,0,3,32],[u32::MAX,0,0,0]),node([32,0,6,0],[0,0,0,1]),node([32,6,6,0],[0,0,0,1])];
-        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:vec![],nodes:[0,3],instance:Some(0),program:0,bones:[0,0],roots:1}];
+        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:vec![],nodes:[0,3],instance:Some(0),program:0,skinned:false,roots:1}];
         let mut committed=vec![[0u32;2];34];
         committed[0]=[0,1];
         committed[32]=[100,1];

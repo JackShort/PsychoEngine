@@ -27,6 +27,8 @@ mod morph;
 mod traced;
 #[path="visual_cells.rs"]
 pub(crate) mod cells;
+#[path="visual_rows.rs"]
+mod rows;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "visual_pool.rs"]
 mod pool;
@@ -1311,7 +1313,7 @@ impl Planner {
                 }
             }
         }
-        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &mut jobs)?;
+        let cells = cells::Cells::new(catalog, roots.len(), 2000 + p.scene.entities.len() as u32, &jobs)?;
         let mut models = vec![];
         let mut ids = BTreeSet::new();
         let copies=catalog.copies()?;
@@ -3251,7 +3253,7 @@ impl Visuals {
                 }
             }
         }
-        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,false,budgets.cut_indices,native)?;
+        let cuts=Cuts::new(d,&manifest.visuals.hierarchy,&planner.jobs,&planner.cells.rows.reserved,false,budgets.cut_indices,native)?;
         let vertex_count = stream.vertices.len();
         let index_count = stream.indices.len();
         let max_v = manifest

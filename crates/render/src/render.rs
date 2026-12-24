@@ -2173,7 +2173,13 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
           v.sync_cells(&game.project,&r.world.manifest,&region,live,&beyond,game.run.state.tick).map_err(err)?;
+          if v.follow_cells(&self.queue,&r.world.manifest.visuals,!camera.live){
+              let vm_u=self.bind.viewmodel_uniform();
+              self.targets.rebind_models(&self.device,&self.program,&self.steady,vm_u);
+              for sub in &mut self.subs{sub.rebind_models(&self.device,&self.program,&self.steady,vm_u);}
+          }
       }
+      let r=&mut self.steady;
       let shift=r.lamps.sync(&game.run).map_err(err)?;
       if shift!=Vec3::ZERO{r.local.plan.shift(shift);r.transport.start_over();}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
@@ -3265,7 +3271,7 @@ impl Renderer{
         && let (Some(vis),Some(cut))=(&v.vis,geo.visuals.as_ref().and_then(|m|m.cuts.as_ref()))
     {
         journal.add(Pass::VisRaster);
-        vis.encode(e,&p.vis,cut.records.len(),timer);
+        vis.encode(e,&p.vis,cut.nodes_end,timer);
     }
     if has_custom_gbuf && let Some(cg)=&v.custom_gbuf{
         journal.add(Pass::CustomGbuf);
