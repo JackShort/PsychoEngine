@@ -104,13 +104,17 @@ impl<L: Serialize> Mark<L> {
 }
 /// Count a file as used now.
 pub fn touch(path: &Path) {
-    let _ = fs::File::options().write(true).open(path).and_then(|f| f.set_modified(SystemTime::now()));
+    touch_at(path, SystemTime::now());
+}
+fn touch_at(path: &Path, time: SystemTime) {
+    let _ = fs::File::options().write(true).open(path).and_then(|f| f.set_modified(time));
 }
 /// Count `names` as used now, then remove the files unused for longest until `limit` bytes
 /// are left. Of files with one time, the last by name go first.
 pub fn trim(folder: &Path, names: &[String], limit: u64) {
+    let now = SystemTime::now();
     for name in names {
-        touch(&folder.join(name));
+        touch_at(&folder.join(name), now);
     }
     let _ = crate::preview::prune_dir(folder, usize::MAX, limit, &[]);
 }
