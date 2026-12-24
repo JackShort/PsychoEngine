@@ -7,6 +7,7 @@
 //!   changed its colour, faded, was hidden or has overrides or an animation,
 //! - its part changes to or from the detailed mesh, or leaves the traced scene,
 //! - the page of its model has moved in the index buffer,
+//! - the program or a parameter of its material has changed,
 //! - `Planner::forget` runs: the origin of the world moved, materials were
 //!   read again or a detailed mesh or the page of a model has loaded.
 use super::*;
@@ -145,11 +146,25 @@ pub(super) struct Row {
     pub solid: Bounds,
     /// Whether the rest of the row is known.
     pub ready: bool,
+    /// For a material with a program of its own, the epoch of the materials
+    /// that it was last compared in and the stamp it was made with.
+    pub program: Option<(u64, Option<u64>)>,
     pub leaves: Option<Leaves>,
     /// `None` for a piece that cannot be seen at all.
     pub made: Option<Made>,
 }
 impl Row {
+    /// Whether the row is known and its material has not changed since.
+    pub fn holds(&mut self, custom: Option<&crate::materials::custom::CustomMaterials>, id: Option<&str>) -> bool {
+        if self.ready && let Some((epoch, stamp)) = &mut self.program {
+            let now = custom.map_or(0, |c| c.epoch());
+            if custom.is_none() || *epoch != now && *stamp != custom.zip(id).and_then(|(c, id)| c.stamp(id)) {
+                self.ready = false;
+            }
+            *epoch = now;
+        }
+        self.ready
+    }
     /// Its one box in the bounce light, which leans with the wind.
     pub fn whole(&self, mut proxy: BoxProxy) -> BoxProxy {
         if self.still.is_some() {
@@ -182,7 +197,7 @@ impl Rest {
             && model.pieces.iter().all(|p| p.skin.is_none() && p.node.is_none() && p.morph.is_none() && p.tress.is_none());
         let rows: Vec<Row> = model.pieces.iter().zip(volume).zip(now).filter(|_| suits).map(|((piece, volume), &(_, bounds, _, reach, solid))| Row {
             still: piece.material.wind.map(|w| (volume.in_world(place, None, None), w)),
-            bounds, reach, solid, ready: false, leaves: None, made: None,
+            bounds, reach, solid, ready: false, program: None, leaves: None, made: None,
         }).collect();
         let sways = rows.iter().any(|r| r.still.is_some());
         let mut all = Bounds::default();

@@ -4117,3 +4117,65 @@ return o;"#
     );
     let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
 }
+
+/// A piece whose material has a program is kept while its actor rests, and is made again when a
+/// parameter changes or its slot moves in the table.
+#[test]
+fn a_piece_with_a_program_is_kept_until_its_parameters_change() {
+    use crate::visual::tests::{camera, handed_on};
+    let Some((d, _)) = crate::test_card::device() else { return };
+    let mut project = flat_project();
+    let mut stream = Stream::default();
+    let mut manifest = Manifest::default();
+    for (at, name) in [(-0.95, "first"), (0.05, "second")] {
+        project.assets.insert(
+            name.into(),
+            serde_json::from_value(json!({"format":"model","digest":name,"source":"quad.glb","license":"fixture"})).unwrap(),
+        );
+        project.materials.insert(
+            name.into(),
+            MaterialAsset {
+                params: BTreeMap::from([("tint".into(), color_spec(if name == "first" { "#ff0000" } else { "#00ff00" }))]),
+                surface: Some("var o = oe_surface(p); o.base = params.tint; return o;".into()),
+                ..Default::default()
+            },
+        );
+        let piece = push_quad(&mut stream, at, -0.9, at + 0.9, 0.9, 0.);
+        manifest.visuals.models.push(Model { source: name.into(), pieces: vec![piece], ..Default::default() });
+    }
+    manifest.visuals.slots.extend([0, 1]);
+    project.scene = serde_json::from_value(json!({
+        "schema": 1, "scene": project.game.scene,
+        "entities": [
+            {"id":"a","name":"A","components":{"Transform":{"translation":[0,0,0]},"Driver":{},"Visual":{"kind":"model","asset":"first","material":"first"}}},
+            {"id":"b","name":"B","components":{"Transform":{"translation":[0,0,0]},"Driver":{},"Visual":{"kind":"model","asset":"second","material":"second"}}}
+        ]
+    }))
+    .unwrap();
+    let state = init_state(&project);
+    let mut custom = CustomMaterials::new(&d, &project);
+    let [mut kept, mut anew] = [(); 2].map(|_| Planner::new(&project, &manifest, &mut stream).unwrap());
+    let mut slots = vec![];
+    for frame in 0..24 {
+        match frame {
+            8 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#0000ff")),
+            // Equal rows share a slot, so the second material moves to that of the first.
+            16 => project.materials.get_mut("second").unwrap().params.insert("tint".into(), color_spec("#ff0000")),
+            _ => None,
+        };
+        anew.forget();
+        let before = custom.epoch();
+        custom.begin_frame_with(&project, &state, 1., |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
+        assert_eq!(custom.epoch() != before, [0, 8, 16].contains(&frame), "frame {frame}");
+        for plan in [&mut kept, &mut anew] {
+            plan.extract_with_custom(&manifest.visuals, &camera(), frame as f32, frame == 0, false, 32, None, Some(&mut custom), |_| {
+                Some(Presentation::default())
+            });
+        }
+        assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
+        assert_eq!((ready(&kept), ready(&anew)), (if frame == 0 { 0 } else { 2 }, 0), "frame {frame}");
+        slots.push(custom.resolve_slot("second", None, |_| 0).unwrap()[1]);
+    }
+    assert!(slots[8] == slots[0] && slots[16] != slots[8], "{slots:?}");
+}

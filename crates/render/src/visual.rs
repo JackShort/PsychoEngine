@@ -2436,7 +2436,8 @@ impl Planner {
                     (near, hits)
                 };
                 for (i, piece) in model.pieces.iter().enumerate() {
-                    if kept.as_ref().is_some_and(|k| k.rows[i].ready) {
+                    let program = part.piece_materials.get(i).and_then(Option::as_ref).filter(|m| m.programmable).map(|m| m.id.as_deref());
+                    if kept.as_mut().is_some_and(|k| k.rows[i].holds(custom.as_deref(), program.flatten())) {
                         continue;
                     }
                     let (matrix, b, offset, reach, solid) = match &kept {
@@ -2709,10 +2710,13 @@ impl Planner {
                             1.
                         }
                         * override_opacity;
-                    // A material with a program of its own can change at any time,
-                    // and slabs take rows of a table that is filled in every frame.
-                    let own = piece_mat.is_some_and(|m| m.programmable) || has_wpo || shading.has_slab();
+                    // A program that moves vertices goes on doing so, and slabs
+                    // take rows of a table that is filled in every frame.
+                    let own = has_wpo || shading.has_slab();
                     let mut row = kept.as_mut().map(|k| &mut k.rows[i]).filter(|_| !own);
+                    if let Some(row) = &mut row {
+                        row.program = program.map(|id| custom.as_deref().map_or((0, None), |c| (c.epoch(), id.and_then(|id| c.stamp(id)))));
+                    }
                     if opacity <= 0. || cutoff > 1. {
                         if let Some(row) = row {
                             (row.ready, row.leaves, row.made) = (true, None, None);

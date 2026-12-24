@@ -101,6 +101,8 @@ struct StaticSlot {
     max_displacement_m: f32,
     has_surface: bool,
     evaluated_params: BTreeMap<String, ParamValue>,
+    /// Of all that a piece with this material takes from the slot.
+    stamp: u64,
 }
 
 /// CPU-side parameter table packer with hash-consed row deduplication and
@@ -260,6 +262,8 @@ pub(crate) struct CustomMaterials {
     static_slots: BTreeMap<String, StaticSlot>,
     /// [`scene_flags`] of the masters that have any.
     scene_readers: BTreeMap<u32, u32>,
+    /// Goes up when any slot differs from that of the last frame.
+    epoch: u64,
 }
 
 impl CustomMaterials {
@@ -284,6 +288,7 @@ impl CustomMaterials {
             crowded: false,
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
+            epoch: 0,
         };
         out.refresh(project);
         out
@@ -339,6 +344,18 @@ impl CustomMaterials {
         self.static_slots.clear();
         self.packer.reset();
         self.crowded = false;
+        self.epoch += 1;
+    }
+
+    /// Goes up when what [`Self::stamp`] says of any material has changed.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Of all that a piece with this material takes from its slot, without
+    /// overrides of its own.
+    pub fn stamp(&self, id: &str) -> Option<u64> {
+        self.static_slots.get(id).map(|s| s.stamp)
     }
 
     /// Resets the per-frame parameter cursor to `1` (slot `0` is reserved for
@@ -368,12 +385,14 @@ impl CustomMaterials {
         surface_slot: impl Fn(&str) -> u32,
     ) {
         self.terrain_master_id = 0;
+        let before = std::mem::take(&mut self.static_slots);
         self.fill(project, state, alpha, &surface_slot);
         if self.packer.overflow_count > 0 && !self.crowded {
             // Now it matters which of them come first.
             self.crowded = true;
             self.fill(project, state, alpha, &surface_slot);
         }
+        self.stamp_slots(&before);
         if !self.enabled {
             return;
         }
@@ -391,6 +410,23 @@ impl CustomMaterials {
                 self.terrain_master_id = slot.master_id;
             }
         }
+    }
+
+    /// Stamps the slots of this frame and compares them with those `before`.
+    fn stamp_slots(&mut self, before: &BTreeMap<String, StaticSlot>) {
+        let stamps: Vec<u64> = self
+            .static_slots
+            .values()
+            .map(|s| {
+                [u64::from(s.param_base), u64::from(s.flags), u64::from(s.max_displacement_m.to_bits())]
+                    .into_iter()
+                    .fold(self.slot_hash(s.master_id, s.param_base), |h, v| (h ^ v).wrapping_mul(0x100000001b3))
+            })
+            .collect();
+        self.static_slots.values_mut().zip(stamps).for_each(|(slot, stamp)| slot.stamp = stamp);
+        let same = before.len() == self.static_slots.len()
+            && before.iter().zip(&self.static_slots).all(|(a, b)| a.0 == b.0 && a.1.stamp == b.1.stamp);
+        self.epoch += u64::from(!same);
     }
 
     /// Gives each programmable material its static slot, from an empty table.
@@ -444,6 +480,7 @@ impl CustomMaterials {
                     max_displacement_m,
                     has_surface: resolved.master.surface.is_some(),
                     evaluated_params: values,
+                    stamp: 0,
                 },
             );
         }
