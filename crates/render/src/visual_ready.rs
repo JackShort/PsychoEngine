@@ -410,5 +410,32 @@ mod tests {
         // With little to pose the loop does it all, as in a browser.
         assert!(alone == run(8, usize::MAX, true));
         assert!(alone[0] != run(1, 0, false)[0], "the turned joint shows");
+
+        // Steps between two pictures leave no trace in the second one.
+        let mut pictures = |threads: usize, steps: bool| {
+            g.keys.clone_from(&keys);
+            let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+            plan.shadow_keys = Some(vec![]);
+            plan.ready.least = Some(0);
+            plan.sim_obstacles = true;
+            let mut shown = vec![];
+            for frame in 0..12 {
+                plan.pres_sim.steps = frame % 4 != 3;
+                if plan.pres_sim.steps && !steps {
+                    continue;
+                }
+                let view = View { px: 700., ..camera() };
+                with_threads(threads, || plan.extract(&m.visuals, &view, frame as f32 / 60., false, true, 40, None, |id| {
+                    Some(state(id[5..].parse().unwrap(), frame))
+                }));
+                assert_eq!(plan.ready.ahead > 0, threads > 1);
+                if !plan.pres_sim.steps {
+                    shown.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));
+                }
+            }
+            shown
+        };
+        let straight = pictures(1, false);
+        assert!(straight == pictures(1, true) && straight == pictures(8, true));
     }
 }

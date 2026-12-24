@@ -341,10 +341,11 @@ export async function initFixture(page,config){
         for(const id of ids)await load(id)
       }
     }
-    // Detailed fire, splashes and the sea's foam show what the GPU has simulated until then. A
-    // picture takes them there from rest, tick by tick, as a film does on the way to a shot. The
-    // next picture can go on from there if its own way starts at the same tick and with the same
-    // camera. Mirrors crates/desktop/src/preview_worker/history.rs.
+    // Cloth, hair, ribbons and droplets show where they have been, and detailed fire, splashes and
+    // the sea's foam what the GPU has simulated until then. A picture takes them there from rest,
+    // tick by tick, as a film does on the way to a shot. The next picture can go on from there if
+    // its own way starts at the same tick and with the same camera. Mirrors
+    // crates/desktop/src/preview_worker/history.rs.
     let way=null
     // As LEAD in plugins/cinema/src/lead.rs.
     const restBefore=tick=>Math.max(0,tick-480)
@@ -354,47 +355,69 @@ export async function initFixture(page,config){
     }
     const leavePast=()=>{way=null}
     // What a draw of the game's tick needs in its options.
-    const pastRun=()=>way?.tick===window.g.tick()?[0,way.from]:undefined
-    async function stepPast(from,lens){
-      const g=window.g,tick=g.tick()
-      r.filmHistoryStep(g,JSON.stringify({...lens(),scale,alpha:1,seconds:tick/60,jitter:false,cut:true,clearGi:true,audit:false,shadowAttribution:false,filmHistory:[0,from]}),false)
+    const pastRun=()=>{
+      if(way?.tick!==window.g.tick())return {}
+      const run=[0,way.from]
+      return {...way.plugins&&{filmHistory:run},...way.models&&{filmRun:run}}
+    }
+    // Take what has a past to the game's tick, `models` with cloth, hair and particles. The next
+    // draws each go on from there if `keep`.
+    async function stepPast(from,lens,plugins,models,keep){
+      const g=window.g,tick=g.tick(),run=[0,from]
+      const view={...lens(),scale,alpha:1,seconds:tick/60,jitter:false,cut:true,clearGi:false,audit:false,shadowAttribution:false}
+      if(models)r.filmSimulationStep(g,JSON.stringify({...view,filmRun:run}),keep)
+      if(plugins)r.filmHistoryStep(g,JSON.stringify({...view,filmHistory:run}),false)
       // Bound the backlog.
       if(tick%16===0){await r.linearPixels(0,0,1,1);await window.previewStep?.()}
     }
     // Go to `tick` with `advance` and take along what the last picture has come to.
     async function along(tick,camera,lens,advance){
       const g=window.g
-      if(way&&way.camera===JSON.stringify(camera)&&way.tick===g.tick()){
-        const here=JSON.stringify(levelAt())
+      if(way&&way.camera===JSON.stringify(camera)&&way.tick===g.tick()&&way.tick<tick){
+        const here=JSON.stringify(levelAt()),{from,plugins,models}=way
+        // The draws of the last picture moved the models on from the tick before it, each anew.
+        if(models)await stepPast(from,lens,false,true,g.tick()+1===tick)
         while(g.tick()+1<tick){
           const next=g.tick()+1
           await advance(next)
-          // Another level brings other plugins.
+          // Another level brings other plugins and models.
           if(g.tick()!==next||JSON.stringify(levelAt())!==here)break
-          await stepPast(way.from,lens)
+          await stepPast(from,lens,plugins,models,next+1===tick)
         }
       }
       await advance(tick)
     }
-    // Bring the plugins to the tick before the game's, which the next draw steps itself. Without
-    // a `start` it is that of the last picture, as for the frames of one clip.
-    async function follow(camera,lens,start){
-      const g=window.g,tick=g.tick(),last=way
+    // Bring everything with a past to the tick before the game's, from which the next draws go on.
+    // Without a `start` it is that of the last picture, as for the frames of one clip. A `bare`
+    // picture shows no plugins.
+    async function follow(camera,lens,start,bare=false){
+      const g=window.g,tick=g.tick(),before=way
       way=null
-      if(!r.filmHistoryStep||!r.filmHistory(g))return
-      const from=Math.max(start??last?.from??restBefore(tick),levelAt().entered)
-      const key=JSON.stringify(camera)
-      const next=r.filmHistoryOpen(0,from,tick,last?.from!==from||last.camera!==key)+1
-      if(next<tick){
-        g.seek(next)
-        while(g.tick()<tick){await stepPast(from,lens);g.advance(1)}
+      // The player of an older build can't.
+      if(!r.filmHistoryStep)return
+      const plugins=!bare&&r.filmHistory(g),models=r.filmSimulates()
+      if(!plugins&&!models)return
+      const from=Math.max(start??before?.from??restBefore(tick),levelAt().entered)
+      const key=JSON.stringify(camera),last=before?.from===from?before:null
+      // The last tick that each is at.
+      let shown=tick-1,moved=tick-1
+      if(plugins)shown=r.filmHistoryOpen(0,from,tick,!(last?.plugins&&last.camera===key))
+      // These don't depend on the camera, so the next view of a tick takes them over.
+      if(models&&tick>from)moved=r.filmSimulationOpen(0,from,Uint32Array.of(tick-1),!last?.models)[0]
+      const first=Math.min(shown,moved)+1
+      if(first<tick){
+        g.seek(first)
+        for(let at=first;at<tick;at++){
+          await stepPast(from,lens,shown<at,moved<at,at+1===tick)
+          g.advance(1)
+        }
       }
-      way={from,camera:key,tick}
+      way={from,camera:key,tick,plugins,models}
     }
     async function draw(cam={},count=1){
         let last=performance.now()
         const intervals=[]
-        cam={filmHistory:pastRun(),...cam}
+        cam={...pastRun(),...cam}
         const opts=JSON.stringify({scale, ...cam,cut:false,clearGi:false})
         for(let i=0;i<count;i++){
            await new Promise(requestAnimationFrame)

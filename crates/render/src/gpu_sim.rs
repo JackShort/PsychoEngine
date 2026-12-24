@@ -29,7 +29,7 @@ pub struct SimPieceKey {
 }
 
 /// Checked stream descriptor parameters written into `Visuals::deltas` (`@binding(26)`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct PieceStreamDesc {
     pub base_vertex: u32,
     pub now_word: u32,
@@ -225,6 +225,9 @@ pub fn host_registered() -> bool {
 #[derive(Default)]
 pub struct PresentationSim {
     inner: Option<Box<dyn PresentationSimHandle>>,
+    /// Stands in for a simulation that steps.
+    #[cfg(test)]
+    pub(crate) steps: bool,
 }
 
 impl PresentationSim {
@@ -241,6 +244,8 @@ impl PresentationSim {
     ) -> Self {
         Self {
             inner: sim_host().map(|h| h.discover(project, catalog, manifest_pages, parts, stream)),
+            #[cfg(test)]
+            steps: false,
         }
     }
 
@@ -362,6 +367,10 @@ impl PresentationSim {
     }
 
     pub fn advancing(&self) -> bool {
+        #[cfg(test)]
+        if self.steps {
+            return true;
+        }
         self.inner.as_ref().is_some_and(|s| s.advancing())
     }
 

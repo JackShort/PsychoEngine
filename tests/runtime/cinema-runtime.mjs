@@ -282,7 +282,7 @@ async function simulate(group,message,report){
   const path=paths.get(run.join())
   const known=states
   const goals=[...new Set(group.map(sample=>sample.tick-1))].filter(tick=>tick>=from).sort((a,b)=>a-b)
-  const starts=r.filmSimulationOpen(shot,from,Uint32Array.from(goals))
+  const starts=r.filmSimulationOpen(shot,from,Uint32Array.from(goals),false)
   for(const [i,goal] of goals.entries())
     for(let tick=starts[i]+1;tick<=goal;tick++){
       const row=path[tick-from]

@@ -3814,7 +3814,10 @@ impl PresentationSim {
     }
 
     pub fn begin_frame(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1).max(1);
+        // The steps between two pictures belong to neither.
+        if !self.advancing() {
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+        }
         self.active_draws = 0;
         for entry in &mut self.cloth {
             entry.coarse.begin_frame();
@@ -3898,6 +3901,7 @@ impl PresentationSim {
         let eref = *self.lookup.get(&key)?;
         let parity = self.parity();
         let epoch = self.epoch;
+        let shown = !self.advancing();
         match eref {
             EntryRef::Cloth(i) | EntryRef::Fine(i) => {
                 let e = &mut self.cloth[i];
@@ -3913,8 +3917,11 @@ impl PresentationSim {
                 e.pending_root = sim_root;
                 e.pending_reset = effective_reset;
                 e.submitted = true;
-                e.last_active_epoch = epoch;
                 self.active_draws += 1;
+                if !shown {
+                    return Some(PieceStreamDesc::default());
+                }
+                e.last_active_epoch = epoch;
                 let surface = match (&mut e.fine, eref) {
                     (Some(fine), EntryRef::Fine(_)) => fine,
                     _ => &mut e.coarse,
@@ -3946,9 +3953,12 @@ impl PresentationSim {
                 e.pending_head = sim_root;
                 e.pending_reset = effective_reset;
                 e.submitted = true;
+                self.active_draws += 1;
+                if !shown {
+                    return Some(PieceStreamDesc::default());
+                }
                 e.last_active_epoch = epoch;
                 e.now_offset_bytes = now_bytes;
-                self.active_draws += 1;
                 Some(PieceStreamDesc {
                     base_vertex: e.base_vertex,
                     now_word: now_bytes / 4,
@@ -5758,6 +5768,27 @@ pub(crate) mod tests {
         film(&mut visuals, held.as_ref(), 31, 0.5, false);
         assert_eq!(alone, banks(&visuals), "a film draw must not depend on the draws before it");
         assert!(alone.iter().all(|b| b.chunks(8).any(|v| vec3(v[0], v[1], v[2]).length() > 0.005)));
+
+        // The next picture of a clip compares with the last one, however many steps lie between.
+        let descriptor = |v: &::render::visual::Visuals, now: u32| {
+            let words: Vec<u32> = read_buf(&d, &q, &v.deltas, 64);
+            words.chunks_exact(4).find(|r| r[1] == now / 4).unwrap()[2] * 4
+        };
+        for steps in 1..=3 {
+            let (at, before) = (ranges(&visuals), banks(&visuals));
+            for tick in 31..31 + steps {
+                film(&mut visuals, held.as_ref(), tick, 1., true);
+                held = Some(Arc::new(visuals.hold_presentation_sim()));
+            }
+            visuals.set_film_motion(Some(FilmMotion { from: held.clone(), clock: 0., advance: false }), true, false);
+            visuals.set_presentation_sim(1.0 / 60.0, true, false);
+            visuals.update_scene(&q, &manifest.visuals, state, sight, 1.0, false, false, 64);
+            for ((now, _), (last, _)) in ranges(&visuals).into_iter().zip(at) {
+                assert_ne!(now, last, "{steps} steps");
+                assert_eq!(descriptor(&visuals, now), last, "{steps} steps");
+            }
+            assert_eq!(before, read(&visuals, at), "{steps} steps must leave the last picture alone");
+        }
 
         // 7. The origin of a streamed world moves, and with it the actor and all that hangs on it.
         // Cloth and hair go on, in the gusts of the same place: live, off line, and in a film that

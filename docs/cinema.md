@@ -180,11 +180,9 @@ A compiled plugin with its own renderer takes part when it implements `keeps_his
 
 #### Stills and clips
 
-`render.capture`, `render.sweep`, `view.capture`, `view.diagnose`, `gi.inspect` and `view.visibility` bring fire, splashes and foam to the tick of their picture in the same way, natively and in the browser. A still, the last frame of a clip and a film frame at one tick therefore show the same flames, as long as the tick is at most 480 after the level was entered. Later than that the way of a clip starts 480 ticks before its first frame and that of a still 480 ticks before the still. Both show a developed fire, with other shapes in its flames.
+`render.capture`, `render.sweep`, `view.capture`, `view.diagnose`, `gi.inspect` and `view.visibility` bring cloth, hair, ribbons, droplets, fire, splashes and foam to the tick of their picture in the same way, natively and in the browser. A still, the last frame of a clip and a film frame at one tick therefore show the same folds and the same flames, as long as the tick is at most 480 after the level was entered. Later than that the way of a clip starts 480 ticks before its first frame and that of a still 480 ticks before the still. Both show a developed fire, with other shapes in its flames, and cloth that differs by millimetres.
 
-On the way only these plugins run and nothing is drawn, so a project without them takes as long as before. With them a picture takes longer the later its tick, up to 480 ticks. On an Apple M2 Max that other programs kept busy, a still of the `campfire` preset took 4 s at tick 2 and 8 s at tick 300 with the native player, and 2 s and 6 s in the browser. A still of another view goes the whole way again. The next frame of a clip goes on from the last, and so does the next tick of one series in a sweep during the first 8 seconds of a level.
-
-Cloth, hair, ribbons and droplets do not have such a way in a still. They start with the picture, and in a clip with its first frame.
+On the way nothing is drawn, and a project with none of these takes as long as before. With them a picture takes longer the later its tick, up to 480 ticks. On an Apple M2 Max that other programs kept busy, a still of the `campfire` preset took 4 s at tick 2 and 8 s at tick 300 with the native player, and 2 s and 6 s in the browser. A flag, twelve strands of hair and an emitter with ribbons and droplets took 0.5 s at tick 3 and 2 s at tick 300, natively and in the browser. The views of one still share the way of cloth, hair and particles. Fire, splashes and foam go the whole way again for another view. The next frame of a clip goes on from the last, and so does the next tick of one series in a sweep during the first 8 seconds of a level.
 
 ### Channels and sound
 

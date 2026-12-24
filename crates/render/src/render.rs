@@ -77,7 +77,7 @@ struct Camera{
     /// Find the virtual tiles this view needs, shade nothing and leave the picture on screen.
     tiles_only:bool,
     film_shift:[f32;2],film_up:Option<[f32;3]>,film_clip:Option<[f64;2]>,film_actors:std::collections::BTreeMap<String,Value>,film_params:std::collections::BTreeMap<String,Value>,film_previous:bool,
-    /// Offline only: the run of `filmSimulationStep` calls whose cloth, hair and particles this shows.
+    /// Films and stills: the run of `filmSimulationStep` calls whose cloth, hair and particles this shows.
     film_run:Option<cinema::Run>,
     /// Films and stills: the run of `filmHistoryStep` calls whose plugins this shows.
     film_history:Option<cinema::Run>,
@@ -1037,7 +1037,7 @@ pub struct Renderer{
    journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,
    /// `Game::renderer_epoch` of the last frame: a loaded save or another level has a new one.
    shown_epoch:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
-   survey:Option<survey::Survey>,film:Option<cinema::Film>,plugin_lead:film_history::PluginLead,cpu:[f32;3],clock:Option<crate::timing::Timer>,light_frame:u32,
+   survey:Option<survey::Survey>,film:Option<cinema::Film>,lead:cinema::Lead,plugin_lead:film_history::PluginLead,cpu:[f32;3],clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
    /// Lazy per-slot targets for secondary RenderTarget cameras (0 bytes until activated).
@@ -1654,7 +1654,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,plugin_lead:Default::default(),survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,lead:Default::default(),plugin_lead:Default::default(),survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -1999,7 +1999,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           (n,z,near_opt.is_some()||far_opt.is_some())
       };
       if offline&&camera.scale!=1.{return Err(err("offline rendering requires scale=1"))}
-      let tex=if offline||camera.tiles_only||self.plugin_lead.advancing(){None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
+      let tex=if offline||camera.tiles_only||self.lead.advancing()||self.plugin_lead.advancing(){None}else{Some(match self.presentation.acquire(self.output.as_ref(),&self.device,&self.config)?{Some(t)=>t,None=>return Ok(false)})};
       let display=tex.as_ref().map(|tex|tex.texture().create_view(&Default::default()));
       let eye=Vec3::from_array(camera.eye);let focus=Vec3::from_array(camera.target);
       let size=self.targets.dimensions();let width=size[0]as f32;let height=size[1]as f32;
@@ -2155,15 +2155,17 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let sights=self.sights(view,&lenses,&rtt_views);
       self.admit_needs()?;
       if self.plugin_lead.advancing(){return self.advance_history(game,&f,&camera,alpha).map(|_|true)}
-      let run=camera.film_run.filter(|_|offline);
+      let run=camera.film_run;
       let motion=match run{Some(run)=>Some(self.film_motion(game,run)?),None=>None};
       let advance=motion.as_ref().is_some_and(|m|m.advance);
-      let sim_dt=if run.is_some(){alpha/world::HZ as f32}else if reset&&!camera.live{0.}else{
+      let since_last=if reset&&!camera.live{0.}else{
           let raw=camera.seconds-last.eye.w;
           if raw.is_finite()&&raw>0.{raw.clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
           else if offline&&ticks>self.last_tick{((ticks-self.last_tick)as f32/world::HZ as f32).clamp(0.,crate::gpu_sim::MAX_SIM_DT)}
           else{0.}
       };
+      // On its run a draw goes on from the tick before it, whatever was drawn last.
+      let sim_dt=if run.is_some(){alpha/world::HZ as f32}else{since_last};
       let r=&mut self.steady;
       let prep=super::timestamp();
       let sight=Sight::new(&sights);
@@ -2213,7 +2215,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
       r.world.set_shadow_attribution(need_build_attr);
-      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline,sim_reset);v.set_viewmodel_views(&vm_sights);v.set_bends(&f);}
+      if let Some(v)=&mut r.world.visuals{v.allow_strands(quality.has(quality::STRANDS));v.set_wind(weather.x,camera.seconds);v.set_presentation_sim(sim_dt,offline||run.is_some(),sim_reset&&run.is_none());v.set_viewmodel_views(&vm_sights);v.set_bends(&f);}
       let beyond=self.far_models(game,&sights,alpha,!camera.live);
       let r=&mut self.steady;
       if let (Some(v),Some(region),Some(live))=(&mut r.world.visuals,game.run.stream_region(),game.run.active_level().and_then(|a|a.stream.as_ref())){
@@ -2406,7 +2408,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       *self.frame=f;
       self.bend_keys=bend_keys;
       let kept=self.film_history_draw(game,camera.film_history)?;
-      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,sim_reset,offline,&kept);
+      self.prepare_native_plugins(game,camera.seconds,if offline{sim_dt}else{since_last},ticks,alpha,reset,cut,sim_reset,offline,&kept);
       self.prepare_cells(game,alpha);
       self.admit_ground()?;
       self.grade=grade;self.optics=lens;self.quality=quality;
@@ -2623,7 +2625,7 @@ impl Renderer{
           if let Some(a)=list.as_deref_mut(){a.push(json!({"id":"customGbuf","bytes":cg.bytes}));}
       }
       if let Some(capture)=self.film.as_ref(){bytes+=capture.bytes();}
-      bytes+=self.plugin_lead.bytes();
+      bytes+=self.lead.bytes()+self.plugin_lead.bytes();
       for img in self.targets.allocations().into_iter().chain(self.targets.glossy.iter().flat_map(|g|g.images())).chain(self.targets.viewmodel_depth.iter()).chain(self.targets.particles.iter().flat_map(|v|v.images())).chain(self.targets.signals.iter()).chain(r.shadow.iter()).chain(&self.targets.custom.images){
           bytes+=img.bytes;
           if let Some(a)=list.as_deref_mut(){

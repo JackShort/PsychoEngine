@@ -242,12 +242,11 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
   if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
   await showLevel()
   // The other passes do not show water or fire.
-  if(debug)leavePast()
-  else await follow(spec,look,first?restBefore(tick):undefined)
-  const lens=look(),{eye}=lens,filmHistory=pastRun()
+  await follow(spec,look,first?restBefore(tick):undefined,!!debug)
+  const lens=look(),{eye}=lens,past=pastRun()
   const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
-    if(!r.draw(g,JSON.stringify({...lens,...extra,filmHistory,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    if(!r.draw(g,JSON.stringify({...lens,...extra,...past,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
     await previewStep()
   }
   if(first)r.freshCapture?.(clip)

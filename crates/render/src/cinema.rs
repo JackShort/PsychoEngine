@@ -11,7 +11,6 @@ pub(super) struct Film {
     params: Buffer,
     resolve: ComputePipeline,
     channels: [BindGroup; 3],
-    lead: Lead,
 }
 
 /// Names a stretch of ticks that the simulation of cloth, hair and particles goes through in
@@ -19,10 +18,10 @@ pub(super) struct Film {
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 pub(super) struct Run(pub(super) u32, pub(super) u32);
 
-/// The simulation on its way to the exposures of a film. Every draw takes it from the tick
-/// before, so a picture does not depend on what was drawn last.
+/// The simulation on its way to the exposures of a film, to a still or to the pictures of a clip.
+/// Every draw takes it from the tick before, so a picture does not depend on what was drawn last.
 #[derive(Default)]
-struct Lead {
+pub(super) struct Lead {
     held: Vec<Moment>,
     /// Where the last step ended, while nothing else was drawn.
     at: Option<(Run, u32, Arc<gpu_sim::Held>)>,
@@ -41,10 +40,23 @@ impl Moment {
         self.models.bytes() + self.particles.as_ref().map_or(0, particles::ParticleHeld::bytes)
     }
 }
+impl Lead {
+    pub(super) fn bytes(&self) -> usize {
+        self.held.iter().map(Moment::bytes).sum()
+    }
+    pub(super) fn advancing(&self) -> bool {
+        self.advancing
+    }
+    /// What is held belongs to other models or to another game.
+    pub(super) fn leave(&mut self) {
+        self.held.clear();
+        self.at = None;
+    }
+}
 /// Memory for moments beyond those the exposure at hand needs.
 const LEAD_BYTES: usize = 64 << 20;
 const LEAD_MOMENTS: usize = 64;
-/// Ticks between the moments held for a shot that runs backwards or is drawn again. The film
+/// Ticks between the moments that a film holds for a shot that runs backwards or is drawn again. Its
 /// worker compares the game's digest before each of them (`simulate` in cinema-runtime.mjs).
 const LEAD_STRIDE: u32 = 64;
 
@@ -62,7 +74,7 @@ impl Film {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.sum.size() as usize + 16 + self.lead.held.iter().map(Moment::bytes).sum::<usize>()
+        self.sum.size() as usize + 16
     }
 }
 
@@ -130,7 +142,7 @@ impl Renderer {
         });
         let resolve = cs(d, &shader, "accumulate");
         let channels = channels(d, &self.targets, &resolve, &sum, &params);
-        self.film = Some(Film{ sum, params, resolve, channels, lead: Lead::default() });
+        self.film = Some(Film{ sum, params, resolve, channels });
         Ok(())
     }
 
@@ -144,11 +156,14 @@ impl Renderer {
 
     /// Begin an exposure that needs the simulation at `ticks`, in the order in which they come,
     /// and return for each the tick from which to step there. That is the tick itself if it is
-    /// held, and the one before `run` starts if nothing on the way is.
+    /// held, and the one before `run` starts if nothing on the way is. `afresh` lets go of all
+    /// that is held: a still can come from another game than the one before.
     #[wasm_bindgen(js_name = filmSimulationOpen)]
-    pub fn film_simulation_open(&mut self, shot: u32, from: u32, ticks: &[u32]) -> JsResult<Vec<i32>> {
-        let film = self.film.as_mut().ok_or_else(|| err("film not started"))?;
-        let (run, lead) = (Run(shot, from), &mut film.lead);
+    pub fn film_simulation_open(&mut self, shot: u32, from: u32, ticks: &[u32], afresh: bool) -> JsResult<Vec<i32>> {
+        let (run, lead) = (Run(shot, from), &mut self.lead);
+        if afresh {
+            lead.leave();
+        }
         lead.clock += 1;
         let mut before = from as i32 - 1;
         Ok(ticks.iter().map(|&tick| {
@@ -168,13 +183,16 @@ impl Renderer {
     /// exposure, which name the run as `filmRun`.
     #[wasm_bindgen(js_name = filmSimulationStep)]
     pub fn film_simulation_step(&mut self, game: &Game, options: &str, keep: bool) -> JsResult<()> {
-        self.film.as_mut().ok_or_else(|| err("film not started"))?.lead.advancing = true;
+        self.lead.advancing = true;
+        // Between two pictures of a clip their light goes on.
+        let light = (self.light_frame, self.generation);
         let outcome = self.draw(game, options);
-        let film = self.film.as_mut().unwrap();
-        film.lead.advancing = false;
+        (self.light_frame, self.generation) = light;
+        self.lead.advancing = false;
         outcome?;
-        let (run, tick, models) = film.lead.at.clone().ok_or_else(|| err("the film did not step"))?;
-        if !keep && (tick - run.1) % LEAD_STRIDE != 0 {
+        let (run, tick, models) = self.lead.at.clone().ok_or_else(|| err("the simulation did not step"))?;
+        let filming = self.film.is_some();
+        if !keep && !(filming && (tick - run.1).is_multiple_of(LEAD_STRIDE)) {
             return Ok(());
         }
         let particles = if self.steady.fx.has_stateful() {
@@ -185,8 +203,9 @@ impl Renderer {
         } else {
             None
         };
-        let lead = &mut film.lead;
-        lead.held.retain(|m| m.run != run || m.tick != tick);
+        let lead = &mut self.lead;
+        // A still or a clip never goes back.
+        lead.held.retain(|m| filming && (m.run != run || m.tick != tick));
         // Only what this exposure needs must stay.
         let used = lead.clock - u32::from(!keep);
         lead.held.push(Moment { run, tick, used, models, particles });
@@ -265,7 +284,7 @@ impl Renderer {
     /// Take the simulation to the tick before the game's, for this draw to go on from.
     pub(super) fn film_motion(&mut self, game: &Game, run: Run) -> JsResult<gpu_sim::FilmMotion> {
         let tick = game.run.state.tick;
-        let lead = &mut self.film.as_mut().ok_or_else(|| err("film not started"))?.lead;
+        let lead = &mut self.lead;
         let last = lead.at.take();
         let entered = game.run.active_level().map_or(0, |v| v.entered);
         let clock = tick.saturating_sub(entered) as f32 / world::HZ as f32;
@@ -278,7 +297,7 @@ impl Renderer {
             return Ok(motion);
         }
         let held = lead.held.iter().find(|m| m.run == run && m.tick + 1 == tick)
-            .ok_or_else(|| err(format!("the film did not simulate tick {}", tick - 1)))?;
+            .ok_or_else(|| err(format!("cloth, hair and particles were not simulated to tick {}", tick - 1)))?;
         motion.from = Some(held.models.clone());
         if let Some(particles) = &held.particles {
             let mut commands = self.device.create_command_encoder(&Default::default());
@@ -304,8 +323,13 @@ impl Renderer {
                 let moving = r.world.visuals.as_ref().map(|models| models.proxies()).unwrap_or(&[]);
                 let planes = r.world.visuals.as_ref().map(|m| m.planes()).unwrap_or_default();
                 r.transport.cells = crate::lighting::Cells::of(&game.run, f.eye.truncate());
-                r.transport.update(&self.queue, &mut f, center, game.project.game.terrain(), game.project.game.environment.water_y,
-                    moving, &camera.boxes, &[], true, camera.rays, (0, planes), false);
+                let (terrain, water_y) = (game.project.game.terrain(), game.project.game.environment.water_y);
+                if self.film.is_some() {
+                    r.transport.update(&self.queue, &mut f, center, terrain, water_y, moving, &camera.boxes, &[], true,
+                        camera.rays, (0, planes), false);
+                } else {
+                    r.transport.follow_boxes(&self.queue, &mut f, center, terrain, water_y, moving, &camera.boxes, planes);
+                }
             }
             self.queue.write_buffer(&r.uniform, 0, bytemuck::bytes_of(&f));
             let mut commands = self.device.create_command_encoder(&Default::default());
@@ -315,8 +339,8 @@ impl Renderer {
             self.queue.submit([commands.finish()]);
         }
         let models = Arc::new(r.world.visuals.as_ref().map_or_else(Default::default, |v| v.hold_presentation_sim()));
-        if let (Some(film), Some(run)) = (&mut self.film, camera.film_run) {
-            film.lead.at = Some((run, game.run.state.tick, models));
+        if let Some(run) = camera.film_run {
+            self.lead.at = Some((run, game.run.state.tick, models));
         }
         Ok(())
     }

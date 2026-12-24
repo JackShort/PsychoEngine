@@ -2238,14 +2238,12 @@ fn draw_view_with_game(
         return Err(format!("Simulation ended before tick {tick}"));
     }
     let spatial = view.spatial().is_some();
-    if debug != 0 {
-        // The other passes do not show water or fire.
-        *way = None;
-    } else if let Some(r) = view.spatial_mut() {
+    if let Some(r) = view.spatial_mut() {
         let start = first.then(|| history::start(tick));
-        history::follow(r, game, way, spec, &|game| resolve_lens(world, game, spec, true), start, cancelled, progress)?;
+        // The other passes do not show water or fire.
+        let bare = debug != 0;
+        history::follow(r, game, way, spec, &|game| resolve_lens(world, game, spec, true), start, bare, cancelled, progress)?;
     }
-    let past = history::option(way);
     let lens = resolve_lens(world, game, spec, spatial)?;
 
     let present_spatial = |r: &mut Renderer,
@@ -2264,9 +2262,7 @@ fn draw_view_with_game(
         if dbg != 0 {
             opts.insert("debug".into(), json!(dbg));
         }
-        if let Some(run) = &past {
-            opts.insert("filmHistory".into(), run.clone());
-        }
+        history::attach(way, &mut opts);
         if capture {
             r.request_capture();
         }

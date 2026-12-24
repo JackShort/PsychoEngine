@@ -538,9 +538,7 @@ fn resolve_diagnose_lens(
 /// The options of a draw that shows what plugins have come to. Reports name the camera without them.
 fn with_history(camera: &Value, way: &Option<Way>) -> Map<String, Value> {
     let mut camera = camera.as_object().cloned().unwrap_or_default();
-    if let Some(run) = history::option(way) {
-        camera.insert("filmHistory".into(), run);
-    }
+    history::attach(way, &mut camera);
     camera
 }
 
@@ -585,7 +583,7 @@ fn draw_sequence(
 /// Bring plugins that simulate on the graphics card to the game's tick.
 fn follow(active: &mut Active, way: &mut Option<Way>, start: Option<u32>, lens: Lens, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<()> {
     let r = active.view.spatial_mut().ok_or("view.diagnose requires a spatial 3D scene")?;
-    history::follow(r, &mut active.game, way, &Value::Null, lens, start, cancelled, progress)
+    history::follow(r, &mut active.game, way, &Value::Null, lens, start, false, cancelled, progress)
 }
 
 /// Load every page and cell of a streamed world that the camera can see, as an

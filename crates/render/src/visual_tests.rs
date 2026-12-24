@@ -537,6 +537,16 @@ fn animation_previous_pose_script_override_detail_and_camera_seek() {
     assert_eq!(plan.joints[0].current.w_axis.x, 1.5);
     assert_eq!(plan.stats.high, 1);
     assert_eq!(plan.opaque.draws[0].indices, 3..6);
+    // What runs between two pictures leaves no trace in the motion of the second.
+    let shown = Shown::of(&plan.roots[0].parts[0]);
+    state.seconds = 0.9;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 32, None, |_| Some(state.clone()));
+    assert_eq!(plan.joints[0].previous.w_axis.x, 1.5);
+    shown.restore(&mut plan.roots[0].parts[0]);
+    state.seconds = 0.875;
+    plan.extract(&manifest.visuals, &camera(), 0., false, false, 32, None, |_| Some(state.clone()));
+    assert_eq!(plan.joints[0].previous.w_axis.x, 1.5);
+    assert_eq!(plan.joints[0].current.w_axis.x, 1.75);
     state.seconds = 0.12;
     plan.extract(&manifest.visuals, &camera(), 0., true, false, 32, None, |_| {
         Some(state.clone())

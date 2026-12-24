@@ -758,6 +758,34 @@ impl Part {
         }
     }
 }
+/// What the last picture showed of a part, for the motion in the next one.
+struct Shown {
+    pose: [Vec<Mat4>; 2],
+    morphs: [MorphWeights; 2],
+    pieces: Vec<Mat4>,
+    clock: Option<ClipTime>,
+    drawn: bool,
+}
+impl Shown {
+    fn of(part: &Part) -> Self {
+        Self {
+            pose: [part.pose.joints.clone(), part.previous_joints.clone()],
+            morphs: [part.pose.morphs.clone(), part.previous_morphs.clone()],
+            pieces: part.previous.clone(),
+            clock: part.clock.clone(),
+            drawn: part.drawn,
+        }
+    }
+    fn restore(self, part: &mut Part) {
+        [part.pose.joints, part.previous_joints] = self.pose;
+        [part.pose.morphs, part.previous_morphs] = self.morphs;
+        part.previous = self.pieces;
+        part.clock = self.clock;
+        part.drawn = self.drawn;
+        // Whoever is hidden in the next picture has to say so once more.
+        part.gone = None;
+    }
+}
 /// How often a piece has lately changed what a lamp sees of it.
 #[derive(Clone, Copy, Default)]
 struct Stir {
@@ -1913,6 +1941,9 @@ impl Planner {
             let (sim, all) = (&self.pres_sim, !advancing || self.sim_obstacles);
             move |root: usize| !all && !sim.moves_root(root)
         };
+        // The picture after the steps compares with the one before them. A film's has none.
+        let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
+        let shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.moves_root(root_index) {
@@ -3478,6 +3509,11 @@ impl Planner {
                         "jumped":gait.jumped,"pelvisDrop":pelvis_drop,"contacts":contacts});
                 }
                 self.marks.push(mark);
+            }
+        }
+        for (root, parts) in shown {
+            for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
+                shown.restore(part);
             }
         }
         // The light picks from all of them: see `Chosen` in lighting.rs. Cut short

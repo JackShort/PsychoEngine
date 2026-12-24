@@ -2,16 +2,21 @@
 
 Each plugins/<id>/examples/use.psy must finish. The exported WebAssembly player must then reach the same digest,
 also after a seek and a restore. The picture of a plugin that draws must differ from the same scene without it,
-the mesh and the flipbook of an effect must show, and a still of a detailed fire must show how far it has burned.
+the mesh and the flipbook of an effect must show. A still must show how far a detailed fire has burned and where
+the wind has blown a flag.
     python3 tests/plugins/plugin_packages.py [ID...] [--no-pictures]
 """
 from argparse import ArgumentParser
 import json
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 
 from engine_fixture import Project, ROOT
+
+sys.path.insert(0, str(ROOT/"tests/e2e"))
+from first_use import flag  # noqa: E402
 
 # The particle plugin has no use.psy. Its examples are tools for effects, so this one puts a preset into the scene.
 VFX = """
@@ -50,8 +55,8 @@ return {revision:look.revision}
 PLACES = {"mesh": [180, 120, 118, 120], "flipbook": [342, 120, 118, 120]}
 # What these leave in the picture is large enough to measure: the least share of changed pixels.
 DRAWN = {"atmosphere": .005, "cloth": .01, "fluids": .04, "ocean": .3, "vegetation": .003, "vfx": .008}
-# The same between two stills of a fire, one at its start.
-FLAMES = .02
+# The same between two stills of a fire or of a flag, one at the start.
+GROWN = {"fluids": .02, "cloth": .02}
 CLEAR = {"ocean": "water.clear"}
 # A plot keeps the plugin at work without its settings.
 PLOTS = {"vegetation": ["oak"]}
@@ -113,14 +118,32 @@ def pictures(project):
 
 
 def burning(project):
-    """A still shows the flames that have grown until its tick, in the browser and natively."""
-    revision = project.call("script.run", source=FIRE, requestKey="fire")["result"]["revision"]
+    """A detailed fire."""
+    return project.call("script.run", source=FIRE, requestKey="fire")["result"]["revision"]
+
+
+def flying(project):
+    """A flag of live cloth in the wind."""
+    (project.root/"assets").mkdir(exist_ok=True)
+    flag(project.root/"assets/flag.glb")
+    base = project.call("asset.import", base=project.call("session.attach")["revision"], id="flag", path="assets/flag.glb",
+                        author="Engine test", license="Original generated fixture", distribute=True, requestKey="flag",
+                        settings=dict(visual=True, liveCloth=dict(wind=[1.5, 0, -3])))["revision"]
+    ops = [dict(op="terrain.configure", value=dict(form="flat", water="dry")),
+           dict(op="set", entity="camera", component="Transform", field="translation", value=[-3, 2, 5]),
+           dict(op="set", entity="camera", component="Camera", field="target", value=[-3, 2, 0]),
+           dict(op="create", id="flag", at=[0, 0, 0], components=dict(Visual=dict(kind="model", asset="flag")))]
+    return project.call("scene.patch", base=base, ops=ops, requestKey="scene")["revision"]
+
+
+def grown(project, name, revision):
+    """A still shows what has become of it until its tick, in the browser and natively."""
     seen = {}
     for backend in ("browser", "native"):
         shots = [project.call("render.capture", revision=revision, tick=tick, backend=backend, resolution=[640, 360],
                               requestKey=f"{backend}/{tick}")["image"]["id"] for tick in (3, 120)]
         seen[backend] = project.call("view.compare", left=shots[0], right=shots[1], threshold=6)["difference"]["fraction"]
-    assert min(seen.values()) >= FLAMES, seen
+    assert min(seen.values()) >= GROWN[name], (name, seen)
     return seen
 
 
@@ -138,10 +161,11 @@ if __name__ == "__main__":
             made, digest = play(project, examples()[name])
             drawn = f", {look(project, name, made):.1%} of the picture" if name in DRAWN and not options.no_pictures else ""
             print(f"{name}: tick {made['tick']}, {digest}{drawn}", flush=True)
-        if name == "fluids" and not options.no_pictures:
+        if name in GROWN and not options.no_pictures:
             with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="plugin-") as folder:
-                seen = burning(Project(args, Path(folder)))
-                print("fluids:", ", ".join(f"a fire covers {share:.1%} in a {backend} still" for backend, share in seen.items()), flush=True)
+                project = Project(args, Path(folder))
+                seen = grown(project, name, dict(fluids=burning, cloth=flying)[name](project))
+                print(f"{name}:", ", ".join(f"{share:.1%} of a {backend} still changes with its tick" for backend, share in seen.items()), flush=True)
         if name == "vfx" and not options.no_pictures:
             with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="plugin-") as folder:
                 seen = pictures(Project(args, Path(folder)))

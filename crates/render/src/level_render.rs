@@ -237,6 +237,9 @@ impl Renderer {
         self.native_plugins = level.native_plugins;
         self.program.sims = self.sim_programs();
         self.plugin_lead.leave();
+        if self.film.is_none() {
+            self.lead.leave();
+        }
         self.steady = level.steady;
         if self.program.rtt {
             // The program can have learned to read them since.

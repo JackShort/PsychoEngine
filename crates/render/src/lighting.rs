@@ -716,6 +716,15 @@ impl Transport{
     if !self.bright.is_empty(){q.write_buffer(&self.lights,0,bytemuck::cast_slice(&self.bright))}
     self.bright.truncate(lights.len());
  }
+ /// Take over where the boxes are now, for what particles hit between two pictures. The light
+ /// waits for the next one.
+ #[allow(clippy::too_many_arguments)]
+ pub fn follow_boxes(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],planes:&[(usize,BoxProxy)]){
+    f.settings[3]=2;
+    let (lights,traced,skipped)=(self.bright.clone(),self.traced.active,*self.skipped.get_mut());
+    self.update(q,f,focus,t,water_y,actors,extra,&lights,false,0,(0,planes),traced);
+    *self.skipped.get_mut()=skipped;
+ }
  #[allow(clippy::too_many_arguments)]
  pub fn update(&mut self,q:&w::Queue,f:&mut Frame,focus:Vec3,t:&world::Terrain,water_y:f32,actors:&[BoxProxy],extra:&[BoxProxy],lights:&[Radiance],invalidate:bool,high_rays:u32,(offset,planes):(usize,&[(usize,BoxProxy)]),traced:bool){
     let film=high_rays>0;
