@@ -17,6 +17,13 @@ struct Room {
     far_first: bool,
     /// The scene's `Visual` says so.
     shadowless: bool,
+    /// Pieces from this one on are a model of their own, which may cast no shadow.
+    panes: Option<(usize, bool)>,
+    /// A light at a place in the scene.
+    lamp: Option<Value>,
+    /// Metres that both models move in a tick.
+    speed: f32,
+    compact: bool,
 }
 impl Room {
     /// One piece of boxes, each given by its middle and its half size.
@@ -51,21 +58,16 @@ impl Room {
         piece.material = finish;
         self.pieces.push(piece);
     }
-    fn open(self) -> (Game, Renderer) {
+    fn open(mut self) -> (Game, Renderer) {
+        let panes = self.panes.map(|(first, casts)| (self.pieces.split_off(first), casts));
         let geometry = art::scene::Geometry { visuals: self.stream, ..Default::default() };
         let (page, base) = geometry.encode(0, "base.bin", 0);
         let mut manifest = art::scene::Manifest { version: 1, ..Default::default() };
         manifest.pages.push(page);
         let mut still = self.pieces;
         let flying = still.split_off(still.len() - self.flying);
-        for (source, pieces) in [("room", still), ("flying", flying)] {
-            if !pieces.is_empty() {
-                manifest.visuals.slots.push(manifest.visuals.models.len() as u32);
-                manifest.visuals.models.push(art::visual::Model { source: source.into(), pieces, ..Default::default() });
-            }
-        }
-        manifest.labels.insert(2000, "camera".into());
-        manifest.labels.insert(2001, "room".into());
+        manifest.visuals.models.push(art::visual::Model { source: "room".into(), pieces: still, ..Default::default() });
+        manifest.visuals.slots.push(0);
         let mut project = world::fixtures::example();
         project.game.requirements.clear();
         project.kits.clear();
@@ -73,28 +75,49 @@ impl Room {
         project.game.play = Some(world::Play::default());
         let asset = json!({"format":"model","digest":"abc","source":"room.glb","license":"fixture"});
         project.assets.insert("room".into(), serde_json::from_value(asset).unwrap());
-        project.scene = serde_json::from_value(json!({"schema":1,"scene":project.game.scene,"entities":[
+        let mut entities = json!([
             {"id":"camera","name":"Camera","components":{"Transform":{"translation":[0,2,5]},"Camera":{"target":[0,1,0],"fov":50}}},
             {"id":"room","name":"Room","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"room","castsShadow":!self.shadowless}}}
-        ]}))
-        .unwrap();
-        if self.flying > 0 {
-            project.game.play = Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0]}})).unwrap());
-            let asset = json!({"format":"model","digest":"abd","source":"flying.glb","license":"fixture"});
-            project.assets.insert("flying".into(), serde_json::from_value(asset).unwrap());
-            project.scene.entities.push(
-                serde_json::from_value(json!({"id":"flying","name":"Flying","components":{"Transform":{"translation":[0,0,0]},
-                    "Body":{"velocity":[1,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.05}},"Visual":{"kind":"model","asset":"flying"}}}))
-                .unwrap(),
-            );
-            manifest.labels.insert(2002, "flying".into());
+        ]);
+        let list = entities.as_array_mut().unwrap();
+        if let Some((pieces, casts)) = panes {
+            manifest.visuals.models.push(art::visual::Model { source: "panes".into(), pieces, ..Default::default() });
+            manifest.visuals.slots.push(1);
+            let asset = json!({"format":"model","digest":"abd","source":"panes.glb","license":"fixture"});
+            project.assets.insert("panes".into(), serde_json::from_value(asset).unwrap());
+            list.push(json!({"id":"panes","name":"Panes","components":{"Transform":{"translation":[0,0,0]},"Visual":{"kind":"model","asset":"panes","castsShadow":casts}}}));
         }
-        let rules = "return {step(f){return {state:{t:f.tick}}}}";
-        project.scripts.insert(project.game.rules.clone(), rules.into());
-        let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(rules).unwrap()).unwrap();
+        if self.speed != 0. {
+            for entity in &mut list[1..] {
+                entity["components"]["Driver"] = json!({});
+            }
+        }
+        if let Some(lamp) = self.lamp {
+            list.push(json!({"id":"lamp","name":"Lamp","components":lamp}));
+        }
+        if !flying.is_empty() {
+            manifest.visuals.slots.push(manifest.visuals.models.len() as u32);
+            manifest.visuals.models.push(art::visual::Model { source: "flying".into(), pieces: flying, ..Default::default() });
+            project.game.play = Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0]}})).unwrap());
+            let asset = json!({"format":"model","digest":"abe","source":"flying.glb","license":"fixture"});
+            project.assets.insert("flying".into(), serde_json::from_value(asset).unwrap());
+            list.push(json!({"id":"flying","name":"Flying","components":{"Transform":{"translation":[0,0,0]},
+                "Body":{"velocity":[1,0,0],"linearDamping":0,"shape":{"type":"sphere","radius":0.05}},"Visual":{"kind":"model","asset":"flying"}}}));
+        }
+        for (tag, entity) in (2000..).zip(&*list) {
+            manifest.labels.insert(tag, entity["id"].as_str().unwrap().into());
+        }
+        project.scene = serde_json::from_value(json!({"schema":1,"scene":project.game.scene,"entities":entities})).unwrap();
+        let rules = if self.speed == 0. {
+            "return {step(f){return {state:{t:f.tick}}}}".into()
+        } else {
+            format!("return {{step(f){{const at={{translation:[(f.tick-60)*{},0,0]}};return {{state:{{t:f.tick}},actors:{{room:at,panes:at}}}}}}}}", self.speed)
+        };
+        project.scripts.insert(project.game.rules.clone(), rules.clone());
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &world::cook_rules(&rules).unwrap()).unwrap();
         let level = Level { base, coarse: None };
         let manifest = serde_json::to_string(&manifest).unwrap();
-        let r = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
+        let r = Renderer::open_headless(&game, &manifest, self.compact, SIZE[0], SIZE[1], 1., false, None, None, None, level).expect("open_headless");
         (game, r)
     }
 }
@@ -135,14 +158,24 @@ impl Shot {
     }
 }
 fn shoot(room: Room, eye: [f32; 3], target: [f32; 3], more: Value, name: &str) -> Shot {
-    let (game, mut r) = room.open();
+    let (moving, lit) = (room.speed != 0., room.lamp.is_some());
+    let (mut game, mut r) = room.open();
+    // The rules bring a moving room to its place in the 60th picture. Light that
+    // a lamp bounces off the walls takes a second to settle.
+    let frames = if moving { 59 } else if lit { 72 } else { 24 };
     let mut options = json!({"eye":eye,"target":target,"fov":40});
     options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     let options = options.to_string();
-    for _ in 0..24 {
+    for _ in 0..frames {
+        if moving {
+            game.advance(1).unwrap();
+        }
         assert!(r.draw(&game, &options).unwrap());
     }
     r.request_capture();
+    if moving {
+        game.advance(1).unwrap();
+    }
     assert!(r.draw(&game, &options).unwrap());
     let picture = r.take_capture().unwrap().unwrap();
     // Set this to a folder to look at what the tests see.
@@ -400,4 +433,58 @@ fn a_box_without_a_shadow_leaves_the_ground_lit() {
     let least = |v: &[f32]| v[..foot - 1].iter().copied().fold(f32::MAX, f32::min) / v[0];
     assert!(foot > 40 && least(&dark) < 0.4, "{foot} {dark:?}");
     assert!(least(&lit) > 0.93, "{lit:?}");
+}
+
+/// A closed car: a seat behind four panes, which may cast no shadow.
+fn car(glass: art::visual::Finish, casts: bool) -> Room {
+    let mut room = Room::default();
+    room.boxes(paint([0.4, 0.4, 0.4], [0.; 3]), &[(vec3(0., 0.95, 0.), vec3(12., 0.05, 12.))]);
+    let mut body = vec![(vec3(0., 1.2, 0.), vec3(0.9, 0.03, 1.5)), (vec3(0., 2.47, 0.), vec3(0.92, 0.03, 1.45))];
+    for k in [-1f32, 1.] {
+        body.extend([(vec3(k * 0.9, 1.5, 0.), vec3(0.04, 0.35, 1.5)), (vec3(0., 1.5, k * 1.5), vec3(0.9, 0.35, 0.04))]);
+        body.extend([-1f32, 1.].map(|z| (vec3(k * 0.88, 2.15, z * 1.4), vec3(0.04, 0.3, 0.04))));
+    }
+    room.boxes(paint([0.1, 0.12, 0.2], [0.; 3]), &body);
+    room.boxes(paint([0.5, 0.45, 0.4], [0.; 3]), &[(vec3(0., 1.6, -0.3), vec3(0.7, 0.08, 0.5)), (vec3(0., 1.95, -0.8), vec3(0.7, 0.35, 0.08))]);
+    room.panes = Some((room.pieces.len(), casts));
+    for k in [-1f32, 1.] {
+        room.boxes(glass.clone(), &[(vec3(k * 0.88, 2.15, 0.), vec3(0.003, 0.3, 1.36))]);
+        room.boxes(glass.clone(), &[(vec3(0., 2.15, k * 1.4), vec3(0.84, 0.3, 0.003))]);
+    }
+    room
+}
+/// What the shadow of the panes leaves of the light on the seat, and how uneven
+/// it makes the view through them, against panes that cast none.
+fn through(finish: art::visual::Finish, night: bool, speed: f32, compact: bool, name: &str) -> (f32, f32) {
+    let lamp = json!({"Transform":{"translation":[2.2,3.4,3.4]},"Light":{"color":"#ffffff","lumens":4000,"radius":14,"shadow":"map"}});
+    let more = json!({"fov":24,"sun":[0.45,0.3,0.84],"strength":if night { 0. } else { 1. }});
+    let [with, without] = [true, false].map(|casts| {
+        let room = Room { lamp: night.then(|| lamp.clone()), speed, compact, ..car(finish.clone(), casts) };
+        shoot(room, [2.6, 3., 5.2], [0., 2., 0.], more.clone(), &format!("{name}-{casts}"))
+    });
+    let light = |s: &Shot, x: u32, y: u32| s.at(x, y).iter().sum::<f32>();
+    let seat = |s: &Shot| (165..195).flat_map(|y| (292..350).map(move |x| (x, y))).map(|(x, y)| light(s, x, y)).sum::<f32>();
+    let kept = |x: u32, y: u32| light(&with, x, y) / light(&without, x, y).max(1e-5);
+    let panes: Vec<_> = (150..200).flat_map(|y| (100..255).chain(292..350).map(move |x| (x, y))).collect();
+    let uneven = panes.iter().map(|&(x, y)| (kept(x, y) - (kept(x - 1, y) + kept(x + 1, y) + kept(x, y - 1) + kept(x, y + 1)) / 4.).powi(2));
+    let result = (seat(&with) / seat(&without), (uneven.sum::<f32>() / panes.len() as f32).sqrt());
+    println!("{name}: light {}, unevenness {}", result.0, result.1);
+    result
+}
+/// Clear panes used to shade the seat like a painted sheet, at night the most,
+/// and the dots of their shadow stayed as speckles on the glass.
+#[test]
+fn the_sun_and_a_lamp_reach_the_seat_of_a_closed_car() {
+    let tinted = || glass([0.25, 0.3, 0.3], 0.1);
+    // The compact profile rounds the shadow of this tint down to none.
+    for (finish, night, compact, name) in [(glass([1.; 3], 0.05), false, false, "car-day"), (glass([1.; 3], 0.05), true, false, "car-night"), (tinted(), true, true, "car-compact")] {
+        let (light, uneven) = through(finish, night, 0., compact, name);
+        assert!((light - 1.).abs() < 0.005 && uneven < 0.0005, "{name}: {light} of the light, unevenness {uneven}");
+    }
+    let (light, uneven) = through(tinted(), true, 0., false, "car-tinted");
+    assert!(light > 0.55 && light < 0.85 && uneven < 0.007, "tinted: {light} of the light, unevenness {uneven}");
+    let mut half = glass([1.; 3], 0.05);
+    half.shading.as_mut().unwrap().weight = 0.65;
+    let (light, uneven) = through(half, false, 0.1, false, "car-driving");
+    assert!(light > 0.8 && light < 0.97 && uneven < 0.009, "half glass: {light} of the light, unevenness {uneven}");
 }

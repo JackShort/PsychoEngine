@@ -157,6 +157,23 @@ Soft filtering has no pass of its own. It runs inside the forward pass for every
 
 The penumbra follows the mean blocker distance, so where a near and a distant caster overlap the edge takes a width between the two. The fin in the test fixture measured 7.5 cm at its base and 27 cm at 4.6 m. [Render plugins](../PLUGINS.md) read the near and far shadow pair via the core `@group(0)` bindings. Rigged actors of the earlier cast system keep their own caster range around the eye. Local lights have a [soft filter](local-shadows.md#soft-local-shadows) of their own.
 
+## Shadows of glass
+
+A pane of the `glass` [family](materials.md#setting-a-layer) shades what is behind it by the light that it keeps, for the sun and for lamps with a shadow map. Clear glass, smooth or frosted, casts no shadow and is left out of the shadow maps. So is any glass that lets at least four fifths of the light through, which includes a faint tint. A deeper tint, or a lower layer `weight`, casts a deeper shadow. The shadow is grey, also behind coloured glass, and has the same depth from every direction.
+
+A shadow map holds one depth per texel, so tinted glass is drawn into a share of the texels. They are spread evenly over each block of 4 × 4, and the soft filter turns them into an even shade. The single comparison of the compact profile would show them as a grid. There, glass that casts less than half a shadow casts none, and any other casts a full one.
+
+Shadows used to follow the angle between a pane and the sun, for lamps too, and random texels made them. A closed car with a seat behind clear panes showed the difference. The first two rows give the light on the seat, compared with panes that cast no shadow. The last two give how far a pixel of the panes stands out from its neighbours on average, for panes with a layer weight of 0.65:
+
+| | Before | Now |
+| --- | ---: | ---: |
+| Clear panes, low sun | 92% | 100% |
+| Clear panes, mapped lamp at night | 38% | 100% |
+| Panes of weight 0.65, low sun, car at rest | 0.9% | 0.4% |
+| Panes of weight 0.65, low sun, car driving | 1.2% | 0.7% |
+
+Lamps without a shadow map see glass as a box that takes away the light the glass keeps, 13% for clear glass and more for a tint. So does bounce light. `castsShadow: false` still takes any pane out of the shadow maps. Behind deeply tinted glass a [faint grain](gaps.md#smaller-rendering-items) can remain.
+
 ## Refraction
 
 Glass showed the scene straight behind it, whatever its shape or index of refraction. A surface of the `glass` [family](materials.md#setting-a-layer) now bends the view by its `ior`, blurs it by its layer roughness, tints it by its colour and reflects the opaque scene around it.

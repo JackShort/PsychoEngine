@@ -570,6 +570,24 @@ impl Shading {
             0.
         }
     }
+    /// Share of the light from a sun or lamp that stops at a piece of this
+    /// colour. Coloured glass takes what the view through it loses head on,
+    /// see `refraction` in main.wgsl.
+    pub fn blocked(self, color: [f32; 3]) -> f32 {
+        let clear = self.transmission();
+        if clear <= 0. {
+            return 1.;
+        }
+        let depth = 0.18 + (0.43 - 0.18) * self.weight;
+        let [r, g, b] = color.map(|c| c.clamp(0.05, 0.995).powf(depth));
+        1. - clear * (0.2126 * r + 0.7152 * g + 0.0722 * b)
+    }
+    /// How much of a shadow a piece casts. Glass that lets four fifths of the
+    /// light through casts none: that is what clear glass loses at its faces,
+    /// and a faint tint. From there the shadow deepens evenly.
+    pub fn shade(self, color: [f32; 3]) -> f32 {
+        (1. - (1. - self.blocked(color)) / 0.8).max(0.)
+    }
 }
 
 #[cfg(test)]
@@ -617,6 +635,7 @@ mod tests {
                 );
             }
             assert_eq!(v.transmission() > 0., k == "glass");
+            assert_eq!(v.shade([0.5; 3]) < 1., k == "glass");
         }
         assert!(
             !Shading {

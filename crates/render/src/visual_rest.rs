@@ -87,6 +87,8 @@ pub(super) struct Made {
     pub family: usize,
     pub weight: f32,
     pub roughness: f32,
+    /// How much of a shadow it casts. Clear glass casts none.
+    pub shade: f32,
     pub glow_map: u32,
     pub texture: Option<u32>,
     pub emissive: Option<u32>,

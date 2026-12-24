@@ -749,7 +749,7 @@ const VERTEX_SHADOW_DISPATCH_WGSL: &str = r#"    if (instance.custom_mat.z & 16u
         let _oe_wpo_uv = v.uv * instance.response.z * instance.uv_xform.xy + instance.uv_xform.zw;
         let _oe_wpo_params = oe_unpack_params(instance.custom_mat.y);
         let _oe_wpo_max = bitcast<f32>(instance.custom_mat.w);
-        let _oe_wpo_in = VertexInput(opening_place(swayed), shape.point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
+        let _oe_wpo_in = VertexInput(opening_place(swayed), point, disp_n, _oe_wpo_uv, v.color, opening_place(m[3].xyz), f.eye.w, f.weather.x, index);
         var _oe_wpo_off = oe_custom_vertex(_oe_wpo_in, _oe_wpo_params).offset;
         if _oe_wpo_max > 0.0 {
             let _oe_wpo_len = length(_oe_wpo_off);

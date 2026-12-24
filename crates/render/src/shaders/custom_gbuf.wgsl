@@ -231,10 +231,6 @@ fn coating(bits:u32)->Coating{
     let ior=1.+1.5*f32(bits>>25u)/127.;
     return Coating((bits>>8u)&7u,f32((bits>>11u)&127u)/127.,f32((bits>>18u)&127u)/127.,sq((ior-1.)/(ior+1.)));
 }
-fn pane_alpha(layer:Coating,nov:f32)->f32{
-    let fresnel=layer.reflectance+(1.-layer.reflectance)*pow(1.-sat(nov),5.);
-    return 1.-layer.weight*(1.-fresnel)*(.945-.19*layer.rough);
-}
 fn fibre_flow(norm:vec4f)->vec3f{
     let step=round(norm.w*127.);
     if step==0.{return vec3f(0.);}
@@ -449,18 +445,13 @@ fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
     let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
-    let shape=morph_vertex(v,instance.refs.w,index);
-    let layer=coating(instance.refs.z);
-    var tint_alpha=instance.tint.a;
-    if layer.family==2u{
-        var normal=transform_normal(m,shape.normal);
-        /*OE_STREAM_NORMAL*/
-        let cosine=abs(dot(normal,f.sun.xyz));
-        tint_alpha*=pane_alpha(layer,cosine);
-    }
+    let point=morph_point(v,instance.refs.w,index);
+    // The planner has put the share of light that glass blocks into its
+    // opacity. The sign tells visual_cutout that it is glass.
+    let tint_alpha=instance.tint.a*select(1.,-1.,coating(instance.refs.z).family==2u);
     let slab=slab_for(instance.refs.w);
     let disp_n=transform_normal(m,v.norm.xyz);
-    let rest_p=(m*vec4f(shape.point,1.)).xyz+slab_displacement(shape.point,disp_n,slab);
+    let rest_p=(m*vec4f(point,1.)).xyz+slab_displacement(point,disp_n,slab);
     var swayed=model_foliage(rest_p,m[3].xyz,v.norm.w,instance.refs.z,false);
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
@@ -489,11 +480,20 @@ fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     }
     return sum/steps;
 }
+// The dots of tinted glass are spread evenly over each 4 by 4 texels, so that
+// the soft filter finds the same share of them everywhere. Random ones show as
+// speckles on glass, which the filter over time does not settle.
+fn even_dots(at:vec2f)->f32{
+    let p=vec2u(at);let q=p>>vec2u(1u);
+    let fine=(((p.x^p.y)&1u)<<1u)|(p.y&1u);
+    let wide=(((q.x^q.y)&1u)<<1u)|(q.y&1u);
+    return (f32(fine*4u+wide)+.5)/16.;
+}
 @fragment fn visual_cutout(v:ModelShadow){
     let coverage=model_alpha(v.kind,v.uv,dpdx(v.uv),dpdy(v.uv))*v.opacity.w;
     if coverage<v.opacity.y{discard;}
-    let opacity=v.opacity.x*select(1.,coverage,v.opacity.z>.5);
-    if opacity<1.&&opacity<hash2(floor(v.pos.xy)){discard;}
+    let opacity=abs(v.opacity.x)*select(1.,coverage,v.opacity.z>.5);
+    if opacity<1.&&opacity<select(hash2(floor(v.pos.xy)),even_dots(v.pos.xy),v.opacity.x<0.){discard;}
     /*OE_CUSTOM_SHADOW_MASK*/
 }
 

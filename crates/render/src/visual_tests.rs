@@ -872,6 +872,28 @@ fn coating_and_pane_keep_layer_references_and_gi_visibility() {
             .count(),
         1
     );
+    // Clear glass stays out of the shadow maps of the sun and of lamps. Tinted
+    // glass covers a share of their texels, and in the compact profile it casts
+    // a full shadow or none.
+    let wide = crate::cascades::Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.));
+    plan.sun_frustums = Some([wide; crate::cascades::CASCADES]);
+    plan.shadow_keys = Some(vec![]);
+    let mut cast = |color: f32, compact: bool| {
+        m.visuals.models[0].pieces[0].material.color = [color, color, color, 1.];
+        plan.forget();
+        let view = View { compact, ..camera() };
+        plan.extract(&m.visuals, &view, 0., true, false, 12, None, |_| None);
+        let sun = plan.sun_static[0].pending.iter().map(|p| plan.objects[p.object as usize].tint.w).fold(1f32, f32::min);
+        let lamps = plan.shadow.pending.iter().map(|p| plan.objects[p.object as usize].tint.w).fold(1f32, f32::min);
+        assert_eq!(sun, lamps);
+        (plan.sun_static_count[0], plan.shadow_keys.as_ref().unwrap().len(), sun)
+    };
+    assert_eq!(cast(1., false), (2, 2, 1.));
+    let (sun, lamps, share) = cast(0.05, false);
+    assert_eq!((sun, lamps), (3, 3));
+    assert!(share > 0.6 && share < 0.8, "{share}");
+    assert_eq!(cast(0.4, true), (2, 2, 1.));
+    assert_eq!(cast(0.05, true), (3, 3, 1.));
 }
 
 #[path="visual_clock_tests.rs"]

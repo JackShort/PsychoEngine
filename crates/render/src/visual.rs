@@ -2632,7 +2632,13 @@ impl Planner {
                     let coverage = if cutoff > 0. || response.blend {
                         response.texture.and_then(|i| self.coverage.get(i as usize)).copied().unwrap_or(1.)
                     } else { 1. };
-                    let coverage = coverage * (1. - transmission);
+                    let average = (color * gpu.volume[i].paint * Vec3::from_array(response.average)).to_array();
+                    let coverage = coverage * shading.blocked(average);
+                    // The one comparison of the compact profile would show the
+                    // dots of a part shadow, so glass casts a full one or none.
+                    let shade = shading.shade(average);
+                    let shade = if view.compact { shade.round() } else { shade };
+                    let casts = casts && shade > 0.;
                     let mut leaves = None;
                     if part.gi && !beyond && coverage > 0. && opacity > 0.45 && solid.radius() > 0.015 {
                         let emitted = if eff_rtt_slot.is_some() {
@@ -2978,7 +2984,7 @@ impl Planner {
                         if has_slab {
                             hash.write(bytemuck::cast_slice(&slab_words));
                         }
-                        for v in [opacity, cutoff, repeat, object.response.w] {
+                        for v in [opacity * shade, cutoff, repeat, object.response.w] {
                             hash.write_u32(v.to_bits());
                         }
                         if object.custom_mat[0] != 0 {
@@ -3020,6 +3026,7 @@ impl Planner {
                         family: shading.family as usize,
                         weight: shading.weight,
                         roughness: shading.roughness,
+                        shade,
                         glow_map,
                         texture: response.texture,
                         emissive: if eff_rtt_slot.is_some() {
@@ -3055,7 +3062,7 @@ impl Planner {
                     let sent = match (new, row) {
                         (Some(new), _) => new.made,
                         (None, Some(&rest::Row { made: Some(made), bounds, reach, .. })) => {
-                            let (near, cascades) = in_shadow(bounds, reach);
+                            let (near, cascades) = if made.shade > 0. { in_shadow(bounds, reach) } else { Default::default() };
                             let hits = rest::Hits { visible: in_view(reach), near, cascades };
                             if !hits.any() {
                                 self.stats.culled += 1;
@@ -3105,6 +3112,12 @@ impl Planner {
                     object.previous = rows(old);
                     let object_row = self.objects.len() as u32;
                     self.objects.push(object);
+                    // Tinted glass covers a share of the texels of a shadow map.
+                    let mut caster_row = object_row;
+                    if made.shade < 1. && (piece_shadow || piece_any_sun) {
+                        caster_row += 1;
+                        self.objects.push(Object { tint: object.tint.truncate().extend(object.tint.w * made.shade), ..object });
+                    }
                     if hits.visible {
                         let item = Pending {
                             start,
@@ -3247,7 +3260,7 @@ impl Planner {
                                 start,
                                 count,
                                 distance: bc.distance_squared(view.eye),
-                                object: object_row,
+                                object: caster_row,
                                 program: Program::Plain,
                                 masked: shadow_masked,
                                 deferred: false,
@@ -3359,7 +3372,7 @@ impl Planner {
                                 start,
                                 count,
                                 distance: piece_dist,
-                                object: object_row,
+                                object: caster_row,
                                 program: Program::Plain,
                                 masked: shadow_masked,
                                 deferred: false,
@@ -3433,7 +3446,7 @@ impl Planner {
                             master: shadow_master,
                             masked: shadow_masked,
                             job,
-                            object: object_row,
+                            object: caster_row,
                             matrix,
                             wind: made.wind,
                             least: count,

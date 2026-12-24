@@ -54,17 +54,10 @@ pub fn link(src: String) -> String {
             }"#,
     )
     .replace(
-        "/*OE_STREAM_NORMAL*/",
-        r#"
-            if (instance.refs.w&0x80000000u)!=0u {
-                normal=oe_stream_normal(oe_stream_head(instance.refs.w),index,normal);
-            }"#,
-    )
-    .replace(
         "/*OE_STREAM_CASTER*/",
         r#"
             if (instance.refs.w&0x80000000u)!=0u {
-                let p=oe_stream_pos(oe_stream_head(instance.refs.w),index,(m*vec4f(shape.point,1.)).xyz,false);
+                let p=oe_stream_pos(oe_stream_head(instance.refs.w),index,(m*vec4f(point,1.)).xyz,false);
                 projected=light*vec4f(p,1.);
             }"#,
     )
