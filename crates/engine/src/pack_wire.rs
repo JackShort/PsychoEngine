@@ -61,43 +61,87 @@ fn encode(source: &[u8], quality: i32, standalone: bool) -> Result<Vec<u8>> {
         use_dictionary: !standalone,
         ..Default::default()
     };
-    if source.len() >= 2 * PART && quality < 10 {
-        return encode_parts(source, &settings);
+    if source.len() > PART && quality < 10 {
+        return encode_parts(source, &settings, PART);
     }
+    compress(source, &settings)
+}
+
+fn compress(source: &[u8], settings: &brotli::enc::BrotliEncoderParams) -> Result<Vec<u8>> {
     let mut stream = Vec::new();
-    brotli::BrotliCompress(&mut &source[..], &mut stream, &settings)?;
+    brotli::BrotliCompress(&mut &source[..], &mut stream, settings)?;
     Ok(stream)
 }
 
 /// What one thread compresses of a large file. The foundation of a city has 250 MB.
-const PART: usize = 8 << 20;
+/// A part knows nothing of those before it, which costs a scene's text of 80 MB
+/// 0.7 %, and four times as much with parts of 8 MB.
+const PART: usize = 32 << 20;
 
-/// One ordinary stream, made in parts that all look back at what is before them.
-/// Their number comes from the size alone, so every computer makes the same file.
-fn encode_parts(source: &[u8], settings: &brotli::enc::BrotliEncoderParams) -> Result<Vec<u8>> {
-    use brotli::enc::{
-        BrotliEncoderMaxCompressedSizeMulti, SliceWrapper, StandardAlloc, UnionHasher,
-        compress_multi,
-        threading::{Owned, SendAlloc},
-    };
-    struct Source(Vec<u8>);
-    impl SliceWrapper<u8> for Source {
-        fn slice(&self) -> &[u8] {
-            &self.0
-        }
-    }
-    let parts = (source.len() / PART).min(16);
-    let mut stream = vec![0; BrotliEncoderMaxCompressedSizeMulti(source.len(), parts)];
-    let mut hands = (0..parts)
-        .map(|_| SendAlloc::new(StandardAlloc::default(), UnionHasher::Uninit))
+/// One ordinary stream of parts that were compressed on their own. Their number comes
+/// from the size alone, so every computer makes the same file. `compress_multi` lets a
+/// part look back, but cuts a match that reaches over the joint. If a single byte is
+/// left of it, no code exists for that length, and the thread panics.
+fn encode_parts(
+    source: &[u8],
+    settings: &brotli::enc::BrotliEncoderParams,
+    part: usize,
+) -> Result<Vec<u8>> {
+    use brotli::concat::{BroCatli, BroCatliResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pieces = source
+        .chunks(source.len().div_ceil(source.len().div_ceil(part)))
         .collect::<Vec<_>>();
-    let bytes = compress_multi(
-        settings,
-        &mut Owned::new(Source(source.to_vec())),
-        &mut stream,
-        &mut hands,
-    )
-    .map_err(|e| anyhow::anyhow!("could not compress {} MB: {e:?}", source.len() >> 20))?;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut made = Vec::new();
+        while let Some((i, piece)) = {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            pieces.get(i).map(|piece| (i, piece))
+        } {
+            let settings = brotli::enc::BrotliEncoderParams {
+                size_hint: piece.len(),
+                appendable: true,
+                catable: i > 0,
+                ..settings.clone()
+            };
+            made.push((i, compress(piece, &settings)));
+        }
+        made
+    };
+    let mut made = std::thread::scope(|scope| {
+        let hands = (0..threads.min(pieces.len()))
+            .map(|_| scope.spawn(work))
+            .collect::<Vec<_>>();
+        hands
+            .into_iter()
+            .flat_map(|hand| hand.join().expect("a thread that compresses"))
+            .collect::<Vec<_>>()
+    });
+    made.sort_by_key(|(i, _)| *i);
+    let made = made
+        .into_iter()
+        .map(|(_, stream)| stream)
+        .collect::<Result<Vec<_>>>()?;
+    // Joining only moves bits. A joint needs a few bytes at most.
+    let mut stream = vec![0; made.iter().map(|part| part.len() + 16).sum()];
+    let (mut joined, mut bytes) = (BroCatli::new(), 0);
+    for part in &made {
+        let mut read = 0;
+        joined.new_brotli_file();
+        let state = joined.stream(part, &mut read, &mut stream, &mut bytes);
+        anyhow::ensure!(
+            matches!(state, BroCatliResult::NeedsMoreInput) && read == part.len(),
+            "could not join the compressed parts of {} MB",
+            source.len() >> 20
+        );
+    }
+    anyhow::ensure!(
+        matches!(joined.finish(&mut stream, &mut bytes), BroCatliResult::Success),
+        "could not end the compressed parts of {} MB",
+        source.len() >> 20
+    );
     stream.truncate(bytes);
     Ok(stream)
 }
@@ -298,21 +342,49 @@ mod tests {
         }
     }
 
-    /// Records like those of a mesh, large enough for three parts.
+    /// Records like those of a mesh for the size, and bytes that repeat across a joint.
     #[test]
     fn a_large_file_is_one_stream_made_in_parts() -> Result<()> {
+        const PART: usize = 1 << 20;
+        let settings = brotli::enc::BrotliEncoderParams {
+            quality: 8,
+            lgwin: 22,
+            use_dictionary: false,
+            ..Default::default()
+        };
+        let check = |source: &[u8]| -> Result<usize> {
+            let stream = encode_parts(source, &settings, PART)?;
+            let mut back = Vec::new();
+            brotli::BrotliDecompress(&mut &stream[..], &mut back)?;
+            assert!(back == source);
+            assert_eq!(stream, encode_parts(source, &settings, PART)?, "every run makes the same");
+            Ok(stream.len())
+        };
         let source = (0..(3 * PART + 12_345) / 4)
             .flat_map(|i| ((i as f32 * 0.01).sin() * 100. + (i % 7) as f32).to_le_bytes())
             .collect::<Vec<_>>();
-        let stream = encode(&source, 5, true)?;
-        let mut back = Vec::new();
-        brotli::BrotliDecompress(&mut &stream[..], &mut back)?;
-        assert!(back == source);
-        assert_eq!(stream, encode(&source, 5, true)?, "every run makes the same");
-        let mut whole = Vec::new();
-        let settings = brotli::enc::BrotliEncoderParams { quality: 5, lgwin: 22, use_dictionary: false, ..Default::default() };
-        brotli::BrotliCompress(&mut &source[..], &mut whole, &settings)?;
-        assert!(stream.len() < whole.len() * 102 / 100, "{} {}", stream.len(), whole.len());
+        let (parts, whole) = (check(&source)?, compress(&source, &settings)?.len());
+        // Parts this small lose far more of what repeats than those of an export.
+        assert!(parts < whole * 5 / 4, "{parts} {whole}");
+        // Of three bytes that repeat, the first is the last of a part.
+        let mut state = 12_345u32;
+        let mut source = (0..4 * PART)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8 & 31
+            })
+            .collect::<Vec<_>>();
+        for joint in [PART, 2 * PART, 3 * PART] {
+            for back in (1..40).map(|i| i * 1000) {
+                source.copy_within(joint - 20..joint - 2, joint + back - 20);
+                source[joint + back - 2] = source[joint - 2] ^ 32;
+                source.copy_within(joint - 1..joint + 2, joint + back - 1);
+                source[joint + back + 2] = source[joint + 2] ^ 32;
+            }
+        }
+        check(&source)?;
         Ok(())
     }
 
