@@ -231,7 +231,7 @@ pub(super) fn collect(
     for name in c.scenes.keys().filter(|name| **name != c.initial) {
         let dir_name = prefix(c, name);
         let manifest = format!("{dir_name}scenery.json");
-        let index: art::scene::Manifest = project::json_file(project::local(dir, &manifest)?)?;
+        let index: art::scene::Manifest = project::cooked(dir, &manifest)?;
         add(manifest)?;
         for item in ["world.sky", "background.sky"] {
             if dir.join(&dir_name).join(item).is_file() {

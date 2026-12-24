@@ -5,7 +5,6 @@
 //! a cell trades its distant boxes. A lamp keeps its row of the light list for
 //! as long as it shines, which keeps its shadow maps.
 use super::*;
-use crate::lighting::clusters::MAX_LAMPS;
 use crate::visual::cells::{HANDOVER, handover, leaving};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -14,8 +13,6 @@ use world::levels::cells::Cell;
 use world::levels::stream::{Content, World, offset};
 use world::visual::placement;
 
-/// Rows left for the lamps that a film adds.
-const FILM: usize = 8;
 /// The part of its reach over which a full light list dims its last lamps, and
 /// over which lamps fade out where the known cells end.
 const EDGE: f32 = 0.15;
@@ -700,7 +697,7 @@ mod tests {
                 assert!(v.2 < full / 35. || id == "lantern", "tick {tick}: {id} vanishes at {}", v.2);
             }
             // Shadow maps are for lamps of live cells.
-            let maps = lamps.cell_shadows().filter(|v| v.1 == Shadow::Map).map(|v| v.0.to_owned()).collect::<std::collections::BTreeSet<_>>();
+            let maps = lamps.named().1.filter(|v| v.1 == Shadow::Map).map(|v| v.0.to_owned()).collect::<std::collections::BTreeSet<_>>();
             for cell in live.cells() {
                 assert!(w.content(cell).unwrap().entities.iter().all(|e| e.id == "lantern" || maps.contains(&e.id)));
             }
@@ -763,7 +760,7 @@ mod tests {
             }
             last = now;
         }
-        let shadows = lamps.cell_shadows().filter(|v| v.1 == Shadow::Map).count();
+        let shadows = lamps.named().1.filter(|v| v.1 == Shadow::Map).count();
         assert_eq!(shadows, last.len() - 1 - usize::from(last.contains_key("lantern")));
     }
 }

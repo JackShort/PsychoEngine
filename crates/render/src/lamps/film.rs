@@ -1,7 +1,6 @@
 //! Only the offline camera can supply these bounded, resolved operations.
 //! Keep scene lights and their atlas indices intact. Extra fixtures use
 //! the normal proxy visibility path after the last gameplay light.
-use crate::lighting::clusters::MAX_LAMPS;
 use super::*;
 
 #[derive(serde::Deserialize)]
@@ -41,7 +40,7 @@ impl Lamps {
         if operations.is_empty() {
             return Ok(&self.current);
         }
-        if operations.len() > 8 || self.overridden || self.sources.len() + self.cells.rows() != self.current.len() {
+        if operations.len() > 8 || self.overridden || self.rows.count(self.sources.len()) + self.cells.rows() != self.current.len() {
             return Err("invalid film light controls".into());
         }
         let mut edited = Vec::new();
@@ -53,8 +52,12 @@ impl Lamps {
             }
             match cue {
                 Cue::Dim { source, dimmer, .. } => {
-                    let index = self.sources.iter().position(|v| &v.id == source);
-                    let index = index.or_else(|| Some(self.sources.len() + self.cells.index(source)?));
+                    let index = match self.sources.iter().position(|v| &v.id == source) {
+                        // One that waits for a row has no light to dim.
+                        Some(i) if self.rows.of(i).is_none() => continue,
+                        Some(i) => self.rows.of(i),
+                        None => self.cells.index(source).map(|i| self.rows.count(self.sources.len()) + i),
+                    };
                     // A cell that is not live has no lamp to dim.
                     if index.is_none() && self.cells.known() {
                         continue;
@@ -124,6 +127,7 @@ mod tests {
     fn setup(count: usize) -> Lamps {
         let mut lamps = Lamps {
             sources: Vec::new(),
+            rows: Default::default(),
             cells: Default::default(),
             current: Vec::new(),
             film_names: Vec::new(),

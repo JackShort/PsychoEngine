@@ -2260,7 +2260,8 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let r=&mut self.steady;
       let instances=super::timestamp();
       r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
-      r.local.plan.follow(r.lamps.source_count(),r.lamps.cell_shadows());
+      let (own,others)=r.lamps.named();
+      r.local.plan.follow(own,others);
       let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.

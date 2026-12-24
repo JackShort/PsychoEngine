@@ -124,7 +124,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |
 | [terrain.md](terrain.md) | Partitioned 3D Mesh Terrain (`pe-terrain`): landforms, GPU hydraulic/thermal erosion, 3D SDF caves/arches/overhangs, self-solving pads/switchback roads/rivers/lakes, triplanar PBR, 3D PCG coupling, and topographic inspection. |
 | [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
-| [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, 256-light clusters, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
+| [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, light clusters for levels with any number of lights, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |
 | [particle-sheets.md](particle-sheets.md) | Particles that play a film from one surface (flipbook, SubUV), lit by the scene and drawn from back to front. |
 | [light-profiles.md](light-profiles.md) | Photometric IES (`.ies`) distributions and projected image gobos on spot lights. |
