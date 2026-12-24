@@ -3831,7 +3831,7 @@ fn gpu_local_decals_stay_on_fine_clustered_models() {
             let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
         }
         let report: Value = serde_json::from_str(&renderer.report()).unwrap();
-        let mut at = |x| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, 32, 1, 1)).unwrap();
+        let at = |x| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, 32, 1, 1)).unwrap();
         // The plates are 22 pixels wide, a metre to each side of the middle.
         (at(50), at(78), report["shading"]["visBuffer"].clone())
     };
