@@ -130,6 +130,10 @@ impl Stream {
     pub fn tracks(&self) -> Keys<'_> {
         Keys { exact: &self.keys, packed: &self.packed }
     }
+    /// Move all clip data out, for a reader that outlives the stream.
+    pub fn take_tracks(&mut self) -> Tracks {
+        Tracks { exact: std::mem::take(&mut self.keys), packed: std::mem::take(&mut self.packed) }
+    }
     pub fn byte_len(&self) -> usize {
         if self.vertices.is_empty() {
             return 0;

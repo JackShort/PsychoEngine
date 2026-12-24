@@ -1546,7 +1546,7 @@ impl Planner {
             origin: Vec3::ZERO,
             roots,
             models,
-            keys: Tracks { exact: std::mem::take(&mut stream.keys), packed: std::mem::take(&mut stream.packed) },
+            keys: stream.take_tracks(),
             opaque: Batch::default(),
             viewmodel_opaque: Batch::default(),
             viewmodel_transparent: Batch::default(),

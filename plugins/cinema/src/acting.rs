@@ -72,7 +72,7 @@ pub(super) struct Exposure {
 #[derive(Default)]
 pub(super) struct Catalog {
     parts: BTreeMap<Address, Part>,
-    keys: Vec<evaluator::Key>,
+    keys: evaluator::Tracks,
     models: Vec<art::visual::Model>,
     targets: BTreeMap<String, Target>,
     /// Entities with a bound rig, in the order of `expose`.
@@ -212,7 +212,7 @@ impl Catalog {
         }
         let source = source.context("bind rig controls to a sealed build using build")?;
         let scene: art::scene::Manifest = project::json_file(source.meta)?;
-        let keys = foundation(source.meta, &scene)?.visuals.keys;
+        let keys = foundation(source.meta, &scene)?.visuals.take_tracks();
         let mut want = BTreeSet::new();
         for b in seq.bindings.values() {
             if let Some(r) = &b.rig {
@@ -541,3 +541,5 @@ impl Catalog {
         Ok(Some(anchor))
     }
 }
+#[cfg(test)]
+mod tests;
