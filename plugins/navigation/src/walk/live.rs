@@ -31,25 +31,33 @@ pub(super) struct Shared<'a> {
     /// The same bodies with those of the bake, once something hangs low over
     /// a step and the character controller has to try it.
     whole: std::cell::OnceCell<QueryIndex<'a>>,
+    /// The ids of the live blockers, in order.
     pub moved: Vec<String>,
-    live: Vec<(&'a str, Point, [f32; 4])>,
-    stamp: String,
-    rests: Arc<BTreeMap<String, String>>,
+    marks: Vec<Mark>,
+    /// Of all of them together.
+    sum: Mark,
+    /// Of the mesh and the profile.
+    head: [u8; 32],
 }
-/// The revisions of the followers that are obstacles themselves, by profile. They are derived from
-/// the obstacles alone and kept while those stay the same, so they never take part in equality or
-/// in a snapshot.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Rests(BTreeMap<String, (Stamp, Arc<BTreeMap<String, String>>)>);
-/// Whether followers steer around each other, and the fingerprint of all obstacles.
-type Stamp = (bool, String);
-impl PartialEq for Rests {
-    fn eq(&self, _: &Self) -> bool {
-        true
+/// The hash of a blocker where it stands. The marks of a set of blockers are added up, so the mark
+/// of all but one takes one subtraction, and one that moves changes nothing but its own.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Mark([u64; 4]);
+impl Mark {
+    fn new(id: &str, at: Point, turn: [f32; 4]) -> Self {
+        let mut text = Vec::with_capacity(28 + id.len());
+        text.extend(at.iter().chain(&turn).flat_map(|v| v.to_bits().to_le_bytes()));
+        text.extend(id.as_bytes());
+        let hash = *blake3::hash(&text).as_bytes();
+        Self(std::array::from_fn(|k| u64::from_le_bytes(std::array::from_fn(|b| hash[k * 8 + b]))))
+    }
+    fn plus(self, o: Self) -> Self {
+        Self(std::array::from_fn(|k| self.0[k].wrapping_add(o.0[k])))
+    }
+    fn minus(self, o: Self) -> Self {
+        Self(std::array::from_fn(|k| self.0[k].wrapping_sub(o.0[k])))
     }
 }
-/// The fewest of them worth more than one thread.
-const MANY: usize = if cfg!(debug_assertions) { 4 } else { 32 };
 pub(super) struct View<'a> {
     pub mesh: &'a Mesh,
     pub terrain: &'a Terrain,
@@ -87,74 +95,32 @@ impl<'a> Shared<'a> {
                 && b.mask & profile.layer != 0
                 && b.layer & profile.mask != 0
         };
-        let mut live = vec![];
+        let (mut moved, mut marks) = (vec![], vec![]);
         for (id, body, p) in physics.bodies() {
             if include(id, body, p) && p.enabled {
-                live.push((id, p.translation, p.rotation))
+                moved.push(id.to_string());
+                marks.push(Mark::new(id, p.translation, p.rotation));
             }
         }
-        let stamp = world::fingerprint(&(&mesh.revision, name, actor, &live));
-        let moved = live.iter().map(|(id, _, _)| id.to_string()).collect();
         let index = physics.query_index_where(include);
         Ok(Self {
             index,
             whole: Default::default(),
             moved,
-            live,
-            stamp,
-            rests: Default::default(),
+            sum: marks.iter().copied().fold(Mark::default(), Mark::plus),
+            marks,
+            head: *blake3::hash(&serde_json::to_vec(&(&mesh.revision, name)).expect("serializable state")).as_bytes(),
         })
     }
-    fn holds(&self, id: &str) -> bool {
-        self.moved.binary_search_by(|v| v.as_str().cmp(id)).is_ok()
-    }
-    /// The revision of each follower in `ids`, which are in order. It is the fingerprint of all
-    /// obstacles but the follower itself. Their text is written once. When followers steer around
-    /// each other, what comes before one of them is also hashed only once for all after it.
-    fn rest(&self, mesh: &Mesh, name: &str, ids: &[&str], steering: bool) -> Vec<String> {
-        let head = |actor: Option<&str>| {
-            let mut text = serde_json::to_vec(&(&mesh.revision, name, actor)).expect("serializable state");
-            text.pop();
-            text.extend(b",[");
-            text
-        };
-        let mut text = vec![];
-        let mut starts = Vec::with_capacity(self.live.len() + 1);
-        for body in &self.live {
-            starts.push(text.len());
-            serde_json::to_writer(&mut text, body).expect("serializable state");
-            text.push(b',');
-        }
-        starts.push(text.len());
-        // No comma follows the last one.
-        let end = text.len().saturating_sub(1);
-        let live = &self.live;
-        let others = |id: &str| match live.binary_search_by(|b| b.0.cmp(id)) {
-            Ok(k) if k + 1 == live.len() => (&text[..starts[k].saturating_sub(1)], &text[..0]),
-            Ok(k) => (&text[..starts[k]], &text[starts[k + 1]..end]),
-            Err(_) => (&text[..end], &text[..0]),
-        };
-        world::parallel::par_map_chunks(ids, MANY, 1, |_, ids| {
-            let mut shared = blake3::Hasher::new();
-            shared.update(&head(None));
-            let mut done = 0;
-            ids.iter()
-                .map(|id| {
-                    let (before, after) = others(id);
-                    let mut all = if steering {
-                        shared.update(&before[done..]);
-                        done = before.len();
-                        shared.clone()
-                    } else {
-                        let mut own = blake3::Hasher::new();
-                        own.update(&head(Some(id))).update(before);
-                        own
-                    };
-                    let stamp = all.update(after).update(b"]]").finalize().to_hex();
-                    if steering { world::fingerprint(&(stamp.as_str(), id)) } else { stamp.to_string() }
-                })
-                .collect()
-        })
+    /// What the world is for an actor: the mesh, the profile and all live blockers but the actor
+    /// itself. So it is no change for a follower that it moves, or comes to rest.
+    fn revision(&self, actor: Option<&str>) -> String {
+        let own = actor.and_then(|id| self.moved.binary_search_by(|v| v.as_str().cmp(id)).ok());
+        let others = own.map_or(self.sum, |k| self.sum.minus(self.marks[k]));
+        let mut text = self.head.to_vec();
+        text.extend(others.0.iter().flat_map(|v| v.to_le_bytes()));
+        text.extend(actor.unwrap_or_default().as_bytes());
+        world::digest(&text)
     }
 }
 impl<'a> View<'a> {
@@ -175,45 +141,21 @@ impl<'a> View<'a> {
             layer,
             physics,
             terrain: t,
-            revision: shared.stamp.clone(),
+            revision: shared.revision(actor),
             actor: actor.map(str::to_string),
             shared: std::rc::Rc::new(shared),
             ignore: None,
         })
     }
-    /// One obstacle set for every follower of a profile. Followers that
-    /// steer around each other are left out and resolved by local avoidance.
-    /// Without `steering` each one sees all the others.
+    /// One obstacle set for every follower of a profile. Those in `skip`
+    /// steer around each other and are resolved by local avoidance.
     pub fn crowd(
         mesh: &'a Mesh,
         physics: &'a Physics,
         name: &str,
         skip: &BTreeSet<String>,
-        goals: &BTreeMap<String, Goal>,
-        kept: &mut Rests,
-        steering: bool,
     ) -> Result<std::rc::Rc<Shared<'a>>> {
-        let mut shared = Shared::collect(mesh, physics, name, None, skip)?;
-        let (stamp, rests) = kept.0.entry(name.into()).or_default();
-        if stamp.0 != steering || stamp.1 != shared.stamp {
-            *stamp = (steering, shared.stamp.clone());
-            *rests = Default::default();
-        }
-        // Of those that steer, only a follower at rest is part of its own obstacle set. Coming
-        // to rest is no change in the world for it, so it must not plan again.
-        let new = goals
-            .iter()
-            .filter(|(id, goal)| {
-                goal.profile == name && !rests.contains_key(*id) && (!steering || shared.holds(id))
-            })
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>();
-        if !new.is_empty() {
-            let revisions = shared.rest(mesh, name, &new, steering);
-            Arc::make_mut(rests).extend(new.into_iter().map(str::to_owned).zip(revisions));
-        }
-        shared.rests = rests.clone();
-        Ok(std::rc::Rc::new(shared))
+        Shared::collect(mesh, physics, name, None, skip).map(std::rc::Rc::new)
     }
     pub fn member(
         shared: &std::rc::Rc<Shared<'a>>,
@@ -225,18 +167,15 @@ impl<'a> View<'a> {
     ) -> Result<Self> {
         let layer = mesh.layer(name)?;
         layer.profile.check_actor(physics, actor)?;
-        let rest = shared.rests.get(actor);
         Ok(Self {
             mesh,
             layer,
             physics,
             terrain: t,
-            revision: rest
-                .cloned()
-                .unwrap_or_else(|| world::fingerprint(&(&shared.stamp, actor))),
+            revision: shared.revision(Some(actor)),
             actor: Some(actor.into()),
             shared: shared.clone(),
-            ignore: rest.map(|_| actor.into()),
+            ignore: Some(actor.into()),
         })
     }
     pub fn moved(&self) -> &[String] {
@@ -556,9 +495,8 @@ impl Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The revision is in the state and in saves, so its value must stay the one of the plain way.
     #[test]
-    fn a_follower_at_rest_has_the_fingerprint_of_all_other_obstacles() {
+    fn a_revision_changes_with_the_others_and_not_with_the_actor_itself() {
         let mesh = Mesh::bake(
             &serde_json::from_value(json!({"bounds":[-6,-4,6,4]})).unwrap(),
             &serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap(),
@@ -566,54 +504,46 @@ mod tests {
             &Physics::default(),
         )
         .unwrap();
-        for (count, steering) in [(1, true), (2, true), (9, true), (1, false), (2, false), (9, false)] {
-            let mut physics = Physics::default();
-            for i in 0..count {
-                let body = world::Body {
-                    kind: BodyKind::Kinematic,
-                    shape: Shape::Capsule { radius: 0.3, half_height: 0.6 },
-                    ..Default::default()
-                };
-                physics.insert(&format!("w{i}"), &body, [i as f32 - 4.1, 0.9, 0.3], UNIT).unwrap();
-            }
-            let goals: BTreeMap<String, Goal> = (0..count)
-                .filter(|i| i % 4 != 1)
-                .map(|i| (format!("w{i}"), serde_json::from_value(json!({"to":[0,0,0]})).unwrap()))
-                .collect();
-            let mut kept = Rests::default();
-            for threads in [1, 3, 16, 16] {
-                world::parallel::with_threads(threads, || {
-                    if threads < 16 {
-                        kept = Rests::default();
-                    }
-                    let shared =
-                        View::crowd(&mesh, &physics, "walk", &BTreeSet::new(), &goals, &mut kept, steering).unwrap();
-                    assert_eq!(shared.rests.len(), goals.len());
-                    for id in goals.keys() {
-                        let others = shared.live.iter().filter(|b| b.0 != id).collect::<Vec<_>>();
-                        let me = (!steering).then_some(id);
-                        let mut stamp = world::fingerprint(&(&mesh.revision, "walk", me, others));
-                        if steering {
-                            stamp = world::fingerprint(&(stamp, id));
-                        } else {
-                            let t = serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap();
-                            let alone = View::new(&mesh, &t, &physics, "walk", Some(id)).unwrap();
-                            assert_eq!(alone.revision, stamp);
-                        }
-                        assert_eq!(shared.rests[id], stamp, "{id} of {count}");
-                    }
-                });
-            }
-            // One that moves changes the revision of all others, and not its own.
-            let before = kept.0["walk"].1.clone();
-            physics
-                .apply("w0", world::BodyAction::Teleport { translation: [-5., 0.9, 0.3], rotation: UNIT })
-                .unwrap();
-            let shared =
-                View::crowd(&mesh, &physics, "walk", &BTreeSet::new(), &goals, &mut kept, steering).unwrap();
-            for id in goals.keys() {
-                assert_eq!(shared.rests[id] == before[id], id == "w0");
+        let t = serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap();
+        let mut physics = Physics::default();
+        for i in 0..9 {
+            let body = world::Body {
+                kind: BodyKind::Kinematic,
+                shape: Shape::Capsule { radius: 0.3, half_height: 0.6 },
+                ..Default::default()
+            };
+            physics.insert(&format!("w{i}"), &body, [i as f32 - 4.1, 0.9, 0.3], UNIT).unwrap();
+        }
+        let ids: Vec<_> = (0..9).map(|i| format!("w{i}")).collect();
+        let see = |physics: &Physics, skip: &[&str]| {
+            let skip = skip.iter().map(|v| v.to_string()).collect();
+            let shared = View::crowd(&mesh, physics, "walk", &skip).unwrap();
+            let member = |id: &String| View::member(&shared, &mesh, &t, physics, "walk", id).unwrap().revision;
+            ids.iter().map(member).collect::<Vec<_>>()
+        };
+        let put = |physics: &mut Physics, id: &str, translation, rotation| {
+            physics.apply(id, world::BodyAction::Teleport { translation, rotation }).unwrap()
+        };
+        let before = see(&physics, &[]);
+        assert_eq!(before.iter().collect::<BTreeSet<_>>().len(), 9);
+        for (id, rev) in ids.iter().zip(&before) {
+            assert_eq!(rev.len(), 64);
+            // The shared set and one of its own say the same, whether the actor is in the set or not.
+            assert_eq!(View::new(&mesh, &t, &physics, "walk", Some(id)).unwrap().revision, *rev);
+        }
+        assert_eq!(see(&physics, &["w4"])[4], before[4]);
+        assert_ne!(see(&physics, &["w4"])[3], before[3]);
+        for (at, turn) in [([-5., 0.9, 0.3], UNIT), ([-4.1, 0.9, 0.3], [0., 1., 0., 0.])] {
+            put(&mut physics, "w0", at, turn);
+            for (k, (now, then)) in see(&physics, &[]).iter().zip(&before).enumerate() {
+                assert_eq!(now == then, k == 0, "w{k}");
             }
         }
+        put(&mut physics, "w0", [-4.1, 0.9, 0.3], UNIT);
+        assert_eq!(see(&physics, &[]), before);
+        // Two that change places are not the same world.
+        put(&mut physics, "w0", [-3.1, 0.9, 0.3], UNIT);
+        put(&mut physics, "w1", [-4.1, 0.9, 0.3], UNIT);
+        assert_ne!(see(&physics, &[])[5], before[5]);
     }
 }

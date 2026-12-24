@@ -223,6 +223,39 @@ fn a_crowd_does_the_same_when_the_script_names_its_fields() {
     }
 }
 
+/// An engine that writes another `navigationRevision` for the same obstacles does the same in every
+/// other respect. Its kept states no longer fit, and its saves open by their replay.
+#[test]
+fn a_save_with_other_revisions_opens_by_its_replay() {
+    register();
+    let p = scene("square", 16);
+    let code = cooked(&p);
+    let mut run = Run::new(&p, &code, 345, 0).unwrap();
+    run.advance(40).unwrap();
+    let mut saved = String::from_utf8(run.saved().unwrap()).unwrap();
+    let field = "\"navigationRevision\":\"";
+    let revisions: Vec<_> = saved.match_indices(field).map(|(at, _)| at + field.len()).collect();
+    assert!(revisions.len() >= 16);
+    for at in revisions {
+        saved.replace_range(at..at + 8, "01234567");
+    }
+    let mut older = Run::new(&p, &code, 345, 0).unwrap();
+    older.resume(saved.as_bytes()).unwrap();
+    assert_ne!(older.state.digest(), run.state.digest());
+    assert_eq!(older.state.seen(), run.state.seen());
+
+    let mut save = run.recording();
+    save.digest = older.state.digest();
+    save.integrity.clear();
+    save.integrity = world::fingerprint(&save);
+    let mut now = Run::new(&p, &code, 345, 0).unwrap();
+    let stale = now.restore_from(&save, &run.saved().unwrap(), vec![], vec![]);
+    assert_eq!(stale, Err("recording_mismatch".into()));
+    assert_eq!(now.restore(&save), Err("recording_mismatch".into()));
+    now.restore_across(&save).unwrap();
+    assert_eq!(now.recording(), run.recording());
+}
+
 /// `N`, `SCENE`, `T` (threads) and `TICKS` choose the case. With `VIEW=named` the script gets only
 /// the field that it reads. Each stage has its median and 99 % in ms.
 #[test]

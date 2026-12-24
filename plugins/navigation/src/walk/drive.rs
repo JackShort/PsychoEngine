@@ -742,8 +742,6 @@ pub struct Agents {
     pub(super) patch: rebake::Patch,
     #[serde(skip)]
     pub(super) cache: rebake::Cache,
-    #[serde(skip)]
-    rests: live::Rests,
 }
 impl Agents {
     pub(super) fn begin(&mut self, tick: u32) {
@@ -1026,7 +1024,7 @@ impl Agents {
             goal.validate()?;
             if !crowds.contains_key(&goal.profile) {
                 let shared =
-                    View::crowd(mesh, physics, &goal.profile, &mobile, goals, &mut self.rests, steering)?;
+                    View::crowd(mesh, physics, &goal.profile, &mobile)?;
                 crowds.insert(goal.profile.clone(), shared);
             }
             let view = View::member(&crowds[&goal.profile], mesh, t, physics, &goal.profile, id)?;
