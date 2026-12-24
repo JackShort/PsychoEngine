@@ -454,7 +454,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 }
             }
             let report=json!({"tick":tick,"host":"scripted","soundCursors":game.sounds.snapshot(),"soundTimeline":game.sound_timeline.inspect(stage.sound_bank.as_ref().map_err(|e|anyhow::anyhow!("{e}"))?,tick),"weatherTransition":game.weather_blend,"air":{"volumes":stage.atmosphere.volumes,"affectsSight":stage.atmosphere.sight,
-                "lines":sight,"optics":optics,"source":"Height fog, eye-local field and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
+                "lines":sight,"optics":optics,"source":"Height fog and 12 samples per intersected volume. Geometry excluded."},"state":game.state,"level":run.level_view(),"ui":game.ui,"contacts":game.physics.events(),"camera":game.camera,
                 "cameraSource":"scripted",
                 "gravity":game.physics.config().gravity,"weather":game.weather(stage),"freeze":game.locks,
                 "controls":game.controls.iter().map(|(k,n)|(k,*n as f64/1000.)).collect::<std::collections::BTreeMap<_,_>>(),
