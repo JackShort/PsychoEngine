@@ -1438,6 +1438,68 @@ mod headless_tests {
         assert_eq!(renderer.steady.materials.shown()[0][0], 1024.);
     }
 
+    /// The colours of flat ground seen from 60 m above, without light. North is up.
+    fn ground_from_above(terrain: Value, textures: &[(u32, [u8; 3])]) -> (Vec<[f32; 3]>, crate::lighting::Frame) {
+        let (game, manifest, base) = test_scene();
+        let mut project = game.project.clone();
+        project.game.environment.vegetation = 0.0;
+        project.game.terrain = Some(serde_json::from_value(terrain).unwrap());
+        let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
+        let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let level = Level { base, coarse: None };
+        let mut renderer = Renderer::open_headless(&game, &manifest, false, 128, 128, 1.0, false, None, None, None, level).expect("open_headless");
+        if !textures.is_empty() {
+            let average = |c: [u8; 3]| Some(c.map(|v| (f32::from(v) / 255.).powi(2)));
+            let layers: Vec<_> = textures.iter().map(|&(slot, c)| art::material::Layer { slot, id: format!("t{slot}"), average: average(c), ..Default::default() }).collect();
+            let mut materials = crate::materials::Materials::new(&renderer.device, &layers, false, &renderer.render_budgets).unwrap();
+            textures.iter().for_each(|&(slot, c)| materials.paint(&renderer.queue, slot, c));
+            renderer.steady.materials = materials;
+            renderer.rebind_kinds();
+        }
+        for _ in 0..4 {
+            assert!(renderer.draw(&game, r#"{"eye":[20,60,0.1],"target":[20,0,0],"fov":50}"#).expect("draw"));
+        }
+        let shown = renderer.diagnostic_frame_now(&game, r#"{"passes":["albedo"]}"#).unwrap();
+        let half = |b: &[u8]| {
+            let h = u16::from_le_bytes([b[0], b[1]]);
+            let (e, m) = (i32::from(h >> 10 & 31), f32::from(h & 1023));
+            if e == 0 { m * 2f32.powi(-24) } else { (1. + m / 1024.) * 2f32.powi(e - 15) }
+        };
+        (shown.buffers["albedo"].chunks_exact(8).map(|p| [half(p), half(&p[2..]), half(&p[4..])]).collect(), *renderer.frame)
+    }
+    fn mean(colors: impl Iterator<Item = [f32; 3]>) -> Vec3 {
+        let (sum, n) = colors.fold((Vec3::ZERO, 0.), |(s, n), c| (s + Vec3::from_array(c), n + 1.));
+        sum / n
+    }
+
+    /// Without a path the whole ground had patches of dirt, as if a path were near everywhere.
+    #[test]
+    fn dirt_lies_along_the_paths_only() {
+        let ground = |paths: Value| ground_from_above(json!({"form": "flat", "turf": "#20a020", "trail": "#c02020", "paths": paths}), &[]).0;
+        let bare = mean(ground(json!([])).into_iter());
+        assert!(bare.x < 0.1 * bare.y, "dirt without a path: {bare}");
+        // From west to east through the middle of the picture, 6 m of its 56 m.
+        let crossed = ground(json!([{"points": [[-30, 0], [70, 0]], "width": 6}]));
+        let rows = |r: std::ops::Range<usize>| mean(r.flat_map(|y| (0..128).map(move |x| y * 128 + x)).map(|i| crossed[i]));
+        let (path, side) = (rows(62..66), rows(4..30));
+        assert!(path.x > 5. * path.y, "no dirt on the path: {path}");
+        assert!(side.x < 0.1 * side.y, "dirt far from the path: {side}");
+    }
+
+    #[test]
+    fn ground_sends_back_the_colour_it_is_drawn_in() {
+        let near = |textures: &[(u32, [u8; 3])]| {
+            let (colors, frame) = ground_from_above(json!({"form": "flat"}), textures);
+            let (drawn, sent) = (mean(colors.into_iter()), frame.land.truncate());
+            let off = (sent / drawn - 1.).abs();
+            assert!(off.max_element() < 0.08, "drawn {drawn}, sent back {sent}");
+            drawn
+        };
+        let plain = near(&[]);
+        let covered = near(&[(0, [110, 120, 60]), (1, [150, 110, 80]), (7, [170, 140, 90])]);
+        assert!(covered.y / covered.x < 0.8 * plain.y / plain.x, "the textures were not drawn: {plain} {covered}");
+    }
+
     #[test]
     fn a_replaced_scene_shows_its_own_terrain() {
         let (game, manifest, base) = test_scene();

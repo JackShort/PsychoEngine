@@ -25,7 +25,7 @@ pub(super) fn ground(
                     let (turf, beach, k) = patch.colors(x, z);
                     let sand = water.sand_fraction(px, pz, point.y, k);
                     let color = shade(tint(turf, beach, sand), 0.77 + 0.49 * k);
-                    let uv = vec2(t.road(px, pz).min(4.), sand);
+                    let uv = vec2(path_share(t, px, pz), sand);
                     let a = mesh.vert(point, t.normal(px, pz), mat(color, GROUND), uv);
                     if i > 0 && j > 0 {
                         mesh.face(a - edge - 2, a - 1, a, a - edge - 1);

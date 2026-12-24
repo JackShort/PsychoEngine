@@ -173,7 +173,7 @@ impl Materials{
     /// Terrain entries that name a `MaterialAsset` or `MaterialInstance`
     /// resolve their `base_surface` slot (or `0` when purely procedural).
     pub fn terrain(&self,frame:&mut crate::lighting::Frame,t:&world::Terrain,project:&world::Project)->Result<(),String>{
-        let Some(looks)=&t.surfaces else{return Ok(())};
+        let Some(looks)=&t.surfaces else{self.plain_ground(frame);return Ok(())};
         let resolve_surface=|id:&str|->Result<(u32,[f32;3]),String>{
             if let Some(&(s,avg))=self.names.get(id){
                 return Ok((s+1,avg));
@@ -205,6 +205,38 @@ impl Materials{
             frame.ground_layers[1][i+1]=layer;
         }
         Ok(())
+    }
+    /// The mean colour of ground without layers of its own, for the light it
+    /// sends back. `shade_surface` in main.wgsl draws it from the textures in
+    /// slots 0, 1 and 7 where a game has them, and from its colours otherwise.
+    /// This is that mix with every noise at its mean of one half.
+    fn plain_ground(&self,frame:&mut crate::lighting::Frame){
+        use art::{Vec3,vec3};
+        if frame.land.w>0.5{frame.land=vec3(0.279,0.375,0.071).extend(1.)}
+        let tile=|slot:u32|{
+            let p=self.parameters.get(slot as usize)?;
+            if p[0]<=0.||p[2]as u32&material::MODEL!=0{return None}
+            self.names.values().find(|v|v.0==slot).map(|v|Vec3::from_array(v.1))
+        };
+        let (Some(meadow),Some(trail))=(tile(0),tile(1))else{return};
+        let dry=tile(7).unwrap_or(meadow);
+        let covered=art::landscape::smooth(0.19,0.815,0.5+0.48*dry.x);
+        let tint=vec3(1.024,1.037,1.05).lerp(frame.land.truncate()*2.92,0.203);
+        let broad=vec3(1.04,0.96,0.78)*1.19;
+        frame.land=(meadow.lerp(dry,0.68*covered)*tint*broad).extend(frame.land.w);
+        frame.ground_albedo[0]=(trail*vec3(0.69,0.734,0.61)).extend(0.83);
+    }
+    /// Fill a slot with one colour.
+    #[cfg(test)]
+    pub(crate) fn paint(&mut self,q:&w::Queue,slot:u32,rgb:[u8;3]){
+        for level in 0..=self.dim.ilog2(){
+            let n=self.dim>>level;
+            for (map,texel) in [[rgb[0],rgb[1],rgb[2],255],[128,128,200,0]].into_iter().enumerate(){
+                write_mip(q,&self.textures[map],level,0,slot,n,n,&texel.repeat((n*n)as usize),self.format);
+            }
+        }
+        *self.base_state(slot)=[self.dim as f32,0.,0.,self.dim as f32];
+        self.publish(q);
     }
     pub fn install(&mut self,q:&w::Queue,stream:&[u8])->Result<(),String>{
         if material::is_prepared(stream){

@@ -463,7 +463,7 @@ fn drift(f:&Frame)->Vec<(f32,f32)>{
     out.extend(f.sun.truncate().to_array().map(|v|(v,0.002)));
     out.push((f.sun.w,0.01*f.sun.w.abs().max(0.02)));
     color(&mut out,f.direct,3);color(&mut out,f.zenith,3);color(&mut out,f.land,3);
-    out.extend([(f.weather.y,0.01),(f.weather.z,0.01),(f.sky.x,0.1),(f.sky.y,0.002),(f.sky.z,0.01*f.sky.z.abs().max(0.02)),(f.sky.w,0.1)]);
+    out.extend([(f.weather.y,0.01),(f.weather.z,0.01),(f.weather.w,0.05),(f.sky.x,0.1),(f.sky.y,0.002),(f.sky.z,0.01*f.sky.z.abs().max(0.02)),(f.sky.w,0.1)]);
     out.extend(f.storm.to_array().map(|v|(v,0.01)));
     for v in f.ground_albedo{color(&mut out,v,3)}
     let sky=0.01*f.sky_diffuse[0].truncate().abs().max_element().max(0.02);

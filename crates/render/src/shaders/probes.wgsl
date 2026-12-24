@@ -32,6 +32,12 @@ fn floor_open(p:vec2f)->bool{
     return floor_samples[u.x+u.y*129u+select(0u,FLOOR_CELLS,s.z>0.)]<-32768.;
 }
 fn floor_streamed()->bool{return f.terrain_wide.w>0.;}
+// Ground without layers of its own, with the colour it has by the water.
+fn plain_ground(y:f32)->vec3f{
+    let bank=f.ground_albedo[0];
+    let low=1.-smoothstep(f.weather.w+.12,f.weather.w+.66,y);
+    return mix(f.land.rgb,bank.rgb,bank.a*low)*(1.-.27*f.weather.z);
+}
 fn ground_reflectance(xz:vec2f)->vec3f{
     let s=floor_square(xz);
     let u=vec2u(round(s.xy));
@@ -68,7 +74,7 @@ fn cast_ray(o:vec3f,d:vec3f,range:f32,ground:f32,model:f32)->Hit{
         let t=(floor_at(o.xz)-o.y)/d.y;
         let t2=(floor_at(o.xz+d.xz*min(ground,t))-o.y)/d.y;
         if t2>.012&&t2<ground&&!floor_open(o.xz+d.xz*t2){
-           far=t2;h.d=min(range,t2);h.albedo=select(f.land.rgb,vec3f(.279,.375,.071),f.land.w>.5)*(1.-.27*f.weather.z);
+           far=t2;h.d=min(range,t2);h.albedo=plain_ground(o.y+d.y*t2);
            if f.ground_layers[0].x!=0u||floor_streamed(){
                let pos=o.xz+d.xz*t2;
                h.albedo=ground_reflectance(pos);

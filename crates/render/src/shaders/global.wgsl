@@ -49,7 +49,7 @@ struct Frame {
     trace: vec4u,     // probes to update, rays, all probes, invalidate
     aux: vec4f,       // focus, camera flag, previous jitter
     mask: vec4u,      // optional isolated tag range and material class
-    land: vec4f,      // diffuse terrain tint, legacy valley
+    land: vec4f,      // mean colour of ground without layers, legacy valley
     trail: vec4f,     // path tint, no terrain in space
     lake: vec4f,      // water tint, 0 dry / 1 river / 2 sea
     sky: vec4f,       // sky mode, yaw in turns, indirect gain

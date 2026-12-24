@@ -9,6 +9,11 @@ fn tint(a:u32,b:u32,t:f32)->u32{
     let channel=|k:u32|((((a>>k)&255)as f32*(1.-t)+((b>>k)&255)as f32*t).round()as u32)<<k;
     channel(16)|channel(8)|channel(0)
 }
+/// The ground's first texture coordinate is the way to the nearest path, in
+/// half widths of the path. A vertex stores 0 to 1, so it holds the way as a
+/// share of this many. `vs_main` in main.wgsl multiplies by the same number.
+const PATH_REACH:f32=4.;
+fn path_share(t:&world::Terrain,x:f32,z:f32)->f32{(t.road(x,z)/PATH_REACH).min(1.)}
 fn tile(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut Geometry,x:f32,z:f32,w:f32,n:u32,kind:u32,dice:&mut Dice,id:u32){
     let mut m=Mesh::default();m.tag=id;
     let spacing=w/n as f32;
@@ -30,7 +35,7 @@ fn tile(t:&world::Terrain,water:&dyn world::plugin::services::WaterField,g:&mut 
                 (rgb,if far && px.hypot(pz)>90.{CLIFF}else{GROUND},Vec2::ZERO)
             }else{
                 let color=tint(grass_color,sand_color,sand);
-                (shade(color,0.77+0.49*k),GROUND,vec2(t.road(px,pz).min(4.),sand))
+                (shade(color,0.77+0.49*k),GROUND,vec2(path_share(t,px,pz),sand))
             };
             let a=m.vert(pos,t.normal(px,pz),mat(rgb,kind),uv);
             if j>0&&i>0{

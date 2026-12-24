@@ -167,7 +167,10 @@ fn vs_main(v:Vertex,model:mat4x4f,old:mat4x4f,dye:vec4f,state:vec4f)->Varying{
        o.n=normalize(o.n-vec3f(cos(phase)*v.uv.x*.82,.12*sin(phase),0.)*f.weather.x);
     }
     o.albedo=vec4f(rgb(v.color.rgb),v.color.a);
-    o.uv=v.uv;o.props=vec4u(v.props.xyz,card_layer(v));o.dye=dye;o.data=state;
+    o.uv=v.uv;o.props=vec4u(v.props.xyz,card_layer(v));
+    // Ground: the way to the nearest path (PATH_REACH in landscape.rs).
+    if v.props.z==1u{o.uv.x*=4.;}
+    o.dye=dye;o.data=state;
     o.vertex_mask=v.norm.w;
     o.slab=vec4u(0u);
     o.blend_v=v.color.r;
