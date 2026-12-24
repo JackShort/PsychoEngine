@@ -1253,7 +1253,8 @@ impl Arcade{
         let mut actor=json!(pose);
         if let Some(r)=self.navigation.as_ref().and_then(|s|s.report(key)){actor["navigation"]=r;}
         if let Some(body)=self.physics.pose(key){
-            actor.as_object_mut()?.extend(serde_json::to_value(body).ok()?.as_object()?.clone());
+            let Value::Object(body)=serde_json::to_value(body).ok()? else{return None};
+            actor.as_object_mut()?.extend(body);
             let def=self.physics.body(key)?;
             actor["mass"]=json!(def.mass);
             actor["inertia"]=json!(self.physics.principal_inertia(key)?);
@@ -1271,7 +1272,7 @@ impl Arcade{
         self.frame_with_xr_counted(stage,tick,seed,previous,previous_xr).map(|(frame,_)|frame)
     }
     pub(crate) fn frame_with_xr_counted(&self,stage:&Stage,tick:u32,seed:u32,previous:&BTreeMap<String,i16>,previous_xr:Option<&xr::XrState>)->Result<(Value,usize)>{
-        let mut actors=serde_json::Map::new();
+        let mut shown=vec![];
         let sdk_managed=stage.plan.is_some();
         let projection=stage.plan.as_ref().and_then(crate::sdk::Plan::root_only_view);
         let view=projection.filter(|v|v.pose_only());
@@ -1289,17 +1290,20 @@ impl Arcade{
             receiving+=1;
             if sdk_managed{continue}
             if projection.is_some_and(|v|!v.includes(key)){continue}
+            shown.push((key,spec));
+        }
+        let values=crate::parallel::par_try_map_indexed(&shown,32,|_,&(key,spec)|{
             if let Some(view)=view{
                 let pose=self.poses.get(key).ok_or("missing scripted actor")?;
-                actors.insert(key.clone(),view.pose(pose,spec));
-                continue
+                return Ok(view.pose(pose,spec))
             }
             let mut actor=self.raw_actor(key).ok_or("missing scripted actor")?;
             stage.timelines.decorate(key,&mut actor,self.previous.get(key),&self.poses[key])?;
             actor["data"]=spec.data.clone();
             if let Some(handle)=self.level_handle(stage,key){actor["handle"]=json!(handle)}
-            actors.insert(key.clone(),actor);
-        }
+            Ok::<_,String>(actor)
+        })?;
+        let actors=shown.into_iter().map(|(key,_)|key.clone()).zip(values).collect::<serde_json::Map<_,_>>();
         let mut held=serde_json::Map::new();let mut pressed=serde_json::Map::new();let mut released=serde_json::Map::new();
         for (key,v) in &self.controls{
             held.insert(key.clone(),json!(*v as f64/1000.));
