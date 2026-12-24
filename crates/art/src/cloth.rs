@@ -244,41 +244,51 @@ fn color_batches<T: Copy>(
         return (items, Vec::new());
     }
     let mut color_groups: Vec<Vec<T>> = Vec::new();
-    let mut used_in_color: Vec<Vec<u32>> = Vec::new();
-    let mut stamp = 0u32;
+    // Bitmask of colors 0..64 used at each vertex (8 bytes/vertex regardless of color count).
+    let mut used_lo = vec![0u64; vertex_count];
+    // Sparse overflow storage for vertices with valence > 64.
+    let mut used_hi: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for item in items {
-        stamp = stamp.wrapping_add(1);
         let verts = vertices_of(&item);
-        let mut placed = false;
-        for (c_idx, used) in used_in_color.iter_mut().enumerate() {
-            let conflict = (0..arity).any(|k| {
-                let v = verts[k] as usize;
-                v < vertex_count && used[v] == 1
-            });
-            if !conflict {
-                for &v in verts.iter().take(arity) {
-                    if (v as usize) < vertex_count {
-                        used[v as usize] = 1;
-                    }
-                }
-                color_groups[c_idx].push(item);
-                placed = true;
-                break;
+        let mut combined = 0u64;
+        for &v in verts.iter().take(arity) {
+            if (v as usize) < vertex_count {
+                combined |= used_lo[v as usize];
             }
         }
-        if !placed {
-            let mut used = vec![0u32; vertex_count];
+        let c_idx = if combined != u64::MAX {
+            let c = combined.trailing_ones() as usize;
+            let bit = 1u64 << c;
             for &v in verts.iter().take(arity) {
                 if (v as usize) < vertex_count {
-                    used[v as usize] = 1;
+                    used_lo[v as usize] |= bit;
                 }
             }
-            used_in_color.push(used);
-            color_groups.push(vec![item]);
+            c
+        } else {
+            let mut c = 64usize;
+            while verts.iter().take(arity).any(|&v| {
+                (v as usize) < vertex_count
+                    && used_hi
+                        .get(&(v as usize))
+                        .is_some_and(|cols| cols.contains(&c))
+            }) {
+                c += 1;
+            }
+            for &v in verts.iter().take(arity) {
+                if (v as usize) < vertex_count {
+                    used_hi.entry(v as usize).or_default().push(c);
+                }
+            }
+            c
+        };
+        if c_idx == color_groups.len() {
+            color_groups.push(Vec::new());
         }
-        let _ = stamp;
+        color_groups[c_idx].push(item);
     }
-    let mut ordered = Vec::new();
+    let mut ordered = Vec::with_capacity(color_groups.iter().map(Vec::len).sum());
     let mut batches = Vec::with_capacity(color_groups.len());
     for group in color_groups {
         let start = ordered.len();
@@ -363,6 +373,16 @@ impl ClothTopology {
             })
             .collect();
 
+        let stretch_compliance = if params.stretch_compliance.is_finite() {
+            params.stretch_compliance.max(0.0)
+        } else {
+            0.0
+        };
+        let bend_compliance = if params.bend_compliance.is_finite() {
+            params.bend_compliance.max(0.0)
+        } else {
+            0.0
+        };
         let mut raw_dist = Vec::with_capacity(edge_wings.len());
         let mut raw_bend = Vec::new();
         for (&(a, b), wings) in &edge_wings {
@@ -370,12 +390,12 @@ impl ClothTopology {
                 continue;
             }
             let rest = positions[a as usize].distance(positions[b as usize]);
-            if rest > 1e-6 {
+            if rest.is_finite() && rest > 1e-6 {
                 raw_dist.push(DistanceConstraint {
                     a,
                     b,
                     rest_length: rest,
-                    compliance: params.stretch_compliance.max(0.0),
+                    compliance: stretch_compliance,
                     is_shear: false,
                     torn: false,
                 });
@@ -390,15 +410,17 @@ impl ClothTopology {
                         positions[p2 as usize],
                         positions[p3 as usize],
                     );
-                    raw_bend.push(DihedralBendConstraint {
-                        p0: a,
-                        p1: b,
-                        p2,
-                        p3,
-                        rest_angle,
-                        compliance: params.bend_compliance.max(0.0),
-                        active: true,
-                    });
+                    if rest_angle.is_finite() {
+                        raw_bend.push(DihedralBendConstraint {
+                            p0: a,
+                            p1: b,
+                            p2,
+                            p3,
+                            rest_angle,
+                            compliance: bend_compliance,
+                            active: true,
+                        });
+                    }
                 }
             }
         }
@@ -488,5 +510,51 @@ mod tests {
         assert!((cn - Vec3::X).length() < 1e-5);
         assert!((cd - 0.15).abs() < 1e-5);
         assert!((cp - vec3(0.2, 0.5, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn cloth_topology_high_valence_and_dense_mesh_coloring_is_disjoint() {
+        // Fan with a valence-80 hub exercises overflow colors beyond the 64-bit fast path.
+        let spokes = 80usize;
+        let mut positions = Vec::with_capacity(spokes + 1);
+        positions.push(Vec3::ZERO);
+        for i in 0..spokes {
+            let a = (i as f32 / spokes as f32) * std::f32::consts::TAU;
+            positions.push(vec3(a.cos(), a.sin(), 0.0));
+        }
+        let mut triangles = Vec::with_capacity(spokes);
+        for i in 0..spokes {
+            let next = (i + 1) % spokes;
+            triangles.push([0, (i + 1) as u32, (next + 1) as u32]);
+        }
+        let pinned = vec![false; positions.len()];
+        let topo = ClothTopology::from_mesh(positions, triangles, &pinned, &ClothParams::default());
+        assert_eq!(topo.distance_constraints.len(), spokes * 2);
+        assert_eq!(topo.bend_constraints.len(), spokes);
+        assert!(topo.distance_batches.len() >= spokes);
+        assert!(topo.bend_batches.len() >= spokes);
+
+        let mut total_dist = 0usize;
+        for batch in &topo.distance_batches {
+            total_dist += batch.count;
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &topo.distance_constraints[batch.start..batch.start + batch.count] {
+                assert!(seen.insert(c.a), "vertex {} collided in distance batch", c.a);
+                assert!(seen.insert(c.b), "vertex {} collided in distance batch", c.b);
+            }
+        }
+        assert_eq!(total_dist, topo.distance_constraints.len());
+
+        let mut total_bend = 0usize;
+        for batch in &topo.bend_batches {
+            total_bend += batch.count;
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &topo.bend_constraints[batch.start..batch.start + batch.count] {
+                for v in [c.p0, c.p1, c.p2, c.p3] {
+                    assert!(seen.insert(v), "vertex {v} collided in bend batch");
+                }
+            }
+        }
+        assert_eq!(total_bend, topo.bend_constraints.len());
     }
 }

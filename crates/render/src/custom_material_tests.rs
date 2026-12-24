@@ -327,7 +327,7 @@ impl CustomGpuHarness {
         let mat_rgb = mk_mat_arr(false);
         let mat_orm = mk_mat_arr(true);
 
-        let mut surfaces_data = [[0.0f32; 4]; art::material::MAX_LAYERS];
+        let mut surfaces_data = vec![[0.0f32; 4]; art::material::MAX_LAYERS];
         for slot in 0..layers.len() {
             surfaces_data[slot] = [edge as f32, 0.0, 0.0, edge as f32];
         }
@@ -360,8 +360,8 @@ impl CustomGpuHarness {
             &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }],
         );
         let deltas_buf = upload(&d, "cm deltas", B::STORAGE, &[0u32; 4]);
-        let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-        let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+        let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
         let frame_buf = empty(
             &d,
             "cm frame",
@@ -1001,7 +1001,7 @@ fn gpu_12_masters_and_24_instances_render_distinct_verified_colors_in_one_frame(
     assert_eq!(custom.master_ids.len(), 12);
 
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1177,7 +1177,7 @@ return o;"#
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1301,7 +1301,7 @@ fn gpu_custom_masked_cutout_discards_coverage_and_casts_patterned_shadow() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1454,7 +1454,7 @@ fn gpu_custom_translucent_material_blends_partial_alpha() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();
@@ -1625,7 +1625,7 @@ return o;"#
     custom.begin_frame_with(&project, &state, 1.0, |id| match id {
         "tex_red" => 0,
         "tex_green" => 1,
-        _ => 248,
+        _ => crate::materials::custom::UNBOUND_SURFACE_SLOT,
     });
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
@@ -1789,7 +1789,7 @@ fn gpu_60hz_named_param_update_changes_pixels_without_shader_recompilation() {
     );
 
     let mut render_at = |state: &world::State, alpha: f32, actor_b_override: Option<Presentation>| {
-        custom.begin_frame_with(&project, state, alpha, |_| 248);
+        custom.begin_frame_with(&project, state, alpha, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
         plan.extract_with_custom(
             &manifest.visuals,
             &cam,
@@ -1967,7 +1967,7 @@ fn terrain_custom_material_header_and_materials_terrain_resolve_cleanly() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
     let hdr = custom.data()[0];
     let terrain_master_id = hdr[0].to_bits();
     let terrain_param_base = hdr[1].to_bits();
@@ -2136,7 +2136,7 @@ fn gpu_wpo_vertex_displacement_renders_passes_equal_depth_shifts_shadow_and_anim
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     plan.shadow_keys = Some(Vec::new());
@@ -2553,7 +2553,7 @@ fn gpu_back_to_front_translucent_interleaving_across_custom_masters() {
 
     let mut custom = CustomMaterials::new(&d, &project);
     let state = init_state(&project);
-    custom.begin_frame_with(&project, &state, 1.0, |_| 248);
+    custom.begin_frame_with(&project, &state, 1.0, |_| crate::materials::custom::UNBOUND_SURFACE_SLOT);
 
     let mut plan = Planner::new(&project, &manifest, &mut stream).unwrap();
     let cam = ortho_camera();

@@ -67,7 +67,7 @@ impl CompiledMasterShader {
     }
 }
 
-const UNBOUND_SURFACE_SLOT: u32 = 248;
+const UNBOUND_SURFACE_SLOT: u32 = 2016;
 const MAX_REPEAT_NESTING: usize = 2;
 const MAX_EXPANDED_BYTES: usize = 256 * 1024;
 
@@ -2782,7 +2782,7 @@ mod tests {
             .collect();
         let packed = pack_instance_params(&layout, &values, |id| match id {
             "brick_tex" => 17,
-            _ => 248,
+            _ => 2016,
         });
         assert_eq!(packed.len(), 4);
         assert_eq!(packed[0], [1.5, 2.0, 3.0, 4.0]);
@@ -2793,11 +2793,11 @@ mod tests {
         assert_eq!(&packed[2][0..3], &expected_rgb);
         assert_eq!(packed[3], [7.0, 8.0, 9.0, 10.0]);
 
-        // Empty surface string packs sentinel 248u32.
+        // Empty surface string packs sentinel 2016u32.
         let mut empty_surf = values.clone();
         empty_surf.insert("d_surface".into(), ParamValue::Text(String::new()));
         let packed_empty = pack_instance_params(&layout, &empty_surf, |_| 5);
-        assert_eq!(packed_empty[1][2].to_bits(), 248u32);
+        assert_eq!(packed_empty[1][2].to_bits(), 2016u32);
     }
 
     #[test]

@@ -626,7 +626,7 @@ mod tests {
             json!({"fov": 4.0}),
             json!({"fov": 160.0}),
             json!({"size": [32, 512]}),
-            json!({"size": [512, 2048]}),
+            json!({"size": [512, 4096]}),
             json!({"size": [513, 512]}),
             json!({"exposure": 0.01}),
             json!({"exposure": 20.0}),
@@ -640,18 +640,29 @@ mod tests {
                 Some(serde_json::from_value(bad_rt.clone()).unwrap());
             assert!(!bad.issues().is_empty(), "expected issues for bad RenderTarget {bad_rt}");
         }
-        // Capacity > MAX_RENDER_TARGETS (4) fails issues().
-        let mut too_many = base.clone();
-        for i in 0..=crate::MAX_RENDER_TARGETS {
-            too_many.scene.entities.push(
+        // Up to MAX_RENDER_TARGETS (16) at up to 2048x2048 validate cleanly.
+        let mut at_limit = base.clone();
+        for i in 0..crate::MAX_RENDER_TARGETS {
+            at_limit.scene.entities.push(
                 serde_json::from_value(json!({
                     "id": format!("cam_{i}"),
                     "name": format!("Cam {i}"),
-                    "components": { "RenderTarget": {} }
+                    "components": { "RenderTarget": { "size": [2048, 2048] } }
                 }))
                 .unwrap(),
             );
         }
+        assert!(at_limit.issues().is_empty(), "expected {} 2048px render targets to validate: {:?}", crate::MAX_RENDER_TARGETS, at_limit.issues());
+        // Capacity > MAX_RENDER_TARGETS (16) fails issues().
+        let mut too_many = at_limit;
+        too_many.scene.entities.push(
+            serde_json::from_value(json!({
+                "id": format!("cam_{}", crate::MAX_RENDER_TARGETS),
+                "name": "Cam Extra",
+                "components": { "RenderTarget": {} }
+            }))
+            .unwrap(),
+        );
         assert!(too_many.issues().iter().any(|i| i.rule == "renderTarget.capacity"));
     }
 }

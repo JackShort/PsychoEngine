@@ -28,13 +28,14 @@ use wgpu::{self as w, Buffer, BufferUsages as Usage, CommandEncoder, Device, Que
 pub const XPBD_WGSL: &str = include_str!("../../shaders/sim_xpbd.wgsl");
 
 /// Maximum guide strands extracted automatically per hair-strand groom piece.
-const MAX_LIVE_GUIDES: usize = 64;
+const MAX_LIVE_GUIDES: usize = 4096;
 /// Maximum colliders bound per live cloth or groom instance.
-const MAX_LIVE_COLLIDERS: usize = 8;
+const MAX_LIVE_COLLIDERS: usize = 64;
 /// Maximum vertex span (relative to piece `base_vertex`) admitted into a live delta bank.
-const MAX_PIECE_VERTEX_SPAN: u32 = 65_536;
-/// Maximum total delta-bank bytes reserved for presentation simulation in `Visuals::deltas`.
-const MAX_SIM_DELTA_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PIECE_VERTEX_SPAN: u32 = 1_048_576;
+/// Maximum total delta-bank bytes reserved for presentation simulation in `Visuals::deltas`
+/// (clamped at runtime to `device.limits().max_storage_buffer_binding_size`).
+const MAX_SIM_DELTA_BYTES: usize = 256 * 1024 * 1024;
 /// Vertices of a fine cloth mesh to bind per frame, about 3 ms in a browser.
 const FITTED_PER_FRAME: usize = 1024;
 /// Bytes per vertex in `deformation.wgsl` `Sample::Frame` stream banks (`[pos: vec4f, norm: vec4f]`).
@@ -661,7 +662,7 @@ impl GuideStrandInput {
         segments: usize,
         stiffness: f32,
     ) -> Vec<Self> {
-        let segs = segments.clamp(2, 24);
+        let segs = segments.clamp(2, 256);
         meta.guide_roots
             .iter()
             .map(|root| {
@@ -1278,6 +1279,7 @@ struct Seat {
     crew: usize,
     slot: usize,
     table: u32,
+    collider_first: u32,
 }
 
 /// Fills up to the next offset at which a buffer may be bound. Returns the index there.
@@ -1706,7 +1708,7 @@ impl GpuXpbdRunner {
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
         let max_param_slots = Self::cloth_slots(sim, cloth_substeps(&sim.params, MAX_SIM_DT));
-        let bufs = self.upload_cloth_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
+        let bufs = self.upload_cloth_sized(d, sim, max_param_slots, 1);
         self.wire_cloth(d, sim, bufs, deltas)
     }
 
@@ -1721,6 +1723,7 @@ impl GpuXpbdRunner {
     ) -> (Crew, Vec<GpuLiveAttachment>) {
         let (mut nodes, mut dists, mut bends) = (vec![], vec![], vec![]);
         let (mut fans, mut seats) = (vec![], vec![]);
+        let mut collider_total = 0usize;
         for (slot, sim) in sims.iter().enumerate() {
             let first = align_bindable(&mut nodes) as u32;
             let (own_nodes, mut own_dists, mut own_bends) = Self::cloth_tables(sim);
@@ -1735,15 +1738,22 @@ impl GpuXpbdRunner {
             let own_fans = cloth_wrap::fans(sim.positions.len(), &sim.triangles);
             fans.extend(own_fans.iter().enumerate().map(|(i, v)| v + if i <= sim.positions.len() { fan } else { first }));
             let table = fans.len() as u32;
+            let collider_first = collider_total as u32;
+            let collider_cap = sim.colliders.len().max(1);
+            collider_total += collider_cap;
             fans.extend([sim.distance_batches.len() as u32, sim.bend_batches.len() as u32]);
-            fans.extend([first, fan, (slot * MAX_LIVE_COLLIDERS) as u32]);
+            fans.extend([first, fan, collider_first]);
             for (batches, before) in [(&sim.distance_batches, dists.len()), (&sim.bend_batches, bends.len())] {
                 fans.extend(batches.iter().flat_map(|b| [b.start, b.start + b.count]).map(|i| (before + i) as u32));
             }
             nodes.extend(own_nodes);
             dists.extend(own_dists);
             bends.extend(own_bends);
-            seats.push((Seat { crew, slot, table }, u64::from(first) * size_of::<SimNodeGpu>() as u64));
+            seats.push((
+                Seat { crew, slot, table, collider_first },
+                u64::from(first) * size_of::<SimNodeGpu>() as u64,
+                collider_cap as u32,
+            ));
         }
         let rw = Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC;
         let nodes = upload_or_zero(d, "small cloth nodes", rw, &nodes);
@@ -1752,8 +1762,7 @@ impl GpuXpbdRunner {
         let fans = gpu::upload(d, "small cloth fans", Usage::STORAGE, &fans);
         let empty = |label, bytes| gpu::empty(d, label, Usage::STORAGE | Usage::COPY_DST, bytes);
         let entries = empty("small cloth entries", sims.len() * size_of::<SmallClothGpu>());
-        let col_bytes = MAX_LIVE_COLLIDERS * size_of::<ColliderGpu>();
-        let colliders = empty("small cloth colliders", sims.len() * col_bytes);
+        let colliders = empty("small cloth colliders", collider_total.max(1) * size_of::<ColliderGpu>());
         // The passes of a single cloth do not read these.
         let params = gpu::empty(d, "small cloth params", Usage::UNIFORM, size_of::<XpbdParamsGpu>());
         let bind = |layout, first: &Buffer, nodes: w::BindingResource| {
@@ -1773,7 +1782,7 @@ impl GpuXpbdRunner {
         let bind_group = bind(&self.crew_layout, &entries, nodes.as_entire_binding());
         let bytes = [&nodes, &dists, &bends, &fans, &entries, &colliders, &params].map(|b| b.size() as usize);
         let share = bytes.iter().sum::<usize>() / sims.len();
-        let attached = sims.iter().zip(seats).map(|(sim, (seat, nodes_at))| {
+        let attached = sims.iter().zip(seats).map(|(sim, (seat, nodes_at, collider_capacity))| {
             let node_count = sim.positions.len() as u32;
             let mut bufs = GpuXpbdBuffers {
                 params: params.clone(),
@@ -1786,7 +1795,7 @@ impl GpuXpbdRunner {
                 bind_group: bind_group.clone(),
                 node_count,
                 collider_count: 0,
-                collider_capacity: MAX_LIVE_COLLIDERS as u32,
+                collider_capacity,
                 strand_count: 0,
                 dist_batches: vec![],
                 bend_batches: vec![],
@@ -1879,7 +1888,7 @@ impl GpuXpbdRunner {
         deltas: &Buffer,
     ) -> GpuLiveAttachment {
         let max_param_slots = hair_substeps(&sim.params, MAX_SIM_DT).0;
-        let bufs = self.upload_hair_sized(d, sim, max_param_slots, MAX_LIVE_COLLIDERS);
+        let bufs = self.upload_hair_sized(d, sim, max_param_slots, 1);
         let rest_vec: Vec<[f32; 4]> = sim
             .rest_local
             .iter()
@@ -1955,8 +1964,8 @@ impl GpuXpbdRunner {
             .map(|i| ColliderGpu::new(sim.colliders[i], sim.collider_before(i)))
             .collect();
         if !cols.is_empty() {
-            let slot = att.seat.map_or(0, |s| s.slot);
-            let at = slot * MAX_LIVE_COLLIDERS * size_of::<ColliderGpu>();
+            let collider_first = att.seat.map_or(0, |s| s.collider_first as usize);
+            let at = collider_first * size_of::<ColliderGpu>();
             q.write_buffer(&att.bufs.colliders, at as u64, bytemuck::cast_slice(&cols));
         }
         att.bufs.collider_count = cols.len() as u32;
@@ -1965,7 +1974,7 @@ impl GpuXpbdRunner {
         let Some(seat) = att.seat else {
             return self.prepare_cloth(q, &att.bufs, &sim.params, dt, sim.time);
         };
-        let substeps = if dt > 0. { cloth_substeps(&sim.params, dt) } else { 0 };
+        let substeps = if dt > 0. { cloth_substeps(&sim.params, dt).min(32) } else { 0 };
         let sub_dt = dt / substeps.max(1) as f32;
         let mut params = cloth_entry(&sim.params, sub_dt);
         params.counts = [att.bufs.node_count, seat.table, substeps, att.bufs.collider_count];
@@ -2114,15 +2123,16 @@ impl GpuXpbdRunner {
 
         let col_count = local_colliders.len().min(att.bufs.collider_capacity as usize);
         if col_count > 0 {
-            let mut cols = [ColliderGpu::zeroed(); MAX_LIVE_COLLIDERS];
-            for (dst, src) in cols.iter_mut().zip(local_colliders.iter().take(col_count)) {
-                let before = if reset { head_world } else { prev_head_world };
-                *dst = ColliderGpu::new(src.transform(head_world), src.transform(before));
-            }
+            let before = if reset { head_world } else { prev_head_world };
+            let cols: Vec<ColliderGpu> = local_colliders
+                .iter()
+                .take(col_count)
+                .map(|src| ColliderGpu::new(src.transform(head_world), src.transform(before)))
+                .collect();
             q.write_buffer(
                 &att.bufs.colliders,
                 0,
-                bytemuck::cast_slice(&cols[..col_count]),
+                bytemuck::cast_slice(&cols),
             );
         }
         att.bufs.collider_count = col_count as u32;
@@ -2435,7 +2445,10 @@ fn parse_colliders(v: &Value) -> Vec<ClothCollider> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in list.iter().take(MAX_LIVE_COLLIDERS) {
+    for item in list {
+        if out.len() >= MAX_LIVE_COLLIDERS {
+            break;
+        }
         let Some(r) = item
             .get("radius")
             .and_then(Value::as_f64)
@@ -2632,7 +2645,7 @@ fn build_cloth_from_piece(
     let unique: Vec<u32> = unique_set.into_iter().collect();
     let base_vertex = *unique.first()?;
     let max_vertex = *unique.last()?;
-    let vertex_span = max_vertex - base_vertex + 1;
+    let vertex_span = max_vertex.checked_sub(base_vertex)?.checked_add(1)?;
     if vertex_span > MAX_PIECE_VERTEX_SPAN {
         return None;
     }
@@ -2829,10 +2842,14 @@ fn extract_guides_from_strand_mesh(
         return GuideStrandInput::from_card_metadata(&meta, 5, 0.16);
     }
 
-    let mut guides = Vec::new();
-    let stride = (valid_comps.len() / max_guides.max(1)).max(1);
+    let max_guides = max_guides.max(1);
+    let total_comps = valid_comps.len();
+    let mut guides = Vec::with_capacity(total_comps.min(max_guides));
     for (ci, comp) in valid_comps.drain(..).enumerate() {
-        if ci % stride != 0 || guides.len() >= max_guides {
+        let picked = guides.len();
+        if picked >= max_guides
+            || (ci as u64) * (max_guides as u64) < (picked as u64) * (total_comps as u64)
+        {
             continue;
         }
         let (mut v_min, mut v_max) = (f32::MAX, f32::MIN);
@@ -2864,7 +2881,7 @@ fn extract_guides_from_strand_mesh(
                 s.0 = (s.0 - lo_k) / span;
             }
         }
-        let segs = (comp.len() / 2).clamp(2, 8);
+        let segs = (comp.len() / 2).clamp(2, 64);
         let mut sums = vec![Vec3::ZERO; segs + 1];
         let mut counts = vec![0u32; segs + 1];
         for &(t, p) in &samples {
@@ -2964,7 +2981,7 @@ fn build_groom_from_piece(
     let unique: Vec<u32> = unique_set.into_iter().collect();
     let base_vertex = *unique.first()?;
     let max_vertex = *unique.last()?;
-    let vertex_span = max_vertex - base_vertex + 1;
+    let vertex_span = max_vertex.checked_sub(base_vertex)?.checked_add(1)?;
     if vertex_span > MAX_PIECE_VERTEX_SPAN {
         return None;
     }
@@ -3099,6 +3116,8 @@ pub struct PresentationSim {
     epoch: u32,
     active_draws: usize,
     delta_bank_bytes: usize,
+    /// Runtime `device.limits().max_storage_buffer_binding_size` (clamps `MAX_SIM_DELTA_BYTES`).
+    device_storage_limit: Option<usize>,
     gpu_buffer_bytes: usize,
     gpu_dispatches: AtomicU64,
     cpu_scratch: Vec<[f32; 4]>,
@@ -3414,9 +3433,36 @@ impl PresentationSim {
         2 * (self.cloth.len() + self.grooms.len() + self.pending_detail_grooms.len())
     }
 
+    fn record_device_limits(&mut self, d: &Device) {
+        let limits = d.limits();
+        let hw = u64::from(limits.max_storage_buffer_binding_size)
+            .min(limits.max_buffer_size)
+            .min(usize::MAX as u64) as usize;
+        self.device_storage_limit = Some(hw);
+    }
+
     /// Reserve ping-pong delta banks inside `Visuals::deltas` after all descriptor rows
     /// and plugin deformation buffers. Allocates 0 bytes when no live sims exist.
     pub fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
+        self.reserve_banks_budget(rows_capacity, self.device_storage_limit)
+    }
+
+    /// Reserve ping-pong delta banks clamped to a runtime storage-buffer binding limit
+    /// (e.g., `device.limits().max_storage_buffer_binding_size`).
+    pub fn reserve_banks_with_limit(
+        &mut self,
+        rows_capacity: &mut usize,
+        max_storage_binding_bytes: usize,
+    ) -> Result<(), String> {
+        self.device_storage_limit = Some(max_storage_binding_bytes);
+        self.reserve_banks_budget(rows_capacity, Some(max_storage_binding_bytes))
+    }
+
+    fn reserve_banks_budget(
+        &mut self,
+        rows_capacity: &mut usize,
+        device_storage_limit: Option<usize>,
+    ) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
@@ -3426,6 +3472,10 @@ impl PresentationSim {
         let start_bytes = (*rows_capacity as u32)
             .checked_mul(16)
             .ok_or("presentation-sim descriptor offset overflow")?;
+        let budget = match device_storage_limit {
+            Some(hw) => MAX_SIM_DELTA_BYTES.min(hw.saturating_sub(start_bytes as usize)),
+            None => MAX_SIM_DELTA_BYTES,
+        };
         let mut at = start_bytes;
         let mut total_bank_bytes = 0usize;
         let mut alloc = |bank_bytes: u32| -> Result<u32, String> {
@@ -3435,8 +3485,12 @@ impl PresentationSim {
             let total = total_bank_bytes
                 .checked_add(pair as usize)
                 .ok_or("presentation-sim bank size overflow")?;
-            if total > MAX_SIM_DELTA_BYTES {
-                return Err("presentation-sim delta banks exceed 32 MiB budget".into());
+            if total > budget {
+                return Err(format!(
+                    "presentation-sim delta banks ({:.1} MiB) exceed {:.1} MiB budget",
+                    total as f64 / (1024.0 * 1024.0),
+                    budget as f64 / (1024.0 * 1024.0),
+                ));
             }
             let off = at;
             at = at.checked_add(pair).ok_or("presentation-sim offset overflow")?;
@@ -3499,6 +3553,7 @@ impl PresentationSim {
     /// Lazily compile `GpuXpbdRunner` and upload GPU buffers for all active entries.
     /// Does nothing (0 bytes, 0 pipelines) when no entries exist.
     pub fn attach_gpu(&mut self, d: &Device, deltas: &Buffer) {
+        self.record_device_limits(d);
         if self.cloth.is_empty() && self.grooms.is_empty() {
             return;
         }
@@ -3544,6 +3599,7 @@ impl PresentationSim {
 
     /// Rebind `@group(1)` `out_deltas` after a dynamic `Visuals::deltas` reallocation.
     pub fn rebind_deltas(&mut self, d: &Device, deltas: &Buffer) {
+        self.record_device_limits(d);
         let Some(runner) = &self.runner else {
             return;
         };
@@ -3586,6 +3642,7 @@ impl PresentationSim {
         device: &Device,
         deltas: &Buffer,
     ) -> usize {
+        self.record_device_limits(device);
         if self.pending_detail_grooms.is_empty() && self.reserved_fine.is_empty() {
             return 0;
         }
@@ -3688,6 +3745,7 @@ impl PresentationSim {
     /// Continue to bind fine meshes, a part per frame, or all of them for a
     /// film. Returns added GPU buffer bytes.
     pub fn fit_fine(&mut self, device: &Device, deltas: &Buffer, offline: bool) -> usize {
+        self.record_device_limits(device);
         let bytes_before = self.gpu_buffer_bytes;
         while let Some(f) = self.fitting.first_mut() {
             if !offline && !f.fitting.advance(FITTED_PER_FRAME) {
@@ -5066,7 +5124,7 @@ pub(crate) mod tests {
                         vec3(angle.cos(), 0.2, angle.sin()).normalize(),
                         vec2(sign * half_w, t),
                     );
-                    v.color[3] = (s as u8).saturating_add(1);
+                    v.color[3] = ((s % 255) + 1) as u8;
                     stream.vertices.push(v);
                 }
             }
@@ -5913,5 +5971,265 @@ pub(crate) mod tests {
             rep["tears"].as_u64().unwrap() > 0,
             "expected tearing cloth to record tear count in telemetry: {rep}"
         );
+    }
+
+    #[test]
+    fn hair_groom_lifted_guides_colliders_and_vertex_span_step_without_truncation() {
+        // 1. JSON collider parser admits up to 64 colliders without truncating at legacy 8.
+        let collider_json: Vec<Value> = (0..70)
+            .map(|i| {
+                let a = (i as f32 / 70.0) * TAU;
+                json!({
+                    "a": [a.cos() * 0.08, -0.05, a.sin() * 0.08],
+                    "b": [a.cos() * 0.08, -0.18, a.sin() * 0.08],
+                    "radius": 0.03
+                })
+            })
+            .collect();
+        let (_, parsed_64) = parse_groom_config(&json!({"colliders": &collider_json[..64]}));
+        assert_eq!(parsed_64.len(), 64, "all 64 colliders must parse cleanly");
+        let (_, parsed_70) = parse_cloth_config(&json!({"colliders": collider_json}));
+        assert_eq!(parsed_70.len(), MAX_LIVE_COLLIDERS);
+
+        // 2. Hair groom with 128 guide strands (> 64) and 16 disjoint colliders (> 8)
+        //    initializes and steps cleanly without truncation.
+        let mut stream = art::visual::Stream::default();
+        let (first, count) = build_strand_ribbon_mesh(&mut stream, 128, 5);
+        let piece_indices = &stream.indices[first as usize..(first + count) as usize];
+        let colliders: Vec<ClothCollider> = (0..16)
+            .map(|i| {
+                let ring = i / 8;
+                let idx = i % 8;
+                let a = ((idx as f32 + if ring == 1 { 0.5 } else { 0.0 }) / 8.0) * TAU;
+                if ring == 0 {
+                    ClothCollider::Capsule {
+                        a: vec3(a.cos() * 0.085, 0.05, a.sin() * 0.085),
+                        b: vec3(a.cos() * 0.085, 0.02, a.sin() * 0.085),
+                        radius: 0.02,
+                    }
+                } else {
+                    ClothCollider::Capsule {
+                        a: vec3(a.cos() * 0.095, -0.05, a.sin() * 0.095),
+                        b: vec3(a.cos() * 0.095, -0.10, a.sin() * 0.095),
+                        radius: 0.02,
+                    }
+                }
+            })
+            .collect();
+        let params = HairSimParams {
+            wind: vec3(3.0, 0.0, 1.0),
+            inertia: 0.85,
+            ..Default::default()
+        };
+        let mut sim = PresentationSim::default();
+        let key = SimPieceKey {
+            root_index: 0,
+            part_index: 0,
+            piece_index: 0,
+            high_lod: false,
+        };
+        sim.register_groom(key, &stream.vertices, piece_indices, None, params, colliders.clone(), None)
+            .unwrap();
+        assert_eq!(
+            sim.grooms[0].sim.strand_count(),
+            128,
+            "all 128 guide strands must be extracted without 64-guide truncation"
+        );
+        assert_eq!(
+            sim.grooms[0].sim.local_colliders.len(),
+            16,
+            "all 16 colliders must be preserved without 8-collider truncation"
+        );
+
+        let hair = &mut sim.grooms[0].sim;
+        let mut head = Mat4::from_translation(vec3(0.0, 1.65, 0.0));
+        hair.reset_to_pose(head);
+        for frame in 1..=25 {
+            let t = frame as f32 / 60.0;
+            head = Mat4::from_translation(vec3(t * 0.3, 1.65, 0.0))
+                * Mat4::from_rotation_y(t * 1.1);
+            hair.step(head, 1.0 / 60.0);
+        }
+        assert_eq!(hair.world_colliders.len(), 16);
+        let mut max_tip_disp = 0.0f32;
+        for si in 0..128 {
+            let pts = hair.strand_positions(si);
+            let s = &hair.strands[si];
+            let expected_root = head.transform_point3(hair.rest_local[s.first]);
+            assert!(
+                pts[0].distance(expected_root) < 1e-5,
+                "guide {si} root drifted from head bone"
+            );
+            for (k, &p) in pts.iter().enumerate().skip(1) {
+                assert!(p.is_finite(), "guide {si} node {k} non-finite");
+                for &wc in &hair.world_colliders {
+                    let (spine, r) = wc.closest_spine_point(p);
+                    assert!(
+                        p.distance(spine) >= r - 1e-3,
+                        "guide {si} node {k} penetrated collider: {} < {r}",
+                        p.distance(spine)
+                    );
+                }
+            }
+            max_tip_disp = max_tip_disp.max(hair.sample_guide_displacement(si, 1.0).length());
+        }
+        assert!(max_tip_disp > 0.005, "expected wind/inertia to move tips: {max_tip_disp}");
+
+        // 3. Vertex spans > 65,536 (up to 1,048,576) are admitted into live delta banks.
+        let mut span_stream = art::visual::Stream::default();
+        let (f0, c0) = build_strand_ribbon_mesh(&mut span_stream, 2, 3);
+        let pad_len = 70_000usize.saturating_sub(span_stream.vertices.len());
+        span_stream.vertices.resize(
+            span_stream.vertices.len() + pad_len,
+            art::visual::ModelVertex::new(Vec3::ZERO, Vec3::Y, Vec2::ZERO),
+        );
+        let (f1, c1) = build_strand_ribbon_mesh(&mut span_stream, 2, 3);
+        let mut span_indices = span_stream.indices[f0 as usize..(f0 + c0) as usize].to_vec();
+        span_indices.extend_from_slice(&span_stream.indices[f1 as usize..(f1 + c1) as usize]);
+        let mut span_sim = PresentationSim::default();
+        span_sim
+            .register_groom(key, &span_stream.vertices, &span_indices, None, params, colliders, None)
+            .unwrap();
+        assert!(
+            span_sim.grooms[0].vertex_span > 65_536,
+            "expected vertex span > 65_536, got {}",
+            span_sim.grooms[0].vertex_span
+        );
+        let mut rows = 4;
+        span_sim.reserve_banks(&mut rows).unwrap();
+        assert!(span_sim.delta_bank_bytes > 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn gpu_hair_groom_128_guides_and_16_colliders_step_cleanly() {
+        let Some((d, q)) = gpu() else { return };
+
+        let mut stream = art::visual::Stream::default();
+        let (hair_first, hair_count) = build_strand_ribbon_mesh(&mut stream, 128, 5);
+        let hair_indices = stream.indices[hair_first as usize..(hair_first + hair_count) as usize].to_vec();
+        let mut cloth_stream = art::visual::Stream::default();
+        let _ = build_cloth_panel_mesh(&mut cloth_stream, 5, 5, 0.6, 0.7);
+
+        let hair_colliders: Vec<ClothCollider> = (0..16)
+            .map(|i| {
+                let ring = i / 8;
+                let idx = i % 8;
+                let a = ((idx as f32 + if ring == 1 { 0.5 } else { 0.0 }) / 8.0) * TAU;
+                let (rad, y) = if ring == 0 { (0.085, 0.04) } else { (0.095, -0.08) };
+                ClothCollider::Sphere {
+                    center: vec3(a.cos() * rad, y, a.sin() * rad),
+                    radius: 0.022,
+                }
+            })
+            .collect();
+        let cloth_colliders: Vec<ClothCollider> = (0..16)
+            .map(|i| {
+                let row = i / 8;
+                let col = i % 8;
+                ClothCollider::Sphere {
+                    center: vec3(-0.28 + 0.08 * col as f32, if row == 0 { -0.25 } else { -0.45 }, -0.05),
+                    radius: 0.025,
+                }
+            })
+            .collect();
+        let hair_params = HairSimParams {
+            wind: vec3(2.8, 0.0, 0.8),
+            ..Default::default()
+        };
+        let cloth_params = ClothParams {
+            wind: vec3(0.0, 0.0, -5.0),
+            substeps: 4,
+            iterations: 4,
+            ..Default::default()
+        };
+
+        let hair_key = SimPieceKey { root_index: 0, part_index: 0, piece_index: 0, high_lod: false };
+        let cloth_key = SimPieceKey { root_index: 1, part_index: 0, piece_index: 0, high_lod: false };
+
+        let mut sim = PresentationSim::default();
+        sim.register_groom(hair_key, &stream.vertices, &hair_indices, None, hair_params, hair_colliders.clone(), None)
+            .unwrap();
+        sim.register_cloth(cloth_key, &cloth_stream.vertices, &cloth_stream.indices, cloth_params, cloth_colliders.clone(), None, None)
+            .unwrap();
+
+        let mut rows = 8;
+        sim.reserve_banks(&mut rows).unwrap();
+        let deltas = gpu::empty(
+            &d,
+            "lifted caps deltas",
+            Usage::STORAGE | Usage::COPY_DST | Usage::COPY_SRC,
+            rows * 16,
+        );
+        sim.attach_gpu(&d, &deltas);
+
+        let hair_att = sim.grooms[0].gpu.as_ref().unwrap();
+        assert_eq!(hair_att.bufs.strand_count, 128);
+        assert_eq!(hair_att.bufs.collider_capacity, 16);
+        let cloth_att = sim.cloth[0].gpu.as_ref().unwrap();
+        assert_eq!(cloth_att.bufs.collider_capacity, 16);
+
+        let head = Mat4::from_translation(vec3(0.0, 1.65, 0.0));
+        let cloth_root = Mat4::from_translation(vec3(1.0, 1.5, 0.0));
+        for frame in 0..20 {
+            let reset = frame == 0;
+            sim.begin_frame();
+            sim.submit_piece(hair_key, head, reset, reset, true).unwrap();
+            sim.submit_piece(cloth_key, cloth_root, reset, reset, true).unwrap();
+            sim.prepare_and_upload(&q, &deltas, 0.5, 1.0 / 60.0, false);
+            let mut enc = d.create_command_encoder(&Default::default());
+            sim.encode(&mut enc);
+            q.submit([enc.finish()]);
+        }
+
+        let hair_att = sim.grooms[0].gpu.as_ref().unwrap();
+        assert_eq!(hair_att.bufs.collider_count, 16);
+        let hair_nodes: Vec<SimNodeGpu> = read_buf(&d, &q, &hair_att.bufs.nodes, hair_att.bufs.node_count as usize);
+        let world_hair_cols: Vec<ClothCollider> = hair_colliders.iter().map(|c| c.transform(head)).collect();
+        for (si, s) in sim.grooms[0].sim.strands.iter().enumerate() {
+            let root = Vec3::from_slice(&hair_nodes[s.first].pos_inv_mass[..3]);
+            let expected = head.transform_point3(sim.grooms[0].sim.rest_local[s.first]);
+            assert!(root.distance(expected) < 1e-5, "GPU guide {si} root drifted");
+            for k in 1..s.count {
+                let p = Vec3::from_slice(&hair_nodes[s.first + k].pos_inv_mass[..3]);
+                assert!(p.is_finite(), "GPU guide {si} node {k} non-finite");
+                for &wc in &world_hair_cols {
+                    let (spine, r) = wc.closest_spine_point(p);
+                    assert!(
+                        p.distance(spine) >= r - 1e-3,
+                        "GPU guide {si} node {k} penetrated collider: {} < {r}",
+                        p.distance(spine)
+                    );
+                }
+            }
+        }
+
+        let cloth_att = sim.cloth[0].gpu.as_ref().unwrap();
+        assert_eq!(cloth_att.bufs.collider_count, 16);
+        let cloth_first = cloth_att.bufs.nodes_at as usize / size_of::<SimNodeGpu>();
+        let cloth_all: Vec<SimNodeGpu> = read_buf(&d, &q, &cloth_att.bufs.nodes, cloth_first + cloth_att.bufs.node_count as usize);
+        let world_cloth_cols: Vec<ClothCollider> = cloth_colliders.iter().map(|c| c.transform(cloth_root)).collect();
+        for (ni, n) in cloth_all[cloth_first..].iter().enumerate() {
+            let p = Vec3::from_slice(&n.pos_inv_mass[..3]);
+            assert!(p.is_finite(), "GPU cloth node {ni} non-finite");
+            if n.pos_inv_mass[3] > 0.0 {
+                for &wc in &world_cloth_cols {
+                    let (spine, r) = wc.closest_spine_point(p);
+                    assert!(
+                        p.distance(spine) >= r - 1e-3,
+                        "GPU cloth node {ni} penetrated collider: {} < {r}",
+                        p.distance(spine)
+                    );
+                }
+            }
+        }
+        let (hair_off, hair_bytes) = sim.entry_now_bank_range(hair_key).unwrap();
+        let (cloth_off, cloth_bytes) = sim.entry_now_bank_range(cloth_key).unwrap();
+        let words: Vec<f32> = read_buf(&d, &q, &deltas, (deltas.size() / 4) as usize);
+        let hair_bank = &words[(hair_off / 4) as usize..((hair_off + hair_bytes) / 4) as usize];
+        let cloth_bank = &words[(cloth_off / 4) as usize..((cloth_off + cloth_bytes) / 4) as usize];
+        let hair_disp = hair_bank.chunks_exact(8).map(|v| vec3(v[0], v[1], v[2]).length()).fold(0.0f32, f32::max);
+        let cloth_disp = cloth_bank.chunks_exact(8).map(|v| vec3(v[0], v[1], v[2]).length()).fold(0.0f32, f32::max);
+        assert!(hair_disp > 0.005 && hair_disp.is_finite(), "GPU 128-guide hair disp={hair_disp}");
+        assert!(cloth_disp > 0.01 && cloth_disp.is_finite(), "GPU 16-collider cloth disp={cloth_disp}");
     }
 }

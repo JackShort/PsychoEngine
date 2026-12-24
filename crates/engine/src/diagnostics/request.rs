@@ -415,7 +415,7 @@ mod tests {
         let err = validate(&mut json!({"camera":{"lights":too_many_lights}}))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("at most 256 local lights"), "{err}");
+        assert!(err.contains("at most 1024 local lights"), "{err}");
 
         // Viewport dimensions above 2048 up to 8192 validate when within the readback budget.
         for (w, h) in [(2560, 1440), (4096, 1024), (8192, 512), (512, 8192)] {

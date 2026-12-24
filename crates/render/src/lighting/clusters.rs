@@ -11,8 +11,8 @@
 //! read and stays empty, so a crowd near the camera cannot fill the wide cells.
 use serde_json::{Value, json};
 
-/// Rows in the native light buffer. Mesh emitters refer to a lamp by 8 bits.
-pub const MAX_LAMPS: usize = 256;
+/// Rows in the native light buffer. Cluster lists store 16-bit lamp indices.
+pub const MAX_LAMPS: usize = 1024;
 /// Lamps and tile slots of the fixed grid that GPU extensions read.
 pub const TILE_LAMPS: usize = 64;
 pub const LEVELS: usize = 3;
@@ -21,7 +21,7 @@ pub const Y_SLICES: usize = 4;
 const SIDE: usize = 16;
 const CELLS: usize = SIDE * SIDE;
 const MAX_CELLS: usize = LEVELS * Y_SLICES * CELLS;
-const CELL_LIMIT: usize = 32;
+const CELL_LIMIT: usize = 64;
 /// One header word per cell, then every list at its full length.
 pub const WORDS: usize = MAX_CELLS * (1 + CELL_LIMIT);
 
@@ -539,21 +539,32 @@ mod tests {
     }
     #[test]
     fn list_order_gives_priority_and_dark_rows_keep_their_index() {
-        let mut lights = vec![[4., 0., 4., 1.]; 40];
+        let mut lights = vec![[4., 0., 4., 1.]; CELL_LIMIT + 8];
         lights[3][3] = 0.;
         let mut clusters = Clusters::default();
         clusters.build(Layout::new(false, true), [0., 0.], &lights);
         let found = clusters.lookup(4., 4.);
-        assert_eq!(found.len(), 32);
+        assert_eq!(found.len(), CELL_LIMIT);
         assert_eq!(&found[..4], &[0, 1, 2, 4]);
-        assert_eq!(clusters.omitted, (33..40).collect::<Vec<u32>>());
+        assert_eq!(clusters.omitted, (CELL_LIMIT as u32 + 1..CELL_LIMIT as u32 + 8).collect::<Vec<u32>>());
         // The 32 m and 128 m cells around the crowd lie inside a finer level.
-        assert_eq!(clusters.header(), [3, 32, 256, 32]);
+        assert_eq!(clusters.header(), [3, CELL_LIMIT as u32, MAX_LAMPS as u32, CELL_LIMIT as u32]);
         assert_eq!(clusters.overflow, 7);
         // Beyond every level the edge cell still pairs a light with nearby points.
         clusters.build(Layout::new(false, true), [0., 0.], &[[5000., 0., -3000., 6.]]);
         assert_eq!(clusters.lookup(5003., -3002.), &[0]);
         assert!(clusters.lookup(0., 0.).is_empty());
+    }
+    #[test]
+    fn cluster_indices_preserve_full_1024_lamp_range_without_u8_wrap() {
+        assert_eq!(MAX_LAMPS, 1024);
+        let mut lights = vec![[500., 0., 500., 1.]; MAX_LAMPS];
+        lights[256] = [4., 2., 4., 3.];
+        lights[511] = [4., 2., 4., 3.];
+        lights[1023] = [4., 2., 4., 3.];
+        let mut clusters = Clusters::default();
+        clusters.build_3d(Layout::new(false, true), [0., 2., 0.], Y_SLICES, &lights);
+        assert_eq!(clusters.lookup_3d(4., 2., 4.), &[256, 511, 1023]);
     }
     #[test]
     fn origins_snap_to_each_level_so_lists_change_only_on_a_cell_step() {

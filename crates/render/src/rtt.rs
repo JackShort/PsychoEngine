@@ -1,4 +1,4 @@
-//! Secondary 3D cameras rendered into a shared 4-layer 2D texture array
+//! Secondary 3D cameras rendered into a shared up-to-16-layer 2D texture array
 //! (`@group(0) @binding(52)` + `@binding(53)`) for picture-in-picture scopes,
 //! security cameras, and in-world monitors.
 //!
@@ -108,8 +108,9 @@ pub(super) fn extract_specs(project: &world::Project) -> Vec<RttSpec> {
         .collect()
 }
 
-/// Shared 4-layer mipmapped `Rgba16Float` texture array bound at
-/// `@group(0) @binding(52)` and sampled with `@binding(53)` on forward passes.
+/// Shared mipmapped `Rgba16Float` texture array (up to `world::MAX_RENDER_TARGETS`
+/// = 16 layers, up to 2048px edge) bound at `@group(0) @binding(52)` and sampled
+/// with `@binding(53)` on forward passes.
 pub(super) struct RttAtlas {
     pub specs: Vec<RttSpec>,
     pub atlas_edge: u32,
@@ -151,12 +152,20 @@ impl RttAtlas {
                 bytes: 0,
             };
         }
-        let layers = world::MAX_RENDER_TARGETS as u32;
+        let layers = (specs.len() as u32).clamp(1, world::MAX_RENDER_TARGETS as u32);
         let (atlas_edge, mip_levels) = if specs.is_empty() {
             (1, 1)
         } else {
-            let edge: u32 = if compact { 256 } else { 512 };
-            (edge, 5.min(edge.ilog2() + 1))
+            let max_dim = d.limits().max_texture_dimension_2d;
+            let cap = if compact { 256 } else { 2048 }.min(max_dim).max(64);
+            let requested = specs
+                .iter()
+                .flat_map(|s| s.size)
+                .max()
+                .unwrap_or(512);
+            let edge = requested.clamp(64, cap).next_power_of_two().min(cap);
+            let mips = edge.ilog2().saturating_sub(4).max(5).min(edge.ilog2() + 1);
+            (edge, mips)
         };
         let bytes: usize = layers as usize
             * (0..mip_levels)
@@ -912,7 +921,8 @@ impl Renderer {
     }
 
     /// Render every due RTT camera into `self.steady.rtt` before display views run.
-    /// Returns the updated populated bitmask, with the slots drawn now in bits 4 to 7.
+    /// Returns the updated populated bitmask (bits 0..15), with slots drawn now
+    /// marked in bits 16..31.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_rtt_views(
         &mut self,
@@ -1071,7 +1081,7 @@ impl Renderer {
             let arrivals = self.cells.arrivals;
             let streamed = game.run.stream_region().is_some();
             slot.early = (streamed && camera.live && arrivals.more).then(|| (arrivals.what, crate::timestamp()));
-            populated_mask |= 0x11u32 << plan.slot;
+            populated_mask |= 0x0001_0001u32 << plan.slot;
             self.rtt_slots[plan.slot] = Some(slot);
             journal.add(Pass::Rtt(plan.slot));
         }
@@ -1534,6 +1544,33 @@ mod tests {
         assert_eq!(s.hide_tags, [2000 + housing_idx as u32, 2000 + lens_idx as u32]);
         assert_eq!(s.slot_dims(512), [512, 288]);
         assert_eq!(s.slot_dims(256), [256, 256]);
+        assert_eq!(s.slot_dims(2048), [512, 288]);
+    }
+
+    #[test]
+    fn extract_specs_supports_sixteen_targets_at_up_to_2048() {
+        let mut project = world::fixtures::example();
+        for i in 0..world::MAX_RENDER_TARGETS {
+            project.scene.entities.push(
+                serde_json::from_value(json!({
+                    "id": format!("rt_cam_{i}"),
+                    "name": format!("RT {i}"),
+                    "components": {
+                        "Transform": { "translation": [i as f32, 2.0, 5.0] },
+                        "RenderTarget": {
+                            "target": [0.0, 1.0, 0.0],
+                            "size": if i == 15 { [2048, 2048] } else { [512, 512] }
+                        }
+                    }
+                }))
+                .unwrap(),
+            );
+        }
+        let specs = extract_specs(&project);
+        assert_eq!(specs.len(), 16);
+        assert_eq!(specs[15].slot, 15);
+        assert_eq!(specs[15].slot_dims(2048), [2048, 2048]);
+        assert_eq!(specs[15].slot_dims(256), [256, 256]);
     }
 
     #[test]
@@ -1944,8 +1981,8 @@ mod tests {
         let joints_buf = upload(&d, "joints", B::STORAGE, &[TestJoint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
         let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
         let surfaces_buf = empty(&d, "surfaces", B::UNIFORM, art::material::MAX_LAYERS * 16);
-        let lamp_book_buf = empty(&d, "lamp book", B::UNIFORM, 192 * 16 + 512 * 80);
-        let lamp_tables_buf = empty(&d, "lamp tables", B::UNIFORM, 576 * 16 + 8 * 16);
+        let lamp_book_buf = empty(&d, "lamp book", B::UNIFORM, crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = empty(&d, "lamp tables", B::UNIFORM, crate::shadows::TABLE_BYTES);
 
         let verts = [
             art::visual::ModelVertex::new(vec3(-2.0, -2.0, 0.0), Vec3::Z, vec2(0., 0.)),
@@ -2020,15 +2057,16 @@ mod tests {
             fr.rtt = rtt_uniform;
             q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
 
+            let (meta2, meta3, cm2) = crate::visual::pack_material_slots(no_layer, meta3, 0, 0, 0);
             let inst = TestObj {
                 current: id_rows,
                 previous: id_rows,
                 tint: vec4(0.8, 0.8, 0.8, 1.0),
                 glow: glow.extend(0.0),
                 response: vec4(1.0, 0.0, 1.0, 0.0),
-                meta: [tag, 0, no_layer, meta3],
+                meta: [tag, 0, meta2, meta3],
                 uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-                custom_mat: [0; 4],
+                custom_mat: [0, 0, cm2, 0],
             };
             q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 

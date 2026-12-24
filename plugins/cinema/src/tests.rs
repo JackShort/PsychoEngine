@@ -673,7 +673,7 @@ fn a_named_take_proves_its_last_checkpoint() {
 }
 
 #[test]
-fn film_and_game_lights_allow_up_to_256_local_lights() {
+fn film_and_game_lights_allow_up_to_1024_local_lights() {
     let p = project::template("blank").unwrap();
     let existing = p
         .scene
@@ -713,7 +713,7 @@ fn film_and_game_lights_allow_up_to_256_local_lights() {
         seq
     };
 
-    // 256 combined local lights (> legacy 64 cap) match renderer clusters::MAX_LAMPS.
+    // 1024 combined local lights match renderer clusters::MAX_LAMPS.
     let at_limit = lights::MAX_LOCAL_LIGHTS - existing;
     let seq_ok = build_seq(at_limit);
     let take_ok = clock::Take::record(
@@ -736,7 +736,7 @@ fn film_and_game_lights_allow_up_to_256_local_lights() {
     let cam = director_ok.camera(&seq_ok.shots[0], 0.0).unwrap();
     assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), at_limit);
 
-    // 257 combined local lights are rejected with the updated 256 message.
+    // 1025 combined local lights are rejected with the updated 1024 message.
     let seq_over = build_seq(at_limit + 1);
     let take_over = clock::Take::record(
         &p,
@@ -760,7 +760,7 @@ fn film_and_game_lights_allow_up_to_256_local_lights() {
         director_over
             .camera(&seq_over.shots[0], 0.0)
             .err()
-            .expect("expected >256 local lights error")
+            .expect("expected >1024 local lights error")
     );
-    assert!(err.contains("exceed 256 local lights"), "{err}");
+    assert!(err.contains("exceed 1024 local lights"), "{err}");
 }

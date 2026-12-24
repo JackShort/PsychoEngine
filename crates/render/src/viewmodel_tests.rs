@@ -528,8 +528,8 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let world_frame_buf = empty(&d, "world frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
     let vm_frame_buf = empty(&d, "vm frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
@@ -627,15 +627,18 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         pixels
     };
 
-    let make_obj = |m: Mat4, color: Vec3| Object {
-        current: rows(m),
-        previous: rows(m),
-        tint: color.extend(1.0),
-        glow: Vec4::ZERO,
-        response: vec4(0.85, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2001, 1.0), 0, NO_LAYER, NO_LAYER],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let make_obj = |m: Mat4, color: Vec3| {
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
+        Object {
+            current: rows(m),
+            previous: rows(m),
+            tint: color.extend(1.0),
+            glow: Vec4::ZERO,
+            response: vec4(0.85, 0.0, 1.0, 0.0),
+            meta: [pack_tag_wetness(2001, 1.0), 0, meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     let eye = Vec3::ZERO;

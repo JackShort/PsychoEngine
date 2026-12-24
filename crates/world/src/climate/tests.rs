@@ -296,3 +296,22 @@ fn declarative_clouds_schema_validation_and_backward_compat() {
     let field_res = ResolvedClouds::resolve(&obj_env, &wa);
     assert!((field_res.coverage - 0.92).abs() < 1e-5);
 }
+
+#[test]
+fn atmosphere_allows_up_to_64_local_volumes() {
+    assert_eq!(MAX_VOLUMES, 64);
+    let make = |n: usize| Atmosphere {
+        volumes: (0..n)
+            .map(|i| Volume {
+                id: format!("mist_{i}"),
+                kind: Medium::Mist,
+                center: [i as f32 * 10., 4., 0.],
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert!(make(MAX_VOLUMES).validate().is_ok());
+    let err = make(MAX_VOLUMES + 1).validate().unwrap_err();
+    assert!(err.contains("at most 64 atmosphere volumes"), "{err}");
+}

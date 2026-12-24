@@ -1484,7 +1484,7 @@ impl Contents{
       let compact=budgets.tier.compact();
       let mut materials=super::materials::Materials::new(device,&manifest.materials,compact,budgets)?;
       let world=Resources::new(device,queue,project,manifest,&base,budgets,None)?;
-      let mut transport=Transport::new_with_water(device,&world.manifest,compact,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE));
+      let mut transport=Transport::new_for_tier(device,&world.manifest,budgets.tier,project.game.terrain(),&project.game.environment,Some(world::plugin::services::static_water_field(project,None)),world.trace(crate::lighting::TRACE_BASE));
       if let Some(coarse)=coarse{
          materials.stream(device,queue,&coarse)?;
          transport.ingest_material_albedo(queue,&coarse);
@@ -1613,7 +1613,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -1705,7 +1705,7 @@ impl Renderer{
    /// column, row and a mask of the page's tiles.
    #[wasm_bindgen(js_name=virtualRequests)]
    pub fn virtual_requests(&mut self)->Vec<u32>{
-      if !self.program.signals.feedback{return vec![]}
+      if !self.program.signals.feedback&&!self.steady.materials.has_translucent_virtual_demand(){return vec![]}
       // A film asks after the GPU has finished, so the last draw counts too.
       if self.film.is_some()&&self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       self.steady.materials.virtual_requests()
@@ -1887,7 +1887,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           camera.eye=first.eye;camera.target=first.target;camera.fov=first.vertical();camera.roll=first.roll;
       }
       if camera.cluster_error.is_some_and(|v|!(0.0..=1e6).contains(&v)){return Err(err("clusterError must be in 0..1000000 pixels"))}
-      if camera.boxes.len()>512||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
+      if camera.boxes.len()>4096||camera.lights.as_ref().is_some_and(|l|l.len()>crate::lighting::clusters::MAX_LAMPS){return Err(err("presentation capacity exceeded"))}
       // The local shadow atlas changes size only here, before any view of
       // this frame binds it. Later views rebuild their groups by stamp.
       if self.steady.local.resize(&self.device,&self.queue){
@@ -2225,7 +2225,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.queue.write_buffer(&r.transport.cluster_words,(crate::lighting::clusters::WORDS*4)as u64,bytemuck::cast_slice(&r.decals.words()));
       }
       // Each material's relief map follows the decal rows.
-      if let Some((offset,links))=r.decals.links(&r.materials.links){
+      if let Some((offset,links))=r.decals.links(&r.materials.links[..]){
           self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
@@ -2249,7 +2249,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // more of them than its own draws made.
       let sways=r.world.shadow_count>0||r.world.instances.count>0||offline&&r.world.visuals.as_ref().is_some_and(|v|v.has_wind());
       let wind=sways&&f.weather.x!=0.;
-      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,shadow_keys,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
+      r.local.prepare(&self.device,&self.queue,&mut f,lights,&r.transport.clusters,&r.transport.cluster_words,shadow_keys,wind,camera.lights.is_some()||!camera.boxes.is_empty(),skip_maps,false,offline);
       let shadow_state=r.world.shadow_state(&frustums,f.weather.x,camera.seconds);
       // The local shadow atlas can also grow this frame. Admit optional
       // sun copies only after that allocation has been accounted for.
@@ -2311,6 +2311,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.steady.materials.rank_detail(&demand);
       }
       if self.steady.materials.take_changed(){self.material_ready(false)}
+      if let Some(v)=self.steady.world.visuals.as_ref(){
+          self.steady.materials.note_translucent_demand(v.translucent_material_demand());
+      }
       if self.steady.materials.virtual_frame(&self.device,&self.queue){self.tiles_ready()}
       #[cfg(not(target_arch="wasm32"))]
       {

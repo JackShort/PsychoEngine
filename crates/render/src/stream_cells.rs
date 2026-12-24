@@ -16,11 +16,20 @@ pub(crate) const PAGED_MANIFEST_THRESHOLD: u64 = 4096;
 /// this constant so floating-origin shifts preserve bit-exact surface detail.
 pub(crate) const WORLD_PERIOD_M: i64 = 1024;
 
-/// Default bounded GPU/CPU budget for cached streamed asset meshes (16 MiB).
-pub(crate) const DEFAULT_ASSET_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Default bounded GPU/CPU budget for cached streamed asset meshes (128 MiB).
+pub(crate) const DEFAULT_ASSET_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
-/// Hard budget on GPU-instanced streamed vegetation tufts per frame.
-pub(crate) const MAX_VEGETATION_INSTANCES: usize = 4096;
+/// Upper budget on GPU-instanced streamed vegetation tufts per frame (clamped at
+/// runtime against `device.limits().max_buffer_size / size_of::<GpuInstance>()`).
+pub(crate) const MAX_VEGETATION_INSTANCES: usize = 262_144;
+
+/// Compute the runtime vegetation tuft budget bounded by both
+/// `MAX_VEGETATION_INSTANCES` and the adapter's maximum vertex buffer size.
+pub(crate) fn vegetation_budget(max_buffer_size: u64) -> usize {
+    let gpu_cap = (max_buffer_size / std::mem::size_of::<GpuInstance>() as u64)
+        .min(usize::MAX as u64) as usize;
+    MAX_VEGETATION_INSTANCES.min(gpu_cap)
+}
 
 /// Number of built-in procedural unit shapes.
 pub(crate) const BUILTIN_SHAPES: usize = 7;
@@ -845,6 +854,11 @@ impl AssetMeshCache {
 
     pub(crate) fn bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub(crate) fn len(&self) -> usize {

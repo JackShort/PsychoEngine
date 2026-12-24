@@ -13,7 +13,7 @@
 @group(0) @binding(10) var materials_rgb:texture_2d_array<f32>;
 @group(0) @binding(11) var materials_orm:texture_2d_array<f32>;
 // Match material::MAX_LAYERS, visual::RTT_SLOT_BASE and MAX_RENDER_TARGETS.
-const MATERIAL_COUNT=248u;
+const MATERIAL_COUNT=2016u;
 const MODEL_LAYER_END=64u+MATERIAL_COUNT;
 const RTT_FIRST=MATERIAL_COUNT+1u;
 struct LayerTable{ layer:array<vec4f,MATERIAL_COUNT> }
@@ -316,11 +316,22 @@ fn bend_local(d:vec3f,turn:vec4f)->vec3f{
 }
 fn bend_stir(p:vec3f)->f32{
     if (f.bend.z|f.bend.w)==0u{return 0.;}
+    let n_now=min(f.bend.x,64u);
+    let n_old=min(f.bend.y,64u);
+    if (n_now|n_old)==0u{return 0.;}
     var most=0.;
-    for(var i=0u;i<16u;i++){
-        let heat=f32((select(f.bend.w,f.bend.z,i<8u)>>((i&7u)*4u))&15u)*(1./15.);
-        if heat<=most{continue;}
+    for(var i=0u;i<n_now;i++){
         let b=f.bends[i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
+        let q=bend_local(p-b.base.xyz,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    for(var i=0u;i<n_old;i++){
+        let b=f.bends[64u+i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
         let q=bend_local(p-b.base.xyz,b.turn);
         let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
         most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
@@ -336,9 +347,18 @@ fn model_foliage(rest_p:vec3f,root:vec3f,norm_w:f32,refs_z:u32,old:bool)->vec3f{
     if count==0u||norm_w<=0.{return p;}
     let fam=(refs_z>>8u)&7u;
     if (fam!=0u&&fam!=6u)||((refs_z>>18u)&127u)==0u{return p;}
-    let first=select(0u,8u,old);
-    for(var i=0u;i<min(count,8u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
+    let first=select(0u,64u,old);
+    for(var i=0u;i<min(count,64u);i++){p=foliage_press(p,norm_w,f.bends[first+i]);}
     return p;
+}
+fn instance_primary_slot(instance:ModelInstance)->u32{
+    return (instance.refs.z&255u)|(((instance.custom_mat.z>>16u)&15u)<<8u);
+}
+fn instance_glow_slot(instance:ModelInstance)->u32{
+    return (instance.refs.w&255u)|(((instance.custom_mat.z>>20u)&15u)<<8u);
+}
+fn varying_glow_slot(props:vec4u)->u32{
+    return (props.w&255u)|(((props.y>>16u)&15u)<<8u);
 }
 fn metal_and_glow(y:f32)->u32{
     let live=y>1.5;
@@ -380,7 +400,9 @@ fn metal_and_glow(y:f32)->u32{
     o.albedo=instance.tint*vec4f(v_rgb,select(v.color.a,1.,mask));
     o.dye=instance.glow;
     let rough_u8=u32(round((1.-sat(instance.response.x))*255.));
-    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y),64u+(instance.refs.z&255u),(instance.refs.w&255u)|(instance.refs.z&0xffffff00u));
+    let primary_slot=instance_primary_slot(instance);
+    let glow_slot=instance_glow_slot(instance);
+    o.props=vec4u(rough_u8|((instance.refs.y>>20u)<<8u),metal_and_glow(instance.response.y)|(((glow_slot>>8u)&15u)<<16u),64u+primary_slot,(glow_slot&255u)|(instance.refs.z&0xffffff00u));
     let wetness_scale=1.-f32(instance.refs.x>>24u)/255.;
     o.data=vec4f(f32(instance.refs.x&0x00ffffffu),instance.response.w,wetness_scale,0.);
     o.vertex_mask=select(1.,v.color.a,mask);
@@ -441,7 +463,7 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
     /*OE_CUSTOM_MATERIAL_VERTEX_SHADOW*/
     var projected=light*vec4f(swayed,1.);
     /*OE_STREAM_CASTER*/
-    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+(instance.refs.z&255u),
+    return ModelShadow(projected,v.uv*instance.response.z*instance.uv_xform.xy+instance.uv_xform.zw,64u+instance_primary_slot(instance),
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
         instance.custom_mat,swayed);
 }
@@ -517,10 +539,13 @@ const SHADE_PARALLAX=131072u;
 const SHADE_VERTEX_TANGENTS=8388608u;
 const SHADE_VIEWMODEL=2u;
 const DECAL_ROW_WORDS=24u;
-const DECAL_ROWS=512u;
+const DECAL_ROWS=4096u;
 fn decal_word(i:u32)->f32{return bitcast<f32>(clusters[i]);}
 fn decal_row(i:u32)->vec4f{return vec4f(decal_word(i),decal_word(i+1u),decal_word(i+2u),decal_word(i+3u));}
-fn relief_link(slot:u32)->u32{return clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot];}
+fn relief_link(slot:u32)->vec2u{
+    let base=f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+2u*slot;
+    return vec2u(clusters[base],clusters[base+1u]);
+}
 struct Paint{base:vec3f,rough:f32,cover:f32,normal:vec3f,metal:f32,glow:vec3f}
 fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->Paint{
     var out=Paint(base,rough,0.,mapped,0.,vec3f(0.));
@@ -710,7 +735,7 @@ fn decals(p:vec3f,n:vec3f,mapped:vec3f,base:vec3f,rough:f32,dx:vec3f,dy:vec3f)->
         coat_r=sat(custom_coat.y);
     }
 
-    let glow_slot=v.props.w&255u;
+    let glow_slot=varying_glow_slot(v.props);
     let lightmapped=glow_slot<MATERIAL_COUNT&&surfaces.layer[glow_slot].x>0.
         &&(u32(surfaces.layer[glow_slot].z)&128u)!=0u;
     var glow=vec3f(0.);

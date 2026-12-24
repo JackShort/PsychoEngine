@@ -25,7 +25,7 @@ fn veg_quat_inv_rotate(q: vec4f, v: vec3f) -> vec3f {
 // with engine BendVolume actors alongside plugin swept-disk trampling.
 fn veg_core_bends(root: vec3f, start_idx: u32, count: u32) -> vec2f {
     var acc = vec2f(0.0, 0.0);
-    let safe_count = min(count, 8u);
+    let safe_count = min(count, 64u);
     for (var i = 0u; i < safe_count; i++) {
         let row = f.bends[start_idx + i];
         let press = row.base.w;
@@ -137,7 +137,7 @@ fn cs_main(
 
         // Core BendVolume integration for both current and previous frames.
         bend_now += veg_core_bends(root, 0u, f.bend.x);
-        bend_prev += veg_core_bends(root, 8u, f.bend.y);
+        bend_prev += veg_core_bends(root, 64u, f.bend.y);
 
         // Clamp total horizontal deflection to preserve stem length realism.
         let now_len = length(bend_now);

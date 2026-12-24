@@ -23,7 +23,7 @@ struct FoliageBend {
     base:vec4f,   // centre of the underside, eased strength
     turn:vec4f,   // rotation
     size:vec4f,   // half width, height, half length, soft edge outside them
-    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, reserved
+    reach:vec4f,  // squared reach from base, 1 / fully bending weight, clearance, motion stir heat in [0, 1]
 }
 struct Frame {
     clip: mat4x4f,
@@ -56,15 +56,15 @@ struct Frame {
     zenith: vec4f,    // linear tint multiplied by sky brightness
     storm: vec4f,     // snowfall, flash, surface moisture, snow accumulation
     air_counts:vec4u,
-    air:array<AirCell,8>,
+    air:array<AirCell,64>,
     material_ids:array<vec4u,64>,
     ground_layers:array<vec4u,2>, // +1 encoded. ground trail variation rock / shore and 3 cover species
     ground_rates:array<vec4f,2>,
     ground_albedo:array<vec4f,5>,
     sky_diffuse:array<vec4f,9>, // cosine-weighted, normalized by pi
     reflection_counts:vec4u,   // active volumes, cube face width, scheduled rays, first layer offset
-    reflections:array<ReflectionBox,64>,
-    shadow_slots:array<vec4u,64>, // 256 lamps. 6 4-bit face slots + mode per lamp
+    reflections:array<ReflectionBox,341>,
+    shadow_slots:array<vec4u,256>, // 1024 lamps. 6 4-bit face slots + mode per lamp
     shadow_clip:array<mat4x4f,12>,
     shadow_pitch:vec4f, // one over resolution, normal bias, depth bias, reserved
     display:array<vec4f,5>, // world::grading::Transform
@@ -104,14 +104,15 @@ struct Frame {
     pass_params:array<vec4f,64>,     // per-tick runtime game.gpu.passes[].params
     rtt:vec4u,           // x: 0 display / r+1 during RTT pass r, y: populated layer mask, z/w: hidden entity tags
     cluster_y:vec4f,     // 3D froxel light cluster Y origins (xyz) and height slice count (w)
-    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then how much each moved, 4 bits a row
-    bends:array<FoliageBend,16>, // 8 for this frame, then 8 for the last one
+    bend:vec4u,          // foliage bend volumes: rows in use now and last frame, then legacy 4-bit stir nibbles / nonzero stir flags
+    bends:array<FoliageBend,128>, // 64 for this frame, then 64 for the last one
     dims2:vec4u,                 // wide probe grid: dimensions, cell count
     grid_shift:array<vec4u,3>,   // per level: slot of cell 0, now in the low half and in the frame before in the high half
     grid_old:array<vec4f,3>,     // per level: origin in the frame before, whether it left records
     grid_reach:array<vec4f,3>,   // per level: centre, which moves smoothly where the grid moves by cells, and cells the edge fades over
     terrain_wide:vec4f,          // wide terrain samples: xz origin, metres between them
     origin:vec4f,        // how far the origin of a streamed world has moved since the level opened, in metres
+    shadow_book:vec4u,   // overflow local shadow book in clusters: faces offset, views offset, active views, reserved
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(22) var sky_image:texture_2d<f32>;

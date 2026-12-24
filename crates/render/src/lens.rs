@@ -290,6 +290,7 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         let clip=Mat4::perspective_rh(1.,1.6,0.1,500.)*Mat4::look_at_rh(vec3(3.,2.,9.),vec3(1.,1.,0.),Vec3::Y);
         let mut last=Frame{eye:vec4(3.,2.,9.,4.),view:vec4(1.,1.,0.,3.9),weather:vec4(1.,0.4,0.,-0.6),aerial:vec4(1.,2.,-0.6,3.),clip,..Default::default()};
         last.bends[0].base=vec4(5.,0.,6.,2.);
+        last.bends[world::MAX_BENDS-1].base=vec4(-3.,1.,9.,0.5);
         // A world that stays where it is keeps every bit.
         let bits=|f:&Frame|bytemuck::bytes_of(f).to_vec();
         assert_eq!(bits(&settle(&last,Vec4::ZERO)),bits(&last));
@@ -298,6 +299,7 @@ pub(crate) fn place(rect:[f32;4],[w,h]:[u32;2])->[u32;4]{
         assert_eq!((now.eye,now.view,now.origin),(last.eye+by,last.view+by,by));
         assert_eq!((now.weather.w,now.aerial.z,now.bends[0].base),(-64.6,-64.6,last.bends[0].base+by));
         assert_eq!(now.bends[1].base,last.bends[1].base+by);
+        assert_eq!(now.bends[world::MAX_BENDS-1].base,last.bends[world::MAX_BENDS-1].base+by);
         for p in [vec3(0.,0.,0.),vec3(4.,1.,-7.),vec3(-30.,8.,-60.)]{
             let old=last.clip.project_point3(p);
             assert!(now.clip.project_point3(p+by.truncate()).abs_diff_eq(old,2e-5),"{p}");

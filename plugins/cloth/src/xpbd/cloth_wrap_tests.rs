@@ -309,7 +309,8 @@ fn a_fine_mesh_without_room_stays_stiff_instead_of_failing() {
     let (coarse, faces) = panel(4, |_, _| 0.);
     let mut sim = PresentationSim::default();
     sim.register_cloth(LOW, &coarse, &faces, ClothParams::default(), vec![], None, None).unwrap();
-    for vertices in [1000, 900_000, 2000] {
+    // 5_000_000 vertices = 320 MiB ping-pong bank, exceeding the lifted 256 MiB budget.
+    for vertices in [1000, 5_000_000, 2000] {
         sim.reserved_fine.push(Reserved { model: 0, piece: 0, cloth: 0, vertices, offset: 0 });
     }
     let mut rows = 4;
@@ -321,6 +322,24 @@ fn a_fine_mesh_without_room_stays_stiff_instead_of_failing() {
     assert_eq!(sim.reserved_fine[0].offset, coarse_end);
     assert_eq!(sim.reserved_fine[1].offset, coarse_end + 2 * 1000 * 32);
     assert_eq!(rows * 16, (coarse_end + 2 * 3000 * 32) as usize);
+
+    // 900_000 vertices (57.6 MiB) exceeds the legacy 32 MiB cap, fits under 256 MiB,
+    // and stays stiff cleanly when clamped to a smaller runtime device storage limit.
+    let mut lifted = PresentationSim::default();
+    lifted.register_cloth(LOW, &coarse, &faces, ClothParams::default(), vec![], None, None).unwrap();
+    lifted.reserved_fine.push(Reserved { model: 0, piece: 0, cloth: 0, vertices: 900_000, offset: 0 });
+    let mut lifted_rows = 4;
+    lifted.reserve_banks(&mut lifted_rows).unwrap();
+    assert_eq!(lifted.reserved_fine.len(), 1);
+    assert_eq!(lifted.report()["stiffFine"], 0);
+
+    let mut clamped = PresentationSim::default();
+    clamped.register_cloth(LOW, &coarse, &faces, ClothParams::default(), vec![], None, None).unwrap();
+    clamped.reserved_fine.push(Reserved { model: 0, piece: 0, cloth: 0, vertices: 900_000, offset: 0 });
+    let mut clamped_rows = 4;
+    clamped.reserve_banks_with_limit(&mut clamped_rows, 32 * 1024 * 1024).unwrap();
+    assert!(clamped.reserved_fine.is_empty());
+    assert_eq!(clamped.report()["stiffFine"], 1);
 }
 
 /// Two small cloths share a dispatch, and the third is too large for that. The panels are curved,

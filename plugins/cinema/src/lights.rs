@@ -6,9 +6,9 @@ use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet};
 use timeline::{Shot, Track};
 
-/// Matches `render::lighting::clusters::MAX_LAMPS` (`256`), the renderer's
+/// Matches `render::lighting::clusters::MAX_LAMPS` (`1024`), the renderer's
 /// active local light capacity.
-pub(super) const MAX_LOCAL_LIGHTS: usize = 256;
+pub(super) const MAX_LOCAL_LIGHTS: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]

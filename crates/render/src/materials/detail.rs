@@ -16,10 +16,10 @@ pub(super) struct Detail {
     banks: [Option<Bank>; 2],
     /// Which material holds each pair of each bank.
     owners: [Vec<Option<u32>>; 2],
-    /// Per material, the pair it draws from.
-    pairs: [u8; MAX_LAYERS],
+    /// Per material, the pair it draws from (`u16` supports > 255 pairs on desktop GPUs).
+    pairs: Vec<u16>,
     /// Per material with detail, the state of its common 512 array.
-    pub(super) base: [[f32; 4]; MAX_LAYERS],
+    pub(super) base: Vec<[f32; 4]>,
     // A bank may have been allocated by a partial or cancelled packet.
     // Bind it on the next publication, never expose partial residency.
     rebind: bool,
@@ -57,8 +57,8 @@ impl Detail {
             layout,
             plan,
             banks: [None, None],
-            pairs: [0; MAX_LAYERS],
-            base: [[0.; 4]; MAX_LAYERS],
+            pairs: vec![0; MAX_LAYERS],
+            base: vec![[0.; 4]; MAX_LAYERS],
             rebind: false,
             pending: None,
             interrupted: None,
@@ -145,7 +145,7 @@ impl Materials {
         if self.detail.plan.whole {
             return;
         }
-        let held = self.parameters.map(|p| p[0] as u32);
+        let held: Vec<u32> = self.parameters.iter().map(|p| p[0] as u32).collect();
         self.detail.plan.rank(demand, |s| held[s]);
     }
     pub fn detail_whole(&self) -> bool {
@@ -168,8 +168,8 @@ impl Materials {
     }
 
     /// Encode the physical pair separately from the 8 semantic flag bits.
-    /// Their packed value and every legal resolution are exact as f32.
-    fn resident_params(pair: u8, edge: u32, flags: u32) -> [f32; 4] {
+    /// `(pair << 8) | (flags & 255)` fits in 24 bits (exact in f32 for all `u16` pairs).
+    fn resident_params(pair: u16, edge: u32, flags: u32) -> [f32; 4] {
         [
             edge as f32,
             0.,
@@ -241,7 +241,7 @@ impl Materials {
     }
     /// A pair for `slot` at bank `i`: a free one, or the one of the least
     /// important material the plan has moved elsewhere.
-    fn claim(&mut self, d: &w::Device, q: &w::Queue, i: usize, slot: u32) -> Option<u8> {
+    fn claim(&mut self, d: &w::Device, q: &w::Queue, i: usize, slot: u32) -> Option<u16> {
         self.allocate(d, i);
         let free = self.detail.owners[i].iter().position(Option::is_none);
         let pair = match free {
@@ -253,7 +253,7 @@ impl Materials {
             }
         };
         self.detail.owners[i][pair] = Some(slot);
-        Some(pair as u8)
+        Some(pair as u16)
     }
     /// Give up a material's pair. From 2048 it keeps its own lower levels at
     /// 1024 when there is room, otherwise it draws the common array again.
@@ -303,11 +303,11 @@ impl Materials {
             self.detail.interrupted = Some(p.slot);
         }
         self.detail.cancel();
-        let held = self.parameters.map(|p| p[0] as u32);
+        let held: Vec<u32> = self.parameters.iter().map(|p| p[0] as u32).collect();
         self.detail.plan.assign(|s| held[s]);
         let old = std::mem::replace(&mut self.detail.banks, [None, None]);
         let had = old.iter().any(Option::is_some);
-        let pairs = self.detail.pairs;
+        let pairs = self.detail.pairs.clone();
         self.detail.owners = room.map(|n| vec![None; n as usize]);
         if had {
             self.allocate(d, 0);
@@ -332,8 +332,8 @@ impl Materials {
             let (a, b) = (old[from].as_ref().unwrap(), self.detail.banks[i].as_ref().unwrap());
             self.copy_pair(&mut e, (&a.texture, u32::from(pairs[s])), (&b.texture, pair as u32), held[s], (from - i) as u32);
             self.detail.evictions += u64::from(from != i);
-            self.detail.pairs[s] = pair as u8;
-            self.parameters[s] = Self::resident_params(pair as u8, DETAIL_EDGES[i], self.parameters[s][2] as u32);
+            self.detail.pairs[s] = pair as u16;
+            self.parameters[s] = Self::resident_params(pair as u16, DETAIL_EDGES[i], self.parameters[s][2] as u32);
         }
         q.submit(Some(e.finish()));
         self.publish(q);
@@ -357,7 +357,7 @@ impl Materials {
         Ok(self.held(index) < edge && self.detail.plan.target[index] == edge)
     }
 
-    fn publish_detail(&mut self, q: &w::Queue, slot: u32, edge: u32, flags: u32, pair: u8) -> bool {
+    fn publish_detail(&mut self, q: &w::Queue, slot: u32, edge: u32, flags: u32, pair: u16) -> bool {
         let s = slot as usize;
         if self.held(s) > 512 {
             let i = Layout::bank(self.held(s)).unwrap();
@@ -443,8 +443,8 @@ impl Materials {
         self.detail.owners[i][pair] = Some(slot);
         let s = slot as usize;
         self.detail.base[s] = self.parameters[s];
-        self.detail.pairs[s] = pair as u8;
-        self.parameters[s] = Self::resident_params(pair as u8, edge, flags);
+        self.detail.pairs[s] = pair as u16;
+        self.parameters[s] = Self::resident_params(pair as u16, edge, flags);
         true
     }
     pub(super) fn base_of(&self, slot: u32) -> [f32; 4] {

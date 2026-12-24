@@ -265,7 +265,7 @@ mod live_shader_tests {
                 let rtt_uv=clamp(v.uv,vec2f(0.),vec2f(1.));
                 let picture=textureSampleGrad(rtt_targets,rtt_sampler,rtt_uv,i32(rtt_idx),ds,dt);
                 glow=v.dye.xyz*picture.rgb;
-                picture_change=select(0.,picture.a,(f.rtt.y&(16u<<rtt_idx))!=0u);
+                picture_change=select(0.,picture.a,(f.rtt.y&(65536u<<rtt_idx))!=0u);
             }
         }"#,
                 );

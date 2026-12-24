@@ -13,13 +13,16 @@ pub(crate) fn fixed_signature(m:&Manifest,base:&[u8],visual_bytes:usize)->String
     world::fingerprint(&(m.version,geometry,pages,&m.prototypes,&m.prototype_hierarchy,&m.proxies,&m.lights,&m.labels))
 }
 
+/// Maximum static box proxies admitted in a scenery manifest.
+pub(crate) const MAX_MANIFEST_PROXIES:usize=32_768;
+
 pub(crate) fn check_manifest(manifest:&Manifest,native:bool)->Result<(),String>{
     let max_page_id=art::refinement::Limits::for_native(native).max_page_id;
     // The players search the list by ID, so it is in order.
     if manifest.version!=1||manifest.pages.is_empty()||manifest.pages[0].id!=0||manifest.pages.len()>max_page_id as usize
       ||manifest.pages.iter().any(|p|p.id>=max_page_id||p.id>0&&((p.id>=32)!=(p.visual_vertices>0)))
       ||!manifest.pages.is_sorted_by(|a,b|a.id<b.id)
-      ||manifest.proxies.len()>2048||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
+      ||manifest.proxies.len()>MAX_MANIFEST_PROXIES||manifest.lights.len()>crate::lighting::clusters::MAX_LAMPS{return Err("incompatible scenery manifest".into())}
     Ok(())
 }
 
@@ -322,7 +325,7 @@ impl Resources{
         if estimate>=c.fine[3]as f32*0.64&&!self.requests.contains(&page){self.requests.push(page)}
     }
     if let Some(visuals)=&mut self.visuals{
-        let budget=4096usize.saturating_sub(self.manifest.proxies.len()+extra);
+        let budget=(crate::lighting::TRACE_BASE as usize/2).saturating_sub(self.manifest.proxies.len()+extra);
         visuals.update(q,&self.manifest.visuals,state,sight,alpha,reset,audit,budget,custom);
         self.requests.extend(visuals.requests());
     }
@@ -394,6 +397,26 @@ mod tests {
         assert!(check_manifest(&manifest, true).is_ok());
 
         manifest.pages[1].id = art::refinement::NATIVE_MAX_PAGE_ID;
+        assert!(check_manifest(&manifest, true).is_err());
+    }
+
+    #[test]
+    fn check_manifest_accepts_up_to_32768_proxies() {
+        let mut manifest = Manifest {
+            version: 1,
+            pages: vec![Page { id: 0, name: "foundation".into(), ..Default::default() }],
+            proxies: vec![BoxProxy::default(); 2_049],
+            ..Default::default()
+        };
+        assert!(check_manifest(&manifest, false).is_ok());
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.proxies.resize(MAX_MANIFEST_PROXIES, BoxProxy::default());
+        assert!(check_manifest(&manifest, false).is_ok());
+        assert!(check_manifest(&manifest, true).is_ok());
+
+        manifest.proxies.push(BoxProxy::default());
+        assert!(check_manifest(&manifest, false).is_err());
         assert!(check_manifest(&manifest, true).is_err());
     }
 }

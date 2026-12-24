@@ -90,7 +90,9 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
     let t=uv*vec2f(n)-.5;
     let o=vec2i(floor(t));
     let w=t-floor(t);
-    let layer=i32((code-1u)>>1u);
+    let layer_u=(code-1u)>>1u;
+    if layer_u>=textureNumLayers(light_profiles)||layer_u>=256u{return vec3f(1.);}
+    let layer=i32(layer_u);
     var c:array<vec3f,4>;
     for(var i=0;i<4;i++){
         var q=o+vec2i(i&1,i>>1u);
@@ -102,7 +104,7 @@ fn lamp_profile(light:OESceneLamp,wi:vec3f)->vec3f{
     if projected{return shape;}
     // art::scene::Radiance::local's spot normalization, undone.
     let cone=min(2./(1.-(light.direction.w+light.cone.x)*.5),32.);
-    return shape*(lamp_tables.gains[layer>>2u][layer&3]/cone);
+    return shape*(lamp_tables.gains[layer_u>>2u][layer_u&3u]/cone);
 }
 fn source_power(light:OESceneLamp,wi:vec3f,dd:f32)->vec3f{return oe_source_power(light,wi,dd)*lamp_profile(light,wi);}
 fn local_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f)->f32{
@@ -116,12 +118,13 @@ struct LampView { clip:mat4x4f, rect:vec4f, lens:vec4f } // atlas UV origin and 
 // A view as the book holds it: shadows::View packs the tile's origin in
 // 16-texel steps and the base-two logarithms of the atlas and tile edges.
 struct LampEntry { clip:mat4x4f, tile:u32, near:f32, far:f32, tan:f32 }
-// faces: a 16-bit view + 1 per lamp face.
+// faces: a 16-bit view + 1 per lamp face for the first 256 lamps; lamps
+// 256..1024 and views 512..2048 overflow into `clusters` via `f.shadow_book`.
 struct LampBook { faces:array<vec4u,192>, views:array<LampEntry,512> }
 @group(0) @binding(44) var<uniform> lamp_book:LampBook;
 // lobes: area.wgsl's highlight table. gains: light profile layers'
-// photometric gains (light_profiles.rs). Written once.
-struct LampTables { lobes:array<vec4u,576>, gains:array<vec4f,8> }
+// photometric gains (light_profiles.rs, up to 256 layers). Written once.
+struct LampTables { lobes:array<vec4u,576>, gains:array<vec4f,64> }
 @group(0) @binding(46) var<uniform> lamp_tables:LampTables;
 // Powers of two scale exactly: the same rectangle shadows::View::rect gives.
 fn lamp_unpack(e:LampEntry)->LampView{
@@ -133,8 +136,22 @@ fn lamp_unpack(e:LampEntry)->LampView{
 const LOCAL_SOFT_BIT:u32=256u;
 const LOCAL_MAPS_BIT:u32=1024u;
 fn lamp_view(index:u32,face:u32)->u32{
-    let i=index*6u+face;
-    return (lamp_book.faces[i/8u][(i/2u)%4u]>>(16u*(i%2u)))&0xffffu;
+    if index<256u{
+        let i=index*6u+face;
+        return (lamp_book.faces[i/8u][(i/2u)%4u]>>(16u*(i%2u)))&0xffffu;
+    }
+    if f.shadow_book.x==0u{return 0u;}
+    let rel=(index-256u)*6u+face;
+    return (clusters[f.shadow_book.x+rel/2u]>>(16u*(rel%2u)))&0xffffu;
+}
+fn lamp_entry_at(v_idx:u32)->LampEntry{
+    if v_idx<512u{return lamp_book.views[v_idx];}
+    let b=f.shadow_book.y+(v_idx-512u)*20u;
+    let c0=vec4f(bitcast<f32>(clusters[b]),bitcast<f32>(clusters[b+1u]),bitcast<f32>(clusters[b+2u]),bitcast<f32>(clusters[b+3u]));
+    let c1=vec4f(bitcast<f32>(clusters[b+4u]),bitcast<f32>(clusters[b+5u]),bitcast<f32>(clusters[b+6u]),bitcast<f32>(clusters[b+7u]));
+    let c2=vec4f(bitcast<f32>(clusters[b+8u]),bitcast<f32>(clusters[b+9u]),bitcast<f32>(clusters[b+10u]),bitcast<f32>(clusters[b+11u]));
+    let c3=vec4f(bitcast<f32>(clusters[b+12u]),bitcast<f32>(clusters[b+13u]),bitcast<f32>(clusters[b+14u]),bitcast<f32>(clusters[b+15u]));
+    return LampEntry(mat4x4f(c0,c1,c2,c3),clusters[b+16u],bitcast<f32>(clusters[b+17u]),bitcast<f32>(clusters[b+18u]),bitcast<f32>(clusters[b+19u]));
 }
 // Radius of the disc or sphere the soft filter assumes for a source. Matches
 // world::illumination::Source::penumbra_radius.
@@ -240,8 +257,8 @@ fn lamp_visibility(index:u32,light:OESceneLamp,p:vec3f,n:vec3f,soft:bool,allow_m
         let ray=p-origin;
         let spot=light.cone.x>0.;
         let v=lamp_view(index,select(oe_shadow_face(ray),0u,spot));
-        if v!=0u{
-            let view=lamp_unpack(lamp_book.views[v-1u]);
+        if v!=0u&&(v<=512u||f.shadow_book.y!=0u){
+            let view=lamp_unpack(lamp_entry_at(v-1u));
             let direction=ray*inverseSqrt(max(1e-8,dot(ray,ray)));
             let axial=select(max(abs(ray.x),max(abs(ray.y),abs(ray.z))),dot(ray,light.direction.xyz),spot);
             let metre=2.*max(0.,axial)*view.lens.w/view.lens.x;

@@ -1,4 +1,4 @@
-//! Keep an allocation-free journal as the renderer actually encodes a frame.
+//! Keep a lightweight pass journal as the renderer encodes a frame.
 //! Expand it only on explicit inspection. Cross-frame references are labelled
 //! by physical object, never by which frame a delayed GPU timer came from.
 use super::*;
@@ -40,45 +40,34 @@ pub(super) enum Pass {
     Overlay,
     Debug,
 }
+#[derive(Default)]
 pub(super) struct Journal {
-    order: [Pass; 96],
-    used: usize,
-}
-impl Default for Journal {
-    fn default() -> Self {
-        Self {
-            order: [Pass::default(); 96],
-            used: 0,
-        }
-    }
+    order: Vec<Pass>,
 }
 impl Journal {
     pub fn has_refraction(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::Refraction))
+        self.order.iter().any(|p| matches!(p, Pass::Refraction))
     }
     pub fn has_scene_fade(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::SceneFade))
+        self.order.iter().any(|p| matches!(p, Pass::SceneFade))
     }
     pub fn has_subsurface(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::Subsurface))
+        self.order.iter().any(|p| matches!(p, Pass::Subsurface))
     }
     pub fn has_depth_prepass(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::Depth))
+        self.order.iter().any(|p| matches!(p, Pass::Depth))
     }
     pub fn has_visbuffer(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::VisRaster))
+        self.order.iter().any(|p| matches!(p, Pass::VisRaster))
     }
     pub fn has_custom_gbuf(&self) -> bool {
-        self.order[..self.used].iter().any(|p| matches!(p, Pass::CustomGbuf))
+        self.order.iter().any(|p| matches!(p, Pass::CustomGbuf))
     }
     pub fn add(&mut self, pass: Pass) {
-        if self.used < self.order.len() {
-            self.order[self.used] = pass;
-            self.used += 1;
-        }
+        self.order.push(pass);
     }
     pub fn native_stages_for(&self, index: usize) -> Vec<&'static str> {
-        self.order[..self.used]
+        self.order
             .iter()
             .filter_map(|p| match *p {
                 Pass::NativePlugin(i, stage) if i == index => Some(stage.name()),
@@ -329,7 +318,7 @@ impl Renderer {
         let mut final_scene = "scene".to_owned();
         let mut shown = "current";
         let mut prepass = false;
-        for pass in self.journal.order.iter().take(self.journal.used) {
+        for pass in &self.journal.order {
             match *pass {
                 Pass::Visibility => out.stage(
                     "visibility",
@@ -690,5 +679,32 @@ impl Renderer {
             }
         }
         out.finish(self.frames, self.last_tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_records_past_96_passes_without_dropping() {
+        let mut journal = Journal::default();
+        for slot in 0..16 {
+            journal.add(Pass::Rtt(slot));
+        }
+        for i in 0..64 {
+            journal.add(Pass::Program(i));
+        }
+        for _ in 0..32 {
+            journal.add(Pass::Shadow(0));
+        }
+        // Push passes well past the old 96-pass ceiling.
+        journal.add(Pass::Refraction);
+        journal.add(Pass::VisRaster);
+        journal.add(Pass::NativePlugin(3, crate::plugin::RenderStage::Overlay));
+        assert_eq!(journal.order.len(), 115);
+        assert!(journal.has_refraction());
+        assert!(journal.has_visbuffer());
+        assert_eq!(journal.native_stages_for(3), vec!["overlay"]);
     }
 }

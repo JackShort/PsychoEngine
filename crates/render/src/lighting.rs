@@ -71,6 +71,8 @@ pub struct Frame {
     pub terrain_wide:Vec4,
     /// How far the origin of a streamed world has moved since the level opened, in metres. See `lens::settle`.
     pub origin:Vec4,
+    /// Overflow local shadow book in `clusters`: [faces_word_offset, views_word_offset, active_views, 0].
+    pub shadow_book:[u32;4],
 }
 impl Default for Frame{
     fn default()->Self{Self::zeroed()}
@@ -403,7 +405,21 @@ impl Transport{
    Self::new_with_water(d,manifest,compact,t,env,None,mesh)
  }
  /// Construct `Transport` using a plugin-supplied static `WaterField` for GI terrain sand fraction.
- pub fn new_with_water(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,water_field:Option<Box<dyn world::plugin::services::WaterField>>,mut mesh:crate::traced::Mesh)->Self{
+ pub fn new_with_water(d:&w::Device,manifest:&Manifest,compact:bool,t:&world::Terrain,env:&world::Environment,water_field:Option<Box<dyn world::plugin::services::WaterField>>,mesh:crate::traced::Mesh)->Self{
+   let tier=if compact{crate::tier::Tier::Compact}else{crate::tier::Tier::Standard};
+   Self::new_for_tier(d,manifest,tier,t,env,water_field,mesh)
+ }
+ /// Construct `Transport` with tier-aware reflection probe resolution (8 px Mobile/Compact,
+ /// 18 px Standard, 64 px High/Ultra).
+ pub fn new_for_tier(d:&w::Device,manifest:&Manifest,tier:crate::tier::Tier,t:&world::Terrain,env:&world::Environment,water_field:Option<Box<dyn world::plugin::services::WaterField>>,mut mesh:crate::traced::Mesh)->Self{
+   let compact=tier.compact();
+   let world_tier=match tier{
+       crate::tier::Tier::Mobile=>world::RenderTier::Mobile,
+       crate::tier::Tier::Compact=>world::RenderTier::Compact,
+       crate::tier::Tier::Standard=>world::RenderTier::Standard,
+       crate::tier::Tier::High=>world::RenderTier::High,
+       crate::tier::Tier::Ultra=>world::RenderTier::Ultra,
+   };
    let water_y=env.water_y;
    let probe_capacity=(d.limits().max_texture_array_layers as usize/6).clamp(1,world::reflections::MAX_PROBES);
    let all_probes=env.reflection_probes.clone();
@@ -411,7 +427,7 @@ impl Transport{
    let probes:Vec<_>=active_probe_indices.iter().map(|&i|all_probes[i].clone()).collect();
    // The compute producer writes six 2D array slices per probe while the forward
    // pass reads the exact same texture as a hardware-filtered cubemap array.
-   let side=if probes.is_empty(){1}else{world::reflections::resolution(compact)};
+   let side=if probes.is_empty(){1}else{world::reflections::resolution_for_tier(world_tier)};
    let layers=probes.len().max(1) as u32 * 6;
    let name="local radiance";
    let texture=d.create_texture(&w::TextureDescriptor{
@@ -440,8 +456,9 @@ impl Transport{
    let hardware=crate::ray_query::enabled(d).then(||crate::ray_query::Scene::new(d,mesh.rows.len(),&mesh));
    let traced=Traced{capacity:mesh.rows.len(),rows:mesh.rows.len(),tree:mesh.tree,albedo_cache:Default::default(),tlas_refits:0,reason:None,active:false,dirty:false,summary:{mesh.rows=vec![];mesh}};
    let lights=empty(d,"local lights",common|B::UNIFORM,clusters::MAX_LAMPS*std::mem::size_of::<Radiance>());
-   // Decals keep their grid and rows after the light clusters.
-   let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS)*4);
+   // Decals keep their grid, rows, and relief links after the light clusters,
+   // followed by the overflow local shadow book for lamps 256..1024 and views 512..2048.
+   let cluster_words=empty(d,"light clusters",common,(clusters::WORDS+crate::decals::WORDS+crate::shadows::OVERFLOW_WORDS)*4);
    let tiles=empty(d,"world light assignment",common|B::UNIFORM,16*16*32);
    let heights=upload(d,"terrain heights",common,&terrain);
    let changes=empty(d,"probes to update",common,count*4);
@@ -966,7 +983,8 @@ impl Transport{
         required_limits:adapter.limits(),..Default::default()
     })) else { return; };
     let mut env=world::Environment::default();
-    for i in 0..70{
+    let total_probes=world::reflections::MAX_PROBES+10;
+    for i in 0..total_probes{
         env.reflection_probes.push(world::reflections::ReflectionProbe{
             id:format!("probe_{i}"),
             center:[i as f32*20.,2.,0.],
@@ -992,8 +1010,8 @@ impl Transport{
     assert_eq!(f.reflection_counts,[expected_cap as u32,side,expected_cap as u32*6*side*side,0]);
     let report=transport.summary();
     assert_eq!(report["reflections"]["viewDimension"],"cube-array");
-    assert_eq!(report["reflections"]["totalProbes"],70);
-    assert_eq!(report["reflections"]["culled"],70-expected_cap);
+    assert_eq!(report["reflections"]["totalProbes"],total_probes);
+    assert_eq!(report["reflections"]["culled"],total_probes-expected_cap);
     assert_eq!(report["reflections"]["probes"][0]["id"],"probe_0");
 
     // Steady-state frame 1 at same focus: round-robin updates a batch of 8 probes starting at layer 0.
@@ -1006,7 +1024,7 @@ impl Transport{
     assert_eq!(f.reflection_counts[2],8*6*side*side);
     assert_eq!(f.reflection_counts[3],8*6);
 
-    // Moving focus to the far end (x = 1380) culls probe_0, activates probe_69, and triggers a full trace.
+    // Moving focus to the far end culls probe_0, activates the last probe, and triggers a full trace.
     // Once nothing changes for a while, one volume every 16 frames remains.
     let mut rested=0;
     for i in 3..163{
@@ -1017,15 +1035,17 @@ impl Transport{
     assert_eq!(rested,2*6*side*side);
 
     f.counts[3]=163;
-    transport.update(&q,&mut f,vec3(1380.,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
+    let far_x=(total_probes-1)as f32*20.;
+    transport.update(&q,&mut f,vec3(far_x,2.,0.),&terrain,env.water_y,&[],&[],&[],false,0,(0,&[]),false);
     assert_eq!(f.reflection_counts[2],expected_cap as u32*6*side*side);
     assert_eq!(f.reflection_counts[3],0);
     let far_ids:Vec<&str>=transport.probes.iter().map(|p|p.id.as_str()).collect();
-    assert!(far_ids.contains(&"probe_69")&&!far_ids.contains(&"probe_0"));
+    let last_id=format!("probe_{}",total_probes-1);
+    assert!(far_ids.contains(&last_id.as_str())&&!far_ids.contains(&"probe_0"));
 
-    // Real GPU verification: write a distinct color into cubemap slice (probe 35, face +X) via the
-    // D2Array storage view and sample it back via the hardware texture_cube_array view.
-    let probe_idx=35u32.min(expected_cap as u32 - 1);
+    // Real GPU verification: write a distinct color into cubemap slice (high slot past old 64 cap on 2048-layer GPUs)
+    // via the D2Array storage view and sample it back via the hardware texture_cube_array view.
+    let probe_idx=(expected_cap as u32 - 1).min(300);
     let shader_src=format!(r#"
 @group(0) @binding(0) var dst_arr: texture_storage_2d_array<rgba16float, write>;
 @compute @workgroup_size(1) fn write_probe() {{
@@ -1390,5 +1410,11 @@ impl Transport{
         let (buffer,first)=hw.triangle_rows();
         assert_eq!(read(buffer,first,rows.len()),rows);
     }
+ }
+ #[test]fn frame_uniform_size_stays_within_webgpu_budget(){
+    let bytes=std::mem::size_of::<Frame>();
+    assert_eq!(bytes,38_768);
+    assert!(bytes<49_152,"Frame uniform exceeds 49,152 B headroom: {bytes} B");
+    assert!(bytes<=65_536,"Frame uniform exceeds 64 KiB WebGPU limit: {bytes} B");
  }
 }

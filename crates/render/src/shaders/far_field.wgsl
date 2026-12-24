@@ -22,7 +22,7 @@ struct U {
     origin_cell: vec4i,
     world_phase: vec4f,
     bend: vec4u,
-    bends: array<FarBend, 16>,
+    bends: array<FarBend, 128>,
     // Sun cascades, as in global.wgsl: near, far, two distant, detail.
     sun_clip: array<mat4x4f, 5>,
     sun_pitch: vec4f, // texel size in metres of the first four
@@ -176,10 +176,20 @@ fn bend_local(d:vec3f,turn:vec4f)->vec3f{
 fn bend_stir(p:vec3f)->f32{
     if (u.bend.z|u.bend.w)==0u{return 0.;}
     var most=0.;
-    for(var i=0u;i<16u;i++){
-        let heat=f32((select(u.bend.w,u.bend.z,i<8u)>>((i&7u)*4u))&15u)*(1./15.);
-        if heat<=most{continue;}
+    let cur=min(u.bend.x,64u);
+    let prev=min(u.bend.y,64u);
+    for(var i=0u;i<cur;i++){
         let b=u.bends[i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
+        let q=bend_local(p-b.base.xyz,b.turn);
+        let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
+        most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
+    }
+    for(var i=0u;i<prev;i++){
+        let b=u.bends[64u+i];
+        let heat=b.reach.w;
+        if heat<=most{continue;}
         let q=bend_local(p-b.base.xyz,b.turn);
         let gap=length(max(vec3f(abs(q.x)-b.size.x,max(q.y-b.size.y,-q.y),abs(q.z)-b.size.z),vec3f(0.)));
         most=max(most,heat*(1.-smoothstep(b.size.w,b.size.w+.35,gap)));
@@ -201,7 +211,7 @@ fn foliage_press(p:vec3f,weight:f32,b:FarBend)->vec3f{
 }
 fn tuft_press(at: vec3f, weight: f32, first: u32, count: u32) -> vec3f {
     var p = at;
-    for (var i = 0u; i < min(count, 8u); i++) {
+    for (var i = 0u; i < min(count, 64u); i++) {
         p = foliage_press(p, weight, u.bends[first + i]);
     }
     return p;
@@ -231,7 +241,7 @@ fn shape(p: vec3f, n: vec3f, centre: vec4f, q: vec4f, half: vec4f, mat: vec4f) -
     var before = swayed;
     if mode > 1.5 && (u.bend.x | u.bend.y) != 0u {
         world = tuft_press(swayed, blade_h * blade_h, 0u, u.bend.x);
-        before = tuft_press(swayed, blade_h * blade_h, 8u, u.bend.y);
+        before = tuft_press(swayed, blade_h * blade_h, 64u, u.bend.y);
     }
     let normal = rotate(q, normalize(n / max(half.xyz, vec3f(0.001))));
     var v: V;

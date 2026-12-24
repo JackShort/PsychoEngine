@@ -525,12 +525,22 @@ mod tests {
         let source = "return {step(f){return f.tick===40?{actors:{lantern:{light:{lumens:900}}}}:{}}}";
         let mut p = world::fixtures::example();
         p.game.terrain = Some(serde_json::from_value(json!({"form":"flat","water":"dry"})).unwrap());
+        let mut stamps = Vec::new();
+        let mut left = count;
+        let mut batch = 0u32;
+        while left > 0 {
+            let take = left.min(64);
+            let id = if batch == 0 { "post".to_string() } else { format!("post{batch}") };
+            stamps.push(json!({"id":id,"prefab":"post","count":take,"seed":4+batch,"margin":2,"lift":3}));
+            left -= take;
+            batch += 1;
+        }
         p.game.play = Some(serde_json::from_value(json!({"state":{},"physics":{"gravity":[0,0,0]},"levels":{
             "version":1,"initial":"start","shared":["camera","hero","moon"],"references":["hero","lantern"],"scenes":{"start":{}},
             "cells":{"size":32,"origins":{"start":[0,0,0]},"focus":"hero",
                 "stream":{"extent":{"min":[-20,0,-4],"max":[20,0,4]},"assign":true,
                     "budget":{"maxLive":25,"loadsPerTick":4,"maxEntities":4096,"maxParked":32},
-                    "stamps":[{"id":"post","prefab":"post","count":count,"seed":4,"margin":2,"lift":3}]}}}}))
+                    "stamps":stamps}}}}))
         .unwrap());
         p.scene.prefabs = serde_json::from_value(json!({"post":{"Light":{"color":"#ffffff","lumens":100,"radius":8,"shadow":"map"}}})).unwrap();
         p.scene.entities = serde_json::from_value(json!([
@@ -738,7 +748,7 @@ mod tests {
 
     #[test]
     fn a_full_list_keeps_the_nearest_lamps_and_dims_the_last() {
-        let (shell, mut run) = town(40);
+        let (shell, mut run) = town(130);
         let w = run.stream_world().unwrap();
         let mut lamps = Lamps::new(&shell, Some(&w));
         let mut last = look(&mut lamps, &run);

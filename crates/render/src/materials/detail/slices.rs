@@ -83,7 +83,7 @@ pub(super) struct Pending {
     pub(super) slot: u32,
     /// The pair it writes to, reserved until the last row lands.
     pub(super) bank: usize,
-    pub(super) pair: u8,
+    pub(super) pair: u16,
     pub(super) scratch: Vec<u8>,
     flags: u32,
     cursor: Cursor,

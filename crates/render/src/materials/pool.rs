@@ -37,28 +37,28 @@ pub fn split(count: [u32; 2], bytes: usize, pair: [usize; 2], most: u32) -> [u32
 }
 
 pub struct Plan {
-    want: [u32; MAX_LAYERS],
-    least: [f32; MAX_LAYERS],
-    score: [f32; MAX_LAYERS],
-    seen: [bool; MAX_LAYERS],
+    want: Vec<u32>,
+    least: Vec<f32>,
+    score: Vec<f32>,
+    seen: Vec<bool>,
     /// Pairs of each edge the pool holds.
     pub room: [u32; 2],
     /// The edge each material should hold now.
-    pub target: [u32; MAX_LAYERS],
+    pub target: Vec<u32>,
     /// Everything fits, so nothing is ever ranked.
     pub whole: bool,
 }
 
 impl Plan {
     pub fn new(layers: &[Layer], layout: &Layout, bytes: usize, pair: [usize; 2], most: u32) -> Self {
-        let want = layout.edges.map(u32::from);
+        let want: Vec<u32> = layout.edges.iter().map(|&e| u32::from(e)).collect();
         let mut out = Self {
+            target: want.clone(),
             want,
-            least: [0.; MAX_LAYERS],
-            score: [0.; MAX_LAYERS],
-            seen: [false; MAX_LAYERS],
+            least: vec![0.; MAX_LAYERS],
+            score: vec![0.; MAX_LAYERS],
+            seen: vec![false; MAX_LAYERS],
             room: [0; 2],
-            target: want,
             whole: true,
         };
         for layer in layers {
@@ -79,7 +79,7 @@ impl Plan {
             let spare = (bytes - self.room[0] as usize * pair[0] - self.room[1] as usize * pair[1]) / pair[0];
             self.room[0] += halfway.min(spare as u32).min(most - self.room[0]);
         }
-        self.target = self.want;
+        self.target.copy_from_slice(&self.want);
     }
     /// Rank again for this frame's sizes on screen. `resident` is the edge
     /// each material holds.
@@ -99,7 +99,7 @@ impl Plan {
         if self.whole {
             return;
         }
-        self.target = [0; MAX_LAYERS];
+        self.target.fill(0);
         // The larger maps first. Those left over try for the smaller ones.
         for bank in [1, 0] {
             let edge = DETAIL_EDGES[bank];
@@ -133,7 +133,7 @@ mod tests {
     }
     fn step(p: &mut Plan, held: &mut [u32], demand: &[f32]) {
         p.rank(demand, |s| held.get(s).copied().unwrap_or(0));
-        for (h, t) in held.iter_mut().zip(p.target) {
+        for (h, &t) in held.iter_mut().zip(&p.target) {
             *h = t;
         }
     }

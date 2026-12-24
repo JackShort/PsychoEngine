@@ -13,16 +13,16 @@ use glam::{Mat4, Quat, Vec3};
 use serde_json::{Value, json};
 use world::{Presentation, Project, RuntimeDecals};
 
-/// Total decal row slots: up to 256 static scene decals + up to 256 dynamic runtime decals.
-pub const MAX: usize = 512;
+/// Total decal row slots: static scene decals + dynamic runtime decals.
+pub const MAX: usize = 4096;
 /// Words per row: three rows of the world to box matrix, colour and
 /// opacity, then shape, edge, roughness and surface slot, then emissive
 /// slot, emission, normal strength and metalness. A slot word is the slot
 /// plus one, zero for none. Roughness and metalness are -1 when unset.
 pub const ROW_WORDS: usize = 24;
 /// Decals kept per grid cell, in scene order. The compact profile keeps
-/// half as many, which bounds the loop in its forward pass.
-pub const CELL_LIMIT: usize = 16;
+/// a quarter as many, which bounds the loop in its forward pass.
+pub const CELL_LIMIT: usize = 32;
 pub const COMPACT_CELL_LIMIT: usize = 8;
 /// Two levels: 8 m cells to 64 m from the focus, 32 m cells to 256 m.
 pub const LEVELS: usize = 2;
@@ -30,10 +30,10 @@ const CELLS: usize = 16 * 16;
 /// The grid's share of the buffer: a header word for every cell of every
 /// cluster level, then the lists of the two levels in use, full; then rows.
 pub const GRID_WORDS: usize = clusters::LEVELS * CELLS + LEVELS * CELLS * CELL_LIMIT;
-/// After the rows, one word per material slot links it to its relief map.
+/// After the rows, two words per material slot link it to its relief map.
 /// See art::material::relief::link. The shader finds them at the row start
 /// plus MAX rows. Match LINKS in main.wgsl.
-pub const LINK_WORDS: usize = art::material::MAX_LAYERS;
+pub const LINK_WORDS: usize = art::material::MAX_LAYERS * 2;
 pub const WORDS: usize = GRID_WORDS + MAX * ROW_WORDS + LINK_WORDS;
 
 struct Site {
@@ -60,8 +60,8 @@ pub(crate) struct Decals {
     pub runtime: usize,
     /// Named surfaces that this level does not load.
     missing: std::collections::BTreeSet<String>,
-    /// The material links last written to the buffer.
-    links: Option<[u32; LINK_WORDS]>,
+    /// The material links last written to the buffer (flattened as `u32` words).
+    links: Option<Vec<u32>>,
 }
 impl Decals {
     pub fn new(p: &Project, compact: bool) -> Self {
@@ -323,12 +323,18 @@ impl Decals {
     /// The material links when they differ from those last written, with
     /// their word offset from the start of the cluster buffer. A new buffer
     /// comes with new decals, so its links are always written once.
-    pub fn links(&mut self, links: &[u32; LINK_WORDS]) -> Option<(usize, [u32; LINK_WORDS])> {
-        if self.links.as_ref() == Some(links) {
+    pub fn links(&mut self, links: &[[u32; 2]]) -> Option<(usize, Vec<u32>)> {
+        let mut flat = Vec::with_capacity(LINK_WORDS);
+        for &[w0, w1] in links.iter().take(art::material::MAX_LAYERS) {
+            flat.push(w0);
+            flat.push(w1);
+        }
+        flat.resize(LINK_WORDS, 0);
+        if self.links.as_ref() == Some(&flat) {
             return None;
         }
-        self.links = Some(*links);
-        Some((clusters::WORDS + GRID_WORDS + MAX * ROW_WORDS, *links))
+        self.links = Some(flat.clone());
+        Some((clusters::WORDS + GRID_WORDS + MAX * ROW_WORDS, flat))
     }
     pub fn report(&self, enabled: bool) -> Value {
         let grid = self.grid.report();
@@ -411,19 +417,19 @@ mod tests {
         assert!(d.active == 1 && inside(&d, 0, [0.9, 0.4, -0.9]));
     }
     #[test]
-    fn a_full_cell_keeps_the_first_sixteen_in_scene_order_and_compact_the_first_eight() {
-        let rows: Vec<Value> = (0..20).map(|_| json!({"at":[1.,0.,1.],"decal":{"size":[1.,1.,1.],"color":"#808080"}})).collect();
+    fn a_full_cell_keeps_the_first_thirty_two_in_scene_order_and_compact_the_first_eight() {
+        let rows: Vec<Value> = (0..40).map(|_| json!({"at":[1.,0.,1.],"decal":{"size":[1.,1.,1.],"color":"#808080"}})).collect();
         let p = project(json!(rows));
         let mut d = Decals::new(&p, false);
         d.update(true, true, [0., 0.], None, 0., pose(&p), none);
-        assert_eq!(listed(&d, 1., 1.), (0..16).collect::<Vec<u32>>());
-        assert_eq!(d.report(true)["overflow"], 4);
+        assert_eq!(listed(&d, 1., 1.), (0..CELL_LIMIT as u32).collect::<Vec<u32>>());
+        assert_eq!(d.report(true)["overflow"], 8);
         let mut compact = Decals::new(&p, true);
         compact.update(true, true, [0., 0.], None, 0., pose(&p), none);
-        assert_eq!(listed(&compact, 1., 1.), (0..8).collect::<Vec<u32>>());
-        assert_eq!((compact.report(true)["overflow"].as_u64(), compact.report(true)["cellLimit"].as_u64()), (Some(12), Some(8)));
-        // A full grid of the standard profile still fits its reservation.
-        assert!(d.grid.words.len() <= GRID_WORDS && WORDS * 4 < 96 * 1024);
+        assert_eq!(listed(&compact, 1., 1.), (0..COMPACT_CELL_LIMIT as u32).collect::<Vec<u32>>());
+        assert_eq!((compact.report(true)["overflow"].as_u64(), compact.report(true)["cellLimit"].as_u64()), (Some(32), Some(8)));
+        // A full grid of the standard profile still fits its reservation cleanly.
+        assert!(d.grid.words.len() <= GRID_WORDS && WORDS * 4 < 1024 * 1024);
     }
     #[test]
     fn the_component_accepts_its_documented_fields_only() {
@@ -491,20 +497,28 @@ mod tests {
         let shader = include_str!("shaders/main.wgsl");
         assert!(shader.contains(&format!("const DECAL_ROW_WORDS={ROW_WORDS}u;")));
         assert!(shader.contains(&format!("const DECAL_ROWS={MAX}u;")));
-        assert!(shader.contains("clusters[f.decal.z+DECAL_ROWS*DECAL_ROW_WORDS+slot]"));
+        assert!(shader.contains("DECAL_ROWS*DECAL_ROW_WORDS"));
+        assert!(
+            shader.contains("2u*slot")
+                || shader.contains("2u * slot")
+                || shader.contains("slot*2u")
+                || shader.contains("slot * 2u")
+        );
         assert!(shader.contains(&format!("const HEIGHT_STEP_M={};", format!("{:?}", art::material::relief::HEIGHT_STEP_M).trim_start_matches('0'))));
     }
     #[test]
     fn material_links_follow_the_rows_and_are_written_when_they_change() {
         let p = project(json!([]));
         let mut d = Decals::new(&p, false);
-        let mut links = [0; LINK_WORDS];
-        links[3] = 8 | 40 << 8;
+        let mut links = vec![[0u32; 2]; art::material::MAX_LAYERS];
+        links[3] = [8 | (40 << 16), 12 | (7 << 16)];
         let (offset, words) = d.links(&links).unwrap();
-        assert_eq!((offset, words[3]), (clusters::WORDS + GRID_WORDS + MAX * ROW_WORDS, links[3]));
+        assert_eq!(offset, clusters::WORDS + GRID_WORDS + MAX * ROW_WORDS);
+        assert_eq!(words.len(), LINK_WORDS);
+        assert_eq!([words[6], words[7]], links[3]);
         assert_eq!(offset + LINK_WORDS, clusters::WORDS + WORDS);
         assert!(d.links(&links).is_none());
-        links[3] = 0;
+        links[3] = [0, 0];
         assert!(d.links(&links).is_some());
     }
     #[test]

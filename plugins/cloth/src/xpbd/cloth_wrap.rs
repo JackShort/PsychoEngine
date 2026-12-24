@@ -565,7 +565,7 @@ impl Surface {
         Self { wrap, base_vertex, offset, now: 0, before: None, submitted: false, epoch: 0, binding: None }
     }
     pub fn bank(&self) -> u32 {
-        self.wrap.len() as u32 * BYTES
+        (self.wrap.len() as u32).saturating_mul(BYTES)
     }
     pub fn begin_frame(&mut self) {
         self.submitted = false;

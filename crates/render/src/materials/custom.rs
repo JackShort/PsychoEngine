@@ -14,9 +14,8 @@ use world::materials::{
     has_programmable_materials, layout_params, master_indices, pack_instance_params, resolve,
 };
 
-/// Unbound surface slot sentinel matching `world::materials::shader::UNBOUND_SURFACE_SLOT`
-/// and `art::material::MAX_LAYERS`.
-pub(crate) const UNBOUND_SURFACE_SLOT: u32 = 248;
+/// Unbound surface slot sentinel matching `art::material::MAX_LAYERS`.
+pub(crate) const UNBOUND_SURFACE_SLOT: u32 = art::material::MAX_LAYERS as u32;
 
 /// Byte size of the GPU `OEMaterialParamTable` uniform buffer (`2048 * 16 = 32,768 B < 49,152 B`).
 pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;

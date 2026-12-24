@@ -11,7 +11,7 @@ use crate::Result;
 /// Texels along each side of a cooked profile.
 pub const SIZE: usize = 128;
 /// Profiles one project can use at once: layers of one texture array.
-pub const MAX_PROFILES: usize = 32;
+pub const MAX_PROFILES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mapping {
@@ -402,5 +402,6 @@ mod tests {
         assert_eq!((red.channels, red.texels[0], red.texels[1]), (3, 255, 0));
         assert_eq!(red.rgba(64)[..4], [255, 0, 0, 255]);
         assert!(projected(&rgba, n, n + 1).is_err());
+        assert_eq!(MAX_PROFILES, 256);
     }
 }

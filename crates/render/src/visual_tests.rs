@@ -86,7 +86,7 @@ fn morph_weights_preserve_history_and_move_shadow_and_probe_geometry() {
         assert_eq!(plan.stats.morph_controls, 1);
         assert_eq!(plan.instances.len(), 2);
         assert_eq!(plan.instances[0].meta, plan.instances[1].meta);
-        assert_eq!(plan.instances[0].meta[3] & 255, NO_LAYER);
+        assert_eq!(unpack_glow_slot(plan.instances[0].meta[3], plan.instances[0].custom_mat[2]), NO_LAYER);
         assert!((plan.proxies[0].min[1] - 2. * now).abs() < 0.03);
         let active = now != 0. || old != 0.;
         assert_eq!(plan.instances[0].meta[3] >> 8, active as u32);
@@ -678,7 +678,9 @@ fn coating_and_pane_keep_layer_references_and_gi_visibility() {
     assert!(
         plan.instances
             .iter()
-            .all(|v| v.meta[2] & 255 == NO_LAYER && v.meta[3] == NO_LAYER)
+            .all(|v| unpack_primary_slot(v.meta[2], v.custom_mat[2]) == NO_LAYER
+                && unpack_glow_slot(v.meta[3], v.custom_mat[2]) == NO_LAYER
+                && v.meta[3] >> 8 == 0)
     );
     assert_eq!(
         plan.instances[plan.transparent.draws[0].instances.start as usize].meta[2] >> 8 & 7,
@@ -1511,15 +1513,16 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         | cfg.pack();
     let make_inst = |tx: f32| {
         let m = Mat4::from_translation(Vec3::new(tx, 0., 0.));
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading_bits, 0, 0);
         Object {
             current: rows(m),
             previous: rows(m),
             tint: Vec4::ONE,
             glow: Vec4::ZERO,
             response: vec4(0.5, 0., 1., 0.),
-            meta: [1, 0, NO_LAYER | shading_bits, NO_LAYER],
+            meta: [1, 0, meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         }
     };
     let instances_buf = upload(&d, "wind test instances", B::STORAGE, &[make_inst(0.0), make_inst(10.0)]);
@@ -2092,8 +2095,8 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     // Quad in XY plane facing +Z, covering the viewport cleanly.
@@ -2170,6 +2173,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         q.write_buffer(&frame_buf, 0, bytemuck::bytes_of(&fr));
 
         let shading_bits = shading.map_or(0, |s| s.packed() << 8);
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, shading_bits, 0, 0);
         let inst = Object {
             current: rows(Mat4::IDENTITY),
             previous: rows(Mat4::IDENTITY),
@@ -2177,9 +2181,9 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             glow: Vec4::ZERO,
             // High-roughness nonmetal (like porous bark or matte cloth).
             response: vec4(0.92, 0.0, 1.0, 0.0),
-            meta: [pack_tag_wetness(tag, mat_wetness), 0, NO_LAYER | shading_bits, NO_LAYER],
+            meta: [pack_tag_wetness(tag, mat_wetness), 0, meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         };
         q.write_buffer(&ibuf, 0, bytemuck::bytes_of(&inst));
 
@@ -2606,22 +2610,23 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
     let probes_buf = storage_zero(256);
     let lights_buf = storage_zero(256);
     let nodes_buf = storage_zero(256);
-    // Cluster buffer holding relief link table for slot 0 -> relief slot 1, second layer slot 2.
+    // Cluster buffer holding 2-word relief link table for slot 0 -> relief slot 1, second layer slot 2.
     let mut cluster_words = vec![0u32; crate::lighting::clusters::WORDS + crate::decals::WORDS];
     let link_base = crate::lighting::clusters::WORDS + crate::decals::GRID_WORDS + crate::decals::MAX * crate::decals::ROW_WORDS;
-    // relief=slot1(+1=2), height=0, second=slot2(+1=3), follow=15, sharpness=0.
-    cluster_words[link_base] = 2u32 | (3u32 << 16) | (15u32 << 24);
+    // relief=slot1(+1=2), second=slot2(+1=3); word 1: height=0, follow=15, sharpness=0.
+    cluster_words[link_base] = 2u32 | (3u32 << 16);
+    cluster_words[link_base + 1] = 15u32 << 8;
     let clusters_buf = upload(&d, "clusters", B::STORAGE, &cluster_words);
 
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-    let mut surfaces_data = [[0f32; 4]; art::material::MAX_LAYERS];
+    let mut surfaces_data = vec![[0f32; 4]; art::material::MAX_LAYERS];
     for slot in 0..3 {
         surfaces_data[slot] = [1.0, 0.0, 0.0, 1.0];
     }
     let surfaces_buf = upload(&d, "surfaces", B::UNIFORM, &surfaces_data);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     let verts = [
@@ -2764,15 +2769,18 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
         px
     };
 
-    let make_inst = |tag: u32, rough: f32, metal: f32, wet: f32, mat_flags: u32, layer: u32| Object {
-        current: rows(Mat4::IDENTITY),
-        previous: rows(Mat4::IDENTITY),
-        tint: vec4(1.0, 1.0, 1.0, 1.0),
-        glow: Vec4::ZERO,
-        response: vec4(rough, metal, 1.0, 0.0),
-        meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), layer, NO_LAYER],
-        uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+    let make_inst = |tag: u32, rough: f32, metal: f32, wet: f32, mat_flags: u32, layer: u32| {
+        let (meta2, meta3, cm2) = pack_material_slots(layer, NO_LAYER, 0, 0, 0);
+        Object {
+            current: rows(Mat4::IDENTITY),
+            previous: rows(Mat4::IDENTITY),
+            tint: vec4(1.0, 1.0, 1.0, 1.0),
+            glow: Vec4::ZERO,
+            response: vec4(rough, metal, 1.0, 0.0),
+            meta: [pack_tag_wetness(tag, wet), pack_joints_material(0, mat_flags), meta2, meta3],
+            uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
+            custom_mat: [0, 0, cm2, 0],
+        }
     };
 
     // 1. Roughness & metallic override replace ORM map (0.8 rough, 0.2 metal) instead of multiplying.
@@ -2989,8 +2997,8 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     let joints_buf = upload(&d, "joints", B::STORAGE, &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }]);
     let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
     let surfaces_buf = uniform_zero(art::material::MAX_LAYERS * 16);
-    let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-    let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+    let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+    let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
     let frame_buf = empty(&d, "frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
     // Floor quad in XZ plane facing +Y so decals projecting along local -Y hit dead-on.
@@ -3004,15 +3012,16 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     ];
     let vbuf = upload(&d, "floor verts", B::VERTEX, &verts);
     let id_buf = upload(&d, "floor inst ids", B::VERTEX, &[0u32]);
+    let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
     let inst = Object {
         current: rows(Mat4::IDENTITY),
         previous: rows(Mat4::IDENTITY),
         tint: vec4(1.0, 1.0, 1.0, 1.0),
         glow: Vec4::ZERO,
         response: vec4(0.9, 0.0, 1.0, 0.0),
-        meta: [pack_tag_wetness(2000, 0.0), 0, NO_LAYER, NO_LAYER],
+        meta: [pack_tag_wetness(2000, 0.0), 0, meta2, meta3],
         uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-        custom_mat: [0; 4],
+        custom_mat: [0, 0, cm2, 0],
     };
     let ibuf = upload(&d, "inst", B::STORAGE, &[inst]);
 
@@ -3361,16 +3370,16 @@ fn planner_extract_packs_rtt_slot_without_colliding_with_emissive_or_morph_row()
         .find(|o| (o.meta[0] & TAG_MASK) == tag_emissive)
         .expect("emissive_prop instance extracted");
 
-    // cam_b is slot 1 => low byte of meta[3] must be RTT_SLOT_BASE + 1.
-    assert_eq!(screen_obj.meta[3] & 0xff, RTT_SLOT_BASE + 1);
+    // cam_b is slot 1 => 12-bit glow slot must be RTT_SLOT_BASE + 1.
+    assert_eq!(unpack_glow_slot(screen_obj.meta[3], screen_obj.custom_mat[2]), RTT_SLOT_BASE + 1);
     // Morph row occupies upper 24 bits without touching low byte!
     assert_ne!(screen_obj.meta[3] >> 8, 0, "morph row must be preserved in upper 24 bits");
     // Default emission on RTT part is 1.0 * tint * state.emission.
     assert!((screen_obj.glow.x - 0.15).abs() < 1e-5);
     assert!((screen_obj.glow.y - 0.75).abs() < 1e-5);
     assert!((screen_obj.glow.z - 0.30).abs() < 1e-5);
-    // Even the last emissive slot stays clear of the camera IDs.
-    assert_eq!(emissive_obj.meta[3] & 0xff, last);
+    // Even the last emissive slot (2015) stays clear of the camera IDs.
+    assert_eq!(unpack_glow_slot(emissive_obj.meta[3], emissive_obj.custom_mat[2]), last);
 }
 
 #[test]
@@ -3426,9 +3435,11 @@ fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision(
 
     let body = plan.instances[0];
     let lens = plan.instances[1];
-    // Body has NO_LAYER in meta[3]; lens has RTT_SLOT_BASE + 0 in meta[3].
-    assert_eq!(body.meta[3] & 0xff, NO_LAYER);
-    assert_eq!(lens.meta[3] & 0xff, RTT_SLOT_BASE);
+    // Body has NO_LAYER; lens has RTT_SLOT_BASE + 0.
+    assert_eq!(unpack_glow_slot(body.meta[3], body.custom_mat[2]), NO_LAYER);
+    assert_eq!(unpack_glow_slot(lens.meta[3], lens.custom_mat[2]), RTT_SLOT_BASE);
+    assert_eq!(unpack_primary_slot(body.meta[2], body.custom_mat[2]), NO_LAYER);
+    assert_eq!(unpack_primary_slot(lens.meta[2], lens.custom_mat[2]), NO_LAYER);
     // Both carry runtime material override bits in meta[1] upper 12 bits AND wetness in meta[0] upper byte.
     for inst in [body, lens] {
         let flags = inst.meta[1] >> 20;
@@ -3440,6 +3451,87 @@ fn viewmodel_rtt_scope_and_runtime_material_overrides_coexist_without_collision(
         assert!((inst.response.x - 0.3).abs() < 1e-6);
         assert!((inst.response.y - 0.9).abs() < 1e-6);
     }
+}
+
+#[test]
+fn twelve_bit_slot_packing_round_trips_high_materials_and_sixteen_rtt_slots() {
+    let last_mat = material::MAX_LAYERS as u32 - 1;
+    let last_rtt = RTT_SLOT_BASE + (world::MAX_RENDER_TARGETS as u32 - 1);
+    let shading_and_wind = 0xabcd_ef00u32;
+    let morph_meta = 0x1234_5600u32;
+    let custom_flags = 0x003fu32;
+    for (primary, glow) in [(0, NO_LAYER), (500, 2015), (last_mat, last_rtt), (NO_LAYER, RTT_SLOT_BASE)] {
+        let (meta2, meta3, cm2) = pack_material_slots(primary, glow, shading_and_wind, morph_meta, custom_flags);
+        assert_eq!(unpack_primary_slot(meta2, cm2), primary);
+        assert_eq!(unpack_glow_slot(meta3, cm2), glow);
+        assert_eq!(meta2 & !0xff, shading_and_wind);
+        assert_eq!(meta3 & !0xff, morph_meta);
+        assert_eq!(cm2 & 0xffff, custom_flags);
+    }
+
+    // Verify Planner::extract preserves high primary/emissive slots (500, 2015) and
+    // records translucent demand separately for alpha-blended virtual layers.
+    let mut p = world::fixtures::example();
+    p.scene.entities = vec![serde_json::from_value(json!({
+        "id": "glass_high",
+        "name": "Glass High",
+        "components": {
+            "Transform": { "translation": [0., 0., 0.] },
+            "Visual": { "kind": "model", "asset": "panel_hi" }
+        }
+    }))
+    .unwrap()];
+    let mut g = Stream {
+        vertices: vec![
+            ModelVertex::new(vec3(-1., -1., 0.), Vec3::Z, vec2(0., 0.)),
+            ModelVertex::new(vec3(1., -1., 0.), Vec3::Z, vec2(1., 0.)),
+            ModelVertex::new(vec3(0., 1., 0.), Vec3::Z, vec2(0.5, 1.)),
+        ],
+        indices: vec![0, 1, 2],
+        ..Default::default()
+    };
+    let mut m = Manifest::default();
+    m.materials.push(material::Layer {
+        id: "blended_hi".into(),
+        slot: 500,
+        flags: material::ALPHA | material::MODEL,
+        virtual_edge: Some(4096),
+        ..Default::default()
+    });
+    m.materials.push(material::Layer {
+        id: "emissive_hi".into(),
+        slot: last_mat,
+        flags: material::MODEL,
+        ..Default::default()
+    });
+    m.visuals.models.push(Model {
+        source: "panel_hi".into(),
+        pieces: vec![Piece {
+            first: 0,
+            count: 3,
+            min: [-1., -1., -0.1],
+            max: [1., 1., 0.1],
+            material: Finish {
+                texture: Some(500),
+                emissive_map: Some(last_mat),
+                glow: [1., 1., 1.],
+                blend: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    m.visuals.slots = vec![0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |_| None);
+    assert_eq!(plan.transparent.draws.len(), 1);
+    let inst = plan.instances[plan.transparent.draws[0].instances.start as usize];
+    assert_eq!(unpack_primary_slot(inst.meta[2], inst.custom_mat[2]), 500);
+    assert_eq!(unpack_glow_slot(inst.meta[3], inst.custom_mat[2]), last_mat);
+    assert!(plan.demand.scores[500] > 0.0);
+    assert!(plan.demand.translucent_scores[500] > 0.0);
+    assert!(plan.demand.translucent_scores[last_mat as usize] > 0.0);
 }
 
 #[test]

@@ -491,7 +491,7 @@ impl GpuHarness {
                     ..Default::default()
                 })
             };
-            let mut layers = [[0.0f32; 4]; art::material::MAX_LAYERS];
+            let mut layers = vec![[0.0f32; 4]; art::material::MAX_LAYERS];
             // Layer 0 loaded: x > 0 (loaded), y = min mip 0, z = flags 0, w = edge.
             layers[0] = [1.0, 0.0, 0.0, edge as f32];
             (
@@ -534,8 +534,8 @@ impl GpuHarness {
             &[Joint { current: Mat4::IDENTITY, previous: Mat4::IDENTITY }],
         );
         let deltas_buf = upload(&d, "deltas", B::STORAGE, &[0u32; 4]);
-        let lamp_book_buf = uniform_zero(192 * 16 + 512 * 80);
-        let lamp_tables_buf = uniform_zero(576 * 16 + 8 * 16);
+        let lamp_book_buf = uniform_zero(crate::shadows::BOOK_BYTES);
+        let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
         let frame_buf = empty(
             &d,
             "frame",
@@ -882,15 +882,16 @@ fn gpu_dynamic_wetness_darkens_and_boosts_specular_in_dry_room_and_dries_in_rain
         } else {
             (1.0, 0)
         };
+        let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
         let inst = Object {
             current: rows(Mat4::IDENTITY),
             previous: rows(Mat4::IDENTITY),
             tint: vec4(0.5, 0.5, 0.5, 1.0),
             glow: Vec4::ZERO,
             response: vec4(0.92, 0.0, 1.0, 0.0),
-            meta: [pack_tag_wetness(2010, wet_val), pack_joints_material(0, mat_flags), NO_LAYER, NO_LAYER],
+            meta: [pack_tag_wetness(2010, wet_val), pack_joints_material(0, mat_flags), meta2, meta3],
             uv_xform: vec4(1.0, 1.0, 0.0, 0.0),
-            custom_mat: [0; 4],
+            custom_mat: [0, 0, cm2, 0],
         };
         let px = gpu.render(storm_wetness, debug_mode, &[inst], &[(0..6, 0..1)]);
         gpu.pixel(&px, mid, mid)

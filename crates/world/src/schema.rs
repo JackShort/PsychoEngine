@@ -793,7 +793,7 @@ pub struct Camera {pub target:[f32;3],pub fov:f32,
     #[serde(default,rename="viewmodelNearMeters",skip_serializing_if="Option::is_none")] pub viewmodel_near_meters:Option<f32>,
     #[serde(default,skip_serializing_if="Option::is_none")] pub viewmodel:Option<bool>,
 }
-pub const MAX_RENDER_TARGETS:usize=4;
+pub const MAX_RENDER_TARGETS:usize=16;
 #[derive(Clone,Copy,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="camelCase")]
 pub enum RttMode{#[default]Optical,Monitor}
@@ -1070,7 +1070,8 @@ impl Project {
                 check(d.fov>=1.&&d.fov<=175.&&d.target.iter().all(|v|v.is_finite()),"camera.bounds",id,"Invalid camera target or field of view")}
             if let Some(rt)=&c.render_target{
                 render_targets+=1;
-                check(render_targets<=MAX_RENDER_TARGETS,"renderTarget.capacity",id,"Scene has more than 4 render targets");
+                let rt_cap_msg=format!("Scene has more than {MAX_RENDER_TARGETS} render targets");
+                check(render_targets<=MAX_RENDER_TARGETS,"renderTarget.capacity",id,&rt_cap_msg);
                 if let Err(msg)=validate_clip_planes(rt.near_meters,rt.far_meters){check(false,"renderTarget.clip",id,&msg)}
                 let eye=self.position(e);
                 let distinct=(glam::Vec3::from_array(eye)-glam::Vec3::from_array(rt.target)).length_squared()>=0.0001;
@@ -1079,12 +1080,12 @@ impl Project {
                         &&distinct
                         &&rt.fov.is_finite()&&(5.0..=155.).contains(&rt.fov)
                         &&rt.roll.is_finite()&&rt.roll.abs()<=100.
-                        &&rt.size.iter().all(|&s|(64..=1024).contains(&s)&&s%2==0)
+                        &&rt.size.iter().all(|&s|(64..=2048).contains(&s)&&s%2==0)
                         &&rt.every<=60
                         &&rt.exposure.is_finite()&&(0.05..=16.).contains(&rt.exposure),
                     "renderTarget.bounds",
                     id,
-                    "Invalid renderTarget target, FOV (5-155), roll, even size (64-1024), cadence (0-60) or exposure (0.05-16)"
+                    "Invalid renderTarget target, FOV (5-155), roll, even size (64-2048), cadence (0-60) or exposure (0.05-16)"
                 );
                 check(
                     rt.hide.len()<=2&&rt.hide.iter().all(|h|self.by_id(h).is_some()),
@@ -1112,7 +1113,8 @@ impl Project {
             }
             if let Some(v)=&c.bend_volume{
                 bends+=1;
-                check(bends<=crate::MAX_BENDS,"bendVolume.capacity",id,"Scene has more than 8 bend volumes");
+                let bend_cap_msg=format!("Scene has more than {} bend volumes",crate::MAX_BENDS);
+                check(bends<=crate::MAX_BENDS,"bendVolume.capacity",id,&bend_cap_msg);
                 if let Err(message)=v.check(){check(false,"bendVolume.bounds",id,&message)}
             }
             if let Some(d)=&c.emitter{check(matches!(d.kind.as_str(),"smoke"|"dust"|"mist"|"motes"|"embers")&&valid_color(&d.color)&&d.rate.is_finite()&&d.rate>=0.,"emitter.bounds",id,"Invalid emitter settings");

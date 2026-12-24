@@ -95,6 +95,7 @@ pub(super) struct Atlas {
     /// the atlas does, so they live here.
     pub profiles: crate::light_profiles::Profiles,
     pub plan: Plan,
+    had_overflow_faces: bool,
     uniforms: Vec<Buffer>,
     blits: Blits,
 }
@@ -379,6 +380,7 @@ impl Atlas {
             profiles,
             uniforms,
             plan,
+            had_overflow_faces: false,
             blits: blits.clone(),
         }
     }
@@ -410,6 +412,7 @@ impl Atlas {
         f: &mut Frame,
         lights: &[Radiance],
         clusters: &crate::lighting::clusters::Clusters,
+        cluster_words: &Buffer,
         geometry: &[Caster],
         wind: bool,
         overrides: bool,
@@ -442,6 +445,17 @@ impl Atlas {
             f.shadow_slots[i / 128][i / 4 % 32][i % 4] = v;
         }
         q.write_buffer(&self.book, 0, &bytemuck::bytes_of(&*self.plan.book)[..book_bytes(self.plan.views)]);
+        let faces_off = crate::lighting::clusters::WORDS + crate::decals::WORDS;
+        let views_off = faces_off + crate::shadows::EXTRA_FACE_WORDS;
+        f.shadow_book = [faces_off as u32, views_off as u32, self.plan.views as u32, 0];
+        if self.plan.overflow_faces_used || self.had_overflow_faces {
+            q.write_buffer(cluster_words, (faces_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_faces));
+            self.had_overflow_faces = self.plan.overflow_faces_used;
+        }
+        if self.plan.views > crate::shadows::UNIFORM_VIEWS {
+            let extra_n = self.plan.views - crate::shadows::UNIFORM_VIEWS;
+            q.write_buffer(cluster_words, (views_off * 4) as u64, bytemuck::cast_slice(&self.plan.extra_views[..extra_n]));
+        }
         let mut written = vec![false; self.uniforms.len()];
         for face in self.plan.updates.iter().chain(&self.plan.compositions) {
             if std::mem::replace(&mut written[face.slot], true) {
@@ -574,6 +588,7 @@ impl Atlas {
         info["staticBytes"] = json!(self.cache_bytes());
         info["pluginBytes"] = json!(self.legacy.bytes);
         info["bookBytes"] = json!(BOOK_BYTES);
+        info["overflowBookBytes"] = json!(crate::shadows::OVERFLOW_WORDS * 4);
         info["tableBytes"] = json!(TABLE_BYTES);
         info["profiles"] = self.profiles.report();
         // The atlas and its static cache at the profile's largest edge,

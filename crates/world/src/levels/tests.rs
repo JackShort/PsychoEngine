@@ -411,7 +411,7 @@ fn reload_on_second_level_dispatches_against_its_stage() {
 }
 
 #[test]
-fn levels_allow_up_to_256_local_lights() {
+fn levels_allow_up_to_1024_local_lights() {
     let make = |count: usize| {
         let mut p = fixture("return {step(){return {}}}");
         for i in 0..count {
@@ -430,8 +430,8 @@ fn levels_allow_up_to_256_local_lights() {
         }
         p
     };
-    assert!(make(128).validate().is_ok());
     assert!(make(256).validate().is_ok());
-    let err = make(257).validate().unwrap_err();
-    assert!(err.contains("at most 256 local lights"), "{err}");
+    assert!(make(1024).validate().is_ok());
+    let err = make(1025).validate().unwrap_err();
+    assert!(err.contains("at most 1024 local lights"), "{err}");
 }

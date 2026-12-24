@@ -915,6 +915,9 @@ impl Renderer {
             .collect();
         ordered_live.sort_by(|a, b| a.0.total_cmp(&b.0));
 
+        let max_buffer_size = self.device.limits().max_buffer_size;
+        let max_gpu_instances = ((max_buffer_size / INSTANCE_BYTES).min(u32::MAX as u64)) as usize;
+        let veg_budget = vegetation_budget(max_buffer_size);
         let veg_max_dist = (s * 1.85).clamp(48.0, 96.0);
         let mut veg_instances: Vec<GpuInstance> = Vec::new();
 
@@ -989,7 +992,7 @@ impl Renderer {
                 off,
                 eye,
                 veg_max_dist,
-                MAX_VEGETATION_INSTANCES,
+                veg_budget,
                 &mut veg_instances,
             );
         }
@@ -1123,6 +1126,13 @@ impl Renderer {
             batched.push((key, inst));
         }
 
+        if batched.len() > max_gpu_instances {
+            batched.truncate(max_gpu_instances);
+        }
+        let veg_room = max_gpu_instances.saturating_sub(batched.len());
+        if veg_instances.len() > veg_room {
+            veg_instances.truncate(veg_room);
+        }
         let vegetation_count = veg_instances.len();
         for inst in veg_instances {
             batched.push((MeshBatchKey::Builtin(ShapeKind::GrassTuft as u32), inst));
@@ -1180,7 +1190,13 @@ impl Renderer {
         let g = field.gpu.as_mut().unwrap();
         if !rows.is_empty() {
             if g.instances.as_ref().is_none_or(|(_, cap)| *cap < rows.len()) {
-                let cap = rows.len().next_power_of_two().max(256);
+                let min_cap = 256usize.min(max_gpu_instances).max(rows.len());
+                let cap = rows
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(max_gpu_instances)
+                    .max(min_cap)
+                    .min(max_gpu_instances);
                 let b = self.device.create_buffer(&w::BufferDescriptor {
                     label: Some("far proxies"),
                     size: cap as u64 * INSTANCE_BYTES,
@@ -1741,6 +1757,89 @@ mod tests {
             &mut capped,
         );
         assert_eq!(capped.len(), 12);
+    }
+
+    #[test]
+    fn lifted_vegetation_and_asset_cache_budgets_admit_over_4096_tufts_and_respect_gpu_limits() {
+        assert_eq!(MAX_VEGETATION_INSTANCES, 262_144);
+        assert_eq!(DEFAULT_ASSET_CACHE_BYTES, 128 * 1024 * 1024);
+        assert_eq!(AssetMeshCache::default().max_bytes(), 128 * 1024 * 1024);
+
+        // Runtime budget scales down to the adapter's max_buffer_size when tight,
+        // and admits the full 262,144 ceiling on standard 256 MiB+ WebGPU adapters.
+        assert_eq!(vegetation_budget(256 << 20), MAX_VEGETATION_INSTANCES);
+        assert_eq!(vegetation_budget(1024 * INSTANCE_BYTES), 1024);
+        assert_eq!(vegetation_budget(8192 * INSTANCE_BYTES), 8192);
+
+        // Generating across a 12x12 live grid admits > 8,192 tufts without clipping at 4,096.
+        let budget = vegetation_budget(256 << 20);
+        let mut tufts = Vec::new();
+        for cz in -6..6 {
+            for cx in -6..6 {
+                let pack = Pack {
+                    cell: [cx, 0, cz],
+                    segments: 4,
+                    heights: vec![0i16; 25],
+                    proxies: vec![],
+                    actors: vec![],
+                    roots: BTreeMap::new(),
+                    visuals: vec![],
+                    assets: BTreeMap::new(),
+                    hlod: None,
+                    asset_meshes: BTreeMap::new(),
+                };
+                let offset = Vec3::new(cx as f32 * 32.0, 0.0, cz as f32 * 32.0);
+                generate_cell_vegetation(
+                    &pack,
+                    None,
+                    32.0,
+                    offset,
+                    Vec3::new(0.0, 2.0, 0.0),
+                    600.0,
+                    budget,
+                    &mut tufts,
+                );
+            }
+        }
+        assert!(
+            tufts.len() > 8_192,
+            "expected > 8,192 admitted vegetation tufts past old 4,096 ceiling, got {}",
+            tufts.len()
+        );
+        assert!(tufts.len() <= budget);
+        assert!(tufts.iter().all(|t| t.centre_mode[3] == MODE_VEGETATION));
+
+        // Clamped to an 8,192-instance GPU buffer limit, admission caps cleanly at exact 8,192.
+        let tight_budget = vegetation_budget(8_192 * INSTANCE_BYTES);
+        let mut clamped = Vec::new();
+        for cz in -6..6 {
+            for cx in -6..6 {
+                let pack = Pack {
+                    cell: [cx, 0, cz],
+                    segments: 4,
+                    heights: vec![0i16; 25],
+                    proxies: vec![],
+                    actors: vec![],
+                    roots: BTreeMap::new(),
+                    visuals: vec![],
+                    assets: BTreeMap::new(),
+                    hlod: None,
+                    asset_meshes: BTreeMap::new(),
+                };
+                let offset = Vec3::new(cx as f32 * 32.0, 0.0, cz as f32 * 32.0);
+                generate_cell_vegetation(
+                    &pack,
+                    None,
+                    32.0,
+                    offset,
+                    Vec3::new(0.0, 2.0, 0.0),
+                    600.0,
+                    tight_budget,
+                    &mut clamped,
+                );
+            }
+        }
+        assert_eq!(clamped.len(), 8_192);
     }
 
     #[test]

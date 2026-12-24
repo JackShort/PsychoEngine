@@ -152,7 +152,7 @@ fn virtual_decal(p:vec3f,n:vec3f,dx:vec3f,dy:vec3f)->u32{
         let at=u32(max(lod,0.));
         let count=(info.y/128u)>>at;
         let tile=min(vec2u(sat2(q.xz*.5+.5)*f32(count)),vec2u(count-1u));
-        code=((slot+1u)<<24u)|(at<<20u)|(tile.y<<10u)|tile.x;
+        code=((slot+1u)<<20u)|(at<<16u)|(tile.y<<8u)|tile.x;
     }
     return code;
 }
@@ -168,7 +168,7 @@ fn virtual_tile(slot:u32,uv:vec2f,ds:vec2f,dt:vec2f)->u32{
     let level=u32(max(lod,0.));
     let count=(info.y/128u)>>level;
     let tile=min(vec2u(fract(uv)*f32(count)),vec2u(count-1u));
-    return ((slot+1u)<<24u)|(level<<20u)|(tile.y<<10u)|tile.x;
+    return ((slot+1u)<<20u)|(level<<16u)|(tile.y<<8u)|tile.x;
 }
 // An isotropic footprint, as `baked` reads with one.
 fn virtual_round(slot:u32,uv:vec2f,span:f32)->u32{ return virtual_tile(slot,uv,vec2f(span,0.),vec2f(0.,span)); }
@@ -219,14 +219,15 @@ fn virtual_request_grad(v:Varying,dx:vec3f,dy:vec3f,ds:vec2f,dt:vec2f)->u32{
     let far=role==1u||role==2u;
     let uv=v.uv+select(vec2f(0.),virtual_shift(v,vt_table.height[slot/4u][slot%4u],dx,dy,ds,dt),far);
     if role==3u{
-        let glow=virtual_round(v.props.w&255u,v.uv,span);
+        let glow=virtual_round(varying_glow_slot(v.props),v.uv,span);
         if glow!=0u{ return glow; }
     }
     // Virtual-tiled secondary layers: when the slot has a layered second
-    // material (`relief_link(slot) >> 16`) with 4K virtual tiles, emit tile
+    // material (`relief_link(slot).x >> 16`) with 4K/8K virtual tiles, emit tile
     // feedback on alternating pixels (`role == 2` parallax-shifted, `role == 3`
     // unshifted) so secondary layers stream seamlessly alongside the primary.
-    let second=(relief_link(slot)>>16u)&255u;
+    let rlink=relief_link(slot);
+    let second=select(rlink.x>>16u,0u,(rlink.y&0x80000000u)!=0u);
     if second>0u&&(role==2u||role==3u){
         let sec_tile=virtual_tile(second-1u,uv,ds,dt);
         if sec_tile!=0u{ return sec_tile; }

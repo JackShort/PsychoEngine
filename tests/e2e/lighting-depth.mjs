@@ -243,7 +243,7 @@ for(const compact of [false,true]){
     check.equal(paint.report.on.decals.active,5)
     check.equal(paint.report.off.decals.active,0)
     check.equal(paint.report.on.decals.overflow,0)
-    check.equal(paint.report.on.decals.cellLimit,compact?8:16)
+    check.equal(paint.report.on.decals.cellLimit,compact?8:32)
     check.equal(paint.report.off.decals.enabled,false)
     // Mean of linear RGB, which the engine takes as the square of each
     // authored channel: grey #b0b0b0 is 0.476, the red 0.340, the green

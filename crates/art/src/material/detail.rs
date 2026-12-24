@@ -56,7 +56,7 @@ pub fn stack(tiles: &[Encoded<'_>]) -> Result<Option<u32>, String> {
 /// want neither.
 #[derive(Clone)]
 pub struct Layout {
-    pub edges: [u16; MAX_LAYERS],
+    pub edges: Vec<u16>,
     pub count: [u32; 2],
     pub bytes: usize,
 }
@@ -64,11 +64,11 @@ pub struct Layout {
 impl Layout {
     pub fn new(layers: &[Layer]) -> Result<Self, String> {
         let mut out = Self {
-            edges: [0; MAX_LAYERS],
+            edges: vec![0; MAX_LAYERS],
             count: [0; 2],
             bytes: 0,
         };
-        let mut occupied = [false; MAX_LAYERS];
+        let mut occupied = vec![false; MAX_LAYERS];
         for layer in layers {
             let slot = layer.slot as usize;
             if slot >= MAX_LAYERS || std::mem::replace(&mut occupied[slot], true) {
@@ -105,14 +105,17 @@ mod tests {
     fn sparse_slots_count_towards_independent_arrays() {
         let layers = [
             layer(MAX_LAYERS as u32 - 1, 1024),
+            layer(500, 2048),
             layer(90, 512),
             layer(3, 2048),
             layer(33, 1024),
         ];
         let out = Layout::new(&layers).unwrap();
-        assert_eq!(out.count, [2, 1]);
+        assert_eq!(out.count, [2, 2]);
         assert_eq!(out.edges[90], 0);
-        assert_eq!(out.bytes, 2 * paired_bytes(1024) + paired_bytes(2048));
+        assert_eq!(out.edges[500], 2048);
+        assert_eq!(out.edges[MAX_LAYERS - 1], 1024);
+        assert_eq!(out.bytes, 2 * paired_bytes(1024) + 2 * paired_bytes(2048));
     }
 
     #[test]

@@ -16,11 +16,18 @@ use super::{ModelVertex, flow};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
+/// Minimum strands grown from card width when `Spec::strands == 0`.
+const MIN_DENSITY_STRANDS: f32 = 200.;
+/// Overflow-safe upper bound for density-derived strand counts (matches UE5 hero grooms).
+pub const MAX_DENSITY_STRANDS: u32 = 1_000_000;
+/// Maximum straight base segments per strand (matches UE5 Groom curve point resolution).
+pub const MAX_STRAND_SEGMENTS: u32 = 256;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {
     /// Strands asked for over the whole piece. Zero asks for `density`.
     pub strands: u32,
-    /// Strands to a unit of card width, between 200 and 12,000 in all,
+    /// Strands to a unit of card width (at least 200, up to `MAX_DENSITY_STRANDS`),
     /// when no number is asked for.
     pub density: f32,
     /// Straight pieces to a strand.
@@ -70,11 +77,13 @@ impl Pigment {
     /// Alpha-weighted reduction of a square RGBA image, so clear texels do
     /// not darken the hair beside them.
     pub fn reduce(rgba: &[u8], edge: u32, to: u32) -> Option<Self> {
-        if edge == 0 || rgba.len() != (edge * edge * 4) as usize {
+        let expected = (edge as usize).checked_mul(edge as usize)?.checked_mul(4)?;
+        if edge == 0 || rgba.len() != expected {
             return None;
         }
         let to = to.clamp(1, edge);
-        let mut out = vec![0u8; (to * to * 4) as usize];
+        let out_len = (to as usize).checked_mul(to as usize)?.checked_mul(4)?;
+        let mut out = vec![0u8; out_len];
         for y in 0..to {
             for x in 0..to {
                 let (x0, x1) = (x * edge / to, ((x + 1) * edge / to).max(x * edge / to + 1));
@@ -82,7 +91,7 @@ impl Pigment {
                 let (mut sum, mut cover) = ([0f32; 3], 0f32);
                 for j in y0..y1 {
                     for i in x0..x1 {
-                        let p = &rgba[((j * edge + i) * 4) as usize..][..4];
+                        let p = &rgba[(j as usize * edge as usize + i as usize) * 4..][..4];
                         let a = p[3] as f32 / 255.;
                         cover += a;
                         for k in 0..3 {
@@ -180,7 +189,7 @@ impl Island {
                 hi = hi.max(uv(i));
             }
         }
-        let cells = ((triangles.len() as f32).sqrt().ceil() as u32).clamp(1, 64);
+        let cells = ((triangles.len() as f32).sqrt().ceil() as u32).clamp(1, 256);
         let mut island = Self { triangles, lo, hi, cells, grid: vec![vec![]; (cells * cells) as usize] };
         for (k, t) in island.triangles.iter().enumerate() {
             let a = t.iter().fold(Vec2::MAX, |m, &i| m.min(uv(i)));
@@ -347,16 +356,25 @@ const STEPS: usize = 4;
 /// painted hair and colours them. Without it they run the length of each card.
 pub fn grow(vertices: &[ModelVertex], indices: &[u32], spec: &Spec, pigment: Option<&Pigment>) -> Grown {
     let mut grown = Grown::default();
-    let segments = spec.segments.clamp(1, 32) as usize;
-    if (spec.strands == 0 && !(spec.density > 0.)) || !(spec.width > 0.) || vertices.is_empty() {
+    let segments = spec.segments.clamp(1, MAX_STRAND_SEGMENTS) as usize;
+    if (spec.strands == 0 && !(spec.density.is_finite() && spec.density > 0.))
+        || !(spec.width.is_finite() && spec.width > 0.)
+        || vertices.is_empty()
+    {
         return grown;
     }
     let (islands, widths) = cards(vertices, indices);
     let total = widths.iter().map(|w| w.0).sum::<f32>();
-    if !(total > 0.) {
+    if !(total.is_finite() && total > 0.) {
         return grown;
     }
-    let strands = if spec.strands > 0 { spec.strands } else { (total * spec.density).round().clamp(200., 12_000.) as u32 };
+    let strands = if spec.strands > 0 {
+        spec.strands
+    } else {
+        (total * spec.density)
+            .round()
+            .clamp(MIN_DENSITY_STRANDS, MAX_DENSITY_STRANDS as f32) as u32
+    };
     let spread = |across: f32, long: f32| if spec.spread < 0. { if across > long { 0.65 } else { 0. } } else { spec.spread.min(1.) };
     // A strand that runs part of the way covers that much less.
     let reach = |spread: f32| 1. - 0.5 * spread;
@@ -505,6 +523,9 @@ pub fn grow(vertices: &[ModelVertex], indices: &[u32], spec: &Spec, pigment: Opt
                     (j, line[j].0 + line[j].1 * rise, &line[j])
                 })
                 .collect::<Vec<_>>();
+            if grown.vertices.len().saturating_add(points.len().saturating_mul(2)) > u32::MAX as usize {
+                break;
+            }
             let first = grown.vertices.len() as u32;
             let last = points.len() - 1;
             for (j, &(step, ref p, (_, n, at, anchor))) in points.iter().enumerate() {
@@ -551,7 +572,7 @@ pub fn grow(vertices: &[ModelVertex], indices: &[u32], spec: &Spec, pigment: Opt
 }
 
 /// Maximum sampled guide roots stored in cooked groom metadata.
-pub const MAX_GUIDE_ROOTS: usize = 64;
+pub const MAX_GUIDE_ROOTS: usize = 4096;
 
 /// A representative strand/guide root sample on a hair card or groom asset.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -652,8 +673,10 @@ pub fn inspect_cards(vertices: &[ModelVertex], indices: &[u32], spec: &Spec) -> 
 
     let strands = if spec.strands > 0 {
         spec.strands as usize
-    } else if spec.density > 0. {
-        (total * spec.density).round().clamp(200., 12_000.) as usize
+    } else if spec.density.is_finite() && spec.density > 0. {
+        (total * spec.density)
+            .round()
+            .clamp(MIN_DENSITY_STRANDS, MAX_DENSITY_STRANDS as f32) as usize
     } else {
         0
     };
@@ -685,13 +708,16 @@ pub fn inspect_cards(vertices: &[ModelVertex], indices: &[u32], spec: &Spec) -> 
 
     let mut length_sum = 0.0f32;
     let mut valid_cards = 0usize;
-    let stride = (islands.len() / MAX_GUIDE_ROOTS).max(1);
+    let total_islands = islands.len();
     for (idx, (island, &(across, long))) in islands.iter().zip(&widths).enumerate() {
         if across > 0. && long > 0. {
             length_sum += long;
             valid_cards += 1;
         }
-        if idx % stride != 0 || meta.guide_roots.len() >= MAX_GUIDE_ROOTS {
+        let sampled = meta.guide_roots.len();
+        if sampled >= MAX_GUIDE_ROOTS
+            || (idx as u64) * (MAX_GUIDE_ROOTS as u64) < (sampled as u64) * (total_islands as u64)
+        {
             continue;
         }
         let span = island.hi - island.lo;
@@ -781,9 +807,12 @@ pub fn inspect_grown(grown: &Grown) -> GrownMetadata {
         }
     }
     let mean_len = grown.length / grown.strands.max(1) as f32;
-    let stride = (root_pairs.len() / MAX_GUIDE_ROOTS).max(1);
+    let total_roots = root_pairs.len();
     for (idx, (pos, dir, w)) in root_pairs.into_iter().enumerate() {
-        if idx % stride == 0 && meta.guide_roots.len() < MAX_GUIDE_ROOTS {
+        let sampled = meta.guide_roots.len();
+        if sampled < MAX_GUIDE_ROOTS
+            && (idx as u64) * (MAX_GUIDE_ROOTS as u64) >= (sampled as u64) * (total_roots as u64)
+        {
             meta.guide_roots.push(GuideRoot {
                 position: pos.to_array(),
                 direction: dir.to_array(),
@@ -1081,5 +1110,42 @@ mod tests {
         assert_eq!(empty.card_count, 0);
         assert_eq!(empty.estimated_curves, 0);
         assert!(empty.guide_roots.is_empty());
+    }
+
+    #[test]
+    fn lifted_groom_caps_support_ue5_guide_counts_segments_and_density() {
+        // 128 distinct hair cards exceed the legacy 64-guide metadata ceiling.
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for c in 0..128 {
+            let (cv, ci) = card(c as f32 * 2.0, false);
+            let base = vertices.len() as u32;
+            vertices.extend(cv);
+            indices.extend(ci.into_iter().map(|i| base + i));
+        }
+        let meta = inspect_cards(&vertices, &indices, &Spec { strands: 128, ..spec() });
+        assert_eq!(meta.card_count, 128);
+        assert_eq!(meta.guide_roots.len(), 128, "all 128 card guide roots must be retained");
+
+        // High density exceeds the legacy 12,000 density-derived curve cap.
+        let dense_meta = inspect_cards(
+            &vertices[..6],
+            &indices[..12],
+            &Spec { strands: 0, density: 50_000., ..spec() },
+        );
+        assert_eq!(dense_meta.estimated_curves, 50_000);
+
+        // Strands support > 32 segments (e.g. 48) and > 64 grown guide roots.
+        let grown = grow(
+            &vertices[..6],
+            &indices[..12],
+            &Spec { strands: 128, segments: 48, sag: 1., ..spec() },
+            None,
+        );
+        assert_eq!(grown.strands, 128);
+        assert_eq!(grown.vertices.len(), 128 * 49 * 2);
+        let grown_meta = inspect_grown(&grown);
+        assert_eq!(grown_meta.curve_count, 128);
+        assert_eq!(grown_meta.guide_roots.len(), 128);
     }
 }

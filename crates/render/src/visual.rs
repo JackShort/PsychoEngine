@@ -54,11 +54,44 @@ struct Joint {
     previous: Mat4,
 }
 const NO_LAYER: u32 = material::MAX_LAYERS as u32;
-/// Base low-byte value in `Object.meta[3]` (`instance.refs.w`) selecting an RTT
-/// layer (`RTT_SLOT_BASE + slot` for `slot in 0..world::MAX_RENDER_TARGETS`).
+/// Base 12-bit slot value selecting an RTT layer (`RTT_SLOT_BASE + slot` for
+/// `slot in 0..world::MAX_RENDER_TARGETS`). Packed with low 8 bits in
+/// `Object.meta[3]` and high 4 bits in `Object.custom_mat[2]` bits `20..23`.
 pub(crate) const RTT_SLOT_BASE: u32 = NO_LAYER + 1;
-const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 256);
+const _: () = assert!(RTT_SLOT_BASE as usize + world::MAX_RENDER_TARGETS <= 4096);
 const _: () = assert!(material::MAX_LAYERS.is_multiple_of(4));
+/// Bit shifts in `Object.custom_mat[2]` carrying the upper 4 bits of the 12-bit
+/// primary material slot (`bits 16..19`) and glow/RTT slot (`bits 20..23`).
+pub(crate) const PRIMARY_SLOT_HI_SHIFT: u32 = 16;
+pub(crate) const GLOW_SLOT_HI_SHIFT: u32 = 20;
+/// Packs 12-bit primary (`0..4096`) and glow/RTT (`0..4096`) material slots across
+/// `meta[2]`/`meta[3]` low bytes and `custom_mat[2]` bits `16..24`, preserving all
+/// shading/wind (`meta[2] >> 8`), morph/slab (`meta[3] >> 8`), and custom-material
+/// flag bits (`custom_mat[2] & 0xffff`).
+pub(crate) fn pack_material_slots(
+    primary: u32,
+    glow: u32,
+    shading_and_wind: u32,
+    morph_meta: u32,
+    custom_flags: u32,
+) -> (u32, u32, u32) {
+    debug_assert!(primary < 4096 && glow < 4096);
+    debug_assert!(shading_and_wind & 0xff == 0 && morph_meta & 0xff == 0);
+    let meta2 = (primary & 0xff) | shading_and_wind;
+    let meta3 = (glow & 0xff) | morph_meta;
+    let cm2 = (custom_flags & 0xffff)
+        | (((primary >> 8) & 0xf) << PRIMARY_SLOT_HI_SHIFT)
+        | (((glow >> 8) & 0xf) << GLOW_SLOT_HI_SHIFT);
+    (meta2, meta3, cm2)
+}
+#[cfg(test)]
+pub(crate) fn unpack_primary_slot(meta2: u32, cm2: u32) -> u32 {
+    (meta2 & 0xff) | (((cm2 >> PRIMARY_SLOT_HI_SHIFT) & 0xf) << 8)
+}
+#[cfg(test)]
+pub(crate) fn unpack_glow_slot(meta3: u32, cm2: u32) -> u32 {
+    (meta3 & 0xff) | (((cm2 >> GLOW_SLOT_HI_SHIFT) & 0xf) << 8)
+}
 /// Lower 24 bits of `Object.meta[0]` carry `root.tag`; the upper 8 bits store
 /// inverted wetness response `round((1 - wetness) * 255)` so default `wetness = 1`
 /// leaves `meta[0] == root.tag`.
@@ -1128,7 +1161,7 @@ enum ViewmodelSight {
 struct Planner {
     demand: demand::Demand,
     jobs:Jobs,
-    coverage: [f32; material::MAX_LAYERS],
+    coverage: Vec<f32>,
     cells: cells::Cells,
     /// Where the frame of a streamed world stands, in metres.
     frame: Option<[f64; 3]>,
@@ -1200,12 +1233,12 @@ struct Planner {
     bends: Vec<crate::bends::Row>,
     bends_moving: bool,
     /// Per colour map slot, the slot of its relief map.
-    relief: [Option<u32>; material::MAX_LAYERS],
+    relief: Vec<Option<u32>>,
     /// Per colour map slot, the slot of its secondary layered material (`layerMap`).
-    second_layer: [Option<u32>; material::MAX_LAYERS],
+    second_layer: Vec<Option<u32>>,
     /// Per layer slot, whether the layer carries a baked UV2 lightmap (flag bit 128).
-    lightmapped: [bool; material::MAX_LAYERS],
-    /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..4) for dynamic per-slot overrides.
+    lightmapped: Vec<bool>,
+    /// Authored `RenderTarget` entity ID -> RTT atlas slot (0..16) for dynamic per-slot overrides.
     rtt_slots: BTreeMap<String, u32>,
     /// Manifest surface asset ID -> layer slot (used when resolving dynamic `ParamKind::Surface` overrides).
     surface_slots: BTreeMap<String, u32>,
@@ -1321,10 +1354,10 @@ impl Planner {
                     .collect(),
             });
         }
-        let mut coverage = [1.; material::MAX_LAYERS];
-        let mut relief = [None; material::MAX_LAYERS];
-        let mut second_layer = [None; material::MAX_LAYERS];
-        let mut lightmapped = [false; material::MAX_LAYERS];
+        let mut coverage = vec![1.; material::MAX_LAYERS];
+        let mut relief = vec![None; material::MAX_LAYERS];
+        let mut second_layer = vec![None; material::MAX_LAYERS];
+        let mut lightmapped = vec![false; material::MAX_LAYERS];
         for layer in &manifest.materials {
             if (layer.flags & 128) != 0
                 && let Some(dst) = lightmapped.get_mut(layer.slot as usize)
@@ -1478,7 +1511,7 @@ impl Planner {
     }
 
     fn refresh_materials(&mut self, project: &Project, manifest: &Manifest) -> Result<(), String> {
-        self.lightmapped = [false; material::MAX_LAYERS];
+        self.lightmapped.fill(false);
         for layer in &manifest.materials {
             if (layer.flags & 128) != 0
                 && let Some(dst) = self.lightmapped.get_mut(layer.slot as usize)
@@ -2350,15 +2383,17 @@ impl Planner {
                     let relief = response.texture.and_then(|t| self.relief.get(t as usize).copied().flatten());
                     let second = response.texture.and_then(|t| self.second_layer.get(t as usize).copied().flatten());
                     if piece_visible {
+                        let is_translucent = response.blend || opacity < 0.9999 || transmission > 0.;
                         self.demand.include(b, 0., opacity, response.texture,
                             if eff_rtt_slot.is_some() {
                                 None
                             } else {
                                 response.emissive_map.filter(|_| glow.max_element() > 0.)
-                            });
+                            },
+                            is_translucent);
                         // Relief and secondary layered maps are read where their colour map is.
-                        self.demand.include(b, 0., opacity, relief, None);
-                        self.demand.include(b, 0., opacity, second, None);
+                        self.demand.include(b, 0., opacity, relief, None, is_translucent);
+                        self.demand.include(b, 0., opacity, second, None, is_translucent);
                     }
                     let joints = piece
                         .skin
@@ -2482,6 +2517,14 @@ impl Planner {
                         || wind_moving
                         || has_wpo;
                     let live = part.glow[i].live(glow, uv_xform, glow_map, moving, cut);
+                    let (meta2, meta3, cm2) = pack_material_slots(
+                        response.texture.unwrap_or(NO_LAYER),
+                        glow_map,
+                        shading_bits | wind_bits,
+                        meta,
+                        custom_mat[2],
+                    );
+                    custom_mat[2] = cm2;
                     let object = Object {
                         current: rows(matrix),
                         previous: rows(old),
@@ -2499,8 +2542,8 @@ impl Planner {
                         meta: [
                             pack_tag_wetness(root.tag, response.wetness),
                             pack_joints_material(joints, mat_flags),
-                            response.texture.unwrap_or(NO_LAYER) | shading_bits | wind_bits,
-                            glow_map | meta,
+                            meta2,
+                            meta3,
                         ],
                         uv_xform,
                         custom_mat,
@@ -2626,6 +2669,7 @@ impl Planner {
                         // Storage offsets can change when an unrelated object
                         // is hidden. Only hash the data the shadow shader reads.
                         hash.write_u32(object.meta[2]);
+                        hash.write_u32((object.custom_mat[2] >> PRIMARY_SLOT_HI_SHIFT) & 0xf);
                         if has_pres_sim {
                             hash.write_u32(self.pres_sim.epoch());
                         }
@@ -3793,6 +3837,12 @@ impl Visuals {
     }
     pub(crate) fn material_demand(&self) -> &[f32] {
         &self.planner.demand.scores
+    }
+    /// Screen-coverage demand from visible transparent / alpha-blended pieces,
+    /// used to drive virtual tile streaming for translucent 1K..8K materials.
+    #[allow(dead_code)]
+    pub(crate) fn translucent_material_demand(&self) -> &[f32] {
+        &self.planner.demand.translucent_scores
     }
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.requests.iter().copied()

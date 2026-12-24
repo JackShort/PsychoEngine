@@ -97,7 +97,7 @@ fn pressed_box(box:Box,place:Placement)->Box{
   if f.bend.x==0u||(place.control.y&2u)==0u{return box;}
   var low=box.mid-box.extent;
   var high=box.mid+box.extent;
-  for(var i=0u;i<min(f.bend.x,8u);i++){
+  for(var i=0u;i<min(f.bend.x,64u);i++){
     let b=f.bends[i];
     // Each volume acts on what the ones before it left, as in the vertex shader.
     let gap=clamp(b.base.xyz,low,high)-b.base.xyz;

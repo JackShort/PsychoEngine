@@ -4,12 +4,22 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Maximum simultaneous active GPU reflection probes in the hardware cubemap array.
+/// Maximum simultaneous active GPU reflection probes in the hardware cubemap array
+/// (2048 array layers / 6 faces = 341, matching UE5).
 /// Scenes may place any number of probes; the renderer selects the nearest active set
 /// bounded by `min(MAX_PROBES, device.limits().max_texture_array_layers / 6)`.
-pub const MAX_PROBES: usize = 64;
+pub const MAX_PROBES: usize = 341;
 pub const fn resolution(compact: bool) -> u32 {
     if compact { 8 } else { 18 }
+}
+/// Tier-aware reflection cubemap face width: preserves 8 px (Mobile/Compact) and
+/// 18 px (Standard) while unlocking 64 px desktop cubemaps on High/Ultra tiers.
+pub const fn resolution_for_tier(tier: crate::RenderTier) -> u32 {
+    match tier {
+        crate::RenderTier::Mobile | crate::RenderTier::Compact => 8,
+        crate::RenderTier::Standard => 18,
+        crate::RenderTier::High | crate::RenderTier::Ultra => 64,
+    }
 }
 fn unity() -> f32 {
     1.
@@ -186,9 +196,15 @@ mod tests {
     }
     #[test]
     fn select_nearest_prioritizes_containing_and_closest_probes() {
-        assert_eq!(MAX_PROBES, 64);
+        assert_eq!(MAX_PROBES, 341);
+        assert_eq!(resolution(true), 8);
+        assert_eq!(resolution(false), 18);
+        assert_eq!(resolution_for_tier(crate::RenderTier::Compact), 8);
+        assert_eq!(resolution_for_tier(crate::RenderTier::Standard), 18);
+        assert_eq!(resolution_for_tier(crate::RenderTier::High), 64);
+        assert_eq!(resolution_for_tier(crate::RenderTier::Ultra), 64);
         let mut probes = Vec::new();
-        for i in 0..80 {
+        for i in 0..360 {
             probes.push(ReflectionProbe {
                 id: format!("p{i}"),
                 center: [i as f32 * 20., 2., 0.],
@@ -198,18 +214,18 @@ mod tests {
                 strength: 1.,
             });
         }
-        // Add a large outer hall and a smaller inner room both enclosing x = 1400.
-        probes[70].half_extents = [30., 10., 30.];
-        probes[71].center = [1400., 2., 0.];
-        probes[71].half_extents = [3., 3., 3.];
-        // Focus at x = 1400 should pick the 64 closest probes (upper range), including both 70 & 71,
+        // Add a large outer hall and a smaller inner room both enclosing x = 7000.
+        probes[350].half_extents = [30., 10., 30.];
+        probes[351].center = [7000., 2., 0.];
+        probes[351].half_extents = [3., 3., 3.];
+        // Focus at x = 7000 should pick the 341 closest probes (upper range), including both 350 & 351,
         // while culling the distant probes near x = 0.
-        let active = select_nearest(&probes, Vec3::new(1400., 2., 0.), MAX_PROBES);
+        let active = select_nearest(&probes, Vec3::new(7000., 2., 0.), MAX_PROBES);
         assert_eq!(active.len(), MAX_PROBES);
         assert!(active.windows(2).all(|w| w[0] < w[1]), "active slots must stay in scene order");
-        assert!(active.contains(&70) && active.contains(&71));
+        assert!(active.contains(&350) && active.contains(&351));
         assert!(!active.contains(&0));
-        // With a tight limit of 1, the smaller inner room probe (71) beats the outer hall (70).
-        assert_eq!(select_nearest(&probes, Vec3::new(1400., 2., 0.), 1), vec![71]);
+        // With a tight limit of 1, the smaller inner room probe (351) beats the outer hall (350).
+        assert_eq!(select_nearest(&probes, Vec3::new(7000., 2., 0.), 1), vec![351]);
     }
 }

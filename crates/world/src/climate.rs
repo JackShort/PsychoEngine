@@ -13,7 +13,7 @@ mod inspection;
 #[cfg(test)] mod tests;
 pub use clouds::{CloudShadows, Clouds, ResolvedClouds};
 
-pub const MAX_VOLUMES: usize = 8;
+pub const MAX_VOLUMES: usize = 64;
 #[derive(Debug, Copy, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum Medium {

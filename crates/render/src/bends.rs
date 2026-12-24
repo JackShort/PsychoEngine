@@ -20,7 +20,7 @@ pub struct Row {
     /// Half width, height, half length and the soft edge outside them.
     pub size: Vec4,
     /// Squared distance from `base` the volume reaches, one over the weight
-    /// that bends fully, clearance, reserved.
+    /// that bends fully, clearance, and per-row motion stir heat in `[0, 1]`.
     pub reach: Vec4,
 }
 impl From<BendSample> for Row {
@@ -50,21 +50,36 @@ pub fn load(f: &mut Frame, state: &State, authored: &[BendSample], alpha: f32) {
         *to = from.into();
         f.bend[0] += 1;
     }
+    f.bends[f.bend[0] as usize..MAX_BENDS].fill(Row::default());
 }
 /// Take the rows `last` was drawn with as the previous ones. After a cut
 /// nothing moved, as with every other history.
 pub fn carry(f: &mut Frame, last: &Frame, reset: bool) {
-    let from = if reset { *f } else { *last };
-    f.bend[1] = from.bend[0];
-    f.bends[MAX_BENDS..].copy_from_slice(&from.bends[..MAX_BENDS]);
-    f.bend[2] = stir(now(f), before(f));
-    f.bend[3] = stir(before(f), now(f));
+    if reset {
+        f.bend[1] = f.bend[0];
+        f.bends.copy_within(..MAX_BENDS, MAX_BENDS);
+    } else {
+        f.bend[1] = last.bend[0];
+        f.bends[MAX_BENDS..].copy_from_slice(&last.bends[..MAX_BENDS]);
+    }
+    f.bends[f.bend[0] as usize..MAX_BENDS].fill(Row::default());
+    f.bends[MAX_BENDS + f.bend[1] as usize..ROWS].fill(Row::default());
+    let (now_slice, prev_slice) = f.bends.split_at_mut(MAX_BENDS);
+    let now_len = (f.bend[0] as usize).min(MAX_BENDS);
+    let prev_len = (f.bend[1] as usize).min(MAX_BENDS);
+    f.bend[2] = stir(&mut now_slice[..now_len], &prev_slice[..prev_len]);
+    f.bend[3] = stir(&mut prev_slice[..prev_len], &now_slice[..now_len]);
 }
-/// How much each row differs from its nearest one in the other frame, four
-/// bits a row. Leaves pressed near the ground leave it at almost the depth it
-/// takes, which temporal filtering reads as one surface, so main.wgsl marks
-/// what lies in a moving volume as reactive.
-fn stir(rows: &[Row], others: &[Row]) -> u32 {
+/// How much each row differs from its nearest one in the other frame.
+/// Stores each row's normalized stir heat in `[0, 1]` into `Row.reach.w` for
+/// all `MAX_BENDS` rows, and keeps the first 8 rows' 4-bit nibbles in the
+/// returned word (`Frame.bend[2]` / `Frame.bend[3]`) for backwards compat
+/// (setting bit 0 when only rows `>= 8` moved so `(f.bend.z | f.bend.w) == 0u`
+/// remains a valid fast-exit guard in shaders).
+/// Leaves pressed near the ground leave it at almost the depth it takes, which
+/// temporal filtering reads as one surface, so main.wgsl marks what lies in a
+/// moving volume as reactive.
+fn stir(rows: &mut [Row], others: &[Row]) -> u32 {
     /// Metres in one frame that count in full.
     const FULL: f32 = 0.01;
     let change = |a: &Row, b: &Row| {
@@ -73,10 +88,19 @@ fn stir(rows: &[Row], others: &[Row]) -> u32 {
             + (a.base.w - b.base.w).abs() * a.size.y
             + (a.size - b.size).abs().max_element()
     };
-    rows.iter().enumerate().fold(0, |bits, (i, a)| {
+    let mut bits = 0u32;
+    let mut any_high = false;
+    for (i, a) in rows.iter_mut().enumerate() {
         let least = others.iter().map(|b| change(a, b)).fold(a.base.w * a.size.y, f32::min);
-        bits | (((least / FULL).min(1.) * 15.).round() as u32) << (4 * i)
-    })
+        let q = ((least / FULL).min(1.) * 15.).round() as u32;
+        a.reach.w = q as f32 * (1. / 15.);
+        if i < 8 {
+            bits |= q << (4 * i);
+        } else if q > 0 {
+            any_high = true;
+        }
+    }
+    if bits == 0 && any_high { 1 } else { bits }
 }
 pub fn now(f: &Frame) -> &[Row] {
     &f.bends[..f.bend[0] as usize]
@@ -112,4 +136,48 @@ pub fn pad(rows: &[Row], lo: Vec3, hi: Vec3) -> (Vec3, Vec3) {
         }
     }
     (a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(x: f32, press: f32) -> BendSample {
+        BendSample { at: [x, 0., 0.], turn: [0., 0., 0., 1.], size: [1.5, 1.2, 1.5], edge: 0.4, flex: 1.0, press }
+    }
+
+    #[test]
+    fn carries_64_bends_with_per_row_motion_in_reach_w_and_legacy_nibbles() {
+        assert_eq!((MAX_BENDS, ROWS), (64, 128));
+        let authored: Vec<BendSample> = (0..MAX_BENDS).map(|i| sample(i as f32 * 5., 1.0)).collect();
+        let state = State { tick: 0, limit: 0, seed: 0, player: 0, result: None, play: None, orders: 0 };
+        let mut f0 = Frame::default();
+        load(&mut f0, &state, &authored, 1.0);
+        assert_eq!(f0.bend[0], 64);
+        carry(&mut f0, &Frame::default(), true);
+        assert_eq!((f0.bend[1], f0.bend[2], f0.bend[3]), (64, 0, 0));
+        assert_eq!(now(&f0), before(&f0));
+        assert!(f0.bends.iter().all(|r| r.reach.w == 0.));
+
+        // Move only row 40 (> 8): reach.w reflects full motion on row 40 (now and previous),
+        // rows 0..8 stay 0, and f.bend[2..4] stays nonzero so shaders do not early-exit.
+        let mut moved = authored.clone();
+        moved[40].at[0] += 0.25;
+        let mut f1 = Frame::default();
+        load(&mut f1, &state, &moved, 1.0);
+        carry(&mut f1, &f0, false);
+        assert!(f1.bend[2] != 0 && f1.bend[3] != 0);
+        assert_eq!(f1.bends[0].reach.w, 0.);
+        assert_eq!(f1.bends[40].reach.w, 1.);
+        assert_eq!(f1.bends[MAX_BENDS + 40].reach.w, 1.);
+        assert_ne!(now(&f1), before(&f1));
+
+        // Next stationary frame clears reach.w on both current and previous slices so now == before.
+        let mut f2 = Frame::default();
+        load(&mut f2, &state, &moved, 1.0);
+        carry(&mut f2, &f1, false);
+        assert_eq!((f2.bend[2], f2.bend[3]), (0, 0));
+        assert_eq!(now(&f2), before(&f2));
+        assert!(f2.bends.iter().all(|r| r.reach.w == 0.));
+    }
 }

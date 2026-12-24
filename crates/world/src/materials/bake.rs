@@ -16,7 +16,7 @@ use naga::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const UNBOUND_SURFACE_SLOT: u32 = 248;
+const UNBOUND_SURFACE_SLOT: u32 = 2016;
 const MAX_LOOP_ITERS: u32 = 4096;
 const MAX_CALL_DEPTH: usize = 32;
 const DEFAULT_ROUGHNESS: f32 = 0.55;

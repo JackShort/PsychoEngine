@@ -104,7 +104,7 @@ pub fn validate(p:&Project)->Result<()>{
             world::visual::validate_motion(&timing).map_err(anyhow::Error::msg)?;
         }
         if asset.format=="surface"{
-            let i=asset.settings.int("slot",255)?;ensure!(i<art::material::MAX_LAYERS as u32&&slots.insert(i),"missing, invalid or duplicate material slot {i}");
+            let i=asset.settings.int("slot",art::material::MAX_LAYERS as u32)?;ensure!(i<art::material::MAX_LAYERS as u32&&slots.insert(i),"missing, invalid or duplicate material slot {i}");
         }
         budget=budget.saturating_add(asset.bytes as u64);
     }

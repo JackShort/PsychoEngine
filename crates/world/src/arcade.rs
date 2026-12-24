@@ -2787,22 +2787,22 @@ mod tests{
     r.seek(0).unwrap();r.advance(8).unwrap();assert_eq!(r.state.digest(),end);
     r.restore(&saved).unwrap();r.advance(2).unwrap();assert_eq!(r.state.digest(),end);
 
-    // Ring eviction past MAX_RUNTIME_DECALS (256) evicts oldest deterministically.
+    // Ring eviction past MAX_RUNTIME_DECALS (2048) evicts oldest deterministically.
     let mut ring=start(r#"return {step(f){
         const batch=[]
-        for(let i=0;i<30;i++){batch.push({translation:[f.tick,0,i],size:[1,1,1]})}
+        for(let i=0;i<64;i++){batch.push({translation:[f.tick,0,i],size:[1,1,1]})}
         return {decals:{spawn:batch}}
     }}"#);
-    ring.advance(9).unwrap(); // 270 spawned -> 256 retained, oldest 14 (_d0.._d13) evicted!
+    ring.advance(33).unwrap(); // 2112 spawned -> 2048 retained, oldest 64 (_d0.._d63) evicted!
     let dec=&ring.state.play.as_ref().unwrap().decals;
     assert_eq!(dec.items.len(),MAX_RUNTIME_DECALS);
-    assert_eq!(dec.serial,270);
+    assert_eq!(dec.serial,2112);
     assert!(!dec.items.contains_key("_d0"));
-    assert!(!dec.items.contains_key("_d13"));
-    assert!(dec.items.contains_key("_d14"));
-    assert!(dec.items.contains_key("_d269"));
+    assert!(!dec.items.contains_key("_d63"));
+    assert!(dec.items.contains_key("_d64"));
+    assert!(dec.items.contains_key("_d2111"));
     let ring_digest=ring.state.digest();
-    ring.seek(0).unwrap();ring.advance(9).unwrap();
+    ring.seek(0).unwrap();ring.advance(33).unwrap();
     assert_eq!(ring.state.digest(),ring_digest);
 
     // Atomic validation errors.

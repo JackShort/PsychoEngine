@@ -1396,8 +1396,8 @@ fn cloud_shadow_map_and_inject_medium_god_ray_modulation() {
     let accel = empty(&d, "dummy accel", w::BufferUsages::STORAGE, 64);
     let lights = empty(&d, "dummy lights", w::BufferUsages::STORAGE, 64);
     let clusters = empty(&d, "dummy clusters", w::BufferUsages::STORAGE, 64);
-    let lamp_book = empty(&d, "dummy lamp book", w::BufferUsages::UNIFORM, 44032);
-    let lamp_tables = empty(&d, "dummy lamp tables", w::BufferUsages::UNIFORM, 9344);
+    let lamp_book = empty(&d, "dummy lamp book", w::BufferUsages::UNIFORM, 44_032);
+    let lamp_tables = empty(&d, "dummy lamp tables", w::BufferUsages::UNIFORM, 10_240);
 
     let sun_pair_v = sun_pair.create_view(&w::TextureViewDescriptor {
         dimension: Some(w::TextureViewDimension::D2Array),
@@ -2254,8 +2254,8 @@ fn compose_lightning_stays_behind_walls_water_and_clouds() {
     let lights = zero_storage(256);
     let clusters = zero_storage(256);
     let nodes = zero_storage(256);
-    let lamp_book = zero_uniform(192 * 16 + 512 * 80);
-    let lamp_tables = zero_uniform(576 * 16 + 8 * 16);
+    let lamp_book = zero_uniform(44_032);
+    let lamp_tables = zero_uniform(10_240);
 
     let write_hdr = |image: &Image, px: [f32; 4]| {
         let data: Vec<[u16; 4]> = vec![px.map(f32_to_f16_bits); (W * H) as usize];
