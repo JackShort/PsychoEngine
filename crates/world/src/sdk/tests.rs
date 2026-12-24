@@ -267,6 +267,50 @@ fn gameplay_libraries_are_fresh_and_share_the_dispatch_budget(){
     assert_eq!(bad.state.digest(),prior);
 }
 #[test]
+fn a_seek_never_changes_what_a_call_may_do(){
+    // The table takes a good 6,000 of the 50,000 steps. After a seek the new VM loads it
+    // in a tick that ran without loading it before.
+    let game=|rounds:u32,from:u32|{
+        let mut p=build("return {step(f){return {}}}",&format!(r#"
+        return {{onTick(c){{
+            if(c.tick<{from})return
+            const t=useLibrary("table").rows
+            const seen=c.scene(Array.from({{length:40}},()=>({{type:"terrain",point:[0,0]}})))
+            let n=0
+            if(c.tick>5)for(let i=0;i<{rounds};i++)n+=i
+            c.state.n=t[1]+seen.length+n%7
+        }}}}"#),false);
+        let sdk=p.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+        sdk.libraries.insert("table".into(),"table".into());
+        sdk.behaviors.get_mut("motion").unwrap().budget=50_000;
+        p.scene.entities.iter_mut().filter(|e|e.id=="b").for_each(|e|e.components.driver.as_mut().unwrap().bindings.clear());
+        p.scripts.insert("table".into(),"const rows=Object.freeze(Array.from({length:3000},(_,i)=>i*2)); return {rows}".into());
+        run(&p)
+    };
+    for from in [1,130]{
+        let mut r=game(46_000,from);
+        r.advance(200).unwrap();
+        let digest=r.state.digest();
+        for tick in [190,125,40]{
+            r.seek(tick).unwrap();
+            r.seek(200).unwrap();
+            assert_eq!(r.state.digest(),digest,"library from tick {from}, back to {tick}");
+        }
+    }
+    // The script's own work still counts.
+    let e=game(50_000,1).advance(10).unwrap_err();
+    assert!(e.contains("tick 6 stopped")&&e.contains("ran more than 50000 steps"),"{e}");
+    // So does a library that takes more than its allowance.
+    let table=|rows:u32|{
+        let mut p=build("return {step(f){return {}}}","return {onTick(c){c.state.n=useLibrary('table').rows.length}}",false);
+        p.game.play.as_mut().unwrap().sdk.as_mut().unwrap().libraries.insert("table".into(),"table".into());
+        p.scripts.insert("table".into(),format!("const rows=Array.from({{length:{rows}}},(_,i)=>i*2); return {{rows}}"));
+        run(&p).advance(2)
+    };
+    table(140_000).unwrap();
+    assert!(table(200_000).unwrap_err().contains("StepExceeded"));
+}
+#[test]
 fn world_and_behavior_reservations_are_unique_and_batch_independent(){
     let src = r#"function birth(c) {
         if(c.tick===1) {

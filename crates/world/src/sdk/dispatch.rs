@@ -268,6 +268,24 @@ impl<'a> Turn<'a>{
         frame["rows"]=Value::Array(rows);
         Ok(frame)
     }
+    /// One entry into the VM, with what the script may see of the scene and the world.
+    #[allow(clippy::too_many_arguments)]
+    fn call(&self,module:&str,mode:&str,view:&Value,steps:u32,mut scope:world_view::WorldScope,rules:&mut impl OrderPolicy,temp:&mut Scratch,timings:&mut Option<crate::rules::ScriptTiming>)->Result<(Result<Value>,scene::Meter,world_view::ReadReport)>{
+        scope.byte_budget=self.bytes;
+        scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,scope)?;
+        lap("begin");
+        let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
+        let result=temp.profile.metrics.measure(module,view,temp.clock,||match clock{
+            Some(now)=>rules.timed_frame(view,steps,now,timings),
+            None=>rules.bounded(view,steps)
+        });
+        #[cfg(test)]
+        super::tests::measure_tests::vm(*timings);
+        lap("vm");
+        let answer=scene::end(result);
+        lap("end");
+        Ok(answer)
+    }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
         // The world script grows with the project's budgets, as it does without the SDK.
         let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
@@ -277,30 +295,32 @@ impl<'a> Turn<'a>{
         let time=||clock.map_or(0.,|f|f());
         let before=time();
         lap("between calls");
-        let mut world_scope=self.scope(module);
+        let world_scope=self.scope(module);
         lap("scope");
         let view=self.frame(store,module,owners,mode)?;
         lap("frame");
         let bytes=crate::json_byte_len(&view);
         self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
-        world_scope.byte_budget=self.bytes;
         // A retained-byte reading walks the entire reachable graph. Keep it
         // off both the normal play and the browser marker-only paths.
         let heap=temp.profile.capture.then(||rules.retained());
         let start=time();
         lap("frame size");
-        scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,world_scope)?;
         let mut timings=None;
-        lap("begin");
-        let result=temp.profile.metrics.measure(module,&view,temp.clock,||match clock{
-            Some(now)=>rules.timed_frame(&view,budget,now,&mut timings),
-            None=>rules.bounded(&view,budget)
-        });
-        #[cfg(test)]
-        super::tests::measure_tests::vm(timings);
-        lap("vm");
-        let (result,queries,reads)=scene::end(result);
-        lap("end");
+        let used=scene::used()?;
+        let mut answer=self.call(module,mode,&view,budget,world_scope,rules,temp,&mut timings)?;
+        // The first call to use a library loads it, and a seek starts a new VM, so the same
+        // call may need more steps in a replay. Only what it needs with its libraries loaded
+        // counts: load them with a call that has steps to spare, then make the call again.
+        // A call with a larger budget than that is not repeated. An endless loop in it already
+        // takes long to stop, and its budget has room for a table.
+        if answer.0.is_err()&&budget<=crate::rules::LOADING_STEPS&&!self.plan.config.libraries.is_empty()&&rules.renew()?{
+            scene::rewind(&used)?;
+            let loaded=self.call(module,mode,&view,budget.saturating_add(crate::rules::LOADING_STEPS),self.scope(module),rules,temp,&mut timings)?;
+            scene::rewind(&used)?;
+            if loaded.0.is_ok(){answer=self.call(module,mode,&view,budget,self.scope(module),rules,temp,&mut timings)?;}
+        }
+        let (result,queries,reads)=answer;
         self.bytes=self.bytes.saturating_sub(reads.read_bytes);
         let total_in_bytes=bytes+reads.read_bytes;
         let stop=time();

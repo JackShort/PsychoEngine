@@ -14,6 +14,9 @@ use psychoscript::{HostCtx, CompiledModule, DisabledClock, DisabledRandom, LiveS
 pub struct Rules {
     vm:Option<LiveSession>,
     entry:Root,
+    module:CompiledModule,
+    /// The last call ran out of steps.
+    exhausted:bool,
     pub invocations:u64,
     pub evaluated:u64
 }
@@ -25,6 +28,10 @@ fn error(d:psychoscript::Diagnostic)->String{
 /// saved state stops at 128 levels, and the state and the tools around a script's
 /// value take some of them.
 pub const MAX_NESTING:usize=100;
+/// Steps beyond its budget for a call that is made to load its libraries. An endless loop
+/// runs through them before the game stops. One that allocates makes a browser grow its
+/// memory on the way, which takes about 0.3 s for these and over a second for a million.
+pub(crate) const LOADING_STEPS:u32=300_000;
 pub const MAX_USER_GAMEPLAY_BYTES:usize=4*1024*1024;
 pub const MAX_COOKED_GAMEPLAY_BYTES:usize=4*1024*1024+32*1024;
 fn limits()->Limits {Limits{max_output_bytes:None,max_result_bytes:None,max_heap_bytes:None,max_steps:Some(100_000_000),max_source_bytes:Some(usize::MAX),max_value_depth:Some(256),..Default::default()}}
@@ -66,12 +73,16 @@ pub fn cook_rules(script:&(impl Source+?Sized))->Result<Vec<u8>>{
 impl Rules{
     pub fn new(code:&[u8])->Result<Self>{
         let m=CompiledModule::from_bytes(code).map_err(|e|format!("gameplay module: {e:?}"))?;
+        let (vm,entry)=Self::start(&m)?;
+        Ok(Self{vm:Some(vm),entry,module:m,exhausted:false,invocations:0,evaluated:0})
+    }
+    fn start(m:&CompiledModule)->Result<(LiveSession,Root)>{
         let mut vm=LiveSession::start_boot_only(&runtime(),&ProgramOptions::new()).map_err(error)?;
         let entry=vm.enter(|ctx|{
-            let value=ctx.eval_compiled(&m).map_err(|e|ctx.format_val(e))?;
+            let value=ctx.eval_compiled(m).map_err(|e|ctx.format_val(e))?;
             ctx.root(value).ok_or_else(||"failed to pin gameplay entry point".to_string())
         }).map_err(error)??;
-        Ok(Self{vm:Some(vm),entry,invocations:0,evaluated:0})
+        Ok((vm,entry))
     }
     /// Prime bytecode and lazy host-call stubs outside the first frame. Use the same
     /// tick-zero preflight accepted by the compiler, without executing a live gameplay step.
@@ -106,7 +117,9 @@ impl Rules{
     // session. Only replay or reset may create a successor from trusted code.
     fn enter<T>(&mut self,limits:&Limits,f:impl FnOnce(&mut HostCtx<'_>,Root)->Result<T>)->Result<T>{
         let vm=self.vm.as_mut().ok_or("invalidated gameplay VM, restore a committed checkpoint")?;
-        let result=vm.enter_with(limits,|c|f(c,self.entry)).map_err(error).and_then(|r|r);
+        let result=vm.enter_with(limits,|c|f(c,self.entry));
+        self.exhausted=result.as_ref().is_err_and(|d|d.kind==psychoscript::DiagnosticKind::StepExceeded);
+        let result=result.map_err(error).and_then(|r|r);
         if result.is_err(){self.invalidate()}
         result
     }
@@ -114,6 +127,8 @@ impl Rules{
 /// Common boundary for the real rule module and a native reference implementation in tests.
 pub trait OrderPolicy{
     fn retained(&self)->usize{0}
+    /// Whether the last call ran out of steps. If so, the VM starts anew.
+    fn renew(&mut self)->Result<bool>{Ok(false)}
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,_clock:fn()->f64,_sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.bounded(view,budget)
     }
@@ -165,6 +180,12 @@ impl OrderPolicy for Rules{
         self.transfer_scaled(frame,250_000u32.saturating_mul(s),s,None,&mut None)
     }
     fn retained(&self)->usize{self.heap_bytes()}
+    fn renew(&mut self)->Result<bool>{
+        if !std::mem::take(&mut self.exhausted){return Ok(false)}
+        let (vm,entry)=Self::start(&self.module)?;
+        self.vm=Some(vm);self.entry=entry;
+        Ok(true)
+    }
     fn timed_frame(&mut self,view:&serde_json::Value,budget:u32,clock:fn()->f64,sample:&mut Option<ScriptTiming>)->Result<serde_json::Value>{
         self.transfer(view,budget,Some(clock),sample)
     }

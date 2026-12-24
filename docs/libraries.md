@@ -19,7 +19,7 @@ Script source, fixed data and saved state have separate limits:
 
 State limits are small because every save and checkpoint copies the state. An error over the 32 KiB or 64 KiB limit gives the actual size and the largest top-level keys.
 
-Write large tables out as literals, which cost almost no VM steps. A loop that generates a table uses the steps of the call that first needs it. One step of the world script has 16 million by default. With the web budgets (`game.budgets.target` is `"web"`) it has 250,000, and a loop that pushes 20,000 values already goes over that. `qa.check` does not report this, so run the game for a few ticks. All scripts together can hold two million arrays, objects and functions at once.
+Write large tables out as literals, which cost almost no VM steps. Loading a library has its own limit where the library is loaded only once: the libraries that one call loads may take 300,000 steps together, enough for a table of about 140,000 numbers. These steps do not count against the call, so a replay or a seek does not run out of steps where the game did not. They do count, together with the call's own steps, in a call whose budget is over 300,000, such as the world script's by default. A loop that generates a table in any other place uses the steps of its call. One step of the world script has 16 million by default. With the web budgets (`game.budgets.target` is `"web"`) it has 250,000, and a loop that pushes 20,000 values already goes over that. `qa.check` does not report this, so run the game for a few ticks. All scripts together can hold two million arrays, objects and functions at once.
 
 ## Keep fixed data out of saved state
 

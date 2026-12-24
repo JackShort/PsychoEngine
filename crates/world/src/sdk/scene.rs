@@ -207,6 +207,18 @@ pub(super) fn begin(
         Ok(())
     })
 }
+/// What the calls of a tick have used of its scene limits.
+pub(super) struct Used([usize; 4]);
+pub(super) fn used() -> Result<Used> {
+    current(|s| Ok(Used([s.reservation.queries, s.hits, s.previews, s.traffic])))
+}
+/// Forget what was used since, for a call that is made again.
+pub(super) fn rewind(to: &Used) -> Result<()> {
+    current(|s| {
+        [s.reservation.queries, s.hits, s.previews, s.traffic] = to.0;
+        Ok(())
+    })
+}
 pub(super) fn end(result: Result<Value>) -> (Result<Value>, Meter, world_view::ReadReport) {
     current(|s| {
         let mut call = std::mem::take(&mut s.access);
