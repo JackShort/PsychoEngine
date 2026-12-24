@@ -2699,7 +2699,7 @@ impl Renderer{
   }
   fn sun_maps<'a>(&'a self,r:&'a Persistent,p:&'a Programs)->far_field::SunMaps<'a>{
       far_field::SunMaps{device:&self.device,pair:&r.shadow.view,distant:&r.distant.image.view,filter:&p.shadow_filter,
-          sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile}
+          sky:r.dome.reflection_view(r.clouds.sky_coupled()),wrap:&p.tile,probes:&r.transport.buffers[0]}
   }
   fn ensure_drawn_custom_pipelines(&mut self,ids:bool)->bool{
       if self.program.custom.is_empty(){return false}

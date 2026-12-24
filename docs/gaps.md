@@ -120,7 +120,7 @@ What a solution needs, read from the code and not tried:
 
 ### Smaller streaming items
 
-- **What distant models leave out.** Dreadnaught and Stillwater have no models in cells (all of theirs are in the shared scene), so this shows only in other streamed worlds. Past the live cells, models that can move show nothing, and models with a skeleton or blend shapes and `Prop` components draw as boxes. Split screen, headsets, a world with very many different looks and other graphics cards than Apple's weren't looked at. *Medium, low priority.*
+- **What distant models leave out.** Dreadnaught and Stillwater have no models in cells (all of theirs are in the shared scene), so this shows only in other streamed worlds. Past the live cells, models that can move show nothing, and models with a skeleton or blend shapes and `Prop` components draw as boxes. Their bounce light comes from the wide probe grid, so sides that face something sunlit close by turn brighter when the cell goes live (from 0.58 to 0.79 of the live light in a row of boxes 14 m apart). Split screen, headsets, a world with very many different looks and other graphics cards than Apple's weren't looked at. *Medium, low priority.*
   - **Shadows on the ground** are missing. The way is to draw the cards of `far_stands.rs` into the two distant sun cascades (384 and 1,024 m), which far ground already reads. That needs:
     1. a place at the end of the static draws in `Distant::record` that hands out the pass and the light view,
     2. one card for each tree there, turned to the sun, with its picture as alpha test,
