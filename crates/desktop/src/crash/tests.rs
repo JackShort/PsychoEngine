@@ -30,7 +30,8 @@ fn child() {
             std::thread::sleep(std::time::Duration::from_millis(500));
             #[cfg(any(windows, target_os = "macos"))]
             fault::lock_heap();
-            Trial::Fault
+            // At once, because macOS kills a thread that needs memory while it holds this lock itself.
+            return Trial::Fault.fail(|| {});
         }
         // Threads that hold the locks of Windows most of the time.
         #[cfg(windows)]
@@ -157,7 +158,7 @@ fn a_native_fault_leaves_a_report() {
         symbols(&text);
         assert!(text.contains(&format!("What happened: {what} (signal ")), "{text}");
         // The function that failed and its callers, by name because a test's program has names.
-        assert!(text.matches("+0x").count() > 5 && text.contains(if how == "abort" { "5child" } else { "5Trial3run" }), "{text}");
+        assert!(text.matches("+0x").count() > 5 && text.contains(if how == "abort" { "5child" } else { "5Trial4fail" }), "{text}");
         assert!(exit.is_none() && said.contains(&format!("The game stopped because of an error: {what}")) && said.contains(SAVED), "{exit:?} {said}");
         assert!(signal == 0 || text.contains(&format!("(signal {signal}, ")), "{text}");
         assert!(begun.elapsed() < PATIENCE, "{how} took {:?}", begun.elapsed());

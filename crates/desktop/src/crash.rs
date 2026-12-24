@@ -428,11 +428,14 @@ impl Trial {
     }
     /// `lose` takes the graphics device away.
     pub fn run(self, lose: impl FnOnce()) {
+        render::journal::say(&format!("--crash-test: {self:?}"));
+        self.fail(lose);
+    }
+    fn fail(self, lose: impl FnOnce()) {
         fn deeper(n: u64) -> u64 {
             let here = std::hint::black_box([n; 64]);
             if n == u64::MAX { 0 } else { deeper(n + 1) + here[7] }
         }
-        render::journal::say(&format!("--crash-test: {self:?}"));
         match self {
             Self::Panic => panic!("--crash-test asked for this panic"),
             // SAFETY: none. No program has memory at this address, and the
