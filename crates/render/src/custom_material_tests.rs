@@ -3723,6 +3723,116 @@ fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
     }
 }
 
+/// The clusters of a model whose triangles are a few pixels go through the
+/// compute rasterizer. It knows where a surface stands in the world and not
+/// where in its model. A decal in the actor's own space must be there all the
+/// same.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_local_decals_stay_on_fine_clustered_models() {
+    let (mut project, manifest_text, _, code) = headless_quad_fixture(
+        BTreeMap::new(),
+        BTreeMap::new(),
+        &[("marked", [0., 0., 1., 1.], 0.0, ""), ("bare", [0., 0., 1., 1.], 0.0, "")],
+    );
+    // Both models lie 10 m beside their actors.
+    for (id, x) in [("marked", -11.), ("bare", -9.)] {
+        let entity = project.scene.entities.iter_mut().find(|e| e.id == id).unwrap();
+        entity.components.transform = serde_json::from_value(json!({"translation": [x, 0, 0]})).unwrap();
+        entity.components.visual = serde_json::from_value(json!({"kind": "model", "asset": "quad"})).unwrap();
+    }
+    let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    // Plates of 512 triangles, whose roots are fine enough from where the
+    // camera stands.
+    let mut stream = Stream::default();
+    for slot in 0..2u32 {
+        let first = stream.indices.len();
+        for (row, column) in (0..16).flat_map(|r| (0..16).map(move |c| (r as f32, c as f32))) {
+            push_quad(&mut stream, 9.2 + column * 0.1, -0.8 + row * 0.1, 9.3 + column * 0.1, -0.7 + row * 0.1, 0.);
+        }
+        let mut piece = Piece::measure(&stream, first).unwrap();
+        piece.material = Finish { color: [1.; 4], roughness: 0.7, metallic: 0., ..Default::default() };
+        let page = 32 + slot;
+        manifest.pages.push(art::scene::Page { id: page, visual_vertices: 2048, visual_indices: 3072, ..Default::default() });
+        let node = |error, geometry, children| art::refinement::Node { min: piece.min, max: piece.max, error, geometry, children };
+        manifest.visuals.hierarchy.push(art::refinement::Group {
+            slot,
+            piece: 0,
+            materials: vec![],
+            roots: 1,
+            pixels: 1.25,
+            nodes: vec![
+                node(0.01, [0, piece.first, piece.count], [1, 2]),
+                node(0., [page, 0, 1536], [0, 0]),
+                node(0., [page, 1536, 1536], [0, 0]),
+            ],
+            ..Default::default()
+        });
+        manifest.visuals.models[slot as usize].pieces = vec![piece];
+    }
+    let (page, base) = art::scene::Geometry { visuals: stream, ..Default::default() }.encode(0, "base.bin", 0);
+    manifest.pages[0] = page;
+    let manifest = serde_json::to_string(&manifest).unwrap();
+    let mut game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    game.run.state.play.as_mut().unwrap().decals.items.insert(
+        "mark".into(),
+        world::RuntimeDecal {
+            translation: [10., 0., 0.],
+            // Projected along the plate's normal.
+            rotation: [std::f32::consts::FRAC_1_SQRT_2, 0., 0., std::f32::consts::FRAC_1_SQRT_2],
+            size: [4., 1., 4.],
+            color: [0., 1., 0.],
+            opacity: 1.,
+            shape: "box".into(),
+            edge: 0.05,
+            roughness: None,
+            metallic: None,
+            normal: 1.,
+            emission: 0.,
+            texture: None,
+            emissive: None,
+            attach: Some("marked".into()),
+            bone: None,
+            target_only: true,
+            local_space: true,
+            born_tick: 0,
+            ttl_ticks: None,
+            fade_ticks: None,
+            serial: 0,
+        },
+    );
+    let look = |renderer: &mut crate::Renderer, game: &crate::Game, compute: bool| {
+        let camera = json!({"eye": [0, 0, 5], "target": [0, 0, 0], "fov": 50, "shading": {"visBuffer": compute}}).to_string();
+        for _ in 0..4 {
+            assert!(renderer.draw(game, &camera).expect("fine draw"));
+            let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        let report: Value = serde_json::from_str(&renderer.report()).unwrap();
+        let mut at = |x| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, 32, 1, 1)).unwrap();
+        // The plates are 22 pixels wide, a metre to each side of the middle.
+        (at(50), at(78), report["shading"]["visBuffer"].clone())
+    };
+    let mut renderer =
+        crate::Renderer::open_headless(&game, &manifest, false, 128, 64, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+            .expect("open_headless fine clusters");
+    for compute in [false, true] {
+        let (marked, bare, report) = look(&mut renderer, &game, compute);
+        println!("marked {marked:?}, bare {bare:?}");
+        assert!(marked[1] > 0.05 && marked[0] < 0.2 * marked[1], "the decal is missing: {marked:?}, {report}");
+        assert!(bare[0] > 0.5 * bare[1], "the decal is on another actor: {bare:?}");
+        if compute && report["supported"] == true {
+            assert_eq!(report["swClusters"], 1, "only the marked actor leaves the compute rasterizer: {report}");
+        }
+    }
+    // Without its decal the actor goes back.
+    game.run.state.play.as_mut().unwrap().decals.items.clear();
+    let (marked, _, report) = look(&mut renderer, &game, true);
+    assert!(marked[0] > 0.5 * marked[1], "the decal is still there: {marked:?}");
+    if report["supported"] == true {
+        assert_eq!(report["swClusters"], 2, "{report}");
+    }
+}
+
 /// Phase 3A-3: RTT camera renders a deferred custom opaque Master via
 /// `RttSlot::custom_gbuf` + `Pass::CustomGbuf` + `custom_resolve`, and the
 /// in-world monitor quad displays the resulting bright red RTT feed cleanly.

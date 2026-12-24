@@ -2228,7 +2228,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if !glossy{f.occlusion_range.w=0.;}
       let vis_active=quality.has(quality::VIS_BUFFER)&&!matches!(f.settings[2],4|12)&&!live_active
           &&r.world.visuals.as_ref().is_some_and(|m|m.vis_supported);
-      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active);
+      let local=match (&r.world.visuals,&layered.as_ref().unwrap_or(&game.run.state).play){
+          (Some(v),Some(play))if vis_active&&quality.has(quality::DECALS)=>v.local_decals(&r.world.manifest.visuals,&play.decals),
+          _=>vec![],
+      };
+      r.world.prepare_cuts(&self.queue,camera.cluster_error.unwrap_or(if offline{0.}else{-1.}),vis_active,&local);
       // Account for optional targets and any instance-buffer growth before
       // admitting static depth. All views use the same visible model list.
       if !matches!(f.settings[2],4|12){

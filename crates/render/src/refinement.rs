@@ -61,7 +61,7 @@ pub(crate) struct Job{
     /// 1-based offset into `Visuals::joints` for GPU skinned cluster bounds (0 = rigid).
     joint_base:u32,
     /// Whether this placement is eligible for compute SW visbuffer rasterization.
-    vis_eligible:bool,
+    pub vis_eligible:bool,
     /// Whether this placement carries foliage/cutout micro-triangle density tracking.
     foliage:bool,
     /// Model-space skinning matrices (retained for CPU fallback when GPU joints are absent).
@@ -1063,9 +1063,10 @@ impl crate::stream::Resources{
         self.instances.cuts.iter().map(|v|(v,&self.source,None)).chain(
             self.visuals.iter().flat_map(|model|model.cuts.iter().map(|v|(v,&model.indices,Some(&model.joints)))))
     }
-    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool){
+    /// `local` are the tags of actors that `Visuals::local_decals` found.
+    pub(crate) fn prepare_cuts(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
         self.instances.prepare_cut(q,pixels);
-        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled);}
+        if let Some(v)=&mut self.visuals{v.prepare_cut(q,pixels,vis_enabled,local);}
         self.release();
     }
     /// Let the page pool follow its budget. True when its buffers changed.

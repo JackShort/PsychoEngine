@@ -4053,6 +4053,19 @@ impl Visuals {
     pub fn cell_label(&self, tag: u32) -> Option<&str> {
         self.planner.roots[self.planner.cells.shared..].iter().find(|r| r.tag == tag).map(|r| r.id.as_str())
     }
+    /// Tags of the actors that wear a decal in their own space. Such a decal
+    /// asks where in its model a surface lies. The compute rasterizer of small
+    /// triangles only keeps where it stands in the world, so the clusters of
+    /// these actors are drawn by the ordinary pipelines.
+    pub fn local_decals(&self, catalog: &Catalog, decals: &world::RuntimeDecals) -> Vec<u32> {
+        let mut tags: Vec<u32> = (decals.items.values())
+            .filter(|d| d.local_space)
+            .filter_map(|d| Some(self.decal_attachment(catalog, d.attach.as_deref()?, None)?.tag))
+            .collect();
+        tags.sort_unstable();
+        tags.dedup();
+        tags
+    }
     /// Resolve a visual actor's render tag, world model matrix, optional animated
     /// bone world matrix (plus rest-to-current bone delta for local-space culling),
     /// and current visibility for attached runtime decals.
@@ -4376,8 +4389,14 @@ impl Visuals {
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.requests.iter().copied()
     }
-    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool){
+    pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
         if let Some(c)=&mut self.cuts{
+            if !local.is_empty(){
+                let instances=&self.planner.instances;
+                for row in &mut self.planner.jobs.rows{
+                    if row.instance.is_some_and(|i|local.contains(&(instances[i as usize].meta[0]&0x00ff_ffff))){row.vis_eligible=false;}
+                }
+            }
             // A lowered ceiling takes effect before the page table snapshot.
             if let Some(r)=&mut self.residency{
                 let need=c.need();

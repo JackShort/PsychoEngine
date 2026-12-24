@@ -2634,6 +2634,8 @@ struct VisPixel{
    v.slab=vec4u(0u);
    v.blend_v=vcol.r;
    v.custom_mat=instance.custom_mat;
+   // Not known here. An actor whose decals ask for it takes another way: see
+   // local_decals() in visual.rs.
    v.local_p=p;
    v.local_n=n;
 
