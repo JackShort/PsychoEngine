@@ -2694,9 +2694,16 @@ impl Planner {
                         } else {
                             piece.boxes.len()
                         };
+                        // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
+                        let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
+                        // Only rays that read boxes need those that follow the ground.
+                        let traced_ground = covered && piece.material.vertex_layers.is_some();
                         // The rest size is stable over a clip. Switching the
                         // number of leaves per frame would invalidate probes.
-                        let divides = proxies > 1 && !sheer && volume.rest.transform(matrix).radius() > 0.4;
+                        let divides = proxies > piece.skin.is_some() as usize
+                            && !sheer
+                            && !traced_ground
+                            && volume.rest.transform(matrix).radius() > 0.4;
                         let sim_key = crate::gpu_sim::SimPieceKey {
                             root_index,
                             part_index,
@@ -2707,8 +2714,6 @@ impl Planner {
                             && self.pres_sim.has_piece(sim_key);
                         let rigid = opacity>=1. && coverage>=1. && !response.blend && piece.skin.is_none()
                             && offset.is_none() && piece.material.wind.is_none() && !piece_has_sim && !has_wpo;
-                        // Traced probe rays skip these boxes while the traced instance is active. See traced.rs.
-                        let covered = part_traced_active && part.traced.get(i).copied().unwrap_or(false);
                         let sheet = piece_has_sim
                             .then(|| self.pres_sim.piece_box(sim_key, sim_root(&self.pres_sim, sim_key, matrix, &part.pose)))
                             .flatten();

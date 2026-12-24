@@ -2,9 +2,13 @@
 //! Splitting an arch or a room at cook time keeps its openings permeable to
 //! indirect light. Rigid parts can move without voxelizing again at runtime.
 use super::*;
+use glam::{Vec3Swizzles, vec2};
 
-const RES: usize = 6;
-const CELLS: usize = RES * RES * RES;
+/// Cells along the longest side, or half as many where a mesh fills too many.
+const RES: usize = 16;
+const MOST_CELLS: usize = 640;
+/// Metres of ground below the surface of mesh terrain that count as solid.
+const SKIN: f32 = 1.5;
 type Box3 = [[f32; 3]; 2];
 
 #[derive(Clone, Copy)]
@@ -25,8 +29,8 @@ impl Cell {
         self.hi = self.hi.max(b.hi);
     }
 }
-fn index([x, y, z]: [usize; 3]) -> usize {
-    x + RES * (y + RES * z)
+fn index([x, y, z]: [usize; 3], dims: [usize; 3]) -> usize {
+    x + dims[0] * (y + dims[1] * z)
 }
 fn grid(lo: [usize; 3], hi: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
     (lo[2]..hi[2])
@@ -35,7 +39,12 @@ fn grid(lo: [usize; 3], hi: [usize; 3]) -> impl Iterator<Item = [usize; 3]> {
 
 /// AABB axes are implicit in the loop bounds. The remaining separating
 /// axes are the triangle normal and its edges crossed with the grid axes.
-fn raster(cells: &mut [Cell; CELLS], dims: [usize; 3], points: [Vec3; 3]) {
+fn raster(
+    cells: &mut [Cell],
+    dims: [usize; 3],
+    points: [Vec3; 3],
+    mut seen: impl FnMut(usize, f32),
+) {
     let [a, b, c] = points;
     let lo = a.min(b).min(c);
     let hi = a.max(b).max(c);
@@ -63,7 +72,8 @@ fn raster(cells: &mut [Cell; CELLS], dims: [usize; 3], points: [Vec3; 3]) {
             let d = n.dot(center);
             d >= min && d <= max
         }) {
-            cells[index(xyz)].union(Cell {
+            seen(index(xyz, dims), lo.y.max(origin.y));
+            cells[index(xyz, dims)].union(Cell {
                 lo: lo.max(origin),
                 hi: hi.min(origin + Vec3::ONE),
             });
@@ -71,53 +81,96 @@ fn raster(cells: &mut [Cell; CELLS], dims: [usize; 3], points: [Vec3; 3]) {
     }
 }
 
-/// Merge adjacent occupied cells into boxes and tighten each box to the
-/// clipped triangle extents. Reject excessively fragmented approximations.
-fn boxes(
-    mut cells: [Cell; CELLS],
-    dims: [usize; 3],
-    origin: Vec3,
-    upper: Vec3,
-    size: Vec3,
-) -> Vec<Box3> {
-    let limit = Vec3::from_array(dims.map(|n| n as f32));
-    let unproject = |p: Vec3| {
-        let point = (origin + size * p).clamp(origin, upper);
-        Vec3::select(p.cmpeq(limit), upper, point).to_array()
-    };
-    let mut out = vec![];
-    for start in grid([0; 3], dims) {
-        if !cells[index(start)].active() {
-            continue;
-        }
-        if out.len() == MAX_PROXY_BOXES {
-            return vec![];
-        }
-        let mut end = start.map(|n| n + 1);
-        for axis in 0..3 {
-            while end[axis] < dims[axis] {
-                let mut slice = start;
-                slice[axis] = end[axis];
-                let mut next = end;
-                next[axis] += 1;
-                if !grid(slice, next).all(|i| cells[index(i)].active()) {
-                    break;
+/// A box on the way to a join, with the area of the ground it stands for and
+/// that area times the ground's height and its square.
+#[derive(Clone, Copy)]
+struct Part {
+    cell: Cell,
+    ground: Vec3,
+}
+impl Part {
+    fn join(mut self, other: Self) -> Self {
+        self.cell.union(other.cell);
+        self.ground += other.ground;
+        self
+    }
+    /// What it takes away from the light: the volume it fills, some of its
+    /// surface for flat boxes, how deep it buries ground, and what it covers
+    /// that is no ground.
+    fn cost(&self, [thin, open]: [f32; 2]) -> f32 {
+        let d = self.cell.hi - self.cell.lo;
+        let top = self.cell.hi.y;
+        let buried = self.ground.dot(Vec3::new(top * top, -2. * top, 1.));
+        d.element_product()
+            + thin * (d.x * d.y + d.y * d.z + d.z * d.x)
+            + buried.max(0.)
+            + open * (d.x * d.z - self.ground.x).max(0.)
+    }
+}
+/// Join boxes until they fit the budget, always the pair whose common box
+/// costs the least more. Past that, only joins that cost next to nothing go
+/// on, so a wall stays as thin as it is and an opening stays open.
+fn join(mut parts: Vec<Part>, whole: Cell, ground: bool) -> Vec<Cell> {
+    let extent = whole.hi - whole.lo;
+    // Ground that a box adds where there is none counts as four metres
+    // deep, so it doesn't put a lid on a cave or fill a room.
+    let weights = [extent.max_element() * 0.02, if ground { 16. } else { 0. }];
+    let most = Part {
+        cell: whole,
+        ground: Vec3::ZERO,
+    }
+    .cost(weights);
+    let slack = most * 0.004;
+    let mut costs: Vec<f32> = parts.iter().map(|p| p.cost(weights)).collect();
+    let nearest = |parts: &[Part], costs: &[f32], i: usize| {
+        let mut best = (f32::INFINITY, i);
+        for j in 0..parts.len() {
+            if j != i {
+                let adds = parts[i].join(parts[j]).cost(weights) - costs[i] - costs[j];
+                if adds < best.0 {
+                    best = (adds, j);
                 }
-                end = next;
             }
         }
-        let mut box3 = Cell::EMPTY;
-        for i in grid(start, end) {
-            let cell = &mut cells[index(i)];
-            box3.union(*cell);
-            *cell = Cell::EMPTY;
+        best
+    };
+    let mut best: Vec<(f32, usize)> = (0..parts.len())
+        .map(|i| nearest(&parts, &costs, i))
+        .collect();
+    while parts.len() > 1 {
+        let i = (0..parts.len())
+            .min_by(|&a, &b| best[a].0.total_cmp(&best[b].0))
+            .unwrap_or(0);
+        let (adds, j) = best[i];
+        if parts.len() <= MAX_PROXY_BOXES && adds > slack {
+            break;
         }
-        out.push([unproject(box3.lo), unproject(box3.hi)]);
+        let (i, j) = (i.min(j), i.max(j));
+        parts[i] = parts[i].join(parts[j]);
+        costs[i] = parts[i].cost(weights);
+        let last = parts.len() - 1;
+        parts.swap_remove(j);
+        costs.swap_remove(j);
+        best.swap_remove(j);
+        for k in 0..parts.len() {
+            if k == i || best[k].1 == i || best[k].1 == j {
+                best[k] = nearest(&parts, &costs, k);
+                continue;
+            }
+            if best[k].1 == last {
+                best[k].1 = j;
+            }
+            let adds = parts[k].join(parts[i]).cost(weights) - costs[k] - costs[i];
+            if adds < best[k].0 {
+                best[k] = (adds, i);
+            }
+        }
     }
-    if out.len() == 1 {
-        out.clear();
+    // Boxes that together save nearly nothing aren't worth their nodes.
+    if !ground && (parts.len() == 1 || costs.iter().sum::<f32>() > most * 0.9) {
+        parts.clear();
     }
-    out
+    parts.into_iter().map(|p| p.cell).collect()
 }
 pub(super) fn build(piece: &Piece, g: &Stream, [first, count]: [u32; 2]) -> Vec<Box3> {
     if count < 6 || piece.skin.is_some() || piece.material.blend {
@@ -130,14 +183,49 @@ pub(super) fn build(piece: &Piece, g: &Stream, [first, count]: [u32; 2]) -> Vec<
     if largest < 1e-7 {
         return vec![];
     }
+    let indices = &g.indices[first as usize..][..count as usize];
+    let mut merged = vec![];
+    let ground = piece.material.vertex_layers.is_some();
+    for res in [RES, RES / 2] {
+        let cells = occupied(g, indices, lo, upper, res, ground);
+        if cells.len() <= MOST_CELLS {
+            merged = join(cells, Cell { lo, hi: upper }, ground);
+            break;
+        }
+    }
+    if merged.is_empty() && largest.is_finite() && piece.morph.is_none() {
+        return sections(lo, upper, g, indices);
+    }
+    merged
+        .into_iter()
+        .map(|b| [b.lo.to_array(), b.hi.to_array()])
+        .collect()
+}
+/// The cells of a grid over a mesh that hold some of it, each as the box of
+/// its triangles' extents. Below `ground` is solid down to the next surface.
+fn occupied(
+    g: &Stream,
+    indices: &[u32],
+    lo: Vec3,
+    upper: Vec3,
+    res: usize,
+    ground: bool,
+) -> Vec<Part> {
+    let extent = upper - lo;
     let dims = extent
         .to_array()
-        .map(|n| ((n / largest * RES as f32).ceil() as usize).clamp(1, RES));
+        .map(|n| ((n / extent.max_element() * res as f32).ceil() as usize).clamp(1, res));
     let limit = Vec3::from_array(dims.map(|n| n as f32));
     let size = extent / limit;
     let inv = Vec3::ONE / size.max(Vec3::splat(1e-12));
-    let mut cells = [Cell::EMPTY; CELLS];
-    for tri in g.indices[first as usize..][..count as usize].chunks_exact(3) {
+    // A floor and the wall beside it often share a cell. Each axis that
+    // triangles face has cells of its own, so both stay flat.
+    let layer = dims[0] * dims[1] * dims[2];
+    let mut cells = vec![Cell::EMPTY; layer * 3];
+    // Lowest surface of a cell, whether it faces up, and which of 4×4 points
+    // seen from above it covers.
+    let mut feet = vec![(f32::MAX, false, 0u16); if ground { layer } else { 0 }];
+    for tri in indices.chunks_exact(3) {
         // A reciprocal can place a maximum one ULP outside the last cell.
         // Preserve the exact grid boundary in both directions, including
         // flat faces and zero-width axes. Clip before testing occupancy.
@@ -146,14 +234,95 @@ pub(super) fn build(piece: &Piece, g: &Stream, [first, count]: [u32; 2]) -> Vec<
             let projected = ((p - lo) * inv).clamp(Vec3::ZERO, limit);
             Vec3::select(p.cmpeq(upper) & extent.cmpgt(Vec3::ZERO), limit, projected)
         });
-        raster(&mut cells, dims, points);
+        let [a, b, c] =
+            [tri[0], tri[1], tri[2]].map(|k| Vec3::from_array(g.vertices[k as usize].pos));
+        let facing = (b - a).cross(c - a).abs();
+        // Slopes up to 45 degrees count as ground.
+        let axis = if facing.y >= facing.x.max(facing.z) {
+            0
+        } else if facing.x >= facing.z {
+            1
+        } else {
+            2
+        };
+        raster(
+            &mut cells[axis * layer..][..layer],
+            dims,
+            points,
+            |i, foot| {
+                let normal = tri
+                    .iter()
+                    .map(|&k| g.vertices[k as usize].normal[1] as i32)
+                    .sum::<i32>();
+                if ground && axis == 0 {
+                    if foot < feet[i].0 {
+                        (feet[i].0, feet[i].1) = (foot, normal > 0);
+                    }
+                    let corner = vec2((i % dims[0]) as f32, (i / dims[0] / dims[1]) as f32);
+                    let [a, b, c] = points.map(|p| p.xz() - corner);
+                    for k in 0..16 {
+                        let p = vec2((k % 4) as f32 + 0.5, (k / 4) as f32 + 0.5) / 4.;
+                        let side = [(a, b), (b, c), (c, a)].map(|(a, b)| (b - a).perp_dot(p - a));
+                        if side.iter().all(|&s| s >= 0.) || side.iter().all(|&s| s <= 0.) {
+                            feet[i].2 |= 1 << k;
+                        }
+                    }
+                }
+            },
+        );
     }
-    let merged = boxes(cells, dims, lo, upper, size);
-    if merged.is_empty() && largest.is_finite() && piece.morph.is_none() {
-        let indices = &g.indices[first as usize..][..count as usize];
-        return sections(lo, upper, g, indices);
+    let unproject = |p: Vec3| Vec3::select(p.cmpeq(limit), upper, (lo + size * p).clamp(lo, upper));
+    let (mut out, mut layers) = (vec![], vec![]);
+    for (i, cell) in cells.iter().enumerate().filter(|(_, c)| c.active()) {
+        let mut b = Cell {
+            lo: unproject(cell.lo),
+            hi: unproject(cell.hi),
+        };
+        let mut open = Vec3::ZERO;
+        if feet.get(i).is_some_and(|f| f.1) {
+            let (d, y) = (b.hi - b.lo, (b.hi.y + b.lo.y) * 0.5);
+            let share = feet[i].2.count_ones();
+            // A narrow lip around a hole would close it.
+            if share < 3 {
+                continue;
+            }
+            open = (size.x * size.z * share as f32 / 16.).min(d.x * d.z) * Vec3::new(1., y, y * y);
+            // The next surface of the column below, such as a cave's ceiling.
+            let below = (0..i / dims[0] % dims[1])
+                .rev()
+                .map(|y| cells[i % dims[0] + dims[0] * (y + dims[1] * (i / dims[0] / dims[1]))])
+                .find(|c| c.active());
+            b.lo.y = (b.lo.y - SKIN)
+                .max(below.map_or(f32::MIN, |c| unproject(c.hi).y))
+                .min(b.lo.y);
+        }
+        out.push(Part {
+            cell: b,
+            ground: open,
+        });
+        layers.push(i / layer);
     }
-    merged
+    if !ground {
+        // The top of a wall lies within the cells of its sides. On its own it
+        // would be joined into a sheet that juts out over the room.
+        let mut k = 0;
+        while k < out.len() {
+            let Cell { lo, hi } = out[k].cell;
+            let covered = grid([0; 3], [4; 3]).filter(|at| {
+                let p = lo + (hi - lo) * (Vec3::from_array(at.map(|n| n as f32)) + 0.5) / 4.;
+                out.iter().zip(&layers).any(|(o, &l)| {
+                    l != layers[k] && p.cmpge(o.cell.lo).all() && p.cmple(o.cell.hi).all()
+                })
+            });
+            if covered.count() >= 48 {
+                out.swap_remove(k);
+                layers.swap_remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+    out
 }
 
 /// A thin, curved part can occupy every cell in a 6×1×1 grid even though
@@ -234,6 +403,130 @@ fn sections(lo: Vec3, hi: Vec3, g: &Stream, indices: &[u32]) -> Vec<Box3> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn ground_keeps_its_holes_open_to_light() {
+        // A piece of terrain of 64 m with a hole that ends a little past the
+        // borders of the cells, its sides and its floor.
+        let mut stream = Stream::default();
+        let mut quad = |p: [[f32; 3]; 4], normal| {
+            let k = stream.vertices.len() as u32;
+            stream.vertices.extend(p.map(|pos| ModelVertex {
+                pos,
+                normal,
+                ..Default::default()
+            }));
+            stream.indices.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
+        };
+        let up = [0, 127, 0, 0];
+        let flat = |x0, x1, z0, z1, y| [[x0, y, z0], [x0, y, z1], [x1, y, z1], [x1, y, z0]];
+        let (a, b) = (-11.85, -4.15);
+        for (x0, x1, z0, z1) in [
+            (-32., 32., -32., a),
+            (-32., 32., b, 32.),
+            (-32., a, a, b),
+            (b, 32., a, b),
+        ] {
+            quad(flat(x0, x1, z0, z1, 0.), up);
+        }
+        quad(flat(a, b, a, b, -5.), up);
+        for (p, q) in [
+            ([a, a], [a, b]),
+            ([b, a], [b, b]),
+            ([a, a], [b, a]),
+            ([a, b], [b, b]),
+        ] {
+            quad(
+                [
+                    [p[0], 0., p[1]],
+                    [q[0], 0., q[1]],
+                    [q[0], -5., q[1]],
+                    [p[0], -5., p[1]],
+                ],
+                [127, 0, 0, 0],
+            );
+        }
+        let mut piece = Piece {
+            min: [-32., -5., -32.],
+            max: [32., 0., 32.],
+            ..Default::default()
+        };
+        piece.material.vertex_layers = Some(Default::default());
+        let boxes = build(&piece, &stream, [0, stream.indices.len() as u32]);
+        let solid = |p: [f32; 3]| {
+            boxes
+                .iter()
+                .any(|b| (0..3).all(|i| b[0][i] <= p[i] && p[i] <= b[1][i]))
+        };
+        assert!(boxes.len() <= MAX_PROXY_BOXES);
+        for (x, z) in [(-8., -8.), (-11., -11.), (-5., -9.)] {
+            assert!(
+                ![0.1, -0.1, -1., -3., -4.9]
+                    .iter()
+                    .any(|&y| solid([x, y, z])),
+                "{boxes:?}"
+            );
+            assert!(solid([x, -5.5, z]));
+        }
+        assert!(solid([20., -1., 20.]) && solid([-20., -1., -8.]) && !solid([20., 0.1, 20.]));
+    }
+    #[test]
+    fn walls_of_a_room_stay_as_thin_as_they_are() {
+        // Four walls 35 cm thick without an underside.
+        let mut stream = Stream::default();
+        let mut quad = |p: [[f32; 3]; 4]| {
+            let k = stream.vertices.len() as u32;
+            stream.vertices.extend(p.map(|pos| ModelVertex {
+                pos,
+                ..Default::default()
+            }));
+            stream.indices.extend([k, k + 1, k + 2, k, k + 2, k + 3]);
+        };
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        for i in 0..4 {
+            let at = |c: [f32; 2], r: f32, y| [c[0] * r, y, c[1] * r];
+            let (a, b) = (corners[i], corners[(i + 1) % 4]);
+            quad([
+                at(a, 3.65, -4.),
+                at(b, 3.65, -4.),
+                at(b, 3.65, 0.8),
+                at(a, 3.65, 0.8),
+            ]);
+            quad([
+                at(b, 4., -4.),
+                at(a, 4., -4.),
+                at(a, 4., 0.8),
+                at(b, 4., 0.8),
+            ]);
+            quad([
+                at(a, 3.65, 0.8),
+                at(b, 3.65, 0.8),
+                at(b, 4., 0.8),
+                at(a, 4., 0.8),
+            ]);
+        }
+        let piece = Piece {
+            min: [-4.; 3],
+            max: [4., 0.8, 4.],
+            ..Default::default()
+        };
+        let boxes = build(&piece, &stream, [0, stream.indices.len() as u32]);
+        assert!((4..=8).contains(&boxes.len()), "{boxes:?}");
+        let solid = |p: [f32; 3]| {
+            boxes
+                .iter()
+                .any(|b| (0..3).all(|i| b[0][i] <= p[i] && p[i] <= b[1][i]))
+        };
+        for k in -7..=7 {
+            let t = k as f32 * 0.5;
+            for y in [-3.9, -2., 0.7, 0.8] {
+                assert!(solid([t, y, 3.8]) && solid([-3.8, y, t]));
+                assert!(
+                    !solid([t * 0.95, y, 3.45]) && !solid([-3.45, y, t * 0.95]),
+                    "{boxes:?}"
+                );
+            }
+        }
+    }
     #[test]
     fn bent_strips_keep_their_interior_open_to_light() {
         // The whole curved strip fills a 6 x 1 x 1 grid. There are no

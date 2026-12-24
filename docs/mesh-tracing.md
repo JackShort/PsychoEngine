@@ -112,6 +112,29 @@ A skinned piece has one box for each of its main bones, around the triangles tha
 
 A step is one node or one triangle test. A ray that runs out keeps its nearest hit so far. A model that does not fit keeps its box proxies whole, and the report counts its triangles in `refusedTriangles`. The buffer holds 81,920 box rows and the level's traced rows, at most 87.8 MiB. It is only as large as the level needs.
 
+### Boxes that stand in for a model
+
+Compact traces no triangles. Its rays, and those of Standard for what is not traced, meet boxes that the cooker lays around each piece of a model, 24 at most (`crates/art/src/visual/proxy.rs`):
+
+- A grid of 16 cells along the longest side finds where the surface is, or one of 8 when the mesh fills more than 640 cells. Each cell shrinks to the surface in it. Triangles that face up or down, to one side or to the other have cells of their own, so a floor and the wall beside it do not become one block.
+- Cells are then joined in pairs, always the two whose common box adds the least. That goes on until 24 are left, and after that only while a join costs next to nothing. A wall stays as thin as it is, and a door or a window stays open.
+- [Mesh terrain](terrain.md) is solid for 1.5 m below its surface. A box may bury as little of the ground as possible and pays for what it covers that is no ground, so the mouth of a cave and a room under a hole stay open.
+- Ground whose triangles are traced keeps one box a piece, since no ray would read the others. That leaves 273 boxes in highland on Standard and takes a frame of the processor from 2.4 to 1.4 ms.
+
+The boxes used to come from a grid of 6 cells, 10.7 m each in a piece of ground of 64 m. A wall of 0.35 m became 1.3 m thick, and a room 8 m wide in the ground was solid. Bounce light against the [path-traced reference](#path-traced-reference) with the same boxes, Compact, 600 frames after a cut:
+
+| View | Before | Now |
+| --- | --- | --- |
+| Room with walls 0.35 m thick, sunk into plain ground | +49%, 55% | 0%, 11% |
+| The same room in mesh terrain | −81%, 81% | +5%, 12% |
+| Mesh terrain around it | −15%, 38% | +11%, 26% |
+| Valley of mesh terrain | −19%, 41% | −11%, 38% |
+| Meadow of mesh terrain | +5%, 33% | +26%, 33% |
+
+The first number is the difference of the mean, the second the error per pixel, of which 9 to 12 percent is the reference's own noise. The meadow is brighter on average because dark patches are gone that hid the [surplus on open ground](bounce-light.md#limits). Highland, a square kilometre of ground, has 5,984 boxes instead of 2,554. Its light update on the graphics card takes 0.120 ms instead of 0.102. Cooking the boxes of its 256 pieces takes 0.9 s of an export of two minutes.
+
+The boxes are part of the cooked model. A game exported earlier plays as before and keeps its old boxes until it is exported again.
+
 ### Large models are coarser for rays
 
 A model without [clusters](clustered-geometry.md) is resident as it is drawn, so a ground of 370,000 triangles would put as many into the traced scene, and a few of them leave no room for anything else. When the models of a project don't fit, or one has more triangles than a tree takes, the cooker (`crates/art/src/trace/cook/coarse.rs`) adds simplified triangles that only rays see:
