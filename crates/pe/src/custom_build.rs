@@ -1444,18 +1444,26 @@ fn render_cargo_toml(
     out.push_str("panic = \"abort\"\n");
 
     if target == BuildTarget::Web {
-        out.push_str("\n[profile.web]\n");
-        out.push_str("inherits = \"release\"\n");
-        out.push_str("opt-level = \"z\"\n");
-        out.push_str("strip = \"debuginfo\"\n");
-        out.push_str("lto = true\n");
-        out.push_str("codegen-units = 1\n\n");
-        out.push_str("[profile.web.package.art]\n");
-        out.push_str("opt-level = 3\n\n");
-        out.push_str("[profile.web.package.zune-jpeg]\n");
-        out.push_str("opt-level = 3\n");
+        out.push('\n');
+        out.push_str(&web_profile());
     }
 
+    out
+}
+
+/// The sections of the engine's own workspace that say how the browser player is built.
+fn web_profile() -> String {
+    let mut inside = false;
+    let mut out = String::new();
+    for line in include_str!("../../../Cargo.toml").lines() {
+        if line.starts_with('[') {
+            inside = line.starts_with("[profile.web]") || line.starts_with("[profile.web.");
+        }
+        if inside && !line.is_empty() && !line.starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     out
 }
 

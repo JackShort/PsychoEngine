@@ -222,6 +222,7 @@ fn auto_detects_enabled_project_plugins_and_excludes_disabled() {
     assert!(cargo_toml.contains("features = [\"render\"]"));
     assert!(cargo_toml.contains("[profile.web]"));
     assert!(cargo_toml.contains("opt-level = \"z\""));
+    assert!(cargo_toml.contains("[profile.web.package.render]\nopt-level = 2\n"));
     assert!(cargo_toml.contains("lto = true"));
     assert!(cargo_toml.contains("codegen-units = 1"));
     assert!(!cargo_toml.contains("pe-vfx"));
