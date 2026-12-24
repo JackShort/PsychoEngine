@@ -151,14 +151,14 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 
   `cost` in `plugins/npc/tests/crowds.rs` prints these with each stage. The crowds plugin was linear already: 3,000 members, as many far away and ten times as many seated take 7 ms.
   - **The world script takes the most, unless it names its fields.** The table is from before two changes. Actors now go straight into the script, without JSON in between, and a script can name the fields it reads in `play.actorView`. With `VIEW=named` the bench does so. 1,000 characters in the streams that cross, 16 threads, median ms, measured in turns while other work ran on the PC: handing over and running the script 43 before, 34 with all fields, 11 with one field, and the whole tick 67, 58 and 35. On the quiet PC a tick took 24 to 25 with all fields and 16 to 17 with one.
-  - **Where the time goes now**, with one named field and 16 threads. Best of four rounds in ms, measured in turns on a busy PC. "Before" is without the changes below. The laptop's speed drifts by a third, so compare within the table only.
+  - **Where the time goes now**, with one named field and 16 threads, measured on 24 December with all changes below in. The best of four rounds in ms, on a busy PC whose speed drifts by a third. Before those changes the same ticks took 14.1, 15.3, 48.8 and 52.0.
 
-    | Scene | Before | Now | Script | Physics | Navigation | Applying the reply | Frame | Rest |
-    | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-    | Streams that cross, 1,000 | 14.1 | 10.9 | 3.6 | 2.9 | 2.9 | 0.9 | 0.3 | 0.3 |
-    | Square, 1,000 | 15.3 | 11.6 | 3.6 | 3.5 | 2.6 | 1.2 | 0.3 | 0.4 |
-    | Streams that cross, 3,000 | 48.8 | 38.6 | 12.8 | 9.8 | 8.5 | 4.0 | 0.9 | 2.6 |
-    | Square, 3,000 | 52.0 | 40.0 | 12.8 | 10.6 | 10.3 | 4.0 | 0.9 | 1.4 |
+    | Scene | Tick | Script | Physics | Navigation | Applying the reply | Frame | Rest |
+    | --- | --- | --- | --- | --- | --- | --- | --- |
+    | Streams that cross, 1,000 | 12.3 | 3.8 | 3.1 | 3.3 | 1.3 | 0.3 | 0.4 |
+    | Square, 1,000 | 10.4 | 3.5 | 2.9 | 2.1 | 1.1 | 0.2 | 0.6 |
+    | Streams that cross, 3,000 | 32.9 | 12.3 | 8.2 | 7.4 | 3.8 | 0.6 | 0.7 |
+    | Square, 3,000 | 30.0 | 10.5 | 7.5 | 7.4 | 3.5 | 0.5 | 0.8 |
 
     Most of physics and navigation uses all threads. The script runs on one, and so does the engine's work around it, of which only applying the reply still takes more than 2 ms, and only with 3,000. Much of that is finding each actor by name, several times over. No single change there would bring a tenth of the tick. More has to come from the script: from actors that don't call it in every tick, or from scripts on several threads. The SDK still reads its replies through JSON: with 1,000 behaviours that is 7 to 12 % of `dispatch`, and most of it are states and commands that are kept as JSON anyway. *Medium.*
   - **A tick copies the whole state first, so that a failed one leaves it as it was.** Physics and routes are now shared with the state before until something writes to them. For 4,096 boxes at rest, preparing the tick and freeing the old state take 0.4 instead of 4.4 ms, and a state kept for seeking 9.2 instead of 15.8 MB. States of a crowd are 12 to 30 % smaller. Almost all that is left of the 9.2 MB are the poses: each actor's animation clock runs in every tick, also without a clip, and digests contain it.
