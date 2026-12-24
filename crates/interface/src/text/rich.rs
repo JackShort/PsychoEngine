@@ -1,8 +1,7 @@
 //! Inline styled runs inside one shaped paragraph. Spans never become layout
 //! boxes. They only change the paint of the glyphs they cover.
-use super::{Font, Fonts, Glyph, Icon, Line, Paragraph};
+use super::{Font, Fonts, Glyph, Icon, Line, Paragraph, Shapes};
 use crate::{Color, Set, layout::Text};
-use rustybuzz::{Direction, Face, UnicodeBuffer};
 use std::{ops::Range, rc::Rc};
 use unicode_bidi::{BidiInfo, Level};
 
@@ -28,6 +27,7 @@ pub struct Run {
 }
 struct Shaper<'a> {
     faces: &'a [Font],
+    shapes: Shapes<'a>,
     text: &'a str,
     runs: &'a [Run],
     spans: Vec<Range<usize>>,
@@ -64,9 +64,9 @@ impl Shaper<'_> {
     }
     /// The line box of one style on one face: its height and how far below
     /// its top the baseline sits.
-    fn metrics(&self, run: usize, font: usize) -> (f32, f32) {
+    fn metrics(&mut self, run: usize, font: usize) -> (f32, f32) {
         let style = &self.runs[run].style.text;
-        let face = Face::from_slice(&self.faces[font].bytes, 0).unwrap();
+        let face = self.shapes.face(font);
         let scale = style.size / face.units_per_em() as f32;
         (
             style.line,
@@ -145,19 +145,8 @@ impl Shaper<'_> {
                         }
                         continue;
                     };
-                    let face = Face::from_slice(&self.faces[font].bytes, 0).unwrap();
-                    let mut buf = UnicodeBuffer::new();
-                    buf.push_str(&self.text[bytes]);
-                    buf.set_direction(if rtl {
-                        Direction::RightToLeft
-                    } else {
-                        Direction::LeftToRight
-                    });
-                    if let Ok(lang) = style.lang.parse() {
-                        buf.set_language(lang)
-                    }
-                    buf.guess_segment_properties();
-                    let glyphs = rustybuzz::shape(&face, &[], buf);
+                    let glyphs = self.shapes.shape(font, &self.text[bytes], rtl, &style.lang);
+                    let face = self.shapes.face(font);
                     let scale = style.size / face.units_per_em() as f32;
                     let base = (style.line
                         + (face.ascender() as f32 + face.descender() as f32) * scale)
@@ -234,6 +223,7 @@ impl Fonts {
             .collect();
         let mut shaper = Shaper {
             faces: &self.faces,
+            shapes: Shapes::new(&self.faces),
             text: &text,
             runs,
             spans,

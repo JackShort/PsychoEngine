@@ -1,7 +1,7 @@
 //! Shared Unicode layout. Rustybuzz supplies advances and positioned glyphs.
 //! Bidi runs and line-breaking are computed before any rendering occurs.
 use super::{Map, Result, Set, layout::Text};
-use rustybuzz::{Direction, Face, UnicodeBuffer};
+use rustybuzz::{Direction, Face, GlyphBuffer, Language, Script, ShapePlan, UnicodeBuffer};
 use std::{ops::Range, rc::Rc};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
@@ -20,6 +20,40 @@ pub struct Font {
     pub name: String,
     bytes: Vec<u8>,
     pub raster: Raster,
+}
+/// Shapes the pieces of one paragraph. To read a face and to plan for a script
+/// takes far longer than to shape a word, and an ideograph is a word.
+struct Shapes<'a> {
+    fonts: &'a [Font],
+    faces: Vec<Option<Face<'a>>>,
+    plans: Vec<(usize, Direction, Script, Option<Language>, ShapePlan)>,
+}
+impl<'a> Shapes<'a> {
+    fn new(fonts: &'a [Font]) -> Self {
+        Self { fonts, faces: vec![None; fonts.len()], plans: vec![] }
+    }
+    fn face(&mut self, font: usize) -> &Face<'a> {
+        self.faces[font].get_or_insert_with(|| Face::from_slice(&self.fonts[font].bytes, 0).unwrap())
+    }
+    fn shape(&mut self, font: usize, text: &str, rtl: bool, lang: &str) -> GlyphBuffer {
+        let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
+        let mut buffer = UnicodeBuffer::new();
+        buffer.push_str(text);
+        buffer.set_direction(direction);
+        if let Ok(lang) = lang.parse() {
+            buffer.set_language(lang)
+        }
+        buffer.guess_segment_properties();
+        let (script, lang) = (buffer.script(), buffer.language());
+        let known = self.plans.iter().position(|p| (p.0, p.1, p.2) == (font, direction, script) && p.3 == lang);
+        let at = known.unwrap_or_else(|| {
+            let named = (script != rustybuzz::script::UNKNOWN).then_some(script);
+            let plan = ShapePlan::new(self.face(font), direction, named, lang.as_ref(), &[]);
+            self.plans.push((font, direction, script, lang, plan));
+            self.plans.len() - 1
+        });
+        rustybuzz::shape_with_plan(self.faces[font].as_ref().unwrap(), &self.plans[at].4, buffer)
+    }
 }
 #[derive(Clone, Default, Debug)]
 pub struct Glyph {
@@ -295,6 +329,7 @@ impl Fonts {
                 .find(|i| self.faces[*i].raster.lookup_glyph_index(ch) != 0)
         };
         let mut missing = Set::new();
+        let mut shapes = Shapes::new(&self.faces);
         let mut shape = |text: &str| -> Line {
             let mut line = Line::default();
             if text.is_empty() || self.faces.is_empty() {
@@ -339,20 +374,8 @@ impl Fonts {
                         spans.reverse()
                     }
                     for (idx, part) in spans {
-                        let font = &self.faces[idx];
-                        let face = Face::from_slice(&font.bytes, 0).unwrap();
-                        let mut buf = UnicodeBuffer::new();
-                        buf.push_str(&text[part.clone()]);
-                        buf.set_direction(if rtl {
-                            Direction::RightToLeft
-                        } else {
-                            Direction::LeftToRight
-                        });
-                        if let Ok(lang) = style.lang.parse() {
-                            buf.set_language(lang)
-                        }
-                        buf.guess_segment_properties();
-                        let glyphs = rustybuzz::shape(&face, &[], buf);
+                        let glyphs = shapes.shape(idx, &text[part.clone()], rtl, &style.lang);
+                        let face = shapes.face(idx);
                         let scale = style.size / face.units_per_em() as f32;
                         let baseline = (style.line
                             + (face.ascender() as f32 + face.descender() as f32) * scale)
