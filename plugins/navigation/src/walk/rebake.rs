@@ -8,6 +8,9 @@ use bake::{Context, Layer, Span, Stats};
 use graph::Edge;
 
 type Pose = (Point, [f32; 4]);
+/// A baked body that is not as the patch has it: its id, the pose it had and has, the version of
+/// its shape, and the parts that changed if it is otherwise the same.
+type Moved<'a> = (&'a str, Option<Pose>, Option<Pose>, u64, Option<Vec<[Point; 2]>>);
 type Pair = std::result::Result<[Cell; 2], String>;
 /// to, cost in millimetres, link, sides.
 type Compact = (Cell, u32, Option<u16>, Option<[Cell; 2]>);
@@ -20,12 +23,45 @@ struct Record {
     support: String,
     edges: Vec<Compact>,
 }
+/// A map by cell or column, held in parts that states share. A repair writes a few columns in a
+/// tick, and copies the parts they lie in rather than all that was repaired before.
+#[derive(Clone, Debug, PartialEq)]
+struct Parts<V>(BTreeMap<u32, Arc<BTreeMap<u32, V>>>);
+impl<V> Default for Parts<V> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+impl<V: Clone> Parts<V> {
+    fn insert(&mut self, key: u32, value: V) {
+        Arc::make_mut(self.0.entry(key >> 6).or_default()).insert(key, value);
+    }
+}
+impl<V> Parts<V> {
+    fn iter(&self) -> impl Iterator<Item = (&u32, &V)> {
+        self.0.values().flat_map(|part| part.iter())
+    }
+}
+impl<V: Serialize> Serialize for Parts<V> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_map(self.iter())
+    }
+}
+impl<'de, V: Clone + Deserialize<'de>> Deserialize<'de> for Parts<V> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut out = Self::default();
+        for (key, value) in BTreeMap::deserialize(d)? {
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+}
 /// One profile's difference from the bake.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 struct Strip {
     len: usize,
-    spans: BTreeMap<Cell, Option<Record>>,
-    columns: BTreeMap<usize, Vec<Cell>>,
+    spans: Parts<Option<Record>>,
+    columns: Parts<Vec<Cell>>,
     links: Vec<Pair>,
     /// Generated links by slot: kind and landing cells.
     hops: Vec<Option<(Kind, Cell, Cell)>>,
@@ -35,7 +71,6 @@ struct Strip {
 pub(super) struct Patch {
     /// Counts every tick on which the mesh changed. Zero is the bake.
     epoch: u32,
-    worked: u32,
     /// Baked bodies away from their baked pose. None is a disabled or demolished body.
     fixed: BTreeMap<String, Option<Pose>>,
     /// Latest applied physics `shape_version` for baked bodies whose collider shape changed in
@@ -64,29 +99,64 @@ impl Patch {
             "moved":self.fixed.keys().collect::<Vec<_>>()})
     }
 }
+/// A patch in a snapshot, as if it were not shared.
+pub(super) mod whole {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(patch: &Arc<Patch>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        patch.as_ref().serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Arc<Patch>, D::Error> {
+        Patch::deserialize(d).map(Arc::new)
+    }
+}
+pub(super) fn untouched(patch: &Arc<Patch>) -> bool {
+    patch.is_empty()
+}
+pub(super) fn never(tick: &u32) -> bool {
+    *tick == 0
+}
+
+/// A mesh with a patch applied, and how high each of its bodies reaches, once that was asked.
+#[derive(Clone)]
+struct Built {
+    mesh: Arc<Mesh>,
+    world: Arc<WorldMesh>,
+    tall: Arc<BTreeMap<String, [f32; 2]>>,
+}
+impl Built {
+    fn new(mesh: Arc<Mesh>, tall: Arc<BTreeMap<String, [f32; 2]>>) -> Self {
+        let world = Arc::new(WorldMesh::from_handle(Box::new(MeshHandle(mesh.clone()))));
+        Self { mesh, world, tall }
+    }
+}
 /// The repaired mesh. It never takes part in equality or in a snapshot.
 #[derive(Clone, Default)]
-pub(super) struct Cache(std::sync::OnceLock<(Arc<Mesh>, Arc<WorldMesh>)>);
+pub(super) struct Cache(std::sync::OnceLock<Built>);
 impl Cache {
-    fn get_or_init(&self, build: impl FnOnce() -> Mesh) -> &(Arc<Mesh>, Arc<WorldMesh>) {
-        self.0.get_or_init(|| {
-            let arc = Arc::new(build());
-            let world = Arc::new(WorldMesh::from_handle(Box::new(MeshHandle(arc.clone()))));
-            (arc, world)
-        })
+    fn get_or_init(&self, build: impl FnOnce() -> Mesh) -> &Built {
+        self.0.get_or_init(|| Built::new(Arc::new(build()), Arc::default()))
     }
-    fn take_or_init(&mut self, build: impl FnOnce() -> Mesh) -> Arc<Mesh> {
-        match self.0.take() {
-            Some((arc, world)) => {
-                drop(world);
-                arc
-            }
-            None => Arc::new(build()),
-        }
-    }
-    fn put(&mut self, arc: Arc<Mesh>) {
-        let world = Arc::new(WorldMesh::from_handle(Box::new(MeshHandle(arc.clone()))));
-        let _ = self.0.set((arc, world));
+}
+/// One step of a repair, from the patch before it to the one after. The engine and a plugin may
+/// each have followers in the same world, and all of them walk on the same floor: whoever comes
+/// first repairs it and leaves this for the others.
+struct Repair {
+    base: String,
+    budget: usize,
+    /// Whether columns were to be rebuilt, not just emptied.
+    due: bool,
+    moved: Vec<(String, Option<Pose>, u64)>,
+    before: Arc<Patch>,
+    after: Arc<Patch>,
+    built: Built,
+    touched: BTreeMap<String, BTreeSet<Cell>>,
+    worked: bool,
+}
+impl Repair {
+    fn starts_from(&self, patch: &Arc<Patch>) -> bool {
+        let brief = |p: &Patch| (p.epoch, p.jobs, p.columns, p.dirty.len(), p.sources.len());
+        // Two states that were read from a snapshot come together again here.
+        Arc::ptr_eq(&self.before, patch) || brief(&self.before) == brief(patch) && self.before == *patch
     }
 }
 impl PartialEq for Cache {
@@ -359,14 +429,6 @@ impl Layer {
         }
         Ok(())
     }
-    fn remerge(&mut self) {
-        self.polygons.clear();
-        self.portals.clear();
-        for span in &mut self.spans {
-            span.poly = u32::MAX
-        }
-        self.merge()
-    }
     fn unmerge(&mut self) {
         self.lazy.clear();
         if !self.polygons.is_empty() {
@@ -392,7 +454,7 @@ impl Layer {
             strip.spans.insert(id, record);
         }
         for &c in columns {
-            strip.columns.insert(c, self.columns[c].to_vec());
+            strip.columns.insert(c as u32, self.columns[c].to_vec());
         }
         strip.links = self.links[..authored].to_vec();
         strip.hops = (0..self.hops.len())
@@ -402,14 +464,48 @@ impl Layer {
 }
 
 impl Patch {
+    /// The baked bodies, in order, that can matter to the columns whose turn is next. A town has
+    /// hundreds and a tick repairs a corner of one of them.
+    fn near<'a>(
+        &self,
+        base: &'a Mesh,
+        layers: &BTreeMap<String, Arc<Layer>>,
+        fixed: &'a BTreeMap<String, Pose>,
+        budget: usize,
+    ) -> Vec<&'a str> {
+        // Links reach further than a step does.
+        let mut all = self.dirty.len() <= budget
+            && (!self.sources.is_empty() || self.relink && !base.config.links.is_empty());
+        let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for &(ordinal, column) in self.dirty.iter().take(budget) {
+            let Some(layer) = layers.values().nth(ordinal as usize) else {
+                continue;
+            };
+            let (grid, p) = (&layer.grid, &layer.profile);
+            all |= !p.medium.is_walk();
+            let reach = 3. * p.radius + p.padding + 2. * Vec2::from(grid.spacing).length() + 0.5;
+            let [x, z] = grid.centre(column);
+            rect = [rect[0].min(x - reach), rect[1].min(z - reach), rect[2].max(x + reach), rect[3].max(z + reach)];
+        }
+        let apart = |b: &[f32; 4]| b[0] > rect[2] || b[2] < rect[0] || b[1] > rect[3] || b[3] < rect[1];
+        fixed
+            .keys()
+            .filter(|id| {
+                all || self.fixed.contains_key(*id)
+                    || self.shape_versions.contains_key(*id)
+                    || base.fixed_bounds.get(*id).is_none_or(|b| !apart(b))
+            })
+            .map(String::as_str)
+            .collect()
+    }
     /// The bake with this patch applied. The cache holds exactly this.
     pub fn rebuild(&self, base: &Mesh) -> Mesh {
         let mut mesh = base.clone();
         mesh.revision = world::fingerprint(&(&base.revision, self.epoch));
         for (id, pose) in &self.fixed {
             match pose {
-                Some(pose) => mesh.fixed.insert(id.clone(), *pose),
-                None => mesh.fixed.remove(id),
+                Some(pose) => Arc::make_mut(&mut mesh.fixed).insert(id.clone(), *pose),
+                None => Arc::make_mut(&mut mesh.fixed).remove(id),
             };
         }
         let authored = base.config.links.len();
@@ -418,7 +514,7 @@ impl Patch {
                 continue;
             };
             layer.spans.resize_with(strip.len.max(layer.spans.len()), blank);
-            for (&id, record) in &strip.spans {
+            for (&id, record) in strip.spans.iter() {
                 if id as usize >= layer.spans.len() {
                     continue;
                 }
@@ -434,9 +530,9 @@ impl Patch {
                     None => blank(),
                 }
             }
-            for (&c, list) in &strip.columns {
-                if c < layer.columns.len() {
-                    layer.columns[c] = bake::ColSpans::from_slice(list)
+            for (&c, list) in strip.columns.iter() {
+                if let Some(column) = layer.columns.get_mut(c as usize) {
+                    *column = bake::ColSpans::from_slice(list)
                 }
             }
             layer.free = (0..layer.spans.len() as Cell).filter(|&k| layer.spans[k as usize].dead()).collect();
@@ -462,11 +558,7 @@ impl Patch {
                 }
             }
             layer.index();
-            if self.busy() {
-                layer.unmerge()
-            } else {
-                layer.remerge()
-            }
+            layer.unmerge()
         }
         mesh
     }
@@ -479,7 +571,7 @@ impl Agents {
         if self.patch.is_empty() {
             return base;
         }
-        &self.cache.get_or_init(|| self.patch.rebuild(base)).0
+        &self.cache.get_or_init(|| self.patch.rebuild(base)).mesh
     }
     pub(super) fn world_mesh<'a>(&'a self, base: &'a WorldMesh) -> &'a WorldMesh {
         if self.patch.is_empty() {
@@ -488,11 +580,11 @@ impl Agents {
         let Ok(inner) = unwrap_mesh(base) else {
             return base;
         };
-        &self.cache.get_or_init(|| self.patch.rebuild(inner)).1
+        &self.cache.get_or_init(|| self.patch.rebuild(inner)).world
     }
     pub(super) fn current(&self, base: &Mesh) -> Option<Arc<Mesh>> {
         (!self.patch.is_empty())
-            .then(|| self.cache.get_or_init(|| self.patch.rebuild(base)).0.clone())
+            .then(|| self.cache.get_or_init(|| self.patch.rebuild(base)).mesh.clone())
     }
     /// Notice baked bodies that moved, then spend this tick's rebuild budget.
     pub(super) fn sync(
@@ -506,8 +598,8 @@ impl Agents {
         if budget == 0 {
             return Ok(());
         }
-        let mut moved = vec![];
-        for (id, baked) in &base.fixed {
+        let mut moved = Vec::<Moved<'_>>::new();
+        for (id, baked) in base.fixed.iter() {
             let applied = self.patch.fixed.get(id).copied().unwrap_or(Some(*baked));
             let applied_ver = self.patch.shape_versions.get(id).copied().unwrap_or(0);
             let now = physics
@@ -523,15 +615,55 @@ impl Agents {
                 moved.push((id.as_str(), applied, now, now_ver, parts));
             }
         }
-        let work = self.patch.busy() && self.patch.worked != self.tick;
-        if moved.is_empty() && !work {
+        let due = self.worked != self.tick;
+        if moved.is_empty() && !(due && self.patch.busy()) {
             return Ok(());
         }
-        let mut arc = self.cache.take_or_init(|| self.patch.rebuild(base));
-        let tick = self.tick;
-        let patch = &mut self.patch;
-        let followers = &mut self.followers;
-        let result = (|| -> Result<()> {
+        let news = moved.iter().map(|m| (m.0.to_string(), m.2, m.3)).collect::<Vec<_>>();
+        // Water that a plugin moves may stand elsewhere by the time the next one asks.
+        let note = water.is_none().then(|| physics.note::<Repair>()).flatten().filter(|r| {
+            (&r.base, r.budget, r.due) == (&base.revision, budget, due)
+                && r.moved == news
+                && r.starts_from(&self.patch)
+        });
+        let repair = match note {
+            Some(repair) => repair,
+            None => {
+                let repair = Arc::new(self.repair(base, t, physics, water, moved, news, due)?);
+                if water.is_none() {
+                    physics.leave_note(repair.clone());
+                }
+                repair
+            }
+        };
+        let changed = repair.after.epoch != self.patch.epoch;
+        self.patch = repair.after.clone();
+        self.cache = Cache(repair.built.clone().into());
+        if repair.worked {
+            self.worked = self.tick;
+        }
+        if changed {
+            for agent in self.followers.values_mut() {
+                agent.remesh(&repair.built.mesh.revision, &repair.touched)
+            }
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn repair(
+        &self,
+        base: &Mesh,
+        t: &Terrain,
+        physics: &Physics,
+        water: Option<&dyn world::plugin::services::WaterField>,
+        moved: Vec<Moved<'_>>,
+        news: Vec<(String, Option<Pose>, u64)>,
+        due: bool,
+    ) -> Result<Repair> {
+        let budget = base.config.rebake_per_tick;
+        let Built { mesh: mut arc, mut tall, .. } = self.cache.get_or_init(|| self.patch.rebuild(base)).clone();
+        let mut next = self.patch.clone();
+        let patch = Arc::make_mut(&mut next);
         let Mesh { layers, fixed, revision, .. } = Arc::make_mut(&mut arc);
         let authored = base.config.links.len();
         let stats = layers.values().map(|l| l.stats.clone()).collect::<Vec<_>>();
@@ -539,7 +671,15 @@ impl Agents {
         let mut cleared = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
         if !moved.is_empty() {
             let mut rects = vec![];
+            let fixed = Arc::make_mut(fixed);
             for (id, old, new, now_ver, parts) in moved {
+                if !tall.is_empty() {
+                    let tall = Arc::make_mut(&mut tall);
+                    match new.and_then(|_| physics.bounds(id)) {
+                        Some((lo, hi)) => tall.insert(id.to_string(), [lo[1], hi[1]]),
+                        None => tall.remove(id),
+                    };
+                }
                 if let Some(parts) = parts {
                     rects.extend(parts.iter().map(|[lo, hi]| [lo[0], lo[2], hi[0], hi[2]]));
                 } else {
@@ -618,14 +758,28 @@ impl Agents {
             patch.relink = true;
         }
         let mut relinked = false;
-        if patch.busy() && patch.worked != tick {
-            patch.worked = tick;
-            let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
+        let worked = patch.busy() && due;
+        if worked {
+            let near = patch.near(base, layers, fixed, budget);
+            // Bodies come in the order of their ids.
+            let is_near = || {
+                let at = std::cell::Cell::new(0);
+                let near = &near;
+                move |id: &str| {
+                    while near.get(at.get()).is_some_and(|k| *k < id) {
+                        at.set(at.get() + 1)
+                    }
+                    near.get(at.get()).is_some_and(|k| *k == id)
+                }
+            };
+            let solid = is_near();
+            let index = physics.query_index_where(|id, _, _| solid(id));
             let soup = |b: &world::Body| matches!(b.shape, Shape::Mesh { .. } | Shape::Compound { .. });
+            let solid = is_near();
             let simple = fixed
                 .keys()
                 .any(|id| physics.body(id).is_some_and(soup))
-                .then(|| physics.query_index_where(|id, b, _| fixed.contains_key(id) && !soup(b)));
+                .then(|| physics.query_index_where(|id, b, _| solid(id) && !soup(b)));
             let fallback = world::plugin::services::TerrainWaterRef {
                 terrain: t,
                 water_y: base.water_y,
@@ -633,7 +787,11 @@ impl Agents {
             let water_field: &dyn world::plugin::services::WaterField =
                 water.unwrap_or(&fallback);
             let has_custom_water = water.is_some();
-            let vertical = bake::vertical_bounds(physics, fixed);
+            if tall.is_empty() {
+                let reach = |id: &String| physics.bounds(id).map(|(lo, hi)| (id.clone(), [lo[1], hi[1]]));
+                tall = Arc::new(fixed.keys().filter_map(reach).collect());
+            }
+            let vertical = bake::vertical_range(tall.values().copied());
             let context = |layer: &Layer| Context {
                 terrain: t,
                 index: &index,
@@ -695,26 +853,20 @@ impl Agents {
                 let layer = Arc::make_mut(layer);
                 layer.index();
                 layer.strip(patch.layers.entry(name.clone()).or_default(), authored, set, &cleared[name]);
-                if patch.busy() {
-                    layer.unmerge()
-                }
-            } else if patch.busy() && !layer.polygons.is_empty() {
-                Arc::make_mut(layer).unmerge()
-            }
-            if !patch.busy() {
-                Arc::make_mut(layer).remerge()
+                // Its areas are merged again when someone looks at them.
+                layer.unmerge()
             }
         }
-        if changed {
-            for agent in followers.values_mut() {
-                agent.remesh(revision, &touched)
-            }
-        }
-        Ok(())
-        })();
-        if result.is_ok() {
-            self.cache.put(arc);
-        }
-        result
+        Ok(Repair {
+            base: base.revision.clone(),
+            budget,
+            due,
+            moved: news,
+            before: self.patch.clone(),
+            after: next,
+            built: Built::new(arc, tall),
+            touched,
+            worked,
+        })
     }
 }

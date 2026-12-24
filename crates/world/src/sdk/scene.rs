@@ -317,9 +317,8 @@ impl Scene {
                 .native_states
                 .get(sim_plugin.id())
                 .ok_or_else(|| format!("inactive plugin {plugin}"))?;
-            let schema = sim_plugin.script_schema();
-            if let Some(desc) = schema.methods.iter().find(|m| m.name == method)
-                && desc.mode == Some(crate::plugin::ScriptMethodMode::Command)
+            if stage.native_plugins.script_mode(sim_plugin.id(), &method)
+                == Some(crate::plugin::ScriptMethodMode::Command)
             {
                 return Err(format!(
                     "{plugin}.{method} is a command. Queue a command instead of querying it"

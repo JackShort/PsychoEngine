@@ -244,11 +244,11 @@ pub struct Mesh {
     pub(super) layers: BTreeMap<String, Arc<Layer>>,
     /// Poses whose geometry is baked into walkability. A moving body
     /// belongs in the live index, never silently on a stale static surface.
-    pub(super) fixed: BTreeMap<String, (Point, [f32; 4])>,
+    pub(super) fixed: Arc<BTreeMap<String, (Point, [f32; 4])>>,
     /// Baked XZ footprints `[minX, minZ, maxX, maxZ]` of each body in `fixed`, retained so
     /// runtime rebaking can clear columns cleanly even if a breakable static body is completely
     /// demolished (`replace_own(id, None)`).
-    pub(super) fixed_bounds: BTreeMap<String, [f32; 4]>,
+    pub(super) fixed_bounds: Arc<BTreeMap<String, [f32; 4]>>,
     /// Set when the mesh joins the tiles of a streamed region.
     pub tiled: Option<Arc<super::tiles::Tiled>>,
 }
@@ -469,8 +469,8 @@ impl Mesh {
             revision,
             water_y,
             layers,
-            fixed,
-            fixed_bounds,
+            fixed: Arc::new(fixed),
+            fixed_bounds: Arc::new(fixed_bounds),
             tiled: None,
         })
     }
@@ -552,13 +552,15 @@ pub(super) fn vertical_bounds(
     physics: &Physics,
     fixed: &BTreeMap<String, (Point, [f32; 4])>,
 ) -> [f32; 2] {
+    vertical_range(fixed.keys().filter_map(|id| physics.bounds(id)).map(|(lo, hi)| [lo[1], hi[1]]))
+}
+/// The same from what is known of each of them.
+pub(super) fn vertical_range(bodies: impl Iterator<Item = [f32; 2]>) -> [f32; 2] {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
-    for id in fixed.keys() {
-        if let Some((bmin, bmax)) = physics.bounds(id) {
-            lo = lo.min(bmin[1]);
-            hi = hi.max(bmax[1]);
-        }
+    for [low, high] in bodies {
+        lo = lo.min(low);
+        hi = hi.max(high);
     }
     if !lo.is_finite() || !hi.is_finite() {
         return [-1000., 1000.];

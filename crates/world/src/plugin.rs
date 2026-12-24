@@ -828,6 +828,9 @@ pub trait SimPlugin: Send + Sync + 'static {
 pub struct PluginRegistry {
     plugins: BTreeMap<PluginId, Arc<dyn SimPlugin>>,
     order: Vec<PluginId>,
+    /// What each plugin offers to scripts. A plugin writes it out anew whenever it is asked, and
+    /// every tick and every query want to know.
+    schemas: BTreeMap<PluginId, Arc<OnceLock<PluginScriptSchema>>>,
 }
 
 impl fmt::Debug for PluginRegistry {
@@ -856,8 +859,10 @@ impl PluginRegistry {
             return Err(format!("duplicate sim plugin registration: {id}"));
         }
         self.plugins.insert(id, plugin);
+        self.schemas.insert(id, Arc::default());
         if let Err(err) = self.rebuild_order() {
             self.plugins.remove(id);
+            self.schemas.remove(id);
             return Err(err);
         }
         Ok(())
@@ -924,6 +929,16 @@ impl PluginRegistry {
 
     pub fn get(&self, id: &str) -> Option<&Arc<dyn SimPlugin>> {
         self.plugins.get(id)
+    }
+
+    /// The `script_schema` of a registered plugin, asked for once.
+    pub fn script_schema(&self, id: &str) -> Option<&PluginScriptSchema> {
+        let plugin = self.plugins.get(id)?;
+        Some(self.schemas.get(id)?.get_or_init(|| plugin.script_schema()))
+    }
+    /// Whether a method of a plugin is a query or a command, if it has one of that name.
+    pub(crate) fn script_mode(&self, id: &str, method: &str) -> Option<ScriptMethodMode> {
+        self.script_schema(id)?.methods.iter().find(|m| m.name == method)?.mode
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<dyn SimPlugin>> {

@@ -36,7 +36,7 @@ pub(super) fn shape(m: &Mesh) -> Vec<String> {
             rows.push(format!("{name} link {i} {:?}", pair.as_ref().map(|p| p.map(key))));
         }
         let live = l.links.iter().skip(m.config.links.len()).filter(|p| p.is_ok()).count();
-        rows.push(format!("{name} polygons {} portals {} generated {live}", l.polygons.len(), l.portals.len()));
+        rows.push(format!("{name} polygons {} portals {} generated {live}", l.polygons().len(), l.portals().len()));
     }
     rows.sort();
     rows
@@ -432,4 +432,35 @@ fn a_wall_that_loses_a_stone_is_repaired_only_there() {
     settle(&base, &t, &p, &mut agents, &mut tick);
     same(shape(agents.mesh(&base)), shape(&Mesh::bake(&c, &t, -2., &p).unwrap()));
     assert!(columns(&agents) - before > 200);
+}
+
+/// The engine and a plugin each move their own followers in one world, one tick after the other.
+/// What the first has repaired serves the second, and either could go on alone.
+#[test]
+fn two_sets_of_followers_share_one_repair() {
+    let (t, mut p, _) = divided();
+    let c = Config { rebake_per_tick: 5, ..open() };
+    let m = Mesh::bake(&c, &t, -2., &p).unwrap();
+    let (mut a, mut b, mut alone) = (Agents::default(), Agents::default(), Agents::default());
+    p.apply("wall", BodyAction::Enabled(false)).unwrap();
+    let none = BTreeMap::new();
+    for tick in 1..400 {
+        a.moves(&m, &t, &p, tick, &none).unwrap();
+        b.moves(&m, &t, &p, tick + 1, &none).unwrap();
+        assert!(std::ptr::eq(a.mesh(&m), b.mesh(&m)), "tick {tick}: repaired twice");
+        // In a world of its own nobody has done the work.
+        let apart = p.clone();
+        alone.moves(&m, &t, &apart, tick, &none).unwrap();
+        assert_eq!(format!("{:?}", alone.mesh(&m)), format!("{:?}", a.mesh(&m)));
+        assert_eq!(serde_json::to_value(&alone).unwrap(), serde_json::to_value(&a).unwrap());
+        if tick == 5 {
+            // One that comes out of a snapshot finds its way back to the common map.
+            b = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+        }
+        if a.summary()["rebake"]["busy"] != true {
+            assert!(tick > 8);
+            return same(shape(a.mesh(&m)), shape(&Mesh::bake(&c, &t, -2., &p).unwrap()));
+        }
+    }
+    panic!("never finished")
 }

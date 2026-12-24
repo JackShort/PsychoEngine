@@ -21,6 +21,7 @@ pub(super) struct State {
     /// same.
     groups: Option<Groups>,
     watch: Watch,
+    pub(super) notes: super::notes::Notes,
 }
 
 impl From<Snapshot> for State {

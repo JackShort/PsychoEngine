@@ -27,6 +27,7 @@ mod mesh;
 use mesh::SharedBody;
 pub(crate) use mesh::text;
 mod motion;
+mod notes;
 mod pieces;
 mod planar;
 pub use planar::Plane;

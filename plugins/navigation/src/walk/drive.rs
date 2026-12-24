@@ -913,8 +913,11 @@ pub struct Agents {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     long: BTreeMap<String, coarse::Plan>,
     /// Where the mesh differs from the bake after a runtime rebake.
-    #[serde(default, skip_serializing_if = "rebake::Patch::is_empty")]
-    pub(super) patch: rebake::Patch,
+    #[serde(default, with = "rebake::whole", skip_serializing_if = "rebake::untouched")]
+    pub(super) patch: Arc<rebake::Patch>,
+    /// The last tick in which this state had columns rebuilt.
+    #[serde(default, skip_serializing_if = "rebake::never")]
+    pub(super) worked: u32,
     #[serde(skip)]
     pub(super) cache: rebake::Cache,
 }

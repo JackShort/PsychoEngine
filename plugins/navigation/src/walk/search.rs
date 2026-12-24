@@ -1,6 +1,7 @@
 //! Incremental A* with integer costs and explicit, ordered ties. The same
 //! state can be snapshotted mid-search or run once as a read-only query.
 use super::*;
+use std::collections::HashMap;
 use live::{Block, View};
 
 pub(super) trait RequestExt {
@@ -112,6 +113,48 @@ struct Label {
     link: Option<u16>,
     closed: bool,
 }
+/// The cells a search has seen. They are only looked up, tens of thousands of times in a tick, so
+/// they are kept in no order. A snapshot lists them by cell.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Labels(HashMap<Cell, Label, std::hash::BuildHasherDefault<CellHasher>>);
+impl std::ops::Deref for Labels {
+    type Target = HashMap<Cell, Label, std::hash::BuildHasherDefault<CellHasher>>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Labels {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Serialize for Labels {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.iter().collect::<BTreeMap<_, _>>().serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for Labels {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(Self(BTreeMap::deserialize(d)?.into_iter().collect()))
+    }
+}
+/// Cells are small numbers that lie close together, and no one chooses them to collide.
+#[derive(Clone, Copy, Debug, Default)]
+struct CellHasher(u64);
+impl std::hash::Hasher for CellHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(b.into());
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn finish(&self) -> u64 {
+        // A table takes the place from the low bits, which a product mixes least.
+        self.0 ^ self.0 >> 32
+    }
+}
 type Rank = (u32, u32, Cell);
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Search {
@@ -127,7 +170,7 @@ pub(super) struct Search {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tiled_revision: Option<String>,
     open: BTreeSet<Rank>,
-    labels: BTreeMap<Cell, Label>,
+    labels: Labels,
     pub expansions: usize,
     pub blockers: Vec<Block>,
     /// Set while the route leaves the loaded level for another one.
@@ -348,7 +391,7 @@ impl Search {
             tiled_revision: v.mesh.tiled.as_ref().map(|_| v.mesh.revision.clone()),
             expansions: 0,
             blockers: vec![],
-            labels: BTreeMap::from([(start, initial)]),
+            labels: Labels([(start, initial)].into_iter().collect()),
             open: BTreeSet::from([Self::rank(v, 0, start, aim)]),
             leave,
             near: None,
@@ -479,7 +522,7 @@ impl Search {
             let nearest = self
                 .labels
                 .iter()
-                .min_by(|a, b| far(*a.0).total_cmp(&far(*b.0)).then(a.1.cost.cmp(&b.1.cost)));
+                .min_by(|a, b| far(*a.0).total_cmp(&far(*b.0)).then(a.1.cost.cmp(&b.1.cost)).then(a.0.cmp(b.0)));
             if let Some((&cell, _)) = nearest {
                 self.end = cell;
                 self.near = Some(v.at(cell));

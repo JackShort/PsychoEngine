@@ -213,7 +213,9 @@ A static body that the bake included can move, be disabled or come back during a
 
 1. Every grid column the body touched, at its old and its new pose, is emptied at once. No route can use floor that may be gone. A mesh with `triangle_sections`, such as a breakable building, that only lost or changed sections in place empties just the columns under those sections.
 2. Each tick rebuilds up to `rebakePerTick` of those columns: floors, clearance, edges and links to the columns around them. Generated traversal links near the change are offered again in the same budget.
-3. When no column is left, polygons and portals are merged again.
+3. Polygons and portals are merged again when something next asks for them.
+
+A world is repaired once. The followers of a plugin that has its own walk on the same repaired mesh as those of the scripts: whichever pass comes first in a tick does the work, and the other takes it over. Only where a plugin moves the water does each do its own.
 
 The repaired mesh is equal to a fresh bake of the scene as it now stands: the same floors, edges, links, polygons and portals. `meshRevision` changes at each step that changes the mesh. A follower whose corridor avoids every repaired cell keeps its route, restamped to the new revision. Any other route is invalidated with reason `meshChanged` and planned again. A search in progress restarts only if it had explored a repaired cell.
 
@@ -302,7 +304,7 @@ For the repair, a 12 m wall is moved across a room while followers cross it. "Re
 
 Outside the repair the same scenes cost 64–95 µs a tick with 32 followers and 0.41–0.44 ms with 128. The worst single tick outside a repair was 5.1 ms, in the 128-follower scene. Every follower arrived within 2,400 ticks except in the small room at `rebakePerTick:128`, where 30 of 32 did. The other two never arrive: followers that had already arrived stand 1.57 m apart round the ring, and with the 0.5 m cell no cell centre fits between them and the end of the moved wall, so both report `blocked` by a resting follower (see [Followers that share space](#followers-that-share-space)). With `cell:0.25` all 32 arrive by tick 835. A second run of both measurements on the same machine while other builds were running reproduced every tick count and arrival exactly and every mean within 10%. The worst single ticks varied more, up to 7.4 ms outside a repair.
 
-`rebakePerTick` bounds the column work, not the whole repair tick. Every tick of a repair also re-indexes the edges of each changed layer and rebuilds the scene query index over the baked bodies, and the last tick merges the polygons of the whole layer as a bake does. That part grows with the size of the layer whatever the budget, which is why the worst repair tick on the 15,850-cell floor is 1.3–1.7 ms at every setting.
+`rebakePerTick` bounds the column work, not the whole repair tick. Every tick of a repair also copies and re-indexes each changed layer, which grows with the size of the layer whatever the budget, and builds a scene query index over the baked bodies near its columns. When these readings were taken, that index held every baked body and the last tick merged the polygons of the whole layer as well, which is why the worst repair tick on the 15,850-cell floor is 1.3–1.7 ms at every setting.
 
 The larger share of a repair tick is followers planning again through the changed area, which the shared `expansionsPerTick` budget bounds. These are wall-clock readings from one machine, not guarantees.
 

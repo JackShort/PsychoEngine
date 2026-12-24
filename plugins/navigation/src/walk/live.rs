@@ -31,6 +31,8 @@ pub(super) struct Shared<'a> {
     /// The same bodies with those of the bake, once something hangs low over
     /// a step and the character controller has to try it.
     whole: std::sync::OnceLock<QueryIndex<'a>>,
+    /// The columns from which a step could meet one of them, a bit each.
+    near: std::sync::OnceLock<Vec<u64>>,
     /// The ids of the live blockers, in order.
     pub moved: Vec<String>,
     marks: Vec<Mark>,
@@ -114,11 +116,41 @@ impl<'a> Shared<'a> {
         Ok(Self {
             index,
             whole: Default::default(),
+            near: Default::default(),
             moved,
             sum: marks.iter().copied().fold(Mark::default(), Mark::plus),
             marks,
             head: *blake3::hash(&serde_json::to_vec(&(&mesh.revision, name)).expect("serializable state")).as_bytes(),
         })
+    }
+    /// Whether something live stands so close to a column that a step out of it, to any of its
+    /// neighbours, could meet it. A search asks this of thousands of columns in the open.
+    fn near(&self, layer: &Layer, physics: &Physics, column: usize) -> bool {
+        let bits = self.near.get_or_init(|| {
+            let (grid, p) = (&layer.grid, &layer.profile);
+            let mut bits = vec![0u64; (grid.width * grid.height).div_ceil(64)];
+            // On a step the body is tested up to its radius before the lower floor.
+            let reach = 2. * p.radius + p.padding + Vec2::from(grid.spacing).length() + 0.05;
+            for id in &self.moved {
+                let Some((lo, hi)) = physics.bounds(id) else {
+                    bits.fill(u64::MAX);
+                    break;
+                };
+                let span = |axis: usize, k: usize, count: usize| {
+                    let at = |v: f32| ((v - grid.bounds[k]) / grid.spacing[k]).floor() as i64;
+                    let (a, b) = (at(lo[axis] - reach), at(hi[axis] + reach));
+                    a.max(0) as usize..(b + 1).clamp(0, count as i64) as usize
+                };
+                let columns = span(0, 0, grid.width);
+                for row in span(2, 1, grid.height) {
+                    for i in columns.clone().map(|c| row * grid.width + c) {
+                        bits[i / 64] |= 1 << (i % 64);
+                    }
+                }
+            }
+            bits
+        });
+        bits.get(column / 64).is_none_or(|b| b >> (column % 64) & 1 == 1)
     }
     /// What the world is for an actor: the mesh, the profile and all live blockers but the actor
     /// itself. So it is no change for a follower that it moves, or comes to rest.
@@ -190,7 +222,7 @@ impl<'a> View<'a> {
         &self.shared.moved
     }
     pub(super) fn validate_static(mesh: &Mesh, physics: &Physics) -> Result<()> {
-        for (id, (p, q)) in &mesh.fixed {
+        for (id, (p, q)) in mesh.fixed.iter() {
             if physics
                 .pose(id)
                 .is_none_or(|v| !v.enabled || v.translation != *p || v.rotation != *q)
@@ -404,7 +436,10 @@ impl<'a> View<'a> {
             }
             return self.link(l);
         }
-        if self.shared.moved.is_empty() {
+        let from = &self.layer.spans[n as usize];
+        if self.shared.moved.is_empty()
+            || self.profile().medium.is_walk() && !self.shared.near(self.layer, self.physics, from.column)
+        {
             return Ok(None);
         }
         if let Some(sides) = e.sides {
@@ -414,7 +449,7 @@ impl<'a> View<'a> {
                 }
             }
         }
-        self.passage(&self.layer.spans[n as usize], &self.layer.spans[e.to as usize])
+        self.passage(from, &self.layer.spans[e.to as usize])
     }
     /// The way from one floor to the next. On a step a body rises before it or
     /// comes down behind it, so a straight line doesn't tell what its head

@@ -140,9 +140,8 @@ impl<'a> Turn<'a>{
             for plugin in stage.native_plugins.iter(){
                 let id=plugin.id();
                 if !game.native_states.contains(id){continue}
-                let schema=plugin.script_schema();
                 let mut methods=serde_json::Map::new();
-                for m in &schema.methods{
+                for m in stage.native_plugins.script_schema(id).into_iter().flat_map(|s|&s.methods){
                     let mode=match m.mode.unwrap_or(crate::plugin::ScriptMethodMode::Query){
                         crate::plugin::ScriptMethodMode::Query=>"query",
                         crate::plugin::ScriptMethodMode::Command=>"command",

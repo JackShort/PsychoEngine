@@ -1130,10 +1130,7 @@ impl Arcade{
         if !self.native_states.contains(id){
             return Err(format!("inactive plugin {plugin_id}"));
         }
-        let schema=plugin.script_schema();
-        if let Some(desc)=schema.methods.iter().find(|m|m.name==method)
-            && desc.mode==Some(crate::plugin::ScriptMethodMode::Query)
-        {
+        if stage.native_plugins.script_mode(id,method)==Some(crate::plugin::ScriptMethodMode::Query){
             return Err(format!("{plugin_id}.{method} is a query, not a command"));
         }
         let dt=1.0/crate::HZ as f32;
