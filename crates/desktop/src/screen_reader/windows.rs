@@ -21,7 +21,7 @@ use windows::{
         Foundation::{HWND, LPARAM, WPARAM},
         System::{
             Com::SAFEARRAY,
-            Ole::{SafeArrayCreateVector, SafeArrayPutElement},
+            Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement},
             Variant::{VARENUM, VARIANT, VT_I4, VT_R8, VT_UNKNOWN},
         },
         UI::Accessibility::*,
@@ -222,7 +222,10 @@ fn array<T>(kind: VARENUM, items: &[T], pointer: impl Fn(&T) -> *const c_void) -
             return Err(Error::from_hresult(windows::Win32::Foundation::E_OUTOFMEMORY));
         }
         for (i, item) in items.iter().enumerate() {
-            SafeArrayPutElement(array, &(i as i32), pointer(item))?;
+            if let Err(error) = SafeArrayPutElement(array, &(i as i32), pointer(item)) {
+                let _ = SafeArrayDestroy(array);
+                return Err(error);
+            }
         }
         Ok(array)
     }
@@ -691,7 +694,10 @@ impl ITextRangeProvider_Impl for Span_Impl {
     fn Compare(&self, range: Ref<ITextRangeProvider>) -> Result<BOOL> {
         let same = || -> Result<bool> {
             let other = range.ok()?.cast_object_ref::<Span>()?;
-            Ok(other.key == self.key && Arc::ptr_eq(&other.window, &self.window) && (std::ptr::eq(&other.range, &self.range) || *lock(&other.range) == { *lock(&self.range) }))
+            // One lock at a time: another thread may compare the same two the other way round.
+            let theirs = *lock(&other.range);
+            let ours = *lock(&self.range);
+            Ok(other.key == self.key && Arc::ptr_eq(&other.window, &self.window) && theirs == ours)
         };
         Ok(same().unwrap_or(false).into())
     }
