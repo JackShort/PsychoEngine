@@ -869,7 +869,7 @@ mod adjacency_tests {
                 let (found, ..) = filter_single_edge(edge, V::ZERO, V::Z, V::Y, V::ZERO, V::new(side, -side, 0.), away);
                 if let EdgeFilter::ConvexClamped(n) = found {
                     clamped += 1;
-                    n.to_array().map(&mut note);
+                    n.to_array().into_iter().for_each(&mut note);
                 }
             }
         }
