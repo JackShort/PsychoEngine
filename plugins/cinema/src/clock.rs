@@ -781,7 +781,17 @@ impl Director<'_> {
         if let Some(id) = shot.camera.as_deref() {
             let fov = if id == "game" {
                 let lens = |tick| self.take.row(tick)?.lens.as_ref().context("missing game camera");
-                let lens = lens(tick)?.interpolated(lens(tick.saturating_sub(1))?, alpha as f32);
+                let last = tick.saturating_sub(1);
+                let (now, mut old) = (lens(tick)?, lens(last)?.clone());
+                // Each tick's camera counts in the frame of that tick.
+                let moved = self.take.frames[last as usize] != self.take.frames[tick as usize] && self.take.levels.continuous(last, tick);
+                if moved {
+                    let shift = self.take.moved(last, tick).as_vec3();
+                    for place in [&mut old.eye, &mut old.target] {
+                        *place = (Vec3::from_array(*place) + shift).to_array();
+                    }
+                }
+                let lens = now.across(&old, alpha as f32, moved);
                 eye = Vec3::from_array(lens.eye).as_dvec3();
                 target = Vec3::from_array(lens.target).as_dvec3();
                 roll = lens.roll as f64;
