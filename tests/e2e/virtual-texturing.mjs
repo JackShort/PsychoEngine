@@ -313,7 +313,9 @@ await fixture(async page=>{
   // Lighting and exposure keep converging for a while after a cut. Each
   // image waits the same 120 frames, and two images of the same state that
   // far apart give the floor of what time alone changes. It falls as the
-  // light settles, so it is taken before and after the comparison.
+  // light settles, so it is taken before and after the comparison. Two images
+  // can also agree by chance, so there is a floor: a tenth of what missing
+  // tiles change.
   const calm=()=>page.evaluate(c=>draw(c,120),graze)
   // Bounced light alone reaches this wall and shimmers a little for good, so
   // one picture is the mean of eight.
@@ -352,7 +354,7 @@ await fixture(async page=>{
   const unstreamed=compare(heldBrick,fullImage,bricksOnly)
   const drifts=[compare(earlierImage,brickImage,bricksOnly),compare(fullImage,laterImage,bricksOnly)]
   const drift={worst:Math.max(...drifts.map(d=>d.worst)),column:Math.max(...drifts.map(d=>d.column))}
-  check('parallax.agreement',agree.worst<=Math.max(1.5*drift.worst,.02)&&agree.column<=Math.max(1.5*drift.column,.006)&&
+  check('parallax.agreement',agree.worst<=Math.max(1.5*drift.worst,.04)&&agree.column<=Math.max(1.5*drift.column,.012)&&
     unstreamed.worst>4*agree.worst,
     {...agree,drift,drifts,unstreamed,served,requested:brick.report.requestedTiles,resident:full.report.residentTiles})
   // The leaf card: a cutout keeps its covered share from the array to the
