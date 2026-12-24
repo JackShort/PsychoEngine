@@ -1,6 +1,7 @@
 //! The engine's own sound graphs, as `web/audio-graphs.mjs` plays them:
 //! finite graphs are rendered once into clips off the main thread, and
 //! continuous graphs run in one Rust sound bank with the mix.
+use super::ticks::{SOON, Ticks};
 use super::desk::{Desk, Knob, Turn};
 use super::dsp::Convolver;
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
@@ -151,11 +152,9 @@ pub struct Graphs {
     milliseconds: f64,
     scheduled: u64,
     dropped: u64,
-    rebases: u64,
     drops: VecDeque<Value>,
     recent: VecDeque<Value>,
-    anchor: Option<(i64, f64)>,
-    batch_tick: Option<i64>,
+    pub ticks: Ticks,
     ids: VecDeque<String>,
     last_send: Option<f64>,
     zone: Option<String>,
@@ -189,18 +188,15 @@ impl Graphs {
             plan,
             clips: clips.into_iter().map(|(id, clip, info)| (id, (clip, info))).collect(),
             live,
-            // A listener stamped "now" would reach the bank after that
-            // sample has passed. Leave 12 ms or two device quanta.
-            lead: (0.012f64.max(256. / e.rate) * SOURCE_RATE).ceil() as u64,
+            // As far as the first sound of the same batch.
+            lead: (SOON * SOURCE_RATE).ceil() as u64,
             room,
             milliseconds,
             scheduled: 0,
             dropped: 0,
-            rebases: 0,
             drops: VecDeque::new(),
             recent: VecDeque::new(),
-            anchor: None,
-            batch_tick: None,
+            ticks: Ticks::default(),
             ids: VecDeque::new(),
             last_send: None,
             zone: None,
@@ -280,8 +276,7 @@ impl Graphs {
     }
     pub fn reset(&mut self, e: &mut Desk) {
         e.reset_stream();
-        self.anchor = None;
-        self.batch_tick = None;
+        self.ticks.reset();
         self.forget();
         self.starts.clear();
     }
@@ -310,40 +305,18 @@ impl Graphs {
         }
         self.drops.push_back(json!({"cue":cue,"tick":tick,"reason":reason,"by":by}));
     }
-    /// One epoch pins the simulation lattice to the device clock. Commands
-    /// from one simulation batch retain their original sub-frame separation.
-    pub fn batch(&mut self, events: &[Value], tick: i64, now: f64, live: bool) {
-        if !live || tick < 0 || events.is_empty() {
-            return;
-        }
-        let mut oldest = tick;
-        for e in events {
-            if let Some(t) = e["tick"].as_i64().filter(|t| *t >= 0 && *t >= tick - 12) {
-                oldest = oldest.min(t);
-            }
-        }
-        let jitter = self.anchor.map_or(0., |(t, time)| time + (tick - t) as f64 / 60. - now);
-        let span = (tick - oldest) as f64 / 60.;
-        if self.anchor.is_none() || jitter < span + 0.003 || jitter > (span + 0.06).max(0.128) {
-            // Keep even a catch-up batch on one clock. Clamping each cue to
-            // "now" separately would collapse the gaps between earlier ticks.
-            self.anchor = Some((tick, now + (span + 0.009).max(0.042)));
-            self.rebases += 1;
-        }
-        self.batch_tick = Some(tick);
-    }
-    pub fn time(&mut self, event: &Value, now: f64, when: f64) -> f64 {
+    /// Graph and file cues share this clock. Commands from one simulation
+    /// batch retain their original sub-frame separation.
+    pub fn time(&mut self, e: &Desk, event: &Value, when: f64) -> f64 {
         let mut t = when;
         if let (Some(clock), Some(tick)) = (whole(&event["clockTick"]), whole(&event["tick"])) {
-            if self.batch_tick != Some(clock as i64) {
-                self.batch(std::slice::from_ref(event), clock as i64, now, true);
+            if self.ticks.tick() != Some(clock as i64) {
+                self.ticks.batch(clock as i64, Some(tick as i64), e.soon());
             }
-            if let Some((anchor, time)) = self.anchor {
-                t = time + (tick as i64 - anchor) as f64 / 60.;
-            }
+            t = self.ticks.time(tick as i64, e.soon(), !event["cue"].is_null()).unwrap_or(when);
         }
         let shifted = t + event["offsetSamples"].as_f64().unwrap_or(0.) / SOURCE_RATE;
-        ((now + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
+        ((e.now() + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
     }
     fn reserve_with(&mut self, m: &mut Mixer, e: &mut Desk, priority: f64, t: f64, cue: &str) -> bool {
         let limit = self.policy()["voices"].as_u64().unwrap_or(u64::MAX) as usize;
@@ -444,10 +417,9 @@ impl Graphs {
     /// have already passed. Only `rejoin` starts one part way through.
     pub fn play(&mut self, m: &mut Mixer, e: &mut Desk, cue: Option<&str>, event: &Value, when: f64, elapsed: Option<u64>) {
         let tick = event["tick"].as_u64().unwrap_or(m.tick as u64);
-        let now = e.now();
         let Some(cue) = cue else {
             if e.has_stream() {
-                let t = self.time(event, now, when);
+                let t = self.time(e, event, when);
                 self.submit(e, None, event, t, elapsed);
             }
             return;
@@ -476,7 +448,7 @@ impl Graphs {
         // has failed it keeps the stereo panner below.
         let placed = source.is_some() && !event["at"].is_null() && e.wide() && !e.stream_failed();
         if placed || (e.has_stream() && self.live.contains(&graph)) {
-            let t = self.time(event, now, when);
+            let t = self.time(e, event, when);
             // Each placed clip is its own stream voice, named by the probe
             // beside the game when occlusion is on.
             let instance = if placed { event["voice"].as_str() } else { Some(event["instance"].as_str().unwrap_or(cue)) }.map(String::from);
@@ -529,7 +501,7 @@ impl Graphs {
         let pitch = clamp(number("pitch", 1.) * def["pitch"].as_f64().unwrap_or(1.), 0.22, 4.);
         let priority = clamp(number("priority", def["priority"].as_f64().unwrap_or(1.)), 0., 5.);
         let range = clamp(number("range", def["range"].as_f64().unwrap_or(20.)), 0.1, 1_000_000.);
-        let t = self.time(event, now, when);
+        let t = self.time(e, event, when);
         if !self.reserve_with(m, e, priority, t, cue) {
             return self.drop_cue(m, cue, "voiceLimit", tick, true, None);
         }
@@ -697,8 +669,7 @@ impl Graphs {
             .collect();
         let continuous = self.continuous(e);
         json!({"ready":true,"rate":SOURCE_RATE,"channels":2,"bytes":self.plan["bytes"],"renderMs":self.milliseconds,
-            "scheduled":self.scheduled,"dropped":self.dropped,"rebases":self.rebases,
-            "anchor":self.anchor.map(|(tick,time)|json!({"tick":tick,"time":time})),
+            "scheduled":self.scheduled,"dropped":self.dropped,"rebases":self.ticks.grown,
             "limits":self.plan["limits"],"routing":self.policy(),"history":self.recent,"drops":self.drops,
             "continuous":continuous,"samples":self.plan["samples"],
             "clips":self.clips.iter().map(|(id,(_,info))|{let mut row=info.clone();row["id"]=json!(id);row}).collect::<Vec<_>>(),

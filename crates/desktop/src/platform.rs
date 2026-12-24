@@ -30,6 +30,18 @@ const OUTPUT: &str = "game.renderer.output";
 pub fn truthy(v: &Value) -> bool {
     !(v.is_null() || *v == false || *v == 0 || *v == "")
 }
+/// Let the mixer have what the game did, while the frame is still to be drawn.
+fn hear(mixer: &mut Mixer, event: &Event) {
+    let Event::State { hud, events, all, listener, acoustics, .. } = event else {
+        return;
+    };
+    let mut state = if hud["play"].is_object() { hud["play"].clone() } else { json!({}) };
+    if let Some(listener) = listener {
+        state["camera"] = listener.clone();
+    }
+    let tick = hud["tick"].as_u64().unwrap_or(0) as u32;
+    mixer.state(tick, &state, events, *all, acoustics.as_ref().unwrap_or(&Value::Null));
+}
 fn sample<T>(list: &mut VecDeque<T>, value: T, limit: usize) {
     list.push_back(value);
     if list.len() > limit {
@@ -1546,25 +1558,16 @@ impl Platform {
     /// Messages the page's worker posts while it steps and draws.
     fn drain(&mut self) {
         for event in self.runtime.take_events() {
+            if matches!(event, Event::State { heard: false, .. }) {
+                hear(&mut self.mixer, &event);
+            }
             match event {
-                Event::State { hud, events, all, listener, acoustics } => {
+                Event::State { hud, events, all, .. } => {
                     self.hud = hud;
                     if all {
                         self.camera_arm = None;
                     }
                     let tick = self.hud["tick"].as_u64().unwrap_or(0) as u32;
-                    let mut state = if self.hud["play"].is_object() { self.hud["play"].clone() } else { json!({}) };
-                    if let Some(listener) = listener {
-                        state["camera"] = listener;
-                    }
-                    let acoustics = acoustics.unwrap_or_default();
-                    if all {
-                        self.mixer.jump(&events, tick, &acoustics);
-                    }
-                    self.mixer.update(tick, &state);
-                    if !all {
-                        self.mixer.events(&events, tick, &acoustics);
-                    }
                     let live = self.phase == "playing" && self.focused && !self.hidden && !truthy(&self.feedback["modal"]);
                     self.input.rumble(&events, tick, live, all);
                     // Sound plays without occlusion if the probe cannot start.
@@ -1725,7 +1728,8 @@ impl Platform {
         let size = Size { ..self.view.size };
         let before = self.runtime.game.tick();
         let compact = self.runtime.compact;
-        let out = match self.runtime.frame(size, args) {
+        let mixer = &mut self.mixer;
+        let out = match self.runtime.frame(size, args, &mut |event| hear(mixer, event)) {
             Ok(out) => out,
             Err(reason) => {
                 self.recover(reason, before)?;

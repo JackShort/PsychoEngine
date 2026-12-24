@@ -3,6 +3,7 @@
 use super::desk::{Desk, Knob};
 use super::engine::{BUSES, Clip, Envelope, Generator, Placement, Source, Voice, Wave};
 use super::graphs::{self, Graphs};
+use super::ticks::{SOON, Ticks};
 use super::streamed::{Encoded, Playhead, stream_info};
 use super::tables::{self, Layer};
 use crate::bundle::{Bundle, Pin, Reader};
@@ -445,7 +446,8 @@ pub struct Mixer {
     beat: u64,
     next: f64,
     pub camera: Option<Value>,
-    epoch: Option<(i64, f64)>,
+    /// When a tick is heard while no graphs keep that clock.
+    ticks: Ticks,
     pub captions: Vec<(String, f64)>,
     next_id: u64,
     library: Library,
@@ -522,7 +524,7 @@ impl Mixer {
             beat: 0,
             next: 0.,
             camera: None,
-            epoch: None,
+            ticks: Ticks::default(),
             captions: vec![],
             next_id: 1,
             library,
@@ -725,7 +727,7 @@ impl Mixer {
             self.stop_cursor(e, id);
         }
         self.parked.clear();
-        self.epoch = None;
+        self.ticks.reset();
         if let Some(g) = &mut self.graphs {
             g.reset(e);
         }
@@ -1143,11 +1145,9 @@ impl Mixer {
         let now = e.now();
         let mut t = (now + 0.002).max(when + offset as f64 / 48000.);
         if let (Some(_), Some(tick)) = (event["clockTick"].as_u64(), event["tick"].as_i64()) {
-            if let Some(mut g) = self.graphs.take() {
-                t = g.time(event, now, when);
-                self.graphs = Some(g);
-            } else if let Some((epoch_tick, epoch_time)) = self.epoch {
-                let start = epoch_time + (tick - epoch_tick) as f64 / 60.;
+            if let Some(g) = &mut self.graphs {
+                t = g.time(e, event, when);
+            } else if let Some(start) = self.ticks.time(tick, e.soon(), true) {
                 t = ((now + 0.002).max(start + offset as f64 / 48000.) * 48000.).round() / 48000.;
             }
         }
@@ -1178,60 +1178,69 @@ impl Mixer {
     /// game does from here is new, even where it has been before. Continuous
     /// sounds join where the game now has them.
     pub fn jump(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
-        self.with(|m, e| {
+        self.with(|m, e| m.go(e, events, tick, acoustics))
+    }
+    fn go(&mut self, e: &mut Desk, events: &[Value], tick: u32, acoustics: &Value) {
+        let m = self;
+        {
             let tracked = !(m.sustained.is_empty() && m.parameters.is_empty());
             e.cut();
             m.tick = tick;
             m.seen.clear();
             m.last_cue.clear();
+            m.ticks.reset();
             if let Some(g) = &mut m.graphs {
+                g.ticks.reset();
                 g.forget();
             }
             m.sustained.clear();
             m.parameters.clear();
             m.route(e, events, tick, acoustics, true);
-            let at = e.now() + 0.012;
+            let at = e.now() + SOON;
             m.acoustics(e, acoustics, at);
             m.lagging = tracked || !(m.sustained.is_empty() && m.parameters.is_empty());
             if m.running {
                 m.rejoin(e);
             }
-        })
+        }
     }
     /// Route one batch of simulation events to cues at their own ticks.
     /// `acoustics` is what a probe beside the game measured with these
     /// events. A sound that starts here takes its row along, so a wall
     /// muffles it from its first sample.
+    #[cfg(test)]
     pub fn events(&mut self, events: &[Value], tick: u32, acoustics: &Value) {
+        self.with(|m, e| m.happen(e, events, tick, acoustics))
+    }
+    fn happen(&mut self, e: &mut Desk, events: &[Value], tick: u32, acoustics: &Value) {
+        self.route(e, events, tick, acoustics, false);
+        let at = e.now() + SOON;
+        self.acoustics(e, acoustics, at);
+    }
+    /// The game's state at `tick` and what happened since the last one, or
+    /// all that ever happened after a jump. It reaches the mix as one, so
+    /// a sound never meets the listener of an earlier state.
+    pub fn state(&mut self, tick: u32, state: &Value, events: &[Value], all: bool, acoustics: &Value) {
         self.with(|m, e| {
-            m.route(e, events, tick, acoustics, false);
-            let at = e.now() + 0.012;
-            m.acoustics(e, acoustics, at);
+            if all {
+                m.go(e, events, tick, acoustics);
+            }
+            m.follow(e, tick, state);
+            if !all {
+                m.happen(e, events, tick, acoustics);
+            }
         })
     }
     /// Events that are `past` only set what goes on.
     fn route(&mut self, e: &mut Desk, events: &[Value], tick: u32, acoustics: &Value, past: bool) {
         let now = e.now();
         let tick = tick as i64;
-        if let Some(g) = &mut self.graphs {
-            if !past {
-                g.batch(events, tick, now, self.live);
-            }
-            if self.running && self.prefs.sound() {
-                g.place(e, acoustics, None);
-            }
-        } else if !past && !events.is_empty() {
-            let mut first = tick;
-            for ev in events {
-                if let Some(t) = ev["tick"].as_i64().filter(|t| *t >= tick - 12 && *t < first) {
-                    first = t;
-                }
-            }
-            let span = (tick - first) as f64 / 60.;
-            let gap = self.epoch.map(|(t, time)| time + (tick - t) as f64 / 60. - now);
-            if gap.is_none_or(|gap| gap < span + 0.003 || gap > (span + 0.06).max(0.128)) {
-                self.epoch = Some((tick, now + (span + 0.009).max(0.042)));
-            }
+        if !past && self.live {
+            let oldest = events.iter().filter_map(|ev| ev["tick"].as_i64()).min();
+            self.graphs.as_mut().map_or(&mut self.ticks, |g| &mut g.ticks).batch(tick, oldest, e.soon());
+        }
+        if let (Some(g), true) = (&mut self.graphs, self.running && self.prefs.sound()) {
+            g.place(e, acoustics, None);
         }
         for (i, ev) in events.iter().enumerate() {
             let kind = ev["kind"].as_str().unwrap_or_default();
@@ -1395,8 +1404,13 @@ impl Mixer {
     }
     /// Follow the latest published state: listener, tension, named voices
     /// and the next steps of a built-in score.
+    #[cfg(test)]
     pub fn update(&mut self, tick: u32, state: &Value) {
-        self.with(|m, e| {
+        self.with(|m, e| m.follow(e, tick, state))
+    }
+    fn follow(&mut self, e: &mut Desk, tick: u32, state: &Value) {
+        let m = self;
+        {
             m.tick = tick;
             m.camera = match &state["camera"] {
                 Value::Null => None,
@@ -1445,7 +1459,7 @@ impl Mixer {
                 m.beat += 1;
                 m.next += m.step;
             }
-        })
+        }
     }
     /// The config to open an `Occlusion` with, handed out once.
     pub fn take_occlusion(&mut self) -> Option<String> {
@@ -1780,6 +1794,11 @@ impl Mixer {
         }
         self.acoustics(e, acoustics, t);
     }
+    /// How far the mix is, in seconds.
+    #[cfg(test)]
+    pub fn clock(&mut self) -> f64 {
+        self.at_desk(|_, e| e.now())
+    }
     /// The game hangs while it is at its desk.
     #[cfg(test)]
     pub fn hold(&mut self, time: std::time::Duration) {
@@ -1824,7 +1843,7 @@ impl Mixer {
             let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
             json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
                 "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":report.peak,"loudest":report.loudest,
-                "callbacks":report.callbacks,"reduction":report.reduction,"gaps":health.gaps,"aheadFrames":health.ahead,"longestMixMs":health.longest,"waitingBatches":health.waiting,"lateVoices":report.late,
+                "callbacks":report.callbacks,"reduction":report.reduction,"gaps":health.gaps,"aheadFrames":health.ahead,"tickWaitMs":m.graphs.as_ref().map_or(&m.ticks,|g|&g.ticks).wait(e.now()).map(|s|(s*1000.).round()),"longestMixMs":health.longest,"waitingBatches":health.waiting,"lateVoices":report.late,
                 "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(report.buses[i]))).collect::<Map<String,Value>>(),
                 "master":report.master,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
                 "sustained":m.sustained.iter().map(|s| &s.instance).collect::<Vec<_>>(),
@@ -2043,8 +2062,8 @@ mod tests {
             booth.borrow_mut().render(&mut out, 2);
             out.iter().map(|x| f64::from(x * x)).sum::<f64>()
         };
-        // The first batch starts 42 ms ahead. Once 37 of them have passed, the
-        // same tick is 5 ms ahead, sooner than a later row could arrive.
+        // The first batch starts 15 ms ahead. Once 11 of them have passed, the
+        // same tick is 4 ms ahead, sooner than a later row could arrive.
         let play = |mixer: &mut Mixer, id: &str, detail: Value, row: Value| {
             let events = [json!({"id":id,"kind":"audio","tick":1,"voice":id,"detail":detail})];
             mixer.events(&events, 1, &json!([{"voice":id,"obstruction":row}]));
@@ -2052,12 +2071,12 @@ mod tests {
         let hiss = json!({"cue":"hiss","at":[0,0,-3]});
         let mut heard = vec![];
         for obstruction in [json!([1, 20000, 0, 20000]), json!([0.1, 800, 0, 20000])] {
-            for lead in [42, 5] {
+            for lead in [15, 4] {
                 mixer.scene("menu", 0);
                 mixer.scene("playing", 1);
                 render(48000);
                 play(&mut mixer, "far", json!({"cue":"hiss","at":[0,0,-3],"gain":0}), Value::Null);
-                render((42 - lead) * 48);
+                render((15 - lead) * 48);
                 play(&mut mixer, "near", hiss.clone(), obstruction.clone());
                 heard.push(render(9600));
             }

@@ -263,6 +263,10 @@ impl Shared {
         self.pace.store(pace as u8, Release);
         self.wake();
     }
+    /// Frames that the mix is about to make up for.
+    fn owed(&self) -> usize {
+        if self.pace.load(Relaxed) == Pace::Device as u8 { self.ring.ahead().saturating_sub(self.ring.len()) } else { 0 }
+    }
     /// Wait until the ring can serve the first callback. For the thread that
     /// starts a device.
     pub fn settle(&self) {
@@ -361,6 +365,8 @@ pub struct Desk {
     pub rate: f64,
     /// The frame the mix had reached when the game last looked.
     pub frame: u64,
+    /// The frame it reaches next without waiting for the device.
+    soon: u64,
     batch: Vec<Command>,
     /// Batches that found no free slot, oldest first.
     waiting: VecDeque<Box<Vec<Command>>>,
@@ -376,6 +382,7 @@ impl Desk {
     /// See where the mix is.
     pub fn look(&mut self) {
         self.frame = self.shared.frame.load(Acquire);
+        self.soon = self.frame + self.shared.owed() as u64;
         while let Some(back) = self.back.take() {
             match *back {
                 Back::Ended(id) => drop(self.voices.remove(&id)),
@@ -415,6 +422,10 @@ impl Desk {
             std::thread::sleep(Duration::from_millis(1));
         }
         self.look();
+    }
+    /// The earliest time that a sound of this batch can count on.
+    pub fn soon(&self) -> f64 {
+        self.soon as f64 / self.rate
     }
     pub fn now(&self) -> f64 {
         self.frame as f64 / self.rate
@@ -542,6 +553,7 @@ pub fn open(engine: Engine) -> (Desk, Booth) {
     let desk = Desk {
         rate: engine.rate,
         frame: engine.frame,
+        soon: engine.frame,
         batch: vec![],
         waiting: VecDeque::new(),
         out,

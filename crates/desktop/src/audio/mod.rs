@@ -9,6 +9,7 @@ pub mod mixer;
 pub mod occlusion;
 pub mod streamed;
 pub mod tables;
+pub mod ticks;
 #[cfg(test)]
 mod load_tests;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};

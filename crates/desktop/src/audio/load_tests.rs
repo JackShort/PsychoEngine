@@ -547,6 +547,128 @@ fn delays(mixer: &mut Mixer, size: usize, by_event: bool, mut fill: impl FnMut(&
     })
 }
 
+/// `cargo test --release -p desktop -- --ignored --nocapture how_late_a_batch_comes`
+///
+/// The player's own pacing and steps, without a window. A drawn frame takes
+/// `draw` times its interval.
+#[test]
+#[ignore = "figures, not a check"]
+fn how_late_a_batch_comes() {
+    for early in [false, true] {
+        println!("batches handed over {} the draw", if early { "before" } else { "after" });
+        for fps in [30., 60., 144.] {
+            for (name, draw, hang) in [("light", [0.1, 0.2], 0), ("loaded", [0.4, 1.1], 0), ("hangs 50 ms", [0.1, 0.2], 50)] {
+                let run = play_paced(480, fps, draw, hang, early);
+                println!("{fps:>4} fps, {name:<11}: late {}; tick to device {}; ticks apart, off by {}", spread(run.late), spread(run.delay), spread(run.off));
+            }
+        }
+    }
+}
+#[derive(Default)]
+struct Paced {
+    /// When a batch's oldest tick reached the mix, against the earliest one.
+    late: Vec<f64>,
+    /// From the step to the first frame of its sound.
+    delay: Vec<f64>,
+    /// How far the time between two sounds is from that between their ticks.
+    off: Vec<f64>,
+}
+fn play_paced(size: usize, fps: f64, draw: [f64; 2], hang: u64, early: bool) -> Paced {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    const EVERY: u32 = 9;
+    let (mut mixer, booth) = small("paced", json!({}));
+    mixer.scene("playing", 1);
+    let mix = booth.spawn();
+    let mut feed = Feed::new(mix.shared.clone(), 48000., 2);
+    mix.shared.pace(Pace::Device);
+    mix.shared.settle();
+    let done = AtomicBool::new(false);
+    let origin = Instant::now();
+    std::thread::scope(|scope| {
+        let device = scope.spawn(|| {
+            let (mut out, mut heard, mut silent) = (vec![0f32; size * 2], vec![], usize::MAX);
+            for i in 0u32.. {
+                if done.load(Relaxed) {
+                    break;
+                }
+                let due = Duration::from_secs_f64(size as f64 / 48000.) * i;
+                while let Some(left) = due.checked_sub(origin.elapsed()).filter(|d| !d.is_zero()) {
+                    if left > Duration::from_millis(2) { std::thread::sleep(Duration::from_millis(1)) } else { std::hint::spin_loop() }
+                }
+                feed.fill(&mut out, |v| v);
+                for (k, frame) in out.chunks_exact(2).enumerate() {
+                    if frame[0].abs() <= 1e-5 {
+                        silent = silent.saturating_add(1);
+                        continue;
+                    }
+                    if silent > 1000 {
+                        heard.push((i as usize * size + k) as f64 / 48.);
+                    }
+                    silent = 0;
+                }
+            }
+            heard
+        });
+        let mut cadence = crate::pacing::Cadence::new(false, Some(fps));
+        cadence.display_rate(144.);
+        let (mut previous, mut carry, mut tick, mut seed) = (0., 0f64, 1u32, 7u32);
+        let (mut arrivals, mut stepped, mut frames) = (vec![], vec![], 0);
+        let now = || origin.elapsed().as_secs_f64() * 1000.;
+        while now() < 6000. {
+            let left = cadence.wake(true) - now();
+            if left > 0. {
+                std::thread::sleep(Duration::from_secs_f64(left / 1000.));
+            }
+            let time = now();
+            if !cadence.due(time, true, false) {
+                continue;
+            }
+            let elapsed = if previous == 0. { 0. } else { (time - previous) * 0.001 };
+            previous = time;
+            carry += elapsed.min(0.2) * 60.;
+            let steps = carry.floor();
+            carry -= steps;
+            let events: Vec<_> = (tick + 1..=tick + steps as u32)
+                .filter(|t| t % EVERY == 0)
+                .map(|t| {
+                    stepped.push((t, now()));
+                    json!({"kind":"audio","tick":t,"detail":{"cue":"click"}})
+                })
+                .collect();
+            tick += steps as u32;
+            let mut hear = |mixer: &mut Mixer| {
+                if steps > 0. {
+                    arrivals.push(mixer.clock() * 1000. - f64::from(tick - steps as u32 + 1) * 1000. / 60.);
+                    mixer.state(tick, &Value::Null, &events, false, &Value::Null);
+                }
+            };
+            if early {
+                hear(&mut mixer);
+            }
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let share = draw[0] + (draw[1] - draw[0]) * f64::from(seed >> 8) / f64::from(1 << 24);
+            std::thread::sleep(Duration::from_secs_f64(share / fps));
+            frames += 1;
+            if hang > 0 && frames % (fps as u32) == 0 {
+                std::thread::sleep(Duration::from_millis(hang));
+            }
+            if !early {
+                hear(&mut mixer);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        done.store(true, Relaxed);
+        let heard = device.join().unwrap();
+        assert_eq!(heard.len(), stepped.len(), "each tick's sound is heard once");
+        let first = arrivals.iter().copied().fold(f64::MAX, f64::min);
+        Paced {
+            late: arrivals.iter().map(|v| v - first).collect(),
+            delay: heard.iter().zip(&stepped).map(|(at, (_, step))| at - step).collect(),
+            off: heard.windows(2).zip(stepped.windows(2)).map(|(at, step)| (at[1] - at[0] - f64::from(step[1].0 - step[0].0) * 1000. / 60.).abs()).collect(),
+        }
+    })
+}
+
 /// `cargo test --release -p desktop -- --ignored --nocapture how_a_device_hears_a_busy_scene`
 #[test]
 #[ignore = "figures, not a check"]

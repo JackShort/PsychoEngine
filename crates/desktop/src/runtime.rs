@@ -183,6 +183,8 @@ pub enum Event {
         listener: Option<Value>,
         /// Occlusion rows for the mixer, measured beside the game.
         acoustics: Option<Value>,
+        /// Whether the mixer already has it.
+        heard: bool,
     },
     Notice {
         text: String,
@@ -3201,6 +3203,7 @@ impl Runtime {
             all,
             listener,
             acoustics,
+            heard: false,
         });
     }
     fn changed(&mut self) {
@@ -3396,7 +3399,9 @@ impl Runtime {
     }
     /// Advance the fixed clock by the elapsed real time, then draw. `None`
     /// means the surface was not available and nothing was presented.
-    pub fn frame(&mut self, size: Size, args: FrameArgs) -> Res<Option<FrameOut>> {
+    /// `hear` takes the states of the game before anything is drawn. Drawing can
+    /// wait for the display, and sounds should not.
+    pub fn frame(&mut self, size: Size, args: FrameArgs, hear: &mut dyn FnMut(&Event)) -> Res<Option<FrameOut>> {
         if self.suspended {
             return Ok(None);
         }
@@ -3479,6 +3484,22 @@ impl Runtime {
             opts.insert("renderTargets".into(), Value::Object(rtt));
         }
         let mut camera_arm = if split { None } else { self.resolve_arm(&lens, &mut opts, args.menu) };
+        let step = if self.scripted { 1 } else { 3 };
+        if self.must_refresh
+            || (tick as i64 != self.last_hud
+                && ((self.last_hud - tick as i64).abs() >= step || ended || rate == 0.))
+        {
+            let listener = camera_arm.as_ref().map(|a| a["resolved"].clone()).filter(|v| !v.is_null());
+            self.state(false, listener);
+        }
+        for event in &mut self.events {
+            if matches!(event, Event::State { heard: false, .. }) {
+                hear(event);
+            }
+            if let Event::State { heard, .. } = event {
+                *heard = true;
+            }
+        }
         let view = self.view.as_mut().expect("renderer");
         if let (Some(model), Some(_)) = (&args.interface, &self.interface) {
             view.interface_frame(&model.to_string())?;
@@ -3514,14 +3535,6 @@ impl Runtime {
             }
         } else if !args.defer_detail {
             self.stream();
-        }
-        let step = if self.scripted { 1 } else { 3 };
-        if self.must_refresh
-            || (tick as i64 != self.last_hud
-                && ((self.last_hud - tick as i64).abs() >= step || ended || rate == 0.))
-        {
-            let listener = camera_arm.as_ref().map(|a| a["resolved"].clone()).filter(|v| !v.is_null());
-            self.state(false, listener);
         }
         self.must_refresh = false;
         let view = self.view.as_mut().expect("renderer");
