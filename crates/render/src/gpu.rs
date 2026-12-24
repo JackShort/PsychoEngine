@@ -142,10 +142,10 @@ pub fn cs(d:&Device,shader:&ShaderModule,entry:&str)->w::ComputePipeline{
 const VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint8x4,4=>Unorm16x2,5=>Uint32];
 const OBJECT:[w::VertexAttribute;5]=w::vertex_attr_array![6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4,10=>Float32x4];
 // Weights and tangent share location 5. Per-instance model data (176 B) lives
-// in storage binding 15, freeing vertex attribute locations 6-15 on depth and
-// shadow passes (6/16) and 7-15 on `visual` (7/16, keeping one portable u32
-// instance index at location 6 for indirect cluster draws without requiring
-// INDIRECT_FIRST_INSTANCE).
+// in storage binding 15, freeing vertex attribute locations 6-15 on the depth
+// pass (6/16) and 7-15 on `visual` and the sun's cascades (7/16, keeping one
+// portable u32 instance index at location 6 for indirect cluster draws without
+// requiring INDIRECT_FIRST_INSTANCE).
 const MODEL_VERTS:[w::VertexAttribute;6]=w::vertex_attr_array![0=>Float32x3,1=>Snorm8x4,2=>Unorm8x4,3=>Uint16x4,4=>Float32x2,5=>Uint32x2];
 const MODEL_INSTANCE_ID:[w::VertexAttribute;1]=w::vertex_attr_array![6=>Uint32];
 pub fn raster(d:&Device,module:&ShaderModule,vs:&str,fs:Option<&str>,formats:&[F],depth:bool)->w::RenderPipeline{

@@ -204,8 +204,9 @@ fn forward_keeps_three_textures_free() {
 }
 
 /// Model vertex entry points fetch per-instance data from storage binding 15,
-/// freeing vertex attribute locations from 16/16 down to 6/16 (depth/shadow)
-/// and 7/16 (`visual`, keeping one portable u32 instance ID for indirect cuts).
+/// freeing vertex attribute locations from 16/16 down to 6/16 (depth) and 7/16
+/// (`visual` and the sun's cascades, keeping one portable u32 instance ID for
+/// indirect cuts).
 /// Visibility buffer compute and resolve entry points stay well inside WebGPU's
 /// portable limits.
 #[test]
@@ -240,8 +241,8 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
         locs.insert(entry.name.clone(), n);
     }
     assert_eq!(locs["visual_depth"], 6, "visual_depth must use 6/16 vertex attribute locations");
-    assert_eq!(locs["visual_near"], 6, "visual_near must use 6/16 vertex attribute locations");
-    assert_eq!(locs["visual_far"], 6, "visual_far must use 6/16 vertex attribute locations");
+    assert_eq!(locs["visual_near"], 7, "visual_near must use 7/16 vertex attribute locations");
+    assert_eq!(locs["visual_far"], 7, "visual_far must use 7/16 vertex attribute locations");
     assert_eq!(locs["visual"], 7, "visual must use 7/16 vertex attribute locations");
 
     let all = all();
@@ -511,7 +512,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 .iter()
                 .map(|a| count_locations(&module, a.ty, a.binding.as_ref()))
                 .sum();
-            let max_locs = if v_entry == "visual" { 7 } else { 6 };
+            let max_locs = if v_entry == "visual_depth" { 6 } else { 7 };
             assert!(loc_count <= max_locs, "{label}/{v_entry} locations {loc_count} > {max_locs}");
         }
         // Verify exact @binding(16) size (32,768 B) and MasterBindingUsage match.

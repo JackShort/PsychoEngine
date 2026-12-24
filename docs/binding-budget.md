@@ -134,12 +134,12 @@ Model per-instance payloads (176 bytes: current and previous affine rows, tint, 
 
 | Pipeline | Per vertex | Per instance | Locations |
 |---|---|---|---|
-| Models depth & shadow (`visual_depth`, `visual_near`, `visual_far`) | 0–5: position, normal, colour, joints, UV, weights and tangent in one `Uint32x2`; 44 bytes | fetched from `@binding(15)` via `@builtin(instance_index)` | **6 of 16** (10 free) |
-| Models forward & coverage (`visual`) | 0–5: same 44-byte `ModelVertex` | 6: portable 4-byte `u32` instance ID (`instance_ids`) indexing `@binding(15)`, keeping indirect cluster draws independent of `INDIRECT_FIRST_INSTANCE` | **7 of 16** (9 free) |
+| Models depth (`visual_depth`) | 0–5: position, normal, colour, joints, UV, weights and tangent in one `Uint32x2`; 44 bytes | fetched from `@binding(15)` via `@builtin(instance_index)` | **6 of 16** (10 free) |
+| Models forward & coverage (`visual`), the sun's cascades (`visual_near`, `visual_far`) | 0–5: same 44-byte `ModelVertex` | 6: portable 4-byte `u32` instance ID (`instance_ids`) indexing `@binding(15)`, keeping indirect cluster draws independent of `INDIRECT_FIRST_INSTANCE` | **7 of 16** (9 free) |
 | Scenery and figures | 0–5 | 6–10 | 11 of 16 |
 | Far field | 0–2 | 2–4 | 5 of 16 |
 
-The `visual` entry point keeps a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth`, `visual_near`, and `visual_far` never run indirect cluster cuts and index `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/render/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
+The `visual`, `visual_near` and `visual_far` entry points keep a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw` and `Cuts::draw_casters`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth` never runs indirect cluster cuts and indexes `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/render/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
 
 ## Visibility buffer & compute rasterizer budget
 
