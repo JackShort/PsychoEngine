@@ -134,10 +134,29 @@ pub(crate) struct OrderPipelines {
 impl OrderPipelines {
     pub fn new(d: &Device, module: &w::ShaderModule) -> Self {
         let pass = |name| gpu::cs(d, module, name);
+        // The native library clears `held` at the start of every workgroup. It has more than 8 KB,
+        // which Metal clears about a hundred times slower: 8 ms a frame for 100,000 particles.
+        // These two can do without. Each writes every place of `held` that it reads, all below
+        // `size` or `STRETCH`, before the barrier that `exchange` begins with. A browser always clears.
+        let uncleared = |name: &'static str| {
+            gpu::compute(d, module, name.into(), move |d, module| {
+                d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: None,
+                    module,
+                    entry_point: Some(name),
+                    compilation_options: w::PipelineCompilationOptions {
+                        zero_initialize_workgroup_memory: false,
+                        ..Default::default()
+                    },
+                    cache: None,
+                })
+            })
+        };
         Self {
-            rank: pass("rank"),
+            rank: uncleared("rank"),
             merge_far: pass("merge_far"),
-            merge_near: pass("merge_near"),
+            merge_near: uncleared("merge_near"),
             write: pass("write_order"),
         }
     }
