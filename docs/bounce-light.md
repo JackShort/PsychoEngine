@@ -20,6 +20,8 @@ A point reads the finest grid that covers it and blends into the next over the o
 
 A ray looks for objects up to 80 m away and for the ground up to 400 m, so a room on a high floor gets light from the street. The ground is kept as heights a metre apart near the focus and 5 m apart out to 320 m. In a [streamed world](streaming.md) they come from the ground of the cells, near and far, together with its mean colour at each point. So sunlit grass tints the wall above it there too, and sand another one.
 
+A probe that would stand inside a solid object moves out through the nearest side. It counts as missing where that side leads into the ground, and beside an object less than a quarter of the grid's step across. Right beside a red post it would see little else, and would tint the ground for a whole cell.
+
 ## Rest and wake
 
 A probe averages its samples until it holds 40 of them, then rests. A resting field updates 162 of its 20,736 probes a frame, about 1,900 rays. Its light stands still: 0 of 10,000 pixels change by more than 2 levels in the median frame after the camera stops in a street, where it was 8 and at times 143. The grids it replaces traced 27,500 rays a frame for ever. The processor decides which probes to update from what changed. It reads nothing back from the graphics card, so the same run always gives the same picture.

@@ -214,3 +214,52 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
     assert!(least > 0.99, "a point in the room keeps {least} of the light");
     assert!(past < 0.01, "{past} of the light passes a wall");
 }
+
+#[test]
+fn a_probe_inside_an_object_leaves_it_but_never_into_the_ground() {
+    let Some((d, q)) = device() else { return };
+    let trace = include_str!("../shaders/probes.wgsl");
+    let source = [
+        "struct OESceneNode{lo:vec4f,hi:vec4f,reflectance:vec4f}
+struct Frame{counts:vec4u,mesh:vec4u}
+struct Meeting{t:f32,front:bool}
+const MESH_PROBES=1u;
+const f=Frame(vec4u(0u,1u,0u,0u),vec4u(0u));
+var<private> nodes:array<OESceneNode,1>;
+fn mesh_enabled(k:u32)->bool{return false;}
+fn mesh_trace(o:vec3f,d:vec3f,near:f32,far:f32,visits:u32,any:bool)->Meeting{return Meeting(far,true);}
+fn oe_leaf_basis(n:OESceneNode)->mat3x3f{return mat3x3f(1.,0.,0.,0.,1.,0.,0.,0.,1.);}
+fn oe_leaf_extent(n:OESceneNode)->vec3f{return vec3f(1.);}
+// The ground is at zero, and past x = 50 it has a hole.
+fn floor_at(p:vec2f)->f32{return 0.;}
+fn floor_open(p:vec2f)->bool{return p.x>50.;}
+@group(0) @binding(0) var<storage,read_write> out:array<f32>;
+",
+        part(trace, "fn box_model(", "fn box_albedo("),
+        part(trace, "fn relocate(", "fn bounce("),
+        "fn put(k:u32,lo:vec3f,hi:vec3f,p:vec3f,step:f32){
+    nodes[0]=OESceneNode(vec4f(lo,1.),vec4f(hi,1.),vec4f(.8,.1,.1,0.));
+    let q=relocate(p,step);
+    out[4u*k]=q.x;out[4u*k+1u]=q.y;out[4u*k+2u]=q.z;out[4u*k+3u]=q.w;
+}
+@compute @workgroup_size(1) fn main(){
+    put(0u,vec3f(-1.,0.,-1.),vec3f(1.,2.,1.),vec3f(0.,-.23,0.),5.);     // a crate on the ground
+    put(1u,vec3f(-1.,3.,-1.),vec3f(1.,5.,1.),vec3f(0.,3.3,0.),20.);     // one that hangs
+    put(2u,vec3f(-.15,-.3,-9.),vec3f(.15,3.,9.),vec3f(.05,-.23,0.),20.); // a wall
+    put(3u,vec3f(59.,-1.,-1.),vec3f(61.,1.,1.),vec3f(60.,-.8,0.),20.);  // a crate in a hole
+    put(4u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),5.);      // a pillar
+    put(5u,vec3f(-1.,0.,-1.),vec3f(1.,3.,1.),vec3f(.6,1.4,0.),20.);     // and for a wide probe
+}",
+    ]
+    .concat();
+    let out = run(&d, &q, source, &[], 24);
+    let near = |k: usize, want: [f32; 4]| {
+        assert!(out[4 * k..4 * k + 4].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{k}: {:?}, not {want:?}", &out[4 * k..4 * k + 4]);
+    };
+    assert_eq!(out[3], 0., "a probe under a crate counts");
+    near(1, [0., 2.959, 0., 1.]);
+    near(2, [0.191, 0.191, 0., 1.]);
+    near(3, [60., -1.041, 0., 1.]);
+    near(4, [1.041, 1.4, 0., 1.]);
+    assert_eq!(out[23], 0., "a wide probe beside a pillar counts");
+}

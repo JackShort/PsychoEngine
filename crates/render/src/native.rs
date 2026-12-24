@@ -1150,24 +1150,26 @@ mod headless_tests {
         assert_eq!(renderer.occluded_frame_count(), 0);
     }
 
-    /// How bright the shadow of a wall is beside the sunlight, on a slab that
-    /// is an ordinary model and on streamed ground. The colours cancel out.
-    fn shade_on_streamed_ground(name: &str, environment: Value) -> [f32; 2] {
+    /// Boxes and planes of one colour each, by their quads and normals, on
+    /// streamed ground. Answers with the light of the picture and a function
+    /// from a place on the ground to its red, green and blue.
+    fn on_streamed_ground(name: &str, environment: Value, look: Value, solids: &[([f32; 3], Vec<([Vec3; 4], Vec3)>)]) -> impl Fn(f32, f32) -> Vec3 + use<> {
+        const SIZE: [u32; 2] = [200, 150];
         let (game, manifest, _) = test_scene();
         let mut stream = art::visual::Stream::default();
-        let mut quad = |corners: [Vec3; 4], n: Vec3| {
+        let pieces = solids.iter().map(|([r, g, b], quads)| {
             let first = stream.indices.len();
-            let v = stream.vertices.len() as u32;
-            stream.vertices.extend(corners.map(|p| art::visual::ModelVertex::new(p, n, Vec2::ZERO)));
-            stream.indices.extend([v, v + 1, v + 2, v, v + 2, v + 3]);
+            for (corners, n) in quads {
+                let v = stream.vertices.len() as u32;
+                stream.vertices.extend(corners.map(|p| art::visual::ModelVertex::new(p, *n, Vec2::ZERO)));
+                stream.indices.extend([v, v + 1, v + 2, v, v + 2, v + 3]);
+            }
             let mut piece = art::visual::Piece::measure(&stream, first).unwrap();
-            piece.material = art::visual::Finish { color: [0.3, 0.3, 0.3, 1.], roughness: 0.9, ..Default::default() };
+            piece.material = art::visual::Finish { color: [*r, *g, *b, 1.], roughness: 0.9, ..Default::default() };
             piece
-        };
-        let wall = quad([vec3(-9., 0., 0.), vec3(9., 0., 0.), vec3(9., 3., 0.), vec3(-9., 3., 0.)], Vec3::Z);
-        let slab = quad([vec3(-9., 0.02, 12.), vec3(0., 0.02, 12.), vec3(0., 0.02, 0.), vec3(-9., 0.02, 0.)], Vec3::Y);
+        }).collect::<Vec<_>>();
         let mut manifest: Manifest = world::parse_json(&manifest).unwrap();
-        manifest.visuals.models[0].pieces = vec![wall, slab];
+        manifest.visuals.models[0].pieces = pieces;
         let (page, base) = art::scene::Geometry { visuals: stream, ..Default::default() }.encode(0, "base.bin", 0);
         manifest.pages = vec![page];
         let mut project = game.project.clone();
@@ -1181,7 +1183,6 @@ mod headless_tests {
         let code = world::cook_rules(&project.scripts[&project.game.rules]).unwrap();
         let game = Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
         let level = Level { base, coarse: None };
-        const SIZE: [u32; 2] = [200, 150];
         let manifest = serde_json::to_string(&manifest).unwrap();
         let mut renderer = Renderer::open_headless(&game, &manifest, false, SIZE[0], SIZE[1], 1.0, false, None, None, None, level).expect("open_headless");
         for x in -2..=2 {
@@ -1190,7 +1191,7 @@ mod headless_tests {
                 renderer.cell_data(&pack.to_string()).expect("cell_data");
             }
         }
-        let look = json!({"eye": [0, 14, 5], "target": [0, 0, 4.99], "fov": 50}).to_string();
+        let look = look.to_string();
         for _ in 0..90 {
             assert!(renderer.draw(&game, &look).expect("draw"));
         }
@@ -1205,18 +1206,42 @@ mod headless_tests {
         }
         let light = renderer.resolved_now();
         let clip = renderer.frame.clip;
+        move |x, z| {
+            let p = clip * vec3(x, 0.01, z).extend(1.);
+            let at = [(p.x / p.w * 0.5 + 0.5) * SIZE[0] as f32, (0.5 - p.y / p.w * 0.5) * SIZE[1] as f32].map(|v| v as usize);
+            let k = (at[1] * SIZE[0] as usize + at[0]) * 4;
+            vec3(light[k], light[k + 1], light[k + 2])
+        }
+    }
+
+    /// How bright the shadow of a wall is beside the sunlight, on a slab that
+    /// is an ordinary model and on streamed ground. The colours cancel out.
+    fn shade_on_streamed_ground(name: &str, environment: Value) -> [f32; 2] {
+        let grey = [0.3; 3];
+        let wall = (grey, vec![([vec3(-9., 0., 0.), vec3(9., 0., 0.), vec3(9., 3., 0.), vec3(-9., 3., 0.)], Vec3::Z)]);
+        let slab = (grey, vec![([vec3(-9., 0.02, 12.), vec3(0., 0.02, 12.), vec3(0., 0.02, 0.), vec3(-9., 0.02, 0.)], Vec3::Y)]);
+        let light = on_streamed_ground(name, environment, json!({"eye": [0, 14, 5], "target": [0, 0, 4.99], "fov": 50}), &[wall, slab]);
         // The mean of a patch two metres long and one wide.
-        let patch = |x: f32, z: f32| {
-            let mut sum = 0.;
-            for i in 0..63 {
-                let p = clip * vec3(x - 1. + (i % 9) as f32 / 4., 0.01, z - 0.5 + (i / 9) as f32 / 6.).extend(1.);
-                let at = [(p.x / p.w * 0.5 + 0.5) * SIZE[0] as f32, (0.5 - p.y / p.w * 0.5) * SIZE[1] as f32].map(|v| v as usize);
-                let k = (at[1] * SIZE[0] as usize + at[0]) * 4;
-                sum += (light[k] + light[k + 1] + light[k + 2]) / 189.;
-            }
-            sum
-        };
+        let patch = |x: f32, z: f32| (0..63).map(|i| light(x - 1. + (i % 9) as f32 / 4., z - 0.5 + (i / 9) as f32 / 6.).element_sum()).sum::<f32>() / 189.;
         [-3f32, 3.].map(|x| patch(x, 1.2) / patch(x, 8.))
+    }
+
+    #[test]
+    fn a_figure_far_away_does_not_tint_the_streamed_ground_around_it() {
+        // The camera looks at a place 60 m away, so the widest probes light the
+        // ground here, and one of them stands where the figure does.
+        let ground = |name, color| {
+            let turn = |k: usize| Quat::from_rotation_y(k as f32 * std::f32::consts::FRAC_PI_2);
+            let side = [vec3(-0.4, 0., 0.4), vec3(0.4, 0., 0.4), vec3(0.4, 2., 0.4), vec3(-0.4, 2., 0.4)];
+            let mut quads = (0..4).map(|k| (side.map(|p| turn(k) * p), turn(k) * Vec3::Z)).collect::<Vec<_>>();
+            quads.push(([vec3(-0.4, 2., 0.4), vec3(0.4, 2., 0.4), vec3(0.4, 2., -0.4), vec3(-0.4, 2., -0.4)], Vec3::Y));
+            quads.push(([vec3(-0.4, 0., -0.4), vec3(0.4, 0., -0.4), vec3(0.4, 0., 0.4), vec3(-0.4, 0., 0.4)], Vec3::NEG_Y));
+            let light = on_streamed_ground(name, json!({"sun": [0.7, 0.5, 0.5]}), json!({"eye": [76, 14, 0], "target": [60, 8, 0], "fov": 40}), &[(color, quads)]);
+            (0..60).map(|i| light(3. + (i % 10) as f32 * 0.4, 1.5 + (i / 10) as f32 * 0.5)).sum::<Vec3>() / 60.
+        };
+        let [red, grey] = [("red", [0.8, 0.05, 0.05]), ("grey", [0.3; 3])].map(|(name, color)| ground(name, color));
+        let tint = red.x / red.y / (grey.x / grey.y);
+        assert!((tint - 1.).abs() < 0.01, "red over green is {tint} times what a grey figure leaves: {red} and {grey}");
     }
 
     #[test]

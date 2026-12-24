@@ -142,6 +142,7 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
           if m.t>=1e4||m.front{i++;continue;}
        }
        if a.hi.w>=.999{
+          var way=vec3f(0.);
           if a.hi.w>=2.{
               let row=nodes[f.counts.y+u32(a.hi.w)-2u];
               let basis=oe_leaf_basis(row);
@@ -149,15 +150,22 @@ fn relocate(p:vec3f,step_size:f32)->vec4f{
               let d=oe_leaf_extent(row)-abs(local);
               if any(d<vec3f(0.)){i++;continue;}
               let k=select(select(2u,1u,d.y<=d.z),0u,d.x<=min(d.y,d.z));
-              q+=basis[k]*(select(-1.,1.,local[k]>0.)*(d[k]+.041));
+              way=basis[k]*(select(-1.,1.,local[k]>0.)*(d[k]+.041));
           }else{
               let d=min(d0,d1);
               var k=0u;
               if d.y<d.x{k=1u;}
               if d.z<d[k]{k=2u;}
-              q[k]+=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
+              way[k]=select(-1.,1.,d0[k]>d1[k])*(d[k]+.041);
           }
-          if length(q-p)>step_size*.52{valid=0.;break;}
+          q+=way;
+          // The nearest face of what stands on the ground can be its bottom.
+          // Under it a probe sees little but that, and no ground.
+          let under=q.y<floor_at(q.xz)&&!floor_open(q.xz);
+          // Right beside an object much smaller than the grid's step a probe
+          // sees little else, and would hand its colour to a whole cell.
+          let beside=abs(way.y)<.7*length(way)&&all(a.hi.xz-a.lo.xz<vec2f(.25*step_size));
+          if under||beside||length(q-p)>step_size*.52{valid=0.;break;}
        }
        i++;
     }
