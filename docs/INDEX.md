@@ -126,7 +126,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
 | [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, light clusters for levels with any number of lights, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |
-| [particle-sheets.md](particle-sheets.md) | Particles that play a film from one surface (flipbook, SubUV), lit by the scene and drawn from back to front. |
+| [particle-sheets.md](particle-sheets.md) | Particles that play a film from one surface (flipbook), lit by the scene and drawn from back to front. |
 | [light-profiles.md](light-profiles.md) | Photometric IES (`.ies`) distributions and projected image gobos on spot lights. |
 | [sun-detail.md](sun-detail.md) | High-resolution near sun detail shadow cascade and cache budgeting. |
 | [mesh-tracing.md](mesh-tracing.md) | Baseline WebGPU compute triangle ray tracing for GI probes, glossy reflections, proxy shadows, and path-traced reference. |
