@@ -19,7 +19,7 @@ struct Turn<'a>{
     plan:&'a Plan,stage:&'a Stage,tick:u32,seed:u32,
     messages:Map<String,Vec<Envelope>>,due:Map<String,Vec<Timer>>,
     contacts:Map<String,Vec<Value>>,frozen:Value,free:Map<String,Vec<Handle>>,
-    all_visible:Vec<String>,markers:Map<String,Value>,
+    all_visible:world_view::Visible,markers:Map<String,Value>,
     remaining:u32,bytes:usize,
 }
 #[derive(Deserialize)]
@@ -153,7 +153,7 @@ impl<'a> Turn<'a>{
         f["free"]=json!(free);
         f["tick"]=json!(tick);
         let remaining=if stage.budgets.simulation.is_unconstrained(){u32::MAX/2}else{4_000_000u32.saturating_mul(stage.budgets.simulation.vm_scale())};
-        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible,markers,remaining,bytes:usize::MAX/2})
+        Ok(Self{plan,stage,tick,seed,messages,due,contacts,frozen:f,free,all_visible:world_view::Visible::new(all_visible),markers,remaining,bytes:usize::MAX/2})
     }
     fn row(&self,store:&Storage,owner:&str)->Result<Value>{
         let timers=store.timers.values().filter(|t|t.owner==owner).collect::<Vec<_>>();
@@ -192,14 +192,11 @@ impl<'a> Turn<'a>{
         let sg=self.plan.config.uses_scene_graph();
         if module=="world"{
             let view=self.plan.config.actor_view.as_ref();
-            let visible:Vec<String>=if view.is_some_and(ActorView::empty){
-                Vec::new()
-            }else if let Some(v)=view{
-                self.all_visible.iter().filter(|id|v.includes(id)).cloned().collect()
-            }else{
-                self.all_visible.clone()
+            let visible=match view{
+                Some(v) if v.empty()=>Default::default(),
+                Some(v)=>world_view::Visible::new(self.all_visible.iter().filter(|id|v.includes(id)).cloned().collect()),
+                None=>self.all_visible.clone(),
             };
-            let visible_set:Set<String>=visible.iter().cloned().collect();
             let readable=match view{
                 Some(v)=>v.readable_set(),
                 None=>BUILTINS.iter().map(|s|(*s).to_owned()).chain(self.plan.config.components.keys().cloned()).collect(),
@@ -210,15 +207,13 @@ impl<'a> Turn<'a>{
             };
             world_view::WorldScope{
                 active:true,is_world:true,scene_graph:sg,mode,readable,
-                visible,visible_set,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,
+                visible,visits:0,matched:0,read_bytes:0,byte_budget:self.bytes,busy:false,fault:None,
             }
         }else{
             let spec=&self.plan.config.behaviors[module];
-            let visible=self.all_visible.clone();
-            let visible_set:Set<String>=visible.iter().cloned().collect();
             world_view::WorldScope{
                 active:true,is_world:false,scene_graph:sg,mode:world_view::ActorMode::Behavior,
-                readable:spec.read.clone(),visible,visible_set,visits:0,matched:0,read_bytes:0,
+                readable:spec.read.clone(),visible:self.all_visible.clone(),visits:0,matched:0,read_bytes:0,
                 byte_budget:self.bytes,busy:false,fault:None,
             }
         }
