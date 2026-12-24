@@ -414,6 +414,7 @@ pub enum Trial {
     Panic,
     Fault,
     Overflow,
+    Device,
 }
 impl Trial {
     pub fn parse(text: &str) -> Option<Self> {
@@ -421,10 +422,12 @@ impl Trial {
             "panic" => Self::Panic,
             "fault" => Self::Fault,
             "overflow" => Self::Overflow,
+            "device" => Self::Device,
             _ => return None,
         })
     }
-    pub fn run(self) {
+    /// `lose` takes the graphics device away.
+    pub fn run(self, lose: impl FnOnce()) {
         fn deeper(n: u64) -> u64 {
             let here = std::hint::black_box([n; 64]);
             if n == u64::MAX { 0 } else { deeper(n + 1) + here[7] }
@@ -436,6 +439,7 @@ impl Trial {
             // fault is what was asked for.
             Self::Fault => unsafe { std::ptr::write_volatile(std::hint::black_box(8usize) as *mut u64, 1) },
             Self::Overflow => _ = std::hint::black_box(deeper(0)),
+            Self::Device => lose(),
         }
     }
 }

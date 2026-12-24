@@ -1336,7 +1336,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let clock=crate::timing::Timer::new(&device,&queue);
       #[cfg(not(target_arch="wasm32"))]
       let backend=info.backend;
-      let fault=Arc::new(Mutex::new(None));let errors=fault.clone();
+      let fault=Arc::new(Mutex::new(None::<String>));let errors=fault.clone();
       device.on_uncaptured_error(Arc::new(move|e:w::Error|{
          let text=e.to_string();
          #[cfg(target_arch="wasm32")]
@@ -1346,10 +1346,20 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
          // The driver could not do what wgpu had accepted.
          #[cfg(not(target_arch="wasm32"))]
          let text=if matches!(e,w::Error::Internal{..}){crate::backend::gave_out(backend,software_fallback,text)}else{text};
-         *errors.lock().unwrap()=Some(text);
+         let mut fault=errors.lock().unwrap();
+         // What fails on a lost device is a consequence.
+         if !fault.as_ref().is_some_and(|f|f.starts_with("device_lost")){*fault=Some(text)}
       }));
       let loss=fault.clone();
+      #[cfg(windows)]
+      let witness=crate::loss::Witness::of(&device);
       device.set_device_lost_callback(move|reason,message|{
+         #[cfg(not(target_arch="wasm32"))]
+         let message=if message.is_empty(){"Device was given back".into()}else{message};
+         #[cfg(windows)]
+         let message=witness.reason().map_or(message.clone(),|why|format!("{message}. {why}"));
+         #[cfg(not(target_arch="wasm32"))]
+         crate::journal::say(&format!("The graphics device is lost: {message}"));
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
       let dim=dims(w,h,1.,granted.max_texture_dimension_2d);

@@ -64,6 +64,7 @@ mod camera_arm;
 pub mod tier;
 mod pools;
 #[cfg(not(target_arch="wasm32"))]mod card;
+#[cfg(windows)]mod loss;
 mod output;
 mod render;
 #[cfg(not(target_arch="wasm32"))]mod loading;

@@ -2572,14 +2572,18 @@ impl Runtime {
         if settled {
             self.recoveries = 0;
         }
-        if !(reason.contains("device_lost") || reason.contains("Device was lost"))
-            || self.recoveries >= 2
-        {
+        if !(reason.contains("device_lost") || reason.contains("Device was lost")) {
             return Err(reason);
+        }
+        let reason = self.view.as_ref().and_then(|view| both!(view, r => r.loss())).unwrap_or(reason);
+        // What the player and the crash report get to read.
+        let said = reason.trim_start_matches("device_lost: ").trim_start_matches("Unknown ").trim_start_matches("Destroyed ");
+        if self.recoveries >= 2 {
+            return Err(format!("The game lost the graphics device three times in a short while.\n{said}"));
         }
         self.recoveries += 1;
         self.last_loss = Some(std::time::Instant::now());
-        self.connect().map_err(|_| reason)?;
+        self.connect().map_err(|e| format!("The game lost the graphics device and could not open it again.\n{said}\n{e}"))?;
         self.suspended = false;
         Ok(())
     }

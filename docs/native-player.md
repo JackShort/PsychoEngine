@@ -359,7 +359,20 @@ Stack of the main thread, innermost call first
 
 A PDB can only be read on Windows, the file for a Mac on any computer. The dump opens in Visual Studio or WinDbg with the same PDB. In a report from a Mac the second line can name the function that failed once more, because a processor register still held an address in it. Calls into macOS have their names already.
 
-**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `tests/e2e/desktop_crash.py` does this on an exported game. On Windows, `CRASH_WINDOW=1` adds a run in a window on a desktop nobody sees, where it reads the message box.
+**A lost graphics device.** A driver that restarts, a card that is unplugged or a command that never ends takes the graphics device away. The game opens a new one and goes on from the same tick. A third loss, each within a minute of the one before, ends it with a report. On Direct3D 12 the report and the player's messages give Windows' reason for each loss:
+
+| Reason | What it means |
+| --- | --- |
+| removed (`0x887a0005`) | The graphics card was taken out or switched off, or its driver was replaced. |
+| hung (`0x887a0006`) | The card did not finish the game's work in time, or got a command it could not run. |
+| reset (`0x887a0007`) | The driver restarted the card. |
+| driver error (`0x887a0020`) | The driver stopped on an error of its own. |
+| invalid call (`0x887a0001`) | The game used Direct3D 12 in a way it does not allow. |
+| out of memory (`0x8007000e`) | There was no memory left. |
+
+Vulkan and Metal say only that the device is lost.
+
+**Trying it.** `--crash-test panic`, `fault` or `overflow` makes an exported game fail once it runs. With `--route` it needs no window. `--crash-test device` needs one: it takes the graphics device away each time the game has one, on Direct3D 12 with `ID3D12Device5::RemoveDevice`. That call ends the devices of this program only and does not restart the driver. `tests/e2e/desktop_crash.py` does the first three on an exported game. On Windows, `CRASH_WINDOW=vulkan,dx12` adds a fault and a lost device on each of these backends, in a window on a desktop nobody sees, where it reads the message box.
 
 **When the report fails.** A full drive, a folder the game may not write to, or a lock that the failed thread holds costs the report and nothing else. The player waits up to 5 seconds for each part of it, then shows the message without a file name. The exit code tells of the error in every case. It is 1 after an error that ends the game in order. On Windows it is 101 after a panic and the code of the exception after a native fault. On macOS and Linux a signal ends the program: SIGABRT after a panic, which a shell shows as 134, and the fault's own signal, such as SIGSEGV, 139. With a console, standard error has the message too.
 
@@ -385,8 +398,8 @@ psychoengine-player [content] [options]
   --script FILE        Play scripted input, captures and inspections, then exit.
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
-  --crash-test KIND    Fail on purpose once the game runs: panic, fault or
-                       overflow. See Crash reports.
+  --crash-test KIND    Fail on purpose once the game runs: panic, fault,
+                       overflow or device. See Crash reports.
   --version            Print the engine version.
 ```
 

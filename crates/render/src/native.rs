@@ -207,9 +207,13 @@ impl Renderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    /// Destroy the device, as a driver reset would, to test recovery from it.
+    /// Why the device is gone, for whoever got an error from drawing.
+    pub fn loss(&self) -> Option<String> {
+        loss(&self.device, &self.fault)
+    }
+    /// Lose the device, as after a driver reset, to test recovery from it.
     pub fn lose_device(&self) {
-        self.device.destroy();
+        lose(&self.device);
     }
     /// Create the device for a window and start compiling the pipelines.
     /// Arguments match `Renderer.connect` on the page, `options` included.
@@ -660,6 +664,30 @@ impl Opening {
     }
 }
 
+/// Whatever fails first on a lost device ends the frame, and that error does
+/// not say why. wgpu calls back only when it notices the loss itself, which it
+/// does not while it takes the next picture of a window.
+fn loss(device: &Device, fault: &Mutex<Option<String>>) -> Option<String> {
+    let _ = device.poll(w::PollType::Poll);
+    let known = fault.lock().unwrap().clone().filter(|reason| reason.starts_with("device_lost"));
+    #[cfg(windows)]
+    let known = known.or_else(|| {
+        let why = crate::loss::Witness::of(device).reason()?;
+        crate::journal::say(&format!("The graphics device is lost: {why}"));
+        Some(format!("device_lost: {why}"))
+    });
+    known
+}
+/// Direct3D 12 can take the device away by itself, so that everything finds out
+/// as after a real loss. Elsewhere wgpu gives it back.
+fn lose(device: &Device) {
+    #[cfg(windows)]
+    if crate::loss::remove(device) {
+        return;
+    }
+    device.destroy();
+}
+
 impl planar::PlanarRenderer {
     /// Same scripted playback opt-in as [`Renderer::set_render_when_occluded`].
     pub fn set_render_when_occluded(&mut self, enabled: bool) {
@@ -675,9 +703,13 @@ impl planar::PlanarRenderer {
         let last = std::mem::take(&mut self.presentation.handoff);
         last.acquire.map(|_| last)
     }
-    /// Destroy the device, as a driver reset would, to test recovery from it.
+    /// Why the device is gone, for whoever got an error from drawing.
+    pub fn loss(&self) -> Option<String> {
+        loss(&self.device, &self.fault)
+    }
+    /// Lose the device, as after a driver reset, to test recovery from it.
     pub fn lose_device(&self) {
-        self.device.destroy();
+        lose(&self.device);
     }
     pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         let flat = crate::backend::open(|attempt| wait(None, planar::Flat::connect(Some(canvas.clone().into()), compact, width, height, attempt)))?;

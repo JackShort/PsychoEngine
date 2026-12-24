@@ -3,8 +3,10 @@
 The game fails on purpose with --crash-test: with a panic, an access violation and a stack overflow.
 Each has to leave a report that a person can read, on Windows a dump for the native ones, and nothing
 about who plays or where. The function names come back with scripts/crash_symbols.py. These runs open
-no window and no graphics card. On Windows CRASH_WINDOW=1 adds one on the graphics card, on a desktop
-nobody sees, and reads its message box.
+no window and no graphics card. On Windows CRASH_WINDOW=vulkan,dx12 adds two for each of these backends,
+on the graphics card and a desktop nobody sees, and reads the message box: one fails with an access
+violation, the other loses its graphics device each time it has one. PSYCHOENGINE_SOFTWARE_GPU=1 takes
+Windows' own renderer in the card's place, for dx12.
 
 Needs a player built by scripts/native.sh. DESKTOP_PROOF names a file for the report.
 """
@@ -80,17 +82,45 @@ def headless(exe, folder, name, build):
     return out
 
 
-def window(exe, folder, name, build):
-    data = folder/"played"
-    said = win32.apart("crash", 120, exe, "--audio", "null", "--data", data, "--crash-test", "fault", timeout=150)
+def stacks(dump):
+    """How many threads of a dump have a stack in it."""
+    word = lambda at: int.from_bytes(dump[at:at+4], "little")
+    assert dump[:4] == b"MDMP"
+    streams = {word(at): word(at+8) for at in range(word(12), word(12)+12*word(8), 12)}
+    threads = streams[3]
+    assert word(streams[6]) in [word(threads+4+48*i) for i in range(word(threads))], "the failed thread is missing"
+    return sum(word(threads+4+48*i+32) > 0 for i in range(word(threads)))
+
+
+def window(exe, folder, name, build, backend, kind):
+    data = folder/f"{kind} on {backend}"
+    os.environ["WGPU_BACKEND"] = backend
+    # Windows' own renderer compiles the shaders on the processor, for each device again.
+    limit = 600 if "PSYCHOENGINE_SOFTWARE_GPU" in os.environ else 120
+    said = win32.apart("crash", limit, exe, "--audio", "null", "--data", data, "--crash-test", kind, timeout=limit+30)
     text = next(f for f in reports(data) if f.suffix == ".txt").read_text(encoding="utf-8")
-    assert [said["code"]] == KINDS["fault"][0] and len(said["buttons"]) == 1, said
+    assert said["text"] and len(said["buttons"]) == 1, (said, text)
     shown = "\n".join(said["text"])
-    assert shown.startswith("The game stopped because of an error: access violation") and str(reports(data)[-1]) in shown and "not been sent" in shown, shown
-    assert re.search(r"^Graphics card: .+, (Vulkan|Dx12), driver .*\d", text, re.M), text
+    assert str(reports(data)[-1]) in shown and "not been sent" in shown, shown
+    card = dict(vulkan="Vulkan", dx12="Dx12")[backend]
+    assert re.search(rf"^Graphics card: .+, {card}, driver .*\d", text, re.M), text
     for file in reports(data):
         private(file.read_bytes(), folder)
-    return dict(box=shown, text=check(text, "fault", name, build))
+    if kind == "fault":
+        # Written among the threads of a graphics driver, and with their stacks.
+        dump = next(f for f in reports(data) if f.suffix == ".dmp")
+        assert "Memory dump: "+dump.name in text and stacks(dump.read_bytes()) > 10, (text, dump.stat().st_size)
+        assert [said["code"]] == KINDS["fault"][0] and shown.startswith("The game stopped because of an error: access violation"), (said, shown)
+        return dict(box=shown, text=check(text, "fault", name, build))
+    # It got a new device twice, and the third loss ended it in order and without a wait.
+    assert said["code"] == 1 and "lost the graphics device three times" in shown and "stopped because of an error" in text, (said, text)
+    losses = [float(at) for at in re.findall(r"^ +([\d.]+)  The graphics device is lost: ", text, re.M)]
+    end = float(re.search(r"^Time: .*, ([\d.]+) s after the start$", text, re.M)[1])
+    # Only losses within a minute of each other count. Windows' own renderer can take longer to open.
+    assert (len(losses) >= 3 if "PSYCHOENGINE_SOFTWARE_GPU" in os.environ else len(losses) == 3) and end-losses[-1] < 5, text
+    if backend == "dx12":
+        assert text.count("Direct3D 12 gives the reason removed (0x887a0005)") == len(losses)+1 and "gives the reason removed" in shown, text
+    return dict(box=shown, text=text)
 
 
 if __name__ == "__main__":
@@ -107,8 +137,9 @@ if __name__ == "__main__":
         exported = json.loads(proc.stdout)
         exe = Path(exported["executable"])
         report = headless(exe, p.temp, name, exported["build"])
-        if WINDOWS and os.environ.get("CRASH_WINDOW") == "1":
-            report["window"] = window(exe, p.temp, name, exported["build"])
+        for backend in filter(None, os.environ.get("CRASH_WINDOW", "").split(",") if WINDOWS else []):
+            for kind in ("fault", "device"):
+                report[f"{kind} on {backend}"] = window(exe, p.temp, name, exported["build"], backend, kind)
     if "DESKTOP_PROOF" in os.environ:
         Path(os.environ["DESKTOP_PROOF"]).write_text(json.dumps(report, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
     print(json.dumps({k: v["text"].splitlines()[3] for k, v in report.items()}, ensure_ascii=False))

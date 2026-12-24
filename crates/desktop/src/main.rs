@@ -64,7 +64,7 @@ const USAGE: &str = "Usage: psychoengine-player [content] [options]
   --route FILE         No window. Play a recorded route and write --report.
   --report FILE        Where --route writes its JSON report.
   --crash-test KIND    Fail on purpose once the game runs, to see the report:
-                       panic, fault or overflow.
+                       panic, fault, overflow or device.
   --preview-worker DIR No window. Run a warm headless preview worker in DIR.
   --version            Print the engine version.";
 
@@ -124,7 +124,7 @@ fn arguments() -> Res<Option<Cli>> {
             "--script" => cli.script = Some(value()?.into()),
             "--route" => cli.route = Some(value()?.into()),
             "--report" => cli.report = Some(value()?.into()),
-            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault or overflow")?),
+            "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault, overflow or device")?),
             "--preview-worker" => cli.preview_worker = Some(value()?.into()),
             other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
@@ -748,7 +748,8 @@ impl ApplicationHandler for Host {
                     Err(reason) => return self.fail(event_loop, reason),
                 };
                 if let Some(trial) = self.cli.crash_test.filter(|_| presented && !live.shell.runtime.loading()) {
-                    trial.run();
+                    // A game that has a new device loses that one too.
+                    trial.run(|| live.shell.runtime.lose_device());
                 }
                 let batch = live.shell.input.hub.take_rumble();
                 if let Some(gilrs) = &mut live.pads {
@@ -824,6 +825,9 @@ fn run() -> Res<()> {
     }
     if let Some(route) = &cli.route {
         let report = cli.report.as_deref().ok_or("--route needs --report")?;
+        if cli.crash_test == Some(crash::Trial::Device) {
+            return Err("--crash-test device needs a window, and --route opens none".into());
+        }
         return route::play(cli.content.as_deref(), route, report, cli.data.as_deref(), cli.crash_test);
     }
     let script = cli.script.as_deref().map(Script::load).transpose()?;

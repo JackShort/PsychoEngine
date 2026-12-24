@@ -15,7 +15,7 @@ pub struct PlanarRenderer {
     pub(crate) overlay: Option<Box<Overlay>>,
     device_info: Value,
     clock: Option<Timer>,
-    fault: Arc<Mutex<Option<String>>>,
+    pub(super) fault: Arc<Mutex<Option<String>>>,
     frames: u32,
     presented: bool,
     last_tick: u32,

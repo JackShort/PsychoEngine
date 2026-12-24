@@ -22,7 +22,7 @@ pub fn play(content: Option<&Path>, route: &Path, report: &Path, data: Option<&P
     let mut game = render::Game::with_navigation(&world, &code, &cache)?;
     drop(cache);
     if let Some(trial) = trial {
-        trial.run();
+        trial.run(|| {});
     }
     let start = Instant::now();
     game.reset(number("seed", "seed").unwrap_or(0) as u32, route["seat"].as_u64().unwrap_or(255) as u8)?;

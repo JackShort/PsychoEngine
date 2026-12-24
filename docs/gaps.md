@@ -216,6 +216,7 @@ What a solution needs, read from the code and not tried:
 - **Two copies and the recovery save.** *Owner: Claude (Windows), in progress.* A second copy of a game writes to the same saves. After an error the player keeps a recovery save and never offers it. *Medium.*
 - **The window.** *Owner: Claude (Windows), in progress.* Its size, place and monitor are forgotten, and an author cannot make full screen the default. *Small to medium.*
 - **Sign-in, certificates.** Players do not sign in anywhere, and the engine signs nothing. *Decision.*
+- **The reason for a real driver reset.** The report names Windows' reason for a lost Direct3D 12 device. Only `removed` was seen from the system, through `RemoveDevice`. `hung` and `reset` need a driver that fails for real, and nobody should cause that on purpose. Vulkan gives no reason, `VK_EXT_device_fault` could. *Check only:* the report of the next real reset.
 - **Installer.** The engine makes a zip and no installer. [The reasons and what one would need](native-player.md#ship-it-sign-then-zip). *Decision.*
 
 ## Not checked yet
