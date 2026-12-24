@@ -26,6 +26,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use winit::window::{CursorGrabMode, Window};
+use world::elements::Elements;
 
 /// The stored settings that need another renderer.
 const QUALITY: &str = "game.renderer.profile";
@@ -347,7 +348,7 @@ pub struct Platform {
     next_id: u64,
     settings: Map<String, Value>,
     feedback: Value,
-    semantics: Arc<Value>,
+    elements: Elements,
     reader: ScreenReader,
     presented: VecDeque<Value>,
     intervals: VecDeque<f64>,
@@ -549,7 +550,7 @@ impl Platform {
             next_id: 1,
             settings: settings.as_object().cloned().unwrap_or_default(),
             feedback: json!({}),
-            semantics: Arc::new(json!([])),
+            elements: Elements::default(),
             reader,
             presented: VecDeque::new(),
             intervals: VecDeque::new(),
@@ -1357,7 +1358,7 @@ impl Platform {
     }
     /// Give screen readers what the last frame showed, and take what they want from this one.
     fn read_aloud(&mut self) {
-        self.reader.show(&self.semantics, self.feedback["focus"].as_str().unwrap_or_default(), self.view.ratio, self.focused);
+        self.reader.show(&self.elements, self.feedback["focus"].as_str().unwrap_or_default(), self.view.ratio, self.focused);
         for event in self.reader.asked() {
             self.screen.used(std::time::Instant::now(), false);
             self.route(event);
@@ -1390,11 +1391,11 @@ impl Platform {
     }
     /// Whether an interactive part of the game's interface is at this point.
     fn on_control(&self, x: f64, y: f64) -> bool {
-        let inside = |b: &Value| {
-            let [left, top, width, height] = ["x", "y", "width", "height"].map(|k| b[k].as_f64().unwrap_or(f64::NAN));
+        let inside = |b: [f32; 4]| {
+            let [left, top, width, height] = b.map(f64::from);
             x >= left && y >= top && x < left + width && y < top + height
         };
-        self.semantics.as_array().into_iter().flatten().any(|n| truthy(&n["interactive"]) && !truthy(&n["disabled"]) && !truthy(&n["outside"]) && inside(&n["bounds"]))
+        self.elements.iter().any(|n| n.interactive && !n.disabled && !n.outside && inside(n.bounds))
     }
     /// `kind` is a page pointer event name. Positions are in logical pixels.
     pub fn pointer(&mut self, kind: &str, x: f64, y: f64, button: i64, device: &str, id: i64, mods: Mods) {
@@ -1617,7 +1618,7 @@ impl Platform {
         self.drain();
     }
 
-    fn feedback_received(&mut self, packet: Option<Value>, list: &[Value]) {
+    fn feedback_received(&mut self, packet: Option<Value>, elements: Elements, list: &[Value]) {
         let Some(packet) = packet.filter(|p| p.is_object()) else {
             return;
         };
@@ -1640,12 +1641,10 @@ impl Platform {
             self.device(json!({"source":source,"kind":e["type"],"key":e["key"],"button":e["button"],"pointer":e["id"],
                 "focus":prior,"nextFocus":packet["focus"],"consumed":consumed(i),"owner":if consumed(i){"interface"}else{"unclaimed"}}));
         }
-        if packet["semantics"].is_array() {
-            self.semantics = Arc::new(packet["semantics"].clone());
-        }
-        let target = self.semantics.as_array().into_iter().flatten().find(|n| n["id"] == packet["focus"] && !packet["focus"].is_null());
+        self.elements = elements;
+        let target = packet["focus"].as_str().and_then(|id| self.elements.iter().find(|n| n.id == id));
         let editor = match target {
-            Some(target) if truthy(&packet["editing"]) => text(&target["id"]),
+            Some(target) if truthy(&packet["editing"]) => target.id.to_string(),
             _ => String::new(),
         };
         if editor != self.last_editor {
@@ -1908,7 +1907,7 @@ impl Platform {
         Ok(())
     }
     fn presented_frame(&mut self, out: FrameOut, sent: Sent, time: f64) {
-        let FrameOut { tick, frame, alpha, interface, camera_arm, views, .. } = out;
+        let FrameOut { tick, frame, alpha, interface, elements, camera_arm, views, .. } = out;
         self.camera_arm = camera_arm;
         let arrival = self.now();
         self.tick = tick;
@@ -1922,7 +1921,7 @@ impl Platform {
         }
         if sent.phase == self.phase {
             let answered = sent.closing && interface.is_some();
-            self.feedback_received(interface, &sent.events);
+            self.feedback_received(interface, elements, &sent.events);
             if answered {
                 self.closing.seen();
             }
@@ -2032,7 +2031,7 @@ impl Platform {
             "metrics":{"occludedFrames":self.runtime.occluded_frames(),"resolution":self.resolution.report(),"cadence":self.cadence.report(),"graphics":self.telemetry,"recoveries":self.recoveries,"levels":self.level_metrics.iter().cloned().chain(self.runtime.cell_report()).collect::<Vec<_>>(),
                 "frameMs":{"p50":pct(0.5),"p95":pct(0.95),"count":frames.len()},"frames":self.sequence,"presented":self.presented.back(),"frameTime":self.runtime.times.report()},
             "camera":camera,"cameraArm":if menu{Value::Null}else{json!(self.camera_arm)},
-            "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":*self.semantics},
+            "ui":{"backend":"wgpu","focus":self.feedback["focus"],"stack":self.feedback["stack"],"digest":self.feedback["digest"],"semantics":*self.elements},
             "audio":self.mixer.inspect(&output),"input":input,"liveSwap":self.last_swap,"digest":self.runtime.game.digest()});
         if !self.runtime.planar {
             self.video.describe(&mut report["display"], self.view.size);

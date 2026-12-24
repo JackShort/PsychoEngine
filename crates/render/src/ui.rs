@@ -20,8 +20,10 @@ use interface::{
     draw::{Atlas, DEFAULT_QUAD_CAPACITY, MAX_QUADS, PAGE, Quad},
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use wasm_bindgen::prelude::*;
 use wgpu::{self as w, BufferUsages as B};
+use world::elements::Elements;
 pub struct Overlay {
     surface: Surface,
     plane: Option<interface::plane::Plane>,
@@ -55,7 +57,9 @@ pub struct Overlay {
     viewport: Viewport,
     model: Value,
     time: f32,
-    last: String,
+    /// The list for screen readers and pages, and the focus it was sent with.
+    elements: Elements,
+    last: Option<String>,
     last_feedback_key: Option<(u32, u64, u64, String)>,
     cached_idle_feedback: String,
     uploaded_draw_version: Option<(u64, usize, usize)>,
@@ -214,7 +218,8 @@ impl Overlay {
             viewport: Viewport::default(),
             model: json!({}),
             time: 0.,
-            last: String::new(),
+            elements: Elements::default(),
+            last: None,
             last_feedback_key: None,
             cached_idle_feedback: String::new(),
             uploaded_draw_version: None,
@@ -266,7 +271,7 @@ impl Overlay {
             // at the same frame and consume the entire offending input batch.
             self.events.clear();
             self.plane = self.surface.package.config.plane.clone();
-            self.last.clear();
+            self.last = None;
             self.last_feedback_key = None;
             self.cached_idle_feedback.clear();
             self.uploaded_draw_version = None;
@@ -352,7 +357,7 @@ impl Overlay {
             && errors.is_empty()
             && !self.surface.has_commands();
         if idle_packet
-            && !self.last.is_empty()
+            && self.last.is_some()
             && !self.cached_idle_feedback.is_empty()
             && self.last_feedback_key.as_ref().is_some_and(|(r, tv, sv, f)| {
                 *r == revision && *tv == tree_version && *sv == state_version && f == focus
@@ -362,7 +367,11 @@ impl Overlay {
             return Ok(());
         }
         let tree = &self.surface.tree;
-        let sem = tree.semantics();
+        let elements = tree.elements(&self.elements);
+        if !Arc::ptr_eq(&elements, &self.elements) {
+            self.elements = elements;
+            self.last = None;
+        }
         // An entrance animation can lay out the initial button at zero
         // opacity. The first present is earlier than the first usable menu.
         let autofocus_pending = focus.is_empty()
@@ -375,7 +384,6 @@ impl Overlay {
                     && n.alpha <= 0.001
                     && n.bounds.intersect(n.clip).area() > 0.
             });
-        let key = world::fingerprint(&(&sem, focus));
         let mut packet = json!({"focus":focus,"locale":tree.viewport.locale,"autofocusPending":autofocus_pending,"input":results,"errors":errors,"modal":tree.modal.is_some(),
         "stack":tree.stack.iter().filter(|i|tree.nodes[**i].visible).map(|i|&tree.nodes[*i].id).collect::<Vec<_>>(),
         "editing":tree.get(focus).is_some_and(|n|n.edit_value.is_some()),"digest":self.surface.digest()});
@@ -388,16 +396,23 @@ impl Overlay {
         } else {
             self.last_feedback_key = None;
         }
-        if key != self.last {
-            packet["semantics"] = Value::Array(sem);
-            self.last = key
-        }
         if let Some((report, count)) = rollback {
             packet["input"] = json!(vec![true; count]);
             packet["errors"] = json!([report["reason"]]);
             packet["rollback"] = report;
         }
         self.result = packet.to_string();
+        let focus = &self.surface.router.input.focus;
+        if self.last.as_ref() != Some(focus) {
+            self.last = Some(focus.clone());
+            // The desktop takes the elements themselves.
+            if cfg!(target_arch = "wasm32") {
+                self.result.pop();
+                self.result += ",\"semantics\":";
+                self.result += &serde_json::to_string(&*self.elements).map_err(err)?;
+                self.result.push('}');
+            }
+        }
         Ok(())
     }
     fn upload_patches(&mut self, d: &w::Device, q: &w::Queue) -> JsResult<()> {
@@ -776,7 +791,7 @@ macro_rules! interface_api {
                 if let Some(layer) = &mut self.overlay {
                     let v = layer.surface.replace(packed).map_err(err)?;
                     layer.plane = layer.surface.package.config.plane.clone();
-                    layer.last.clear();
+                    layer.last = None;
                     layer.last_feedback_key = None;
                     layer.cached_idle_feedback.clear();
                     layer.uploaded_draw_version = None;
@@ -837,11 +852,18 @@ macro_rules! interface_api {
                     .surface
                     .restore(&world::parse_json(data).map_err(err)?)
                     .map_err(err)?;
-                layer.last.clear();
+                layer.last = None;
                 layer.last_feedback_key = None;
                 layer.cached_idle_feedback.clear();
                 layer.uploaded_draw_version = None;
                 Ok(())
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        impl $renderer {
+            /// What the packets of a page call `semantics`.
+            pub fn interface_elements(&self) -> Elements {
+                self.overlay.as_ref().map(|layer| layer.elements.clone()).unwrap_or_default()
             }
         }
     };
@@ -1120,6 +1142,12 @@ mod stub {
                 }
                 pub fn interface_restore(&mut self, _data: &str) -> JsResult<()> {
                     Err(err(DISABLED))
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            impl $renderer {
+                pub fn interface_elements(&self) -> world::elements::Elements {
+                    Default::default()
                 }
             }
         };

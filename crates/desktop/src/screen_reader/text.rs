@@ -1,8 +1,7 @@
 //! The text of a field in the pieces a reader asks for: characters, words, lines and paragraphs. Positions
 //! count the characters a player sees, as the caret of the interface does.
-use super::number;
-use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
+use world::elements::{Chosen, Letters};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Unit {
@@ -32,19 +31,14 @@ pub struct Text {
     lines: Vec<Line>,
 }
 impl Text {
-    pub(super) fn new(row: &Value, ratio: f64) -> Self {
-        let value = row["value"].as_str().unwrap_or_default().to_owned();
+    pub(super) fn new(value: &str, chosen: &Chosen, multiline: bool, lines: &[Letters], ratio: f64) -> Self {
+        let value = value.to_owned();
         let offsets: Vec<usize> = value.grapheme_indices(true).map(|(i, _)| i).chain([value.len()]).collect();
         let length = offsets.len() - 1;
-        let place = |v: &Value| v.as_u64().map_or(0, |v| (v as usize).min(length));
-        let lines = row["lines"].as_array().into_iter().flatten().map(|line| Line {
-            from: place(&line["from"]),
-            to: place(&line["to"]),
-            bounds: ["x", "y", "width", "height"].map(|k| number(&line["bounds"][k]).unwrap_or(0.) * ratio),
-            stops: line["stops"].as_array().into_iter().flatten().filter_map(number).collect(),
-        });
+        let place = |v: usize| v.min(length);
+        let lines = lines.iter().map(|l| Line { from: place(l.from), to: place(l.to), bounds: l.bounds.map(|v| f64::from(v) * ratio), stops: l.stops.clone() });
         let lines = lines.filter(|l| l.from <= l.to && l.stops.len() == l.to - l.from + 1).collect();
-        Self { selection: (place(&row["selection"]["anchor"]), place(&row["selection"]["caret"])), multiline: row["multiline"] == true, value, offsets, lines }
+        Self { selection: (place(chosen.anchor), place(chosen.caret)), multiline, value, offsets, lines }
     }
     pub fn value(&self) -> &str {
         &self.value

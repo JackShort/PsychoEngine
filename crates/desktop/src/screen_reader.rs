@@ -13,6 +13,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::HashMap,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
@@ -20,6 +21,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use world::elements::{Datum, Element, Elements};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -148,85 +150,84 @@ pub enum Change {
     Live(u32),
 }
 
-fn number(v: &Value) -> Option<f64> {
-    v.as_f64().filter(|v| v.is_finite())
+fn number(v: &Option<Datum>) -> Option<f64> {
+    v.as_ref()?.as_f64().filter(|v| v.is_finite())
 }
-fn string(v: &Value) -> String {
-    v.as_str().unwrap_or_default().to_owned()
-}
-fn press(role: &str, row: &Value, interactive: bool, text: bool) -> Press {
-    match role {
-        "checkbox" | "switch" | "menuitemcheckbox" if interactive => Press::Toggle,
-        "radio" | "option" | "tab" | "menuitemradio" | "treeitem" if interactive => Press::Select,
-        _ if !interactive || text || matches!(role, "slider" | "listbox" | "tablist") => Press::Nothing,
-        _ if row["pressed"].is_boolean() => Press::Toggle,
-        _ if row["expanded"].is_boolean() => Press::Expand,
+fn press(row: &Element, text: bool) -> Press {
+    match &*row.role {
+        "checkbox" | "switch" | "menuitemcheckbox" if row.interactive => Press::Toggle,
+        "radio" | "option" | "tab" | "menuitemradio" | "treeitem" if row.interactive => Press::Select,
+        role if !row.interactive || text || matches!(role, "slider" | "listbox" | "tablist") => Press::Nothing,
+        _ if row.pressed.is_some() => Press::Toggle,
+        _ if row.expanded.is_some() => Press::Expand,
         _ => Press::Invoke,
     }
 }
 impl Tree {
-    /// `rows` as `Tree::semantics` of the interface gives them.
     fn build(shown: &Shown, keys: &mut Keys) -> Self {
-        let rows = shown.rows.as_array().map(Vec::as_slice).unwrap_or_default();
-        let ids: HashMap<&str, usize> = rows.iter().enumerate().filter_map(|(i, r)| Some((r["id"].as_str()?, i))).collect();
-        let find = |v: &Value| v.as_str().and_then(|id| ids.get(id)).copied();
+        let (rows, ratio) = (&*shown.rows, shown.ratio);
+        let ids: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (&*r.id, i)).collect();
+        let find = |id: &Option<Cow<str>>| id.as_ref().and_then(|id| ids.get(&**id)).copied();
         keys.tidy(&ids);
-        let mut tree = Tree { front: shown.front, ratio: shown.ratio, ..Tree::default() };
+        let mut tree = Tree { front: shown.front, ratio, ..Tree::default() };
         for (i, row) in rows.iter().enumerate() {
-            let role = string(&row["role"]);
-            let interactive = row["interactive"] == true;
-            let text = row["selection"].is_object().then(|| Text::new(row, shown.ratio));
-            let checked = row["checked"].as_bool().or(row["pressed"].as_bool());
-            let chosen = matches!(role.as_str(), "option" | "tab" | "row" | "treeitem" | "gridcell");
-            let range = matches!(role.as_str(), "slider" | "meter" | "progressbar" | "spinbutton").then(|| {
-                let (min, max) = (number(&row["min"]).unwrap_or(0.), number(&row["max"]).unwrap_or(100.));
-                let step = number(&row["step"]);
-                Range { min, max, value: number(&row["value"]).unwrap_or(min), step: step.unwrap_or((max - min) / 100.), settable: step.is_some() }
+            let role = &*row.role;
+            let text = row.selection.as_ref().map(|chosen| {
+                let value = row.value.as_ref().and_then(Datum::as_str).unwrap_or_default();
+                Text::new(value, chosen, row.multiline, row.lines.as_deref().map_or(&[], Vec::as_slice), ratio)
+            });
+            let checked = row.checked.or(row.pressed);
+            let chosen = matches!(role, "option" | "tab" | "row" | "treeitem" | "gridcell");
+            let range = matches!(role, "slider" | "meter" | "progressbar" | "spinbutton").then(|| {
+                let (min, max) = (number(&row.min).unwrap_or(0.), number(&row.max).unwrap_or(100.));
+                let step = number(&row.step);
+                Range { min, max, value: number(&row.value).unwrap_or(min), step: step.unwrap_or((max - min) / 100.), settable: step.is_some() }
             });
             // A parent that comes later would make a circle.
-            let parent = find(&row["parent"]).filter(|&p| p < i);
-            tree.at.insert(keys.of(row["id"].as_str().unwrap_or_default()), i);
+            let parent = find(&row.parent).filter(|&p| p < i);
+            let key = keys.of(&row.id);
+            tree.at.insert(key, i);
             match parent {
                 Some(p) => tree.nodes[p].children.push(i),
                 None => tree.tops.push(i),
             }
             tree.nodes.push(Node {
-                key: keys.of(row["id"].as_str().unwrap_or_default()),
-                id: string(&row["id"]),
-                name: string(&row["name"]),
-                description: string(&row["description"]),
-                shown: row["valueText"].as_str().map(str::to_owned),
+                key,
+                id: row.id.to_string(),
+                role: role.to_owned(),
+                name: row.name.to_string(),
+                description: row.description.as_deref().unwrap_or_default().to_owned(),
+                shown: row.value_text.as_ref().and_then(Datum::as_str).map(str::to_owned),
                 parent,
                 children: vec![],
-                bounds: ["x", "y", "width", "height"].map(|k| number(&row["bounds"][k]).unwrap_or(0.) * shown.ratio),
-                outside: row["outside"] == true,
-                disabled: row["disabled"] == true,
-                interactive,
-                focusable: row["focusable"].as_bool().unwrap_or(interactive),
-                modal: row["modal"] == true,
-                live: match row["live"].as_str() {
+                bounds: row.bounds.map(|v| f64::from(v) * ratio),
+                outside: row.outside,
+                disabled: row.disabled,
+                interactive: row.interactive,
+                focusable: row.focusable.unwrap_or(row.interactive),
+                modal: row.modal,
+                live: match row.live.as_deref() {
                     Some("polite") => Live::Polite,
                     Some("assertive") => Live::Assertive,
                     _ => Live::Off,
                 },
-                press: press(&role, row, interactive, text.is_some()),
+                press: press(row, text.is_some()),
                 checked,
-                selected: if matches!(role.as_str(), "radio" | "menuitemradio") { checked } else { row["selected"].as_bool().filter(|_| chosen) },
-                expanded: row["expanded"].as_bool(),
-                level: row["level"].as_i64().map(|v| v as i32),
-                position: row["position"].as_i64().map(|v| v as i32),
-                size_of_set: row["setSize"].as_i64().map(|v| v as i32),
-                vertical: row["orientation"].as_str().map(|o| o == "vertical"),
-                labelled_by: find(&row["labelledBy"]),
+                selected: if matches!(role, "radio" | "menuitemradio") { checked } else { chosen.then_some(row.selected) },
+                expanded: row.expanded,
+                level: row.level.map(|v| v as i32),
+                position: row.position.map(|v| v as i32),
+                size_of_set: number(&row.set_size).map(|v| v as i32),
+                vertical: row.orientation.as_ref().map(|o| o == "vertical"),
+                labelled_by: row.labelled_by.as_ref().and_then(find),
                 range,
                 text: text.map(Arc::new),
-                scroll: number(&row["scroll"]["limit"]).map(|limit| Scroll { offset: number(&row["scroll"]["offset"]).unwrap_or(0.) * shown.ratio, limit: limit * shown.ratio }),
-                role,
+                scroll: row.scroll.map(|s| s.map(|v| f64::from(v) * ratio)).map(|[offset, limit]| Scroll { offset, limit }),
             });
         }
         let focus = ids.get(&*shown.focus).copied();
         // An open list keeps the focus and points at the choice the player is on.
-        tree.focus = focus.map(|i| find(&rows[i]["activeDescendant"]).unwrap_or(i));
+        tree.focus = focus.map(|i| find(&rows[i].active_descendant).unwrap_or(i));
         tree
     }
     pub fn get(&self, key: u32) -> Option<&Node> {
@@ -371,7 +372,7 @@ impl Keys {
 /// What the game showed last.
 #[derive(Clone)]
 struct Shown {
-    rows: Arc<Value>,
+    rows: Elements,
     focus: Arc<str>,
     /// Physical pixels in one logical pixel.
     ratio: f64,
@@ -403,7 +404,7 @@ pub struct Board {
 }
 impl Board {
     fn new() -> Arc<Self> {
-        let shown = Shown { rows: Arc::new(json!([])), focus: "".into(), ratio: 1., front: false };
+        let shown = Shown { rows: Elements::default(), focus: "".into(), ratio: 1., front: false };
         Arc::new(Self {
             shown: Mutex::new((1, shown)),
             news: Condvar::new(),
@@ -414,7 +415,7 @@ impl Board {
             called: Mutex::new(Instant::now()),
         })
     }
-    fn show(&self, rows: &Arc<Value>, focus: &str, ratio: f64, front: bool) {
+    fn show(&self, rows: &Elements, focus: &str, ratio: f64, front: bool) {
         let mut shown = lock(&self.shown);
         let (serial, last) = &mut *shown;
         if Arc::ptr_eq(rows, &last.rows) && *last.focus == *focus && last.ratio == ratio && last.front == front {
@@ -561,7 +562,7 @@ impl ScreenReader {
     pub fn listening(&self) -> bool {
         self.board.listening.load(Ordering::Relaxed)
     }
-    pub fn show(&self, rows: &Arc<Value>, focus: &str, ratio: f64, front: bool) {
+    pub fn show(&self, rows: &Elements, focus: &str, ratio: f64, front: bool) {
         self.board.show(rows, focus, ratio, front);
         // There, readers ask and hear of changes on this thread.
         #[cfg(target_os = "macos")]

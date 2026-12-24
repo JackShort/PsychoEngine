@@ -1,6 +1,7 @@
 //! A select owns one popup list. The engine opens it, moves its highlight
 //! and reports the choice. The author still owns the value and the paint.
 use super::{
+    accessibility::{About, Datum},
     input::Router,
     tree::{Interaction, Node, Tree},
     *,
@@ -172,13 +173,13 @@ impl Select {
             !c.disabled && c.label.to_lowercase().starts_with(&query)
         })
     }
-    pub fn semantics(&self, node: &Node, row: &mut Value) {
-        row["expanded"] = json!(self.open);
-        row["popup"] = json!("listbox");
-        row["valueText"] = json!(self.selected.map(|i| self.choices[i].label.as_str()));
+    pub fn describe<'a>(&'a self, node: &Node, about: &mut About<'a>) {
+        about.expanded = Some(self.open);
+        about.popup = true;
+        about.value_text = Some(Datum::text(self.selected.map(|i| self.choices[i].label.as_str())));
         if self.open {
-            row["controls"] = json!(format!("{}/list", node.id));
-            row["activeDescendant"] = json!(self.choices[self.highlight].id);
+            about.controls = Some(Some(format!("{}/list", node.id).into()));
+            about.active_descendant = Some(self.choices[self.highlight].id.as_str().into());
         }
     }
 }

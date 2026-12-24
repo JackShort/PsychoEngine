@@ -2,6 +2,7 @@
 pub mod parallel;
 pub mod typed_json;
 pub mod controls;
+pub mod elements;
 pub mod schema;
 pub mod places;
 pub mod budgets;

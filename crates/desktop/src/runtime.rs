@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use winit::window::Window;
+use world::elements::Elements;
 
 pub fn parse(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
@@ -69,6 +70,9 @@ impl View {
     }
     pub fn interface_feedback(&mut self) -> String {
         both!(self, r => r.interface_feedback())
+    }
+    pub fn interface_elements(&self) -> Elements {
+        both!(self, r => r.interface_elements())
     }
     pub fn interface_snapshot(&self) -> String {
         both!(self, r => r.interface_snapshot())
@@ -170,6 +174,7 @@ pub struct FrameOut {
     pub frame: u32,
     pub alpha: f64,
     pub interface: Option<Value>,
+    pub elements: Elements,
     pub camera_arm: Option<Value>,
     /// The screen area of each local player's view, when the frame was split.
     pub views: Option<Value>,
@@ -3718,6 +3723,7 @@ impl Runtime {
             frame,
             alpha,
             interface,
+            elements: view.interface_elements(),
             camera_arm,
             views,
         }))

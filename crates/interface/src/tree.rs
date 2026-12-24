@@ -131,6 +131,17 @@ pub struct Node {
     pub(crate) rich: Vec<crate::text::Run>,
     pub handle: NodeId,
 }
+/// What an element does something with, whatever the value.
+pub(crate) const ACTS: [&str; 8] = [
+    "action",
+    "onPointerDown",
+    "onPointerUp",
+    "onDrag",
+    "onPress",
+    "onDrop",
+    "optionOf",
+    "listOf",
+];
 impl Node {
     pub fn flag(&self, k: &str) -> bool {
         self.props[k].as_bool().unwrap_or(false)
@@ -175,16 +186,9 @@ impl Node {
     }
     pub fn action(&self) -> bool {
         self.focusable
-            || self.props.get("action").is_some()
             || self.flag("draggable")
             || self.flag("dropTarget")
-            || self.props.get("onPointerDown").is_some()
-            || self.props.get("onPointerUp").is_some()
-            || self.props.get("onDrag").is_some()
-            || self.props.get("onPress").is_some()
-            || self.props.get("onDrop").is_some()
-            || self.props.get("optionOf").is_some()
-            || self.props.get("listOf").is_some()
+            || ACTS.iter().any(|key| self.props.get(key).is_some())
     }
     pub fn editable(&self) -> bool {
         self.field.is_some()
@@ -1615,8 +1619,9 @@ impl Tree {
         self.version = self.version.wrapping_add(1);
         Ok(())
     }
+    /// The elements for a screen reader as pages and tools read them.
     pub fn semantics(&self) -> Vec<Value> {
-        self.accessibility()
+        self.elements(&Default::default()).iter().map(|e| json!(e)).collect()
     }
     fn hit_point(&self, n: &Node) -> Option<[f32; 2]> {
         if !n.visible || n.disabled || !n.action() || !self.in_scope(n) {
@@ -1642,11 +1647,11 @@ impl Tree {
         None
     }
     pub fn inspect(&self, input: &Interaction, start: usize, limit: usize, hidden: bool) -> Value {
-        let semantics = self.semantics();
-        let semantic = semantics
+        let elements = self.elements(&Default::default());
+        let read = elements
             .iter()
             .enumerate()
-            .filter_map(|(i, n)| Some((n["id"].as_str()?, (i, n))))
+            .map(|(i, e)| (&*e.id, (i, e)))
             .collect::<Map<_, _>>();
         let nodes = self
             .nodes
@@ -1656,7 +1661,7 @@ impl Tree {
         let mut rows = vec![];
         for n in nodes.iter().skip(start).take(limit) {
             let id = &n.id;
-            let reading = semantic.get(id.as_str());
+            let reading = read.get(id.as_str());
             let picked = self.target(n.bounds.center());
             let clipped = n.clip.intersect(n.bounds);
             let overlaps = self
@@ -1699,7 +1704,7 @@ impl Tree {
             "visible":n.visible,"alpha":n.alpha,"depth":n.depth,"focus":input.focus==*id,"focusable":n.focusable,
             "surface":n.panel.as_ref().map(|p|p.inspect(n.local,n.matrix)),
             "tabIndex":n.tab,"disabled":n.disabled,"screen":self.nodes[n.scope].id,"hit":picked.map(|v|v.id.as_str()),
-            "hitPoint":self.hit_point(n),"accessibleName":reading.map(|(_,v)|&v["name"]),"readingIndex":reading.map(|(i,_)|i),
+            "hitPoint":self.hit_point(n),"accessibleName":reading.map(|(_,e)|&e.name),"readingIndex":reading.map(|(i,_)|i),
             "bounds":n.bounds,"physical":n.bounds.scale(self.viewport.scale*self.viewport.pixel_ratio),"clip":clipped,
             "clipped":clipped.area()+0.5<n.bounds.area(),"overlaps":overlaps,"contrast":contrast,"scroll":n.scroll,"scrollMax":n.scroll_limit});
             if let Some(field) = &n.field {
@@ -1725,6 +1730,6 @@ impl Tree {
         "diegetic":self.diegetic.as_ref().map(|d|json!({"center":d.spec.center,"orientation":d.spec.orientation,"width":d.spec.width,"height":d.spec.height,"curvatureRadius":d.radius,"segments":d.strips.len(),"depth":d.spec.depth})),
         "total":nodes.len(),"rows":rows,"start":start,
         "next":(nodes.len()>start+limit).then_some(start+limit),"tabOrder":self.stops().iter().map(|n|&n.id).collect::<Vec<_>>(),
-        "readingOrder":semantics.iter().map(|v|&v["id"]).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
+        "readingOrder":elements.iter().map(|e|&e.id).collect::<Vec<_>>(),"changedBoxes":self.updated,"timeMs":self.time})
     }
 }

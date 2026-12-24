@@ -3,12 +3,12 @@
 use super::{Result, Value, json, tree::Node};
 use glam::Vec2;
 
-struct Scale {
-    min: f64,
-    max: f64,
-    step: f64,
-    value: f64,
-    vertical: bool,
+pub(super) struct Scale {
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub value: f64,
+    pub vertical: bool,
 }
 impl Scale {
     fn read(props: &Value) -> Result<Self> {
@@ -66,7 +66,7 @@ pub(super) fn check(role: &str, props: &Value) -> Result<()> {
     Ok(())
 }
 impl Node {
-    fn scale_control(&self) -> Option<Scale> {
+    pub(super) fn scale_control(&self) -> Option<Scale> {
         if self.role == "slider" && self.props.get("onChange").is_some() {
             Scale::read(&self.props).ok()
         } else {
@@ -128,15 +128,5 @@ impl Node {
         let old = self.flag("checked");
         let value = self.role == "radio" || !old;
         Some(json!({"checked":value,"value":value,"previous":old}))
-    }
-    pub(super) fn range_semantics(&self, row: &mut Value) {
-        let Some(r) = self.scale_control() else {
-            return;
-        };
-        row["min"] = json!(r.min);
-        row["max"] = json!(r.max);
-        row["value"] = json!(r.value);
-        row["step"] = json!(r.step);
-        row["orientation"] = json!(if r.vertical { "vertical" } else { "horizontal" });
     }
 }

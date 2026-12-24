@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 fn settings() -> Surface {
     let mut s = Surface::load(&build(&json!({"jsx":r#"
@@ -109,6 +110,37 @@ fn a_value_can_be_set_at_once() {
 }
 
 #[test]
+fn the_list_keeps_what_says_the_same() {
+    let mut s = settings();
+    listen(&mut s);
+    let mut last = Elements::default();
+    // Which elements got new words, and which are somewhere else.
+    let mut next = |s: &Surface| {
+        let list = s.tree.elements(&last);
+        assert_eq!(*list, *s.tree.elements(&Elements::default()));
+        assert!(Arc::ptr_eq(&s.tree.elements(&list), &list));
+        let ids = |changed: &dyn Fn(&Element, &Element) -> bool| {
+            let new = list.iter().filter(|e| last.iter().find(|b| b.id == e.id).is_none_or(|b| changed(b, e)));
+            new.map(|e| e.id.to_string()).collect::<Vec<_>>()
+        };
+        let found = (ids(&|b, e| !Arc::ptr_eq(&b.about, &e.about)), ids(&|b, e| b.bounds != e.bounds));
+        last = list;
+        found
+    };
+    assert_eq!(next(&s).0.len(), 16);
+    let rows = (0..12).map(|i| format!("row{i}")).collect::<Vec<_>>();
+    tick(&mut s, 2., json!({"type":"scroll","node":"scroller","delta":50}));
+    assert_eq!(next(&s), (vec![], rows));
+    tick(&mut s, 3., json!({"type":"value","node":"visitor","value":"Grace"}));
+    assert_eq!(next(&s), (vec!["visitor".to_string()], vec![]));
+    // Without a reader the first rows are not there any more, and nothing names what holds it.
+    s.view.screen_reader = false;
+    tick(&mut s, 4., Value::Null);
+    let (new, _) = next(&s);
+    assert!(new.len() < 16 && new.contains(&"row1".to_string()) && !new.contains(&"row0".to_string()), "{new:?}");
+}
+
+#[test]
 fn a_field_says_where_its_letters_are() {
     let mut s = settings();
     listen(&mut s);
@@ -123,4 +155,60 @@ fn a_field_says_where_its_letters_are() {
     tick(&mut s, 2., json!({"type":"focus","node":"visitor"}));
     tick(&mut s, 3., json!({"type":"composition","text":"ni"}));
     assert_eq!(row(&s, "visitor")["lines"], json!([]));
+}
+
+/// `count` elements of four kinds in a box that scrolls. All of them are in sight.
+fn many(count: usize, reader: bool) -> Surface {
+    let mut s = Surface::load(&build(&json!({"jsx":r#"
+        function view(u){
+          const cells=Array.from({length:u.state.count},(_,i)=>{
+            const id="cell"+i
+            if(i%4===0)return <button id={id} class="cell" onPress="pick"><text id={"in"+i}>{"Take item "+i}</text></button>
+            if(i%4===1)return <text id={id} class="cell">{"Item "+i+" weighs "+(i===1?u.state.weight:i)}</text>
+            if(i%4===2)return <button id={id} class="cell" role="checkbox" checked={i%8===2} aria-label={"Keep item "+i} onPress="keep"/>
+            return <meter id={id} class="cell" aria-label={"Wear of item "+i} min={0} max={100} value={i%100}/>})
+          return <screen id="bag"><panel id="box">{cells}<panel id="rest"/></panel></screen>}
+        function handle(e,s){if(e.action==="pick")s.weight++}
+    "#,"initial":{"count":count - 2,"weight":0},
+    "css":"screen{width:100%;height:100%}#box{width:100%;height:100%;overflow:auto;flex-direction:row;flex-wrap:wrap;align-content:flex-start}
+       .cell{width:80px;height:20px;font-size:9px;flex-shrink:0;overflow:hidden}#rest{width:100%;height:2400px;flex-shrink:0}"}))).unwrap();
+    s.view = Viewport { size: [1600., 2400.], screen_reader: reader, ..Default::default() };
+    tick(&mut s, 0., Value::Null);
+    s
+}
+#[test]
+#[ignore = "figures, not a check"]
+fn what_the_list_costs() {
+    for count in [22, 500, 2000] {
+        for reader in [false, true] {
+            let mut s = many(count, reader);
+            let mut last = s.tree.elements(&Elements::default());
+            println!("{count} elements, {} in the list, reader {reader}:", last.len());
+            for case in ["nothing", "one value", "scroll"] {
+                let (mut lists, mut pages) = (vec![], vec![]);
+                for i in 0..40 {
+                    match case {
+                        "one value" => tick(&mut s, i as f32, json!({"type":"activate","node":"cell0"})),
+                        "scroll" => tick(&mut s, i as f32, json!({"type":"scroll","node":"box","delta":if i % 2 == 0 { 7 } else { -7 }})),
+                        _ => {}
+                    }
+                    let begun = std::time::Instant::now();
+                    let list = s.tree.elements(&last);
+                    lists.push(begun.elapsed());
+                    // The desktop takes it like this, and a page as text.
+                    if !Arc::ptr_eq(&list, &last) {
+                        std::hint::black_box(serde_json::to_string(&*list).unwrap());
+                    }
+                    pages.push(begun.elapsed());
+                    assert!(i == 0 || Arc::ptr_eq(&list, &last) == (case == "nothing"));
+                    last = list;
+                }
+                let middle = |mut all: Vec<std::time::Duration>| {
+                    all.sort_unstable();
+                    all[all.len() / 2]
+                };
+                println!("    {case}: {:.1?}, {:.1?} for a page", middle(lists), middle(pages));
+            }
+        }
+    }
 }

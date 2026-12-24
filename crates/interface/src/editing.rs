@@ -2,6 +2,7 @@
 //! splice strings, and UTF-16 only at the accessibility boundary. An input
 //! keeps one line and scrolls sideways. A textarea wraps and scrolls down.
 use super::{
+    accessibility::{Chosen, Letters, Units},
     layout::Text,
     text::{Line, Paragraph},
     tree::{Box2, Node},
@@ -602,16 +603,21 @@ impl Field {
     pub fn page(&self) -> isize {
         self.page
     }
-    pub fn semantics(&self) -> Value {
-        json!({"anchor":self.selection.anchor,"caret":self.selection.caret,"length":self.length,
-            "utf16":{"anchor":self.utf16.anchor,"caret":self.utf16.caret},"composing":self.composing()})
+    pub fn chosen(&self) -> Chosen {
+        Chosen {
+            anchor: self.selection.anchor,
+            caret: self.selection.caret,
+            length: self.length,
+            utf16: Units { anchor: self.utf16.anchor, caret: self.utf16.caret },
+            composing: self.composing(),
+        }
     }
     /// The lines in sight, for a program that points at the text: the first and last caret position, the
     /// box on the screen and where in it each position lies, from 0 to 1. A preview that is being composed
     /// has none, because its letters are not in the value yet.
-    pub fn lines(&self, node: &Node, scale: f32) -> Value {
+    pub fn lines(&self, node: &Node, scale: f32) -> Vec<Letters> {
         if self.composing() {
-            return json!([]);
+            return vec![];
         }
         let mut out = vec![];
         for row in &self.rows {
@@ -629,10 +635,10 @@ impl Field {
                 None => line.transformed(node.matrix),
             };
             // Four digits place a letter within a tenth of a pixel on the widest screens.
-            let stops = row.stops.iter().map(|x| ((x - lo) / line.width * 1e4).round() / 1e4).collect::<Vec<_>>();
-            out.push(json!({"from":row.from,"to":row.to,"bounds":bounds.scale(scale),"stops":stops}));
+            let stops = row.stops.iter().map(|x| f64::from(((x - lo) / line.width * 1e4).round() / 1e4)).collect();
+            out.push(Letters { from: row.from, to: row.to, bounds: bounds.scale(scale).coords(), stops });
         }
-        json!(out)
+        out
     }
     pub fn inspect(&self, node: &Node) -> Value {
         let project = |b: Box2| {
@@ -643,7 +649,7 @@ impl Field {
             }
             .intersect(node.clip)
         };
-        let mut result = self.semantics();
+        let mut result = json!(self.chosen());
         result["caretBounds"] = json!(self.caret.map(project));
         result["highlights"] = json!(self.bands.iter().copied().map(project).collect::<Vec<_>>());
         if self.multiline {

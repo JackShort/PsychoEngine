@@ -2,6 +2,7 @@ use super::*;
 #[cfg(windows)]
 mod client;
 use interface::{Surface, package::compiler};
+use world::elements::{Chosen, Letters, Units};
 
 const MENU: &str = r#"
 function view(u){
@@ -54,7 +55,7 @@ const LOOK: &str = "screen{flex-direction:column;width:640px}heading,text,button
 pub struct Game {
     pub surface: Surface,
     pub reader: ScreenReader,
-    rows: Arc<Value>,
+    rows: Elements,
     time: f32,
     pub errors: Vec<String>,
     /// How long leaving and taking things took, for each frame.
@@ -70,7 +71,7 @@ impl Game {
             "name":"Ada 👩‍🚀","notes":"The quick brown fox jumps over the dog.\nIt sleeps now.","toast":"Welcome"}});
         let package = compiler::build(&source, |_| unreachable!(), |_| unreachable!()).unwrap();
         let reader = ScreenReader { board: Board::new() };
-        let mut game = Self { surface: Surface::load(&package).unwrap(), reader, rows: Arc::new(json!([])), time: 0., errors: vec![], spent: vec![] };
+        let mut game = Self { surface: Surface::load(&package).unwrap(), reader, rows: Elements::default(), time: 0., errors: vec![], spent: vec![] };
         game.frame();
         game
     }
@@ -93,10 +94,7 @@ impl Game {
             update(&mut self.surface);
         }
         update(&mut self.surface);
-        let rows = json!(self.surface.tree.semantics());
-        if rows != *self.rows {
-            self.rows = Arc::new(rows);
-        }
+        self.rows = self.surface.tree.elements(&self.rows);
         let begun = Instant::now();
         self.reader.show(&self.rows, &self.surface.router.input.focus, RATIO, true);
         spent += begun.elapsed();
@@ -131,7 +129,7 @@ fn nothing_is_built_before_a_reader_asks() {
     assert!(game.reader.listening());
     game.reader.board.rest();
     game.frame();
-    assert!(!game.rows.to_string().contains("\"parent\""));
+    assert!(game.rows.iter().all(|row| row.parent.is_none()));
 }
 #[test]
 fn a_tree_says_what_the_player_sees() {
@@ -234,9 +232,10 @@ fn what_a_reader_asks_for_reaches_the_game() {
 fn text(value: &str, lines: &[(usize, usize)]) -> Text {
     let lines = lines.iter().enumerate().map(|(i, &(a, b))| {
         let n = (b - a).max(1) as f64;
-        json!({"from":a,"to":b,"bounds":{"x":10,"y":20*i,"width":n*8.,"height":20},"stops":(a..=b).map(|k|(k-a) as f64/n).collect::<Vec<_>>()})
+        Letters { from: a, to: b, bounds: [10., 20. * i as f32, n as f32 * 8., 20.], stops: (a..=b).map(|k| (k - a) as f64 / n).collect() }
     });
-    Text::new(&json!({"value":value,"multiline":true,"selection":{"anchor":0,"caret":3},"lines":lines.collect::<Vec<_>>()}), 1.)
+    let chosen = Chosen { anchor: 0, caret: 3, length: 0, utf16: Units { anchor: 0, caret: 0 }, composing: false };
+    Text::new(value, &chosen, true, &lines.collect::<Vec<_>>(), 1.)
 }
 #[test]
 fn text_moves_by_character_word_line_and_paragraph() {
@@ -651,9 +650,9 @@ mod appkit {
         let list = |game: &Game| {
             let begun = Instant::now();
             for _ in 0..20 {
-                std::hint::black_box(game.surface.tree.semantics());
+                std::hint::black_box(game.surface.tree.elements(&game.rows));
             }
-            (begun.elapsed() / 20, game.rows.as_array().unwrap().len())
+            (begun.elapsed() / 20, game.rows.len())
         };
         println!("nobody asks: {:?} a frame, and {:?} for the list", s.game.usual(), list(&s.game));
         assert!(!s.game.reader.listening() && s.game.usual() < Duration::from_millis(1));
