@@ -9,6 +9,8 @@ mod scene_tests;
 mod qualification;
 #[path="instrumentation_tests.rs"]
 mod instrumentation_tests;
+#[path="measure_tests.rs"]
+pub(super) mod measure_tests;
 use serde_json::json;
 
 fn build(root:&str,behavior:&str,batch:bool)->Project{

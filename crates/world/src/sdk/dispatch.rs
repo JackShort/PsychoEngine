@@ -8,6 +8,12 @@ const SDK_MARKER_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } els
 /// Minimum behavior batch owners before parallelizing read-only row assembly.
 const SDK_ROW_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 4 } else { 16 };
 
+/// Measures the steps of a dispatch in tests, see `measure_tests.rs`.
+#[cfg(test)]
+use super::tests::measure_tests::lap;
+#[cfg(not(test))]
+fn lap(_:&'static str){}
+
 /// A single read barrier shared by the world and every scheduled behavior.
 struct Turn<'a>{
     plan:&'a Plan,stage:&'a Stage,tick:u32,seed:u32,
@@ -275,8 +281,11 @@ impl<'a> Turn<'a>{
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
         let before=time();
+        lap("between calls");
         let mut world_scope=self.scope(module);
+        lap("scope");
         let view=self.frame(store,module,owners,mode)?;
+        lap("frame");
         let bytes=crate::json_byte_len(&view);
         self.bytes=self.bytes.checked_sub(bytes).ok_or("SDK per-tick data budget exceeded")?;
         world_scope.byte_budget=self.bytes;
@@ -284,13 +293,19 @@ impl<'a> Turn<'a>{
         // off both the normal play and the browser marker-only paths.
         let heap=temp.profile.capture.then(||rules.retained());
         let start=time();
+        lap("frame size");
         scene::begin(self.plan.config.behaviors.get(module),mode,self.plan.config.preserve_f32,world_scope)?;
         let mut timings=None;
+        lap("begin");
         let result=temp.profile.metrics.measure(module,&view,temp.clock,||match clock{
             Some(now)=>rules.timed_frame(&view,budget,now,&mut timings),
             None=>rules.bounded(&view,budget)
         });
+        #[cfg(test)]
+        super::tests::measure_tests::vm(timings);
+        lap("vm");
         let (result,queries,reads)=scene::end(result);
+        lap("end");
         self.bytes=self.bytes.saturating_sub(reads.read_bytes);
         let total_in_bytes=bytes+reads.read_bytes;
         let stop=time();
@@ -304,6 +319,7 @@ impl<'a> Turn<'a>{
             temp.profile.metrics.costs(json!({"hostPrepareMs":start-before,"dispatchMs":stop-start,
                 "inputBytes":total_in_bytes,"instructionBudget":budget,"vm":timings,"scene":queries}));
         }
+        lap("profile");
         let value=result.map_err(|e|{
             let script=self.plan.config.behaviors.get(module).map_or(self.plan.game_script.as_str(),|b|b.script.as_str());
             temp.profile.reject_call(module,script,mode,owners,budget);
@@ -311,6 +327,7 @@ impl<'a> Turn<'a>{
             format!("module {module}, script {script}, {mode}, {label} {} ({} rows, budget {budget}): {e}",owners[0],owners.len())
         })?;
         let output=Reply::read(value).map_err(|e|format!("{module} result: {e}"))?;
+        lap("read reply");
         if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
             return Err(format!("{module}: bad return ownership"))
         }
@@ -362,12 +379,15 @@ impl<'a> Turn<'a>{
     }
 }
 pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,seed:u32,rules:&mut impl OrderPolicy,temp:&mut Scratch,step:&mut Step,reload:bool)->Result<Value>{
+    lap("before");
     let stage=nav.stage.as_deref().ok_or("no scripted stage")?;
     let plan=stage.plan.as_ref().ok_or("missing SDK plan")?;
     let mut store=game.sdk.take().ok_or("missing SDK store")?;
     let mut pass=Turn::new(game,stage,plan,&mut store,frame,tick,seed,reload)?;
     let barrier=scene::Guard::enter(game,&store,nav,tick,seed)?;
+    lap("prepare");
     let (mut output,mut rows)=pass.invoke(&store,if reload{"reload"}else{"step"},&Set::new(),rules,temp)?;
+    lap("between calls");
     let destroyed=commit::destroyed(&store,stage,&rows)?;
     if !destroyed.is_empty(){
         let (_,finalizers)=pass.invoke(&store,"destroy",&destroyed,rules,temp)?;
@@ -380,7 +400,9 @@ pub(crate) fn dispatch(game:&mut Arcade,frame:Value,nav:&Navigation,tick:u32,see
     drop(pass);
     let reservation=barrier.finish()?;
     let mut validate=commit::Changeset::new(&mut store,game,nav,plan,stage,step,tick,seed,&mut output,reservation)?;
+    lap("prepare commit");
     validate.apply(rows,reload,&mut temp.profile)?;
+    lap("commit");
     game.sdk=Some(store);
     Ok(output)
 }
