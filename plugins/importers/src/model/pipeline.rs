@@ -142,6 +142,9 @@ struct Source {
     vertices: usize,
     morph_samples: usize,
     images: BTreeMap<String, image::RgbaImage>,
+    /// What the last material's images became. Several materials often share
+    /// one set, and encoding it is the slowest part of an import.
+    packed: maps::Packed,
     image_edge: u32,
     maps: Vec<Vec<u8>>,
     warnings: BTreeSet<String>,

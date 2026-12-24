@@ -344,3 +344,33 @@ fn virtual_cutouts_keep_their_covered_area_and_emissive_maps_follow_their_colour
     assert_eq!(surfaces::virtual_edge(&json!({}), 8192, 8192, material::ALPHA | material::MODEL), Some(8192));
     assert_eq!(surfaces::virtual_edge(&json!({}), 4096, 4096, material::ALPHA | material::CUTOUT | material::MODEL), Some(4096));
 }
+
+/// Materials that share images are encoded once. What one of them changes must
+/// still show, whichever came before it.
+#[test]
+fn materials_in_a_row_get_what_each_would_get_alone() {
+    let image = |seed: u32| RgbaImage::from_fn(1024, 1024, |x, y| Rgba([(x / 4 + seed) as u8, (y / 4) as u8, ((x ^ y) / 8) as u8, 255]));
+    let cook = |source: &mut Source, name: &str, change: &str, flip: bool| {
+        let seed = |what: &str| if what == change { 40 } else { 0 };
+        let settings = json!({"textureEdge":1024,"virtual":true,"flipGreen":flip});
+        let (map, fallback) = maps::load(source, &settings, name, |s| {
+            let read = |seed: u32| image::imageops::resize(&image(seed), s.image_edge, s.image_edge, image::imageops::FilterType::Triangle);
+            let data = surfaces::Maps { color: Some(read(seed("color"))), ao: Some(read(seed("occlusion"))), ..Default::default() };
+            Ok(maps::Textures { data, height: Some(read(seed("height"))), ..Default::default() })
+        })
+        .unwrap();
+        let finish = map.cook(source, Finish::default(), &settings, name, fallback).unwrap();
+        [finish.texture, finish.relief_map].map(|t| source.maps[t.unwrap() as usize].clone())
+    };
+    let mut row = Source::default();
+    let mut all = std::collections::BTreeSet::new();
+    let list = [("a", "", false), ("b", "", false), ("c", "height", false), ("d", "occlusion", false), ("e", "color", false), ("f", "color", true)];
+    for (name, change, flip) in list {
+        let here = cook(&mut row, name, change, flip);
+        assert!(here == cook(&mut Source::default(), name, change, flip), "{name} {change} {flip}");
+        all.insert(here);
+    }
+    assert_eq!(all.len(), 5);
+    let tiles = material::tiled::stream_pages(all.first().unwrap()[1].as_slice()).unwrap();
+    assert!(!tiles.is_empty(), "the relief has tiles");
+}

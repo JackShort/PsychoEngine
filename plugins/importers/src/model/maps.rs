@@ -218,6 +218,48 @@ fn encode(
     options["textureEdge"] = json!(limit);
     maps.encode_with(0, flags, &options, base)
 }
+/// The last colour set, relief and relief tiles that were encoded, each under
+/// a digest of all that it was made from. The images themselves would take
+/// hundreds of megabytes.
+#[derive(Default)]
+pub(super) struct Packed([Option<(blake3::Hash, Vec<u8>)>; 3]);
+impl Packed {
+    fn last(&mut self, kind: usize, key: blake3::Hash, make: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+        if let Some((_, bytes)) = self.0[kind].as_ref().filter(|p| p.0 == key) {
+            return Ok(bytes.clone());
+        }
+        self.0[kind] = None;
+        let bytes = make()?;
+        self.0[kind] = Some((key, bytes.clone()));
+        Ok(bytes)
+    }
+    /// `encode`, or its last result when everything it reads is the same.
+    fn encode(&mut self, maps: Maps, base: Option<Maps>, flags: u32, settings: Value, limit: u32) -> Result<Vec<u8>> {
+        let images = |m: &Maps| digest([&m.color, &m.normal, &m.orm, &m.roughness, &m.metallic, &m.ao, &m.alpha].map(Option::as_ref));
+        let key = format!("{} {:?} {flags} {settings} {limit}", images(&maps), base.as_ref().map(images));
+        self.last(0, blake3::hash(key.as_bytes()), || encode(&maps, base.as_ref(), flags, &settings, limit))
+    }
+    fn relief(&mut self, relief: &Relief) -> Result<Vec<u8>> {
+        self.last(1, relief.digest(0), || relief.encode())
+    }
+    fn relief_tiles(&mut self, relief: &Relief, edge: u32) -> Result<Vec<u8>> {
+        self.last(2, relief.digest(edge), || relief.encode_virtual(edge))
+    }
+}
+fn joined<T>(thread: std::thread::ScopedJoinHandle<T>) -> T {
+    thread.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+/// Every image with its size, in this order.
+fn digest<const N: usize>(images: [Option<&RgbaImage>; N]) -> blake3::Hash {
+    // Each is up to 256 megabytes.
+    const PART: usize = 16 << 20;
+    let sizes = images.map(|i| i.map(RgbaImage::dimensions));
+    let parts = std::thread::scope(|s| {
+        let parts: Vec<_> = images.into_iter().flatten().flat_map(|i| i.as_raw().chunks(PART)).map(|part| s.spawn(|| blake3::hash(part))).collect();
+        parts.into_iter().map(joined).collect::<Vec<_>>()
+    });
+    blake3::hash(format!("{sizes:?} {parts:?}").as_bytes())
+}
 fn prepare_color(maps: &mut Maps, alpha: bool) {
     let color = maps
         .color
@@ -230,7 +272,7 @@ fn prepare_color(maps: &mut Maps, alpha: bool) {
 }
 
 /// `KHR_materials_anisotropy`, or the `anisotropy` setting of a material.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct Anisotropy {
     /// 0 to 1. Roughness along the direction grows towards 1 by its square.
     pub strength: f32,
@@ -277,6 +319,14 @@ pub(super) struct Relief {
     pub regions: Option<Option<RgbaImage>>,
 }
 impl Relief {
+    /// Of all that it is encoded from, for tiles of `edge`.
+    fn digest(&self, edge: u32) -> blake3::Hash {
+        let Self { occlusion, height, anisotropy, mask, scattering, cavity, regions } = self;
+        let direction = anisotropy.as_ref().and_then(|a| a.map.as_ref());
+        let images = digest([occlusion.as_ref(), height.as_ref(), direction, mask.as_ref(), scattering.as_ref(), cavity.as_ref(), regions.as_ref().and_then(Option::as_ref)]);
+        let turn = anisotropy.as_ref().map(|a| [a.strength, a.rotation].map(f32::to_bits));
+        blake3::hash(format!("{images} {turn:?} {} {edge}", regions.is_some()).as_bytes())
+    }
     /// One tile per conventional edge, as for a colour map without opacity.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut out = vec![];
@@ -317,8 +367,10 @@ impl Relief {
     fn planes(&self, n: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let (sin, cos) = self.anisotropy.as_ref().map_or((0., 1.), |a| a.rotation.sin_cos());
         let resize = |img: Option<&RgbaImage>| img.map(|img| image::imageops::resize(img, n, n, FilterType::Triangle));
-        let occlusion = resize(self.occlusion.as_ref());
-        let height = resize(self.height.as_ref());
+        let (occlusion, height) = std::thread::scope(|s| {
+            let height = s.spawn(|| resize(self.height.as_ref()));
+            (resize(self.occlusion.as_ref()), joined(height))
+        });
         let direction = resize(self.anisotropy.as_ref().and_then(|a| a.map.as_ref()));
         let mask = resize(self.mask.as_ref());
         let (scattering, cavity) = (resize(self.scattering.as_ref()), resize(self.cavity.as_ref()));
@@ -884,13 +936,8 @@ impl Textures {
             let options = json!({"roughness":1.,"metallic":1.,"flipGreen":settings.flag("flipGreen"),
                 "gain":settings["gain"].as_f64().unwrap_or(1.),
                 "virtual":option("virtual").is_some_and(|v| v == true)});
-            let raw = encode(
-                m,
-                fallback.as_ref().map(|t| &t.data),
-                flags,
-                &options,
-                source.image_edge,
-            )?;
+            let base = fallback.as_mut().map(|t| std::mem::take(&mut t.data));
+            let raw = source.packed.encode(std::mem::take(m), base, flags, options, source.image_edge)?;
             // Include AO, gain and separate opacity maps in the proxy color.
             let tile = art::material::parse(&raw).map_err(anyhow::Error::msg)?[0]
                 .decode()
@@ -904,14 +951,14 @@ impl Textures {
             let layer = source.texture(raw)?;
             finish.texture = Some(layer);
             if let Some((relief, large)) = relief {
-                let mut bytes = relief.encode()?;
+                let mut bytes = source.packed.relief(&relief)?;
                 // Under a virtual colour map the relief streams as tiles too,
                 // at the colour's edge or its own if smaller, so parallax
                 // and colour agree tile by tile.
                 if let (Some(colour), Some(large)) = (colour_edge, large.as_ref()) {
                     let limit = large.edge().min(colour);
                     if let Some(edge) = art::material::tiled::VIRTUAL_EDGES.into_iter().rev().find(|e| *e <= limit) {
-                        bytes.extend(large.encode_virtual(edge)?);
+                        bytes.extend(source.packed.relief_tiles(large, edge)?);
                     }
                 }
                 let sharp = relief.encode_skin(skin_edge.min(source.image_edge))?;
@@ -1043,11 +1090,22 @@ impl Textures {
         Ok(finish)
     }
 }
+/// Colour, normal and material maps at 2048, with their smaller copies.
+const KEPT_IMAGES: usize = 64 * 1024 * 1024;
+/// Or as many as one material has, however large they are read. Otherwise a
+/// model whose materials share a set reads it again for each of them.
+const KEPT_SET: usize = 4;
+/// Images are read at the conventional size and at the chosen one, and each
+/// size has this room for itself.
+fn room(edge: u32) -> usize {
+    KEPT_IMAGES.max(KEPT_SET * 4 * (edge as usize).pow(2))
+}
 impl Source {
     /// Reuse downsampled maps across a model's materials. Archive references,
     /// embedded FBX data and GLB buffer views all share this content cache.
     pub(super) fn decode(&mut self, bytes: &[u8]) -> Result<RgbaImage> {
-        let key = format!("{}-{}", self.image_edge, world::digest(bytes));
+        let size = format!("{}-", self.image_edge);
+        let key = format!("{size}{}", world::digest(bytes));
         if let Some(image) = self.images.get(&key) {
             return Ok(image.clone());
         }
@@ -1056,8 +1114,8 @@ impl Source {
         } else {
             decode(bytes)?
         };
-        let cached: usize = self.images.values().map(|v| v.as_raw().len()).sum();
-        if self.images.len() < 32 && cached + image.as_raw().len() <= 32 * 1024 * 1024 {
+        let cached: usize = self.images.iter().filter(|(k, _)| k.starts_with(&size)).map(|(_, v)| v.as_raw().len()).sum();
+        if self.images.len() < 32 && cached + image.as_raw().len() <= room(self.image_edge) {
             self.images.insert(key, image.clone());
         }
         Ok(image)

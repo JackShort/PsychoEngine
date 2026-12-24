@@ -69,12 +69,18 @@ fn grey(data:&[u8],n:u32,quality:u8)->Result<Vec<u8>>{
 }
 pub fn encode(edge:u32,slot:u32,flags:u32,rgb:&[u8],response:&[u8],extra:&[u8])->Result<Vec<u8>>{
     let mut out=b"MAT1".to_vec();
-    let base=jpg(rgb,edge,89)?;let material=jpg(response,edge,88)?;
-    let alpha=miniz_oxide::deflate::compress_to_vec(extra,5);
+    let deflate=||miniz_oxide::deflate::compress_to_vec(extra,5);
+    let (base,material,alpha)=if edge<1024{(jpg(rgb,edge,89)?,jpg(response,edge,88)?,deflate())}else{
+        std::thread::scope(|s|{
+            let base=s.spawn(||jpg(rgb,edge,89));let material=s.spawn(||jpg(response,edge,88));let alpha=deflate();
+            Ok::<_,anyhow::Error>((joined(base)?,joined(material)?,alpha))
+        })?
+    };
     for n in [slot,edge,flags,base.len()as u32,material.len()as u32,alpha.len()as u32]{out.extend_from_slice(&n.to_le_bytes())}
     out.extend(base);out.extend(material);out.extend(alpha);Ok(out)
 }
-#[derive(Default)]
+fn joined<T>(thread:std::thread::ScopedJoinHandle<T>)->T{thread.join().unwrap_or_else(|e|std::panic::resume_unwind(e))}
+#[derive(Default,PartialEq)]
 pub struct Maps{
     pub color:Option<RgbaImage>,pub normal:Option<RgbaImage>,pub orm:Option<RgbaImage>,
     pub roughness:Option<RgbaImage>,pub metallic:Option<RgbaImage>,pub ao:Option<RgbaImage>,pub alpha:Option<RgbaImage>,
@@ -157,10 +163,11 @@ impl Maps{
         let factor=settings["roughness"].as_f64().unwrap_or(0.74).clamp(0.,1.)as f32;
         let default_m=settings["metallic"].as_f64().unwrap_or(0.).clamp(0.,1.)as f32;
         let resize=|img:&Option<RgbaImage>|img.as_ref().map(|img|image::imageops::resize(img,n,n,FilterType::Triangle));
-        let base=resize(&self.color).context("missing albedo image")?;
-        let norm=resize(&self.normal);
-        let orm=resize(&self.orm);
-        let ao=resize(&self.ao);let rough=resize(&self.roughness);let metal=resize(&self.metallic);let alpha=resize(&self.alpha);
+        let sources=[&self.color,&self.normal,&self.orm,&self.ao,&self.roughness,&self.metallic,&self.alpha];
+        let [base,norm,orm,ao,rough,metal,alpha]=if n<1024{sources.map(resize)}else{
+            std::thread::scope(|s|sources.map(|image|image.is_some().then(||s.spawn(||resize(image)))).map(|t|t.and_then(joined)))
+        };
+        let base=base.context("missing albedo image")?;
         let mut rgb=vec![];let mut response=vec![];let mut extra=vec![];
         for (x,y,b)in base.enumerate_pixels(){
             let pixel=|m:&Option<RgbaImage>,d:[u8;4]|m.as_ref().map_or(d,|img|img.get_pixel(x,y).0);
@@ -228,29 +235,35 @@ pub fn tile_pages(edge:u32,flags:u32,relief:bool,mut planes:impl FnMut(u32)->Res
 fn cut_level(edge:u32,level:u32,flags:u32,relief:bool,color:&[u8],params:&[u8])->Result<Vec<u8>>{
     use material::tiled::{self,SLOT};
     let n=edge>>level;
-    let mut out=vec![];
-    {
-        let side=tiled::side(edge,level);
-        let span=tiled::tiles(edge,level)/side;
-        for gy in 0..span{for gx in 0..span{
-            let mut tiles=Vec::with_capacity((side*side)as usize);
-            for ty in gy*side..(gy+1)*side{for tx in gx*side..(gx+1)*side{
-                let a=tiled::window(&color,n,tx,ty);let b=tiled::window(&params,n,tx,ty);
-                let mut c3=Vec::with_capacity((SLOT*SLOT*3)as usize);let mut r3=Vec::with_capacity(c3.capacity());
-                let mut e2=Vec::with_capacity((SLOT*SLOT*2)as usize);
-                let mut height=Vec::with_capacity(if relief{(SLOT*SLOT)as usize}else{0});
-                for (p,q) in a.chunks_exact(4).zip(b.chunks_exact(4)){
-                    c3.extend_from_slice(&p[..3]);r3.extend_from_slice(&q[..3]);
-                    if relief{height.push(p[3]);e2.extend([255,q[3]])}else{e2.extend([p[3],q[3]])}
-                }
-                let mut tile=vec![jpg(&c3,SLOT,89)?,jpg(&r3,SLOT,88)?,miniz_oxide::deflate::compress_to_vec(&e2,5)];
-                if relief{tile.push(grey(&height,SLOT,RELIEF_QUALITY)?)}
-                tiles.push(tile);
-            }}
-            out.extend(tiled::write_page(edge,level,gx,gy,flags,&tiles));
+    let side=tiled::side(edge,level);
+    let span=tiled::tiles(edge,level)/side;
+    let cut=|at:&u32|{
+        let (gx,gy)=(at%span,at/span);
+        let mut tiles=Vec::with_capacity((side*side)as usize);
+        for ty in gy*side..(gy+1)*side{for tx in gx*side..(gx+1)*side{
+            let a=tiled::window(&color,n,tx,ty);let b=tiled::window(&params,n,tx,ty);
+            let mut c3=Vec::with_capacity((SLOT*SLOT*3)as usize);let mut r3=Vec::with_capacity(c3.capacity());
+            let mut e2=Vec::with_capacity((SLOT*SLOT*2)as usize);
+            let mut height=Vec::with_capacity(if relief{(SLOT*SLOT)as usize}else{0});
+            for (p,q) in a.chunks_exact(4).zip(b.chunks_exact(4)){
+                c3.extend_from_slice(&p[..3]);r3.extend_from_slice(&q[..3]);
+                if relief{height.push(p[3]);e2.extend([255,q[3]])}else{e2.extend([p[3],q[3]])}
+            }
+            let mut tile=vec![jpg(&c3,SLOT,89)?,jpg(&r3,SLOT,88)?,miniz_oxide::deflate::compress_to_vec(&e2,5)];
+            if relief{tile.push(grey(&height,SLOT,RELIEF_QUALITY)?)}
+            tiles.push(tile);
         }}
-    }
-    Ok(out)
+        Ok(tiled::write_page(edge,level,gx,gy,flags,&tiles))
+    };
+    // Every page is a picture by itself, so they are made side by side and
+    // written in order.
+    let pages:Vec<u32>=(0..span*span).collect();
+    let threads=std::thread::available_parallelism().map_or(1,|n|n.get()).min(8);
+    let made=std::thread::scope(|s|{
+        let parts:Vec<_>=pages.chunks(pages.len().div_ceil(threads).max(1)).map(|part|s.spawn(||part.iter().map(cut).collect::<Result<Vec<_>>>())).collect();
+        parts.into_iter().map(joined).collect::<Result<Vec<_>>>()
+    })?;
+    Ok(made.concat().concat())
 }
 fn find(files:&BTreeMap<String,Vec<u8>>,key:&str,choices:&[&str],a:&Value)->Result<Option<RgbaImage>>{
     if let Some(value)=a["maps"].get(key){
