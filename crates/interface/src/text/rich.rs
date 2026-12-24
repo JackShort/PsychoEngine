@@ -3,7 +3,6 @@
 use super::{Font, Fonts, Glyph, Icon, Line, Paragraph, Shapes};
 use crate::{Color, Set, layout::Text};
 use std::{ops::Range, rc::Rc};
-use unicode_bidi::{BidiInfo, Level};
 
 /// The character an inline icon occupies in the paragraph's text.
 pub const OBJECT: &str = "\u{fffc}";
@@ -88,87 +87,79 @@ impl Shaper<'_> {
             return line;
         }
         let mut tail = 0.;
-        let level = if self.rtl { Level::rtl() } else { Level::ltr() };
-        let bidi = BidiInfo::new(piece, Some(level));
-        for para in &bidi.paragraphs {
-            let (levels, visual) = bidi.visual_runs(para, para.range.clone());
-            for part in visual {
-                if part.is_empty() {
-                    continue;
+        for (part, rtl) in super::directions(piece, self.rtl) {
+            // Split the direction run where the style or the face changes.
+            let mut pieces = Vec::<(usize, Option<usize>, Range<usize>)>::new();
+            for (pos, ch) in piece[part.clone()].char_indices() {
+                let at = range.start + part.start + pos;
+                let run = self.run_at(at);
+                let font = if self.runs[run].style.icon.is_some() {
+                    None
+                } else {
+                    Some(self.face(run, ch))
+                };
+                let end = at + ch.len_utf8();
+                if let Some(last) = pieces.last_mut()
+                    && last.0 == run
+                    && last.1 == font
+                {
+                    last.2.end = end
+                } else {
+                    pieces.push((run, font, at..end))
                 }
-                let rtl = levels[part.start].is_rtl();
-                // Split the direction run where the style or the face changes.
-                let mut pieces = Vec::<(usize, Option<usize>, Range<usize>)>::new();
-                for (pos, ch) in piece[part.clone()].char_indices() {
-                    let at = range.start + part.start + pos;
-                    let run = self.run_at(at);
-                    let font = if self.runs[run].style.icon.is_some() {
-                        None
-                    } else {
-                        Some(self.face(run, ch))
-                    };
-                    let end = at + ch.len_utf8();
-                    if let Some(last) = pieces.last_mut()
-                        && last.0 == run
-                        && last.1 == font
-                    {
-                        last.2.end = end
-                    } else {
-                        pieces.push((run, font, at..end))
-                    }
-                }
-                if rtl {
-                    pieces.reverse()
-                }
-                for (run, font, bytes) in pieces {
-                    let style = &self.runs[run].style.text;
-                    let Some(font) = font else {
-                        // An icon is one em tall and centred on the line box
-                        // its own style would make.
-                        let first = self.preferred[run].first().copied().unwrap_or(0);
-                        let (own, base) = self.metrics(run, first);
-                        let [w, h] = self.runs[run].image;
-                        let height = style.size;
-                        let width = height * w as f32 / h.max(1) as f32;
-                        let tall = own.max(height);
-                        let base = base + (tall - own) * 0.5;
-                        for _ in self.text[bytes].chars() {
-                            above = above.max(base);
-                            below = below.max(tall - base);
-                            line.icons.push(Icon {
-                                run: run as u16,
-                                pos: [line.width, (tall - height) * 0.5 - base],
-                                size: [width, height],
-                            });
-                            line.width += width + style.letter;
-                            tail = style.letter;
-                        }
-                        continue;
-                    };
-                    let glyphs = self.shapes.shape(font, &self.text[bytes], rtl, &style.lang);
-                    let face = self.shapes.face(font);
-                    let scale = style.size / face.units_per_em() as f32;
-                    let base = (style.line
-                        + (face.ascender() as f32 + face.descender() as f32) * scale)
-                        * 0.5;
-                    above = above.max(base);
-                    below = below.max(style.line - base);
-                    for (g, p) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
-                        line.glyphs.push(Glyph {
-                            font,
-                            index: g.glyph_id as u16,
+            }
+            if rtl {
+                pieces.reverse()
+            }
+            for (run, font, bytes) in pieces {
+                let style = &self.runs[run].style.text;
+                let Some(font) = font else {
+                    // An icon is one em tall and centred on the line box
+                    // its own style would make.
+                    let first = self.preferred[run].first().copied().unwrap_or(0);
+                    let (own, base) = self.metrics(run, first);
+                    let [w, h] = self.runs[run].image;
+                    let height = style.size;
+                    let width = height * w as f32 / h.max(1) as f32;
+                    let tall = own.max(height);
+                    let base = base + (tall - own) * 0.5;
+                    for _ in self.text[bytes].chars() {
+                        above = above.max(base);
+                        below = below.max(tall - base);
+                        line.icons.push(Icon {
                             run: run as u16,
-                            pos: [
-                                line.width + p.x_offset as f32 * scale,
-                                -(p.y_offset as f32) * scale,
-                            ],
+                            pos: [line.width, (tall - height) * 0.5 - base],
+                            size: [width, height],
                         });
-                        if p.x_advance != 0 {
-                            line.width += p.x_advance as f32 * scale + style.letter;
-                            tail = style.letter;
-                        }
+                        line.width += width + style.letter;
+                        tail = style.letter;
+                    }
+                    continue;
+                };
+                let glyphs = self.shapes.shape(font, &self.text[bytes], rtl, &style.lang, None);
+                let face = self.shapes.face(font);
+                let scale = style.size / face.units_per_em() as f32;
+                let base = (style.line
+                    + (face.ascender() as f32 + face.descender() as f32) * scale)
+                    * 0.5;
+                above = above.max(base);
+                below = below.max(style.line - base);
+                for (g, p) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
+                    line.glyphs.push(Glyph {
+                        font,
+                        index: g.glyph_id as u16,
+                        run: run as u16,
+                        pos: [
+                            line.width + p.x_offset as f32 * scale,
+                            -(p.y_offset as f32) * scale,
+                        ],
+                    });
+                    if p.x_advance != 0 {
+                        line.width += p.x_advance as f32 * scale + style.letter;
+                        tail = style.letter;
                     }
                 }
+                self.shapes.done(glyphs);
             }
         }
         if !line.glyphs.is_empty() || !line.icons.is_empty() {

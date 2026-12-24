@@ -1,12 +1,20 @@
 //! Build-time glyph masks for restricted source assets. The player keeps only
 //! shaping metadata and alpha masks. No raw font file or outlines are shipped.
-use super::{Face, Result};
-use fontdue::{Font, Metrics};
+use super::{Face, Result, outline::Outlines};
+use std::rc::Rc;
 const MAGIC: &[u8] = b"UIRG0001";
 const MAX_CODEPOINTS: u32 = 262_144;
 const MAX_MASK_EDGE: usize = 4096;
 const MAX_EM: u16 = 256;
 
+/// Where a mask lies around the pen, in whole pixels. Y goes up.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Metrics {
+    pub xmin: i32,
+    pub ymin: i32,
+    pub width: usize,
+    pub height: usize,
+}
 #[derive(Clone)]
 struct Glyph {
     origin: [i16; 2],
@@ -20,19 +28,19 @@ pub struct Bitmap {
     pixels: Vec<u8>,
 }
 pub enum Raster {
-    Native(Box<Font>),
+    Native(Outlines),
     Masks(Bitmap),
 }
 impl Raster {
     pub fn glyph_count(&self) -> u16 {
         match self {
-            Self::Native(face) => face.glyph_count(),
+            Self::Native(face) => face.count(),
             Self::Masks(face) => face.glyphs.len() as u16,
         }
     }
     pub fn lookup_glyph_index(&self, ch: char) -> u16 {
         match self {
-            Self::Native(face) => face.lookup_glyph_index(ch),
+            Self::Native(face) => face.index(ch),
             Self::Masks(face) => face
                 .charset
                 .binary_search_by_key(&(ch as u32), |x| x.0)
@@ -42,35 +50,24 @@ impl Raster {
     }
     pub fn metrics_indexed(&self, id: u16, px: f32) -> Metrics {
         match self {
-            Self::Native(face) => face.metrics_indexed(id, px),
+            Self::Native(face) => face.metrics(id, px),
             Self::Masks(face) => face.metrics(id, px),
         }
     }
     pub fn rasterize_indexed(&self, id: u16, px: f32) -> (Metrics, Vec<u8>) {
         match self {
-            Self::Native(face) => face.rasterize_indexed(id, px),
+            Self::Native(face) => face.mask(id, px),
             Self::Masks(face) => face.render(id, px),
         }
     }
-    pub fn load(bytes: Vec<u8>, name: &str) -> Result<(Vec<u8>, Self)> {
+    pub fn load(bytes: Vec<u8>, name: &str) -> Result<(Rc<Vec<u8>>, Self)> {
         if let Some(input) = bytes.strip_prefix(MAGIC) {
             let (layout, bitmap) = Bitmap::read(input)?;
-            return Ok((layout, Self::Masks(bitmap)));
+            return Ok((Rc::new(layout), Self::Masks(bitmap)));
         }
-        let face =
-            Face::from_slice(&bytes, 0).ok_or_else(|| format!("invalid font data {name}"))?;
-        if face.units_per_em() == 0 {
-            return Err(format!("font {name} has no units per em"));
-        }
-        let font = Font::from_bytes(
-            bytes.as_slice(),
-            fontdue::FontSettings {
-                load_substitutions: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|e| format!("font {name} {e}"))?;
-        Ok((bytes, Self::Native(Box::new(font))))
+        let bytes = Rc::new(bytes);
+        let outlines = Outlines::new(bytes.clone(), name)?;
+        Ok((bytes, Self::Native(outlines)))
     }
 }
 fn take<'a>(bytes: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
@@ -160,7 +157,6 @@ impl Bitmap {
             ymin: y.floor() as i32,
             width: ((x + w).ceil() - x.floor()) as usize,
             height: ((y + h).ceil() - y.floor()) as usize,
-            ..Default::default()
         }
     }
     fn render(&self, id: u16, px: f32) -> (Metrics, Vec<u8>) {
@@ -269,6 +265,33 @@ fn layout_tables(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
+/// The glyphs that a character or a substitution leads to. Many fonts hold
+/// others that no text can show.
+#[cfg(feature = "compiler")]
+fn reachable(face: &Face, charset: &[(u32, u16)]) -> std::collections::HashSet<u16> {
+    use rustybuzz::ttf_parser::{gsub::{SingleSubstitution, SubstitutionSubtable as Table}, opentype_layout::Coverage};
+    let mut all: std::collections::HashSet<u16> = charset.iter().map(|(_, id)| *id).collect();
+    all.insert(0);
+    let lookups = face.tables().gsub.into_iter().flat_map(|gsub| gsub.lookups);
+    for table in lookups.flat_map(|l| l.subtables.into_iter::<Table>()) {
+        match table {
+            Table::Single(SingleSubstitution::Format1 { coverage, delta }) => {
+                let to = |id: u16| id.wrapping_add_signed(delta);
+                match coverage {
+                    Coverage::Format1 { glyphs } => all.extend(glyphs.into_iter().map(|id| to(id.0))),
+                    Coverage::Format2 { records } => all.extend(records.into_iter().flat_map(|r| r.start.0..=r.end.0).map(to)),
+                }
+            }
+            Table::Single(SingleSubstitution::Format2 { substitutes, .. }) => all.extend(substitutes.into_iter().map(|id| id.0)),
+            Table::Multiple(t) => all.extend(t.sequences.into_iter().flat_map(|s| s.substitutes).map(|id| id.0)),
+            Table::Alternate(t) => all.extend(t.alternate_sets.into_iter().flat_map(|s| s.alternates).map(|id| id.0)),
+            Table::Ligature(t) => all.extend(t.ligature_sets.into_iter().flatten().map(|l| l.glyph.0)),
+            Table::ReverseChainSingle(t) => all.extend(t.substitutes.into_iter().map(|id| id.0)),
+            _ => {}
+        }
+    }
+    all
+}
 #[cfg(feature = "compiler")]
 pub fn bake(bytes: &[u8], em: u16) -> Result<Vec<u8>> {
     if bytes.len() > super::MAX_FONT_BYTES || !(32..=MAX_EM).contains(&em) {
@@ -283,23 +306,23 @@ pub fn bake(bytes: &[u8], em: u16) -> Result<Vec<u8>> {
     };
     let mut out = MAGIC.to_vec();
     out.extend_from_slice(&em.to_le_bytes());
-    out.extend_from_slice(&font.glyph_count().to_le_bytes());
-    let mut charset = font
-        .chars()
-        .iter()
-        .map(|(&c, g)| (c as u32, g.get()))
+    out.extend_from_slice(&font.count().to_le_bytes());
+    let charset = ('\0'..=char::MAX)
+        .map(|c| (c as u32, font.index(c)))
+        .filter(|(_, id)| *id != 0)
         .collect::<Vec<_>>();
-    charset.sort_unstable();
     out.extend_from_slice(&(charset.len() as u32).to_le_bytes());
     out.extend_from_slice(&(layout.len() as u32).to_le_bytes());
     out.extend_from_slice(&layout);
-    for (cp, gid) in charset {
+    for (cp, gid) in &charset {
         out.extend_from_slice(&cp.to_le_bytes());
         out.extend_from_slice(&gid.to_le_bytes());
     }
+    let face = Face::from_slice(bytes, 0).ok_or("invalid font data")?;
+    let shown = reachable(&face, &charset);
     let mut mask = Vec::new();
-    for i in 0..font.glyph_count() {
-        let m = font.metrics_indexed(i, em as f32);
+    for i in 0..font.count() {
+        let m = if shown.contains(&i) { font.metrics(i, em as f32) } else { Metrics::default() };
         if m.width > MAX_MASK_EDGE
             || m.height > MAX_MASK_EDGE
             || i16::try_from(m.xmin).is_err()
@@ -322,7 +345,7 @@ pub fn bake(bytes: &[u8], em: u16) -> Result<Vec<u8>> {
             out.extend_from_slice(&x.to_le_bytes())
         }
         if m.width > 0 && m.height > 0 {
-            mask.extend(font.rasterize_indexed(i, em as f32).1);
+            mask.extend(font.mask(i, em as f32).1);
         }
     }
     out.extend(mask);

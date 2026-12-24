@@ -483,8 +483,9 @@ Input and `ui.reload` need a control attachment. Build the replacement revision 
 
 - Up to 4 pages fill before anything has to go. Then glyphs make room that the last 240 changed frames did not show, the longest unused first.
 - If that is not enough, the pages grow to at most 16 (64 MiB). Pages that are no longer needed go again, one every 240 changed frames.
-- A screen with 5,000 different ideographs in 16 px and 24 px, 10,000 glyphs in all, takes 2 pages at pixel ratio 1 and 5 at 2. Its first frame takes about 0.1 s, because every letter has to be laid out and drawn, and later ones 1 to 2 ms.
+- A screen with 5,000 different ideographs in 16 px and 24 px, 10,000 glyphs in all, takes 2 pages at pixel ratio 1 and 5 at 2. Its first frame takes about 50 ms, because every letter has to be laid out and drawn, and later ones 1 to 2 ms.
 - Lines that are scrolled out of sight take none.
+- The outline of a letter is read when it is first drawn. So a font with tens of thousands of glyphs opens in about 30 ms, nearly all of it for unpacking, and takes little more memory than its file.
 
 `draw.glyphPages` and `draw.glyphPixels` give the pages and the texels in use, and `draw.glyphs` the number of glyphs.
 

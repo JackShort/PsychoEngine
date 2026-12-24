@@ -6,6 +6,7 @@ use std::{ops::Range, rc::Rc};
 use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 mod atlas;
+mod outline;
 mod rich;
 pub use rich::{OBJECT, Run, Style};
 pub use atlas::Raster;
@@ -18,7 +19,7 @@ pub const MAX_CACHE_ENTRIES: usize = 8192;
 pub const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub struct Font {
     pub name: String,
-    bytes: Vec<u8>,
+    bytes: Rc<Vec<u8>>,
     pub raster: Raster,
 }
 /// Shapes the pieces of one paragraph. To read a face and to plan for a script
@@ -26,22 +27,38 @@ pub struct Font {
 struct Shapes<'a> {
     fonts: &'a [Font],
     faces: Vec<Option<Face<'a>>>,
+    /// Its memory serves the next piece. A new one costs more than a word.
+    buffer: UnicodeBuffer,
     plans: Vec<(usize, Direction, Script, Option<Language>, ShapePlan)>,
 }
 impl<'a> Shapes<'a> {
     fn new(fonts: &'a [Font]) -> Self {
-        Self { fonts, faces: vec![None; fonts.len()], plans: vec![] }
+        Self { fonts, faces: vec![None; fonts.len()], buffer: UnicodeBuffer::new(), plans: vec![] }
     }
     fn face(&mut self, font: usize) -> &Face<'a> {
         self.faces[font].get_or_insert_with(|| Face::from_slice(&self.fonts[font].bytes, 0).unwrap())
     }
-    fn shape(&mut self, font: usize, text: &str, rtl: bool, lang: &str) -> GlyphBuffer {
+    /// The script that the shaper takes a text for, if its characters tell.
+    fn script(&mut self, text: &str) -> Option<Script> {
+        let mut buffer = std::mem::take(&mut self.buffer);
+        buffer.push_str(text);
+        buffer.guess_segment_properties();
+        let script = buffer.script();
+        buffer.clear();
+        self.buffer = buffer;
+        (script != rustybuzz::script::UNKNOWN).then_some(script)
+    }
+    /// Without a script it is the one that the text is taken for.
+    fn shape(&mut self, font: usize, text: &str, rtl: bool, lang: &str, script: Option<Script>) -> GlyphBuffer {
         let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
-        let mut buffer = UnicodeBuffer::new();
+        let mut buffer = std::mem::take(&mut self.buffer);
         buffer.push_str(text);
         buffer.set_direction(direction);
         if let Ok(lang) = lang.parse() {
             buffer.set_language(lang)
+        }
+        if let Some(script) = script {
+            buffer.set_script(script)
         }
         buffer.guess_segment_properties();
         let (script, lang) = (buffer.script(), buffer.language());
@@ -54,6 +71,171 @@ impl<'a> Shapes<'a> {
         });
         rustybuzz::shape_with_plan(self.faces[font].as_ref().unwrap(), &self.plans[at].4, buffer)
     }
+    /// Give back what `shape` returned.
+    fn done(&mut self, glyphs: GlyphBuffer) {
+        self.buffer = glyphs.clear();
+    }
+}
+/// A glyph as the shaper left it, in units of its font.
+struct Shaped {
+    byte: usize,
+    index: u16,
+    advance: i32,
+    offset: [i32; 2],
+    /// The text before it can go without a change to this glyph or the next.
+    clean: bool,
+}
+fn shaped(glyphs: &GlyphBuffer) -> impl Iterator<Item = Shaped> {
+    glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()).map(|(g, p)| Shaped {
+        byte: g.cluster as usize,
+        index: g.glyph_id as u16,
+        advance: p.x_advance,
+        offset: [p.x_offset, p.y_offset],
+        clean: !g.unsafe_to_break(),
+    })
+}
+/// Shapes the lines of a paragraph in one style. Most lines are shaped once as
+/// a whole, and their words and wrapped parts cut out of that, wherever the
+/// shaper says that a cut changes nothing.
+struct Plain<'a> {
+    shapes: Shapes<'a>,
+    style: &'a Text,
+    preferred: Vec<usize>,
+    missing: Set<char>,
+    /// The line that `line` and `width` take their ranges from.
+    text: &'a str,
+    /// Its font, if there is one for all of it and it runs from left to right.
+    font: Option<usize>,
+    /// The line in each script that one of its parts begins with.
+    whole: Vec<(Script, Vec<Shaped>)>,
+}
+impl<'a> Plain<'a> {
+    fn face(&mut self, ch: char) -> usize {
+        let fonts = self.shapes.fonts;
+        let mut order = self.preferred.iter().copied().chain(0..fonts.len());
+        order.find(|i| fonts[*i].raster.lookup_glyph_index(ch) != 0).unwrap_or_else(|| {
+            if !ch.is_control() && !matches!(ch, '\u{200d}' | '\u{200c}' | '\u{fe0f}') {
+                self.missing.insert(ch);
+            }
+            self.preferred.first().copied().unwrap_or(0)
+        })
+    }
+    fn begin(&mut self, text: &'a str) {
+        self.text = text;
+        self.whole.clear();
+        self.font = None;
+        if !self.style.rtl && text.chars().all(left_to_right) && !self.shapes.fonts.is_empty() {
+            let mut fonts = text.chars().map(|ch| self.face(ch)).collect::<Vec<_>>();
+            fonts.dedup();
+            self.font = (fonts.len() == 1).then(|| fonts[0]);
+        }
+    }
+    /// The glyphs of a part of the line, if it can be cut out of the whole.
+    fn cut(&mut self, part: &Range<usize>) -> Option<&[Shaped]> {
+        let font = self.font?;
+        let script = self.shapes.script(&self.text[part.clone()])?;
+        let known = self.whole.iter().position(|(s, _)| *s == script);
+        let at = known.unwrap_or_else(|| {
+            let glyphs = self.shapes.shape(font, self.text, false, &self.style.lang, Some(script));
+            self.whole.push((script, shaped(&glyphs).collect()));
+            self.shapes.done(glyphs);
+            self.whole.len() - 1
+        });
+        let glyphs = &self.whole[at].1;
+        let [from, to] = [part.start, part.end].map(|byte| {
+            let at = glyphs.partition_point(|g| g.byte < byte);
+            let edge = byte == 0 || byte == self.text.len();
+            (edge || glyphs.get(at).is_some_and(|g| g.byte == byte && g.clean)).then_some(at)
+        });
+        glyphs.get(from?..to?).filter(|g| !g.is_empty())
+    }
+    /// How wide a part of the line is on its own.
+    fn width(&mut self, part: Range<usize>) -> f32 {
+        let Some(font) = self.font else { return self.shape(&self.text[part]).width };
+        let (scale, _) = self.scale(font);
+        let letter = self.style.letter;
+        let Some(glyphs) = self.cut(&part) else { return self.shape(&self.text[part]).width };
+        let steps = glyphs.iter().filter(|g| g.advance != 0);
+        (steps.fold(0., |width, g| width + (g.advance as f32 * scale + letter)) - letter).max(0.)
+    }
+    /// A part of the line as a line of its own. Its bytes count from its start.
+    fn line(&mut self, part: Range<usize>) -> Line {
+        let Some(font) = self.font else { return self.shape(&self.text[part]) };
+        let scale = self.scale(font);
+        let style = self.style;
+        let Some(glyphs) = self.cut(&part) else { return self.shape(&self.text[part]) };
+        let mut line = Line::default();
+        line.glyphs.reserve_exact(glyphs.len());
+        for g in glyphs {
+            line.add(font, scale, style, false, g, g.byte - part.start);
+        }
+        line.finish(style);
+        line
+    }
+    /// Pixels per unit of a font, and how far below the top its baseline sits.
+    fn scale(&mut self, font: usize) -> (f32, f32) {
+        let style = self.style;
+        let face = self.shapes.face(font);
+        let scale = style.size / face.units_per_em() as f32;
+        (scale, (style.line + (face.ascender() as f32 + face.descender() as f32) * scale) * 0.5)
+    }
+    fn shape(&mut self, text: &str) -> Line {
+        let mut line = Line::default();
+        if text.is_empty() || self.shapes.fonts.is_empty() {
+            return line;
+        }
+        for (run, rtl) in directions(text, self.style.rtl) {
+            let mut spans = Vec::<(usize, Range<usize>)>::new();
+            for (pos, ch) in text[run.clone()].char_indices() {
+                let font = self.face(ch);
+                let offset = run.start + pos;
+                let end = offset + ch.len_utf8();
+                if let Some((base, part)) = spans.last_mut()
+                    && *base == font
+                {
+                    part.end = end
+                } else {
+                    spans.push((font, offset..end))
+                }
+            }
+            if rtl {
+                spans.reverse()
+            }
+            for (font, part) in spans {
+                let glyphs = self.shapes.shape(font, &text[part.clone()], rtl, &self.style.lang, None);
+                let scale = self.scale(font);
+                for g in shaped(&glyphs) {
+                    line.add(font, scale, self.style, rtl, &g, part.start + g.byte);
+                }
+                self.shapes.done(glyphs);
+            }
+        }
+        line.finish(self.style);
+        line
+    }
+}
+/// Characters that run from left to right, or that follow such text. The
+/// ranges hold no others, but not all of them.
+fn left_to_right(ch: char) -> bool {
+    match ch {
+        '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' => false,
+        '\0'..'\u{590}' | '\u{2010}'..='\u{2027}' | '\u{2e80}'..='\u{d7ff}' | '\u{ff00}'..='\u{ffef}' => true,
+        _ => false,
+    }
+}
+/// The parts of a text that run in one direction, from left to right as they
+/// are seen, and whether each runs from right to left.
+fn directions(text: &str, rtl: bool) -> Vec<(Range<usize>, bool)> {
+    if !rtl && text.chars().all(left_to_right) {
+        return vec![(0..text.len(), false)];
+    }
+    let bidi = BidiInfo::new(text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
+    let mut all = vec![];
+    for para in &bidi.paragraphs {
+        let (levels, runs) = bidi.visual_runs(para, para.range.clone());
+        all.extend(runs.into_iter().filter(|r| !r.is_empty()).map(|r| (r.clone(), levels[r.start].is_rtl())));
+    }
+    all
 }
 #[derive(Clone, Default, Debug)]
 pub struct Glyph {
@@ -78,6 +260,47 @@ pub struct Line {
     /// soft wrap keeps the hanging spaces after `shaped` in the range.
     pub(crate) range: Range<usize>,
     pub(crate) shaped: usize,
+}
+impl Line {
+    /// Set a glyph behind the others. `byte` is where its text begins.
+    fn add(&mut self, font: usize, (scale, baseline): (f32, f32), style: &Text, rtl: bool, g: &Shaped, byte: usize) {
+        let start = self.width;
+        self.glyphs.push(Glyph {
+            font,
+            index: g.index,
+            run: 0,
+            pos: [start + g.offset[0] as f32 * scale, baseline - g.offset[1] as f32 * scale],
+        });
+        if g.advance != 0 {
+            self.width += g.advance as f32 * scale + style.letter
+        }
+        if !style.editable {
+            return;
+        }
+        if let Some(last) = self.clusters.last_mut().filter(|c| c.byte == byte) {
+            if rtl {
+                last.from = self.width;
+            } else {
+                last.to = self.width;
+            }
+        } else {
+            let (from, to) = if rtl { (self.width, start) } else { (start, self.width) };
+            self.clusters.push(Cluster { byte, from, to });
+        }
+    }
+    fn finish(&mut self, style: &Text) {
+        if !self.glyphs.is_empty() {
+            self.width = (self.width - style.letter).max(0.)
+        }
+        if let Some(last) = self.clusters.last_mut() {
+            if last.from > last.to {
+                last.from = self.width;
+            } else {
+                last.to = self.width;
+            }
+            self.clusters.sort_unstable_by_key(|c| c.byte);
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Icon {
@@ -321,114 +544,16 @@ impl Fonts {
                     .position(|f| f.name == name.trim().trim_matches(['\'', '"']))
             })
             .collect::<Vec<_>>();
-        let fc = |ch: char| {
-            preferred
-                .iter()
-                .copied()
-                .chain(0..self.faces.len())
-                .find(|i| self.faces[*i].raster.lookup_glyph_index(ch) != 0)
+        let mut plain = Plain {
+            shapes: Shapes::new(&self.faces),
+            style,
+            preferred,
+            missing: Set::new(),
+            text: "",
+            font: None,
+            whole: vec![],
         };
-        let mut missing = Set::new();
-        let mut shapes = Shapes::new(&self.faces);
-        let mut shape = |text: &str| -> Line {
-            let mut line = Line::default();
-            if text.is_empty() || self.faces.is_empty() {
-                return line;
-            }
-            let bidi = BidiInfo::new(
-                text,
-                Some(if style.rtl {
-                    Level::rtl()
-                } else {
-                    Level::ltr()
-                }),
-            );
-            for para in &bidi.paragraphs {
-                let (levels, runs) = bidi.visual_runs(para, para.range.clone());
-                for run in runs {
-                    if run.is_empty() {
-                        continue;
-                    }
-                    let rtl = levels[run.start].is_rtl();
-                    let mut spans = Vec::<(usize, Range<usize>)>::new();
-                    for (pos, ch) in text[run.clone()].char_indices() {
-                        let idx = fc(ch).unwrap_or_else(|| {
-                            if !ch.is_control()
-                                && !matches!(ch, '\u{200d}' | '\u{200c}' | '\u{fe0f}')
-                            {
-                                missing.insert(ch);
-                            }
-                            preferred.first().copied().unwrap_or(0)
-                        });
-                        let offset = run.start + pos;
-                        let end = offset + ch.len_utf8();
-                        if let Some((base, part)) = spans.last_mut()
-                            && *base == idx
-                        {
-                            part.end = end
-                        } else {
-                            spans.push((idx, offset..end))
-                        }
-                    }
-                    if rtl {
-                        spans.reverse()
-                    }
-                    for (idx, part) in spans {
-                        let glyphs = shapes.shape(idx, &text[part.clone()], rtl, &style.lang);
-                        let face = shapes.face(idx);
-                        let scale = style.size / face.units_per_em() as f32;
-                        let baseline = (style.line
-                            + (face.ascender() as f32 + face.descender() as f32) * scale)
-                            * 0.5;
-                        for (g, p) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
-                            let start = line.width;
-                            let px = line.width + p.x_offset as f32 * scale;
-                            let py = baseline - p.y_offset as f32 * scale;
-                            line.glyphs.push(Glyph {
-                                font: idx,
-                                index: g.glyph_id as u16,
-                                run: 0,
-                                pos: [px, py],
-                            });
-                            if p.x_advance != 0 {
-                                line.width += p.x_advance as f32 * scale + style.letter
-                            }
-                            if style.editable {
-                                let byte = part.start + g.cluster as usize;
-                                if let Some(last) =
-                                    line.clusters.last_mut().filter(|c| c.byte == byte)
-                                {
-                                    if rtl {
-                                        last.from = line.width;
-                                    } else {
-                                        last.to = line.width;
-                                    }
-                                } else {
-                                    let (from, to) = if rtl {
-                                        (line.width, start)
-                                    } else {
-                                        (start, line.width)
-                                    };
-                                    line.clusters.push(Cluster { byte, from, to });
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !line.glyphs.is_empty() {
-                line.width = (line.width - style.letter).max(0.)
-            }
-            if let Some(last) = line.clusters.last_mut() {
-                if last.from > last.to {
-                    last.from = line.width;
-                } else {
-                    last.to = line.width;
-                }
-                line.clusters.sort_unstable_by_key(|c| c.byte);
-            }
-            line
-        };
+        let mut space = None;
         for hard in text.split('\n') {
             let base = hard.as_ptr() as usize - text.as_ptr() as usize;
             let mut push = |mut line: Line, part: Range<usize>, shaped: usize| {
@@ -440,7 +565,8 @@ impl Fonts {
                 line.height = style.line;
                 result.lines.push(line);
             };
-            let full = shape(hard);
+            plain.begin(hard);
+            let full = plain.line(0..hard.len());
             if full.width <= w + 0.01 || hard.is_empty() {
                 push(full, 0..hard.len(), hard.len());
                 continue;
@@ -450,44 +576,44 @@ impl Fonts {
             let mut advance = 0.;
             for (i, _) in unicode_linebreak::linebreaks(hard) {
                 let unit = &hard[previous..i];
-                let piece = shape(unit);
+                let piece = plain.width(previous..i);
                 let end_space = if unit.ends_with(' ') {
-                    shape(" ").width
+                    *space.get_or_insert_with(|| plain.shape(" ").width)
                 } else {
                     0.
                 };
-                if advance + piece.width - end_space > w + 0.01 && start < previous {
-                    let kept = hard[start..previous].trim_end();
-                    push(shape(kept), start..previous, start + kept.len());
+                if advance + piece - end_space > w + 0.01 && start < previous {
+                    let end = start + hard[start..previous].trim_end().len();
+                    push(plain.line(start..end), start..previous, end);
                     start = previous;
                     advance = 0.;
                 }
-                if style.editable && piece.width - end_space > w + 0.01 {
+                if style.editable && piece - end_space > w + 0.01 {
                     // An editor must keep its caret in view, so one unbroken
                     // word wider than the field wraps between graphemes.
                     // Labels keep overflowing, as they always have.
                     advance = 0.;
                     for (j, g) in unit.grapheme_indices(true) {
-                        let step = shape(g).width + style.letter;
                         let at = previous + j;
+                        let step = plain.width(at..at + g.len()) + style.letter;
                         if advance + step > w + 0.01 && start < at && !g.trim_end().is_empty() {
-                            push(shape(&hard[start..at]), start..at, at);
+                            push(plain.line(start..at), start..at, at);
                             start = at;
                             advance = 0.;
                         }
                         advance += step;
                     }
                 } else {
-                    advance += piece.width;
+                    advance += piece;
                 }
                 previous = i;
             }
             if start < hard.len() {
-                let kept = hard[start..].trim_end();
-                push(shape(kept), start..hard.len(), start + kept.len())
+                let end = start + hard[start..].trim_end().len();
+                push(plain.line(start..end), start..hard.len(), end)
             }
         }
-        result.missing = missing;
+        result.missing = plain.missing;
         result.size = [
             result
                 .lines
@@ -511,6 +637,65 @@ impl Fonts {
             });
         }
         result
+    }
+}
+#[cfg(test)]
+#[test]
+fn the_short_way_agrees_with_the_direction_rules() {
+    use unicode_bidi::BidiClass::*;
+    for ch in ('\0'..=char::MAX).filter(|c| left_to_right(*c)) {
+        let class = unicode_bidi::bidi_class(ch);
+        assert!(matches!(class, L | EN | ES | ET | CS | NSM | BN | S | WS | ON), "{ch:?} {class:?}");
+    }
+    assert_eq!(directions("abc 12, 漢字。", false), [(0..17, false)]);
+    assert_eq!(directions("ab אב", false), [(0..3, false), (3..7, true)]);
+    assert_eq!(directions("אב ab", true), [(5..7, false), (0..5, true)]);
+}
+/// Compare every part between two places where a line may wrap, and every
+/// letter, with what the shaper makes of it alone. Returns how many were cut.
+#[cfg(test)]
+fn compare_cuts(fonts: &[Font], text: &str, lang: &str) -> usize {
+    let style = Text { size: 17., line: 21., letter: 0.3, editable: true, lang: lang.into(), ..Default::default() };
+    let shapes = Shapes::new(fonts);
+    let mut plain = Plain { shapes, style: &style, preferred: vec![], missing: Set::new(), text: "", font: None, whole: vec![] };
+    plain.begin(text);
+    let mut ends = vec![0];
+    ends.extend(unicode_linebreak::linebreaks(text).map(|(i, _)| i));
+    let words = ends.iter().enumerate().flat_map(|(i, from)| ends[i + 1..].iter().map(move |to| (*from, *to)));
+    let kept = words.clone().map(|(from, to)| (from, from + text[from..to].trim_end().len()));
+    let letters = text.grapheme_indices(true).map(|(i, g)| (i, i + g.len()));
+    let mut cuts = 0;
+    for (from, to) in words.chain(kept).chain(letters) {
+        if from == to || plain.cut(&(from..to)).is_none() {
+            continue;
+        }
+        let (line, width) = (plain.line(from..to), plain.width(from..to));
+        let alone = plain.shape(&text[from..to]);
+        assert_eq!(format!("{line:?}"), format!("{alone:?}"), "{} {:?} in {text:?}", fonts[0].name, &text[from..to]);
+        assert_eq!(width, alone.width);
+        cuts += 1;
+    }
+    cuts
+}
+#[cfg(test)]
+const SAMPLES: [&str; 8] = [
+    "AVATAR To Ty. We offer fluffy waffles, first-class: 1/2 “Quoted” fi ffl — V.A.T. 12.5% of LTd",
+    "Zażółć gęślą jaźń; čeština e\u{301}a\u{308}o\u{328}\u{301} ŁĄKA\u{ad}wy x\u{200d}y",
+    "Съешь же ещё этих мягких французских булок. ΑΥΤΟ Τήν Αυγή, ᾿Αθήνα",
+    "漢字かな交じり文、「カギ括弧」と…です。ABCと12個 ﾊﾝｶｸ が\u{3099}",
+    "中文测试，很长的一段文字。葛城\u{fe00}市 with Latin 混排 ——（完）",
+    "다람쥐 헌 쳇바퀴에 타고파. \u{1112}\u{1161}\u{11ab}글 한글",
+    "  spaced   out\ttabs  ,, .. !!  ",
+    "https://example.com/a-long_path?query=1&b=2#part",
+];
+#[cfg(all(test, feature = "compiler"))]
+#[test]
+fn words_cut_from_a_line_are_as_if_shaped_alone() {
+    for bytes in [epaint_default_fonts::UBUNTU_LIGHT, epaint_default_fonts::HACK_REGULAR] {
+        let mut fonts = Fonts::default();
+        fonts.add("a", bytes.to_vec()).unwrap();
+        let cuts = SAMPLES.iter().map(|text| compare_cuts(&fonts.faces, text, "en")).sum::<usize>();
+        assert!(cuts > 300, "{cuts}");
     }
 }
 #[cfg(all(test, feature = "compiler"))]
