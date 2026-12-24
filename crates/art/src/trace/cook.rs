@@ -327,13 +327,21 @@ pub fn scenery(g: &Geometry, budget: usize) -> Scenery {
 /// triangles of large models when the drawn ones do not fit. Placements are
 /// visited in the order the cooker gave them slots.
 pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked {
-    fn visit(v: &Visual, catalog: &Catalog, slots: &mut std::slice::Iter<'_, u32>, parent: Mat4, shown: bool, alpha: f32, root: bool, out: &mut Uses) {
+    // A program that blends with what lies behind it is never traced.
+    fn sheer(project: &Project, v: &Visual) -> bool {
+        v.materials.is_empty()
+            && v.material.as_deref().and_then(|id| world::materials::resolve(project, id)).is_some_and(|m| {
+                m.is_programmable() && m.blend == world::materials::BlendMode::Translucent
+            })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn visit(project: &Project, v: &Visual, catalog: &Catalog, slots: &mut std::slice::Iter<'_, u32>, parent: Mat4, shown: bool, alpha: f32, root: bool, out: &mut Uses) {
         let local = placement::local(parent, v);
         let alpha = if root || v.visible { alpha * v.opacity } else { 0. };
         let shown = shown && v.gi && !v.shadow_only && alpha >= 1.;
         if v.kind != "group" {
             let Some(&slot) = slots.next() else { return };
-            if shown {
+            if shown && !sheer(project, v) {
                 let world = placement::fit(local, v.size, catalog.models.get(slot as usize).and_then(|m| m.correction.as_ref()));
                 let axes = [world.x_axis, world.y_axis, world.z_axis].map(|a| a.length());
                 let entry = out.entry((slot, v.kind == "model")).or_default();
@@ -343,7 +351,7 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked
             }
         }
         for child in &v.parts {
-            visit(child, catalog, slots, local, shown, alpha, false, out);
+            visit(project, child, catalog, slots, local, shown, alpha, false, out);
         }
     }
     let mut uses = Uses::new();
@@ -353,7 +361,7 @@ pub fn cook(project: &Project, catalog: &Catalog, base: &mut Geometry) -> Cooked
             // A simulation may show what starts hidden, so the player traces
             // whatever has a controller of its own.
             let direct = e.components.driver.is_some() || e.components.body.is_some();
-            visit(v, catalog, &mut slots, crate::scene::entity_matrix(project, e), v.visible || direct, 1., true, &mut uses);
+            visit(project, v, catalog, &mut slots, crate::scene::entity_matrix(project, e), v.visible || direct, 1., true, &mut uses);
         }
     }
     let mut cooked = Cooked::default();

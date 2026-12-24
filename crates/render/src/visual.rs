@@ -298,6 +298,9 @@ struct Volume {
     bones: Vec<(usize, Bounds)>,
     occluders: Vec<(usize, Bounds, f32)>,
     coverage: f32,
+    /// Mean linear vertex colour over the surface of the coarse level, which
+    /// tints the box proxies as it tints the traced triangles.
+    paint: Vec3,
     /// True if any vertex in this piece (coarse or detail) has alpha < 2/255,
     /// which could discard in `coverage_test` (`v.albedo.a < 0.005`).
     has_low_alpha: bool,
@@ -335,6 +338,25 @@ fn clear_of(pane: &art::visual::pane::Pane, place: &Mat4, sight: Sight<'_>) -> b
         at.w.abs() < 1e-3 && pane.distance(place, view.eye) > at.z.abs() * 3. + 0.05
     })
 }
+/// Vertex colour of a surface as linear reflectance, each triangle by its area.
+fn mean_paint(vertices: &[ModelVertex], indices: &[u32]) -> Vec3 {
+    // Most models carry no paint.
+    if indices.iter().all(|&i| vertices[i as usize].color[..3] == [255; 3]) {
+        return Vec3::ONE;
+    }
+    let mut sum = Vec3::ZERO;
+    let mut total = 0.;
+    for t in indices.chunks_exact(3) {
+        let v = [t[0], t[1], t[2]].map(|i| &vertices[i as usize]);
+        let [a, b, c] = v.map(|v| Vec3::from_array(v.pos));
+        let area = (b - a).cross(c - a).length();
+        if area.is_finite() {
+            sum += v.iter().map(|v| traced::linear_vertex_rgb(v.color)).sum::<Vec3>() / 3. * area;
+            total += area;
+        }
+    }
+    if total > 0. { sum / total } else { Vec3::ONE }
+}
 impl Volume {
     fn new(p: &Piece, stream: &Stream, m: &Model) -> Self {
         let rest = Bounds {
@@ -347,6 +369,7 @@ impl Volume {
             bones: vec![],
             occluders: vec![],
             coverage: 1.,
+            paint: mean_paint(&stream.vertices, &stream.indices[p.first as usize..][..p.count as usize]),
             has_low_alpha: false,
             glass: None,
             panes: None,
@@ -523,6 +546,15 @@ fn resolve_slot_material_id<'a>(
         out = Some(by_name.as_str());
     }
     out
+}
+
+impl PieceMaterial {
+    /// Drawn by a program that blends with what lies behind it. Its opacity is
+    /// known only per pixel, and what its vertices carry need not be a colour,
+    /// so it neither stops bounced light nor returns any.
+    fn sheer(&self) -> bool {
+        self.programmable && self.blend == Some(world::materials::BlendMode::Translucent)
+    }
 }
 
 fn resolve_piece_materials(
@@ -2403,14 +2435,16 @@ impl Planner {
                             glow * Vec3::from_array(response.emissive_average.unwrap_or([1.; 3]))
                         };
                         let power = emitted.max_element();
+                        let volume = &gpu.volume[i];
                         let albedo = if power > 0.02 {
                             emitted / power
                         } else {
                             color
+                                * volume.paint
                                 * Vec3::from_array(response.average)
                                 * (1. - response.metallic * 0.25)
                         };
-                        let volume = &gpu.volume[i];
+                        let sheer = piece_mat.is_some_and(PieceMaterial::sheer) && power <= 0.02;
                         let proxies = if piece.skin.is_some() {
                             volume.occluders.len()
                         } else {
@@ -2418,7 +2452,7 @@ impl Planner {
                         };
                         // The rest size is stable over a clip. Switching the
                         // number of leaves per frame would invalidate probes.
-                        let divides = proxies > 1 && volume.rest.transform(matrix).radius() > 0.4;
+                        let divides = proxies > 1 && !sheer && volume.rest.transform(matrix).radius() > 0.4;
                         let sim_key = crate::gpu_sim::SimPieceKey {
                             root_index,
                             part_index,
@@ -2474,7 +2508,9 @@ impl Planner {
                                 leaf(local.displaced(offset).transform(matrix),1.,Some(local))
                             }).collect()
                         };
-                        leaves = Some(rest::Leaves { whole: leaf(b, volume.coverage, Some(volume.rest)), split, count: if divides { proxies } else { usize::MAX } });
+                        if !sheer {
+                            leaves = Some(rest::Leaves { whole: leaf(b, volume.coverage, Some(volume.rest)), split, count: if divides { proxies } else { usize::MAX } });
+                        }
                     }
                     if advancing {
                         fresh.push(rest::Fresh { index: i, leaves, made: None });

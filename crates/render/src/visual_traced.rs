@@ -15,19 +15,30 @@ use std::collections::BTreeMap;
 
 /// Whether this piece of a part can be replaced by its triangles. The
 /// planner marks the piece's box proxies by the same answer.
-fn traceable(part: &Part, piece: &Piece) -> bool {
-    if !rigid_piece(piece) {
+fn traceable(part: &Part, i: usize, piece: &Piece) -> bool {
+    let material = part.piece_materials.get(i).and_then(Option::as_ref);
+    if !rigid_piece(piece) || material.is_some_and(|m| m.sheer() || m.opacity.is_some_and(|o| o < 1.)) {
         return false;
     }
     let mut response = if part.imported { piece.material.clone() } else { part.finish.clone() };
     if part.override_layer.is_some() {
         response.cutoff = part.finish.cutoff;
     }
+    // A material says how its pieces blend, whatever the model came with.
+    match material.and_then(|m| m.blend) {
+        Some(world::materials::BlendMode::Opaque) => response.blend = false,
+        Some(world::materials::BlendMode::Masked) => {
+            response.blend = false;
+            response.cutoff = response.cutoff.max(0.001);
+        }
+        Some(world::materials::BlendMode::Translucent) => response.blend = true,
+        None => {}
+    }
     let shading = part.finish.shading.or(response.shading).unwrap_or_default();
     opaque(&response, shading) && (!part.imported || response.color[3] >= 1.)
 }
 
-fn linear_vertex_rgb(c: [u8; 4]) -> Vec3 {
+pub(super) fn linear_vertex_rgb(c: [u8; 4]) -> Vec3 {
     let v = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.;
     v * v
 }
@@ -163,7 +174,7 @@ impl Planner {
                 if budget == 0 || !reachable || !part.gi || !model.rig.is_empty() || part.finish.color[3] < 1. {
                     continue;
                 }
-                let pieces: Vec<bool> = model.pieces.iter().map(|p| traceable(part, p)).collect();
+                let pieces: Vec<bool> = model.pieces.iter().enumerate().map(|(i, p)| traceable(part, i, p)).collect();
                 if !pieces.contains(&true) {
                     continue;
                 }
