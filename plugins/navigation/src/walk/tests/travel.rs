@@ -591,3 +591,32 @@ fn a_partial_goal_ends_beside_what_covers_it_or_at_the_nearest_reachable_cell() 
     let at = p.pose("walker").unwrap().translation;
     assert!(at[0] > -1.3 && at[0] < 0., "at the wall: {at:?}");
 }
+
+#[test]
+fn a_giant_goes_round_by_the_gap_that_is_wide_enough() {
+    let t = flat();
+    let mut p = Physics::default();
+    // The nearer gap is 14 m wide, the one further on 40 m. The body is 19.2 m across.
+    wall(&mut p, "north", BodyKind::Static, [0., 12., -35.], [1., 12., 25.]);
+    wall(&mut p, "south", BodyKind::Static, [0., 12., 12.], [1., 12., 8.]);
+    p.insert(
+        "walker",
+        &Body {
+            kind: BodyKind::Kinematic,
+            shape: Shape::Capsule { radius: 9.6, half_height: 0.4 },
+            ..Default::default()
+        },
+        [-35., 10., -3.],
+        UNIT,
+    )
+    .unwrap();
+    let config: Config = parse(json!({"bounds":[-60,-60,60,60],"cell":2,"expansionsPerTick":20000,"profiles":{
+        "giant":{"radius":9.6,"height":20,"supportRadius":2},"man":{}}}));
+    let m = Mesh::bake(&config, &t, -2., &p).unwrap();
+    let g = goals(json!({"walker":{"to":[35,0,-3],"profile":"giant","speed":12,"acceptance":1,"lookAhead":12}}));
+    let mut way = vec![];
+    let trip = journey(&m, &t, &mut p, &g, 1500, 0, |_, p, _| way.push(p.pose("walker").unwrap().translation));
+    assert_eq!(trip.arrived.len(), 1, "{}", trip.agents.summary());
+    let crossing = way.windows(2).find(|w| w[0][0] < 0. && w[1][0] >= 0.).unwrap()[1];
+    assert!(crossing[2] > 29., "clear of the wall's end: {crossing:?}");
+}

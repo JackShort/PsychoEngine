@@ -281,8 +281,9 @@ impl Default for Profile {
 }
 impl Profile {
     pub fn validate(&self) -> Result<()> {
-        if !(0.025..=5.).contains(&self.radius)
-            || !(2. * self.radius..=12.).contains(&self.height)
+        // Clearance is a cast of the body's own shape, so a giant costs what a person does.
+        if !(0.025..=30.).contains(&self.radius)
+            || !(2. * self.radius..=100.).contains(&self.height)
             || !(0.0..=2.).contains(&self.step_height)
             || !(0.0..=80.).contains(&self.max_slope_degrees)
             || !(0.0..=0.5).contains(&self.padding)
@@ -292,7 +293,7 @@ impl Profile {
             || self.layer == 0
             || self.wade_depth.is_some_and(|n| !(0.0..=100.).contains(&n))
         {
-            return Err("expected radius 0.025–5 m, height ≥ diameter through 12 m, stepHeight 0–2 m, maxSlopeDegrees 0–80, padding 0–0.5 m, supportRadius 0 through radius, wadeDepth 0–100 m and a nonzero layer".into());
+            return Err("expected radius 0.025–30 m, height ≥ diameter through 100 m, stepHeight 0–2 m, maxSlopeDegrees 0–80, padding 0–0.5 m, supportRadius 0 through radius, wadeDepth 0–100 m and a nonzero layer".into());
         }
         if !self.medium.is_walk() {
             self.volume.validate()?;
@@ -1126,7 +1127,15 @@ pub mod tiles {
             .values()
             .map(|p| p.radius + p.padding)
             .fold(0f32, f32::max);
-        Ok((k as u32, (reach / config.cell).ceil() as u32 + 2))
+        let margin = (reach / config.cell).ceil() as u32 + 2;
+        // A tile sees the eight cells around it and nothing beyond them.
+        if margin > k as u32 {
+            return Err(format!(
+                "streamed navigation needs cells of at least {:.0} m for a body {reach} m in radius; they are {size} m",
+                margin as f32 * config.cell
+            ));
+        }
+        Ok((k as u32, margin))
     }
 
     pub fn bake_in(
