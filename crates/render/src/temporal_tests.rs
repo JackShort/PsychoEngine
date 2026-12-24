@@ -135,6 +135,10 @@ impl Bench {
     /// The same while the camera turns, so that everything still moves by `pan`
     /// output pixels a frame.
     fn pan(&self, scale: f32, frames: u32, pan: Vec2, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
+        self.sweep(scale, frames, |_| pan, scene, keep)
+    }
+    /// The same with a step of its own for each frame.
+    fn sweep(&self, scale: f32, frames: u32, step: impl Fn(u32) -> Vec2, scene: impl Fn(Vec2, u32) -> (Vec3, f32, Vec2), keep: impl Fn(u32) -> bool) -> Vec<Vec<f32>> {
         let out = vec2(OUT[0] as f32, OUT[1] as f32);
         let size = [(out.x * scale).round() as u32, (out.y * scale).round() as u32];
         let input = vec2(size[0] as f32, size[1] as f32);
@@ -157,6 +161,7 @@ impl Bench {
         let mut last = (Vec2::ZERO, Mat4::IDENTITY);
         let mut kept = vec![];
         for n in 0..frames {
+            let pan = step(n);
             let jitter = halton(n % phases + 1) * 2. / input;
             let clip = Mat4::from_translation(jitter.extend(0.)) * proj;
             let (inv_clip, camera_dir) = crate::lens::inverse_clip_reverse_z(Mat4::IDENTITY, proj, jitter, Vec3::ZERO, near, far);
@@ -171,7 +176,8 @@ impl Bench {
                     let uv = (vec2(x as f32, y as f32) + 0.5) / input - jitter * flip;
                     let (c, depth, own) = scene(uv * out, n);
                     let ndc = (uv - 0.5) * vec2(2., -2.);
-                    let distance = depth * (ndc * spread).extend(1.).length();
+                    // What a turn moves across the picture stays as far away.
+                    let distance = if pan == Vec2::ZERO { depth * (ndc * spread).extend(1.).length() } else { depth };
                     pixels.push([c.x, c.y, c.z, distance]);
                     let mv = (jitter - last.0) * flip + (own + pan) / out;
                     vectors.push([mv.x, mv.y, 0., 0.]);
@@ -517,5 +523,55 @@ fn a_bright_lamp_leaves_no_lit_edges_behind() {
             eprintln!("scale {scale}, {who} at {speed} pixels a frame: {after} frames on, {old} of {} pixels are still lit, by up to {most:.0} of 255", off.len());
             assert!(old <= limit, "scale {scale}, {who} at {speed} pixels a frame: {after} frames on, {old} pixels are still lit");
         }
+    }
+}
+
+/// Bare trees and posts on patchy snow, seen from far above, and a roof's edge.
+fn park(p: Vec2) -> (Vec3, f32) {
+    let snow = 0.16 + 0.28 * noise(p * 0.31) + 0.1 * noise(p * 1.7 + 9.);
+    let ground = (vec3(0.8, 0.9, 1.) * snow, GROUND);
+    let cell = (p / vec2(31., 40.)).floor();
+    let q = p - cell * vec2(31., 40.) - vec2(15., 36.);
+    let mut d = to_segment(q, Vec2::ZERO, vec2(0., -13.)) - 0.9;
+    for (from, x, y, thick) in [(-9f32, -8f32, -21f32, 0.45f32), (-11., 7., -24., 0.45), (-13., -3., -29., 0.4), (-13., 3., -28., 0.35), (-12., 10., -17., 0.3), (-12., -11., -16., 0.3)] {
+        d = d.min(to_segment(q, vec2(0., from), vec2(x, y)) - thick);
+    }
+    if d < 0. {
+        return (Vec3::splat(0.012), GROUND * 0.985);
+    }
+    ground
+}
+
+#[test]
+fn thin_things_keep_their_shape_while_the_camera_slides() {
+    let Some(bench) = Bench::new() else { return };
+    // Output pixels a frame, and the error in steps of 255 that a slide may leave.
+    // Without the check of what slipped past, all but the first are above it.
+    for (speed, limit) in [(0f32, 5.), (1.3, 7.8), (4.3, 9.), (12.4, 13.9), (24.7, 13.6), (40.6, 8.8)] {
+        // The camera swings to and fro, so that the middle stays in view.
+        // Its period shares no factor with the jitter's.
+        let place = |n: u32| vec2(-speed, -speed * 0.48) * [0., 1., 2., 1.5, 0.5][(n % 5) as usize];
+        let step = |n: u32| place(n) - place(n.max(1) - 1);
+        let end = 48;
+        let at = |p: Vec2, n: u32| {
+            let (c, d) = park(p - place(n) + vec2(0., 2000.));
+            (c, d, Vec2::ZERO)
+        };
+        let frames = bench.sweep(0.5, end + 1, step, at, |n| n == end);
+        let inner = |p: Vec2| p.x > 86. && p.x < 154. && p.y > 42. && p.y < 54.;
+        let (mut sum, mut count) = (0f32, 0f32);
+        for (i, p) in pixels().filter(|&(_, p)| inner(p)) {
+            // What a perfect picture shows: the mean over the output pixel.
+            let mean = (0..64).map(|k| {
+                let o = (vec2((k % 8) as f32, (k / 8) as f32) + 0.5) / 8. - 0.5;
+                let c = at(p + o, end).0;
+                let luma = vec3(0.2126, 0.7152, 0.0722);
+                (c / (1. + c.dot(luma))).dot(luma)
+            }).sum::<f32>() / 64.;
+            sum += (frames[0][i] - mean.sqrt()).powi(2);
+            count += 1.;
+        }
+        let rms = (sum / count).sqrt() * 255.;
+        assert!(rms < limit, "a slide of {speed} pixels leaves an error of {rms:.2}");
     }
 }

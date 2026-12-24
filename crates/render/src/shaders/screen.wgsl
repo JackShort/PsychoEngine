@@ -891,6 +891,13 @@ fn own_motion(at:vec2f)->f32{
     let still=at-uv_for(f.previous*vec4f(p,1.));
     return length((textureLoad(vectors,texel,0).xy-still)*f.screen.xy);
 }
+// How far a still thing at this distance on the ray of a pixel has slipped past what
+// the pixel shows now since the last frame, in input pixels.
+fn slip(at:vec2f,d:f32,old:vec2f)->f32{
+    let ray=camera_ray(at);
+    let p=f.eye.xyz+ray*(d/max(1e-6,length(ray)));
+    return length((uv_for(f.previous*vec4f(p,1.))-old)*f.screen.xy);
+}
 // The lowest bits of the half-float depth in the history hold what the last
 // frames told of a pixel. LEFT: its colour cannot stand for a still detail, as
 // something moving by itself was there, or all it held was replaced. LEARNING and
@@ -1152,7 +1159,7 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     let hold_target=mix(.936,.948,upscale_t);
     // Something that moves by itself is no pan. It would leave copies on what it
     // passes, and hold on to grass that has swayed away.
-    let pan=(1.-select(0.,smoothstep(.05,.25,own),upscaling))*select(0.,smoothstep(.03,.48,screen_motion)*(1.-smoothstep(8.,24.,screen_motion))*
+    let pan=(1.-select(0.,smoothstep(.05,.25,own),upscaling))*select(0.,smoothstep(.03,.48,screen_motion)*
         (1.-smoothstep(.18,1.5,mismatch))*(1.-smoothstep(.1,.65,reactive)),jittered&&support&&(edge||!stale)&&!hard_disocc);
     // The centre sample changes layer with the jitter along a silhouette, and
     // its depth with it. While the layers slip less than the 3x3 footprint,
@@ -1221,7 +1228,10 @@ fn shown_scale(y:f32)->f32{return clamp(1.6*sqrt(max(y,0.)),.2,1.);}
     // discard the old foreground here if the new surface is continuous, and never
     // where a detail is known to last.
     let flat_reveal=old_far<min_d-near_gap&&!lasting&&(!parked||upscaling||max_d-min_d<near_gap);
-    if !vm_case&&world_hd<min_d-near_gap&&(screen_motion>.5||flat_reveal){
+    // In a pan the samples step over thin things as well. A still one that has not
+    // slipped off the pixel is still there, and only this phase missed it.
+    let passed=!jittered||state==LEFT||moves||slip(v.uv,world_hd,uv-velocity)>.75;
+    if !vm_case&&world_hd<min_d-near_gap&&((screen_motion>.5&&passed)||flat_reveal){
         let missing=max(lo_y-hist_y,hist_y-hi_y);
         if max(missing.x,max(missing.y,missing.z))>.012{return vec4f(cur_rgb,with_state(out_w,gone));}
     }

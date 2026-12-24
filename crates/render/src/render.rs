@@ -1074,6 +1074,9 @@ pub struct Renderer{
 /// own, so that they leave the stack before the next one starts.
 #[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=8*1024);
 const MAX_DISPLAY_DIM:u32=16_384;
+/// Metres that the camera may move in a frame and still keep what the last frames
+/// showed. A view from far away slides fast over the ground and stays the same picture.
+fn jump_limit(view:f32)->f32{(view*0.1).max(8.)}
 const MAX_RENDER_SCALE:f32=2.0;
 fn display_dims(w:u32,h:u32,max_dim:u32)->[u32;2]{
     let cap=max_dim.clamp(8,MAX_DISPLAY_DIM);
@@ -2025,7 +2028,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       // The display's old history may have no jitter or prior temporal
       // accumulation. Reset all display views without cutting authored RTTs.
       let display_cut=cut||(!offline&&self.anti_aliasing!=self.quality.anti_aliasing);
-      let reset=display_cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>8.;
+      let reset=display_cut||lenses.first().is_some_and(|l|l.cut)||self.generation==0||!pair&&delta>jump_limit(eye.distance(focus));
       // A shadow map is drawn for places, so it can't be kept when the origin moves.
       let stale=reset||moved!=Vec4::ZERO;
       if camera.clear_gi||ticks<self.last_tick||sky.discontinuity(&last){self.light_frame=0}
