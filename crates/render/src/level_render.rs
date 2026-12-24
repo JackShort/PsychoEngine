@@ -293,7 +293,6 @@ impl Renderer {
         *self.frame = Frame::default();
         self.generation = 0;
         self.light_frame = 0;
-        self.box_signature.clear();
         self.cells.invalidate();
         *self.reference.borrow_mut() = None;
         self.shadow_attribution = None;

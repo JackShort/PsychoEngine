@@ -1037,7 +1037,7 @@ pub struct Renderer{
    journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,
    /// `Game::renderer_epoch` of the last frame: a loaded save or another level has a new one.
    shown_epoch:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
-   survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
+   survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
    /// Lazy per-slot targets for secondary RenderTarget cameras (0 bytes until activated).
@@ -1654,7 +1654,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,subs:vec![],ports:vec![],rtt_slots:std::array::from_fn(|_|None),bend_keys:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -2336,13 +2336,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
-      let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
       let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
-      let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]||signature!=self.box_signature
+      let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]
           ||(f.direct-last.direct).abs().max_element()>0.02||(f.weather-last.weather-Vec4::W*(f.origin.y-last.origin.y)).abs().max_element()>0.12
           ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
           ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
-      self.box_signature=signature;
       if let Some(models)=&mut r.world.visuals{
           r.transport.refit_traced(&self.queue,models.take_traced_updates());
       }

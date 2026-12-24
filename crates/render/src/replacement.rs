@@ -439,7 +439,6 @@ impl Renderer {
         if changed {
             self.generation = 0;
             self.light_frame = 0;
-            self.box_signature = "changed models".into();
         }
         let world = &self.steady.world;
         let swap_ms = elapsed_ms(started);
@@ -577,7 +576,6 @@ impl Renderer {
         }
         self.generation = 0;
         self.light_frame = 0;
-        self.box_signature = "changed materials".into();
         *self.reference.borrow_mut() = None;
         self.invalidate_live_inspector();
         Ok(json!({
@@ -748,7 +746,6 @@ impl Renderer {
             .map_err(err)?;
         self.generation = 0;
         self.light_frame = 0;
-        self.box_signature = "changed scene".into();
         *self.reference.borrow_mut() = None;
         self.invalidate_live_inspector();
         Ok(json!({

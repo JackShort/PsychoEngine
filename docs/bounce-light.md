@@ -35,6 +35,8 @@ A probe averages its samples until it holds 40 of them, then rests. A resting fi
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
 | Cloud shadows travel with the wind | None. Resting probes take their turns sooner: see [below](#moving-clouds) |
 
+Boxes that a page passes to `draw` count like any other box. They used to restart every probe whenever one of them moved.
+
 Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.3 ms.
 
 ### The most rays in a frame
