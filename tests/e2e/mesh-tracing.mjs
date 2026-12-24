@@ -162,7 +162,9 @@ for(const compact of [false,true]){
       for(const group of Object.values(lamps))for(const v of Object.values(group))check(Math.abs(v.traced/v.boxes-1)<.01,'Compact must shadow lamps with box proxies either way')
     }else{
       const {into:o,through:t,inside:i}=lamps
-      check(t.corner.traced>2.5*t.corner.boxes&&t.rim.traced>2.5*t.rim.boxes,'Lamp light must pass through the whole hollow of a pipe')
+      // Behind the boxes, bounced light can still reach the wall at `rim`.
+      check(t.corner.traced>2.5*t.corner.boxes&&t.rim.traced>1.3*t.rim.boxes,'Lamp light must pass where the proxy boxes stop it')
+      check(Math.min(t.corner.traced,t.rim.traced)>.7*t.axis.traced,'Lamp light must pass through the whole hollow of a pipe')
       check(Math.abs(t.axis.traced/t.axis.boxes-1)<.25,'Lamp light along the open channel must pass either way')
       check(o.middle.traced>=.9*o.middle.boxes&&o.entry.traced>=.9*o.entry.boxes,'The inside of the pipe must keep its lamp light')
       check(Math.abs(o.near.traced/o.near.boxes-1)<.15,'Ground the pipe does not hide must keep its lamp light')
