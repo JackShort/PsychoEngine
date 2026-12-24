@@ -2275,6 +2275,12 @@ mod tests{
     // The fingerprint still finds a changed value.
     let mut damaged=rewritten(&written);damaged.inputs[0].input["right"]=json!(0.9999);
     assert_eq!(desktop.restore(&damaged),Err("recording_mismatch".into()));
+    // A recording of an older engine says so, whichever removed field comes first.
+    for field in ["groups","target","append"]{
+        let mut v=json!(written);v["inputs"][0][field]=Value::Null;
+        let error=serde_json::from_value::<Recording>(v).unwrap_err().to_string();
+        assert!(error.starts_with("incompatible_recording")&&error.contains("Record it again"),"{error}");
+    }
     // Sending the same command again is not a conflict because of its spelling.
     assert_eq!(old.issue(Command{input:json!({"right":1,"uiEvents":[{"kind":"set","at":2.0}]}),..input(1,"axes-1",1.)}),Ok(1));
  }

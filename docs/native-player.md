@@ -316,7 +316,7 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 
 `--data DIR` or `PSYCHOENGINE_PLAYER_DATA` chooses another folder. Saves are written in generations as on the page and are bound to the game and simulation fingerprint, so a save from another build of the simulation is not offered. Saves are not shared with the browser player, whose storage belongs to the browser.
 
-An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing.
+An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing. A recording replays only in the build that made it, or in one with the same simulation. Any other is refused with `incompatible_recording`, also when it comes from an older engine whose commands had more fields.
 
 ## Crash reports
 

@@ -12,11 +12,32 @@ pub enum Action{#[default] Input}
 impl Action {pub fn name(&self)->&'static str{match self{Self::Input=>"input"}}}
 
 #[derive(Clone,Debug,Default,Serialize,Deserialize,PartialEq,Eq)]
-#[serde(rename_all="camelCase",default,deny_unknown_fields)]
+#[serde(rename_all="camelCase",from="Written")]
 pub struct Command{
  pub action:Action,pub seat:u8,
  #[serde(skip_serializing_if="Value::is_null")]pub input:Value,
  pub id:String,pub tick:u32,
+}
+/// A command as it is read.
+#[derive(Default,Deserialize)]
+#[serde(rename_all="camelCase",default,deny_unknown_fields)]
+struct Written{
+ action:Action,seat:u8,input:Value,id:String,tick:u32,
+ #[serde(rename="groups",alias="controlledSeats",alias="target",alias="point",alias="facing",alias="entity",alias="append")]
+ _removed:Removed,
+}
+impl From<Written> for Command{
+ fn from(w:Written)->Self{Self{action:w.action,seat:w.seat,input:w.input,id:w.id,tick:w.tick}}
+}
+/// The fields of commands that no longer exist. Every command had some of them, so they
+/// tell a recording of an older engine. It cannot play here even without them: the identity
+/// of the simulation and the state that the digest covers changed as well.
+#[derive(Default)]
+struct Removed;
+impl<'de> Deserialize<'de> for Removed{
+ fn deserialize<D:serde::Deserializer<'de>>(_:D)->std::result::Result<Self,D::Error>{
+    Err(serde::de::Error::custom("incompatible_recording: an older engine version made it, with command fields that no longer exist. Record it again with this version"))
+ }
 }
 
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
