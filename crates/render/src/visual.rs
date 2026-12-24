@@ -1568,6 +1568,8 @@ struct Planner {
     sim_reset: bool,
     /// Particles collide with the boxes of the scene, which an advancing draw then collects.
     sim_obstacles: bool,
+    /// What the last picture showed of each root that a step poses.
+    shown: Vec<(usize, Vec<Shown>)>,
     stats: Stats,
     marks: Vec<Value>,
     proxies: Vec<BoxProxy>,
@@ -1888,6 +1890,7 @@ impl Planner {
             filming: false,
             sim_reset: true,
             sim_obstacles: false,
+            shown: vec![],
             stats: Stats::default(),
             marks: vec![],
             proxies: vec![],
@@ -2051,7 +2054,7 @@ impl Planner {
         };
         // The picture after the steps compares with the one before them. A film's has none.
         let kept = |(i, root): (usize, &Root)| (!skipped(i)).then(|| (i, root.parts.iter().map(Shown::of).collect::<Vec<_>>()));
-        let shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
+        self.shown = if advancing && !self.filming { self.roots.iter().enumerate().filter_map(kept).collect() } else { vec![] };
         self.ready.pose(catalog, &mut self.roots, &mut self.models, &self.keys, seconds, joints, self.viewmodel_preview, skipped, &mut lookup);
         for (root_index, root) in self.roots.iter_mut().enumerate() {
             if advancing && !self.sim_obstacles && !self.pres_sim.needs_pose(root_index) {
@@ -3724,11 +3727,6 @@ impl Planner {
                 self.marks.push(mark);
             }
         }
-        for (root, parts) in shown {
-            for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
-                shown.restore(part);
-            }
-        }
         // The light picks from all of them: see `Chosen` in lighting.rs. Cut short
         // here, the list would differ with every step of the camera, and light
         // probes would start over for boxes that never moved.
@@ -3741,6 +3739,14 @@ impl Planner {
         // Those of lamps wait until it is known which of them draw.
         if sun_frustums.is_none() {
             self.shadow.compile(&self.objects, &mut self.instances, false);
+        }
+    }
+    /// After a step between two pictures, once cloth has met the limbs in their new pose.
+    fn restore_shown(&mut self) {
+        for (root, parts) in std::mem::take(&mut self.shown) {
+            for (part, shown) in self.roots[root].parts.iter_mut().zip(parts) {
+                shown.restore(part);
+            }
         }
     }
     /// Compile only the per-cascade sun shadow batches that will actually draw
@@ -4455,6 +4461,7 @@ impl Visuals {
                 &crate::gpu_sim::Surroundings { state, alpha, terrain, owners: &owners, bones: &bones },
             );
         }
+        frame.restore_shown();
     }
     /// Temporarily aliases visual instances whose entity tag appears in
     /// `hide_tags[2..]` onto `hide_tags[0]` (already bound in `f.rtt.z`) for a

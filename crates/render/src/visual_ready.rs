@@ -433,6 +433,8 @@ mod tests {
                 with_threads(threads, || plan.extract(&m.visuals, &view, frame as f32 / 60., false, true, 40, None, |id| {
                     Some(state(id[5..].parse().unwrap(), frame))
                 }));
+                // As `update` does it after cloth.
+                plan.restore_shown();
                 assert_eq!(plan.ready.ahead > 0, threads > 1);
                 if !plan.pres_sim.steps {
                     shown.push((bytemuck::cast_slice::<_, u32>(&plan.joints).to_vec(), handed_on(&plan)));

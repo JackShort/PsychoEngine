@@ -213,6 +213,22 @@ impl Level {
             q.submit([enc.finish()]);
         }
     }
+    /// Go to the last of `ticks` as a still does: steps that draw nothing, then the picture.
+    fn run_to_still(&mut self, q: &Queue, ticks: u32) {
+        let view = super::tests::test_sight(Vec3::ZERO);
+        let sight = ::render::rig::Sight::new(std::slice::from_ref(&view));
+        let mut from = None;
+        for tick in 0..ticks {
+            self.state.tick = tick;
+            let play = self.state.play.as_mut().unwrap();
+            play.poses.values_mut().chain(play.previous.values_mut()).for_each(|p| p.seconds = tick as f32 / 60.);
+            let motion = ::render::gpu_sim::FilmMotion { from: from.take(), clock: tick as f32 / 60., advance: tick + 1 < ticks };
+            self.visuals.set_film_motion(Some(motion), false, false);
+            self.visuals.set_presentation_sim(1. / 60., true, false);
+            self.visuals.update_scene(q, &self.catalog, &self.state, sight, 1., true, false, 64);
+            from = Some(Arc::new(self.visuals.hold_presentation_sim()));
+        }
+    }
     /// How far a cape has moved from its rest at most.
     fn moved(&self, d: &Device, q: &Queue, cape: usize) -> f32 {
         let (at, bytes) = self.visuals.presentation_sim_bank_range(key(cape)).expect("a cape that moves");
@@ -274,6 +290,11 @@ fn a_leg_kicks_the_cape_of_its_actor() {
     assert!(card.iter().all(|&m| m > 0.12 && m < 0.6), "{card:?}");
     let (_, processor) = kick(json!({}), true);
     assert!(card.iter().zip(processor).all(|(a, b)| (a - b).abs() < 0.01), "{card:?} {processor:?}");
+    // A still sees the kick of every tick on its way.
+    let mut still = Level::with(&d, &q, 12, json!({}), &[vec3(-0.8, 0.5, 0.), vec3(0.8, 0.5, 0.)], true);
+    still.run_to_still(&q, 40);
+    let still = [0, 2].map(|root| still.moved(&d, &q, root));
+    assert!(still.iter().zip(processor).all(|(a, b)| (a - b).abs() < 0.01), "{still:?} {processor:?}");
     let (limbs, free) = kick(json!({"limbs": false}), false);
     assert!(limbs == 0 && free.iter().all(|&m| m < 0.05), "{limbs} {free:?}");
 }
