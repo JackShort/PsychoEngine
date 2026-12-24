@@ -1,0 +1,152 @@
+// Helpers for numbers, and the checks that need the whole recipe.
+const scaled = (name, by) => (v) => { enter(name); return any.read(v, { fn: name, eg: `${name}(25)` }) * by }
+const mm = scaled("mm", 0.001)
+const cm = scaled("cm", 0.01)
+const degFn = (v) => { enter("deg"); return deg(any.read(v, { fn: "deg", eg: "deg(Math.atan2(1, 2))" })) }
+const range = (...args) => {
+  enter("range")
+  const eg = "range(4) or range(1, 5) or range(0, 1, 0.25)"
+  const [a, b, step = 1] = args.map((v) => any.read(v, { fn: "range", eg }))
+  if (a === undefined) fail("missing_argument", "range() needs a count, or a start and an end.", { fix: eg })
+  const [from, to] = b === undefined ? [0, a] : [a, b]
+  const n = Math.ceil((to - from) / step - 1e-9)
+  if (step === 0 || n > 100000) fail("out_of_range", `range() would make ${step === 0 ? "endless" : n} values.`, { fix: eg })
+  return Array.from({ length: Math.max(0, n) }, (_, i) => tidy(from + i * step))
+}
+const POLAR = form("polar", ["radius", "angle", "y"], { radius: any, angle: degrees, y: any }, ["radius", "angle"], "polar(0.4, 90)")
+const polar = (...args) => {
+  enter("polar")
+  const { radius, angle, y = 0 } = read(POLAR, args)
+  const a = angle * Math.PI / 180
+  return [tidy(radius * Math.sin(a)), y, tidy(-radius * Math.cos(a))]
+}
+// A 32-bit counter through a published integer mixer (splitmix32).
+const randomFn = (...args) => {
+  enter("random")
+  if (typeof args[0] !== "number" && typeof args[0] !== "string") fail("missing_argument", "random() needs a seed, so the same recipe always builds the same model.", { fix: "const r = random(7); r.between(0.9, 1.1)" })
+  let state = 0
+  for (const c of String(args[0])) state = Math.imul(state ^ c.codePointAt(0), 0x01000193) + 0x5bd1e995 | 0
+  const next = () => {
+    state = state + 0x9e3779b9 | 0
+    let t = state ^ state >>> 16
+    t = Math.imul(t, 0x21f0aaad)
+    t ^= t >>> 15
+    t = Math.imul(t, 0x735a2d97)
+    return ((t ^ t >>> 15) >>> 0) / 4294967296
+  }
+  const two = (fn, a) => {
+    if (a.length > 1 && sound(a[0]) && sound(a[1])) return a
+    enter(fn)
+    if (a.length < 2) fail("missing_argument", `${fn}() needs two numbers, the least and the most.`, { fix: `r.${fn}(1, 4)` })
+    return a.map((v) => any.read(v, { fn, eg: `r.${fn}(1, 4)` }))
+  }
+  return Object.freeze({
+    next,
+    between(...a) { const [lo, hi] = two("between", a); return lo + (hi - lo) * next() },
+    whole(...a) { const [lo, hi] = two("whole", a); return Math.floor(lo + (hi - lo + 1) * next()) },
+    pick(items) { if (!Array.isArray(items) || !items.length) { enter("pick"); refuse(items, "a list with something in it", { fn: "pick", eg: "r.pick([a, b])" }) } return items[Math.floor(next() * items.length)] },
+  })
+}
+const v3 = (name, n, f) => (...args) => {
+  // Mostly called with right values, and often.
+  if (args.length >= f.length) {
+    const easy = args.slice(0, f.length).map((v, i) => i < n ? point.quick(v) : any.quick(v))
+    if (!easy.includes(undefined)) return f(...easy)
+  }
+  enter(name)
+  const at = { fn: `vec.${name}`, eg: "vec.add([0, 1, 0], [0.2, 0, 0])" }
+  if (args.length < f.length) fail("missing_argument", `vec.${name}() needs ${f.length} arguments.`, { fix: at.eg })
+  return f(...args.slice(0, f.length).map((v, i) => i < n ? point.read(v, at) : any.read(v, at)))
+}
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+const VEC = {
+  add: v3("add", 2, (a, b) => a.map((n, i) => n + b[i])),
+  sub: v3("sub", 2, (a, b) => a.map((n, i) => n - b[i])),
+  scale: v3("scale", 1, (a, s) => a.map((n) => n * s)),
+  mix: v3("mix", 2, (a, b, t) => a.map((n, i) => n + (b[i] - n) * t)),
+  dot: v3("dot", 2, (a, b) => dot(a, b)),
+  cross: v3("cross", 2, (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]),
+  length: v3("length", 1, (a) => Math.hypot(...a)),
+  distance: v3("distance", 2, (a, b) => Math.hypot(...a.map((n, i) => n - b[i]))),
+  unit: v3("unit", 1, (a) => { const n = Math.hypot(...a); return n < 1e-12 ? [0, 0, 0] : a.map((c) => c / n) }),
+}
+const vec = guarded("vec", VEC, {}, (self, k) => {
+  const best = host.near("method", k, Object.keys(VEC))
+  return fail("unknown_method", `There is no vec.${k}. There is ${Object.keys(VEC).join(", ")}.`, { swap: best ? [k, best] : null, fix: "vec.add([0, 1, 0], [0.2, 0, 0])" })
+})
+
+const done = () => {
+  building = null
+  site = null
+  const names = parts.map((p) => p.name)
+  const extra = Object.keys(given)
+  if (extra.length && !declared) fail("unknown_param", `The recipe has no parameter "${extra[0]}". It never calls params().`, { fix: `const { ${extra[0]} } = params({ ${extra[0]}: ${show(given[extra[0]])} })`, line: null })
+  if (!parts.length) fail("no_parts", "The recipe made no parts, so there is nothing to build.", { fix: "part(\"body\", box(1, 1, 1))", line: null })
+  const bones = settings.rig?.value.bones.map((b) => b.name) ?? []
+  const known = (name, what, line, more = [], at = null) => {
+    if (names.includes(name) || more.includes(name)) return
+    const best = host.near("value", name, [...names, ...more])
+    fail("unknown_part", `${what} "${name}", but no part has that name. The parts are ${names.join(", ")}${more.length ? `, and the bones ${more.join(", ")}` : ""}.`,
+      { line, site: at, fix: best ? `"${best}"` : `part("${name}", ...)`, swap: best ? [name, best] : null, name: true })
+  }
+  for (const p of parts) {
+    if (p.parent) known(p.parent, `part("${p.name}") has the parent`, p.line, [], p.site)
+    for (const t of p.touches ?? []) known(t, `part("${p.name}") touches`, p.line, [], p.site)
+    const trail = [p.name]
+    for (let up = p.parent; up; up = parts.find((q) => q.name === up)?.parent) {
+      if (trail.includes(up)) fail("parent_loop", `Parts cannot be each other's parents: ${[...trail, up].join(" > ")}.`, { line: p.line, fix: "parent: null on one of them" })
+      trail.push(up)
+    }
+  }
+  for (const n of nearParts) known(n.name, `${n.where} names the part`, n.site.line, [], n.site)
+  for (const p of Object.keys(settings.finish?.value.detail ?? {})) known(p, "finish() detail names", settings.finish.line, [], settings.finish.site)
+  for (const s of settings.rig?.value.skin ?? []) known(s, "rig() skins", settings.rig.line, [], settings.rig.site)
+  for (const [part, { bone, site: at }] of rigid) {
+    if (!settings.rig) fail("unknown_part", `part("${part}") goes with the bone "${bone}", but the recipe has no rig().`, { line: at.line, site: at, fix: `rig([{ name: "${bone}", head: [0, 0, 0], tail: [0, 0.3, 0] }])` })
+    // A pair is named without its side, and splits the part down the middle.
+    const names = [...bones, ...bones.filter((b) => b.endsWith("_right")).map((b) => b.slice(0, -6))]
+    if (names.includes(bone)) continue
+    const best = host.near("value", bone, names)
+    fail("unknown_part", `part("${part}") goes with the bone "${bone}", which rig() does not have. It has ${names.join(", ")}.`, { line: at.line, site: at, fix: `bone: "${best ?? names[0]}"`, swap: best ? [bone, best] : null, quoted: true })
+  }
+  if (rigid.size) settings.rig.value.rigid = Object.fromEntries([...rigid].map(([part, { bone }]) => [part, bone]))
+  const notes = []
+  for (const c of clips) for (const t of c.tracks) {
+    known(t.part, `clip("${c.name}") moves`, c.site.line, bones, c.site)
+    const joint = parts.find((p) => p.name === t.part)?.joint
+    const goal = !bones.includes(t.part) && t.keys.find((k) => GOALS.some((g) => k[g]))
+    if (goal) fail("unknown_part", `clip("${c.name}") aims "${t.part}", which is not a bone. Only bones of rig() take ${GOALS.join(", ")}.`, { line: c.site.line, site: c.site, fix: joint ? `[${goal.time}, 45]` : `{ time: ${goal.time}, rotate: [0, 45, 0] }` })
+    const valued = t.keys.filter((k) => k.value !== undefined)
+    if (!valued.length) continue
+    if (!joint) fail("no_joint", `clip("${c.name}") gives "${t.part}" a joint value, but it has no joint.`, { line: c.site.line, fix: `{ time: ${valued[valued.length - 1].time}, rotate: [0, ${valued[valued.length - 1].value}, 0] }, or give the part a joint` })
+    const out = joint.limits && valued.find((k) => k.value < joint.limits[0] || k.value > joint.limits[1])
+    if (out) fail("out_of_range", `clip("${c.name}") moves "${t.part}" to ${out.value}, outside its joint's limits ${joint.limits[0]} to ${joint.limits[1]}.`, { line: c.site.line, site: c.site, swap: [String(out.value), String(Math.min(joint.limits[1], Math.max(joint.limits[0], out.value)))], raw: true, fix: joint.kind === "ball" ? `lean: ${Math.abs(out.value)}` : `limits: [${Math.min(out.value, joint.limits[0])}, ${Math.max(out.value, joint.limits[1])}]` })
+    const [first, last] = [valued[0].value, valued[valued.length - 1].value]
+    const turned = joint.kind === "spin" ? 360 : 0
+    if (c.looping && first !== last && !(turned && (last - first) % turned === 0)) {
+      notes.push({ code: "clip_jumps", line: c.site.line, message: `clip("${c.name}") loops, but "${t.part}" starts at ${first} and ends at ${last}, so it will jump.`, fix: `End on ${turned ? first + turned : first}.`, parts: [t.part] })
+    }
+  }
+  for (const line of new Set(stiff)) {
+    notes.push({ code: "assembly_fixed", line, message: "an assembly was changed or joined to other shapes here, so its pieces no longer move.", fix: "Pass it to part() by itself, after placing it.", parts: [] })
+  }
+  const pick3 = (name) => settings[name]?.value
+  return {
+    doc: {
+      version: 1, params: declared?.values ?? {}, nodes, parts, materials,
+      clips: clips.map(({ site, ...c }) => c), rig: pick3("rig"), budget: pick3("budget") ?? {}, finish: pick3("finish") ?? {},
+    },
+    notes,
+    used: Object.fromEntries(Object.keys(used).map((k) => [k, Object.keys(used[k])])),
+  }
+}
+
+const api = {
+  params, material, part, clip, rig, budget, finish,
+  box, cylinder, tube, sphere, capsule, torus, wedge, mesh, extrude, revolve, sweep, loft, union, hull, blend, scatter,
+  ellipsoid, limb, rock,
+  rect, circle, ellipse, ngon, star, slot, gear, polygon, outline, arc, curve, edge, line, spline, helix,
+  assembly, use,
+  hinge, slider, spin, screw, ball, spot: spotFn, mm, cm, deg: degFn, polar, range, random: randomFn, vec,
+}
+host.ready(Object.keys(api), named(methods))

@@ -505,6 +505,7 @@ fn indirect_pair(p:vec3f,n:vec3f,r:vec3f)->LightPair{
     var sum=LightPair(vec3f(0.),vec3f(0.),0.);
     if f.settings.w==3u{return sum;}
     var rest=1.;
+    /*OE_BAKED_AIR_PAIR*/
     var seen=0.;
     for(var i=0u;i<3u&&rest>.001;i++){
         let level=select(1u-i,2u,i==2u);
@@ -528,6 +529,7 @@ fn indirect(p:vec3f,n:vec3f)->vec3f{
     if f.settings.w==3u{return vec3f(0.);}
     var sum=vec3f(0.);
     var rest=1.;
+    /*OE_BAKED_AIR*/
     var seen=0.;
     for(var i=0u;i<3u&&rest>.001;i++){
         let level=select(1u-i,2u,i==2u);

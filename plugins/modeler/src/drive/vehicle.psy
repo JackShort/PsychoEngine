@@ -1,0 +1,88 @@
+// Drives every car that was placed with `drive: true`. The `vehicles` plugin has
+// its springs, tires, brakes and motor. The wheels you see are children of the
+// body and are moved here.
+// `car` has the numbers of one model and is written again with the model.
+// `tune` on the car's `vehicle` binding is yours and is kept.
+const turn = (axis, a) => [...axis.map((x) => x * Math.sin(a / 2)), Math.cos(a / 2)]
+const both = ([a, b, c, d], [x, y, z, w]) => [d * x + a * w + b * z - c * y, d * y - a * z + b * w + c * x, d * z + a * y - b * x + c * w, d * w - a * x - b * y - c * z]
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x))
+
+// Put the wheels where the springs hold them. `rack` is how far the front
+// wheels are turned, in radians. To the right is above 0.
+function pose(c, car, vehicles, rack) {
+  car.wheels.forEach((w, index) => {
+    const seen = vehicles.wheel({ target: c.id, index }).state
+    // It has no length before the first tick.
+    const [length, steer, , rolled] = seen[0] > 0 ? seen : [w.stand, 0, 0, 0]
+    const rise = w.stand - length, [s, k] = [Math.sin(-steer), Math.cos(steer)]
+    // The wheel swings about its hub.
+    const p = w.pivot ?? w.at, x = w.at[0] - p[0], z = w.at[2] - p[2]
+    c.change(w.id, { translation: [p[0] + x * k + z * s, w.at[1] + rise, p[2] - x * s + z * k], rotation: both(turn([0, 1, 0], -steer), turn(w.axle, -rolled)) })
+    if (w.hub) c.change(w.hub, { translation: [p[0], p[1] + rise, p[2]], rotation: turn([0, 1, 0], -steer) })
+  })
+  if (car.helm) c.change(car.helm.id, { translation: car.helm.at, rotation: turn(car.helm.axis, car.lock ? -rack / car.lock * car.helm.turn : 0) })
+}
+
+// Which way a body faces, in radians about the up axis.
+const facing = ([x, y, z, w]) => Math.atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y))
+
+// Tires slow a slide down but do not end it, so a car that was parked on a
+// slope would creep and turn. This draws it back to the spot where it came to
+// rest and to the way it faced. A push that moves it gives it a new spot.
+function hold(c, s, parked) {
+  const { velocity: v, angularVelocity: spin } = c.read(c.me, "Body")
+  if (!parked || Math.hypot(...v) > 0.05) return delete s.spot
+  const { translation: [x, , z], rotation } = c.read(c.me, "Transform"), way = facing(rotation)
+  s.spot ??= [x, z, way]
+  const dx = s.spot[0] - x, dz = s.spot[1] - z, off = s.spot[2] - way
+  const back = Math.atan2(Math.sin(off), Math.cos(off))
+  if (Math.hypot(dx, dz) > 0.02 || Math.abs(back) > 0.02) s.spot = [x, z, way]
+  else c.change(c.me, { velocity: [dx * 10, v[1], dz * 10], angularVelocity: [spin[0], back * 10, spin[2]] })
+}
+
+function onTick(c) {
+  const { car, tune } = c.params, s = c.state
+  const vehicles = c.plugin("vehicles").methods
+  const { signedSpeed: ahead, rack, requested } = vehicles.telemetry({ target: c.id })
+  pose(c, car, vehicles, rack)
+  hold(c, s, requested[3] > 0.5)
+  // Another behavior may drive it, with the same `drive` command.
+  if (!tune.player) return
+  // Up is forward. Pulling back brakes first and then reverses.
+  const push = c.input.moveY ?? 0
+  const stopping = push * ahead < -0.5
+  const left = 1 - Math.abs(ahead) / (push < 0 ? tune.top / 4 : tune.top)
+  const throttle = stopping ? 0 : push * tune.power * clamp(left * 4, 0, 1)
+  const brake = Math.max(c.input.brake ?? 0, stopping ? Math.abs(push) : push ? 0 : 0.03) * tune.brakes
+  // The faster it goes, the less the wheels may turn before it falls over.
+  const most = Math.atan(car.base * car.bend / Math.max(ahead * ahead, 0.01))
+  const steer = (c.input.moveX ?? 0) * tune.steering * (car.lock ? Math.min(1, most / car.lock) : 0)
+  // The motor and the brakes have twice what a `tune` of 1 asks for. The
+  // handbrake holds a car that was left standing, also on a hill.
+  vehicles.drive("drive", { target: c.id, throttle: clamp(throttle / 2, -1, 1), steer: clamp(steer, -1, 1),
+    brake: clamp(brake / 2, 0, 1), park: !push && Math.abs(ahead) < 0.5 ? 1 : 0 })
+  // Doors swing to a stop and are held there.
+  if (c.pressed.doors) {
+    s.open = !s.open
+    for (const d of car.doors) c.tuneJoint(d.id, { motorSpeed: (s.open ? 1.8 : -1.8) * d.way, maxTorque: d.torque })
+  }
+}
+
+// A camera behind the car `id`, for the `camera` of a game script. `s` is any
+// object in the script's state. It keeps where the camera was. `size` is the
+// car's, in metres.
+function follow(f, id, s, { size = [1.8, 1.8, 4.5], distance = 1.7, height = 0.6, fov = 55 } = {}) {
+  const body = f.actors[id]
+  if (!body) return undefined
+  const [px, py, pz] = body.translation, heading = facing(body.rotation)
+  // Turn after the car, the short way round.
+  const off = Math.atan2(Math.sin(heading - (s.heading ?? heading)), Math.cos(heading - (s.heading ?? heading)))
+  s.heading = (s.heading ?? heading) + off * (1 - Math.exp(-4 * f.dt))
+  const far = size[2] * distance, top = py + size[1] + 0.1
+  // It looks over the roof, where no door or lid is in the way of the arm.
+  return {
+    eye: [px + Math.sin(s.heading) * far, top + size[1] * height, pz + Math.cos(s.heading) * far],
+    target: [px, top, pz], fov, arm: { ignore: id, radius: 0.2, minimum: 2 },
+  }
+}
+return { onTick, follow }

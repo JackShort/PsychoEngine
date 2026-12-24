@@ -5,7 +5,7 @@
 //! commits media receipts, and verifies output before optional compression.
 use engine::{
     error::Args,
-    jobs, pack, project,
+    jobs::{self, NewJob}, pack, project,
     store::{self, Db, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -54,20 +54,16 @@ use clock::{Director, Take};
 use plan::{Plan, Settings};
 use timeline::Sequence;
 
-pub use author::CinemaJobHandler;
-
 /// Zero-sized plugin descriptor implementing `engine::plugin::AuthorPlugin`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CinemaPlugin;
 
-/// Register `CinemaPlugin` globally as an `engine::plugin::AuthorPlugin` and
-/// `CinemaJobHandler` as the `engine::jobs::FilmJobHandler`.
+/// Register `CinemaPlugin` globally as an `engine::plugin::AuthorPlugin`.
 pub fn register_author() {
     engine::plugin::register_global_author_plugin(CinemaPlugin);
-    engine::jobs::register_film_handler(CinemaJobHandler);
 }
 
-/// Register all `pe-cinema` facets (`CinemaPlugin` + `CinemaJobHandler`).
+/// Register all `pe-cinema` facets (`CinemaPlugin`).
 pub fn register_all() {
     register_author();
 }
@@ -83,6 +79,31 @@ pub fn lookup(db: &Db, _s: &Session, id: &str) -> Result<Value> {
         "a preview cannot be queued or resumed as a master, make a new film.plan"
     );
     Ok(plan::summary(id, &plan))
+}
+
+/// Whether a job renders this plan or waits to.
+fn busy(sql: &rusqlite::Connection, plan: &str) -> Result<bool> {
+    Ok(sql.query_row(
+        "select exists(select 1 from jobs where operation in ('film.render','film.resume') and state in ('queued','running') and json_extract(args,'$.plan')=?)",
+        [plan],
+        |r| r.get(0),
+    )?)
+}
+/// Queue `film.render` or `film.resume`.
+fn submit(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
+    // A repeated request keeps its answer, even if the plan is gone.
+    if let Some(done) = jobs::queued(db, s, op, a)? {
+        return Ok(done);
+    }
+    let id = a.text("plan")?;
+    let plan = lookup(db, s, id)?;
+    let args = json!({"plan":id,"revision":plan["revision"],"build":plan["build"],"fingerprint":plan["fingerprint"],"delivery":a["delivery"]});
+    let free = |sql: &rusqlite::Connection| {
+        ensure!(!busy(sql, id)?, "render already queued for this plan, use job.wait or job.cancel");
+        Ok(())
+    };
+    let revision = plan.text("revision")?;
+    jobs::submit(db, s, a, NewJob { operation: op, revision, args, answer: json!({"plan":id}), check: &free })
 }
 
 pub fn run(

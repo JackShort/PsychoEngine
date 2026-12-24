@@ -555,6 +555,7 @@ async function sweep(q,status,page){
 }
 async function capture(q){
   const {views,width,height,tick,warmup,frames,fps,work}=q
+  if(q.pathTrace)throw Error('Only the native preview worker traces pictures')
   const status=await loadScene(q),page=current=active.page
   // The warm renderer is reused. Set the presentation-only debug pass for this request alone.
   await page.evaluate(on=>{r.set_debug_draw?.(on);r.interface_close?.()},q.debugDraw===true)

@@ -314,7 +314,11 @@ interface Shading {
   family:ShadingFamily, weight?:number, roughness?:number, ior?:number,
   iris?:number, depth?:number, skinSpecular?:number,
   coat?:CoatSlab, sheen?:SheenSlab, blendMask?:BlendMask,
-  displacementScale?:number, displacementFrequency?:number
+  displacementScale?:number, displacementFrequency?:number,
+  /** Standard only: metal keeps no matte light, as real metal. */
+  conductor?:boolean,
+  /** False keeps these pieces out of every shadow map. */
+  castsShadow?:boolean
 }
 /** Runtime per-material-slot patch accepted by ActorChange.materials. Pass null on a field to clear it back to authored defaults. */
 interface MaterialOverride {

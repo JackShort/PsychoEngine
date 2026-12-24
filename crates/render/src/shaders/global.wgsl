@@ -527,7 +527,7 @@ const CGBUF_ALLOW_LIGHT:u32=8u;
 const CGBUF_HAS_COAT:u32=16u;
 const CGBUF_HAS_SHEEN:u32=32u;
 const CGBUF_FABRIC:u32=64u;
-const CGBUF_CLOTH:u32=128u;
+const CGBUF_CONDUCTOR:u32=128u;
 struct Quad {
   @builtin(position) pos:vec4f,
   @location(0) uv:vec2f,

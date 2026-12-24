@@ -82,6 +82,10 @@ To deliver without a proof, call `shot.render(options)`, `cut.render(options)` o
 
 Use resolution "720p", "1080p", "4k" or an even [width,height] pair. Estimate reports draw counts and memory and storage estimates. Optional benchmark:true renders one sample frame with the requested settings. Its render time projection excludes encoding, audio, additional master formats and changes in scene complexity.
 
+## Path trace a film
+
+Add `pathTrace:{samples:256,denoise:true}` to the film options to follow light through the scene instead of using the game's renderer. Depth of field and motion blur are traced too. The samples are shared by the eight moments of a frame with an open shutter. Try one frame first and read `pathTrace.notTraced` and the frame's seconds. `film.resume` goes on after a stop and keeps finished frames. The native authoring player draws it: run `./scripts/native.sh` once. See `docs/path-tracer.md`.
+
 ## Check sharpness before rendering
 
 Use `subjects:["hero","companion"],focusTolerancePx:1` in sequence.sample, film.plan, film.preview or the film options above. Sample at the target resolution. Each view's `depthOfField.rangeMeters` gives the acceptable focus interval. Inspect `subjects[].depthOfField.diameterPx` for predicted anchor blur. `view.depthOfField.anchors.suggestion` gives a shared focusMeters and minimumFNumber. Check excluded subjects and feasible before changing focus or aperture. For full subject depth use bounds.suggestion instead. These are geometric predictions at the shutter center. Visibility is measured separately.
@@ -94,8 +98,11 @@ Preview and estimate are synchronous. A render or still waits up to waitMs after
 
 If interrupted, use job.wait to reconnect. For a failed job inspect error and film.preflight. Retry the same cut and delivery with a new key to reuse verified passes. If only encoding failed, use film.verify and film.encode on the retained plan. Use film.compare in pose mode to confirm shared frames kept the same camera and clock across resolutions.
 
+`PLAN` is the `plan` that the preview returns, and `JOB` the job that the render returns. The plan of a still cannot be delivered this way.
+
 ```sh
 pe --session "$SID" film.direct --action still --camera camera --tick 160 --quality review --key still-1
+pe --session "$SID" film.direct --action preview --camera camera --duration 2 --quality review --key proof-1
 pe --session "$SID" film.direct --action render --from-preview "$PLAN" --format webm --wait-ms 0 --key deliver-1
 pe --session "$SID" job.wait "$JOB" --timeout-ms 120000
 ```

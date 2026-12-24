@@ -41,7 +41,8 @@ impl AuthorPlugin for AudioPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_audio_commands(reg)
+        register_audio_commands(reg)?;
+        reg.in_patch(&["audio.configure", "audio.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {

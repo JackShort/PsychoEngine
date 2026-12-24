@@ -3,34 +3,59 @@ use crate::{assets,desktop,error::{self,Args},pack,project,store::{self,Db,Sessi
 use anyhow::{Context,Result,ensure};
 use rusqlite::{params,OptionalExtension};
 use serde_json::{Value,json};
-use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::{Arc,OnceLock,RwLock,mpsc},collections::BTreeMap};
+use std::{fs,path::{Path,PathBuf},process::{Command,Stdio},time::{Instant,Duration},thread,sync::{Arc,mpsc},collections::BTreeMap};
 
-/// Optional background film-job handler registered by the compiled `pe-cinema` plugin.
-pub trait FilmJobHandler: Send + Sync + 'static {
-    fn lookup(&self, db: &Db, s: &Session, id: &str) -> Result<Value>;
-    fn run_detailed(
-        &self,
-        db: &Db,
-        s: &Session,
-        id: &str,
-        delivery: &Value,
-        report: &mut dyn FnMut(&Value) -> Result<()>,
-    ) -> Result<Value>;
+/// How the background jobs of a plugin's own operation run. The plugin queues
+/// them with [`submit`] and offers this from `AuthorPlugin::job`.
+#[derive(Clone,Copy)]
+pub struct JobKind{
+    /// Gets the arguments that were queued. Report progress as an object. An
+    /// error from the report means that nobody waits for the job any more, so
+    /// return it.
+    pub run:fn(&Db,&Session,&Value,&mut dyn FnMut(&Value)->Result<()>)->Result<Value>,
+    /// What a failure names as its `module` and as the way on.
+    pub module:&'static str,
+    pub recovery:&'static str,
 }
-
-fn film_handler_store() -> &'static RwLock<Option<Arc<dyn FilmJobHandler>>> {
-    static HANDLER: OnceLock<RwLock<Option<Arc<dyn FilmJobHandler>>>> = OnceLock::new();
-    HANDLER.get_or_init(|| RwLock::new(None))
+fn kind(op:&str)->Option<JobKind>{crate::plugin::global_author_registry().job(op)}
+/// A job to queue.
+pub struct NewJob<'a>{
+    pub operation:&'a str,
+    pub revision:&'a str,
+    /// For `JobKind::run`. `fingerprint` is the request's unless it is given.
+    /// `job.status` shows `plan` and `build`.
+    pub args:Value,
+    /// More fields for the answer.
+    pub answer:Value,
+    /// Looks at the other jobs, as nothing else can queue one meanwhile.
+    pub check:&'a dyn Fn(&rusqlite::Connection)->Result<()>,
 }
-
-/// Register the compiled `pe-cinema` background job handler (idempotent).
-pub fn register_film_handler<H: FilmJobHandler>(handler: H) {
-    let mut slot = film_handler_store().write().expect("film job handler lock");
-    *slot = Some(Arc::new(handler));
+/// Queue a job of a plugin's operation and start it.
+pub fn submit(db:&Db,s:&Session,a:&Value,mut job:NewJob)->Result<Value>{
+    s.require("execute")?;
+    if job.args["fingerprint"].is_null(){job.args["fingerprint"]=json!(store::request_hash(a))}
+    let result=store::once(&db.sql,&s.actor,job.operation,a,|sql|enqueue(sql,s,&job))?;
+    launch(db,s,result.text("id")?)?;
+    Ok(result)
 }
-
-fn film_handler() -> Option<Arc<dyn FilmJobHandler>> {
-    film_handler_store().read().expect("film job handler lock").clone()
+/// The answer to a request that queued its job before. Ask first when the
+/// arguments of the job cost something to work out or may be gone by now.
+pub fn queued(db:&Db,s:&Session,op:&str,a:&Value)->Result<Option<Value>>{
+    let Some(out)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?else{return Ok(None)};
+    launch(db,s,out.text("id")?)?;
+    Ok(Some(out))
+}
+fn enqueue(sql:&rusqlite::Connection,s:&Session,job:&NewJob)->Result<Value>{
+    store::check_active(sql,s)?;
+    ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
+    (job.check)(sql)?;
+    let id=token(sql,"job")?;
+    sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
+        params![id,s.id,job.revision,job.operation,job.args.to_string(),now(),now()])?;
+    let mut receipt=json!({"id":id,"revision":job.revision,"state":"queued","fingerprint":job.args["fingerprint"]});
+    receipt.as_object_mut().unwrap().extend(job.answer.as_object().into_iter().flatten().map(|(k,v)|(k.clone(),v.clone())));
+    store::event(sql,"job.queued",&s.actor,&receipt)?;
+    Ok(receipt)
 }
 
 const LEASE:i64=9;
@@ -88,41 +113,14 @@ pub fn queue_full(sql:&rusqlite::Connection,s:&Session)->Result<bool>{
     let count:i64=sql.query_row("select count(*) from jobs j join sessions s on s.id=j.session where s.actor=? and j.state in ('queued','running') and j.updated>?",params![s.actor,now()-LEASE],|r|r.get(0))?;
     Ok(count>=2)
 }
-pub fn film_busy(sql:&rusqlite::Connection,plan:&str)->Result<bool>{
-    let busy:bool=sql.query_row("select exists(select 1 from jobs where operation in ('film.render','film.resume') and state in ('queued','running') and json_extract(args,'$.plan')=?)",[plan],|r|r.get(0))?;
-    Ok(busy)
-}
-fn queue(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
-    if let Some(out)=store::receipt(&db.sql,&s.actor,op,store::request(a)?,a)?{return Ok(out)}
-    let movie=op.starts_with("film.");
-    let inputs=if movie{
-        let id=a.text("plan")?;
-        let meta=if let Some(handler)=film_handler(){
-            handler.lookup(db,s,id)?
-        }else{
-            anyhow::bail!("film rendering requires the pe-cinema plugin")
-        };
-        ensure!(meta.text("plan")?==id,"film plan identifier mismatch");
-        json!({"plan":id,"revision":meta.text("revision")?,"build":meta.text("build")?,"fingerprint":meta.text("fingerprint")?,"delivery":a["delivery"]})
-    }else{
-        let inputs=plan(db,a.opt("revision").unwrap_or(&s.head))?;
-        ensure!(inputs["deliverable"]==true,"{}",inputs["rightsError"]);inputs
-    };
-    let revision=inputs.text("revision")?;
-    store::once(&db.sql,&s.actor,op,a,|sql|{
-        store::check_active(sql,s)?;
-        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
-        if movie{
-            ensure!(!film_busy(sql,a.text("plan")?)?,"render already queued for this plan, use job.wait or job.cancel");
-        }
-        let id=token(sql,"job")?;
-        let mut result=json!({"id":id,"revision":revision,"state":"queued","fingerprint":inputs["fingerprint"]});
-        if movie{result["plan"]=inputs["plan"].clone()}
-        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
-            params![id,s.id,revision,op,inputs.to_string(),now(),now()])?;
-        store::event(sql,"job.queued",&s.actor,&result)?;
-        Ok(result)
-    })
+fn queue_build(db:&Db,s:&Session,a:&Value)->Result<Value>{
+    let op="build.create";
+    if let Some(out)=queued(db,s,op,a)?{return Ok(out)}
+    let args=plan(db,a.opt("revision").unwrap_or(&s.head))?;
+    ensure!(args["deliverable"]==true,"{}",args["rightsError"]);
+    let revision=args.text("revision")?.to_owned();
+    let job=NewJob{operation:op,revision:&revision,args,answer:json!({}),check:&|_|Ok(())};
+    submit(db,s,a,job)
 }
 pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service)->Result<Value>{
     let op="script.submit";
@@ -131,54 +129,24 @@ pub fn submit_script(db:&Db,s:&Session,a:&Value,service:&crate::service::Service
     let args=json!({"request":a,"grants":s.grants,"state":crate::project::canonical(&service.state)?,
         "cacheNamespace":service.cache_namespace()?,"fingerprint":store::request_hash(a)});
     let result=store::once(&db.sql,&s.actor,op,a,|sql|{
-        store::check_active(sql,s)?;
-        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
-        let id=token(sql,"job")?;
-        let rev=store::head(sql,&s.branch)?;
-        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
-            params![id,s.id,rev,op,args.to_string(),now(),now()])?;
-        let receipt=json!({"id":id,"revision":rev,"state":"queued","fingerprint":args["fingerprint"]});
-        store::event(sql,"job.queued",&s.actor,&receipt)?;
-        Ok(receipt)
+        let revision=store::head(sql,&s.branch)?;
+        enqueue(sql,s,&NewJob{operation:op,revision:&revision,args:args.clone(),answer:json!({}),check:&|_|Ok(())})
     })?;
     launch(db,s,result.text("id")?)?;
     Ok(result)
 }
 /// Queue a run.sweep that is too long for one call. The caller has checked the
 /// plan. `summary.base` pins the run the worker must find unchanged.
-pub(crate) fn submit_sweep(db:&Db,s:&Session,a:&Value,revision:&str,summary:Value)->Result<Value>{
-    let op="run.sweep";
-    let args=json!({"request":a,"base":summary["base"],"fingerprint":store::request_hash(a)});
-    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
-        store::check_active(sql,s)?;
-        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
-        let id=token(sql,"job")?;
-        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
-            params![id,s.id,revision,op,args.to_string(),now(),now()])?;
-        let mut receipt=json!({"mode":"job","id":id,"revision":revision,"state":"queued","fingerprint":args["fingerprint"]});
-        receipt.as_object_mut().unwrap().extend(summary.as_object().context("sweep summary")?.clone());
-        store::event(sql,"job.queued",&s.actor,&receipt)?;
-        Ok(receipt)
-    })?;
-    launch(db,s,result.text("id")?)?;
-    Ok(result)
+pub(crate) fn submit_sweep(db:&Db,s:&Session,a:&Value,revision:&str,mut summary:Value)->Result<Value>{
+    let args=json!({"request":a,"base":summary["base"]});
+    summary["mode"]=json!("job");
+    submit(db,s,a,NewJob{operation:"run.sweep",revision,args,answer:summary,check:&|_|Ok(())})
 }
 /// Queue a render.capture. `request` pins the build that the caller sealed.
 pub(crate) fn submit_capture(db:&Db,s:&Session,a:&Value,revision:&str,request:Value)->Result<Value>{
-    let op="render.capture";
-    let args=json!({"build":request["build"],"request":request,"fingerprint":store::request_hash(a)});
-    let result=store::once(&db.sql,&s.actor,op,a,|sql|{
-        store::check_active(sql,s)?;
-        ensure!(!queue_full(sql,s)?,"wait for an existing job before queuing another");
-        let id=token(sql,"job")?;
-        sql.execute("insert into jobs(id,session,revision,operation,args,state,created,updated) values(?,?,?,?,?,'queued',?,?)",
-            params![id,s.id,revision,op,args.to_string(),now(),now()])?;
-        let receipt=json!({"id":id,"revision":revision,"build":args["build"],"state":"queued","fingerprint":args["fingerprint"]});
-        store::event(sql,"job.queued",&s.actor,&receipt)?;
-        Ok(receipt)
-    })?;
-    launch(db,s,result.text("id")?)?;
-    Ok(result)
+    let build=request["build"].clone();
+    let answer=if build.is_string(){json!({"build":build})}else{json!({})};
+    submit(db,s,a,NewJob{operation:"render.capture",revision,args:json!({"build":build,"request":request}),answer,check:&|_|Ok(())})
 }
 fn stage(db:&Db,lease:&str)->Result<PathBuf>{
     project::local(&db.root,&format!(".engine/work/{}",error::id(lease)?))
@@ -270,8 +238,8 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str,steps:&pack::Steps)->Result<()>
         tx.commit()?;
         return Ok(())
     }
-    let capture=operation=="render.capture";
-    if capture||operation.starts_with("film."){
+    let own=kind(&operation);
+    if operation=="render.capture"||own.is_some(){
         let mut last=Value::Null;
         let mut report=|value:&Value|{
             // The heartbeat thread already renews the lease. Repeated polls
@@ -285,20 +253,25 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str,steps:&pack::Steps)->Result<()>
                 last=value.clone();
                 changed==1
             };
-            ensure!(active,"render cancelled or superseded");Ok(())
+            ensure!(active,"job cancelled or superseded");Ok(())
         };
-        let result=if capture{crate::preview::background(db,s,&plan["request"],&mut report)?}
-            else if let Some(handler)=film_handler(){handler.run_detailed(db,s,plan.text("plan")?,&plan["delivery"],&mut report)?}
-            else{anyhow::bail!("film rendering requires the pe-cinema plugin")};
+        let result=match own{
+            Some(own)=>(own.run)(db,s,&plan,&mut report)?,
+            None=>crate::preview::background(db,s,&plan["request"],&mut report)?,
+        };
         let tx=transaction(&db.sql)?;
         store::check_active(&tx,s)?;
         let won=tx.execute("update jobs set state='succeeded',result=?,lease=null,updated=? where id=? and session=? and state='running' and lease=?",
             params![result.to_string(),now(),id,s.id,lease])?;
-        if won==1{store::event(&tx,"job.succeeded",&s.actor,&if capture{json!({"job":id,"revision":rev})}else{json!({"job":id,"plan":plan["plan"],"revision":rev})})?;}
+        if won==1{
+            let mut told=json!({"job":id,"revision":rev});
+            if plan["plan"].is_string(){told["plan"]=plan["plan"].clone()}
+            store::event(&tx,"job.succeeded",&s.actor,&told)?;
+        }
         tx.commit()?;
         return Ok(())
     }
-    ensure!(operation=="build.create","unsupported job type");
+    ensure!(operation=="build.create","no plugin in this build runs {operation}");
     let p=store::read(&db.sql,&rev)?;
     let web=pack::frontend()?;
     let inputs=&plan["inputs"];
@@ -331,18 +304,15 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
     let tx=transaction(&db.sql)?;
     let op:String=tx.query_row("select operation from jobs where id=? and session=?",params![id,s.id],|r|r.get(0))?;
     let mut reason=error::message(&op,err);
+    let own=kind(&op);
     if op=="script.submit"{
         reason["module"]=json!("script");
         let prior:Option<String>=tx.query_row("select result from jobs where id=? and lease=?",params![id,lease],|r|r.get(0)).optional()?.flatten();
         if let Some(v)=prior{reason["lastProgress"]=serde_json::from_str(&v)?;}
-    }else if op=="render.capture"||op.starts_with("film."){
-        if op=="render.capture"{
-            reason["module"]=json!("preview");
-            reason["recovery"]=json!("Queue the capture again with a new requestKey");
-        }else{
-            reason["module"]=json!("film");
-            reason["recovery"]=json!("Check film.preflight and use film.resume for the same compatible plan");
-        }
+    }else if op=="render.capture"||own.is_some(){
+        let (module,recovery)=own.map_or(("preview","Queue the capture again with a new requestKey"),|k|(k.module,k.recovery));
+        reason["module"]=json!(module);
+        reason["recovery"]=json!(recovery);
         let prior:Option<String>=tx.query_row("select result from jobs where id=? and session=? and state='running' and lease=?",
             params![id,s.id,lease],|r|r.get(0)).optional()?.flatten();
         if let Some(saved)=prior.and_then(|v|serde_json::from_str::<Value>(&v).ok()){
@@ -351,6 +321,8 @@ fn fail(db:&Db,s:&Session,id:&str,lease:&str,err:&anyhow::Error)->Result<()>{
     }else if op=="run.sweep"{
         reason["module"]=json!("sweep");
         reason["recovery"]=json!("Check the base run with run.inspect and queue the sweep again with a new requestKey");
+    }else if op!="build.create"{
+        reason["recovery"]=json!("Run it with a pe that has the plugin of this operation");
     }else{
         reason["module"]=json!("web.export");
         reason["recovery"]=json!("Correct the inputs and queue a fresh build");
@@ -468,7 +440,8 @@ fn status(db:&Db,s:&Session,id:&str)->Result<Value>{
     if out["state"]=="running"&&out["updated"].as_i64().unwrap_or_default()<now()-LEASE{out["state"]=json!("interrupted")}
     Ok(out)
 }
-fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
+/// The state of `job` once it has ended, or after `timeoutMs`.
+pub fn wait(db:&Db,s:&Session,a:&Value)->Result<Value>{
     let id=a.text("job")?;
     let deadline=Instant::now()+Duration::from_millis(u64::from(a.int("timeoutMs",30000)?.min(3_600_000)));
     loop{
@@ -633,7 +606,7 @@ pub fn dispatch(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
             }
             Ok(out)
         }
-        "build.create"|"film.render"|"film.resume"=>{let result=queue(db,s,op,a)?;launch(db,s,result.text("id")?)?;Ok(result)}
+        "build.create"=>queue_build(db,s,a),
         "build.list"=>{
             let mut q=db.sql.prepare("select id,revision,created from builds order by created desc,rowid desc limit ?")?;
             let rows=q.query_map([a.int("limit",20)?.clamp(1,250)],|r|Ok(json!({"build":r.get::<_,String>(0)?,"revision":r.get::<_,String>(1)?,"created":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;

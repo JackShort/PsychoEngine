@@ -358,12 +358,52 @@ fn local_player_discovery_honors_override_and_fallback_order() {
         native_env
     );
 
+    // The authoring player beats ENGINE_NATIVE_PLAYER, which names one to ship.
+    let authoring = root.join("target/native/authoring").join(native_dir_bin.file_name().unwrap());
+    fs::create_dir_all(authoring.parent().unwrap()).unwrap();
+    fs::write(&authoring, b"authoring").unwrap();
+    assert_eq!(local_in(root, Some(&exe_path), None, Some(native_env.clone())).unwrap(), authoring);
+
     // PSYCHOENGINE_PLAYER_BIN (when existing file) takes highest precedence.
     fs::write(&override_file, b"override").unwrap();
     assert_eq!(
         local_in(root, Some(&exe_path), Some(override_file.clone()), Some(native_env)).unwrap(),
         override_file
     );
+}
+
+#[test]
+fn only_an_authoring_player_has_its_tools_and_no_game_ships_with_it() {
+    // The text to search for is still in the shader.
+    assert!(Authoring::of(include_bytes!("../../../render/src/shaders/path_trace.wgsl")).tracer);
+    let root = folder();
+    let mut bytes = program(X64, windows::WINDOWED, false);
+    let at = install(&root.0, WIN, &bytes);
+    assert!(find_in(&root.0, None, Some(WIN)).is_ok());
+    let player = at.join(WIN.player());
+    let refused = tracer_in(&root.0, Ok(player.clone())).unwrap_err().to_string();
+    assert!(refused.contains("has no path tracer") && refused.contains("native.sh"), "{refused}");
+
+    let refused = tool_in(&root.0, Ok(player.clone()), "kiln").unwrap_err().to_string();
+    assert!(refused.contains("kiln runs in the authoring player") && refused.contains("native.sh"), "{refused}");
+
+    let plain = bytes.clone();
+    bytes.extend_from_slice(b"// pe-authoring-only: kiln\nfn main() {}");
+    install(&root.0, WIN, &bytes);
+    assert_eq!(tool_in(&root.0, Ok(player.clone()), "kiln").unwrap(), (player.clone(), pack::sha(&bytes)));
+    assert!(tool_in(&root.0, Ok(player.clone()), "kil").is_err());
+    let refused = find_in(&root.0, None, Some(WIN)).unwrap_err().to_string();
+    assert!(refused.contains("the authoring tool kiln"), "{refused}");
+
+    bytes = plain;
+    bytes.extend_from_slice(TRACER);
+    install(&root.0, WIN, &bytes);
+    assert_eq!(tracer_in(&root.0, Ok(player.clone())).unwrap(), (player, pack::sha(&bytes)));
+    let refused = find_in(&root.0, None, Some(WIN)).unwrap_err().to_string();
+    assert!(refused.contains("authoring player"), "{refused}");
+
+    let missing = tracer_in(&root.0, local_in(&root.0, None, None, None).map(|_| unreachable!())).unwrap_err();
+    assert!(format!("{missing:#}").contains("never in the browser: missing native player"), "{missing:#}");
 }
 
 #[test]

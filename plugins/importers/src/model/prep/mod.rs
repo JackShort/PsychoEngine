@@ -21,7 +21,7 @@ mod live;
 mod replace;
 pub use inspect::inspect;
 pub use live::dispatch;
-pub(crate) use live::compare as compare_live;
+pub use live::compare as compare_live;
 pub use replace::{compatibility, replace};
 pub(crate) use replace::validate_preserved;
 
@@ -36,10 +36,7 @@ fn load(root: &DiskPath, asset: &Asset) -> Result<Package> {
 fn decode(asset: &Asset, bytes: &[u8]) -> Result<Package> {
     let package = Package::for_asset(asset, bytes)?;
     for p in &package.imported.model.pieces {
-        for slot in [p.material.texture, p.material.emissive_map, p.material.relief_map, p.material.layer_map, p.material.stretched_map, p.material.compressed_map]
-            .into_iter()
-            .flatten()
-        {
+        for slot in p.materials().flat_map(Finish::layers) {
             ensure!(
                 (slot as usize) < package.maps.len(),
                 "missing model material"
@@ -47,6 +44,81 @@ fn decode(asset: &Asset, bytes: &[u8]) -> Result<Package> {
         }
     }
     Ok(package)
+}
+
+/// For every cooked piece, the names of its node and that node's ancestors,
+/// nearest first. `Visual.sectionMask` numbers pieces in this order.
+pub fn piece_nodes(asset: &Asset, bytes: &[u8]) -> Result<Vec<Vec<String>>> {
+    let package = Package::for_asset(asset, bytes)?;
+    let model = &package.imported.model;
+    Ok(model
+        .pieces
+        .iter()
+        .map(|p| {
+            let mut out = vec![];
+            let mut at = p.node;
+            while let Some(n) = at.and_then(|i| model.rig.nodes.get(i)) {
+                out.push(n.name.clone());
+                at = n.parent;
+                if out.len() > model.rig.nodes.len() {
+                    break;
+                }
+            }
+            out
+        })
+        .collect())
+}
+
+/// The mesh and rig as a game loads them.
+pub fn imported(asset: &Asset, bytes: &[u8]) -> Result<art::visual::Imported> {
+    Ok(Package::for_asset(asset, bytes)?.imported)
+}
+
+/// What the textures of a model show, small, for pictures without a player.
+pub struct Swatches(pixels::Maps);
+impl Swatches {
+    /// None for a model without textures.
+    pub fn read(asset: &Asset, bytes: &[u8]) -> Result<Option<Self>> {
+        let package = decode(asset, bytes)?;
+        if package.maps.is_empty() {
+            return Ok(None);
+        }
+        // Some textures come in one small size only.
+        let maps = pixels::Maps::read(&package.maps, material::EDGES[1]).or_else(|_| pixels::Maps::read(&package.maps, material::EDGES[0]))?;
+        Ok(Some(Self(maps)))
+    }
+    /// Colour as sRGB with opacity, then the normal's x and y, roughness and
+    /// metallic, all 0 to 255.
+    pub fn at(&self, slot: u32, uv: [f32; 2]) -> ([u8; 4], [u8; 4]) {
+        self.0.sample(Some(slot), Vec2::from_array(uv))
+    }
+}
+
+/// The textures of a model in every size, for a baker that reads them.
+pub struct Textures(Vec<Vec<material::Tile>>);
+impl Textures {
+    /// None for a model without textures.
+    pub fn read(asset: &Asset, bytes: &[u8]) -> Result<Option<Self>> {
+        let package = decode(asset, bytes)?;
+        let all = package.maps.iter().map(|raw| pixels::every(raw)).collect::<Result<Vec<_>>>()?;
+        Ok((!all.is_empty()).then_some(Self(all)))
+    }
+    /// Colour as stored with opacity, then the normal's x and y, roughness and
+    /// metallic, all 0 to 1. `width` is how much of the texture is seen at
+    /// once, 1 for all of it.
+    pub fn at(&self, slot: u32, uv: [f32; 2], width: f32) -> ([f32; 4], [f32; 4]) {
+        let Some(sizes) = self.0.get(slot as usize) else { return ([1.; 4], [128. / 255., 128. / 255., 1., 1.]) };
+        let last = sizes.len() - 1;
+        let level = (width * sizes[0].edge as f32).max(1.).log2().min(last as f32);
+        let (k, t) = (level as usize, level.fract());
+        let a = pixels::filtered(&sizes[k], Vec2::from_array(uv));
+        if t < 0.02 || k == last {
+            return a;
+        }
+        let b = pixels::filtered(&sizes[k + 1], Vec2::from_array(uv));
+        let mix = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+        (mix(a.0, b.0), mix(a.1, b.1))
+    }
 }
 
 fn correction(m: &Model) -> Mat4 {
@@ -111,6 +183,7 @@ mod atlas;
 pub(super) use atlas::{intersect, reorient};
 mod measurements;
 mod lod;
+pub mod levels;
 mod pixels;
 pub(super) mod retarget;
 mod rigging;

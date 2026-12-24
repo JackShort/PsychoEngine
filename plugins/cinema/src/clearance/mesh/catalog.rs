@@ -23,7 +23,9 @@ fn pages(dir: &Path, scene: &Manifest) -> Result<Pages> {
         "meshClearance exceeds the 256 MiB page budget, use clearance for bounds only"
     );
     let mut pages = Pages::new();
-    for page in &scene.pages {
+    // Baked light has a page as well, and nothing in it to collide with.
+    let light = scene.visuals.light.as_ref().map(|l| l.page);
+    for page in scene.pages.iter().filter(|p| Some(p.id) != light) {
         let name = project::local(dir, &format!("scenery/{}.mesh", page.name))?;
         let data = Geometry::decode_for(page, &fs::read(name)?, true).map_err(anyhow::Error::msg)?;
         if page.id == 0 {

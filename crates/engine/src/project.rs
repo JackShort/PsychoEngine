@@ -245,18 +245,28 @@ pub fn run(p:&Project,code:&[u8],seed:u32,seat:u8)->Result<Run>{Run::new(p,code,
 pub fn cook_core(p:&Project,dir:&Path)->Result<Value>{
     cook_for(p,&std::env::current_dir()?,dir)
 }
-pub(crate) fn cook_scope(p:&Project,root:&Path,dir:&Path)->Result<()>{
-    cook_scope_with(p,None,root,dir)
+/// `level` names the scene among the levels of its project.
+pub(crate) fn cook_scope(p:&Project,level:Option<&str>,root:&Path,dir:&Path)->Result<()>{
+    cook_scope_with(p,level,None,root,dir)
 }
 /// `looks` names the last entities of `p`, one bare part each. They bring in
 /// what streamed cells draw and are no placements of their own.
-pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
+pub(crate) fn cook_scope_with(p:&Project,level:Option<&str>,looks:Option<&world::levels::stream::Looks>,root:&Path,dir:&Path)->Result<()>{
     let mut meshes=crate::assets::meshes(root,p)?;
     let mut visuals=crate::importers::for_project(root,p)?;
     crate::surfaces::leaf_clusters::apply(root,p,&mut meshes,&mut visuals.materials)?;
     let placed=p.scene.entities.len()-looks.map_or(0,|l|l.visuals.len());
-    let mut cooked=art::props::cook_with_surfaces(p,&meshes,visuals.models,
-        Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string())),placed,&crate::shelf::Parts::of(root)).map_err(anyhow::Error::msg)?;
+    let light=if looks.is_none(){crate::baked_light::plan(p,level,root)?}else{None};
+    let mut cooked=art::props::cook_lit(p,&meshes,visuals.models,
+        Some(&|asset|crate::assets::bytes(root,asset).map_err(|e|e.to_string())),placed,&crate::shelf::Parts::of(root),light.as_ref().map(|l|&l.ask)).map_err(anyhow::Error::msg)?;
+    match light.map(|l|l.kept){
+        Some(Some(kept))=>{cooked.lay(&kept).map_err(anyhow::Error::msg)?;}
+        Some(None)=>{
+            cooked.fill(vec![],0,[0.;4],Default::default()).map_err(anyhow::Error::msg)?;
+            atomic(dir.join(crate::baked_light::ROOM),serde_json::to_vec(&json!({"blocks":cooked.room.blocks,"left":cooked.room.left,"light":cooked.index.visuals.light}))?)?;
+        }
+        None=>{}
+    }
     if let Some(looks)=looks{
         let keys=looks.visuals.iter().map(|v|v.geometry_key()).collect::<Vec<_>>();
         cooked.index.visuals.bind_cells(&keys,&looks.places).map_err(anyhow::Error::msg)?;
@@ -323,7 +333,8 @@ pub fn strip_world(p:&Project,root:&Path)->Result<Project>{
     }
     // First-class materials, instances and functions are retained verbatim on `c`
     // into world.json, and assets::users(p, k) transitively keeps surfaces they reference.
-    c.assets.retain(|k,_|used.contains(k));
+    // The player gets baked light with the geometry of its level.
+    c.assets.retain(|k,a|a.format!=crate::baked_light::FORMAT&&used.contains(k));
     for asset in c.assets.values_mut(){
         let binding=retain_bones(root,asset)?;
         let live=live_simulation(&asset.settings);

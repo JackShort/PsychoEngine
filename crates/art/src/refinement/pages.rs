@@ -151,7 +151,11 @@ pub(crate) struct Models {
 }
 impl Models {
     fn source_triangles(data: &Imported) -> usize {
-        Self::source(data).indices.len() / 3
+        if let Some(detail) = &data.model.detail {
+            detail.ranges.iter().map(|r| r[1] as usize).sum::<usize>() / 3
+        } else {
+            data.stream.indices.len() / 3
+        }
     }
     fn model_transparent(model: &crate::visual::Model) -> bool {
         model.pieces.iter().any(|p| {
@@ -379,6 +383,48 @@ impl Models {
         Ok(reason)
     }
 
+    /// Whether a model asks for clusters and may have them, as far as that can
+    /// be told before its mesh is divided. Otherwise the reason why not.
+    pub(crate) fn wanted(
+        &self,
+        name: &str,
+        settings: &serde_json::Value,
+        data: &Imported,
+    ) -> Result<Result<Settings, &'static str>, String> {
+        // Clusters are a per-model choice, off unless the settings ask. The
+        // cooker cannot see cameras or how large a model appears, so it
+        // never decides on a model's behalf.
+        if settings.get("clustered").is_none() {
+            return Ok(Err("not requested"));
+        }
+        let Some(settings_value) = Settings::resolve(settings)? else {
+            return Ok(Err("disabled"));
+        };
+        let Some(u) = self.uses.get(name) else {
+            return Ok(Err("unplaced"));
+        };
+        let model = &data.model;
+        if u.blend || Self::model_transparent(model) {
+            return Ok(Err("transparent"));
+        }
+        if u.displaced {
+            return Ok(Err("displaced"));
+        }
+        // Skinning keeps clusters: nodes carry per-joint bounds and the
+        // simplifier keeps weights where the dominant joint changes. Blend
+        // shapes move vertices no bound can follow, so they stay conventional.
+        if Self::model_deformed(model) {
+            return Ok(Err("deformed"));
+        }
+        if is_auto(settings)
+            && (Self::source_triangles(data) < ADVICE_MODEL_TRIANGLES
+                || self.dense_triangles < ADVICE_SCENE_TRIANGLES)
+        {
+            return Ok(Err("below cluster threshold"));
+        }
+        Ok(Ok(settings_value))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn cook_inner(
         &mut self,
@@ -393,37 +439,11 @@ impl Models {
         was_candidate: bool,
         mut drafts: Option<Vec<Option<Draft>>>,
     ) -> Result<&'static str, String> {
-        // Clusters are a per-model choice, off unless the settings ask. The
-        // cooker cannot see cameras or how large a model appears, so it
-        // never decides on a model's behalf.
-        if settings.get("clustered").is_none() {
-            return Ok("not requested");
-        }
-        let Some(settings_value) = Settings::resolve(settings)? else {
-            return Ok("disabled");
-        };
-        let Some(u) = self.uses.get(name) else {
-            return Ok("unplaced");
+        let settings_value = match self.wanted(name, settings, data)? {
+            Ok(settings) => settings,
+            Err(reason) => return Ok(reason),
         };
         let model = &data.model;
-        if u.blend || Self::model_transparent(model) {
-            return Ok("transparent");
-        }
-        if u.displaced {
-            return Ok("displaced");
-        }
-        // Skinning keeps clusters: nodes carry per-joint bounds and the
-        // simplifier keeps weights where the dominant joint changes. Blend
-        // shapes move vertices no bound can follow, so they stay conventional.
-        if Self::model_deformed(model) {
-            return Ok("deformed");
-        }
-        if is_auto(settings)
-            && (Self::source_triangles(data) < ADVICE_MODEL_TRIANGLES
-                || self.dense_triangles < ADVICE_SCENE_TRIANGLES)
-        {
-            return Ok("below cluster threshold");
-        }
         let source = Self::source(data);
         let mut foundation = Packed::new();
         let mut ranges = vec![];
@@ -457,7 +477,7 @@ impl Models {
                 continue;
             };
             draft.group.slot = slot;
-            if !budget.reserve(&draft.group, u.placements) {
+            if !budget.reserve(&draft.group, self.uses[name].placements) {
                 return Ok("placed buffer budget");
             }
             let start = foundation.indices.len() as u32;
@@ -554,6 +574,7 @@ impl Models {
         // Original source and prepared files stay intact. Only the shipping
         // catalog exchanges its whole-object detail pointer for a forest.
         data.model.detail = None;
+        data.model.steps.clear();
         data.detail = Stream::default();
         data.stream.vertices = foundation.vertices;
         data.stream.indices = foundation.indices;

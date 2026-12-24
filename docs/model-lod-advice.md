@@ -2,6 +2,8 @@
 
 Use `models.prepare` to evaluate the startup geometry of an existing rigid model. CLI, MCP and Psychoscript use the same command. New projects can [import their intended detail mesh](models.md#import-local-and-licensed-assets) first, before making a measured derivative.
 
+To give a model several levels with a stated number of triangles or error, skinned or not, use [`model.levels`](modeler.md#levels-of-detail) instead.
+
 ## Preview
 
 Supply a pinned revision, a source asset ID, an unused candidate ID, a startup triangle cap, a raw stream byte cap and accepted quality limits. These are project decisions. The planner supplies no silent budget increases.

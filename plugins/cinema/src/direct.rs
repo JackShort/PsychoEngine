@@ -230,6 +230,7 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
     for k in [
         "temporal",
         "samplingSeed",
+        "pathTrace",
         "spatial",
         "warmup",
         "rays",
@@ -277,7 +278,7 @@ fn setup(db: &Db, s: &Session, a: &Value, action: &str) -> Result<Value> {
             "a preview fixes its source, camera and clock. Override only delivery settings"
         );
         let p = plan::read(db, id)?;
-        ensure!(p.settings.preview, "fromPreview needs a film preview plan");
+        ensure!(p.settings.preview, "fromPreview needs the plan of a preview, not of a still or a render. Make one with film.direct --action preview");
         if let Some(requested) = sampling::parse(a)? {
             ensure!(
                 p.settings.sampling_seed == Some(requested),
@@ -437,7 +438,7 @@ pub(super) fn direct(db: &Db, s: &Session, a: &Value) -> Result<Value> {
                 "a movie requires contiguous frames"
             );
             let request = json!({"plan":id,"delivery":{"format":format},"requestKey":format!("direct/{}",world::fingerprint(&(&s.id,key)))});
-            let job = jobs::dispatch(db, s, "film.render", &request)?;
+            let job = super::submit(db, s, "film.render", &request)?;
             let status = if wait == 0 {
                 job
             } else {

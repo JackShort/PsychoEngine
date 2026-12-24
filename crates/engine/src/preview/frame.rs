@@ -23,10 +23,26 @@ const PASSES: &[&str] = &[
     "fog",
     "velocity",
     "skin",
+    "geomNormals",
+    "tangents",
+    "bitangents",
+    "tangentSign",
+    "uv",
+    "uvChecker",
+    "backfaces",
+    "position",
+    "roughness",
+    "metallic",
+    "ao",
+    "matcap",
     "wireframe",
     "cost",
 ];
 fn channels(a: &Value) -> Result<Vec<&str>> {
+    if let Some(one) = a.opt("pass") {
+        ensure!(a.get("passes").is_none(), "give pass or passes, not both");
+        return Ok(PASSES.iter().copied().filter(|p| *p == one).collect());
+    }
     let Some(v) = a.get("passes") else {
         return Ok(vec![]);
     };
@@ -116,7 +132,7 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
             }
         } else if !matches!(
             k.as_str(),
-            "session" | "requestKey" | "passes" | "source" | "backend"
+            "session" | "requestKey" | "pass" | "passes" | "source" | "backend"
         ) && !(k == "resolution" && !live)
         {
             if !live && matches!(k.as_str(), "frames" | "duration" | "fps" | "audio" | "format") {
@@ -214,10 +230,44 @@ pub(super) fn capture(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         json!({"operation":"render.capture.bundle"}),
     )?;
     result["manifest"] = doc["id"].clone();
+    pictures(db, &mut result)?;
     store::once(&db.sql, &s.actor, "render.capture", a, |tx| {
         store::check_active(tx, s)?;
         Ok(result)
     })
+}
+/// Keep the passes of a traced still, in the form that `capture` gives those of
+/// the real-time renderer.
+pub(super) fn traced(db: &Db, rev: &str, layers: &Layers, passes: &[String], out: &mut Value) -> Result<()> {
+    let about = json!({"operation":"render.capture","renderer":"path tracer","build":out["build"],"tick":out["tick"],"digest":out["digest"],
+        "camera":out["camera"][0],"pathTrace":out["pathTrace"][0]["samples"]});
+    let (mut captures, buffers) = layers.retain(db, rev, passes, &about)?;
+    captures["beauty"] = out["image"]["id"].clone();
+    out["captures"] = captures;
+    out["buffers"] = buffers;
+    let doc = json!({"source":"replay","renderer":"path tracer","build":out["build"],"revision":rev,"tick":out["tick"],"camera":out["camera"],
+        "matrix":layers.matrix,"pathTrace":out["pathTrace"],"captures":out["captures"],"buffers":out["buffers"],
+        "sampling":"Light is the mean over the pixel of all samples, before the noise filter. Everything else is one ray through the middle of the pixel, without a lens."});
+    let doc = evidence::retain(db, rev, "application/json", &serde_json::to_vec(&doc)?, json!({"operation":"render.capture.bundle"}))?;
+    out["manifest"] = doc["id"].clone();
+    pictures(db, out)
+}
+/// Put the picture of every pass where a caller can open it. `previews` has
+/// the beauty picture first and `paths` names them all.
+fn pictures(db: &Db, result: &mut Value) -> Result<()> {
+    let mut paths = json!({});
+    for (name, id) in result["captures"].as_object().context("missing captures")? {
+        let id = id.as_str().context("missing capture ID")?;
+        let item = evidence::descriptor(db, id)?;
+        let ext = if item["kind"] == "image/jpeg" { "jpg" } else { "png" };
+        let dest = project::local(&db.root, &format!(".engine/previews/{id}.{ext}"))?;
+        project::atomic(&dest, &evidence::bytes(db, &item)?)?;
+        paths[name] = json!(dest);
+    }
+    let rest = paths.as_object().unwrap().iter().filter(|(k, _)| *k != "beauty").map(|(_, v)| v);
+    result["previews"] = std::iter::once(&paths["beauty"]).chain(rest).cloned().collect();
+    result["paths"] = paths;
+    Ok(())
 }
 pub(super) fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
     let item = evidence::descriptor(db, a.text("manifest")?)?;
@@ -249,8 +299,9 @@ pub(super) fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
         for (name, id) in frame[group].as_object().context("missing capture group")? {
             let key = id.as_str().context("missing capture ID")?;
             let d = evidence::descriptor(db, key)?;
-            let file = if group == "buffers" && d["metadata"]["label"] == "sight" {
-                "sight.bin".to_string()
+            // Several views may be drawn from one buffer.
+            let file = if group == "buffers" {
+                format!("{}.bin", d["metadata"].text("label")?)
             } else {
                 format!("{name}.{ext}")
             };
@@ -283,6 +334,25 @@ pub(super) fn export(db: &Db, s: &Session, a: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn every_pass_comes_back_as_a_file_that_can_be_opened() {
+        let root = std::env::temp_dir().join(format!("pe-passes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut service = crate::service::Service::local();
+        service.state = root.join("state");
+        let path = root.join("game");
+        service.call("project.create", json!({"path":path,"template":"blank","id":"passes","key":"new"})).unwrap();
+        let opened = service.call("session.open", json!({"project":path,"key":"open"})).unwrap();
+        let (db, s) = service.connect(opened["session"].as_str().unwrap()).unwrap();
+        let keep = |data: &[u8]| evidence::retain(&db, &s.head, "image/png", data, json!({})).unwrap()["id"].clone();
+        let mut out = json!({"captures":{"beauty":keep(b"one"),"depth":keep(b"two")}});
+        pictures(&db, &mut out).unwrap();
+        let read = |v: &Value| fs::read(v.as_str().unwrap()).unwrap();
+        assert_eq!((read(&out["previews"][0]), read(&out["previews"][1])), (b"one".to_vec(), b"two".to_vec()));
+        assert_eq!(out["paths"]["depth"], out["previews"][1]);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn passes_are_unique_and_mapped_to_renderer_names() {
         assert_eq!(
             channels(&json!({"passes":["beauty","objectIds","shadows","depth"]})).unwrap(),
@@ -297,6 +367,8 @@ mod tests {
             assert!(channels(&json!({"passes":v})).is_err());
         }
         let all = json!({"passes":"all"});
-        assert_eq!(channels(&all).unwrap().len(), 22);
+        assert_eq!(channels(&all).unwrap().len(), 34);
+        assert_eq!(channels(&json!({"pass":"uvChecker"})).unwrap(), ["uvChecker"]);
+        assert!(channels(&json!({"pass":"uv","passes":["uv"]})).is_err());
     }
 }

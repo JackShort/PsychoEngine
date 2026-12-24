@@ -27,13 +27,13 @@ impl Imported {
                 world::digest(bytemuck::cast_slice(&s.deltas)),
             ]
         });
-        let id = world::fingerprint(&(
-            "mesh-v1",
-            &rig,
-            pieces,
-            m.detail.as_ref().map(|d| &d.ranges),
-            streams,
-        ));
+        let ranges = m.detail.as_ref().map(|d| &d.ranges);
+        let id = if m.steps.is_empty() {
+            world::fingerprint(&("mesh-v1", &rig, pieces, ranges, streams))
+        } else {
+            let steps = m.steps.iter().map(|s| &s.ranges).collect::<Vec<_>>();
+            world::fingerprint(&("mesh-v1", &rig, pieces, ranges, streams, steps))
+        };
         (id, rig)
     }
 }

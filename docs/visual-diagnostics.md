@@ -67,8 +67,15 @@ The summary includes `frameStamp` with revision, build, source run if supplied, 
 | Channel | Measurement |
 |---|---|
 | `sight`, `ids`, `materialIds`, `depth`, `deviceDepth` | Shared 16 bytes per pixel. Unsigned 32-bit object tag and surface kind plus one, then float32 axial distance in metres and WebGPU device depth. A zero kind-plus-one means no geometry. `view.buffer` supplies the decoded material and reconstructs world position from the inverse camera matrix. The two ID previews use stable palettes. Match exact IDs using the integer buffer. |
-| `color`, `albedo` | Scene-linear nearest shaded RGB and evaluated base color. Four half floats per pixel. The fourth channel marks coverage. |
+| `color`, `albedo` | Scene-linear nearest shaded RGB and evaluated base color. Four half floats per pixel. The fourth channel marks coverage. Glass is drawn solid in `color`: the picture on the screen is `beauty`. |
 | `normals`, `material` | World XYZ after normal mapping, or roughness, metallic and ambient occlusion. Includes material and weather evaluation. |
+| `geomNormals`, `tangents`, `bitangents` | World XYZ, four half floats: the mesh's own smooth normal before any normal map, the direction of +U and the direction up the image (−V) that normal maps are read along. A mesh without stored tangents shows the ones worked out from its coordinates. Terrain has none and shows grey. |
+| `tangentSign` | Red is the sign in use, green the sign that the texture coordinates ask for, blue one where the mesh stores its own. The picture: blue as painted, orange mirrored, magenta where the stored sign contradicts the coordinates, grey where they have no area. |
+| `uv`, `uvChecker` | U, V and how far they move in a pixel, four full floats. `uvChecker` is a picture of the same buffer: eight by eight squares a texture with an arrow up the image and digits for column and row from its top left. |
+| `backfaces` | One on the front of a face by its winding, zero on its back. A mirrored placement counts as intended. Scenery that the engine builds has no winding to check and counts by its normal. |
+| `position` | World metres, four full floats. The picture runs from the lowest to the highest value on each axis. |
+| `roughness`, `metallic`, `ao` | Pictures of one side of the `material` buffer each. |
+| `matcap` | Clay, lit from the camera's upper left, by the mesh's own normals. No light, texture or material of the scene takes part. |
 | `airVisibility` | Linear fractions on visible surfaces. Red carries the shadow atlas result, green the primary light's cloud transmission and blue the [clear-path transmission](atmosphere.md) from eye to surface. Finite volumes are composited later. |
 | `direct`, `indirect`, `specular`, [`localRadiance`](environment.md#box-projected-local-reflections), `bounce`, `emission`, `fog`, `shadow` | Individual surface shader terms. Shadow carries direct-light visibility. The bounce field precedes diffuse reflectance. The final image also uses other effects, so these previews need not sum to its display values. |
 | `reflection`, `lampIrradiance`, `reflectance`, `lobe` | What the [path-traced reference](mesh-tracing.md#path-traced-reference) compares and starts from. Reflected light from the box probes, sky and traced hits before ambient occlusion; irradiance from lamps with their shadows, before diffuse reflectance; the specular reflectance at normal incidence; and the lobe the reference traces, red the spread roughness and green metalness. Not clamped. |
@@ -78,13 +85,35 @@ The summary includes `frameStamp` with revision, build, source run if supplied, 
 | `cost` | Four uint32 atomics per pixel. `raster` before alpha rejection, `covered` after rejection, `front` within two depth ULPs of the independently observed front and `mapped` covered samples with a mapped surface kind. Counts measure diagnostic raster work with depth rejection disabled. The heatmap uses log2(1 + raster) / 5. Use performance traces for elapsed GPU time. |
 | `wireframe` | Actual triangle indices expanded on the GPU and drawn as hardware lines. The overlay allows a small hidden-line depth tolerance. Raw strokes are RGBA8. |
 
-The readback budget per request is 96 MiB across both scopes. Each scope needs 16 bytes per pixel for sight, plus 8 for each shading term, 16 for cost and 4 for wireframe. Each requested context overlay adds 4 bytes per pixel. Ask for fewer channels or reduce dimensions when needed.
+The readback budget per request is 128 MiB across both scopes. Each scope needs 16 bytes per pixel for sight, plus 8 for each shading term, 16 for cost and 4 for wireframe. Each requested context overlay adds 4 bytes per pixel. Ask for fewer channels or reduce dimensions when needed.
 
 Use `view.buffer` with an `artifact`, optional `region:[x,y,width,height]` and `points:[[x,y],…]`. Coordinates are integer pixels with a top-left origin. `selection` accepts `covered`, `subject` or `all`. The default is covered pixels for surfaces, strokes for overlays and all pixels for cost. Optional `tag` limits statistics to a frontmost object. A subject filter on a cost buffer measures all fragments at that subject's visible pixels. Use the isolated cost buffer for work from that subject alone.
 
 Statistics report selected count, invalid count, min, max, sum, mean and population standard deviation. Empty sets have null aggregates. Explicit point queries keep their input order, duplicates and selection flags. Set `samples:true` to page matching pixels in row-major order. Use the returned `cursor` with identical filters. Request up to 96 pixel rows or 250 report rows per page.
 
 `artifact.read` reads private retained images and reports. For binary artifacts, start with `offset:0,bytes:262144`, decode each base64 page and continue at `next` until null. Numeric payloads use zlib with tightly packed little-endian rows. Metadata records the stride, layout, pixel format, channels and uncompressed size. A sight pixel can be decoded with Python's `struct.unpack_from("<IIff", raw, 16*(y*width+x))` after decompression. Reports over 512 KiB also use binary paging.
+
+## Find the pass by the problem
+
+| What is wrong | Pass | What the fault looks like in it |
+|---|---|---|
+| Dark seams, a line in the light where parts of a texture meet | `tangentSign`, `tangents` | Magenta: the mesh stores a sign that contradicts its texture. In `tangents` the colour jumps across the seam while the surface is smooth |
+| Bumps look like dents, light on them comes from the wrong side | `tangentSign`, `bitangents` | Magenta, or `bitangents` pointing down the image |
+| Texture or writing mirrored | `uvChecker`, `tangentSign` | Digits read backwards. Orange, which is no fault by itself: both halves of a symmetric model may share one texture |
+| Texture stretched, blurred on one side or too small | `uvChecker` | Squares are long, large or tiny beside those of the neighbours |
+| Texture upside down | `uvChecker` | The arrows point down |
+| Texture slides, repeats or shows a neighbour's part | `uv` | Blue: the coordinates leave the image |
+| Faces missing, black or lit from behind | `backfaces` | Red where you should see the front. The renderer leaves no holes: it lights such a face from the wrong side |
+| Dents, pinches, wavy or faceted surfaces | `matcap`, `geomNormals` | A break in the smooth shading. Compare both passes: `matcap` shades the same normals as clay |
+| Odd light on a flat face | `geomNormals` against `normals` | A patch of another colour in `geomNormals` is a bent normal of the mesh. In `normals` alone it comes from the normal map |
+| Too shiny, too dull, or metal where none should be | `roughness`, `metallic` | Black is 0, white is 1. Metal is either, seldom between |
+| Dark corners or stains | `ao`, `albedo` | The stain is in the map, not in the light |
+| Part at the wrong place, or two faces that flicker | `position`, `depth`, `ids` | Two parts have one colour of `position` where they should be apart |
+| Too bright, too dark or tinted light | `direct`, `indirect`, `emission` | The part of the light that carries the fault |
+
+`render.capture` takes these as `pass` or `passes`, and with `pathTrace` the [path tracer](path-tracer.md#passes) gives the same ones. `model.inspect` and `model.build` take them with `look: "game"` or `look: "traced"`. The shaders of the mesh passes are made when one is asked for. A game never draws or loads them.
+
+In a streamed world, the passes of the real-time renderer leave out the streamed ground and the plain shapes on distant cells: they read as empty there. Ask for the pass with `pathTrace` to see them.
 
 ## Overlay and table references
 
@@ -111,7 +140,7 @@ Budget accounting includes the merged byte ranges actually read back. If the des
 
 ## Compare materials and lighting
 
-`material.measure` gives display RGB, luma, contrast and clipping for any retained PNG region. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.
+`material.measure` gives display RGB, luma, linear light, contrast, color cast and clipping for any region of a retained PNG or of one in the project. `measurements.context.tone` and `measurements.isolated.tone` use visible subject pixels in the color previews. For linear physical references, query `albedo` and `material` buffers.
 
 The reusable [diagnostics library](../examples/programs/lib/diagnostics.psy) supplies `checkMaterialReference` and `previewLights`. Prepend it to a `script.run` body, or start an authoring program with `// @use diagnostics` when using `scripts/author.py`. Supply your own reference values and tolerances.
 
@@ -137,6 +166,21 @@ return await previewLights({
 ### Compare the tiles of a sweep
 
 Keep the `image` artifact ID of each `render.sweep` tile. Pass two of them to `view.compare` as `left` and `right`. `threshold` is in display sRGB codes from 0 to 255, and an optional `region` is `[x,y,width,height]` in pixels. The changed fraction and the mean absolute difference describe the change of the image. They do not say by themselves that something broke.
+
+### Read what changed between two pictures
+
+`left` and `right` are each the ID of a retained PNG or the path of a PNG in the project. `analysis.summary` says in one line what differs, for example `Darker by 0.31 stops, yellower by 4, moved 3 px right. SSIM 0.914.` The numbers behind it always describe the left picture against the right one:
+
+| Field | Meaning |
+| --- | --- |
+| `psnr` | Peak signal to noise ratio in decibels. Above 40 a difference is hard to see. Null for equal pictures. |
+| `ssim` | Structural similarity after Wang et al. (2004), 1 for equal pictures. It follows form more than brightness. |
+| `exposureStops` | Mean luminance in linear light. One stop is twice the light. |
+| `contrastRatio` | Spread of the luma against the other's. |
+| `colorCast` | CIELAB `a` (redder above zero, greener below) and `b` (yellower, bluer) of the mean colour. Exposure does not change it. From about 2 on it shows side by side. |
+| `shift` | Pixels by which the content lies right of (`x`) and below (`y`) the other, from phase correlation, and how `sure` that is. Null when nothing matches. |
+
+`material.measure` gives the same tone numbers for one picture. `film.compare` adds `summary`, `psnr`, `ssim` and the others to each display frame that is not equal.
 
 Require `conditionsMatch` before you apply a tolerance. For sweep tiles it covers the profile, device, browser, jitter, resolution, exposure, tick, lens, seed, seat and commands. `sweep` in the reply gives the build, candidate, simulation digest and frame of each side, so you can check yourself which inputs were meant to differ. Old tiles without this metadata count as incompatible. Compare the tiles, not only the contact sheet.
 

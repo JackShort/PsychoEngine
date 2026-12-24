@@ -1,0 +1,83 @@
+// A hand-and-a-half sword that stands on its pommel, one edge to the front.
+// Along Y: pommel, grip, guard, blade. The blade is wide in Z and thin in X.
+const { length, metal, wrap } = params({
+  length: { value: 0.86, min: 0.6, max: 1.05, about: "of the blade" },
+  metal: { value: "brass", options: ["brass", "bronze", "steel", "gold"], about: "guard and pommel" },
+  wrap: { value: "#5a2a22", about: "colour of the leather" },
+})
+const steel = material("blade", "steel", { color: "#b9bec4", roughness: 0.22, wear: 0.05, dirt: 0.05 })
+const blued = material("fuller", "steel", { color: "#39424f", roughness: 0.35, wear: 0, dirt: 0.1 })
+const fitting = material("fitting", metal, { ...(metal === "brass" ? { color: "#a5854c" } : {}), roughness: 0.35, wear: 0.25, dirt: 0.35 })
+const leather = material("leather", { color: wrap, roughness: 0.7, wear: 0.15 })
+const wire = material("wire", metal, { ...(metal === "brass" ? { color: "#b8965a" } : {}), roughness: 0.3 })
+const inlay = "#d9b768"
+
+const POMMEL = 0.052, GRIP = 0.2, GUARD = 0.02
+const gripTop = POMMEL + GRIP, shoulder = gripTop + GUARD
+
+// --- Blade: one section, lofted. -------------------------------------------
+// w is half the width, t half the thickness, f half the width of the fuller
+// and d its depth. Every section has the same points, so the loft is clean.
+const section = (w, t, f, d) => {
+  const floor = [-0.6, 0, 0.6].map((k) => [t - d * (1 - k * k), f * k])
+  const e = Math.max(t * 0.2, mm(0.55))
+  const half = (s) => [[s * e, s * (mm(1.6) - w)], [s * t, -s * f],
+    ...[...floor, [t, f]].map(([x, z]) => edge("fuller", [s * x, s * z])), [s * e, s * (w - mm(1.6))]]
+  return outline([[0, -w], ...half(1), [0, w], ...half(-1)])
+}
+const S = (share, w, t, f, d) => [section(mm(w), mm(t), mm(f), mm(d)), length * share]
+const blade = loft([
+  S(0, 25, 3.2, 7, 1.5),
+  S(0.3, 22.8, 2.8, 6, 1.4),
+  S(0.6, 20.2, 2.4, 4.6, 1.1),
+  S(0.68, 19.2, 2.3, 2.2, 0.35),
+  S(0.72, 18.6, 2.2, 0.5, 0.02),
+  S(0.88, 15.4, 1.8, 0.5, 0.02),
+  S(0.95, 10.5, 1.5, 0.4, 0.02),
+  S(0.985, 4.8, 1.1, 0.3, 0.02),
+  S(1, 2, 0.9, 0.2, 0.01),
+]).move({ y: shoulder })
+// Darkened, the fullers leave the bevels as the brightest thing on the sword.
+
+// --- Guard ------------------------------------------------------------------
+const arm = sweep(rect(mm(13), mm(11), { round: mm(2.5) }), spline([[0, 0, 0], [0, 0.001, 0.04], [0, 0.009, 0.08], [0, 0.026, 0.108]]), { scale: [1, 0.72] })
+const tip = sphere(mm(8)).scale([0.9, 1, 1]).at([0, 0.028, 0.109])
+const block = loft([[rect(mm(24), mm(46), { round: mm(5) }), 0], [rect(mm(28), mm(58), { round: mm(7) }), mm(9)], [rect(mm(17), mm(54), { round: mm(4) }), mm(22)]])
+const guard = union(block, union(arm, tip).move({ y: mm(10) }).mirror("z")).move({ y: gripTop })
+
+// --- Grip: a waisted core with leather wound over cord ------------------------
+const thick = (s) => mm(12.2 + 3.2 * Math.sin(Math.PI * Math.min(1, s * 1.15)) - 1.4 * s)
+const OVAL = 0.8
+const core = revolve([[0, 0], ...range(0, 1.001, 0.1).map((s) => [thick(1 - s), GRIP * s]), [0, GRIP]]).scale([OVAL, 1, 1]).move({ y: POMMEL })
+const TURNS = 15
+const winding = (out, from, to) => line(range(0, (to - from) * TURNS * 14 + 0.5).map((i) => {
+  const s = from + i / (TURNS * 14), a = i * 360 / 14
+  const r = thick(1 - s) + out
+  return [r * OVAL * Math.cos(a * Math.PI / 180), POMMEL + GRIP * s, r * Math.sin(a * Math.PI / 180)]
+}))
+const cord = sweep(ellipse(mm(1.5), mm(1.5), { segments: 6 }), winding(mm(0.2), 0.05, 0.95))
+const ringAt = (s, r) => torus({ radius: thick(1 - s) + mm(0.6), tube: mm(r) }).scale([OVAL, 1, 1]).move({ y: POMMEL + GRIP * s })
+const rings = union(ringAt(0.02, 2.4), ringAt(0.98, 2.4), ringAt(0.52, 2.2), ringAt(0.5, 1.2), ringAt(0.54, 1.2))
+
+// --- Pommel: a wheel with a coin let into each face ----------------------------
+const R = mm(26)
+const wheel = revolve([[0, -11], [15, -11], [17, -9], [23, -7.5], [26, -4], [26, 4], [23, 7.5], [17, 9], [15, 11], [0, 11]].map(([r, x]) => [mm(r), mm(x)]), { axis: "x", segments: 40 })
+  .cut(cylinder({ radius: mm(12.5), height: mm(4), axis: "x" }).move({ x: mm(11) }).mirror("x"), "dish")
+const coin = extrude(star(8, mm(11.5), mm(5)), mm(3), { axis: "x" }).move({ x: mm(9) }).mirror("x")
+const neck = cylinder({ radius: mm(10), height: mm(10) }).at([0, R * 2, 0])
+const peen = box(mm(9), mm(6), mm(12)).bevel("bottom", mm(1.5))
+const pommel = union(wheel.move({ y: R + mm(2) }), neck, peen.on([0, 0, 0]))
+
+part("sword", [
+  blade.paint(steel).paint(blued, "fuller"), guard.paint(fitting), pommel.paint(fitting), coin.move({ y: R + mm(2) }).paint(steel),
+  core.paint(leather), cord.paint(leather), rings.paint(wire),
+], {
+  collider: "hulls",
+  decals: [["right", 1], ["left", -1]].map(([way, x]) => (
+    { text: "LUX IN TENEBRIS", at: spot([x * mm(1.7), shoulder + 0.13, 0], way), size: mm(8), angle: 90, color: inlay })),
+  sockets: {
+    grip: { at: spot([0, POMMEL + GRIP * 0.7, 0], "front"), accepts: ["hand"] },
+    tip: spot([0, shoulder + length, 0], "top"),
+  },
+})
+budget({ triangles: 8000, size: [0.03, 1.15, 0.24] })

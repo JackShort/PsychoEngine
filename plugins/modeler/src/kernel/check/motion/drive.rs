@@ -1,0 +1,183 @@
+//! The ways each joint can move, and where every part is when it does.
+use super::sample;
+use crate::kernel::{
+    check::scene::Scene,
+    doc::JointKind,
+    model::{Clip, Joint},
+    solid::basis,
+};
+use glam::{DAffine3, DVec3};
+use std::f64::consts::{PI, TAU};
+
+/// One direction in which a joint moves. A ball joint has two.
+#[derive(Clone, Debug)]
+pub struct Drive {
+    /// The part that owns the joint.
+    pub joint: usize,
+    pub axis: DVec3,
+    pub slide: bool,
+    /// Radians or metres, always including where the part rests.
+    pub range: [f64; 2],
+    /// Metres along the axis for each radian, for a screw.
+    pub climb: f64,
+    /// Turns without end, as a wheel does.
+    pub endless: bool,
+    pub ball: bool,
+    /// Rubbing this close to the axis is what a hinge does.
+    pub hub: f64,
+}
+
+impl Drive {
+    /// Every way the model's joints move. A slider without limits has none.
+    pub fn all(scene: &Scene) -> Vec<Self> {
+        let mut out = vec![];
+        for (i, p) in scene.model.parts.iter().enumerate() {
+            let Some(j) = &p.joint else { continue };
+            let one = |axis: DVec3, range: [f64; 2]| Self {
+                joint: i,
+                axis,
+                slide: j.kind == JointKind::Slider,
+                range: [range[0].min(range[1]).min(0.), range[0].max(range[1]).max(0.)],
+                climb: j.climb(1.),
+                endless: j.kind == JointKind::Spin && j.limits.is_none(),
+                ball: j.kind == JointKind::Ball,
+                hub: hub(scene, i, j),
+            };
+            match (j.kind, j.limits) {
+                (JointKind::Slider, None) => {}
+                (JointKind::Spin | JointKind::Screw, None) => out.push(one(j.axis, [0., TAU])),
+                (JointKind::Hinge, None) => out.push(one(j.axis, [-PI, PI])),
+                (JointKind::Ball, limits) => {
+                    let lean = limits.map_or(PI / 4., |l| l[1].abs());
+                    let m = basis(j.axis);
+                    out.push(one(m.x_axis, [-lean, lean]));
+                    out.push(one(m.z_axis, [-lean, lean]));
+                }
+                (_, Some(limits)) => out.push(one(j.axis, limits)),
+            }
+        }
+        out
+    }
+    pub fn rest(&self) -> f64 {
+        0f64.clamp(self.range[0], self.range[1])
+    }
+    fn motion(&self, value: f64) -> DAffine3 {
+        if self.slide {
+            DAffine3::from_translation(self.axis * value)
+        } else {
+            DAffine3::from_translation(self.axis * self.climb * value) * DAffine3::from_axis_angle(self.axis, value)
+        }
+    }
+    /// The furthest any point of `part` travels for one unit of this joint,
+    /// whatever the joints in `free` below it do.
+    pub fn speed(&self, scene: &Scene, part: usize, free: &[usize]) -> f64 {
+        if self.slide {
+            return 1.;
+        }
+        let Some(b) = scene.items[part].bounds else { return 0. };
+        let corners = (0..8).map(|i| {
+            let pick = |bit: i32, lo: f64, hi: f64| if i & bit > 0 { hi } else { lo };
+            DVec3::new(pick(1, b.min.x, b.max.x), pick(2, b.min.y, b.max.y), pick(4, b.min.z, b.max.z))
+        });
+        // Down the chain, each joint that also moves may straighten the arm.
+        let chain: Vec<usize> = scene.items[part]
+            .joints
+            .iter()
+            .copied()
+            .skip_while(|&j| j != self.joint)
+            .filter(|&j| j == self.joint || free.contains(&j))
+            .collect();
+        let origin = |j: usize| scene.world[j].translation;
+        let last = chain.last().map_or(DVec3::ZERO, |&j| origin(j));
+        if chain.len() <= 1 {
+            return corners.map(|c| (c - last).reject_from(self.axis).length()).fold(0., f64::max) + self.climb.abs();
+        }
+        let arm: f64 = chain.windows(2).map(|w| origin(w[0]).distance(origin(w[1]))).sum();
+        let slack: f64 = chain
+            .iter()
+            .filter_map(|&j| scene.part(j).joint.as_ref())
+            .filter_map(|j| Some((j.limits?, if j.kind == JointKind::Slider { 1. } else { j.climb(1.).abs() })))
+            .map(|(l, way)| l[0].abs().max(l[1].abs()) * way)
+            .sum();
+        self.climb.abs() + arm + slack + corners.map(|c| c.distance(last)).fold(0., f64::max)
+    }
+}
+
+/// A door turns about a corner of its own thickness, and that corner rubs the
+/// frame. The hub covers it. A fan's hub covers only its middle.
+fn hub(scene: &Scene, part: usize, joint: &Joint) -> f64 {
+    let m = basis(joint.axis).transpose();
+    let points = scene.part(part).solid.points.iter().map(|&p| m * p);
+    let (mut lo, mut hi, mut far) = (DVec3::INFINITY, DVec3::NEG_INFINITY, 0f64);
+    for p in points {
+        (lo, hi) = (lo.min(p), hi.max(p));
+        far = far.max(p.x.hypot(p.z));
+    }
+    if far == 0. {
+        return 0.;
+    }
+    let near = |a: f64, b: f64| a.abs().min(b.abs());
+    (near(lo.x, hi.x).hypot(near(lo.z, hi.z)) * 1.1).min(far * 0.25)
+}
+
+/// The parts that move when the joints between two parts do: those above
+/// either, but not above both. The rest stay where they are.
+pub struct Route(Vec<usize>);
+impl Route {
+    pub fn new(scene: &Scene, a: usize, b: usize) -> Self {
+        let (mut a, mut b) = (Some(a), Some(b));
+        let mut out = vec![];
+        // A part comes after its parent, so the later of two is never above
+        // the other.
+        while a != b {
+            let late = if a > b { &mut a } else { &mut b };
+            let Some(i) = *late else { break };
+            out.push(i);
+            *late = scene.part(i).parent;
+        }
+        out.reverse();
+        Self(out)
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Where parts are while some joints or a clip move.
+pub struct Pose<'a> {
+    /// At rest.
+    world: &'a [DAffine3],
+    /// The parts that are not, in order, or none for all of them.
+    route: &'a [usize],
+    moved: Vec<DAffine3>,
+}
+impl<'a> Pose<'a> {
+    /// `moved` holds joints on the route only.
+    pub fn new(scene: &'a Scene, route: &'a Route, moved: &[(&Drive, f64)]) -> Self {
+        let mut pose = Self { world: &scene.world, route: &route.0, moved: Vec::with_capacity(route.0.len()) };
+        for &i in &route.0 {
+            let p = scene.part(i);
+            let rest = DAffine3::from_translation(p.origin);
+            let own = moved.iter().filter(|(d, _)| d.joint == i).fold(rest, |m, (d, x)| m * d.motion(*x));
+            pose.moved.push(p.parent.map_or(own, |k| pose.part(k) * own));
+        }
+        pose
+    }
+    /// `tracks` lists the clip's tracks for each part.
+    pub fn clip(scene: &'a Scene, clip: &Clip, tracks: &[Vec<usize>], time: f64) -> Self {
+        let mut out: Vec<DAffine3> = Vec::with_capacity(scene.items.len());
+        for (i, p) in scene.model.parts.iter().enumerate() {
+            let track = tracks[i].first().map(|&k| &clip.tracks[k]);
+            let own = track.and_then(|t| sample(&t.keys, time)).unwrap_or(DAffine3::from_translation(p.origin));
+            out.push(p.parent.map_or(own, |k| out[k] * own));
+        }
+        Self { world: &scene.world, route: &[], moved: out }
+    }
+    pub fn part(&self, i: usize) -> DAffine3 {
+        if self.route.is_empty() {
+            return self.moved.get(i).copied().unwrap_or(self.world[i]);
+        }
+        // While a pose is made it holds only the first parts of its route.
+        self.route.binary_search(&i).ok().and_then(|k| self.moved.get(k)).copied().unwrap_or(self.world[i])
+    }
+}

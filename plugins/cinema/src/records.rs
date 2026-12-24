@@ -121,7 +121,22 @@ fn ids_for(p: &Project, meta: &Path) -> Result<Value> {
 pub(super) fn channels(s: &Settings) -> Value {
     let mut map = json!({});
     for name in s.planes() {
+        let traced = s.path_trace.is_some() && clock::traced(name).is_some();
         let (format, meaning) = match name {
+            "depth" if traced => ("float Z", "camera-space metres, zero background"),
+            "normal" if traced => ("float X Y Z", "signed world normal with its normal map, zero background"),
+            "albedo" if traced => ("float RGB", "linear base reflectance"),
+            "geomNormals" => ("float X Y Z", "signed world normal of the mesh itself, zero background"),
+            "tangents" | "bitangents" => ("float X Y Z", "signed world direction that normal maps are read along"),
+            "tangentSign" => ("float Y", "sign of the bitangent, -1 where the texture is mirrored"),
+            "uv" => ("float U V", "texture coordinates, V down from the top of the image"),
+            "backfaces" => ("float Y", "1 on the front of a face, 0 on its back"),
+            "position" => ("float X Y Z", "world position in metres, zero background"),
+            "roughness" | "metallic" | "ao" => ("float Y", "0 to 1 as the material gives it"),
+            "matcap" => ("float RGB", "clay shading from the camera"),
+            "direct" if traced => ("half RGB", "light of the sun and lamps that met one surface, before the noise filter"),
+            "indirect" if traced => ("half RGB", "all light that came by way of others, the sky's included, before the noise filter"),
+            "emission" if traced => ("half RGB", "what reaches the camera without a surface between: glow, sky and lit air, before the noise filter"),
             "interface" => (
                 "16-bit RGBA PNG",
                 "the player's interface, display-encoded with straight alpha",
@@ -155,7 +170,7 @@ pub(super) fn channels(s: &Settings) -> Value {
         let filtering = if clock::pass(name).is_ok_and(|v| v.1) {
             "linear shutter and pupil integration"
         } else {
-            "single center sample of the dominant view"
+            "single center sample of the dominant view, no lens and no shutter"
         };
         map[name] = json!({"format":format,"meaning":meaning,"filter":filtering});
     }

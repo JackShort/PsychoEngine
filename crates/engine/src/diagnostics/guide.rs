@@ -1,5 +1,5 @@
 //! The registry supplies the same field descriptions to CLI, MCP and Psy.
-use super::{FLOATS, MAX_DIM, MAX_LOCAL_LIGHTS, OVERLAYS, SIGHT};
+use super::{DERIVED, FLOATS, MAX_DIM, MAX_LOCAL_LIGHTS, OVERLAYS, SIGHT};
 use serde_json::{Value, json};
 
 pub(crate) fn schema(name: &str, root: &mut Value) {
@@ -30,11 +30,12 @@ pub(crate) fn schema(name: &str, root: &mut Value) {
                 "Optional sealed build ID or native preview stage ID. On native backend, omit to auto-stage directly from the revision without build.create."
             );
             let mut passes = FLOATS.to_vec();
+            passes.extend(DERIVED);
             passes.extend(SIGHT);
             passes.extend(["wireframe", "cost"]);
             p["passes"] = json!({"type":"array","items":{"type":"string","enum":passes},"uniqueItems":true,
                 "default":["color","ids","depth","normals","albedo","material","cost"],
-                "description":"Matched WebGPU channels. The 96 MiB readback budget includes both scopes. A retained sight buffer always contains exact integer IDs and depth."});
+                "description":"Matched WebGPU channels. The 128 MiB readback budget includes both scopes. A retained sight buffer always contains exact integer IDs and depth."});
             p["overlays"] = json!({"type":"array","items":{"type":"string","enum":OVERLAYS},"uniqueItems":true,
                 "description":"World-space context overlays. Defaults to bounds, skeleton and joints for a selected subject."});
             p["entity"]["description"] = json!(

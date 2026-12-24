@@ -7,7 +7,7 @@ use crate::{Vec3, scene::Page};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(feature = "cook")]
 mod builder;
 #[cfg(feature = "cook")]

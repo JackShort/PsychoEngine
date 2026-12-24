@@ -585,6 +585,78 @@ fn animation_previous_pose_script_override_detail_and_camera_seek() {
 }
 
 #[test]
+fn the_size_on_screen_chooses_between_several_levels() {
+    let p = project(json!([{"id":"rock","name":"Rock","components":{"Visual":{"kind":"model","asset":"rock"}}}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rock");
+    manifest.visuals.slots = vec![0];
+    manifest.pages.push(scene::Page { id: 32, visual_vertices: 3, visual_indices: 9, ..Default::default() });
+    let model = &mut manifest.visuals.models[0];
+    model.detail = Some(Detail { page: 32, threshold: 10., ranges: vec![[0, 3]] });
+    model.steps = vec![art::visual::Step { below: 40., ranges: vec![[3, 3]] }, art::visual::Step { below: 20., ranges: vec![[6, 3]] }];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.models[0].loaded = Some(3);
+    // The model stays where it is, and the sizes that its levels are for move.
+    let mut drawn = |scale: f32, reset: bool| {
+        let model = &mut manifest.visuals.models[0];
+        model.detail.as_mut().unwrap().threshold = 10. * scale;
+        (model.steps[0].below, model.steps[1].below) = (40. * scale, 20. * scale);
+        plan.extract(&manifest.visuals, &camera(), 0., reset, false, 32, None, |_| None);
+        plan.opaque.draws[0].indices.clone()
+    };
+    let mut seen = vec![drawn(0.01, true)];
+    for i in 1..400 {
+        let now = drawn(0.01 * 1.03f32.powi(i), false);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+    }
+    // The page starts at index 3. The coarse mesh is always there.
+    assert_eq!(seen, [3..6, 6..9, 9..12, 0..3]);
+}
+
+#[test]
+fn a_level_with_maps_of_its_own_is_drawn_with_them() {
+    let p = project(json!([{"id":"rock","name":"Rock","components":{"Visual":{"kind":"model","asset":"rock"}}}]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "rock");
+    manifest.visuals.slots = vec![0];
+    manifest.materials = (4..7).map(|slot| art::material::Layer { slot, id: format!("rock/{slot}"), ..Default::default() }).collect();
+    manifest.pages.push(scene::Page { id: 32, visual_vertices: 3, visual_indices: 9, ..Default::default() });
+    let wears = |slot| Finish { texture: Some(slot), ..Default::default() };
+    let model = &mut manifest.visuals.models[0];
+    model.detail = Some(Detail { page: 32, threshold: 10., ranges: vec![[0, 3]] });
+    model.steps = vec![art::visual::Step { below: 40., ranges: vec![[3, 3]] }, art::visual::Step { below: 20., ranges: vec![[6, 3]] }];
+    model.pieces[0].material = wears(4);
+    model.pieces[0].level_materials = vec![None, Some(wears(5)), Some(wears(6))];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.models[0].loaded = Some(3);
+    let mut seen = vec![];
+    for scale in [0.01, 1e3] {
+        for i in 0..400 {
+            let scale = scale * 1.03f32.powi(i);
+            let model = &mut manifest.visuals.models[0];
+            model.detail.as_mut().unwrap().threshold = 10. * scale;
+            (model.steps[0].below, model.steps[1].below) = (40. * scale, 20. * scale);
+            plan.extract(&manifest.visuals, &camera(), 0., i == 0, false, 32, None, |_| None);
+            let now = (plan.opaque.draws[0].indices.clone(), plan.objects[0].meta[2] & 0xff);
+            if seen.last() != Some(&now) {
+                seen.push(now);
+            }
+        }
+    }
+    assert_eq!(seen, [(3..6, 4), (6..9, 4), (9..12, 5), (0..3, 6)]);
+    // A level may not name a layer that the scene does not have.
+    let model = &mut manifest.visuals.models[0];
+    model.detail.as_mut().unwrap().threshold = 10.;
+    (model.steps[0].below, model.steps[1].below) = (40., 20.);
+    model.pieces[0].level_materials[1] = Some(wears(9));
+    assert_eq!(Planner::new(&p, &manifest, &mut stream).err().unwrap(), "missing material layer 9");
+}
+
+#[test]
 fn many_textured_models_batch_by_geometry_and_keep_stable_instance_ids() {
     assert_eq!(std::mem::size_of::<Object>(), 192);
     assert_eq!(std::mem::size_of::<Joint>(), 128);
@@ -1498,6 +1570,22 @@ fn per_instance_section_mask_hides_damaged_pieces_from_draws_proxies_and_shadows
     assert_eq!(plan.proxies.len(), 1);
 }
 
+/// `castsShadow: false` in a material keeps its pieces out of every shadow map.
+#[test]
+fn a_material_that_casts_no_shadow_is_still_drawn() {
+    let p = project(json!([{"id":"case","name":"Case","components":{"Visual":{"kind":"model","asset":"case"}}}]));
+    let counts = |casts_shadow: Option<bool>| {
+        let (mut m, mut g) = (Manifest::default(), Stream::default());
+        triangle(&mut m, &mut g, "case");
+        m.visuals.models[0].pieces[0].material.shading = Some(world::shading::Shading { casts_shadow, ..Default::default() });
+        m.visuals.slots = vec![0];
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        plan.extract(&m.visuals, &camera(), 0., true, false, 16, None, |_| None);
+        (plan.opaque.of(Program::Plain).len(), plan.stats.shadow)
+    };
+    assert_eq!([None, Some(true), Some(false)].map(counts), [(1, 1), (1, 1), (1, 0)]);
+}
+
 #[test]
 fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     use art::visual::wind::Wind;
@@ -1691,14 +1779,21 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
     m.visuals.models[1].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
     m.visuals.models[1].pieces[0].material.glow = [0.5; 3];
     m.visuals.models[1].detail = Some(Detail { page: 32, threshold: 1., ranges: vec![[0, 3]] });
+    m.visuals.models[1].steps = vec![art::visual::Step { below: 40., ranges: vec![[3, 3]] }];
+    // The trunk casts no shadow, and must not begin to when it rests.
+    m.visuals.models[0].pieces[1].material.shading = Some(world::shading::Shading { casts_shadow: Some(false), ..Default::default() });
     m.pages.push(scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
     m.visuals.slots = vec![0, 1, 2, 3, 4];
     let wide = Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.));
     let [mut kept, mut anew] = [(); 2].map(|_| {
         let mut plan = Planner::new(&p, &m, &mut g).unwrap();
         plan.sun_frustums = Some([wide; crate::cascades::CASCADES]);
+        // The wall has baked light where it stands at first.
+        let part = &mut plan.roots[1].parts[0];
+        (part.place, part.baked_at) = (BAKED, vec![part.local]);
         plan
     });
+    const BAKED: u32 = 0x1234_5678;
     let mut state = Presentation::default();
     let bend = crate::bends::Row {
         base: vec4(0., 0., 0., 1.),
@@ -1741,20 +1836,44 @@ fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again()
         anew.forget();
         for plan in [&mut kept, &mut anew] {
             // From afar the wall goes back to its simple mesh.
-            let view = View { px: if (47..49).contains(&frame) { 0.1 } else { 700. }, ..camera() };
+            // Halfway back it is drawn from the second level of the detailed one.
+            let px = match frame {
+                47..49 => 0.1,
+                51..54 => 70.,
+                _ => 700.,
+            };
+            let view = View { px, ..camera() };
+            plan.gather_next = frame % 4 == 3;
+            // The sun turns away from what was baked, and back.
+            plan.lit = frame % 3 != 1;
             plan.extract(&m.visuals, &view, frame as f32, frame == 0, false, limit, None, |_| Some(state.clone()));
             assert_eq!(plan.stats.high, usize::from(frame >= 45 && view.px > 1.), "frame {frame}");
         }
         assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        let lit = |p: &Planner| p.objects.iter().filter(|o| o.custom_mat[3] == BAKED).count();
+        assert_eq!(lit(&kept), usize::from(frame % 3 != 1 && frame < 15), "frame {frame}");
+        // What the path tracer gets, with the shade that no camera sees.
+        let traced = |p: &Planner| p.gathered.iter().flatten().map(|g| {
+            let object = bytemuck::cast_slice::<_, u32>(std::slice::from_ref(&g.object)).to_vec();
+            (object, g.matrix, g.start, g.count, (g.casts, g.blend, g.opacity, g.cutoff, g.family, g.weight, g.place, g.moves))
+        }).collect::<Vec<_>>();
+        assert_eq!(traced(&kept), traced(&anew), "frame {frame}");
+        if frame % 4 == 3 && state.visible && state.section_mask == u32::MAX {
+            assert_eq!(traced(&kept).len(), 6, "all pieces with the shade, frame {frame}");
+        }
+        let steps = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).filter(|p| p.high).map(|p| p.step).max();
+        if frame >= 51 {
+            assert_eq!(steps(&kept), Some(u8::from(frame < 54)), "frame {frame}");
+        }
         assert!(kept.roots.iter().all(|r| r.hidden != state.visible), "decals go with the actor, frame {frame}");
         let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
         assert_eq!(ready(&anew), 0);
         if frame % 5 == 4 && state.section_mask == u32::MAX {
             assert_eq!(ready(&kept), 6, "frame {frame}");
             assert_eq!(kept.stats.submitted, 5, "the shade is not seen");
-            // Clear glass casts nothing until it is tinted.
+            // The trunk casts nothing, and clear glass neither until it is tinted.
             let casters = kept.shadow_keys.as_ref().unwrap().len() + kept.shadow_movers.len();
-            assert_eq!(casters, if frame < 20 { 5 } else { 6 }, "frame {frame}");
+            assert_eq!(casters, if frame < 20 { 4 } else { 5 }, "frame {frame}");
         }
     }
     assert!(!kept.planes.0.is_empty());

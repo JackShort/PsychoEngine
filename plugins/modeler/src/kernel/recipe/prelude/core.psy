@@ -1,0 +1,215 @@
+// Reading arguments. Every function lists its options once, and mistakes are
+// answered from that list.
+let site = null
+let building = null
+// The library entry that is running, with the recipe's call as its site.
+let within = null
+const enter = (name, from) => {
+  const at = host.here(name, from ? from.site : null)
+  if (!within) return site = at
+  within.line = at?.library ? at.line : within.line
+  return site = within.site
+}
+const has = (o, k) => Object.hasOwn(o, k)
+const fail = (code, message, more = {}) => {
+  // A correction for the library's text would be put into the recipe's.
+  if (within) {
+    message += ` This is inside ${within.name}, at line ${within.line ?? "?"} of the library.`
+    more = { ...more, swap: null, swaps: null, fix: `Pass ${within.name} other values${more.fix ? `. In the library's own text: ${more.fix}` : ""}` }
+  }
+  throw new Error("\u0001" + JSON.stringify({ code, message, site, part: building, ...more }))
+}
+// The language has no Symbol(), and this one never collides with an option name.
+const TAG = Symbol.toStringTag
+const kindOf = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && has(v, TAG) ? v[TAG] : null
+const plain = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype
+  && kindOf(v) === null
+const tidy = (n) => { const r = Math.round(n * 1e9) / 1e9; return r === 0 ? 0 : r }
+
+// How a wrong value is named back to its author.
+const show = (v) => {
+  if (v === undefined) return "undefined"
+  if (typeof v === "function") return "a function that was not called"
+  const kind = kindOf(v)
+  if (kind) return kind === "part" ? `the part "${v.name}"` : "aeiou".includes(kind[0]) ? `an ${kind}` : `a ${kind}`
+  const text = typeof v === "number" ? String(v) : JSON.stringify(v) ?? typeof v
+  return text.length > 60 ? text.slice(0, 57) + "..." : text
+}
+const spot = (at) => `${at.fn}${at.fn.includes("(") ? "" : "()"}${at.key === undefined ? "" : ` ${at.key}`}`
+const refuse = (v, want, at, more = {}) => {
+  if (v === undefined) {
+    fail("undefined_value", `${spot(at)} got undefined. It needs ${want}. Check the spelling of the name you passed.`, { fix: at.eg, ...more })
+  }
+  fail("wrong_type", `${spot(at)} needs ${want}, not ${show(v)}.`, { fix: at.eg, ...more })
+}
+const inner = (at, i) => ({ ...at, key: `${at.key ?? "argument"}${typeof i === "number" ? `[${i}]` : `.${i}`}` })
+const option = (v, words, at, what = "one of these") => {
+  if (typeof v !== "string") refuse(v, words.map((w) => `"${w}"`).join(", "), at)
+  if (!words.includes(v)) {
+    const best = host.near("value", v, words)
+    fail("unknown_value", `${spot(at)} cannot be "${v}". Use ${words.join(", ")}.`, { fix: at.eg, swap: best ? [v, best] : null, quoted: true })
+  }
+  return v
+}
+
+// Kinds of value. `want` completes "it needs ...". A kind with `quick` takes a
+// plain right value without the words for a wrong one, or answers undefined.
+// A list of thousands of points spends its time there.
+const sound = (n) => typeof n === "number" && n <= 10000 && n >= -10000
+const each = (of, v, at) => {
+  const { quick } = of
+  if (!quick) return v.map((x, i) => of.read(x, inner(at, i)))
+  return v.map((x, i) => quick(x) ?? of.read(x, inner(at, i)))
+}
+const kind = (want, read, more = {}) => ({ want, read, ...more })
+const number = (rule = {}) => {
+  const { above, least, most, whole, degrees } = rule
+  const want = (whole ? "a whole number" : "a number") + (degrees ? " of degrees" : "")
+    + (above !== undefined ? ` above ${above}${most !== undefined ? ` and at most ${most}` : ""}` : least !== undefined && most !== undefined ? ` from ${least} to ${most}`
+      : least !== undefined ? ` of at least ${least}` : most !== undefined ? ` of at most ${most}` : "")
+  return kind(want, (v, at) => {
+    if (typeof v !== "number") {
+      const n = typeof v === "string" && v.trim() !== "" ? Number(v) : NaN
+      refuse(v, want, at, n === n ? { swap: [JSON.stringify(v), String(n)], raw: true } : {})
+    }
+    if (v !== v) fail("not_a_number", `${spot(at)} is NaN, the result of arithmetic on something that is not a number.`, { fix: at.eg })
+    const far = !whole && !degrees && Math.abs(v) > 10000
+    if (far || Math.abs(v) === Infinity) fail("out_of_range", `${spot(at)} is ${v}. Lengths are metres and stay within 10000.`, { fix: "mm(250) or 0.25" })
+    if ((above !== undefined && v <= above) || (least !== undefined && v < least) || (most !== undefined && v > most) || (whole && v !== Math.floor(v))) {
+      const near = whole && v !== Math.floor(v) ? String(Math.max(least ?? 1, Math.round(v))) : null
+      fail("out_of_range", `${spot(at)} is ${v}. It needs ${want}.`, { fix: at.eg, swap: near ? [String(v), near] : null, raw: true })
+    }
+    return v === 0 ? 0 : v
+  })
+}
+const any = { ...number(), quick: (v) => sound(v) ? v + 0 : undefined }
+const above = number({ above: 0 })
+const least = number({ least: 0 })
+const degrees = number({ degrees: true })
+const count = number({ whole: true, least: 1, most: 10000 })
+const segments = number({ whole: true, least: 3, most: 512 })
+const unit = number({ least: 0, most: 1 })
+const kilograms = kind("kilograms from 0.001 to 1000000", (v, at) => {
+  if (typeof v !== "number" || v !== v) any.read(v, at)
+  if (!(v >= 0.001 && v <= 1e6)) fail("out_of_range", `${spot(at)} is ${v}. It is what the part weighs in kilograms, from 0.001 to 1000000. Without it the part weighs what its material does.`, { fix: at.eg })
+  return v
+})
+const bool = kind("true or false", (v, at) => typeof v === "boolean" ? v
+  : refuse(v, "true or false", at, v === "true" || v === "false" ? { swap: [`"${v}"`, v], raw: true } : {}))
+const text = kind("text in quotes", (v, at) => typeof v === "string" && v !== "" ? v : refuse(v, "text in quotes", at), { quick: (v) => typeof v === "string" && v !== "" ? v : undefined })
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const WORD = `${LETTERS}0123456789_-`
+const label = kind("a name such as \"arm_left\"", (v, at) => {
+  if (typeof v !== "string") refuse(v, "a name in quotes", at)
+  if (v.length > 64 || !LETTERS.includes(v[0]) || ![...v].every((c) => WORD.includes(c))) {
+    let clean = ""
+    // Not all of a text that is far too long.
+    for (const c of v.slice(0, 200)) clean += WORD.includes(c) ? c : clean.endsWith("_") ? "" : "_"
+    while (clean && !LETTERS.includes(clean[0])) clean = clean.slice(1)
+    clean = clean.slice(0, 64)
+    fail("bad_name", `${spot(at)} cannot be "${v}". Names start with a letter and use letters, digits, _ and -, up to 64.`,
+      { fix: at.eg, swap: clean ? [v, clean] : null, quoted: true })
+  }
+  return v
+})
+const choice = (words) => kind(words.map((w) => `"${w}"`).join(", "), (v, at) => option(v, words, at))
+const axis = kind("\"x\", \"y\" or \"z\"", (v, at) => {
+  if (typeof v !== "string" || !["x", "y", "z"].includes(v)) {
+    const best = typeof v === "string" ? ["x", "y", "z"].find((a) => v.toLowerCase().includes(a)) : null
+    refuse(v, "\"x\", \"y\" or \"z\"", at, best ? { swap: [v, best], quoted: true } : {})
+  }
+  return v
+})
+const XYZ = ["x", "y", "z"]
+// `[x, y, z]`, or `{y: 1}` with the rest filled in.
+const triple = (of, fill, want) => kind(want, (v, at) => {
+  if (plain(v)) {
+    for (const k of Object.keys(v)) if (!XYZ.includes(k)) unknown(k, XYZ, at)
+    return XYZ.map((k) => has(v, k) ? of.read(v[k], inner(at, k)) : fill)
+  }
+  if (!Array.isArray(v)) refuse(v, want, at)
+  if (v.length !== 3) fail("wrong_type", `${spot(at)} needs ${want}, but the list has ${v.length} numbers.`, { fix: at.eg })
+  return v.map((n, i) => of.read(n, inner(at, i)))
+}, { plain: true, ...(of === any && { quick: (v) => Array.isArray(v) && v.length === 3 && sound(v[0]) && sound(v[1]) && sound(v[2]) ? [v[0] + 0, v[1] + 0, v[2] + 0] : undefined }) })
+const point = triple(any, 0, "a point [x, y, z]")
+const sizes = triple(above, 1, "sizes [x, y, z] above 0")
+const angles = triple(degrees, 0, "degrees [x, y, z]")
+const flat = (of, want) => kind(want, (v, at) => {
+  if (!Array.isArray(v) || v.length !== 2) refuse(v, want, at)
+  return v.map((n, i) => of.read(n, inner(at, i)))
+})
+const point2 = flat(any, "a point [x, y]")
+const list = (of, want, min = 1) => kind(want, (v, at) => {
+  if (!Array.isArray(v)) refuse(v, want, at)
+  if (v.length < min) fail("wrong_type", `${spot(at)} needs ${want}, but the list has ${v.length}.`, { fix: at.eg })
+  return each(of, v, at)
+})
+const some = (of, want) => kind(want ?? of.want, (v, at) => Array.isArray(v) ? each(of, v, at) : [of.read(v, at)])
+
+const HEFT = ["mass", "kg", "kilograms", "density", "weight"]
+const unknown = (key, allowed, at, others = [key]) => {
+  // Weight is said in one place. A density is no number of kilograms, so its
+  // value cannot stay as it is.
+  const heft = others.find((k) => HEFT.includes(k) && (k === "density" || !allowed.includes("mass")) && !(k === "weight" && at.fn === "material"))
+  if (heft) fail("unknown_option", `${spot(at)} has no option "${heft}". A part weighs what its material does, unless part() says it with mass, in kilograms.`, { fix: "part(\"anvil\", shape, { mass: 60 })" })
+  // An object with thousands of names is a list by mistake.
+  const shown = others.slice(0, 6), more = others.length - shown.length
+  const swaps = shown.map((k) => [k, host.near("option", k, allowed)]).filter(([, best]) => best)
+  fail("unknown_option", `${spot(at)} has no option ${shown.map((k) => `"${k}"`).join(" or ")}${more ? ` or ${more} more` : ""}. It takes ${allowed.join(", ")}.`,
+    { fix: at.eg, swap: swaps[0], swaps, option: true })
+}
+// `pos` names the arguments that may be given in order. Everything can also be
+// given by name in one options object.
+const form = (name, pos, keys, need, eg) => ({ name, pos, keys, need, eg, all: Object.keys(keys) })
+const read = (f, args) => {
+  const raw = {}
+  const items = [...args]
+  const last = items[items.length - 1]
+  if (items.length && plain(last)) {
+    const slot = f.pos[items.length - 1]
+    if (!slot || !f.keys[slot].plain || Object.keys(last).some((k) => has(f.keys, k))) {
+      items.pop()
+      const odd = Object.keys(last).filter((k) => !has(f.keys, k))
+      if (odd.length) unknown(odd[0], f.all, { fn: f.name, eg: f.eg }, odd)
+      for (const k of Object.keys(last)) raw[k] = last[k]
+    }
+  }
+  if (items.length > f.pos.length) {
+    const rest = f.all.filter((k) => !f.pos.includes(k))
+    fail("extra_argument", `${f.name}() takes ${f.pos.length ? f.pos.join(", ") : "no plain arguments"}${rest.length ? ` and then options { ${rest.join(", ")} }` : ""}, but got ${items.length} values.`, { fix: f.eg })
+  }
+  items.forEach((v, i) => {
+    if (has(raw, f.pos[i])) fail("extra_argument", `${f.name}() got ${f.pos[i]} twice, in order and by name.`, { fix: f.eg })
+    raw[f.pos[i]] = v
+  })
+  const missing = f.need.filter((k) => !has(raw, k))
+  if (missing.length) {
+    fail("missing_argument", `${f.name}() needs ${missing.map((k) => `${k} (${f.keys[k].want})`).join(" and ")}.`, { fix: f.eg })
+  }
+  const out = {}
+  for (const k of f.all) if (has(raw, k)) out[k] = f.keys[k].read(raw[k], { fn: f.name, key: k, eg: f.eg })
+  return out
+}
+
+// Three numbers in a row where one point belongs.
+const bundle = (args) => args.length >= 3 && args.slice(0, 3).every((n) => typeof n === "number") ? [args.slice(0, 3), ...args.slice(3)] : args
+
+// Objects whose missing properties explain themselves.
+const guarded = (kindName, proto, fields, missing) => {
+  const o = host.guard(proto, function (key) {
+    if (key === "toJSON" || key === "then" || key === "constructor") return undefined
+    enter(key, this)
+    return missing(this, key)
+  })
+  o[TAG] = kindName
+  // Hidden from console.log, which should show an agent nothing of ours.
+  const all = { site: null, ...fields }
+  for (const k of Object.keys(all)) Object.defineProperty(o, k, { value: all[k], enumerable: k === "name" })
+  if (!has(fields, "name")) o.is = kindName
+  return Object.freeze(o)
+}
+const named = (o) => Object.keys(o).filter((k) => k !== "toString")
+const noMethod = (what, key, names, eg) => {
+  const best = host.near("method", key, names)
+  fail("unknown_method", `${what} have no "${key}".${best ? "" : ` They have ${names.join(", ")}.`}`, { swap: best ? [key, best] : null, fix: eg })
+}

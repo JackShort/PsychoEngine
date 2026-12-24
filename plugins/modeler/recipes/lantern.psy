@@ -1,0 +1,55 @@
+// A hanging iron lantern with six panes, a vented roof and a candle.
+const { height, sides, lit } = params({
+  height: { value: 0.22, min: 0.15, max: 0.4, about: "of the glass" },
+  sides: { value: 6, min: 4, max: 8 },
+  lit: { value: true, about: "light the candle" },
+})
+const iron = material("iron", { color: "#3a3836", roughness: 0.6, wear: 0.4 })
+const brass = material("brass", { wear: 0.4 })
+const glass = material("glass", { color: "#e8d9a8", opacity: 0.35, roughness: 0.15 })
+const wax = material("wax", "ceramic", { color: "#efe3c2", roughness: 0.6 })
+const flame = material("flame", "plastic", lit ? { color: "#ffc56b", glow: "#ffb347", strength: 4 } : { color: "#2a2522" })
+
+const radius = 0.085                                  // to the corners of the glass
+const half = 180 / sides                              // half the angle of one side
+const flat = vec.length(vec.mix(polar(radius, 0), polar(radius, half * 2), 0.5))
+const paneWidth = vec.distance(polar(radius, 0), polar(radius, half * 2))
+// Regular outlines are turned so that one flat side faces the front.
+const plan = (r) => ngon(sides, r).turn(sides % 2 ? 0 : half)
+const slab = (r, h) => extrude(plan(r), h)
+
+// Base: three steps, each smaller than the one below.
+const foot = slab(radius + cm(2.4), mm(10)).bevel("all", mm(2.5)).on([0, mm(8), 0])
+const step = slab(radius + cm(1.6), mm(10)).bevel("top", mm(3)).on(foot)
+const floor = slab(radius + mm(9), mm(8)).bevel("top", mm(2)).on(step)
+const knob = sphere(mm(8)).on([0, 0, 0]).move(polar(radius + mm(6), half)).ring(sides)
+const glassFloor = mm(36)
+
+// Cage: a post on every corner and a cross bar half way up each pane.
+const post = box(mm(9), height, mm(9)).bevel("vertical", mm(2)).move(polar(radius, half)).ring(sides).on(floor)
+const bar = box(paneWidth, mm(5), mm(5)).bevel("all", mm(1)).move([0, 0, -flat]).ring(sides).move({ y: glassFloor + height * 0.6 })
+const pane = box(paneWidth, height, mm(2)).move([0, 0, -flat]).ring(sides).on(floor)
+
+// Roof: a flared pyramid with a chimney, small vents and a ring to hang by.
+const eave = slab(radius + cm(2), mm(8)).bevel("all", mm(2.5)).on(post)
+const roof = loft([[plan(radius + cm(1.5)), 0], [plan(radius * 0.72), cm(4.5)], [plan(cm(3.4)), cm(8)]]).on(eave)
+const chimney = tube({ radius: cm(3), wall: mm(4), height: cm(3.2) }).bevel("all", mm(1))
+  .cut(box(mm(6), cm(1.6), 1).bevel("vertical", mm(2.5)).ring(4, { angle: 180 }), "vent").on(roof, { gap: -mm(4) })
+const hat = revolve(outline([[0, 0], [0.042, 0], [0.042, 0.004], curve([[0.02, 0.012], [0.016, 0.02]], [0.009, 0.026]), [0, 0.026]])).bevel({ angle: [45, 180] }, mm(1)).on(chimney)
+const loop = torus({ radius: mm(11), tube: mm(3), axis: "z" }).on(hat, { gap: -mm(3) })
+
+const candle = cylinder({ radius: cm(2), height: height * 0.42 }).bevel("top", mm(4)).on(floor)
+const wick = cylinder({ radius: mm(1.2), height: mm(12) }).on(candle, { gap: -mm(2) })
+const fire = revolve(outline([[0, 0], curve([[0.013, 0.004], [0.011, 0.02]], [0, 0.042]), [0, 0.02]])).on(candle, { gap: mm(5) })
+const dish = cylinder({ radius: cm(3), height: mm(6) }).bevel("top", mm(2)).on(floor)
+
+const body = part("body", [
+  union(foot, step, floor, post, bar, eave, roof, chimney, hat, loop).paint(iron),
+  knob.paint(brass), dish.paint(brass), pane.paint(glass),
+  candle.paint(wax), wick.paint(iron), fire.paint(flame),
+], { collider: "capsule", mass: 16 * height, sockets: { flame: { at: fire.at("center"), accepts: ["light"] } } })
+
+part("ring", torus({ radius: cm(3.2), tube: mm(3.5), axis: "x" }).on(loop, { gap: -mm(8) }).paint(iron),
+  { parent: body, touches: [body], joint: hinge({ axis: "x", at: loop.at("center"), limits: [-85, 85] }) })
+clip("sway", { seconds: 3, loop: true, tracks: { ring: [[0, 0, "smooth"], [0.75, 8, "smooth"], [2.25, -8, "smooth"], [3, 0]] } })
+budget({ triangles: 30000, size: [0.2, 0.5, 0.22] })

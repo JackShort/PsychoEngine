@@ -33,6 +33,7 @@ mod saving;
 mod screen_reader;
 mod storage;
 mod system;
+mod tools;
 mod video;
 mod window_mode;
 use bundle::{Bundle, Res};
@@ -93,9 +94,12 @@ struct Cli {
     report: Option<PathBuf>,
     crash_test: Option<crash::Trial>,
     preview_worker: Option<PathBuf>,
+    #[cfg(feature = "path-tracer")]
+    film_worker: Option<PathBuf>,
+    tool: Option<(tools::Run, PathBuf)>,
 }
 fn arguments() -> Res<Option<Cli>> {
-    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None };
+    let mut cli = Cli { content: None, data: None, profile: None, graphics_memory: None, output: None, window_mode: None, size: None, audio: audio::Mode::Device, script: None, route: None, report: None, crash_test: None, preview_worker: None, #[cfg(feature = "path-tracer")] film_worker: None, tool: None };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -137,6 +141,13 @@ fn arguments() -> Res<Option<Cli>> {
             "--report" => cli.report = Some(value()?.into()),
             "--crash-test" => cli.crash_test = Some(crash::Trial::parse(&value()?).ok_or("--crash-test is panic, fault, overflow or device")?),
             "--preview-worker" => cli.preview_worker = Some(value()?.into()),
+            #[cfg(feature = "path-tracer")]
+            "--film-worker" => cli.film_worker = Some(value()?.into()),
+            "--tool" => {
+                let name = value()?;
+                let run = tools::find(&name).ok_or(format!("This player does not have the authoring tool {name}"))?;
+                cli.tool = Some((run, args.next().ok_or("--tool needs a name and a folder")?.into()));
+            }
             other if other.starts_with('-') => return Err(format!("Unknown option {other}\n\n{USAGE}")),
             _ if cli.content.is_none() => cli.content = Some(arg.into()),
             _ => return Err(format!("Unexpected argument {arg}\n\n{USAGE}")),
@@ -842,6 +853,15 @@ fn run() -> Res<()> {
     if let Some(dir) = &cli.preview_worker {
         return preview_worker::run(dir);
     }
+    // Only the engine's film runner starts this. See preview_worker/film.rs.
+    #[cfg(feature = "path-tracer")]
+    if let Some(work) = &cli.film_worker {
+        return preview_worker::film::run(work, cli.content.as_deref().ok_or("--film-worker needs a build folder")?);
+    }
+    // Only the engine's plugins start this. See tools.rs.
+    if let Some((run, dir)) = &cli.tool {
+        return run(dir, render::compute_device()?);
+    }
     if let Some(route) = &cli.route {
         let report = cli.report.as_deref().ok_or("--route needs --report")?;
         if cli.crash_test == Some(crash::Trial::Device) {
@@ -876,7 +896,7 @@ pub fn launch(register_plugins: fn()) -> ExitCode {
     // Launch stages count from here.
     render::timestamp();
     register_plugins();
-    let preview_worker = std::env::args_os().any(|a| a == "--preview-worker");
+    let preview_worker = std::env::args_os().any(|a| a == "--preview-worker" || a == "--film-worker" || a == "--tool");
     if !preview_worker {
         console::open();
         crash::open();

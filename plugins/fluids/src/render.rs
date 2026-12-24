@@ -397,6 +397,10 @@ pub mod shaders {
     }
 }
 
+#[cfg(feature = "path-tracer")]
+#[path = "trace.rs"]
+mod trace;
+
 // ============================================================================
 // RenderPlugin Factory
 // ============================================================================
@@ -2475,6 +2479,8 @@ pub struct FluidsRenderInstance {
     should_step_sim: bool,
     compact_profile: bool,
     passes_encoded: u64,
+    #[cfg(feature = "path-tracer")]
+    tracing: trace::Tracing,
 }
 
 impl FluidsRenderInstance {
@@ -2520,6 +2526,8 @@ impl FluidsRenderInstance {
             should_step_sim: false,
             compact_profile: false,
             passes_encoded: 0,
+            #[cfg(feature = "path-tracer")]
+            tracing: Default::default(),
         })
     }
 
@@ -2623,6 +2631,8 @@ impl RenderPluginInstance for FluidsRenderInstance {
 
         self.has_coarse_visible = state.has_coarse_visible;
         self.has_detail_active = state.has_detail_active;
+        #[cfg(feature = "path-tracer")]
+        self.tracing.show(state);
 
         // Grow coarse presentation slots and per-slot flow stride dynamically.
         let wanted_slots = (state.gpu_flow.len() as u32).max(GPU_SLOTS as u32);
@@ -3250,6 +3260,11 @@ impl RenderPluginInstance for FluidsRenderInstance {
         if let Some(det) = &mut self.detail {
             det.rebuild_scene_bgs(gpu.device, &self.coarse, &self.scene_copy_view);
         }
+    }
+
+    #[cfg(feature = "path-tracer")]
+    fn trace(&self, gpu: &render::plugin::TraceCtx<'_>) -> Option<render::plugin::Traced> {
+        trace::give(self, gpu)
     }
 
     fn report(&self) -> Value {

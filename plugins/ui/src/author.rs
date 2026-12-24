@@ -33,7 +33,9 @@ pub fn set(p: &mut Project, a: &Value) -> Result<Value> {
         p.ui = Value::Null;
         return Ok(json!({"cleared": true}));
     }
+    let before = interface::controls::source(p).clone();
     p.ui = a["source"].clone();
+    engine::author::check_controls(p, &before)?;
     engine::ui::validate(p)
 }
 
@@ -431,7 +433,8 @@ impl AuthorPlugin for UiPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_ui_commands(reg)
+        register_ui_commands(reg)?;
+        reg.in_patch(&["ui.set"])
     }
 
     fn patch_op(&self, op: &str, step: &Value, project: &mut Project) -> Option<Result<()>> {
@@ -452,6 +455,14 @@ impl AuthorPlugin for UiPlugin {
             _ => None,
         }
     }
+
+    fn enrich_example(&self, name: &str, example: &mut Value) {
+        if name == "ui.set" {
+            example["source"] = json!({"version":1,
+                "jsx":"function view(u){return <screen><button id='begin' onPress='start'>Play</button></screen>} function handle(e){if(e.action==='start')command('start')}",
+                "css":"screen { align-items: center; justify-content: center }"});
+        }
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +472,17 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn a_control_field_that_nothing_reads_is_named() {
+        let mut p = engine::project::template("blank").unwrap();
+        let mut source = p.ui.clone();
+        source["presentation"] = json!({"controls":{"move":false,"actions":[{"id":"jump","label":"Jump","binding":"Space"}]}});
+        let e = set(&mut p, &json!({ "source": source })).unwrap_err();
+        assert!(format!("{e:#}").contains("controls.actions[0].binding is not read"), "{e:#}");
+        source["presentation"]["controls"]["actions"][0] = json!({"id":"jump","label":"Jump","key":"Space"});
+        set(&mut p, &json!({ "source": source })).unwrap();
+    }
 
     fn sample_source() -> Value {
         json!({

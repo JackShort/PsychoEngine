@@ -18,6 +18,10 @@ pub mod glass;
 pub mod pack;
 pub mod pane;
 pub mod groom;
+pub mod light;
+pub mod kept;
+#[cfg(feature = "cook")]
+pub mod room;
 pub mod skin;
 pub mod tangent;
 pub mod wind;
@@ -36,7 +40,7 @@ mod soles;
 #[cfg(feature = "cook")]
 pub use soles::{SoleProbe, SoleSurface};
 #[cfg(feature = "cook")]
-pub use cook::{compile, compile_with};
+pub use cook::{compile, compile_lit};
 
 pub const MAX_PARTS: usize = 65_536;
 /// Expanded placed part / model count ceiling for desktop-native builds
@@ -412,6 +416,9 @@ pub struct Catalog {
     /// `world::Visual::geometry_key`. They have no entry in `slots`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cells: std::collections::BTreeMap<String,CellModel>,
+    /// Where the light of placed parts lies, in a level that was baked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<light::Light>,
 }
 /// One model that streamed cells share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -579,8 +586,38 @@ pub struct Model {
     /// join its cards. Zero when the model holds no strands.
     #[serde(default, skip_serializing_if = "address::zero_f32")]
     pub strand_pixels: f32,
+    /// Levels between `detail` and the stream that is always there, from fine
+    /// to coarse. Their indices follow those of `detail` on the same page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<Step>,
+}
+/// A level that replaces the finer ones while the model is small.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Step {
+    /// Pixels across the model below which this level will do.
+    pub below: f32,
+    /// First index and count of each piece.
+    pub ranges: Vec<[u32; 2]>,
 }
 impl Model {
+    /// The indices of a piece on the detail page at this size on the screen.
+    /// `last` is the step that was drawn before, counted from one, and nothing
+    /// for the finest level: it stays until the size is clearly past it.
+    pub fn step(&self, pixels: f32, last: u8) -> u8 {
+        let will = |i: usize| pixels < self.steps[i].below * if i < last as usize { 1. } else { 0.82 };
+        (0..self.steps.len()).rev().find(|&i| will(i)).map_or(0, |i| i as u8 + 1)
+    }
+    /// Triangles of the finest level on the detail page. Zero without one.
+    pub fn fine_triangles(&self) -> usize {
+        self.detail.iter().flat_map(|d| &d.ranges).map(|r| r[1] as usize / 3).sum()
+    }
+    /// Where a piece lies on the detail page at one of the steps.
+    pub fn range(&self, step: u8, piece: usize) -> [u32; 2] {
+        match step {
+            0 => self.detail.as_ref().map_or([0; 2], |d| d.ranges[piece]),
+            n => self.steps[n as usize - 1].ranges[piece],
+        }
+    }
     pub fn validate_detail(&self, stream: &Stream) -> Result<(), String> {
         self.validate_detail_for(stream, false)
     }
@@ -599,7 +636,16 @@ impl Model {
         }
         let mut next = 0usize;
         let mut deltas = 0usize;
-        for (part, (piece, &[start, count])) in self.pieces.iter().zip(&detail.ranges).enumerate() {
+        let mut below = f32::INFINITY;
+        for step in &self.steps {
+            if step.ranges.len() != self.pieces.len() || step.below < detail.threshold || step.below >= below || step.below > 8192. {
+                return Err("levels must cover every piece, from fine to coarse, above the detail threshold".into());
+            }
+            below = step.below;
+        }
+        let steps = self.steps.iter().map(|s| (&s.ranges, false));
+        let all = std::iter::once((&detail.ranges, true)).chain(steps).flat_map(|(ranges, fine)| self.pieces.iter().zip(ranges).enumerate().map(move |x| (x, fine)));
+        for ((part, (piece, &[start, count])), fine) in all {
             if start as usize != next || count == 0 || count % 3 != 0 {
                 return Err(self.issue(part,format_args!("invalid detail range with first {start}, count {count}, expected first {next} and complete triangles")));
             }
@@ -614,7 +660,7 @@ impl Model {
                 &self.rig,
                 native,
             ).map_err(|error|self.issue(part,error))?;
-            if let Some(span) = &piece.detail_morph {
+            if let Some(span) = piece.detail_morph.as_ref().filter(|_| fine) {
                 if span.first as usize != deltas {
                     return Err(self.issue(part,"overlapping detail morphs"));
                 }
@@ -721,6 +767,10 @@ impl Model {
         {
             return Err(self.issue(part,"detail morph metadata mismatch"));
         }
+        let levels = piece.level_materials.len();
+        if levels != 0 && (self.detail.is_none() || levels != self.steps.len() + 1) {
+            return Err(self.issue(part, format_args!("{levels} level materials for {} levels after the finest", if self.detail.is_some() { self.steps.len() + 1 } else { 0 })));
+        }
         if let Some(skin) = piece.skin {
             let count = self.rig.skins[skin].joints.len();
             if indices.iter().any(|&i| {
@@ -768,12 +818,32 @@ pub struct Piece {
     pub detail_morph: Option<MorphSpan>,
     #[serde(default, skip_serializing_if = "Finish::is_default")]
     pub material: Finish,
+    /// Materials of the coarser levels of detail, for levels with maps of
+    /// their own: none at all, or one for each level after the finest up to
+    /// the one that is always there. A level without one wears `material`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level_materials: Vec<Option<Finish>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tress: Option<Tress>,
 }
 impl Piece {
+    /// What the piece wears at a level, counted from the finest.
+    pub fn material_at(&self, level: usize) -> &Finish {
+        let own = level.checked_sub(1).and_then(|i| self.level_materials.get(i));
+        own.and_then(Option::as_ref).unwrap_or(&self.material)
+    }
+    /// What it wears in the stream that is always there.
+    pub fn coarse_material(&self) -> &Finish {
+        self.material_at(self.level_materials.len())
+    }
+    pub fn materials(&self) -> impl Iterator<Item = &Finish> {
+        std::iter::once(&self.material).chain(self.level_materials.iter().flatten())
+    }
+    pub fn materials_mut(&mut self) -> impl Iterator<Item = &mut Finish> {
+        std::iter::once(&mut self.material).chain(self.level_materials.iter_mut().flatten())
+    }
     pub fn measure(stream: &Stream, first: usize) -> Result<Self, String> {
         let indices = stream
             .indices
@@ -918,6 +988,18 @@ fn is_false(v: &bool) -> bool {
     !v
 }
 impl Finish {
+    /// These maps on the material that `old` is. What maps do not say, such
+    /// as how it shades and whether light passes, stays.
+    pub fn over(&self, old: &Self) -> Self {
+        Self { shading: old.shading, blend: old.blend, cutoff: old.cutoff, wind: old.wind, wetness: old.wetness, material_ref: old.material_ref.clone(), ..self.clone() }
+    }
+    /// The layers that it reads.
+    pub fn layers(&self) -> impl Iterator<Item = u32> {
+        [self.texture, self.emissive_map, self.relief_map, self.layer_map, self.stretched_map, self.compressed_map].into_iter().flatten()
+    }
+    pub fn layers_mut(&mut self) -> impl Iterator<Item = &mut u32> {
+        [&mut self.texture, &mut self.emissive_map, &mut self.relief_map, &mut self.layer_map, &mut self.stretched_map, &mut self.compressed_map].into_iter().flatten()
+    }
     fn is_default(&self) -> bool {
         *self == Self::default()
     }

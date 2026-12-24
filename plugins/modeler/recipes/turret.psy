@@ -1,0 +1,71 @@
+// A twin-barrel sentry turret. The yoke turns, the gun tilts, barrels recoil.
+const { barrel, armour } = params({
+  barrel: { value: 1.1, min: 0.6, max: 1.8, about: "barrel length" },
+  armour: { value: "#c8ccd0", about: "colour of the plates" },
+})
+const plate = material("plate", "paint", { color: armour, roughness: 0.45, wear: 0.25 })
+const dark = material("frame", "gunmetal", { roughness: 0.5 })
+const steel = material("steel", { roughness: 0.25 })
+const glow = material("sensor", "plastic", { color: "#ff5a2a", glow: "#ff5a2a", strength: 3 })
+
+const bolt = cylinder({ radius: cm(1.8), height: cm(1.6) }).cut(extrude(ngon(6, cm(1)), 1).move({ y: 0.505 }), "socket").bevel("top", mm(3))
+
+// Base: an octagon that tapers to the turning ring, on four splayed feet.
+const plinth = extrude(ngon(8, 0.62).turn(22.5), 0.2, { taper: 0.8 }).bevel("top", cm(2)).bevel("bottom", cm(1))
+const skirt = extrude(ngon(8, 0.635).turn(22.5), cm(6)).bevel("all", mm(8))
+const foot = hull(box(0.24, cm(4), 0.2), box(0.16, cm(12), cm(8)).move([0, cm(4), 0.12])).bevel("all", cm(1)).move([0, 0, -0.66])
+const feet = union(foot.paint(plate), bolt.facing([0, 9, -4], "top").on(foot, { align: "front", inset: cm(5), gap: -mm(4) }).paint(steel)).ring(4, { angle: 360 }).turn("y", 45).on([0, 0, 0])
+const lower = skirt.on([0, cm(3), 0])
+const upper = plinth.on(lower)
+const base = part("base", [feet, lower.paint(dark), upper.paint(plate), bolt.move([0, 0, -0.41]).ring(8).on(upper, { gap: -mm(6) }).paint(steel)],
+  { collider: "hull", mass: 420 }) // plates around motors, not a solid block
+
+// Yoke: a turntable with two cheeks that carry the gun between them.
+const ring = tube({ radius: 0.34, wall: cm(6), height: cm(5) }).bevel("all", mm(8)).on(upper, { gap: -mm(4) })
+const table = cylinder({ radius: 0.31, height: cm(9) }).bevel("top", cm(1.5)).on(upper)
+const trunnion = [0, 0.78, 0]      // the point the gun tilts around
+const cheek = extrude(polygon([[-0.2, 0], [0.22, 0], [0.16, 0.34], [0.06, 0.46], [-0.08, 0.46], [-0.17, 0.32]]).round(cm(2)), cm(8), { axis: "x" })
+  .cut(extrude(polygon([[-0.1, 0.06], [0.12, 0.06], [0.08, 0.22], [-0.07, 0.22]]).round(cm(2)), cm(3), { axis: "x" }).move({ x: cm(3) }), "recess")
+  .bevel("convex", mm(8))
+const cap = cylinder({ radius: cm(7), height: cm(4), axis: "x" }).bevel("top", cm(1))
+const cheeks = union(cheek.paint(plate), cap.at([cm(5), 0.36, 0]).paint(dark), cylinder({ radius: cm(3), height: cm(6), axis: "x" }).bevel("top", mm(5)).at([cm(5.5), 0.36, 0]).paint(steel))
+  .move({ x: 0.25 }).mirror("x").on(table, { gap: -cm(1) })
+const yoke = part("yoke", [ring.paint(dark), table.paint(dark), cheeks],
+  { joint: spin({ axis: "y", at: upper.at("top") }), parent: base, touches: [base] })
+
+// Gun: a faceted housing with vents behind, a mantlet and a sensor in front.
+const housing = extrude(polygon([[-0.36, -0.13], [0.34, -0.13], [0.4, -0.04], [0.4, 0.1], [0.3, 0.17], [-0.2, 0.17], [-0.36, 0.07]]), 0.36, { axis: "x" })
+  .bevel("all", cm(1.2))
+  .cut(box(0.24, cm(1.4), 0.1).row(4, [0, cm(3.6), 0]).at([0, 0.03, 0.41]), "vent")
+  .at(trunnion)
+const pin = cylinder({ radius: cm(4), height: 0.42, axis: "x" }).at(trunnion)
+const mantlet = box(0.3, 0.2, cm(6)).bevel("all", cm(2)).against(housing, "front", { gap: -cm(1) })
+const pod = box(0.14, cm(8), 0.2).bevel("all", cm(1.5)).on(housing, { gap: -mm(6) })
+const lens = cylinder({ radius: cm(2.6), height: cm(2), axis: "z" }).bevel("bottom", mm(6)).against(pod, "front", { gap: -mm(8) })
+// Each barrel runs in a bore with a wider mouth, so it has room to recoil.
+const bore = union(cylinder({ radius: cm(2.8), height: 0.3, axis: "z" }), cylinder({ radius: cm(5), height: 0.2, axis: "z" }).move({ z: -0.05 }))
+const bores = bore.move({ x: cm(8) }).mirror("x").against(mantlet, "front", { gap: -0.15 })
+const gun = part("gun", [union(housing.paint(plate), mantlet.paint(dark)).cut(bores.paint(dark), "bore"), pin.paint(steel), pod.paint(dark), lens.paint(glow)],
+  { parent: yoke, joint: hinge({ axis: "x", at: trunnion, limits: [-12, 50] }), touches: [yoke] })
+
+// One barrel, drawn once and used on both sides.
+const shaft = cylinder({ radius: cm(2.6), height: barrel, axis: "z" })
+const jacket = tube({ radius: cm(4.6), wall: cm(2.2), height: barrel * 0.45, axis: "z" }).bevel("all", mm(2))
+  .cut(cylinder({ radius: cm(1.1), height: 1 }).row(5, [0, 0, barrel * 0.075]).at([0, 0, 0]), "slot")
+const brake = tube({ radius: cm(4.2), wall: cm(2.2), height: cm(14), axis: "z" }).bevel("all", mm(3))
+  .cut(box(1, cm(3), cm(2)).row(2, [0, 0, cm(4)]).at([0, 0, 0]), "port")
+const assembly = union(shaft.paint(steel), jacket.against(shaft, "front", { gap: -barrel * 0.9 }).paint(dark), brake.against(shaft, "front", { gap: -cm(9) }).paint(dark))
+for (const [side, x] of [["left", -cm(8)], ["right", cm(8)]]) {
+  part(`barrel_${side}`, assembly.against(mantlet, "front", { gap: -cm(3) }).move({ x }), {
+    parent: gun, touches: [gun],
+    joint: slider({ axis: "z", limits: [0, 0.1] }),
+    sockets: { [`muzzle_${side}`]: "front" },
+  })
+}
+
+clip("scan", { seconds: 6, loop: true, tracks: { yoke: [[0, 0, "smooth"], [1.5, 60, "smooth"], [4.5, -60, "smooth"], [6, 0]], gun: [[0, 0, "smooth"], [3, 15, "smooth"], [6, 0]] } })
+clip("fire", { seconds: 0.5, loop: true, tracks: {
+  barrel_left: [[0, 0], [0.04, 0.09, "smooth"], [0.24, 0], [0.5, 0]],
+  barrel_right: [[0, 0], [0.25, 0], [0.29, 0.09, "smooth"], [0.5, 0]],
+} })
+budget({ triangles: 60000, size: [1.5, 1.2, 1.9] })

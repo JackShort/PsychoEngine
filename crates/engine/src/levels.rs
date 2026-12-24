@@ -191,14 +191,14 @@ pub fn each_scope(
 }
 pub(super) fn cook(p: &Project, root: &Path, dir: &Path) -> Result<()> {
     let Some(c) = levels::config(p) else {
-        return project::cook_scope(p, root, dir);
+        return project::cook_scope(p, None, root, dir);
     };
     if levels::stream::enabled(p) {
         return stream::cook(p, c, root, dir);
     }
     each_scope(p, |name, scene| {
         let name = name.context("missing level")?;
-        project::cook_scope(scene, root, &dir.join(prefix(c, name)))
+        project::cook_scope(scene, Some(name), root, &dir.join(prefix(c, name)))
             .with_context(|| format!("cook level {name}"))
     })?;
     let mut index=catalog(c);

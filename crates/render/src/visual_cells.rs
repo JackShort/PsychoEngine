@@ -526,7 +526,7 @@ impl Planner {
 /// The plain surface of one piece, resolved as `extract` does. Glass and
 /// other blended pieces are left out.
 fn solid(part: &Part, i: usize, piece: &Piece, place: Mat4) -> Option<ViewPiece> {
-    let mut m = if part.imported { piece.material.clone() } else { part.finish.clone() };
+    let mut m = if part.imported { piece.coarse_material().clone() } else { part.finish.clone() };
     if let Some(layer) = part.override_layer {
         m.texture = Some(layer);
         m.average = part.finish.average;

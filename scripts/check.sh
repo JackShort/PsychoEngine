@@ -27,6 +27,14 @@ run_fast() {
   echo "==> [fast] cargo test --locked --workspace --no-fail-fast"
   ./scripts/with-env cargo test --locked --workspace --no-fail-fast
 
+  # The workspace builds the player that ships. The authoring player has the
+  # path tracer too, and the films it draws. The tracer's shader tests run in
+  # the line above, because the renderer's own tests always include it.
+  echo "==> [fast] authoring player (features path-tracer and fluid-studio)"
+  ./scripts/with-env cargo clippy --locked -p desktop --features path-tracer,fluid-studio --all-targets -- -A clippy::all -D clippy::correctness -A clippy::approx_constant
+  ./scripts/with-env cargo test --locked -p desktop --features path-tracer preview_worker
+  ./scripts/with-env cargo test --locked -p pe-fluid-studio --features worker
+
   echo "==> [fast] unit-node + unit-py offline suites (via tests/manifest.json)"
   ./scripts/with-env python3 -B scripts/run-tests.py --tier unit-node --tier unit-py
 

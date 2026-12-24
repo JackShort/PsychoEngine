@@ -76,6 +76,8 @@ pitch += (input.lookDY || 0) * 2.5 + (input.lookY || 0) * 1.33 * f.dt
 
 Each unit represents 1,000 pointer counts after `sensitivity` and `invertY`. Each axis saturates at ±1 per tick. Fractional counts carry into later motion. Releasing capture clears pending motion. These two names are reserved for seat one when enabled. The default leaves captured movement on the original rate channels.
 
+`schema.describe play.controls` lists every field. A word in `controls` that nothing reads is refused when it is written with `scene.patch`. `keys` means the same as `key`.
+
 Omitting `actions` gives one `fire` action on Space, left click and the first controller button. An empty array disables it. Action keys are physical browser codes, controller buttons follow standard numeric indices, and mouse buttons 0, 1 and 2 mean left, middle and right. The first 16 actions can have touch buttons. Set `touch: false` to exclude one. Add up to six signed control pairs through `axes`, for example `[{"id":"lift","label":"Lift","negative":"KeyQ","positive":"KeyE","buttons":[4,5]}]`.
 
 Escape or controller Start pauses. Use Controls to rebind keys, set the dead zone, tune sensitivity or opt into mouse capture. You can bind a [modifier key or combination](portable-ui.md#modifier-keys-and-clicks) such as `Shift`, `ControlRight` or `Alt+Mouse0`. Drag remains available if capture fails. Buttons released between frames retain their press until a simulation tick acknowledges it. Pause and restore clear held controls before new input. Disconnecting the active controller pauses play.

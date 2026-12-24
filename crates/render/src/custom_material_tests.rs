@@ -4118,6 +4118,51 @@ return o;"#
     let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
 }
 
+/// `conductor` takes the matte light from a metal wherever it is shaded: in the
+/// forward pass and, for a master material, after the thin G-buffer. The
+/// visibility buffer shades through the forward function with the same bits.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_a_conductor_scatters_nothing_on_the_forward_and_the_deferred_path() {
+    let shading = world::shading::Shading { conductor: Some(true), ..Default::default() };
+    let (w, h) = (96u32, 96u32);
+    // One at a time in the same place, so that only the material differs.
+    let seen = |own: bool, conductor: bool| -> [[f32; 3]; 2] {
+        let metal = MaterialAsset {
+            color: Some("#c0c0c0".into()),
+            roughness: Some(0.6),
+            metallic: Some(1.),
+            shading: conductor.then_some(shading),
+            surface: own.then(|| "return oe_surface(p);".into()),
+            ..Default::default()
+        };
+        let (project, manifest, base, code) =
+            headless_quad_fixture([("m".to_owned(), metal)].into(), BTreeMap::new(), &[("a", [-0.5, 0.2, 0.5, 1.2], 0., "m")]);
+        let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        let mut renderer =
+            crate::Renderer::open_headless(&game, &manifest, false, w, h, 1., false, None, None, None, crate::Level { base, coarse: None }).unwrap();
+        let shot = [0u32, 23].map(|debug| {
+            let view = json!({"eye":[0,0.7,4.5],"target":[0,0.7,0],"fov":50,"sun":[0.2,0.5,0.85],"debug":debug}).to_string();
+            assert!(renderer.draw(&game, &view).unwrap());
+            let px = crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(0, 0, w, h)).unwrap();
+            let first = ((h / 2 * w + w / 2) * 3) as usize;
+            [px[first], px[first + 1], px[first + 2]]
+        });
+        let report: Value = serde_json::from_str(&renderer.report()).unwrap();
+        let masters = report["customMaterials"]["masters"].as_array().cloned().unwrap_or_default();
+        assert_eq!(masters.iter().filter(|m| m["path"] == "deferred").count(), usize::from(own), "{masters:?}");
+        shot
+    };
+    let all = [(false, false), (false, true), (true, false), (true, true)].map(|(own, conductor)| seen(own, conductor));
+    let lit = all.map(|c| c[0][0] * 0.2126 + c[0][1] * 0.7152 + c[0][2] * 0.0722);
+    // Pass 23 holds the share of matte light a surface lost, over .698.
+    let lost = all.map(|c| c[1][1]);
+    println!("lit {lit:?} lost {lost:?}");
+    assert!((lost[0] - 1.).abs() < 0.02 && (lost[2] - 1.).abs() < 0.02, "{lost:?}");
+    assert!((lost[1] - 1. / 0.698).abs() < 0.02 && (lost[3] - 1. / 0.698).abs() < 0.02, "{lost:?}");
+    assert!(lit[1] < lit[0] * 0.95 && lit[3] < lit[2] * 0.95, "{lit:?}");
+    assert!((lit[1] - lit[3]).abs() < lit[1] * 0.05, "both paths look alike: {lit:?}");
+}
 /// A piece whose material has a program is kept while its actor rests, and is made again when a
 /// parameter changes or its slot moves in the table.
 #[test]

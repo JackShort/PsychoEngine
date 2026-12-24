@@ -207,6 +207,8 @@ impl Lines {
 enum Step {
     Sight,
     Shade,
+    Surface,
+    Exact,
     Cost,
     Wire,
 }
@@ -233,6 +235,8 @@ impl Stages {
         let (fragment, format, z) = match step {
             Step::Sight => ("diagnostic_sight", Format::Rgba32Uint, true),
             Step::Shade => ("diagnostic_shaded", HDR, true),
+            Step::Surface => ("diagnostic_surface", HDR, true),
+            Step::Exact => ("diagnostic_surface", Format::Rgba32Float, true),
             Step::Cost => ("diagnostic_cost", Format::Rgba8Unorm, false),
             Step::Wire => ("diagnostic_wire", Format::Rgba8Unorm, false),
         };
@@ -301,7 +305,7 @@ impl Stages {
                     tex(11, &s.materials.maps[1]),
                     buf(13, &t.acceleration),
                     tex(22, s.dome.reflection_view(s.clouds.sky_coupled())),
-                    tex(32, &t.reflection_map.view),
+                    tex(32, t.reflections()),
                     tex(33, &s.local.image.view),
                     buf(44, &s.local.book),
                     tex(45, &s.local.profiles.view),
@@ -333,7 +337,7 @@ impl Stages {
                     }
                 }
             }
-            Step::Sight => {
+            Step::Sight | Step::Surface | Step::Exact => {
                 if let Some(bu) = custom_usage {
                     if bu.mask_uses_orm {
                         list.push(tex(11, &s.materials.maps[1]));
@@ -395,7 +399,7 @@ impl Stages {
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("diagnostic replay of submitted geometry"),
             color_attachments: &[clear(&output.view)],
-            depth_stencil_attachment: if matches!(self.step, Step::Sight | Step::Shade) {
+            depth_stencil_attachment: if matches!(self.step, Step::Sight | Step::Shade | Step::Surface | Step::Exact) {
                 z_attach_scene(&depth.view)
             } else {
                 None
@@ -521,7 +525,7 @@ pub(super) async fn pixels(r: &Renderer, image: &Image, bpp: u32) -> JsResult<Ve
     Ok(bytes)
 }
 
-fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
+fn observation(r: &Renderer, lists: &Lists, surface: bool) -> ObservationModules {
     // Match vertex displacement in the main pass without adding its
     // optional G-buffer outputs to the diagnostic fragment targets.
     let mut forward = super::super::graphics::forward(
@@ -533,8 +537,7 @@ fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
     if r.program.signals.presentation_sim {
         forward = world::graphics::deformation::link(forward);
     }
-    let diag = include_str!("../shaders/diagnostics.wgsl");
-    let base = shader(&r.device, "observation", &[forward.as_str(), diag].join("\n"), true);
+    let base = shader(&r.device, "observation", &crate::gpu::shader_source::observed(&forward, surface), true);
     let mut needed: std::collections::BTreeSet<u32> = lists
         .model_masters
         .iter()
@@ -547,7 +550,7 @@ fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
     let mut custom = std::collections::BTreeMap::new();
     for master_id in needed {
         if let Some(active) = r.program.custom.get(master_id) {
-            let src = format!("{}\n{diag}", active.compiled.apply_to_main(&forward));
+            let src = crate::gpu::shader_source::observed(&active.compiled.apply_to_main(&forward), surface);
             let disable_deriv = active.programs.has_surface || active.programs.has_mask;
             let linked = crate::gpu::shader_source::link_custom(&src, true, disable_deriv);
             custom.insert(master_id, module(&r.device, "observation custom", linked));
@@ -562,7 +565,7 @@ fn observation(r: &Renderer, lists: &Lists) -> ObservationModules {
 pub(super) fn shade_images(r: &Renderer, lists: &Lists, channels: &[u32]) -> (Vec<Image>, Image) {
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
-    let modules = observation(r, lists);
+    let modules = observation(r, lists, false);
     let depth = Image::new(d, "reference depth", width, height, DEPTH);
     let pipeline = Stages::make(
         d,
@@ -596,7 +599,8 @@ pub(super) async fn capture(
     let d = &r.device;
     let [width, height, _, _] = r.targets.dimensions();
     let image = |name, format| Image::new(d, name, width, height, format);
-    let modules = observation(r, lists);
+    let surfaces = SURFACES.iter().filter(|(name, _)| options.wants(name)).collect::<Vec<_>>();
+    let modules = observation(r, lists, !surfaces.is_empty());
     let terrain_master = r.steady.custom_materials.terrain_master_id;
     let depth = image("diagnostic depth", DEPTH);
     let mut f = *r.frame;
@@ -698,6 +702,21 @@ pub(super) async fn capture(
             pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, None);
             r.queue.submit([e.finish()]);
             result.insert(label.into(), pixels(r, &target, 8).await?);
+        }
+    }
+    for (step, format, bytes) in [(Step::Surface, HDR, 8), (Step::Exact, Format::Rgba32Float, 16)] {
+        let asked = surfaces.iter().filter(|(name, _)| wide(name) == (bytes == 16)).collect::<Vec<_>>();
+        if asked.is_empty() {
+            continue;
+        }
+        let target = image("surface diagnostic", format);
+        let pipeline = Stages::make(d, &modules, lists, terrain_master, step);
+        for &&&(label, channel) in &asked {
+            f.settings[2] = channel;
+            let mut e = d.create_command_encoder(&Default::default());
+            pipeline.draw(&mut e, r, lists, &f, &target, &depth, None, None);
+            r.queue.submit([e.finish()]);
+            result.insert(label.into(), pixels(r, &target, bytes).await?);
         }
     }
     Ok(depth)

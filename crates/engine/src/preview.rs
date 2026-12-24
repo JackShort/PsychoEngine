@@ -2,9 +2,9 @@
 //! checked build. No development handles are ever installed in the player.
 use crate::{
     error::Args,
-    evidence,
+    evidence::{self, layers::{self, Layers}},
     interface_layer::{self, Interface, Mode},
-    jobs, pack, project, runner,
+    jobs, pack, path_trace, project, runner,
     store::{self, Db, Session},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -125,6 +125,20 @@ pub(crate) fn resolve_backend(a: &Value) -> Result<ResolvedBackend> {
     resolve_backend_with(requested, crate::desktop::local())
 }
 
+/// Only the native player has the path tracer.
+fn resolve_tracer(a: &Value) -> Result<ResolvedBackend> {
+    let env = std::env::var("PSYCHOENGINE_PREVIEW_BACKEND").ok();
+    ensure!(
+        parse_backend(a, env.as_deref())? != BackendRequest::Browser,
+        "pathTrace draws with the native player and never in the browser. Leave out backend, or choose native"
+    );
+    Ok(ResolvedBackend {
+        backend: Backend::Native,
+        player_bin: Some(crate::desktop::tracer()?.0),
+        fallback: None,
+    })
+}
+
 pub(crate) fn is_stage_id(id: &str) -> bool {
     stage::is_stage_id(id)
 }
@@ -216,8 +230,15 @@ pub fn call_native_worker(db: &Db, s: &Session, work: Value) -> Result<Option<Va
 }
 
 fn is_frame_capture(op: &str, a: &Value) -> bool {
-    op == "render.capture"
-        && [
+    if op != "render.capture" {
+        return false;
+    }
+    // The path tracer keeps its passes beside the picture that it draws.
+    let traced = a.get("pathTrace").is_some_and(|v| !v.is_null() && *v != json!(false));
+    // A view of the mesh is no light, so the picture's own shader lacks it.
+    let mesh = || a.opt("pass").is_some_and(|p| pass_code(p).is_err() && layers::names(false).contains(&p));
+    !traced && mesh()
+        || [
             "passes",
             "source",
             "attachment",
@@ -226,7 +247,7 @@ fn is_frame_capture(op: &str, a: &Value) -> bool {
             "previewStops",
         ]
         .iter()
-        .any(|k| a.get(k).is_some())
+        .any(|k| a.get(k).is_some() && !(traced && *k == "passes"))
 }
 
 fn ensure_worker_tables(sql: &rusqlite::Connection) -> Result<()> {
@@ -619,7 +640,7 @@ fn pass_code(name: &str) -> Result<(&'static str, u32)> {
         "skin" => ("skin", 19),
         "cloud" => ("cloud", 25),
         other => bail!(
-            "unsupported preview pass {other}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud or skin"
+            "unsupported preview pass {other}. Choose beauty, direct, indirect, specular, normals, shadows, albedo, bounce, emission, fog, material, localRadiance, airVisibility, cloud or skin. Stills also have geomNormals, tangents, bitangents, tangentSign, uv, uvChecker, backfaces, position, roughness, metallic, ao and matcap"
         ),
     })
 }
@@ -701,6 +722,112 @@ const MAX_CLIP_PIXELS: u64 = 300_000_000_000;
 /// a full 16384×16384 still, eight 8K UHD views, or thirty-two 4K UHD views.
 const MAX_STILL_PIXELS: u64 = (MAX_PREVIEW_DIM as u64) * (MAX_PREVIEW_DIM as u64);
 
+/// Pictures of a world that is no revision of the project, such as a stage
+/// built around one asset, drawn by the native player's preview worker.
+pub struct Stills {
+    /// One for each camera, in order.
+    pub images: Vec<image::RgbaImage>,
+    /// For each camera the buffers that its passes are drawn from.
+    pub views: Vec<Layers>,
+    /// What the worker says it had to load.
+    pub about: Value,
+}
+/// Draw `p` through each camera. Assets are read below `home`. Only the caches
+/// of the project change: it gets no revision, build or evidence. `trace` asks
+/// for path-traced pictures. `watch` hears about once a second how far they
+/// are, and an error from it stops them. `passes` are views of the surfaces and
+/// their light beside them: see [`layers`].
+#[allow(clippy::too_many_arguments)]
+pub fn stills(
+    db: &Db,
+    s: &Session,
+    p: &world::Project,
+    home: &Path,
+    [w, h]: [u32; 2],
+    cameras: &[Value],
+    trace: Option<&path_trace::Options>,
+    passes: &[String],
+    watch: &mut dyn FnMut(&Value) -> Result<()>,
+) -> Result<Stills> {
+    // Frames until light that is gathered over time has settled.
+    const SETTLE: u32 = 32;
+    let player = match trace {
+        Some(_) => crate::desktop::tracer().map(|(path, _)| path),
+        None => crate::desktop::local(),
+    };
+    let resolved = resolve_backend_with(BackendRequest::Native, player)?;
+    let stage = stage::prepare_world(db, p, home, stage::LOOSE)?;
+    let scratch = Scratch(project::local(&db.root, &format!(".engine/work/{}", store::token(&db.sql, "preview")?))?);
+    store::private_dir(&scratch.0)?;
+    let fingerprints = stage::fingerprints_json(&stage.hashes, "standard", &stage.world_sha, &stage.orders_sha, w, h);
+    let buffers = layers::needed(passes);
+    let trace = trace.map(|options| path_trace::Options { passes: buffers.clone(), ..options.clone() });
+    let layered = (trace.is_none() && !buffers.is_empty()).then_some(&buffers);
+    let about = send(
+        db,
+        s,
+        &resolved,
+        json!({"build":stage.id,"seal":stage.seal,"dir":stage.dir,"work":scratch.0,"width":w,"height":h,"fingerprints":fingerprints,
+            "compact":false,"jitter":true,"views":cameras,"tick":0,"warmup":SETTLE,"frames":1,"fps":24,"pathTrace":trace,"layers":layered}),
+        &mut |progress| {
+            store::check_active(&db.sql, s)?;
+            watch(progress)
+        },
+    )?;
+    let sheet = image::load_from_memory(&fs::read(scratch.0.join("image.png"))?)?.to_rgba8();
+    // The worker lays them out in rows of this many.
+    let count = cameras.len() as u32;
+    let across = f64::from(count).sqrt().ceil() as u32;
+    ensure!(sheet.dimensions() == (w * across, h * count.div_ceil(across)), "the preview has another size than was asked for");
+    let one = |i: u32| image::imageops::crop_imm(&sheet, i % across * w, i / across * h, w, h).to_image();
+    let views = if buffers.is_empty() {
+        vec![]
+    } else {
+        (0..cameras.len()).map(|i| Layers::read(&scratch.0, i, &about["layers"][i], [w, h], &buffers, trace.is_some())).collect::<Result<_>>()?
+    };
+    Ok(Stills { images: (0..count).map(one).collect(), views, about })
+}
+
+/// A scene cooked with room for baked light, for the path tracer to work in.
+pub struct Bench {
+    stage: stage::PreparedStage,
+    player: ResolvedBackend,
+}
+impl Bench {
+    /// `p` is one scene whose light asset asks for room.
+    pub fn new(db: &Db, p: &world::Project) -> Result<Self> {
+        let player = resolve_backend_with(BackendRequest::Native, crate::desktop::tracer().map(|(path, _)| path))?;
+        Ok(Self { stage: stage::prepare_world(db, p, &db.root, stage::LOOSE)?, player })
+    }
+    /// A file of the cooked scene.
+    pub fn read(&self, name: &str) -> Result<Vec<u8>> {
+        Ok(fs::read(project::local(&self.stage.dir, name)?)?)
+    }
+    /// Trace the light of the scene. The player leaves each finished part in
+    /// `folder`. `watch` hears about once a second how far it is, and an error
+    /// from it stops the work.
+    pub fn bake(&self, db: &Db, s: &Session, folder: &Path, options: &Value, watch: &mut dyn FnMut(&Value) -> Result<()>) -> Result<Value> {
+        const SIZE: [u32; 2] = [320, 180];
+        let st = &self.stage;
+        let fingerprints = stage::fingerprints_json(&st.hashes, "standard", &st.world_sha, &st.orders_sha, SIZE[0], SIZE[1]);
+        let about = send(
+            db,
+            s,
+            &self.player,
+            // Not as "work": the player clears that when a request is
+            // cancelled, and what a stopped bake finished has to stay.
+            json!({"mode":"bake","build":st.id,"seal":st.seal,"dir":st.dir,"folder":folder,
+                "width":SIZE[0],"height":SIZE[1],"fingerprints":fingerprints,"options":options}),
+            &mut |progress| {
+                store::check_active(&db.sql, s)?;
+                watch(progress)
+            },
+        )?;
+        ensure!(about["baked"].is_object(), "this player cannot bake light. Build one as new as the engine with ./scripts/native.sh");
+        Ok(about)
+    }
+}
+
 struct Settings {
     size: [u32; 2],
     sweep: bool,
@@ -714,6 +841,9 @@ struct Settings {
     clip_format: String,
     pass: (&'static str, u32),
     views: Value,
+    path_trace: Option<path_trace::Options>,
+    /// Passes of a traced still, beside its picture.
+    traced: Vec<String>,
     interface: Option<Interface>,
 }
 impl Settings {
@@ -753,7 +883,10 @@ impl Settings {
             }
             None => None,
         };
+        let mut path_trace = path_trace::Options::parse(a)?;
+        let traced = if path_trace.is_some() { layers::asked(a, true)? } else { vec![] };
         let (pass_name, pass_debug) = match a.get("pass") {
+            Some(_) if path_trace.is_some() => ("beauty", 0),
             Some(v) => pass_code(v.as_str().context("pass must be a string")?)?,
             None => ("beauty", 0),
         };
@@ -814,6 +947,18 @@ impl Settings {
             u64::from(w) * u64::from(h) * count as u64 <= MAX_STILL_PIXELS,
             "contact sheet exceeds {MAX_PREVIEW_DIM}x{MAX_PREVIEW_DIM} pixels ({MAX_STILL_PIXELS})"
         );
+        if let Some(options) = path_trace.as_mut().filter(|_| !traced.is_empty()) {
+            options.passes = layers::needed(&traced);
+            ensure!(
+                frames == 1 && views.as_array().is_none_or(|v| v.len() == 1),
+                "traced passes belong to one still. For a clip use film.render with pathTrace and passes, and for several views ask once for each"
+            );
+            ensure!(w <= 2048 && h <= 2048, "traced passes of a still go up to 2048 pixels a side. film.render writes larger ones as OpenEXR");
+        }
+        ensure!(
+            path_trace.is_none() || (!sweep && profile == "standard" && pass_debug == 0),
+            "pathTrace draws beauty stills and clips in the standard profile"
+        );
         Ok(Self {
             size: [w, h],
             sweep,
@@ -827,6 +972,8 @@ impl Settings {
             clip_format: clip_format.into(),
             pass: (pass_name, pass_debug),
             views,
+            path_trace,
+            traced,
             interface,
         })
     }
@@ -845,6 +992,10 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     }
     let background = a.flag("background");
     if is_frame_capture(op, a) {
+        ensure!(
+            path_trace::Options::parse(a)?.is_none(),
+            "pathTrace replays a build, optionally with a recording. For a running game use runtime.capture with pathTrace"
+        );
         ensure!(
             !background,
             "background applies to stills and clips replayed from a build"
@@ -893,13 +1044,25 @@ pub fn dispatch(db: &Db, s: &Session, op: &str, a: &Value) -> Result<Value> {
     })
 }
 
+/// A path-traced still of a running game: its inputs so far are replayed in
+/// the preview worker, so the game itself neither waits nor changes.
+pub(crate) fn path_traced(db: &Db, s: &Session, request: &Value) -> Result<Value> {
+    produce(db, s, "render.capture", request, &mut |_| {
+        store::check_active(&db.sql, s)
+    })
+}
+
 /// Job entry point. The caller publishes the result with the job's lease.
 pub(crate) fn background(db: &Db, s: &Session, request: &Value, watch: Watch) -> Result<Value> {
     produce(db, s, "render.capture", request, watch)
 }
 
 fn produce(db: &Db, s: &Session, op: &str, a: &Value, watch: Watch) -> Result<Value> {
-    let resolved = resolve_backend(a)?;
+    let resolved = if path_trace::Options::parse(a)?.is_some() {
+        resolve_tracer(a)?
+    } else {
+        resolve_backend(a)?
+    };
     produce_with(db, s, op, a, resolved, watch)
 }
 
@@ -925,6 +1088,8 @@ fn produce_with(
         clip_format,
         pass: (pass_name, pass_debug),
         views,
+        path_trace,
+        traced,
         interface,
     } = Settings::read(op, a)?;
     let (rev, build, dir, seal, base_hashes, base_world_sha, base_orders_sha) = match a.opt("build")
@@ -1006,7 +1171,7 @@ fn produce_with(
        "jitter":a.get("jitter").and_then(Value::as_bool).unwrap_or(!sweep),
        "views":views,"tick":tick,"warmup":warmup,"recording":replay(&a["recording"])?,"frames":frames,"fps":fps,
        "audio":audio,"audioSamples":if audio{audio_samples}else{0},"debug":pass_debug,
-       "interface":interface,"debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
+       "pathTrace":path_trace,"interface":interface,"debugDraw":!sweep&&a.get("debugDraw").and_then(Value::as_bool).unwrap_or(false)}),
         watch,
     )?;
     meta["camera"] = meta["lenses"].clone();
@@ -1095,6 +1260,10 @@ fn produce_with(
         json!({"previewOf":out["image"]["id"]}),
     )?;
     out["thumbnails"] = json!([artifact["id"]]);
+    if let Some(options) = path_trace.as_ref().filter(|o| !o.passes.is_empty()) {
+        let layers = Layers::read(&scratch.0, 0, &meta["layers"][0], [w, h], &options.passes, true)?;
+        frame::traced(db, &rev, &layers, &traced, &mut out)?;
+    }
     if frames > 1 {
         let clip_file = format!("delivery.{clip_format}");
         let clip_dest = scratch.0.join(&clip_file);

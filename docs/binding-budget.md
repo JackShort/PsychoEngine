@@ -18,6 +18,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `surface` and its model, relief and eye variants, tiles | 13 | 5 | 5 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + native ray queries (`+rays`) | 13 | 5 | 6 | 0 | 5 | 44,032 B |
 | Forward `surface` (variants), tiles + live RTT (`@52`/`@53`) | 14 | 6 | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
+| Forward `surface` of models, tiles + live RTT, in a level with [baked light](baked-light.md) (`@62`, `@63`) | 15 | 6 | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `vis_resolve` (Visibility Buffer resolve), tiles | 15 (16 `+rtt`) | 5 (6 `+rtt`) | 6 (7 `+rays`) | 0 | 5 | 44,032 B |
 | Forward `custom_resolve` (thin G-buffer custom-material resolve) | 9 | 3 | 4 (5 `+rays`) | 0 | 3 | 44,032 B |
 | Custom G-buffer `custom_gbuf_model` (`2 × Rgba32Uint` MRT, 32 B/sample) | 3 (6 `+detail+tiles`) | 1 (2 `+tiles`) | 1 (2 `+tiles`) | 0 | 2–4 | 8,560 B (32,768 B `+params`) |
@@ -26,6 +27,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
 | Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
+| Model vertex `visual_lit`, only in a level with baked light (`@61`) | 0 | 0 | 5 | 0 | 1 | 8,560 B |
 | Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
 | Glossy reflections `glossy_trace` | 8 | 3 | 4 | 2 | 3 | 44,032 B |
@@ -64,6 +66,8 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 
 The model vertex entry points bind 4 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`, `model_words`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures (and zero RTT bindings); and standalone presentation physics/particle compute passes (`emission`, `particles`, `sim_xpbd`) sit in separate passes with zero impact on forward surface limits.
 
+A level with [baked light](baked-light.md) adds one storage buffer, the probes of the air (`@63`), to `transparent`, `custom_resolve` and `vis_resolve` too. `vis_resolve` then binds 7, and with native ray queries all 8.
+
 ## What each binding holds
 
 Every binding is in group 0 unless the table says otherwise. The forward surface shader with tiles reads everything in the table except the glass copies, the `compose_lit` / `ssgi` targets, and the compute-only particle/XPBD buffers. The other lit passes read the subsets in the last column. Sizes are for the standard profile, with compact and mobile in brackets where they differ.
@@ -86,7 +90,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 22, 23 | `sky_image`, `sky_sampler` | 2D texture, sampler | Sky panorama / procedural LUT (or cloud-coupled sky dome when procedural clouds are active) | per sky (+64 KiB / 16 KiB cloud dome) | probes, compose, medium (23), live, clouds, `particles/particle` |
 | 26 | `model_deltas` | storage | Blend-shape, deformation and Substrate slab payloads | per project | model vertex stages, live |
 | 28, 29 | `lights`, `clusters` | storage | Lamp records and the 3D froxel cluster words that list them (with RIS) | 64 B a lamp, up to 256 | probes, compose, medium, live, `particles/particle` with `sceneLight` |
-| 32 | `local_radiance` | Cube array (`storage 2D array` in probes) | Hardware reflection probe cubemap array, up to 64 probes (42 on 256-layer devices), six layers a box | 18² (8²) × 8 B a face | probes write it as 2D array, live |
+| 32 | `local_radiance` | Cube array (`storage 2D array` in probes) | Hardware reflection probe cubemap array, up to 64 probes (42 on 256-layer devices), six layers a box. While [baked light](baked-light.md) holds, the cubes of the bake with their rougher levels | 18² (8²) × 8 B a face | probes write it as 2D array, live |
 | 33, 34 | `local_depth`, `local_filter` | depth array, comparison sampler | The local shadow atlas | up to 4096² (2048², 1024²) × 4 B | probes, compose, medium, live, contact (34), `particles/particle` with `sceneLight` |
 | 35, 36 | `tile_1024`, `tile_2048` | 2D arrays | 1K and 2K material detail (detail.rs) | per project | coverage |
 | 37 | `sun_distant` | depth array | Two wide sun cascades and the detail cascade | 3 × 2048² (1024², 768²) × 4 B | probes, live |
@@ -103,6 +107,8 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 54, 55 | `land`, `land_maps` | storage, 2D array | A landscape’s heights and holes with its settings, and its maps of normals, paths, sand and painted weights | 4 B a corner; up to 2,048² (1,024²) × 4 B × 2 with mips | the ground’s own entry points (`land_*`) only |
 | 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
 | 60 | `model_words` | storage | The [packed vertices](packed-geometry.md) of all models | about 12 to 20 B a vertex | model vertex stages, visbuffer raster and unpack, pictures of distant models |
+| 61, 62 | `baked_uv`, `baked_atlas` | storage, 2D array | Where each vertex of a lit part lies in the atlas of [baked light](baked-light.md), and the atlas | 4 B a vertex; 4 B × 4 layers (2 with `shared`) a texel | `visual_lit` (61) and the surface programs of a level with a bake (62) only |
+| 63 | `baked_probes` | storage | The probes that a bake left through the air of its level, for what moves in it | 64 B a probe, up to 32,768 | the surface programs, `vis_resolve` and `custom_resolve` of a level with a bake only |
 
 Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
 
@@ -128,6 +134,10 @@ Every change keeps each value the shaders read. The fixtures read the same value
 - **The light profiles could leave the texture budget.** They are read by texel loads, so a storage buffer of packed RGBA8 texels with a 256-entry sRGB table would give the same values, provided the table matches the GPU's own sRGB decode. That would free a texture in every lit pass. It would also take a storage buffer from probe updates, which have none to spare.
 - **Two sampler pairs are one object each.** Bindings 3 and 34 both hold the comparison filter, and 9 and 23 both hold the repeating filter. One binding each would free two sampler slots. With 6 of 16 in use at most, samplers are not short.
 - **Merging sun cascades further needs one size.** The distant array could take the near and far layers only if a film rendered its distant cascades at the film's size. That would change film output.
+
+## Variables between the stages
+
+WebGPU guarantees 16 locations between the vertex and the fragment stage. The forward shader uses all 16 since decals can stick to a part. The variant with [baked light](baked-light.md) therefore carries the place in the atlas beside `blend_v`, at a location that held a single number. `binding_budget.rs::what_travels_between_the_stages_fits` checks both variants.
 
 ## Vertex attribute locations
 

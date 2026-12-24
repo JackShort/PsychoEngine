@@ -8,7 +8,11 @@
 //! - Progress tracker with strictly monotonic `steps` counters.
 //! - Clean removal of `<dir>/gpu` and `<dir>` on close or idle exit.
 pub mod audio_mix;
+#[cfg(feature = "path-tracer")]
+mod bake;
 mod diagnose;
+#[cfg(feature = "path-tracer")]
+pub mod film;
 mod history;
 pub mod image_io;
 pub mod interface_host;

@@ -180,6 +180,16 @@ pub struct Pose {
     pub(super) inertial_cache: super::inertialize::InertialCache,
 }
 impl Rig {
+    /// Where each node stands without any clip.
+    pub fn rest(&self) -> Vec<Mat4> {
+        let mut out: Vec<Mat4> = vec![];
+        for n in &self.nodes {
+            let own = n.matrix.map_or_else(|| n.rest.matrix(), |m| Mat4::from_cols_array(&m));
+            let parent = n.parent.and_then(|i| out.get(i).copied()).unwrap_or(Mat4::IDENTITY);
+            out.push(parent * own);
+        }
+        out
+    }
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.skins.is_empty() && self.clips.is_empty()
     }

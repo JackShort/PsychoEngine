@@ -40,6 +40,7 @@ impl<F: FnMut(&Value) -> Result<()>> Tracker<F> {
         self.state["samples"] = Value::Null;
         self.state["passIndex"] = Value::Null;
         self.state["framePassesProcessed"] = json!(0);
+        self.state.as_object_mut().unwrap().remove("traced");
     }
     pub fn inspect(&mut self, index: usize, pass: &str) -> Result<()> {
         self.state["passIndex"] = json!(index);
@@ -52,6 +53,12 @@ impl<F: FnMut(&Value) -> Result<()>> Tracker<F> {
         self.state["pass"] = json!(pass);
         self.state["samples"] = json!(samples);
         self.stage("render")
+    }
+    /// Samples of a path-traced frame so far, of those wanted.
+    pub fn traced(&mut self, [done, total]: [u64; 2]) {
+        if total > 0 {
+            self.state["traced"] = json!([done, total]);
+        }
     }
     pub fn finished(&mut self, reused: bool, recovered: bool) {
         if reused {

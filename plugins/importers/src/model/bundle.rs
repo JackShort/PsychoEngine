@@ -73,8 +73,7 @@ impl Package {
         }
         ensure!(data.is_empty(), "trailing model data");
         let mut averages = BTreeMap::new();
-        for part in &mut model.pieces {
-            let m = &mut part.material;
+        for m in model.pieces.iter_mut().flat_map(Piece::materials_mut) {
             if let Some(index) = m.emissive_map.filter(|_| m.emissive_average.is_none()) {
                 let mean = match averages.get(&index) {
                     Some(&mean) => mean,
@@ -145,6 +144,11 @@ pub fn describe(file: &str, data: &[u8], settings: &Value) -> Result<Value> {
 }
 pub fn import_local(file: &str, bytes: &[u8], settings: &Value) -> Result<(Vec<u8>, Value)> {
     import_local_with_limit(file, bytes, settings, world::budgets::UNLIMITED_BYTES)
+}
+/// The geometry and the texture files in what [`import_local`] returned.
+pub fn unpack(bytes: &[u8]) -> Result<(Imported, Vec<Vec<u8>>)> {
+    let package = Package::read(bytes)?;
+    Ok((package.imported, package.maps))
 }
 pub fn import_local_with_limit(
     file: &str,
@@ -367,40 +371,22 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
         let mut asset = data.imported;
         asset.compact_morphs().map_err(anyhow::Error::msg)
             .with_context(|| format!("packing blend shapes on Visual asset {name:?}"))?;
-        for piece in &mut asset.model.pieces {
-            for slot in [
-                &mut piece.material.texture,
-                &mut piece.material.emissive_map,
-                &mut piece.material.relief_map,
-                &mut piece.material.layer_map,
-                &mut piece.material.stretched_map,
-                &mut piece.material.compressed_map,
-            ]
-            .into_iter()
-            .flatten()
-            {
+        for finish in asset.model.pieces.iter_mut().flat_map(Piece::materials_mut) {
+            for slot in finish.layers_mut() {
                 *slot = *remap
                     .get(*slot as usize)
                     .context("missing material layer")?
             }
             // Models share pooled layers. One hint is enough for a layer.
-            if std::mem::take(&mut piece.material.load_early) {
-                let maps = [
-                    piece.material.texture,
-                    piece.material.emissive_map,
-                    piece.material.relief_map,
-                    piece.material.layer_map,
-                    piece.material.stretched_map,
-                    piece.material.compressed_map,
-                ];
+            if std::mem::take(&mut finish.load_early) {
                 for (layer, _) in &mut materials {
-                    layer.load_early |= maps.contains(&Some(layer.slot));
+                    layer.load_early |= finish.layers().any(|l| l == layer.slot);
                 }
             }
             // A relief map belongs to the colour layer it lies under. The
             // player finds it, and the height range, through that layer.
-            if let (Some(base), Some(relief)) = (piece.material.texture, piece.material.relief_map) {
-                let height = (piece.material.height > 0.).then_some(piece.material.height);
+            if let (Some(base), Some(relief)) = (finish.texture, finish.relief_map) {
+                let height = (finish.height > 0.).then_some(finish.height);
                 let (layer, _) = materials
                     .iter_mut()
                     .find(|(l, _)| l.slot == base)
@@ -412,7 +398,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 layer.relief = Some(relief);
                 layer.height = height;
                 // A second layer belongs to the colour layer as its mask does.
-                let second = piece.material.layer_map.map(|l| (l, piece.material.layer_edge));
+                let second = finish.layer_map.map(|l| (l, finish.layer_edge));
                 ensure!(
                     layer.layer.is_none() || layer.layer.zip(layer.layer_edge) == second,
                     "Visual asset {name:?} lays two second layers under one colour map. Give the materials distinct colour maps"
@@ -420,7 +406,7 @@ pub fn for_project(root: &Path, p: &Project) -> Result<ProjectModels> {
                 layer.layer = second.map(|(l, _)| l);
                 layer.layer_edge = second.map(|(_, e)| e);
                 // So do skin's wrinkle maps, laid by the relief's regions.
-                let wrinkles = (piece.material.stretched_map, piece.material.compressed_map);
+                let wrinkles = (finish.stretched_map, finish.compressed_map);
                 ensure!(
                     layer.stretched.is_none() && layer.compressed.is_none() || (layer.stretched, layer.compressed) == wrinkles,
                     "Visual asset {name:?} lays two sets of wrinkle maps under one colour map. Give the materials distinct colour maps"

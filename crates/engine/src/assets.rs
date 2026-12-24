@@ -34,6 +34,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
             }
         }
     }
+    if let Some(v)=p.assets.get(id).filter(|v|v.format==crate::baked_light::FORMAT){out.extend(crate::baked_light::users(p,v))}
     if p.game.environment.sky.as_ref().and_then(|s|s.asset.as_deref())==Some(id){out.push("environment.sky".into());}
     if let Some(cue)=p.assets.get(id).and_then(|v|v.settings.opt("cue")){out.push(format!("audio:{cue}"))}
     if p.assets.get(id).is_some_and(|v|v.format=="wav"){
@@ -85,6 +86,7 @@ pub fn users(p:&Project,id:&str)->Vec<String>{
     }
     out
 }
+const MAX_ATTACHED:usize=1024;
 pub fn source_name(hash:&str,format:&str)->String{format!("assets/data/{hash}.{format}")}
 pub fn validate(p:&Project)->Result<()>{
     let ab=p.budgets().assets;
@@ -93,11 +95,17 @@ pub fn validate(p:&Project)->Result<()>{
     for(k,asset)in &p.assets{
         id(k)?;
         ensure!(asset.bytes>0&&(asset.bytes as u64)<=ab.max_file_bytes&&asset.digest.len()==64&&asset.digest.bytes().all(|b|b.is_ascii_hexdigit()),"invalid source metadata for {k}");
-        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"prototype"|"model"|"profile"),"unsupported format {}",asset.format);
+        ensure!(matches!(asset.format.as_str(),"glb"|"gltf"|"png"|"ttf"|"otf"|"glyphs"|"svg"|"wav"|"sky"|"surface"|"prototype"|"model"|"profile"|"light"),"unsupported format {}",asset.format);
         ensure!(asset.source==source_name(&asset.digest,&asset.format),"asset {k} has a noncanonical source path");
         ensure!(!asset.license.trim().is_empty()&&asset.license.len()<=4096&&!asset.author.trim().is_empty()&&asset.author.len()<=256,"enter an author and license for {k}");
         if asset.format=="wav"{ensure!(world::valid_id(asset.settings.text("cue")?),"audio requires a cue event")}
         else{ensure!(asset.settings.get("cue").is_none(),"only audio assets can play a cue")}
+        if let Some(files)=asset.settings.get("files"){
+            let known=|f:&Value|f.as_str().and_then(|f|f.split_once('.')).is_some_and(|(d,format)|
+                d.len()==64&&d.bytes().all(|b|matches!(b,b'0'..=b'9'|b'a'..=b'f'))&&matches!(format,"png"|"jpg"|"svg"|"glb"|"wav"|"json"|"txt"));
+            ensure!(files.as_array().is_some_and(|f|f.len()<=MAX_ATTACHED&&f.iter().all(known)),
+                "settings.files of {k} lists up to {MAX_ATTACHED} files as <digest>.<format>");
+        }
         if let Some(value)=asset.settings.get("motion"){
             ensure!(matches!(asset.format.as_str(),"model"|"glb"|"gltf"),"motion timing requires a model");
             let timing:world::visual::Motion=serde_json::from_value(value.clone())?;
@@ -118,6 +126,7 @@ pub fn validate(p:&Project)->Result<()>{
     }
     ensure!(budget<=ab.total_bytes,"source assets ({} bytes) exceed configured limit {} bytes. Largest: {}. Lower textureEdge or triangle budgets on these, remove unused assets, or raise game.budgets.assets.totalBytes. Run build.plan with usage:true to list source bytes by asset",budget,ab.total_bytes,
         largest(p).into_iter().take(5).map(|(k,v)|format!("{k} ({:.1} MiB)",v.bytes as f64/1048576.)).collect::<Vec<_>>().join(", "));
+    crate::baked_light::validate(p)?;
     crate::importers::validate_preserved(p)
 }
 fn largest(p:&Project)->Vec<(&String,&Asset)>{
@@ -229,6 +238,15 @@ pub(crate) fn path(root:&Path,asset:&Asset)->Result<std::path::PathBuf>{
     if private.is_file(){Ok(private)}else{project::local(root,&asset.source)}
 }
 pub fn persist(root:&Path,hash:&str,data:&[u8])->Result<()>{store(&blob(root,hash)?,data)}
+/// The bytes of an attached file. See [`attached`].
+pub fn kept(root:&Path,hash:&str,format:&str)->Result<Vec<u8>>{
+    let b=read_bounded(&kept_path(root,hash,format)?,MAX_FILE)?;
+    ensure!(digest(&b)==hash,"{hash} does not match its content");Ok(b)
+}
+fn kept_path(root:&Path,hash:&str,format:&str)->Result<std::path::PathBuf>{
+    let private=blob(root,hash)?;
+    if private.is_file(){Ok(private)}else{project::local(root,&source_name(hash,format))}
+}
 pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     let private=blob(root,&asset.digest)?;
     let path=if private.is_file(){private}else{project::local(root,&asset.source)?};
@@ -243,13 +261,29 @@ pub fn bytes(root:&Path,asset:&Asset)->Result<Vec<u8>>{
     }
     Ok(b)
 }
+/// More files that belong to an asset, such as the pictures it was made from:
+/// their content digests and formats. The importer or plugin that makes the
+/// asset lists them in `settings.files` as `<digest>.<format>`. They stay with
+/// the project even where that plugin is missing, and never ship in a game.
+pub fn attached(asset:&Asset)->impl Iterator<Item=(&str,&str)>{
+    asset.settings["files"].as_array().into_iter().flatten().filter_map(|v|v.as_str()?.split_once('.'))
+}
+/// An attached file that is missing does not harm the asset itself.
 pub fn checkout(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for(k,v)in &p.assets{share(&path(root,v)?,&project::local(root,&v.source)?,&named(root,k,v)?)?}Ok(())
+    for(k,v)in &p.assets{
+        share(&path(root,v)?,&project::local(root,&v.source)?,&named(root,k,v)?)?;
+        for(d,format)in attached(v){if let Ok(b)=kept(root,d,format){share(&kept_path(root,d,format)?,&project::local(root,&source_name(d,format))?,&b)?}}
+    }
+    Ok(())
 }
 pub fn archive(root:&Path,p:&Project)->Result<()>{
     validate(p)?;
-    for(k,v)in &p.assets{share(&path(root,v)?,&blob(root,&v.digest)?,&named(root,k,v)?)?}Ok(())
+    for(k,v)in &p.assets{
+        share(&path(root,v)?,&blob(root,&v.digest)?,&named(root,k,v)?)?;
+        for(d,format)in attached(v){if let Ok(b)=kept(root,d,format){share(&kept_path(root,d,format)?,&blob(root,d)?,&b)?}}
+    }
+    Ok(())
 }
 fn named(root:&Path,key:&str,asset:&Asset)->Result<Vec<u8>>{bytes(root,asset).with_context(||format!("asset {key}"))}
 fn color(c:Vec3)->u32{
@@ -285,7 +319,7 @@ pub fn meshes(base:&Path,p:&Project)->Result<BTreeMap<String,Mesh>>{
     let vertex_limit=p.budgets().geometry.vertices;
     let mut out=BTreeMap::new();let mut vertices=0usize;
     for(k,v)in &p.assets{
-        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"model"|"profile"){continue}
+        if matches!(v.format.as_str(),"wav"|"sky"|"surface"|"model"|"profile"|"light"){continue}
         if v.format!="prototype"&&!p.scene.entities.iter().any(|e|e.components.prop.as_ref().and_then(|p|p.asset.as_deref())==Some(k.as_str())){continue}
         let b=bytes(base,v)?;
         if v.format=="prototype"{
@@ -392,7 +426,7 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
 }
 /// A cooked model or surface is stored within `game.budgets.assets.maxFileBytes` (default 24 MiB).
 /// Virtual material pages count toward it, so say what they take.
-fn within_limit(packed:&[u8],report:&Value,limit:u64)->Result<()>{
+pub(crate) fn within_limit(packed:&[u8],report:&Value,limit:u64)->Result<()>{
     if (packed.len() as u64)<=limit{return Ok(())}
     let virt=&report["virtualTexture"];
     let pages=virt["bytes"].as_u64().unwrap_or(0)+virt["layers"].as_array().into_iter().flatten().filter_map(|l|l["bytes"].as_u64()).sum::<u64>();

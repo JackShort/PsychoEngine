@@ -120,6 +120,8 @@ impl Service{
                 if let Some(key)=o.remove(alias){ensure!(o.insert("requestKey".into(),key).is_none(),"duplicate request key")}
             }
         }
+        crate::plugin::global_author_registry().complete_args(op,&mut a);
+        cmd.set_aside(&mut a);
         cmd.validate(&a)?;
         if let Some(def)=crate::plugin::global_author_registry().command(op).cloned(){
             let needs_session=cmd.session()||!matches!(cmd.effect,"read"|"catalog"|"create"|"open");

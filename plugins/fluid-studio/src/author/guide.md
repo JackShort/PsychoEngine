@@ -1,0 +1,117 @@
+Smoke, fire, explosions and steam from a recipe, simulated and drawn on the graphics card. A recipe is a short program that says where gas comes from and what acts on it. `fluid.build` runs it and returns pictures, `fluid.inspect` looks closer.
+
+Metres, seconds, Y up, front is -Z. Heat is in kelvin above the air.
+
+```js
+fluid({ cell: 0.04, seconds: 4 })
+source("smoke", sphere(0.2).at(0, 0.3, 0), { smoke: 1, heat: 250, velocity: [0, 1.5, 0] })
+turbulence({ strength: 2, scale: 0.4 })
+wind([0.4, 0, 0])
+```
+
+1. Start with `quality: "draft"`. It answers in seconds and shows whether the shape and the speed are right.
+2. Look at the strip of moments first. Change one thing at a time with `params`.
+3. Go to `standard` when the draft moves well. Smaller cells give finer curls, not another motion.
+4. Read `notices`. They say when the memory was full, steps were too long or a loop does not close.
+
+Topics: `fluid api` has every function, `fluid smoke`, `fluid fire`, `fluid explosions` and `fluid loops` have a recipe to start from with what to change, `fluid checks` explains the numbers.
+
+The simulation is for authoring. No game holds it, only what is made from it.
+
+## api
+
+`fluid({ cell, seconds, fps, warm, seed, memory, air })` sets the whole. `cell` is the edge of a cell in metres (0.02): a source needs four or more across it to have a shape. `fps` 24. `warm` runs that many seconds before the first picture, so that smoke stands already. `memory` is the most the simulation may take on the card, in MiB (4096). `air` in kelvin (293).
+
+**Shapes**: `sphere(radius)`, `box(x, y, z)`, `capsule(radius, height)`, `ring(radius, thick)`, `cone(radius, top, height)`, each with its middle at the origin and standing up. Chain `.at(x, y, z)`, `.turn(x, y, z)` in degrees, and `.path([[seconds, [x, y, z]], …])` to move it that far from there.
+
+**Sources**: `source("name", shape, { … })` works all the time, or from `start` to `stop`. `burst("name", shape, { … })` works for 0.12 s, or `seconds`.
+- `smoke`, `fuel`: how thick, 1 is dense. `heat`: kelvin above the air. With `add: true` it is that much more each second instead.
+- `velocity: [x, y, z]`, `spread`: speed out from the middle. `pressure`: how much the gas swells, in 1/s.
+- `rough` 0 to 1 breaks up the shape (0.3), `grain` is the size of its lumps, `flicker` how often they change each second.
+
+**Things**: `collider("name", shape)` stands in the way, also while it moves. `ground(y)` is a floor without an end.
+
+**Forces**: `wind([x, y, z])` is how fast the air moves. `push({ at, axis, strength, radius })` blows along the axis, `vortex` turns about it, `attract` pulls the gas to `at` (less than 0 pushes away), `drag` slows down. `strength` in m/s². `shock({ at, start, speed, radius, strength })` runs outward once, `speed` in m/s, and throws the gas along that it meets.
+
+**Gas**: `gas({ lift, weight, fade, cool, swirl, drag })`. `lift` 1 is what hot air has. `weight` pulls smoke down. `fade` and `cool` are shares lost each second. `swirl` (1) gives strength back to small whirls. More of it mixes in more air, so gas rises slower and wider.
+`turbulence({ strength, scale, speed })` stirs in whirls of the size `scale`. `breakup({ … })` frays edges at a small scale. Four cells is the smallest that either can have.
+
+**Burning**: fuel burns once it is as hot as `ignition`. `burning({ rate, ignition, heat, soot, expand, flame, glow, smother })`: share burned each second (6), heat of a unit of fuel (1700 K), smoke it leaves (0.2), how much it swells (1), seconds that a flame glows on (0.25), how fast it cools (2500 K/s at 2000 K), and how much fuel in the middle waits for air (0.7).
+
+**Look**: `look({ smoke: "#d8d8d8", density, glow, warmer, stage, exposure })` changes pictures only. `density` 12 lets half the light through 6 cm of smoke 1. `stage` is `day`, `dusk` or `night`.
+
+**Loops**: `repeat({ seconds, blend })`. **Values**: `params({ name: value })` at the top, `random(seed)` returns a function.
+
+## smoke
+
+```js
+const p = params({ thickness: 1, wind: 0.6 })
+fluid({ cell: 0.04, seconds: 5, warm: 1 })
+source("smoke", cone(0.16, 0.16, 0.2).at(0, 0.1, 0), { smoke: p.thickness, heat: 180, velocity: [0, 1.6, 0] })
+wind([p.wind, 0, 0])
+turbulence({ strength: 1.5, scale: 0.5 })
+breakup({ strength: 4, scale: 0.16 })
+gas({ fade: 0.1 })
+look({ smoke: "#c9c7c4", density: 40 })
+```
+
+- Rises too fast: less `heat`. Hangs like a balloon: more, or a smaller source.
+- Like fog, without light and shade on it: raise `density`. Thin smoke has no shape.
+- A smooth column: more `turbulence`, at about the width of the column.
+- Steam is white, thin and gone soon: `look({ smoke: "#f7f7f7", density: 6 })` and `gas({ fade: 1.2 })`.
+- Dust is heavy: no heat and `gas({ weight: 0.3 })`.
+
+## fire
+
+```js
+const p = params({ size: 0.2 })
+fluid({ cell: 0.02, seconds: 3, warm: 1 })
+ground()
+source("fire", cone(p.size, p.size * 0.7, 0.08).at(0, 0.06, 0), { fuel: 0.5, heat: 1300, velocity: [0, 0.3, 0], rough: 1, grain: 0.09, flicker: 4 })
+burning({ rate: 5, heat: 2000, soot: 0.08, expand: 0.6 })
+gas({ lift: 0.6, cool: 0.8, fade: 0.3 })
+turbulence({ strength: 2, scale: 0.25, speed: 2 })
+breakup({ strength: 5, scale: 0.08, speed: 4 })
+```
+
+- Flames too long: less `fuel`, a shorter `flame` or less `lift`. Too short: more, or a lower `rate`.
+- Too white: `look({ warmer: -200 })` or less `heat` in `burning`. Too red: the other way.
+- Sooty like burning oil: `burning({ soot: 1 })`.
+
+## explosions
+
+```js
+fluid({ cell: 0.06, seconds: 2.5 })
+ground()
+burst("blast", sphere(0.6).at(0, 0.5, 0), { fuel: 4, heat: 1600, smoke: 0.3, spread: 9, rough: 1, grain: 0.35, seconds: 0.1 })
+burning({ rate: 5, soot: 1.2, expand: 6, heat: 2600 })
+gas({ cool: 0.35 })
+turbulence({ strength: 6, scale: 0.7 })
+breakup({ strength: 25, scale: 0.24, speed: 4 })
+look({ smoke: "#6b625b", stage: "day" })
+shock({ at: [0, 0.3, 0], start: 0.15, speed: 20, radius: 6, strength: 700 })
+```
+
+- `fuel` is how much there is to burn, `rate` how suddenly. A bit of gas ends up 1 + `expand` × `fuel` times as large, and thinner by as much.
+- A round ball without lumps: more `rough` and a `grain` of a third of the source.
+- Debris that trails smoke: small sources with a `.path()`.
+
+## loops
+
+```js
+fluid({ cell: 0.03, fps: 24 })
+ground()
+source("fire", sphere(0.15).at(0, 0.16, 0), { fuel: 1, heat: 1200 })
+turbulence({ strength: 3, scale: 0.2, speed: 2 })
+repeat({ seconds: 2, blend: 0.8 })
+```
+
+`repeat` runs until the gas stands, records, and leads the last `blend` seconds back to where the piece began, so that the end meets the beginning without a cut. Patterns of turbulence and flicker come round in the same time. `seam` in the answer compares the last frame with the first, beside two frames that follow each other: it should be smaller. A burst cannot loop, as it happens once.
+
+## checks
+
+- `divergence` is what the pressure left over, in 1/s: gas that appears or goes without a reason. `share` is the worst step beside what it had to take out. Below 0.02 nobody sees it.
+- `digest` is the same each time for the same recipe on the same machine. Another graphics card rounds differently.
+- `limited` means that the memory was full. The frames before that moment are whole, and there are none after it. Nothing is ever left out of a frame.
+- `fluid.inspect` with `what: "numbers"` lists smoke, heat, speed and bricks of every frame.
+- `channels: ["slice"]` shows the cells and the bricks. Curls smaller than three cells are noise, so use smaller cells or a larger scale.

@@ -1,38 +1,16 @@
-//! Authoring plugin (`CinemaPlugin: AuthorPlugin`) and background film job handler
-//! (`CinemaJobHandler: FilmJobHandler`).
+//! Authoring plugin (`CinemaPlugin: AuthorPlugin`), with the background film jobs.
 //!
 //! Registers all 21 offline cinema commands (`sequence.*`, `film.*`, and `view.arm`)
 //! verbatim from the core registry, along with schema and example enrichments.
 
 use crate::CinemaPlugin;
 use anyhow::Result;
-use engine::jobs::FilmJobHandler;
+use engine::error::Args;
+use engine::jobs::JobKind;
 use engine::plugin::{AuthorCtx, AuthorPlugin, CommandDef, CommandRegistry};
-use engine::store::{Db, Session};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use world::plugin::PluginId;
-
-/// Background film-render job handler registered with `engine::jobs::register_film_handler`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct CinemaJobHandler;
-
-impl FilmJobHandler for CinemaJobHandler {
-    fn lookup(&self, db: &Db, s: &Session, id: &str) -> Result<Value> {
-        crate::lookup(db, s, id)
-    }
-
-    fn run_detailed(
-        &self,
-        db: &Db,
-        s: &Session,
-        id: &str,
-        delivery: &Value,
-        report: &mut dyn FnMut(&Value) -> Result<()>,
-    ) -> Result<Value> {
-        crate::run_detailed(db, s, id, delivery, report)
-    }
-}
 
 fn dispatch_handler(op: &'static str) -> engine::plugin::CommandHandler {
     Arc::new(move |ctx: &AuthorCtx<'_>, args: &Value| {
@@ -42,7 +20,7 @@ fn dispatch_handler(op: &'static str) -> engine::plugin::CommandHandler {
 
 fn job_handler(op: &'static str) -> engine::plugin::CommandHandler {
     Arc::new(move |ctx: &AuthorCtx<'_>, args: &Value| {
-        engine::jobs::dispatch(ctx.db()?, ctx.session()?, op, args)
+        crate::submit(ctx.db()?, ctx.session()?, op, args)
     })
 }
 
@@ -108,7 +86,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer",
+            signature: "requestKey action? camera?:any tick?:integer duration?:number stabilization?:object nearMeters?:number farMeters?:number shots?:array title? fps?:integer focus?:any aperture?:number shutter?:number sequence?:any revision? build? take? recording?:object recordingText? fromPreview? quality? resolution?:any format? audio?:boolean temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer passes?:array pathTrace?:any interface?:any frame?:integer frames?:array contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number benchmark?:boolean waitMs?:integer",
             result: "plan build action job? state? videoPath? audioPath? imagePath? previews?:array thumbnails?:array estimate:object",
             summary: "Direct a still, preview, estimate or render. Automatically build, replay, verify and deliver. Pass fromPreview to promote a preview. See guide directing.",
             handler: dispatch_handler("film.direct"),
@@ -118,7 +96,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
+            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
             result: "plan build fingerprint manifest",
             summary: "Pin a build, deterministic replay, timeline, render graph and output settings for offline rendering.",
             handler: dispatch_handler("film.plan"),
@@ -128,7 +106,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
             domain: "film",
             grant: "execute",
             effect: "job",
-            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
+            signature: "build? sequence:any take? recording?:object recordingText? preset? fps?:array range?:array width?:integer height?:integer outputs?:array passes?:array pathTrace?:any interface?:any temporal?:integer spatial?:integer samplingSeed?:integer warmup?:integer rays?:integer shadows?:integer tileSize?:integer graph?:any revision? frames?:array frame?:integer stride?:integer shot? contactSheet?:object subjects?:array measures?:array safe?:array radius?:number focusTolerancePx?:number requestKey",
             result: "plan build fingerprint manifest artifact? errors?:array",
             summary: "Render selected frames or a low-resolution sequence and return a numbered sheet with composition and visibility measurements.",
             handler: dispatch_handler("film.preview"),
@@ -267,7 +245,7 @@ pub fn register_cinema_commands(reg: &mut CommandRegistry) -> Result<()> {
     for def in defs {
         reg.register(def)?;
     }
-    Ok(())
+    reg.with_pictures(&["film.direct", "film.preview", "film.encode"])
 }
 
 impl AuthorPlugin for CinemaPlugin {
@@ -279,11 +257,20 @@ impl AuthorPlugin for CinemaPlugin {
         register_cinema_commands(reg)
     }
 
+    fn job(&self, operation: &str) -> Option<JobKind> {
+        matches!(operation, "film.render" | "film.resume").then_some(JobKind {
+            run: |db, s, args, report| crate::run_detailed(db, s, args.text("plan")?, &args["delivery"], report),
+            module: "film",
+            recovery: "Check film.preflight and use film.resume for the same compatible plan",
+        })
+    }
+
     fn enrich_input_schema(&self, name: &str, schema: &mut Value) {
         if matches!(name, "film.plan" | "film.preview" | "film.direct") {
             let seed = &mut schema["properties"]["samplingSeed"];
             seed["maximum"] = json!(u32::MAX);
             seed["description"] = json!("Lock camera jitter across takes for the same shot ID and absolute frame. Omit to derive it from recording integrity.");
+            engine::path_trace::schema(schema);
         }
         if name.starts_with("film.") || name.starts_with("sequence.") {
             crate::stabilize::schema(name, schema);

@@ -73,11 +73,11 @@ fn validate_controls_and_residency_manifest(){
 }
 
 #[cfg(feature="cook")]
-mod cooker{
+pub(crate) mod cooker{
  use super::*;
  use crate::{Vec2,visual::{ModelVertex,Imported,Piece,Stream},scene::{Geometry,Manifest}};
 
- fn grid() -> Imported {
+ pub(crate) fn grid() -> Imported {
     grid_of(64,48)
  }
  fn grid_of(wide:u32,high:u32) -> Imported {

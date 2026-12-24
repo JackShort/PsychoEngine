@@ -14,8 +14,8 @@ Use the engine's built-in visual evidence tools to diagnose lighting, material, 
 | `terrain.inspect` | Audits authored Partitioned 3D Mesh Terrain (`pe-terrain`): pad flatness & flood margin, road max-grade compliance, river monotonicity, cave vertical headroom, 3D landmark sightlines, elevation profiles, slope histograms, and renders an annotated 2×2 composite or single-channel topographic PNG (`topo: true`, attached inline over MCP). |
 | `scene.audit` | Runs deterministic spatial & gameplay checks across an authored revision or live run: `floating`, `overlaps`, `clearance`, `sightlines`, `reachability`, and `terrain`. |
 | `view.buffer` | Samples exact numeric values or region statistics from any lossless `view.diagnose` channel (e.g., world position, exact material/object IDs, scene-linear RGB). |
-| `view.compare` | Compares two captured PNGs (`left`, `right`) OR a captured PNG against a project-local external reference PNG (`left`, `reference`). Reports pixel error (`meanAbsolute`, `peak`, `changed`, `fraction`) plus objective `analysis` (`exposureStops`, `contrastRatio`, `channelBias`, `edgeAlignment`). |
-| `material.measure` | Measures region sRGB mean, luminance, RMS contrast, clipped highlights, and crushed blacks on a capture. |
+| `view.compare` | Compares two PNGs of one size, `left` and `right`, each the ID of a capture or the path of a file in the project (`reference` names a file as well). Reports pixel error (`meanAbsolute`, `peak`, `changed`, `fraction`) plus objective `analysis`: `summary` in words, `psnr`, `ssim`, `exposureStops`, `contrastRatio`, `colorCast`, `channelBias`, `edgeAlignment` and `shift` in pixels. |
+| `material.measure` | Measures a capture, a project-local PNG, or a region of either: sRGB mean, luma, `light` in linear light, RMS contrast, `colorCast`, clipped highlights, and crushed blacks. |
 | `grade.inspect` / `sky.inspect` | Predicts display transfer and calibrated HDR sky/IBL contributions analytically. |
 | `runtime.capture` (`hdrPoints`) | Reads pre-tonemap scene-linear HDR samples at normalized `[u, v]` canvas points from a live frame. |
 

@@ -603,6 +603,32 @@ fn link_budget_excludes_engine_prelude_and_reports_breakdown() {
 }
 
 #[test]
+fn a_step_reads_joints_by_name_from_the_first_tick() {
+    let mut p=build(r#"return {step(f){
+        const first=f.joints["door.hinge"].angle
+        f.joints["door.hinge"].angle=9
+        const same=f.joint("door.hinge").angle===first
+        return {state:{first:f.state.first??first,angle:first,same,names:Object.keys(f.joints)},
+            joints:{"door.hinge":{motorSpeed:2,maxTorque:5}}}
+    }}"#,"return {}",false);
+    let play=p.game.play.as_mut().unwrap();
+    play.physics=serde_json::from_value(json!({"gravity":[0,0,0],"joints":[{"id":"door.hinge","a":"door","b":"frame","anchorA":[-0.5,0,0],
+        "kind":{"type":"hinge","axisA":[0,1,0],"axisB":[0,1,0],"limits":[0,1.5]}}]})).unwrap();
+    let body=|kind:&str|json!({"kind":kind,"shape":{"type":"box","halfExtents":[0.5,0.05,0.05]},"terrain":false});
+    p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+        {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+        {"id":"door","name":"Door","components":{"Transform":{"translation":[0.5,5,0]},"Body":body("dynamic")}},
+        {"id":"frame","name":"Frame","components":{"Transform":{"translation":[0,5,0]},"Body":body("static")}}
+    ]})).unwrap();
+    let mut r=run(&p);
+    r.advance(1).unwrap();
+    let state=|r:&Run|r.state.play.as_ref().unwrap().state.clone();
+    assert_eq!(state(&r),json!({"first":0,"angle":0,"same":true,"names":["door.hinge"]}));
+    r.advance(120).unwrap();
+    assert!((state(&r)["angle"].as_f64().unwrap()-1.5).abs()<0.002,"{}",state(&r));
+}
+
+#[test]
 fn scene_graph_sliding_door_end_to_end_and_replay() {
     let mut p = fixtures::example();
     p.game.terrain = Some(Terrain::default());

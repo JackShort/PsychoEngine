@@ -47,7 +47,7 @@ impl AuthorPlugin for CrowdsPlugin {
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         register_cooker_commands(reg)?;
         register_project_commands(reg)?;
-        Ok(())
+        reg.in_patch(&["crowds.configure", "crowds.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {

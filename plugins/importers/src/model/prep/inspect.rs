@@ -259,11 +259,14 @@ pub fn inspect(root: &DiskPath, p: &Project, revision: &str, op: &str, a: &Value
     result["table"] = json!(table);
     result["lod"] = json!(if fine { "fine" } else { "coarse" });
     result["summary"] = json!({"pieces":model.pieces.len(),"clips":rig.clips.len(),"nodes":rig.nodes.len(),"skins":rig.skins.len(),
-        "joints":rig.joint_count(),"maps":package.maps.len(),"triangles":data.stream.indices.len().max(data.detail.indices.len())/3,
+        "joints":rig.joint_count(),"maps":package.maps.len(),"triangles":(data.stream.indices.len()/3).max(model.fine_triangles()),
         "coarseTriangles":data.stream.indices.len()/3,"min":lo.to_array(),"max":hi.to_array(),"size":(hi-lo).to_array(),"metres":true,
         "clip":a["clip"],"seconds":seconds,"layers":status.layers,"look":status.look,"ik":status.ik,
         "morphTargets":rig.morph_count(),"morphControls":status.morphs,
         "missingClips":status.missing_clips,"unresolvedTargets":status.unresolved});
+    if !model.steps.is_empty() {
+        result["summary"]["levels"] = model.steps.iter().map(|s| json!({"below":s.below,"triangles":s.ranges.iter().map(|r| r[1] / 3).sum::<u32>()})).collect();
+    }
     if let Some(details) = package.report.get("preparation") {
         result["preparation"] = details.clone();
     }

@@ -226,7 +226,7 @@ In crowded clusters of proxy-shadowed lights (more than two active proxy lights 
 
 ## Path-traced reference
 
-`await renderer.referenceFrame(game, JSON.stringify({samples, bounces, reset}))` path traces the committed frame for ground truth. It is a diagnostic, like `diagnosticFrame`, not a way to draw: it needs a committed real-time frame at the game's tick and no film, and it returns numbers. Each call adds `samples` paths a pixel (default 16, at most 65,536); samples keep accumulating while the camera, sun, tick, size, lamp and box counts and `bounces` (default 12, at most 64) stay the same, and `reset` starts again. The result holds four `Float32Array`s of four floats a pixel, linear RGB and the standard error of the luminance, −1 where no surface is, and a JSON `report` with `samples`, `surfacePixels`, `msPerSample` and the scene counts:
+`await renderer.referenceFrame(game, JSON.stringify({samples, bounces, reset}))` path traces the committed frame for ground truth. For pictures use the [path tracer](path-tracer.md). This is a diagnostic, like `diagnosticFrame`, not a way to draw: it needs a committed real-time frame at the game's tick and no film, and it returns numbers. Each call adds `samples` paths a pixel (default 16, at most 65,536); samples keep accumulating while the camera, sun, tick, size, lamp and box counts and `bounces` (default 12, at most 64) stay the same, and `reset` starts again. The result holds four `Float32Array`s of four floats a pixel, linear RGB and the standard error of the luminance, −1 where no surface is, and a JSON `report` with `samples`, `surfacePixels`, `msPerSample` and the scene counts:
 
 | Estimate | Compare with the channel | What it is |
 | --- | --- | --- |

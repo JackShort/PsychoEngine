@@ -254,7 +254,7 @@ fn duplicate_models_keep_one_geometry_and_stable_preorder_slots() {
         {"id":"near","name":"D","components":{"Visual":{"parts":[{"kind":"sphere","segments":48},{"kind":"box","size":[1,2,1]}]}}}
     ])).unwrap());
     let (mut paged, mut foundation) = (Catalog::default(), Stream::default());
-    let mut pages = compile_with(&q, &BTreeMap::new(), BTreeMap::new(), &mut paged, &mut foundation, p.scene.entities.len(), &crate::work::Bare).unwrap();
+    let (mut pages, _) = compile_lit(&q, &BTreeMap::new(), BTreeMap::new(), &mut paged, &mut foundation, p.scene.entities.len(), &crate::work::Bare, None).unwrap();
     let own = paged.models.iter().filter_map(|m| m.page).collect::<Vec<_>>();
     assert_eq!((own.as_slice(), pages.keys().copied().collect::<Vec<_>>()), (&[FIRST_DETAIL][..], vec![FIRST_DETAIL]));
     let slot = paged.models.iter().position(|m| m.page.is_some()).unwrap();

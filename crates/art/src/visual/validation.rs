@@ -67,7 +67,7 @@ impl Model {
                 )));
             }
         }
-        piece.material.validate_fields().map_err(fault)?;
+        piece.materials().try_for_each(Finish::validate_fields).map_err(fault)?;
         if let Some((axis, a, z)) = invalid_bounds(&piece.min, &piece.max) {
             return Err(fault(format!(
                 "bounds.{axis} needs finite ordered bounds, min {a:?}, max {z:?}"
@@ -257,5 +257,40 @@ mod tests {
             e.contains("detail range") && e.contains("part 1") && e.contains("arch-lintel"),
             "{e}"
         );
+    }
+    #[test]
+    fn levels_between_the_two_meshes_are_checked_and_chosen_by_size() {
+        let (mut m, _) = fixture();
+        let page = Stream { vertices: vec![ModelVertex::default(); 3], indices: vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2], ..Default::default() };
+        m.detail = Some(Detail { page: 32, threshold: 50., ranges: vec![[0, 3], [3, 3]] });
+        let step = |below: f32, first: u32| crate::visual::Step { below, ranges: vec![[first, 3], [first + 3, 3]] };
+        m.steps = vec![step(400., 6), step(100., 12)];
+        m.validate_detail(&page).unwrap();
+        // Coming from the finest a level must be clearly small enough, and
+        // going back it must be clearly too small.
+        assert_eq!([500., 390., 320., 90., 80.].map(|px| m.step(px, 0)), [0, 0, 1, 1, 2]);
+        assert_eq!([90., 110., 390., 410.].map(|px| m.step(px, 2)), [2, 1, 1, 0]);
+        assert_eq!((m.range(0, 1), m.range(2, 1)), ([3, 3], [15, 3]));
+        for steps in [vec![step(100., 6), step(400., 12)], vec![step(400., 6), step(40., 12)], vec![step(400., 6), step(100., 9)], vec![step(9000., 6), step(100., 12)]] {
+            m.steps = steps;
+            assert!(m.validate_detail(&page).is_err(), "{:?}", m.steps);
+        }
+        m.steps = vec![step(400., 6), step(100., 12)];
+        let (_, coarse) = fixture();
+        let own = |slot: u32| Some(Finish { texture: Some(slot), ..Default::default() });
+        m.pieces[1].level_materials = vec![None, own(5), own(6)];
+        m.validate(&coarse).unwrap();
+        let worn = |p: &Piece| [0, 1, 2, 3].map(|l| p.material_at(l).texture);
+        assert_eq!((worn(&m.pieces[1]), worn(&m.pieces[0])), ([None, None, Some(5), Some(6)], [None; 4]));
+        assert_eq!((m.pieces[1].coarse_material().texture, m.pieces[0].coarse_material().texture), (Some(6), None));
+        m.pieces[1].level_materials = vec![own(5)];
+        let e = m.validate(&coarse).unwrap_err();
+        assert!(e.contains("1 level materials for 3 levels"), "{e}");
+        m.pieces[1].level_materials = vec![None, own(9999), None];
+        assert!(m.validate(&coarse).is_err(), "a layer that cannot be");
+        m.pieces[1].level_materials.clear();
+        // Without the last level its indices belong to nothing.
+        m.steps = vec![step(400., 6)];
+        assert!(m.validate_detail(&page).is_err());
     }
 }

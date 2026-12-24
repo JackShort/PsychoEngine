@@ -27,6 +27,8 @@ pub struct DiagnosticOutput {
     pub report: serde_json::Value,
 }
 
+/// The most that one observation reads back. Match the engine's and the workers'.
+const READBACK: usize = 128 * 1024 * 1024;
 const CHANNELS: &[(&str, u32)] = &[
     ("color", 0),
     ("direct", 1),
@@ -50,6 +52,23 @@ const CHANNELS: &[(&str, u32)] = &[
     ("modelled", 24),
     ("cloud", 25),
 ];
+/// What a mesh holds: drawn by a shader of its own, which is only made when one
+/// of these is asked for. The first two keep full floats, the others half.
+/// See diagnostic_surface.wgsl.
+const SURFACES: &[(&str, u32)] = &[
+    ("uv", 30),
+    ("position", 31),
+    ("geomNormals", 32),
+    ("backfaces", 33),
+    ("matcap", 34),
+    ("tangents", 35),
+    ("bitangents", 36),
+    ("tangentSign", 37),
+];
+/// Whether a pixel holds four full floats.
+fn wide(name: &str) -> bool {
+    matches!(name, "uv" | "position")
+}
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
@@ -79,12 +98,14 @@ impl Options {
                 "depth" | "ids" | "materialIds" | "deviceDepth" => 0,
                 "wireframe" => 4,
                 "cost" => 16,
+                known if wide(known) => 16,
+                known if SURFACES.iter().any(|(c, _)| *c == known) => 8,
                 known if CHANNELS.iter().any(|(c, _)| *c == known) => 8,
                 _ => return Err(err("unknown diagnostic channel")),
             };
         }
-        if self.overlays.len() > 6 || pixels * (size + 4 * self.overlays.len()) > 96 * 1024 * 1024 {
-            return Err(err("reduce diagnostic passes or viewport to fit 96 MiB"));
+        if self.overlays.len() > 6 || pixels * (size + 4 * self.overlays.len()) > READBACK {
+            return Err(err("reduce diagnostic passes or viewport to fit 128 MiB"));
         }
         Ok(())
     }

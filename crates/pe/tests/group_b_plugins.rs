@@ -53,6 +53,9 @@ fn register_all_18_plugins() {
     pe_pcg::register_all();
     pe_ui::register_all();
     pe_importers::register_all();
+    pe_modeler::register_all();
+    pe_fluid_studio::register_all();
+    pe_light_baker::register_all();
     pe_terrain::register_all();
 }
 
@@ -168,6 +171,21 @@ fn pe_api_exposes_all_group_b_commands_schemas_and_search_hits() {
         "ui.transform",
         "ui.test",
         "ui.reload",
+        // pe-modeler
+        "model.build",
+        "model.inspect",
+        "model.parts",
+        "model.export",
+        // pe-fluid-studio
+        "fluid.build",
+        "fluid.inspect",
+        "model.levels",
+        "model.bake",
+        "model.compare",
+        "model.mesh",
+        // pe-light-baker
+        "scene.bake",
+        "scene.bakes",
         // pe-importers (10 fab + 13 models)
         "fab.search",
         "fab.inspect",

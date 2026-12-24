@@ -232,7 +232,7 @@ Limits are one-sided stops. A body reaches a stop without bouncing, and a motor 
 
 Jointed bodies sleep as a group once all are quiet, provided the group contains a supported or immovable body. A moving kinematic partner or a retuned joint wakes them. Jointed bodies sleep on a slightly looser test than free ones: a limb also counts as quiet when its spin moves no point on it faster than 2.5 cm/s. A jointed body inside the contact skin is allowed to close the remaining gap, so limbs settle onto a surface instead of hovering at the skin's edge. Worlds without joints step exactly as before.
 
-The gameplay frame lists named joints under `joints`. Each has `separation`, the distance between its two anchors, optional `enabled` (when `false`), and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to create, retune, suspend, or remove named joints at runtime:
+The gameplay frame lists named joints under `joints` from the first tick on, with or without `play.sdk`. With `play.sdk`, `f.joint(id)` reads one of them, or `null` when there is none. Each has `separation`, the distance between its two anchors, optional `enabled` (when `false`), and one or more of `angle`, `travel`, `swing` and `twist`. Return `joints` to create, retune, suspend, or remove named joints at runtime:
 
 - Setting `joints.<id>` to an existing joint patch merges `kind` fields (`motorSpeed`, `limits`, `spring`, `target`, etc.) and optional joint-level fields (`enabled`, `anchorA`, `anchorB`, `contacts`, `breakForce`, `breakTorque`, or full `kind`). Setting an optional field to `null` clears it.
 - Setting `joints.<id>` to an object containing `a` and `b` when `<id>` does not exist creates a new named joint dynamically.

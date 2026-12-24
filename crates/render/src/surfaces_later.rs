@@ -41,11 +41,11 @@ pub(super) fn possible(project:&world::Project,switching:bool)->Kinds{
 fn next(left:Kinds,first:Kinds)->Option<Kind>{left.shared(first).iter().next().or(left.iter().next())}
 
 enum Made{Surface(RenderPipeline),Clouds(CloudPipelines),LitGround(far_field::Pipelines),Cloth(Option<Arc<dyn crate::gpu_sim::SimPrograms>>)}
-fn make(d:&Device,module:&w::ShaderModule,kind:Kind,formats:&'static [TextureFormat],forward:ForwardFeatures)->Made{
-    if kind==Kind::LitGround{return Made::LitGround(far_field::Pipelines::new(d,formats,true))}
+fn make(d:&Device,module:&w::ShaderModule,kind:Kind,signals:&opaque::Demand,forward:ForwardFeatures)->Made{
+    if kind==Kind::LitGround{return Made::LitGround(far_field::Pipelines::new(d,signals.formats(),true))}
     if kind==Kind::Clouds{return Made::Clouds(CloudPipelines::new(d))}
     if kind==Kind::Cloth{return Made::Cloth(crate::gpu_sim::PresentationSim::compile(d))}
-    Made::Surface(kind_pipeline(d,module,kind,formats,forward))
+    Made::Surface(kind_pipeline(d,module,kind,signals,forward))
 }
 
 /// One thread that compiles the kinds left over, one after another.
@@ -66,7 +66,7 @@ impl Later{
         let (send,ready)=std::sync::mpsc::channel();
         let stop=Arc::new(std::sync::atomic::AtomicBool::new(false));
         let first=Arc::new(std::sync::atomic::AtomicU16::new(first.bits()));
-        let (d,module,forward,formats,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals.formats(),stop.clone(),first.clone());
+        let (d,module,forward,signals,halt,ahead)=(d.clone(),p.lighting.clone(),p.forward,p.signals,stop.clone(),first.clone());
         // Shader translation recurses deeply in unoptimized builds.
         let thread=std::thread::Builder::new().name("later pipelines".into()).stack_size(16<<20).spawn(move||{
             let mut left=kinds;
@@ -74,7 +74,7 @@ impl Later{
                 left=left.without(Kinds::one(kind));
                 if halt.load(std::sync::atomic::Ordering::Relaxed){return}
                 // One that fails is created again by the frame that needs it.
-                if let (made,None)=crate::ray_query::caught(&d,||make(&d,&module,kind,formats,forward))
+                if let (made,None)=crate::ray_query::caught(&d,||make(&d,&module,kind,&signals,forward))
                     &&send.send((kind,made)).is_err(){return}
             }
         }).ok()?;
@@ -107,18 +107,20 @@ pub(super) struct Needs{
     /// Cameras that draw into a texture, and simulated cloth and
     /// hair. Without these a picture is wrong.
     rtt:bool,sim:bool,
+    /// Light from a bake. Without it the live probes light the level.
+    baked:bool,
 }
 impl Needs{
-    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,sim:self.sim||o.sim}}
-    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,sim:self.sim&&!o.sim}}
+    fn or(self,o:Self)->Self{Self{tiles:self.tiles||o.tiles,detail:self.detail||o.detail,rtt:self.rtt||o.rtt,sim:self.sim||o.sim,baked:self.baked||o.baked}}
+    fn without(self,o:Self)->Self{Self{tiles:self.tiles&&!o.tiles,detail:self.detail&&!o.detail,rtt:self.rtt&&!o.rtt,sim:self.sim&&!o.sim,baked:self.baked&&!o.baked}}
     fn any(self)->bool{self!=Self::default()}
     /// Those that no picture can do without.
-    fn firm(self)->Self{Self{tiles:false,detail:false,..self}}
+    fn firm(self)->Self{Self{tiles:false,detail:false,baked:false,..self}}
     /// What a level that is on its way will need.
     fn of(manifest:&Manifest,project:&world::Project,compact:bool)->Self{
         let any=|f:fn(&art::material::Layer)->bool|!compact&&manifest.materials.iter().any(f);
         Self{tiles:any(|m|m.virtual_edge.is_some()),detail:any(|m|m.detail_edge.is_some()),rtt:rtt::has_render_targets(project),
-            sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project)}
+            sim:crate::gpu_sim::PresentationSim::has_eligible_models(&manifest.visuals,project),baked:crate::baked::holds(&manifest.visuals)}
     }
 }
 /// How a surface group is specialized for them.
@@ -214,13 +216,14 @@ impl Renderer{
     /// What the surface group knows.
     fn known(&self)->Needs{
         let p=&self.program;
-        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,sim:p.signals.presentation_sim}
+        Needs{tiles:p.signals.feedback,detail:p.detail,rtt:p.rtt,sim:p.signals.presentation_sim,baked:p.signals.baked}
     }
     /// What this world has and the surface group lacks.
     fn lacking(&self)->Needs{
         let r=&self.steady;
         Needs{tiles:!self.compact&&r.materials.tiles.active(),detail:!self.compact&&r.materials.has_detail(),rtt:r.rtt.has_targets(),
-            sim:r.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim())}.without(self.known())
+            sim:r.world.visuals.as_ref().is_some_and(|v|v.uses_presentation_sim()),
+            baked:r.world.visuals.as_ref().and_then(|v|v.baked.as_ref()).is_some_and(|b|b.light.layers>0)}.without(self.known())
     }
     /// The surface group for this world and the next level, if this one is not
     /// enough. None when the attachments have no room for what is missing.
@@ -230,6 +233,7 @@ impl Renderer{
         let p=&self.program;
         let mut signals=p.signals.with_glossy(false).with_indirect(false).with_feedback(p.signals.feedback||more.tiles).with_indirect(!self.compact).with_glossy(p.signals.glossy);
         signals.presentation_sim|=more.sim;
+        signals.baked|=more.baked;
         let next=Shape{signals,detail:p.detail||more.detail,rtt:p.rtt||more.rtt};
         (next!=Shape{signals:p.signals,detail:p.detail,rtt:p.rtt}).then_some(next)
     }
@@ -407,7 +411,7 @@ impl Renderer{
         }
         let wanted=missing(&self.program);
         let (d,p)=(&self.device,&self.program);
-        let build=||Kind::ALL.map(|kind|wanted.has(kind).then(||kind_pipeline(d,&p.lighting,kind,p.signals.formats(),p.forward)));
+        let build=||Kind::ALL.map(|kind|wanted.has(kind).then(||kind_pipeline(d,&p.lighting,kind,&p.signals,p.forward)));
         #[cfg(not(target_arch="wasm32"))]
         let made=self.compile_now(d,build)?;
         #[cfg(target_arch="wasm32")]
@@ -516,7 +520,7 @@ impl Renderer{
             return
         }
         let p=&self.program;
-        if let Some(&kind)=Kind::ALL.get(kind as usize){make(&self.device,&p.lighting,kind,p.signals.formats(),p.forward);}
+        if let Some(&kind)=Kind::ALL.get(kind as usize){make(&self.device,&p.lighting,kind,&p.signals,p.forward);}
     }
     /// Take the compiled pipelines, unless the shader changed meanwhile.
     #[wasm_bindgen(js_name=admitPipeline)]
@@ -532,7 +536,7 @@ impl Renderer{
         if self.later.as_ref()!=Some(&self.program.lighting){return}
         let Some(kind)=self.missing().iter().find(|&k|k as u32==kind) else{return};
         let p=&self.program;
-        let made=make(&self.device,&p.lighting,kind,p.signals.formats(),p.forward);
+        let made=make(&self.device,&p.lighting,kind,&p.signals,p.forward);
         self.store(kind,made);
         self.rebind_kinds();
     }

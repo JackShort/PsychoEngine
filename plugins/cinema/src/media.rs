@@ -213,6 +213,19 @@ pub(super) fn exr_bytes(
                 .collect();
             channels.push(AnyChannel::new("ID", FlatSamples::U32(ids)));
         }
+        // Data of a traced film keeps every digit.
+        _ if plan.settings.path_trace.is_some() && plane != "motion" && clock::pass(plane).is_ok_and(|v| !v.1) => {
+            let names: &[&str] = match plane {
+                "depth" => &["Z"],
+                "uv" => &["U", "V"],
+                "albedo" | "matcap" => &["R", "G", "B"],
+                "normal" | "geomNormals" | "tangents" | "bitangents" | "position" => &["X", "Y", "Z"],
+                _ => &["Y"],
+            };
+            for (i, name) in names.iter().enumerate() {
+                channels.push(AnyChannel::new(*name, FlatSamples::F32(data.iter().map(|v| v[i]).collect())));
+            }
+        }
         "depth" => channels.push(AnyChannel::new(
             "Z",
             FlatSamples::F32(data.iter().map(|v| v[0]).collect()),
@@ -248,10 +261,7 @@ pub(super) fn exr_bytes(
     if s.preset == "master" && matches!(plane, "beauty" | "indirect") {
         image.layer_data.encoding.compression = Compression::PIZ;
     }
-    if !matches!(
-        plane,
-        "normal" | "depth" | "motion" | "objectId" | "materialId"
-    ) {
+    if clock::pass(plane).is_ok_and(|v| v.1) || matches!(plane, "albedo" | "matcap") {
         image.attributes.chromaticities = Some(Chromaticities {
             red: Vec2(0.64, 0.33),
             green: Vec2(0.3, 0.6),

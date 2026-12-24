@@ -482,7 +482,7 @@ impl AuthorPlugin for NavigationPlugin {
         for def in navigation_commands() {
             reg.register(def)?;
         }
-        Ok(())
+        reg.in_patch(&["navigation.configure", "navigation.clear"])
     }
 
     fn patch_op_value(

@@ -20,6 +20,8 @@ const MOST: usize = 1 << 20;
 pub(super) const BUDGET: u64 = 64 << 20;
 /// Triangles of the models that stand past the live cells.
 const TRIANGLES: usize = 1_500_000;
+/// The same in a picture that is path traced, which has no other trees.
+const TRACED: usize = 6_000_000;
 /// Texels of a picture per pixel of the view at which the model takes over.
 const HANDS_OVER: f32 = 0.5;
 /// The sheet of bend weights is this much smaller than that of the colours.
@@ -136,6 +138,8 @@ pub(super) struct Stands {
     /// What the cells of those trees hold.
     held: HashMap<C3, Arc<world::levels::stream::Content>>,
     drawn: Drawn,
+    /// The next frame is for the path tracer: models as far as they go.
+    pub(super) all: bool,
 }
 
 fn uniform_entry(binding: u32, dynamic: bool) -> w::BindGroupLayoutEntry {
@@ -450,6 +454,10 @@ impl Stands {
     /// Boxes for what a cell holds besides its models.
     pub(super) fn rest(&self, c: C3) -> &[f32] {
         self.known.get(&c).map_or(&[], |k| &k.rest)
+    }
+    #[cfg(any(test, feature = "path-tracer"))]
+    pub(super) fn pictured(&self) -> usize {
+        self.drawn.count - self.drawn.models.len()
     }
     pub(super) fn bytes(&self) -> u64 {
         self.shapes.values().flatten().filter_map(|s| s.picture.as_ref()).map(|p| bytes(p.edge)).sum()
@@ -804,11 +812,13 @@ impl Renderer {
         let metres = size as f32;
         let offset = |c: C3| Vec3::from_array(std::array::from_fn(|i| ((i64::from(c[i]) - i64::from(origin[i])) * i64::from(size)) as f32));
         let mut near = vec![];
+        let all = std::mem::take(&mut own.all);
+        let (takes_over, most) = if all { (f32::INFINITY, TRACED) } else { (HANDS_OVER, TRIANGLES) };
         for (n, shown) in own.shown.iter().enumerate() {
             let middle = offset(shown.cell);
             let stands = &own.known[&shown.cell].stands;
             // Nothing in a cell this far is large enough to take over.
-            if views.iter().all(|v| (v.eye - middle).with_y(0.).length() > shown.texel * HANDS_OVER * v.px + metres) {
+            if views.iter().all(|v| (v.eye - middle).with_y(0.).length() > shown.texel * takes_over * v.px + metres) {
                 continue;
             }
             for (k, s) in stands.iter().enumerate() {
@@ -816,7 +826,7 @@ impl Renderer {
                 let edge = shape.picture.as_ref().unwrap().edge;
                 let centre = middle + s.at + s.rotation * (shape.centre * s.scale);
                 let texels = views.iter().map(|v| shape.texels(edge, v.eye.distance(centre), s.scale.y, v.px)).fold(f32::INFINITY, f32::min);
-                if texels < HANDS_OVER {
+                if texels < takes_over {
                     near.push((texels, n, k, shape.triangles));
                 }
             }
@@ -826,7 +836,7 @@ impl Renderer {
         let mut triangles = 0;
         if let Some(k) = near.iter().position(|n| {
             triangles += n.3;
-            triangles > TRIANGLES
+            triangles > most
         }) {
             own.near = near[k].0;
             near.truncate(k);

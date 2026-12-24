@@ -60,7 +60,8 @@ impl AuthorPlugin for FluidsPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_fluids_commands(reg)
+        register_fluids_commands(reg)?;
+        reg.in_patch(&["fluids.configure", "fluids.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {
@@ -113,6 +114,12 @@ impl AuthorPlugin for FluidsPlugin {
                 Some(apply_fluids_edit(project, op, step).map(|_| ()))
             }
             _ => None,
+        }
+    }
+
+    fn enrich_example(&self, name: &str, example: &mut Value) {
+        if name == "fluids.configure" {
+            example["preset"] = json!("fountain");
         }
     }
 }

@@ -1,5 +1,5 @@
 //! Private, content-addressed evidence. Reports and screenshots never enter exported games.
-use crate::{error::{self,Args,page},image::Image,jobs,pack,project,runner,store::{self,Db,Session,now}};
+use crate::{error::{self,Args,page},image::{Image,measure::{difference,pixels,tone}},jobs,pack,project,runner,store::{self,Db,Session,now}};
 use anyhow::{Result,Context,ensure,bail};
 use base64::{Engine,engine::general_purpose::STANDARD};
 use rusqlite::{params,Connection,OptionalExtension};
@@ -8,6 +8,7 @@ use std::{fs,io::Write,path::PathBuf,process::Stdio,thread,time::{Instant,Durati
 const CAP:usize=512*1024*1024;
 #[path="diagnostics/mod.rs"]mod diagnostics;
 pub(crate) use diagnostics::guide as diagnostic_guide;
+pub use diagnostics::layers;
 
 fn file(db:&Db,hash:&str)->Result<PathBuf>{
     ensure!(hash.len()==64&&hash.bytes().all(|c|c.is_ascii_hexdigit()),"bad evidence digest");
@@ -32,12 +33,12 @@ impl Blob{
         Ok(())
     }
 }
-pub(crate) fn retain(db:&Db,rev:&str,kind:&str,data:&[u8],meta:Value)->Result<Value>{
+pub fn retain(db:&Db,rev:&str,kind:&str,data:&[u8],meta:Value)->Result<Value>{
     let blob=Blob::make(db,kind,data,meta)?;
     blob.save(&db.sql,rev)?;
     descriptor(db,&blob.id)
 }
-pub(crate) fn descriptor(db:&Db,id:&str)->Result<Value>{
+pub fn descriptor(db:&Db,id:&str)->Result<Value>{
     let (mut v,raw)=db.sql.query_row("select digest,kind,size,created,revision,pinned,metadata from artifacts where id=?",[id],|r|Ok((
         json!({"id":id,"digest":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,"bytes":r.get::<_,usize>(2)?,
             "created":r.get::<_,i64>(3)?,"revision":r.get::<_,String>(4)?,"pinned":r.get::<_,bool>(5)?}),r.get::<_,String>(6)?)))
@@ -46,7 +47,7 @@ pub(crate) fn descriptor(db:&Db,id:&str)->Result<Value>{
     v["retained"]=json!("local until explicitly removed");
     Ok(v)
 }
-pub(crate) fn bytes(db:&Db,item:&Value)->Result<Vec<u8>>{
+pub fn bytes(db:&Db,item:&Value)->Result<Vec<u8>>{
     let hash=item.text("digest")?;
     let path=file(db,hash)?;
     ensure!(fs::metadata(&path)?.len()<=CAP as u64,"artifact exceeds size budget");
@@ -106,26 +107,18 @@ fn region(a:&Value,img:&Image)->Result<[u32;4]>{
     ensure!(x<img.w&&y<img.h&&w>0&&h>0&&w<=img.w-x&&h<=img.h-y,"region [x,y,width,height] exceeds image");
     Ok(r)
 }
-fn pixels(image:&Image,[x,y,w,h]:[u32;4])->impl Iterator<Item=[u8;4]>+'_{
-    (y..y+h).flat_map(move|y|{
-        let i=(x+y*image.w)as usize;
-        image.pixels[i..i+w as usize].iter().copied()
-    })
+/// An artifact, or a PNG in the project by its path.
+fn picture(db:&Db,name:&str)->Result<(Image,Value,bool)>{
+    if name.starts_with("ev_"){let (image,meta)=png(db,name)?;return Ok((image,meta,false))}
+    let (image,meta)=external_png(db,name).with_context(||format!("`{name}` is neither the ID of a capture nor the path of a PNG in the project"))?;
+    Ok((image,meta,true))
 }
 fn measure(db:&Db,a:&Value)->Result<Value>{
-    let (image,_)=png(db,a.text("artifact")?)?;
-    let bounds=region(a,&image)?;let n=f64::from(bounds[2]*bounds[3]);
-    let mut mean=[0.;3];let mut l=0.;let mut l2=0.;let mut clipped=0.;let mut black=0.;
-    for p in pixels(&image,bounds){
-        let [r,g,b,_]=p.map(f64::from);
-        for c in 0..3{mean[c]+=f64::from(p[c])/n}
-        let y=(r*0.2126+g*0.7152+b*0.0722)/255.;
-        l+=y/n;l2+=y*y/n;
-        if r.max(g).max(b)>=254.{clipped+=1.}
-        if r.max(g).max(b)<2.{black+=1.}
-    }
-    Ok(json!({"region":bounds,"pixels":bounds[2]*bounds[3],"rgb":mean,"space":"display sRGB 0-255","luma":l,
-        "rmsContrast":(l2-l*l).max(0.).sqrt(),"clippedFraction":clipped/n,"blackFraction":black/n}))
+    let (image,..)=picture(db,a.text("artifact")?)?;
+    let bounds=region(a,&image)?;
+    let mut out=tone(&image,bounds).json();
+    out["region"]=json!(bounds);out["pixels"]=json!(bounds[2]*bounds[3]);out["space"]=json!("display sRGB 0-255");
+    Ok(out)
 }
 fn compare_sweep(l:&Value,r:&Value,mismatches:&mut Vec<&'static str>)->Value{
     let tile=|v:&Value| v["operation"]=="render.sweep" && v["sample"].is_object();
@@ -157,25 +150,8 @@ fn external_png(db:&Db,rel:&str)->Result<(Image,Value)>{
     let meta=json!({"operation":"external.reference","path":rel,"sha256":world::digest(&data)});
     Ok((image,meta))
 }
-fn stats_region(img:&Image,bounds:[u32;4])->(f64,f64,[f64;3],f64,f64){
-    let n=f64::from(bounds[2]*bounds[3]);
-    let mut mean=[0.;3];let mut l=0.;let mut l2=0.;let mut clipped=0.;let mut black=0.;
-    for p in pixels(img,bounds){
-        let [r,g,b,_]=p.map(f64::from);
-        for c in 0..3{mean[c]+=f64::from(p[c])/n}
-        let y=(r*0.2126+g*0.7152+b*0.0722)/255.;
-        l+=y/n;l2+=y*y/n;
-        if r.max(g).max(b)>=254.{clipped+=1.}
-        if r.max(g).max(b)<2.{black+=1.}
-    }
-    (l,(l2-l*l).max(0.).sqrt(),mean,clipped/n,black/n)
-}
 fn analyze_region(left:&Image,right:&Image,bounds:[u32;4])->Value{
-    let (ll,lr,lm,lc,lb)=stats_region(left,bounds);
-    let (rl,rr,rm,rc,rb)=stats_region(right,bounds);
-    let exposure_stops=(ll>1e-4&&rl>1e-4).then(||(ll/rl).log2());
-    let contrast_ratio=(rr>1e-6).then(||lr/rr);
-    let channel_bias=[lm[0]-rm[0],lm[1]-rm[1],lm[2]-rm[2]];
+    let mut out=difference(left,right,bounds);
     let [x0,y0,w,h]=bounds;
     let luma=|img:&Image,x:u32,y:u32|{
         let p=img.pixels[(x+y*img.w)as usize];
@@ -195,26 +171,21 @@ fn analyze_region(left:&Image,right:&Image,bounds:[u32;4])->Value{
             }
         }
     }
-    let edge_alignment=if nl>1e-9&&nr>1e-9{Some(dot/(nl*nr).sqrt())}
-        else if nl<=1e-9&&nr<=1e-9{Some(1.)}else{Some(0.)};
-    json!({
-        "exposureStops":exposure_stops,
-        "contrastRatio":contrast_ratio,
-        "channelBias":channel_bias,
-        "edgeAlignment":edge_alignment,
-        "left":{"luma":ll,"rmsContrast":lr,"rgb":lm,"clippedFraction":lc,"blackFraction":lb},
-        "right":{"luma":rl,"rmsContrast":rr,"rgb":rm,"clippedFraction":rc,"blackFraction":rb},
-    })
+    let edge_alignment=if nl>1e-9&&nr>1e-9{dot/(nl*nr).sqrt()}
+        else if nl<=1e-9&&nr<=1e-9{1.}else{0.};
+    out["edgeAlignment"]=json!(edge_alignment);
+    out
 }
 fn compare(db:&Db,a:&Value)->Result<Value>{
     ensure!(a.opt("right").is_some()!=a.opt("reference").is_some(),"provide either right (artifact ID) or reference (project-relative PNG path)");
-    let (l,lm)=png(db,a.text("left")?)?;
+    let (l,lm,own)=picture(db,a.text("left")?)?;
     let (r,rm,external)=if let Some(rel)=a.opt("reference"){
         let (img,meta)=external_png(db,rel)?;(img,meta,true)
     }else{
-        let (img,meta)=png(db,a.text("right")?)?;(img,meta,false)
+        picture(db,a.text("right")?)?
     };
-    ensure!((l.w,l.h)==(r.w,r.h),"match capture sizes before comparing");
+    let external=external||own;
+    ensure!((l.w,l.h)==(r.w,r.h),"The pictures are {}x{} and {}x{}. Both need one size: capture again with the same resolution",l.w,l.h,r.w,r.h);
     let bounds=region(a,&l)?;let n=f64::from(bounds[2]*bounds[3]);
     let threshold=a["threshold"].as_f64().unwrap_or(2.);
     ensure!((0.0..=255.0).contains(&threshold),"threshold must be an sRGB code difference from 0 to 255");
@@ -684,4 +655,35 @@ fn reference_analysis_separates_exposure_and_framing_shifts(){
     let frame=analyze_region(&shifted,&base,[0,0,16,16]);
     assert!(frame["exposureStops"].as_f64().unwrap().abs()<1e-6);
     assert!(frame["edgeAlignment"].as_f64().unwrap()<0.3);
+}
+#[test]
+fn pictures_of_the_project_can_be_measured_by_their_paths()->Result<()>{
+    use crate::service::{GRANTS,Service};
+    let root=std::env::temp_dir().join(store::token(&Connection::open_in_memory()?,"engine_pictures")?);
+    fs::create_dir(&root)?;let root=root.canonicalize()?;
+    let service=Service{actor:"ada".into(),allowed:GRANTS.iter().filter(|g|!matches!(**g,"acquire"|"native")).map(|g|g.to_string()).collect(),
+        scope:Some(root.clone()),state:root.join("state"),submitted_namespace:None};
+    let path=root.join("game");
+    service.call("project.create",json!({"path":path,"template":"blank","id":"lab","requestKey":"create"}))?;
+    let session=service.call("session.open",json!({"project":path,"requestKey":"open"}))?["session"].clone();
+    fs::create_dir_all(path.join("assets"))?;
+    for (name,code,edge) in [("dim",100u8,32u32),("lit",137,32),("small",100,16)]{
+        let mut out=vec![];
+        let mut writer=png::Encoder::new(&mut out,edge,edge);writer.set_color(png::ColorType::Rgb);
+        writer.write_header()?.write_image_data(&vec![code;(edge*edge*3)as usize])?;
+        fs::write(path.join(format!("assets/{name}.png")),out)?;
+    }
+    let call=|op:&str,mut a:Value|{a["session"]=session.clone();service.call(op,a)};
+    let out=call("view.compare",json!({"left":"assets/lit.png","right":"assets/dim.png"}))?;
+    // Code 137 is twice the light of code 100.
+    assert!((out["analysis"]["exposureStops"].as_f64().unwrap()-1.).abs()<0.03,"{out}");
+    assert_eq!((&out["externalReference"],&out["difference"]["peak"]),(&json!(true),&json!(37)));
+    let one=call("material.measure",json!({"artifact":"assets/lit.png","region":[0,0,8,8]}))?;
+    assert_eq!((&one["rgb"][1],&one["pixels"]),(&json!(137.),&json!(64)));
+    let told=|a:Value|format!("{:#}",call("view.compare",a).unwrap_err());
+    assert!(told(json!({"left":"assets/lit.png","right":"assets/none.png"})).contains("assets/none.png"));
+    assert!(told(json!({"left":"assets/lit.png","right":"assets/small.png"})).contains("16x16"));
+    assert!(told(json!({"left":"../out.png","right":"assets/dim.png"})).contains("neither"));
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

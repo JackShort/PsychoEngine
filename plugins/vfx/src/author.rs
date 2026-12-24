@@ -160,7 +160,8 @@ impl AuthorPlugin for VfxPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_vfx_commands(reg)
+        register_vfx_commands(reg)?;
+        reg.in_patch(&["vfx.configure", "vfx.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {

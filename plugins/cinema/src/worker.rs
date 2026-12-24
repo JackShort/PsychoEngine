@@ -1,5 +1,9 @@
-//! Bounded media transport. The Chromium process receives no project source
+//! Bounded media transport. A worker process receives no project source
 //! paths, editable files, project database or command channel.
+//!
+//! The browser worker draws frames in real-time quality, masks and the
+//! interface, and mixes sound. The native player draws path-traced films.
+//! Both answer the same requests.
 use super::*;
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -35,6 +39,23 @@ fn verification(message: &Value, data: &Value, previous: u64) -> Result<Option<u
     Ok(Some(tick))
 }
 
+/// A path-traced frame reports each time it gets further.
+fn traced(message: &Value, data: &Value, previous: u64) -> Result<Option<[u64; 2]>> {
+    let Some(value) = data.get("traced") else {
+        return Ok(None);
+    };
+    let [done, total]: [u64; 2] =
+        serde_json::from_value(value.clone()).context("invalid path tracing progress")?;
+    ensure!(
+        message["pathTrace"].is_object()
+            && data.get("ok").is_none()
+            && done > previous
+            && done <= total,
+        "invalid path tracing progress"
+    );
+    Ok(Some([done, total]))
+}
+
 /// After startup the worker counts the steps it has finished. Only a higher
 /// count renews the deadline, so a worker that repeats itself still times out.
 fn step(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
@@ -49,26 +70,55 @@ fn step(message: &Value, data: &Value, previous: u64) -> Result<Option<u64>> {
     Ok(Some(count))
 }
 
+/// A frame is drawn again by this many fresh workers before the film stops.
+const RESTARTS: u32 = 2;
+
+/// The process ended, or its graphics card gave out. The request may work in
+/// a fresh one.
+#[derive(Debug)]
+struct Lost(String);
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Lost {}
+
+/// The program that a worker runs.
+#[derive(Clone)]
+pub(super) enum Host {
+    /// A page with the web player in this folder.
+    Browser(PathBuf),
+    /// The native player with the path tracer.
+    Player(PathBuf),
+}
+
 pub(super) struct Worker {
     process: Child,
     results: mpsc::Receiver<String>,
     work: PathBuf,
     root: PathBuf,
     build: PathBuf,
-    client: PathBuf,
+    host: Host,
+    /// The process at hand cannot answer any more.
+    gone: bool,
+    /// Fresh processes after a lost one.
+    pub restarts: u32,
     open: Value,
     setup: Option<(Value, Value)>,
     budget: u64,
     batch: u64,
     pub readback_bytes: u64,
     pub batches: u32,
+    /// How far the path-traced frame under way is, as samples of samples.
+    pub traced: std::rc::Rc<std::cell::Cell<[u64; 2]>>,
     /// The level at hand has cloth, hair, ribbons or droplets.
     simulates: bool,
     told: lead::Told,
 }
 impl Worker {
-    /// Start a browser that loads the build of `plan`. The first request waits for it.
-    pub fn new(db: &Db, build: &Path, client: &Path, plan: &Plan) -> Result<Self> {
+    /// Start a worker that loads the build of `plan`. The first request waits for it.
+    pub fn new(db: &Db, build: &Path, host: &Host, plan: &Plan) -> Result<Self> {
         let root = engine::project::canonical(pack::root())?;
         let work = project::local(
             &db.root,
@@ -88,20 +138,26 @@ impl Worker {
         let s = &plan.settings;
         let open = json!({"op":"open","build":plan.build,"width":s.width,"height":s.height,"shadows":s.shadows,
             "rays":s.rays,"tileSize":s.tile_size});
-        let (process, results) = Self::spawn(&root, build, client, &work)?;
+        let (process, results) = Self::spawn(&root, build, host, &work)?;
         let mut worker = Self {
             process,
             results,
             work,
             root,
             build: build.to_owned(),
-            client: client.to_owned(),
+            host: host.clone(),
+            gone: false,
+            restarts: 0,
             open,
             setup: None,
-            budget: mib << 20,
+            budget: match host {
+                Host::Browser(_) => mib << 20,
+                Host::Player(_) => u64::MAX,
+            },
             batch: 0,
             readback_bytes: 0,
             batches: 1,
+            traced: Default::default(),
             simulates: false,
             told: lead::Told::default(),
         };
@@ -110,27 +166,38 @@ impl Worker {
     }
     fn send(&mut self, message: &Value) -> Result<()> {
         let stdin = self.process.stdin.as_mut().context("film worker stopped")?;
-        serde_json::to_writer(&mut *stdin, message)?;
-        stdin.write_all(b"\n")?;
-        Ok(stdin.flush()?)
+        let line = serde_json::to_string(message)? + "\n";
+        // When it does not listen any more, the reader in `rpc` says so.
+        let _ = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+        Ok(())
     }
     fn spawn(
         root: &Path,
         build: &Path,
-        client: &Path,
+        host: &Host,
         work: &Path,
     ) -> Result<(Child, mpsc::Receiver<String>)> {
-        let mut process = engine::browser::command()?
-            .current_dir(root)
-            .arg(root.join("tests/runtime/cinema-worker.mjs"))
-            .arg(build)
-            .arg(client)
-            .arg(&work)
+        let (mut command, needs) = match host {
+            Host::Browser(client) => {
+                let mut command = engine::browser::command()?;
+                command
+                    .current_dir(root)
+                    .arg(root.join("tests/runtime/cinema-worker.mjs"))
+                    .args([build, client, work]);
+                (command, "offline film requires Node.js, Playwright and a WebGPU browser")
+            }
+            Host::Player(player) => {
+                let mut command = std::process::Command::new(player);
+                command.arg(build).arg("--film-worker").arg(work);
+                (command, "could not start the native player that traces films")
+            }
+        };
+        let mut process = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .context("offline film requires Node.js, Playwright and a WebGPU browser")?;
+            .context(needs)?;
         let reader = BufReader::new(process.stdout.take().unwrap());
         let (send, results) = mpsc::sync_channel(2);
         thread::spawn(move || {
@@ -191,36 +258,61 @@ impl Worker {
         message: &Value,
         check: &mut impl FnMut() -> Result<()>,
     ) -> Result<Value> {
-        check()?;
-        if self.batch >= self.budget {
-            let (setup, expected) = self.setup.clone().context("missing replay bootstrap")?;
-            self.stop();
-            (self.process, self.results) =
-                Self::spawn(&self.root, &self.build, &self.client, &self.work)?;
-            self.send(&self.open.clone())?;
-            self.batch = 0;
-            self.batches += 1;
-            let actual = self.rpc(&setup, check)?;
-            ensure!(
-                actual == expected,
-                "browser, replay or GPU changed between film batches"
-            );
-        }
-        let report = self.rpc(message, check)?;
+        // A traced frame can take minutes, and other programs share the card.
+        // Losing it then costs that frame and not the film.
+        let mut tries = 0;
+        let report = loop {
+            match self.attempt(message, check) {
+                Err(e) if matches!(self.host, Host::Player(_)) && e.is::<Lost>() => {
+                    ensure!(
+                        tries < RESTARTS,
+                        "{e:#}, {} times in a row. The finished frames are kept. Go on with film.resume",
+                        tries + 1
+                    );
+                    tries += 1;
+                    self.restarts += 1;
+                    self.gone = true;
+                }
+                other => break other?,
+            }
+        };
         if message["op"] == "start" {
             self.setup = Some((message.clone(), report.clone()));
-        } else {
+        } else if report["lead"] != true {
+            // A worker that asks for its way there has drawn nothing yet.
             let size = fs::metadata(project::local(&self.work, "readback.bin")?)?.len();
             self.readback_bytes += size;
             self.batch += size;
         }
         Ok(report)
     }
+    /// Ask once, in a fresh process when the last one is gone or full.
+    fn attempt(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
+        check()?;
+        if self.gone || self.batch >= self.budget {
+            self.stop();
+            (self.process, self.results) =
+                Self::spawn(&self.root, &self.build, &self.host, &self.work)?;
+            self.send(&self.open.clone())?;
+            self.gone = false;
+            self.batch = 0;
+            self.batches += 1;
+            if let Some((setup, expected)) = self.setup.clone() {
+                let actual = self.rpc(&setup, check)?;
+                ensure!(
+                    actual == expected,
+                    "player, replay or GPU changed between film batches"
+                );
+            }
+        }
+        self.rpc(message, check)
+    }
     fn rpc(&mut self, message: &Value, check: &mut impl FnMut() -> Result<()>) -> Result<Value> {
         check()?;
         self.send(message)?;
         let mut last_progress = Instant::now();
         let (mut verified, mut steps) = (0, 0);
+        self.traced.set([0; 2]);
         loop {
             let result = self.results.recv_timeout(Duration::from_secs(2));
             ensure!(
@@ -244,22 +336,32 @@ impl Worker {
                         last_progress = Instant::now();
                         continue;
                     }
+                    if let Some([done, total]) = traced(message, &data, self.traced.get()[0])? {
+                        self.traced.set([done, total]);
+                        check()?;
+                        last_progress = Instant::now();
+                        continue;
+                    }
                     if let Some(count) = step(message, &data, steps)? {
                         check()?;
                         steps = count;
                         last_progress = Instant::now();
                         continue;
                     }
-                    ensure!(
-                        data["ok"] == true,
-                        "WebGPU film worker: {}",
-                        data.opt("error").unwrap_or("unknown error")
-                    );
+                    let error = || format!("film worker: {}", data.opt("error").unwrap_or("unknown error"));
+                    if data["lost"] == true {
+                        return Err(Lost(error()).into());
+                    }
+                    ensure!(data["ok"] == true, error());
                     return Ok(data["report"].clone());
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!(
-                    "film worker closed. Check Playwright, the selected browser and device memory"
-                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(Lost(match self.host {
+                        Host::Browser(_) => "film worker closed. Check Playwright, the selected browser and device memory".into(),
+                        Host::Player(_) => "the native player closed while it traced".into(),
+                    })
+                    .into());
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => check()?,
             }
         }
@@ -307,7 +409,7 @@ impl Worker {
         Ok(values)
     }
     fn stop(&mut self) {
-        // EOF closes the browser. If a device fault left it unresponsive,
+        // EOF closes the worker. If a device fault left it unresponsive,
         // bound shutdown and keep every already committed frame.
         drop(self.process.stdin.take());
         for _ in 0..60 {
@@ -332,6 +434,17 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_tracing_progress_only_grows() {
+        let request = json!({"op":"plane","pathTrace":{"moments":1}});
+        let report = json!({"traced":[3, 8]});
+        assert_eq!(traced(&request, &report, 2).unwrap(), Some([3, 8]));
+        assert_eq!(traced(&request, &json!({"ok":true}), 2).unwrap(), None);
+        assert!(traced(&request, &report, 3).is_err());
+        assert!(traced(&request, &json!({"traced":[9, 8]}), 3).is_err());
+        assert!(traced(&json!({"op":"plane"}), &report, 0).is_err());
+    }
 
     #[test]
     fn only_a_higher_count_is_a_finished_step() {

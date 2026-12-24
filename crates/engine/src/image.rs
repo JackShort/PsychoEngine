@@ -1,6 +1,7 @@
 //! Bounded PNG decoding for source palettes, embedded maps and capture measurements.
 use anyhow::{ensure,Context,Result};
 use std::io::Cursor;
+pub mod measure;
 use glam::{Vec2,Vec3};
 pub struct Image{pub w:u32,pub h:u32,pub pixels:Vec<[u8;4]>}
 impl Image{

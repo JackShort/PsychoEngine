@@ -179,3 +179,34 @@ fn a_level_that_is_not_there_leaves_the_finer_picture_as_it_is() {
     let l = r.look(-30., true);
     assert_eq!((l.drawn.len(), l.asked(ROOT)), (0, SPARE));
 }
+
+/// The ranges that the path tracer takes of the placement: page, first index
+/// and count, as `Rig::load` put them.
+fn traced(r: &Rig, away: f32) -> Vec<[u32; 3]> {
+    use crate::render::path_tracer::scene;
+    let eye = scene::Eye { at: art::Vec3::ZERO, px: 1000., near: 0.05, coarser: 1., limit: None };
+    let mut out = vec![];
+    scene::cut(&r.cuts, &[group()], 0, Mat4::from_translation(vec3(0., 0., -away)), eye, |first, count, page| {
+        // The shader counts words from where `Rig::load` put the first triangle.
+        let id = match page {
+            0 => 0,
+            _ => LEAVES + [1001, 2001, 3001].iter().position(|&at| at == page - 1).unwrap() as u32,
+        };
+        out.push([id, first, count]);
+    });
+    out
+}
+#[test]
+fn a_traced_model_whose_roots_are_not_there_shows_its_finest_level_that_is() {
+    let Some(mut r) = Rig::new() else { return };
+    assert_eq!(traced(&r, 30.), [[0, 6, 30]]);
+    r.load(FINE);
+    assert_eq!(traced(&r, 30.), [[FINE, 0, 240]]);
+    // Close by the leaves are due, and they need no root.
+    assert_eq!(traced(&r, 4.), [[FINE, 0, 240]]);
+    r.load(LEAVES);
+    assert_eq!(traced(&r, 4.), [0, 1, 2, 3].map(|i| [LEAVES, i * 150, 150]));
+    assert_eq!(traced(&r, 30.), [[FINE, 0, 240]]);
+    r.load(ROOT);
+    assert_eq!(traced(&r, 30.), [[ROOT, 0, 300]]);
+}

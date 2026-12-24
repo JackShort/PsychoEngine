@@ -90,6 +90,9 @@ impl Cache{
         }
         let bytes=assets::bytes(&db.root,&asset)?;
         persist(&self.content(&asset.digest)?,&asset.digest,&bytes)?;
+        for (d,format) in assets::attached(&asset){
+            if let Ok(b)=assets::kept(&db.root,d,format){persist(&self.content(d)?,d,&b)?}
+        }
         let r=Record{version:1,owner:s.actor.clone(),project:p.game.id,location:self.project.clone(),
             revision:rev.into(),name:name.into(),asset,tags,scope:scope.into(),sources};
         let k=fingerprint(&r);
@@ -145,7 +148,12 @@ fn prepare_source(&self,db:&Db,s:&Session,a:&Value,r:&Record)->Result<Value>{
             ensure!(v.bytes==bytes.len(),"library size mismatch");
             p.assets.insert(name.into(),v.clone());
             assets::validate(p)?;
-            if !a.flag("dryRun"){assets::persist(&db.root,&v.digest,&bytes)?;}
+            if !a.flag("dryRun"){
+                assets::persist(&db.root,&v.digest,&bytes)?;
+                for (d,_) in assets::attached(v){
+                    if let Ok(b)=checked(&self.content(d)?,d){assets::persist(&db.root,d,&b)?}
+                }
+            }
             Ok(json!({"id":name,"item":a["item"],"asset":v,"networkBytes":0,"prepared":false,"cacheHit":true}))
         })
     }

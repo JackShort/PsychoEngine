@@ -160,17 +160,25 @@ fn validate(a: &mut Value) -> Result<()> {
         }
     });
     let mut seen = BTreeSet::new();
+    let mut read: Vec<&str> = vec![];
     let mut stride = 16;
     for item in passes.as_array().context("passes must be an array")? {
         let name = item.as_str().context("expected diagnostic pass name")?;
         ensure!(seen.insert(name), "duplicate pass {name}");
-        stride += match name {
+        // Several views may come from one buffer.
+        let from = views::buffer_of(name);
+        if read.contains(&from) {
+            continue;
+        }
+        read.push(from);
+        stride += match from {
+            "uv" | "position" => 16,
             "depth" | "deviceDepth" | "ids" | "materialIds" => 0,
             "wireframe" => 4,
             "cost" => 16,
-            _ if FLOATS.contains(&name) => 8,
+            _ if FLOATS.contains(&from) => 8,
             _ => bail!(
-                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, cloud, bounce, emission, fog, velocity, skin, wireframe or cost"
+                "unknown diagnostic pass {name}. Choose color, ids, depth, deviceDepth, normals, albedo, material, materialIds, direct, indirect, specular, localRadiance, shadow, airVisibility, cloud, bounce, emission, fog, velocity, skin, geomNormals, tangents, bitangents, tangentSign, uv, uvChecker, backfaces, position, roughness, metallic, ao, matcap, wireframe or cost"
             ),
         }
     }
@@ -249,7 +257,10 @@ fn validate(a: &mut Value) -> Result<()> {
         required <= BUDGET,
         "{required} readback bytes exceed the 1024 MiB diagnostic budget. Reduce the viewport, request fewer passes or disable isolate"
     );
-    a["passes"] = passes;
+    // The player reads buffers back. What is drawn from them is settled here.
+    let read = json!(read);
+    a["views"] = passes;
+    a["passes"] = read;
     a["overlays"] = overlays;
     a["isolate"] = json!(isolate);
     a["width"] = json!(w);

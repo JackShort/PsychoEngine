@@ -268,15 +268,17 @@ impl Db{
                 ensure!(other!=base,"branch already at the requested revision");
                 let common=ancestor(&self.sql,&base,&other)?;
                 ensure!(common!=other,"source is already an ancestor");
-                p=change::merge(&read(&self.sql,&common)?,&original,&read(&self.sql,&other)?)?;
-                merged=Some(other);json!({"common":common})
+                let mut out=json!({"common":common});
+                p=self.merge_trees(s,a,(&common,&read(&self.sql,&common)?),(&base,&original),(&other,&read(&self.sql,&other)?),&mut out)?;
+                merged=Some(other);out
             },
             "revision.revert"=>{
                 let target=a.text("revision")?;
                 ensure!(ancestor(&self.sql,&base,target)?==target,"revision isn't in this branch");
                 let before=self.sql.query_row("select parent from revisions where id=?",[target],|r|r.get::<_,Option<String>>(0))?.context("root revision cannot be reverted")?;
-                p=change::merge(&read(&self.sql,target)?,&original,&read(&self.sql,&before)?)?;
-                json!({"reverted":target})
+                let mut out=json!({"reverted":target});
+                p=self.merge_trees(s,&json!({"dryRun":preview,"undo":before}),(target,&read(&self.sql,target)?),(&base,&original),(&before,&read(&self.sql,&before)?),&mut out)?;
+                out
             },
             "tx.commit"=>{
                 ensure!(!staged,"cannot restage a commit");
@@ -310,6 +312,14 @@ impl Db{
             }
             Ok(result)
         })
+    }
+    /// Returns the merged project, with what plugins say about it in `told`.
+    fn merge_trees(&self,s:&Session,a:&Value,base:(&str,&Project),ours:(&str,&Project),theirs:(&str,&Project),told:&mut Value)->Result<Project>{
+        let point=|(revision,project)|crate::plugin::Point{project,revision};
+        let merge=crate::plugin::Merge{db:self,session:s,args:a,base:point(base),ours:point(ours),theirs:point(theirs)};
+        let (p,more)=crate::plugin::global_author_registry().merge(merge)?;
+        told.as_object_mut().unwrap().extend(more);
+        Ok(p)
     }
     pub fn status(&self,s:&Session)->Result<Value>{
         let (rev,old,pending)=checkout(&self.sql)?;let disk=source::inspect(&self.root)?;

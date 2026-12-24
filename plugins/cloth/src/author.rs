@@ -69,7 +69,7 @@ impl AuthorPlugin for ClothPlugin {
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
         register_cloth_cook_commands(reg)?;
         register_cloth_project_commands(reg)?;
-        Ok(())
+        reg.in_patch(&["cloth.configure", "cloth.clear"])
     }
 
     fn register_schemas(&self, reg: &mut SchemaRegistry) -> Result<()> {

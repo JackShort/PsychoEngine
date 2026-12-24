@@ -547,10 +547,77 @@ pub trait RenderPluginInstance: wgpu::WasmNotSendSync {
         None
     }
 
+    /// What a path-traced picture needs to trace what this plugin draws. The path tracer calls
+    /// this after a frame is drawn, for that frame. While the traced picture shows, a plugin that
+    /// gives something here is not asked to draw its sky, water and translucent stages over it.
+    /// `None`: it draws them over the picture as ever, and the picture's report says so.
+    ///
+    /// Only the authoring player has this. A plugin keeps its side behind a feature of its own that
+    /// `crates/desktop` turns on with `path-tracer`, so that no game carries it.
+    #[cfg(any(test, feature = "path-tracer"))]
+    fn trace(&self, _gpu: &TraceCtx<'_>) -> Option<Traced> {
+        None
+    }
+
     /// Optional structured diagnostics payload included in FrameGraph and renderer reports.
     fn report(&self) -> Value {
         Value::Null
     }
+}
+
+/// Where a plugin may record copies and compute for [`RenderPluginInstance::trace`].
+#[cfg(any(test, feature = "path-tracer"))]
+pub struct TraceCtx<'a> {
+    pub device: &'a wgpu::Device,
+    pub queue: &'a wgpu::Queue,
+}
+
+/// What a plugin gives the path tracer: see docs/path-tracer.md.
+#[cfg(any(test, feature = "path-tracer"))]
+#[derive(Default)]
+pub struct Traced {
+    pub volumes: Option<TracedVolumes>,
+    pub meshes: Vec<TracedMesh>,
+    /// What this plugin shows and does not give, and what stands in its place.
+    pub left_out: Vec<[String; 2]>,
+}
+/// Smoke, fire, clouds of dust: anything that light passes through.
+#[cfg(any(test, feature = "path-tracer"))]
+pub struct TracedVolumes {
+    /// WGSL with three functions, named after the plugin's id with `_` for
+    /// other characters. For a plugin `fog`:
+    ///
+    /// ```wgsl
+    /// fn fog_count()->u32
+    /// fn fog_next(k:u32,o:vec3f,d:vec3f,start:f32,range:f32)->TracedSpan
+    /// fn fog_at(k:u32,p:vec3f,straight:bool)->TracedPoint
+    /// ```
+    ///
+    /// It may read the frame as `f`. Its own bindings are in group 2 and
+    /// count from 0, in the order of `inputs`.
+    pub code: std::borrow::Cow<'static, str>,
+    pub inputs: Vec<TracedInput>,
+}
+/// The closed surfaces of a liquid or another clear solid. Triangles go
+/// counterclockwise seen from outside, in world space.
+#[cfg(any(test, feature = "path-tracer"))]
+pub struct TracedMesh {
+    /// Three corners a triangle, each of three `vec4f`: the place and the
+    /// index of refraction, the normal and the roughness, and a matte colour
+    /// with the share of the surface that it covers, as foam does.
+    /// What light loses inside belongs to a volume of the same plugin.
+    pub corners: wgpu::Buffer,
+    /// One `u32`: how many triangles there are. Needs `COPY_SRC`.
+    pub count: wgpu::Buffer,
+    /// How many `corners` has room for.
+    pub most: u32,
+}
+#[cfg(any(test, feature = "path-tracer"))]
+#[derive(Clone)]
+pub enum TracedInput {
+    Buffer(wgpu::Buffer),
+    View(wgpu::TextureView),
+    Sampler(wgpu::Sampler),
 }
 
 /// Compiled-in render plugin factory registered at target startup.

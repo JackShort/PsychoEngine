@@ -389,7 +389,8 @@ impl AuthorPlugin for NpcPlugin {
     }
 
     fn register_commands(&self, reg: &mut CommandRegistry) -> Result<()> {
-        register_npc_commands(reg)
+        register_npc_commands(reg)?;
+        reg.in_patch(&["npc.policy.set", "npc.policy.remove"])
     }
 
     fn patch_op_value(

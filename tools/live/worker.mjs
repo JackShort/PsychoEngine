@@ -250,6 +250,8 @@ import * as observedPlayerTypes from './player.js'
   function inspectNow(q,entry,ledger,report){
     const want=new Set(q.parts||['gameplay','renderer','camera','input','ui','audio','physics','entities','lights','memory','passes'])
     const result={stamp:entry}
+    // The run so far, for a picture that another worker makes of this tick.
+    if(q.recording)result.recording=g.save()
     if(want.has('ui')&&nativeUI())result.ui=globalThis.__interfaceTree({limit:q.limit||64})
     if(want.has('camera'))result.camera={...entry.camera,viewProjection:report.matrix,eye:report.eye,target:report.target}
     if(want.has('input'))result.input={held:entry.input,pulse:entry.pulse,latched:ledger.play?.controls,orders:ledger.orders}

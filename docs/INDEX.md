@@ -75,6 +75,8 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 
 | Document | Summary |
 | --- | --- |
+| [modeler.md](modeler.md) | Make 3D models from recipes with `model.build` and `model.inspect`: named parts, joints, checks, previews, per-part history, and placement with working physics. |
+| [fluid-studio.md](fluid-studio.md) | Simulate smoke, fire, explosions and steam from recipes with `fluid.build` and `fluid.inspect`: sparse bricks, burning, forces, loops, pictures and measured errors. |
 | [models.md](models.md) | Import, prepare, inspect, replace, and live-swap 3D glTF/FBX models, skeletons, LODs, and animation clips. |
 | [import-formats.md](import-formats.md) | Supported model, texture, HDR sky, light profile, font, and PCM/streamed audio import formats. |
 | [model-mesh.md](model-mesh.md) | Read cooked vertex, triangle, joint, morph, and bind-pose tables via `models.mesh`. |
@@ -124,6 +126,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |
 | [terrain.md](terrain.md) | Partitioned 3D Mesh Terrain (`pe-terrain`): landforms, GPU hydraulic/thermal erosion, 3D SDF caves/arches/overhangs, self-solving pads/switchback roads/rivers/lakes, triplanar PBR, 3D PCG coupling, and topographic inspection. |
+| [baked-light.md](baked-light.md) | `scene.bake`: follow the bounce light and skylight of a level once with the path tracer and ship what arrives at its fixed parts. When a bake is old, and what it costs. |
 | [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
 | [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, light clusters for levels with any number of lights, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |
@@ -131,6 +134,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [light-profiles.md](light-profiles.md) | Photometric IES (`.ies`) distributions and projected image gobos on spot lights. |
 | [sun-detail.md](sun-detail.md) | High-resolution near sun detail shadow cascade and cache budgeting. |
 | [mesh-tracing.md](mesh-tracing.md) | Baseline WebGPU compute triangle ray tracing for GI probes, glossy reflections, proxy shadows, and path-traced reference. |
+| [path-tracer.md](path-tracer.md) | Slow path-traced stills and film frames of a scene or a running game (`pathTrace` on `render.capture`, `runtime.capture` and `film.*`), with a noise filter and a list of what each picture leaves out. |
 | [grading.md](grading.md) | Scene-linear color grading (`film`/`neutral`/`linear`), auto-exposure, bloom, depth of field, motion blur, and `grade.inspect`. |
 | [hdr-output.md](hdr-output.md) | Extended-range HDR WebGPU canvas presentation and headroom-aware grading predictions. |
 | [binding-budget.md](binding-budget.md) | WebGPU resource binding slot layout and limits across shader stages. |
@@ -183,3 +187,4 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | Document | Summary |
 | --- | --- |
 | [PLUGINS.md](../PLUGINS.md) | Two-tier plugin architecture: compiled Rust plugin crates (`plugins/*`), core sim/render/author traits, kits (`kits/*`), and zero-leak checks. |
+| [plugins.md](plugins.md) | Hooks of `AuthorPlugin` for compiled plugins. |

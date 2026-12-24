@@ -62,6 +62,8 @@ Each Standard probe has six 18 × 18 faces, each with a one-texel border. This s
 
 Inspect `renderer.lighting.reflections` through a live connection for the active volumes, scheduled rays and bytes. Use `passes.graph` to follow the shared `localRadiance` texture from the indirect pass into forward shading. The indirect timestamp includes the reflection updates. The `localRadiance` diagnostic is the weighted linear color reaching the base surface before its specular response, exposure, clear coat and screen-space composition. Inspect `specular` to see its effect together with other glossy light.
 
+In a level with [baked light](baked-light.md#polished-surfaces) a bake replaces these maps by traced ones with 64 texels a side, and the renderer schedules no rays for them. `renderer.lighting.reflections.baked` says so.
+
 ### Reproduce the occlusion check
 
 ```sh

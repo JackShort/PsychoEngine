@@ -1,4 +1,6 @@
-// No animation callback, wall-clock scheduling or screen capture.
+// No animation callback, wall-clock scheduling or screen capture. Path-traced
+// frames come from the native player: crates/desktop/src/preview_worker/film.rs
+// does there what this does here. Keep the two in step.
 import init,* as player from './player.js'
 import {pipelineBatch} from './pipelines.mjs'
 const {Game,Renderer}=player

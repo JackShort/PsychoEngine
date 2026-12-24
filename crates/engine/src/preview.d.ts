@@ -3,13 +3,16 @@ declare function checkpoint(percent:number, data?:unknown):Promise<{percent:numb
 type PreviewCamera = string | {eye:number[], target:number[], fov?:number, roll?:number,
   nearMeters?:number, farMeters?:number, viewmodelFov?:number, viewmodelNearMeters?:number, viewmodel?:boolean,
   grade?:object, optics?:object}
+type PreviewPass = "beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"cloud"|"skin"
+  |"color"|"velocity"|"objectIds"|"ids"|"materialIds"|"depth"|"wireframe"|"cost"
+  |"geomNormals"|"tangents"|"bitangents"|"tangentSign"|"uv"|"uvChecker"|"backfaces"|"position"|"roughness"|"metallic"|"ao"|"matcap"
 interface PreviewOptions {
   camera?:PreviewCamera, views?:PreviewCamera[], resolution?:[number,number], warmup?:number,
   revision?:string, build?:string, backend?:"auto"|"native"|"browser", tick?:number, recording?:object,
   frames?:number, duration?:number, durationMs?:number, fps?:number,
   audio?:boolean, buses?:string[], format?:"webm"|"mp4",
-  pass?:"beauty"|"direct"|"indirect"|"specular"|"normals"|"shadow"|"shadows"|"albedo"|"bounce"|"emission"|"fog"|"material"|"localRadiance"|"airVisibility"|"cloud"|"skin",
-  source?:"replay"|"live", attachment?:string, passes?:string[]|"all",
+  pass?:PreviewPass,
+  source?:"replay"|"live", attachment?:string, passes?:PreviewPass[]|"all", pathTrace?:boolean|object,
   hdrPoints?:[number,number][], previewStops?:Record<string,number>
 }
 interface PreviewResult {

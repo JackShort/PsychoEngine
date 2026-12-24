@@ -126,7 +126,7 @@ impl Review {
             "nodes":new.model.rig.nodes.len(),"joints":new.model.rig.joint_count(),"clips":new.model.rig.clips.len(),
             "morphTargets":new.model.rig.morph_count(),"morphDeltas":new.stream.deltas.len()+new.detail.deltas.len(),
             "pieces":new.model.pieces.len(),"coarseTriangles":new.stream.indices.len()/3,
-            "triangles":new.stream.indices.len().max(new.detail.indices.len())/3}));
+            "triangles":(new.stream.indices.len()/3).max(new.model.fine_triangles())}));
     }
 }
 

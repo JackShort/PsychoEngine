@@ -1,6 +1,6 @@
 //! Display transforms only. Measurements always retain their numeric inputs.
 use super::*;
-use buffer::{counts, half};
+use buffer::{Kind, counts};
 
 pub(super) fn png_bytes(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>> {
     ensure!(
@@ -88,21 +88,29 @@ pub(super) fn description(key: &str) -> &'static str {
         "airVisibility" => "Linear RGB. R is geometric light visibility, G is cloud transmission, B is clear air transmission to the camera.",
         "cloud" => "Volumetric clouds. Filmic cloud luminance in R/G/B tinted by transmittance and weighted depth; uncovered clear/occluded pixels are transparent.",
         "skin" => "Linear RGB on skin, black elsewhere. R is thinness of the body under the surface, G is the share of scattering left to the screen filter, B is the scattering radius in pixels over 8.",
+        _ if views::description(key).is_some() => views::description(key).unwrap(),
         _ => "WebGPU stroke coverage over a dimmed presentation or isolated nearest color",
     }
 }
 
+/// The picture of a view, from the buffer that [`views::buffer_of`] names.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     key: &str,
     raw: &[u8],
+    kind: Kind,
+    width: u32,
     exposure: f32,
     [near, far]: [f32; 2],
+    shown: &dyn Fn(usize) -> bool,
     background: Option<&[u8]>,
 ) -> Vec<u8> {
-    let stride = match key {
-        "ids" | "materialIds" | "depth" | "deviceDepth" | "cost" => 16,
-        _ if FLOATS.contains(&key) => 8,
-        _ => 4,
+    let stride = kind.stride();
+    let extent = if key == "position" { views::extent(raw, kind, shown) } else { [[0., 1.]; 3] };
+    let checker = if key == "uvChecker" {
+        views::checker(|i| kind.float(&raw[i * stride..]), width as usize, raw.len() / stride)
+    } else {
+        vec![]
     };
     let mut result = vec![0u8; raw.len() / stride * 4];
     for (i, (src, out)) in raw
@@ -124,13 +132,22 @@ pub(super) fn render(
                 }
             }
             "cost" => heat((1. + counts(src)[0] as f32).log2() / 5.),
-            _ if stride == 8 => {
-                let [x, y, z, m] = half(src);
+            _ if matches!(kind, Kind::Float | Kind::Exact) => {
+                let [x, y, z, m] = kind.float(src);
                 if m == 0. {
                     continue;
                 }
                 match key {
-                    "normals" => [x, y, z].map(|v| byte(0.5 + 0.5 * v)),
+                    "normals" | "geomNormals" | "tangents" | "bitangents" => [x, y, z].map(|v| byte(0.5 + 0.5 * v)),
+                    "roughness" => [byte(x); 3],
+                    "metallic" => [byte(y); 3],
+                    "ao" => [byte(z); 3],
+                    "tangentSign" => views::sign([x, y, z]),
+                    "backfaces" => views::facing(x),
+                    "uv" => views::coordinates([x, y]).map(byte),
+                    "uvChecker" => checker[i].map(srgb),
+                    "matcap" => [x, y, z].map(srgb),
+                    "position" => std::array::from_fn(|k| byte(([x, y, z][k] - extent[k][0]) / (extent[k][1] - extent[k][0]))),
                     "material" | "shadow" | "airVisibility" | "skin" => [x, y, z].map(byte),
                     "cloud" => {
                         let lum = srgb(curve(x * exposure * 0.87));
@@ -177,7 +194,7 @@ mod tests {
     fn uncovered_is_distinct_from_surface_zero() {
         let mut bytes = vec![0u8; 32];
         bytes[20] = 1;
-        let image = render("ids", &bytes, 1., [0.07, 490.], None);
+        let image = render("ids", &bytes, Kind::Sight, 2, 1., [0.07, 490.], &|_| true, None);
         assert_eq!(image[3], 0);
         assert_eq!(image[7], 255);
         assert_eq!(&image[4..7], &palette(0));

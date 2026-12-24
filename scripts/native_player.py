@@ -5,6 +5,10 @@ Without --target the player is for this machine and goes in target/native.
 A Mac can also build the Windows player, which goes in target/native/windows-x64.
 Each player has its notices and a receipt beside it. The engine checks the
 receipt before it packs the player. Stdout is one JSON record.
+
+For this machine it also builds the authoring player in target/native/authoring.
+That one holds the path tracer and the authoring tools, draws the engine's
+previews and never ships.
 """
 import argparse
 import hashlib
@@ -25,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "psychoengine-player"
 RECEIPT = NAME + ".json"
 NOTICES = "NATIVE-THIRD-PARTY-NOTICES.txt"
+# What only the authoring player has: features of crates/desktop.
+AUTHORING = ("path-tracer", "fluid-studio")
 # What the player is compiled from. The engine warns when these files have
 # changed since the player was built. Keep in step with crates/engine/src/desktop.rs.
 SOURCES = ("Cargo.lock", "crates/art", "crates/desktop", "crates/interface", "crates/render", "crates/world", "plugins")
@@ -98,9 +104,10 @@ def cross(target, binary, jobs):
                    cwd=ROOT, check=True, stdout=sys.stderr)
 
 
-def native(binary, jobs):
+def native(binary, jobs, features=()):
     mac = sys.platform == "darwin"
-    command = ["cargo", "rustc" if mac else "build", "--locked", "--release", "-p", "desktop", *(["--jobs", str(jobs)] if jobs else [])]
+    command = ["cargo", "rustc" if mac else "build", "--locked", "--release", "-p", "desktop",
+               *(["--features", ",".join(features)] if features else []), *(["--jobs", str(jobs)] if jobs else [])]
     # The names of functions stay in a copy, and the player goes without.
     command += ["--bin", binary.name, "--", "-Cstrip=none"] if mac else []
     # Windows does not come with vcruntime140.dll. A player that asks for it
@@ -127,7 +134,7 @@ def native(binary, jobs):
         shutil.copy2(symbols, binary.with_name(symbols.name))
 
 
-def build(target, jobs):
+def build(target, jobs, authoring=True):
     here = host()
     choices = CROSS.get(here.split("-")[0], {})
     require(target == here or target in choices,
@@ -146,6 +153,7 @@ def build(target, jobs):
     else:
         cross(target, binary, jobs or 2)
         triple = choices[target]
+    release_env.for_game(binary)
     subprocess.run([sys.executable, "-B", str(ROOT / "scripts/native_notices.py"), "--target", triple, "--output", str(out / NOTICES)],
                    cwd=ROOT, check=True, stdout=sys.stderr)
     if target.startswith("windows-"):
@@ -155,15 +163,26 @@ def build(target, jobs):
     require(source_digest() == source, "The player's source changed during the build. Run it again")
     record = receipt(target, triple, binary.read_bytes(), (out / NOTICES).read_bytes(), source)
     (out / RECEIPT).write_bytes((json.dumps(record, indent=2) + "\n").encode())
-    return dict(record, player=str(binary))
+    if target != here or not authoring:
+        return dict(record, player=str(binary))
+    own = out / "authoring"
+    own.mkdir(exist_ok=True)
+    native(own / binary.name, jobs, AUTHORING)
+    # Windows looks for the shader compiler beside the program.
+    for library in out.glob("*.dll"):
+        if os.name == "nt":
+            shader_compiler.make_way(own / library.name)
+        shutil.copy2(library, own / library.name)
+    return dict(record, player=str(binary), authoring=str(own / binary.name))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--target", default="native", help="native (default), or windows-x64 on a Mac")
     parser.add_argument("--jobs", type=int, help="Parallel compile jobs. Defaults to all cores, or 2 for another platform")
+    parser.add_argument("--game-only", action="store_true", help="Leave out the authoring player. Path-traced pictures and films need it")
     args = parser.parse_args()
-    print(json.dumps(build(host() if args.target == "native" else args.target, args.jobs)))
+    print(json.dumps(build(host() if args.target == "native" else args.target, args.jobs, not args.game_only)))
 
 
 if __name__ == "__main__":
