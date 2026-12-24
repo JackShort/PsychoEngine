@@ -724,6 +724,8 @@ impl Agent {
     }
 }
 
+/// The fewest followers worth steering on more than one thread.
+const STEERED: usize = if cfg!(debug_assertions) { 4 } else { 32 };
 /// Only active goals and partially completed frontiers enter a snapshot.
 /// Idle games pay no per-tick path cost and never serialize polygon data.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -740,6 +742,8 @@ pub struct Agents {
     pub(super) patch: rebake::Patch,
     #[serde(skip)]
     pub(super) cache: rebake::Cache,
+    #[serde(skip)]
+    rests: live::Rests,
 }
 impl Agents {
     pub(super) fn begin(&mut self, tick: u32) {
@@ -889,22 +893,25 @@ impl Agents {
             }
             return Ok(());
         }
-        let followers = movers.len();
         movers.extend(others);
-        for i in 0..followers {
-            let id = &movers[i].id;
-            let goal = &goals[id];
-            let state = self.followers.get_mut(id).unwrap();
+        let near = avoid::Grid::new(&movers, mesh.config.avoidance.range);
+        // Goals, followers and results have the same names in the same order.
+        let mut rows = goals
+            .values()
+            .zip(self.followers.values_mut())
+            .zip(result.values_mut())
+            .map(|((goal, state), intent)| Ok((mesh.layer(&goal.profile)?, goal, state, intent)))
+            .collect::<Result<Vec<_>>>()?;
+        world::parallel::par_for_each_mut(&mut rows, STEERED, |i, (layer, goal, state, intent)| {
             let moved = movers[i].velocity.length() / hz;
             if !movers[i].steer {
-                let d = result[id].displacement;
+                let d = intent.displacement;
                 state.steer = Steer {
                     sent: [d[0], d[2]],
                     ..Default::default()
                 };
-                continue;
+                return;
             }
-            let layer = mesh.layer(&goal.profile)?;
             let at = state.last;
             let here = layer.pick(at);
             // The plain graph intentionally has no edge across the portal.
@@ -918,20 +925,19 @@ impl Agents {
             let free = |_: Vec2| true;
             // Without a neighbour the route's own step is kept bit for bit.
             let bound: &dyn Fn(Vec2) -> bool = if state.steer.loose > 0 { &allowed } else { &free };
-            let mut out = avoid::solve(i, &movers, &mesh.config.avoidance, goal.speed, bound);
+            let mut out = avoid::solve(i, &movers, &near, &mesh.config.avoidance, goal.speed, bound);
             if out.pressed && state.steer.loose == 0 {
-                out = avoid::solve(i, &movers, &mesh.config.avoidance, goal.speed, &allowed);
+                out = avoid::solve(i, &movers, &near, &mesh.config.avoidance, goal.speed, &allowed);
             }
             state.steer.settle(&out, moved, movers[i].wish.length() / hz);
             state.steer.nearest = out.nearest.map(|j| movers[j].id.clone());
             let step = out.velocity / hz;
             state.steer.sent = [step.x, step.y];
             if out.pressed {
-                let intent = result.get_mut(id).unwrap();
                 intent.displacement[0] = step.x;
                 intent.displacement[2] = step.y;
             }
-        }
+        });
         Ok(())
     }
     pub fn moves(
@@ -983,8 +989,9 @@ impl Agents {
         // that has stopped is an obstacle again and routes plan around it.
         let mut crowds = BTreeMap::new();
         let mut others = vec![];
+        let mut mobile = BTreeSet::new();
         if steering {
-            let mut mobile = goals
+            mobile = goals
                 .keys()
                 .filter(|id| {
                     // Two followers stopped by each other would wait for
@@ -1001,7 +1008,7 @@ impl Agents {
                     })
                 })
                 .cloned()
-                .collect::<BTreeSet<_>>();
+                .collect();
             // A round body under way is steered around like a peer. Once it
             // rests, it blocks cells and the planner routes around it.
             for (id, body, pose) in physics.bodies() {
@@ -1014,21 +1021,15 @@ impl Agents {
                     others.push(other);
                 }
             }
-            for goal in goals.values() {
-                if !crowds.contains_key(&goal.profile) {
-                    crowds.insert(
-                        goal.profile.clone(),
-                        View::crowd(mesh, physics, &goal.profile, &mobile)?,
-                    );
-                }
-            }
         }
         for (id, goal) in goals.iter().cycle().skip(start).take(goals.len()) {
             goal.validate()?;
-            let view = match crowds.get(&goal.profile) {
-                Some(shared) => View::member(shared, mesh, t, physics, &goal.profile, id)?,
-                None => View::new(mesh, t, physics, &goal.profile, Some(id))?,
-            };
+            if !crowds.contains_key(&goal.profile) {
+                let shared =
+                    View::crowd(mesh, physics, &goal.profile, &mobile, goals, &mut self.rests, steering)?;
+                crowds.insert(goal.profile.clone(), shared);
+            }
+            let view = View::member(&crowds[&goal.profile], mesh, t, physics, &goal.profile, id)?;
             let steered;
             let resolved;
             let goal = match &mesh.tiled {

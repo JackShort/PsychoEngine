@@ -218,6 +218,54 @@ fn choose(lines: &[Line], wish: Vec2, speed: f32, allowed: &dyn Fn(Vec2) -> bool
     best.map_or(Vec2::ZERO, |b| b.2)
 }
 
+/// Which movers may be in reach of which. A cell is as wide as the furthest two of them can
+/// matter to each other, so the nine cells around one hold all its neighbours. The few that are
+/// much wider than a person are looked at every time.
+pub(super) struct Grid {
+    cell: f64,
+    /// By cell, then by number.
+    cells: Vec<([i64; 2], usize)>,
+    wide: Vec<usize>,
+}
+impl Grid {
+    const WIDE: f32 = 1.5;
+    pub fn new(movers: &[Mover], range: f32) -> Self {
+        let mut grid = Self {
+            // A little more than the reach, which is compared after rounding.
+            cell: f64::from(range + 2. * Self::WIDE) * 1.001,
+            cells: Vec::with_capacity(movers.len()),
+            wide: vec![],
+        };
+        for (i, m) in movers.iter().enumerate() {
+            if m.radius <= Self::WIDE {
+                grid.cells.push((grid.cell_of(m.at), i));
+            } else {
+                grid.wide.push(i);
+            }
+        }
+        grid.cells.sort_unstable();
+        grid
+    }
+    fn cell_of(&self, at: Vec2) -> [i64; 2] {
+        [at.x, at.y].map(|v| (f64::from(v) / self.cell).floor() as i64)
+    }
+    /// Every mover in reach of `a`, and others.
+    fn around(&self, a: &Mover, mut visit: impl FnMut(usize)) {
+        if a.radius > Self::WIDE {
+            self.cells.iter().for_each(|c| visit(c.1));
+        } else {
+            let [x, z] = self.cell_of(a.at);
+            for x in x.saturating_sub(1)..=x.saturating_add(1) {
+                let from = [x, z.saturating_sub(1)];
+                let to = [x, z.saturating_add(1)];
+                let first = self.cells.partition_point(|c| c.0 < from);
+                self.cells[first..].iter().take_while(|c| c.0 <= to).for_each(|c| visit(c.1));
+            }
+        }
+        self.wide.iter().for_each(|i| visit(*i));
+    }
+}
+
 pub(super) struct Outcome {
     pub velocity: Vec2,
     pub neighbors: u8,
@@ -232,27 +280,29 @@ pub(super) struct Outcome {
 pub(super) fn solve(
     me: usize,
     movers: &[Mover],
+    grid: &Grid,
     c: &Avoidance,
     speed: f32,
     allowed: &dyn Fn(Vec2) -> bool,
 ) -> Outcome {
     let a = &movers[me];
     let mut near = Vec::<(f32, usize)>::new();
-    for (j, b) in movers.iter().enumerate() {
+    grid.around(a, |j| {
+        let b = &movers[j];
         if j == me
             || a.span[0] > b.span[1]
             || b.span[0] > a.span[1]
             || a.mask & b.layer == 0
             || b.mask & a.layer == 0
         {
-            continue;
+            return;
         }
         let reach = c.range + a.radius + b.radius;
         let gap = (b.at - a.at).length_squared();
         if gap <= reach * reach {
             near.push((gap, j));
         }
-    }
+    });
     near.sort_by(|x, y| {
         x.0.total_cmp(&y.0)
             .then_with(|| movers[x.1].id.cmp(&movers[y.1].id))
@@ -389,6 +439,49 @@ mod tests {
         assert_eq!(v, vec2(0.5, 0.));
     }
     #[test]
+    fn the_grid_holds_every_mover_in_reach() {
+        let mut seed = 7u32;
+        let mut random = |span: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / 16777216. - 0.5) * span
+        };
+        for (range, span) in [(0.25, 3.), (3., 20.), (3., 100000.), (20., 60.)] {
+            let movers = (0..200)
+                .map(|i| Mover {
+                    id: format!("m{i}"),
+                    // Some stand exactly on the edge of a cell.
+                    at: if i % 5 == 0 {
+                        vec2((i / 5 % 6) as f32 - 3., (i / 30) as f32 - 3.) * (range + 3.)
+                    } else {
+                        vec2(random(span), random(span))
+                    },
+                    span: [0., 1.8],
+                    radius: [0.3, 1.5, 0.05, 6.][i % 4],
+                    velocity: Vec2::ZERO,
+                    wish: Vec2::ZERO,
+                    priority: 1.,
+                    layer: 1,
+                    mask: 1,
+                    steer: true,
+                    give: false,
+                })
+                .collect::<Vec<_>>();
+            let grid = Grid::new(&movers, range);
+            for a in &movers {
+                let mut found = vec![];
+                grid.around(a, |j| found.push(j));
+                found.sort_unstable();
+                assert!(found.windows(2).all(|w| w[0] != w[1]));
+                for (j, b) in movers.iter().enumerate() {
+                    let reach = range + a.radius + b.radius;
+                    if (b.at - a.at).length_squared() <= reach * reach {
+                        assert!(found.binary_search(&j).is_ok(), "{} {}", a.id, b.id);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn head_on_agents_choose_opposite_sides() {
         let mover = |id: &str, x: f32, vx: f32| Mover {
             id: id.into(),
@@ -405,8 +498,9 @@ mod tests {
         };
         let pair = [mover("a", -1., 1.5), mover("b", 1., -1.5)];
         let c = Avoidance::default();
-        let a = solve(0, &pair, &c, 1.5, &|_| true);
-        let b = solve(1, &pair, &c, 1.5, &|_| true);
+        let grid = Grid::new(&pair, c.range);
+        let a = solve(0, &pair, &grid, &c, 1.5, &|_| true);
+        let b = solve(1, &pair, &grid, &c, 1.5, &|_| true);
         assert!(a.pressed && b.pressed);
         // Mirror images: both turn to their own same side and pass.
         assert!(a.velocity.y * b.velocity.y < 0., "{} {}", a.velocity, b.velocity);
