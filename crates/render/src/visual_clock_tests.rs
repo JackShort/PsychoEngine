@@ -1,8 +1,12 @@
 use super::*;
+use world::visual::evaluator::packed::{Draft, Moving};
 
 // Two unrelated articulated assets, 16 clock groups, 240 independent anchors.
 // Each mesh uses several pieces sharing one skeleton, as with clothing.
 fn setup() -> (Planner, Manifest) {
+    build(false)
+}
+fn build(packed: bool) -> (Planner, Manifest) {
     let p=project(Value::Array((0..240).map(|id|json!({
         "id":format!("actor{id}"),"name":format!("Actor {id}"),
         "components":{"Driver":{},"Visual":{"kind":"model","asset":if id<200{"blue"}else{"green"},"clip":"move"}}
@@ -61,6 +65,21 @@ fn setup() -> (Planner, Manifest) {
         m.visuals.models.push(model);
     }
     m.visuals.slots = (0..240).map(|i| u32::from(i >= 200)).collect();
+    if packed {
+        let keys = std::mem::take(&mut stream.keys);
+        for model in &mut m.visuals.models {
+            let mut draft = Draft { steps: 1, ..Default::default() };
+            for c in model.rig.clips[0].channels.drain(..) {
+                let own = &keys[c.first as usize..][..2];
+                draft.moving.push(Moving::new(c.node, c.path, own.iter().map(|k| k.value).collect()));
+            }
+            draft.sort();
+            let block = draft.write(&[20; 16]);
+            model.rig.packed.push([stream.packed.len() as u32, block.len() as u32]);
+            stream.packed.extend(block);
+            model.rig.validate(stream.tracks()).unwrap();
+        }
+    }
     let mut plan = Planner::new(&p, &m, &mut stream).unwrap();
     plan.shadow_keys = Some(vec![]);
     (plan, m)
@@ -141,5 +160,24 @@ fn shared_rigs_preserve_motion_gi_visibility_and_shadow_history() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(stamps(&shared), stamps(&direct));
+    }
+}
+
+#[test]
+fn packed_clips_draw_what_their_keys_draw() {
+    let (mut packed, m) = build(true);
+    let (mut exact, keyed) = setup();
+    for tick in 0..6 {
+        draw(&mut packed, &m, tick);
+        draw(&mut exact, &keyed, tick);
+        assert_eq!(packed.stats.sampled, exact.stats.sampled);
+        assert_eq!(packed.joints.len(), exact.joints.len());
+        assert!(!packed.joints.is_empty());
+        let floats = |p: &Planner| bytemuck::cast_slice::<_, f32>(&p.joints).to_vec();
+        for (a, b) in floats(&packed).into_iter().zip(floats(&exact)) {
+            // Up to 57 degrees in one step, down a chain of 16 joints. The
+            // encoder keeps samples much closer.
+            assert!((a - b).abs() < 5e-4, "{a} {b}");
+        }
     }
 }

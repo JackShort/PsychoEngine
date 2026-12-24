@@ -302,6 +302,10 @@ def mesh(page, raw, layers, bindings, marked):
     if sig in (b"VIZ2",b"VIZ4",b"VIZ5"):
         require(pos+4<=len(raw),"missing morph data")
         pos+=4+12*struct.unpack_from("<I",raw,pos)[0]
+    # Coarser triangles for rays may follow, over the same vertices.
+    if raw[pos:pos+4]==b"RAY1":
+        require(pos+8<=len(raw),"short ray triangles")
+        pos=indices(raw,pos+8,struct.unpack_from("<I",raw,pos+4)[0],verts)
     require(pos==len(raw),"invalid mesh payload length")
 
 
