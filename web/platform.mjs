@@ -443,6 +443,7 @@ function command(c,list){
     case 'pause':if(phase==='playing'||phase==='replay')change('paused');break
     case 'resume':if(phase==='paused')change(previousMode==='replay'&&tick<replayUntil?'replay':'playing');break
     case 'menu':send('reset',{id:'menu',seed:game.seed,seat:0});break
+    case 'quit':sample(errors,'Quit is not available in a browser',24);break
     case 'speed':speed=Math.min(2,Math.max(.1,+d.rate||1));break
     case 'audio':Object.assign(prefs,d);if(!prefs.sound)closeQuietOutput();audio?.settings();sound(false);break
     case 'windowMode':setWindowMode(d.mode,list);break
@@ -948,7 +949,9 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0}
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0,
+    // A page cannot close its own tab, so a menu hides the entry.
+    quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view
  const uiPacket={model,viewport:view.viewport,timeMs:time,events:ui,...(diegeticOn&&xrDiegeticAnchor&&{diegetic:xrDiegeticAnchor})}
  const args={width:shape.width,height:shape.height,resolveWidth:shape.resolveWidth,resolveHeight:shape.resolveHeight,scale:view.scale,elapsed:active?Math.min(ms*.001,.2):0,

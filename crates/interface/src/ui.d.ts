@@ -27,6 +27,8 @@ interface InterfaceView<State = Record<string, unknown>, Gameplay = Record<strin
   game: Readonly<{ tick: number, phase: string, title: string, state: Gameplay,
     hud: Record<string, unknown>, outcome?: unknown,
     display?: Readonly<{ xr?: XrDisplayState, [field: string]: unknown }>,
+    /** Whether command("quit") can end the game, and whether the player asked to close it. */
+    quit?: Readonly<{ supported: boolean, requested: boolean }>,
     [field: string]: unknown }>
   state: State
   viewport: Viewport
@@ -189,6 +191,8 @@ declare function command(name: "xr", data?: {
   diegetic?: DiegeticPanelConfig,
   comfort?: { snapTurn?: boolean, snapAngleDeg?: number, snapDeadzone?: number, snapCooldownMs?: number },
 }): void
+/** End the game. `hold` keeps the window open for a question, `cancel` answers it with no. */
+declare function command(name: "quit", data?: { hold?: boolean, cancel?: boolean }): void
 declare function command(name: string, data?: Record<string, unknown>): void
 declare function virtualize<T>(id: string, items: T[], rowHeight: number, count: number,
   render: (item: T, index: number) => JSX.Element, overscan?: number,

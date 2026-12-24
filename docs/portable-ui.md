@@ -151,6 +151,35 @@ A contact owns its capture by pointer `id` until release or cancellation. Up to 
 
 With `runtime.ui({attachment,details:true})`, compare `ui.readingOrder`, the active scope and the actual platform `ui.mirror`. The canvas is the only page tab stop. While editing, the browser hands text composition to one labeled, programmatically focused field and hides the other copy from accessibility tools. Outside composition, compare `ui.mirror.entry.utf16` with the focused row's `selection.utf16`. A physical screen reader or gamepad requires separate hardware testing.
 
+### Quitting and the close button
+
+`u.game.quit.supported` says whether the game can close itself. It is true in the desktop player and false on a page, where a menu leaves the entry out. `command("quit")` then ends the game. A page that is asked anyway only notes an error.
+
+The window's close button and Alt+F4 set `u.game.quit.requested`. A game that does nothing about it closes at once. To ask first, say `hold` while the question is on screen:
+
+```jsx
+function handle(e){
+  if(e.action==="stay")command("quit",{cancel:true})
+  if(e.action==="save")command("save")
+  if(e.action==="save"||e.action==="leave")command("quit")
+}
+function view(u){
+  if(u.game.quit?.requested && u.game.phase!=="menu"){
+    command("quit",{hold:true})
+    return <screen><dialog id="ask" aria-label="Save first?" onDismiss="stay">
+      <button id="save" autofocus onPress="save">Save and quit</button>
+      <button id="leave" onPress="leave">Quit</button>
+      <button id="stay" onPress="stay">Keep playing</button>
+    </dialog></screen>
+  }
+  // ...
+}
+```
+
+The answer has to come with the first frame that shows the request, so call it from `view`. A second request closes the window whatever the game says, and so does one while the window is minimized or the game loads. Nobody is asked when the player signs out or shuts the computer down, nor on Command+Q. The game keeps running behind the question unless the interface also sends `command("pause")`.
+
+A `save` sent before the end is always written first. That holds for each way to close, also when both commands come from one press.
+
 ### Window modes
 
 Read `u.game.display` on each frame. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.

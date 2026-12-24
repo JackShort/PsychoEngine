@@ -318,6 +318,8 @@ Saves, settings, key remaps and exported recordings live outside the game folder
 
 An exported recording is written to `recordings/` in that folder. To import one, choose Open file in the pause menu and drop the file on the window. There is no file dialog. Both players write a whole number as `1`, never `1.0`, so a recording from one opens in the other and in `render.capture` or a film, even after a JavaScript tool has rewritten the file. Older recordings that hold `1.0` still open. If the renderer fails, the player writes a recovery save and `last-error.txt` there before closing. A recording replays only in the build that made it, or in one with the same simulation. Any other is refused with `incompatible_recording`, also when it comes from an older engine whose commands had more fields.
 
+**Closing.** Saves and key bindings that were asked for before the end are written before the program goes. That holds for the window's close button, for the game's [`quit` command](portable-ui.md#quitting-and-the-close-button), and for signing out or shutting down on Windows and macOS. A drive that does not answer gets ten seconds. Then the window has long gone, and the program ends without the last save. The one before it stays readable. A graphics driver that still compiles shaders gets four seconds more.
+
 ## Crash reports
 
 A game that stops on an error writes a report to `crash-reports/` in the folder above. On Windows the player's message box names the file, and everywhere its output in a terminal does. Nothing is sent anywhere: whoever plays decides whether to pass the file on. The five newest reports are kept.
@@ -472,6 +474,8 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 `tests/e2e/desktop_backends.py` checks the [graphics backends](#graphics-backends) of an export. On Windows it plays the game on Vulkan and on Direct3D 12 with nothing added by hand, starts it again to see the cached shaders used, breaks each backend in turn and removes `dxcompiler.dll`. On any system it breaks every backend and checks that the player soon stops with the reasons.
 
+`tests/e2e/desktop_lifecycle.py` closes an export in every way a player can: by its menu, by the window with and without a question, and on Windows by signing out. It checks that the saves asked for just before are there. On Windows it runs on a desktop that nobody sees with Windows' own renderer, which takes about ten minutes. `LIFECYCLE_BACKEND=vulkan` takes the graphics card and one minute.
+
 `tests/e2e/desktop_split.py` authors `tests/fixtures/split.psy` and plays it in the desktop player with the keyboard and a scripted controller. It checks the two side-by-side views, a controller joining as player two, the `P2` action names, rumble reaching only player two's controller, and the seat kept across an unplug. It needs `target/release/engine`.
 
 `tests/e2e/desktop_stream.py` does the same for the 4,096-cell world of `tests/e2e/levels_stream.py`. It checks that every page and cell package is in `content/` with its web digest, plays a 1,500-tick walk headless and in the exported player, and plays the world in a window. The window run must cross cells without a level request, install pages and packages, draw far ground and stand-ins, and replay headless to its digest. A second run with one changed cell package still plays and replays. Both preview workers also draw the walk, complete from their first picture on.
@@ -493,7 +497,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 
 | Step | Effect |
 | --- | --- |
-| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. |
+| `{"wait": {"phase": "playing", "tick": 90, "frames": 5, "ms": 200, "node": "save"}}` | Any combination. `node` waits for an enabled interface node with that ID. Add `"windowMode":"windowed"` to wait for a completed window change, or `"streamed":true` to wait until the view has all its streamed cells, geometry pages and texture tiles. A step may take two minutes. `"within": 400` beside `wait` gives it that many seconds. |
 | `{"key": "KeyD", "down": true}` | Key down or up. `tap` presses and releases. `typed` supplies text. `shift`, `control`, `alt` and `meta` set modifiers for one step. To hold a side across steps, press `AltRight`, for example, then release it with `{"key":"AltRight","down":false}`. |
 | `{"pointer": "pointerdown", "x": 10, "y": 20, "button": 0}` | One pointer event in logical pixels. `click: [x, y]` moves, presses and releases. |
 | `{"press": "save"}` | Click the middle of an interface node, by ID. |
@@ -510,6 +514,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"loseAudio": true}` | Drop the sound device, as unplugging it does. The player opens the default device again. |
 | `{"loseDevice": true}` | Destroy the graphics device, as a driver reset does. The player must make a new one and go on. |
 | `{"capture": "frame.png"}` | Write the next presented frame. |
+| `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
 
 File names are relative to the script's folder.

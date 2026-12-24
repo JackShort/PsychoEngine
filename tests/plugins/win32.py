@@ -326,6 +326,25 @@ def crash(seconds, *command):
     return answered(behind(command), float(seconds))
 
 
+def driven(seconds, plan, *command):
+    """Send messages to a game that nobody sees. A step of the plan waits until a file exists, asks the
+    game to close, or asks and tells it what happens to the session or the power. Returns the answers and
+    the exit code, or None where the game had to be stopped."""
+    out, end = [], time.monotonic() + float(seconds)
+    with behind(command) as run:
+        for step in json.loads(plan):
+            while not Path(step.get("until", ".")).exists():
+                assert run.wait(.05) is None and time.monotonic() < end, (step, run.wait(0), out)
+            game = next((x for x in windows(run.pid) if x.kind != "#32770"), None)
+            if "close" in step:
+                game.close()
+            for message, a, b in step.get("ask", []):
+                # The end of a session may take five seconds.
+                out.append(game.ask(message, a, b, 5000))
+            time.sleep(step.get("rest", 0))
+        return dict(answers=out, code=run.wait(max(0, end - time.monotonic())))
+
+
 def answered(started, seconds):
     with started as run:
         end = time.monotonic() + seconds
@@ -354,4 +373,4 @@ if __name__ == "__main__":
         time.sleep(1)
         Path(out).write_text(json.dumps([code, screen()]), encoding="utf-8")
     else:
-        print(json.dumps({"message": message, "hidden": hidden, "crash": crash}[action](*rest)))
+        print(json.dumps({"message": message, "hidden": hidden, "crash": crash, "driven": driven}[action](*rest)))
