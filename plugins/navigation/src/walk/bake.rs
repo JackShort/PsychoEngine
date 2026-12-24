@@ -241,6 +241,10 @@ pub struct Mesh {
     /// Poses whose geometry is baked into walkability. A moving body
     /// belongs in the live index, never silently on a stale static surface.
     pub(super) fixed: BTreeMap<String, (Point, [f32; 4])>,
+    /// Baked XZ footprints `[minX, minZ, maxX, maxZ]` of each body in `fixed`, retained so
+    /// runtime rebaking can clear columns cleanly even if a breakable static body is completely
+    /// demolished (`replace_own(id, None)`).
+    pub(super) fixed_bounds: BTreeMap<String, [f32; 4]>,
     /// Set when the mesh joins the tiles of a streamed region.
     pub tiled: Option<Arc<super::tiles::Tiled>>,
 }
@@ -370,10 +374,15 @@ impl Mesh {
             }
         }
         let mut fixed = BTreeMap::new();
+        let mut fixed_bounds = BTreeMap::new();
         for (id, pose) in physics.poses() {
             let b = physics.body(id).unwrap();
             if b.kind == BodyKind::Static && !b.sensor && pose.enabled && !live.contains(id) {
-                fixed.insert(id.to_string(), (pose.translation, pose.rotation));
+                let p = (pose.translation, pose.rotation);
+                let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+                rebake::footprint(&b.shape, p, &mut rect);
+                fixed.insert(id.to_string(), p);
+                fixed_bounds.insert(id.to_string(), rect);
             }
         }
         let revision = if finalize {
@@ -457,6 +466,7 @@ impl Mesh {
             water_y,
             layers,
             fixed,
+            fixed_bounds,
             tiled: None,
         })
     }

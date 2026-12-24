@@ -57,6 +57,7 @@ struct Scene<'a> {
     def: &'a Def,
     /// The place of the entity.
     base: Motion,
+    terrain: &'a world::Terrain,
     tick: u32,
     log: &'a mut Log,
 }
@@ -64,9 +65,48 @@ impl Scene<'_> {
     fn roll(&self, part: usize, lane: u32) -> f32 {
         random(self.def.seed, IVec3::new(part as i32, self.tick as i32, 7), lane)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn tell_part(
+        &mut self,
+        kind: Kind,
+        at: Vec3,
+        size: f32,
+        volume: f32,
+        speed: f32,
+        cause: u32,
+        part: Option<usize>,
+        dir: Vec3,
+        water: bool,
+        floor_override: Option<f32>,
+    ) {
+        let wp = self.base.at(at);
+        let floor = floor_override.unwrap_or_else(|| {
+            self.terrain.height(wp.x, wp.z).max(self.base.t[1] + self.def.table.floor)
+        });
+        let (material, color) = match part.and_then(|i| self.def.table.parts.get(i)) {
+            Some(p) => (p.material, p.color),
+            None => (0, self.def.table.matter.color),
+        };
+        let d = dir.normalize_or_zero();
+        self.log.add(Break {
+            sequence: 0,
+            tick: self.tick,
+            target: self.id.to_owned(),
+            kind,
+            point: wp.to_array(),
+            size,
+            volume,
+            speed,
+            cause,
+            material,
+            floor,
+            color,
+            dir: d.to_array(),
+            water,
+        });
+    }
     fn tell(&mut self, kind: Kind, at: Vec3, size: f32, volume: f32, speed: f32, cause: u32) {
-        let point = self.base.at(at).to_array();
-        self.log.add(Break { sequence: 0, tick: self.tick, target: self.id.to_owned(), kind, point, size, volume, speed, cause });
+        self.tell_part(kind, at, size, volume, speed, cause, None, Vec3::Y, false, None);
     }
 }
 
@@ -95,7 +135,7 @@ impl Wreck {
             }
         }
         self.reshape = true;
-        s.tell(Kind::Crumble, middle, p.half.max_element(), p.volume, speed, self.cause);
+        s.tell_part(Kind::Crumble, middle, p.half.max_element(), p.volume, speed, self.cause, Some(part), Vec3::Y, false, None);
     }
     /// Let pieces go as one lump. They have left their places or another lump already.
     fn release(&mut self, s: &mut Scene<'_>, parts: Vec<u32>, from: Motion, speed: Vec3, spin: Vec3, free: bool) {
@@ -109,12 +149,14 @@ impl Wreck {
             self.holes.push((from.at(part.center).to_array(), part.half.length()));
             self.place[p as usize] = Place::Loose;
             self.lies.remove(&p);
+            self.rest_age.remove(&p);
         }
         let pivot = (sum / weight).as_vec3();
         let at = Motion { t: from.at(pivot).to_array(), q: from.q };
         let reach = parts.iter().map(|&p| (t.parts[p as usize].center - pivot).length() + t.parts[p as usize].half.length()).fold(0., f32::max);
         let volume = parts.iter().map(|&p| t.parts[p as usize].volume).sum();
-        s.tell(Kind::Loose, Vec3::from_array(at.t), reach, volume, speed.length(), self.cause);
+        let rep = parts.first().map(|&p| p as usize);
+        s.tell_part(Kind::Loose, Vec3::from_array(at.t), reach, volume, speed.length(), self.cause, rep, speed, false, None);
         self.groups.push(Group {
             id: self.next,
             parts,
@@ -127,6 +169,7 @@ impl Wreck {
             solid: false,
             free,
             thrown: false,
+            submerged: false,
             age: 0,
             quiet: 0,
         });
@@ -194,6 +237,36 @@ impl Wreck {
             reach += t.pitch * 0.5;
         }
         self.unsure = true;
+        // Optional Chaos-style strain propagation across adjacent standing joins.
+        let prop = s.def.traits.propagation;
+        if prop > 0.0 {
+            let mut extra = vec![0f32; t.parts.len()];
+            for i in 0..t.parts.len() {
+                if took[i] <= 1e-6 {
+                    continue;
+                }
+                for &j in &t.touch[i] {
+                    if self.cut.contains(&j) {
+                        continue;
+                    }
+                    let other = t.joins[j as usize].other(i);
+                    if self.stands(other) && !t.parts[other].low && self.worn[other] < 1. {
+                        let mult = support::cluster_multiplier(&t, j as usize, s.def.traits.cluster_strength);
+                        extra[other] += (took[i] * prop * 0.45) / mult;
+                    }
+                }
+            }
+            for (i, add) in extra.into_iter().enumerate() {
+                if add > 1e-6 && self.worn[i] < 1. {
+                    self.worn[i] = (self.worn[i] + add).min(1.);
+                    took[i] += add;
+                    if self.worn[i] >= 0.9999 {
+                        self.worn[i] = 1.;
+                        knocked.push(i);
+                    }
+                }
+            }
+        }
         let beam = (blow.to - blow.from).normalize_or_zero();
         for &i in &knocked {
             self.cut.extend(&t.touch[i]);
@@ -206,7 +279,8 @@ impl Wreck {
                 continue;
             }
             let close = 1. - (away[i].0 / blow.radius.max(0.05)).min(1.);
-            if s.roll(i, 1) < 0.2 + 0.45 * t.matter.brittleness * close {
+            let brittle = t.part_matter(i).brittleness;
+            if s.roll(i, 1) < 0.2 + 0.45 * brittle * close {
                 self.crumble(s, i, Motion::STILL, 0.);
                 continue;
             }
@@ -246,7 +320,7 @@ impl Wreck {
         if self.falling {
             // The lowest pieces give way one after the other, and all above comes down on them.
             for i in 0..count {
-                if self.stands(i) && t.parts[i].foot && !t.parts[i].low {
+                if self.stands(i) && self.is_anchored(&t, i) && !t.parts[i].low {
                     if s.roll(i, 8) < 0.22 {
                         self.cut.extend(&t.touch[i]);
                         self.crumble(s, i, Motion::STILL, 0.);
@@ -255,11 +329,21 @@ impl Wreck {
                 }
             }
         }
-        let carried = support::carry(&t, |i| self.stands(i), |j| !self.cut.contains(&(j as u32)));
+        let carried = support::carry_anchored(
+            &t,
+            |i| self.stands(i),
+            |j| !self.cut.contains(&(j as u32)),
+            |i| self.is_anchored(&t, i),
+        );
         // Only the worst go at a time. The next look sees what that did to the others.
         let over: Vec<(f32, usize)> = (0..t.joins.len())
             .filter(|&j| carried.force[j] > 0.)
-            .map(|j| (carried.force[j] / support::strength(&t, j, s.def.traits.reserve, self.firm(&t, j)), j))
+            .map(|j| {
+                (
+                    carried.force[j] / support::strength(&t, j, s.def.traits.reserve, self.firm(&t, j), s.def.traits.cluster_strength),
+                    j,
+                )
+            })
             .filter(|o| o.0 > 1.)
             .collect();
         let worst = over.iter().map(|o| o.0).fold(0., f32::max);
@@ -306,13 +390,14 @@ impl Wreck {
         let reach = |p: u32| t.parts[p as usize].reach(down);
         let front = g.parts.iter().map(|&p| reach(p)).fold(f32::MIN, f32::max);
         let volume = g.parts.iter().map(|&p| t.parts[p as usize].volume).sum::<f32>();
-        s.tell(Kind::Land, s.base.back(point), t.pitch, volume, hit, self.cause);
-        let crushes = CRUSHES * (1.35 - 0.6 * t.matter.brittleness);
-        let chance = if hit < crushes { 0. } else { (0.45 + (hit - crushes) / 9.).min(0.95) };
+        let rep = g.parts.first().map(|&p| p as usize);
+        s.tell_part(Kind::Land, s.base.back(point), t.pitch, volume, hit, self.cause, rep, normal, false, None);
         let parts = std::mem::take(&mut g.parts);
         let (mut gone, mut rest) = (0., vec![]);
         for p in parts {
             let i = p as usize;
+            let crushes = CRUSHES * (1.35 - 0.6 * t.part_matter(i).brittleness);
+            let chance = if hit < crushes { 0. } else { (0.45 + (hit - crushes) / 9.).min(0.95) };
             if chance > 0. && reach(p) >= front - t.pitch * 0.45 && s.roll(i, 20) < chance {
                 self.cut.extend(&t.touch[i]);
                 self.crumble(s, i, m, hit);
@@ -329,7 +414,9 @@ impl Wreck {
         for &p in &rest {
             for &j in &t.touch[p as usize] {
                 let join = &t.joins[j as usize];
-                if join.a == p as usize && inside.contains(&(join.b as u32)) && s.roll(j as usize, 21) < snap {
+                let mult = support::cluster_multiplier(&t, j as usize, s.def.traits.cluster_strength);
+                let chance = (snap / mult).clamp(0., 0.95);
+                if join.a == p as usize && inside.contains(&(join.b as u32)) && s.roll(j as usize, 21) < chance {
                     self.cut.insert(j);
                 }
             }
@@ -378,6 +465,7 @@ impl Wreck {
         for p in g.parts {
             self.place[p as usize] = Place::Rests;
             self.lies.insert(p, m);
+            self.rest_age.insert(p, 0);
         }
         self.reshape = true;
     }
@@ -398,7 +486,7 @@ impl Wreck {
         if t.parts[i].low {
             return;
         }
-        let force = (mass / t.mass[i]).min(3.) * ((hit - CRACKS * 0.5).max(0.) / 9.).powi(2) * (0.6 + 0.6 * t.matter.brittleness);
+        let force = (mass / t.mass[i]).min(3.) * ((hit - CRACKS * 0.5).max(0.) / 9.).powi(2) * (0.6 + 0.6 * t.part_matter(i).brittleness);
         self.worn[i] = (self.worn[i] + force).min(1.);
         self.unsure = true;
         if self.worn[i] >= 1. || self.place[i] == Place::Rests && s.roll(i, 26) < force {
@@ -509,23 +597,27 @@ impl Wreck {
             ..own
         })
     }
-    /// A convex body around a lump.
+    /// A compound convex body (or single convex hull fallback) around a lump.
     fn lump(&self, def: &Def, g: &Group, base: &Motion) -> Body {
         let t = &def.table;
-        let pivot = Vec3::from_array(g.pivot);
-        let points: Vec<Vec3> = g.parts.iter().flat_map(|&p| t.parts[p as usize].points.iter().map(|&v| v - pivot)).collect();
-        let shell = hull::around(&points);
+        let shape = lump_shape(def, g);
         let own = def.body.as_ref().map(|b| Body { layer: b.layer, mask: b.mask, surface: b.surface.clone(), ..Default::default() }).unwrap_or_default();
         let _ = base;
+        let (mut f_sum, mut r_sum, mut m_sum) = (0f32, 0f32, 0f32);
+        for &p in &g.parts {
+            let m = t.mass[p as usize];
+            let mat = t.part_matter(p as usize);
+            f_sum += mat.friction * m;
+            r_sum += mat.restitution * m;
+            m_sum += m;
+        }
+        let inv = if m_sum > 0. { 1. / m_sum } else { 0. };
         Body {
             kind: BodyKind::Dynamic,
-            shape: Shape::Convex {
-                vertices: shell.points.chunks_exact(3).map(|p| [p[0], p[1], p[2]].map(|v| v as f32 * 0.001)).collect(),
-                triangles: shell.triangles.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
-            },
-            mass: g.parts.iter().map(|&p| t.mass[p as usize]).sum::<f32>().min(1e6),
-            friction: t.matter.friction,
-            restitution: t.matter.restitution * 0.5,
+            shape,
+            mass: m_sum.clamp(0.1, 1e6),
+            friction: if inv > 0. { f_sum * inv } else { t.matter.friction },
+            restitution: (if inv > 0. { r_sum * inv } else { t.matter.restitution }) * 0.5,
             linear_damping: 0.03,
             angular_damping: 0.25,
             velocity: g.speed,
@@ -533,6 +625,57 @@ impl Wreck {
             group: if g.free { 0 } else { def.seed | 1 },
             ..own
         }
+    }
+}
+
+/// Build an accurate multi-convex `Shape::Compound` for a multi-part lump (falling back
+/// deterministically to a single convex hull if shells overlap past inset tolerance or exceed
+/// compound budgets). Each convex hull keeps a small clearance inset (`0.04`) relative to the
+/// static building mesh so departing chunks clear their openings cleanly without false snagging.
+fn lump_shape(def: &Def, g: &Group) -> Shape {
+    let t = &def.table;
+    let pivot = Vec3::from_array(g.pivot);
+    if g.parts.len() > 1 && g.parts.len() <= 128 {
+        for shrink in [0.05f32, 0.08] {
+            let mut parts = Vec::with_capacity(g.parts.len());
+            let (mut nv, mut nt) = (0usize, 0usize);
+            let mut fits = true;
+            for &id in &g.parts {
+                let p = &t.parts[id as usize];
+                nv += p.points.len();
+                nt += p.triangles.len();
+                if nv > 16_384 || nt > 32_768 {
+                    fits = false;
+                    break;
+                }
+                let c = p.center - pivot;
+                let vertices: Vec<[f32; 3]> = p
+                    .points
+                    .iter()
+                    .map(|&v| {
+                        let local = v - pivot;
+                        (c + (local - c) * (1. - shrink)).to_array()
+                    })
+                    .collect();
+                parts.push(Shape::Convex { vertices, triangles: p.triangles.clone() });
+            }
+            if fits {
+                let compound = Shape::Compound { parts };
+                if compound.validate().is_ok() {
+                    return compound;
+                }
+            }
+        }
+    }
+    let points: Vec<Vec3> = g
+        .parts
+        .iter()
+        .flat_map(|&p| t.parts[p as usize].points.iter().map(|&v| v - pivot))
+        .collect();
+    let shell = hull::around(&points);
+    Shape::Convex {
+        vertices: shell.points.chunks_exact(3).map(|p| [p[0], p[1], p[2]].map(|v| v as f32 * 0.001)).collect(),
+        triangles: shell.triangles.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect(),
     }
 }
 
@@ -577,7 +720,7 @@ impl Wrecks {
                 None => fresh.insert(Wreck::new(&def.table)),
             };
             let left = w.worn.iter().sum::<f32>();
-            w.strike(&mut Scene { id, def, base, tick: ctx.tick, log: &mut self.log }, blow, target.is_some());
+            w.strike(&mut Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log }, blow, target.is_some());
             if w.worn.iter().sum::<f32>() > left {
                 out.push(id.clone());
                 if let Some(w) = fresh {
@@ -602,7 +745,13 @@ impl Wrecks {
     /// Make a building whole again.
     pub fn repair(&mut self, ctx: &mut TickCtx<'_>, id: &str) -> Result<bool> {
         let (Some(def), Some(base)) = (self.defs.get(id), stand(ctx, id)) else { return Ok(false) };
-        let Some(w) = self.live.remove(id) else { return Ok(false) };
+        let had_playback = self.playbacks.remove(id).is_some();
+        let Some(w) = self.live.remove(id) else {
+            if had_playback && def.traits.collision && ctx.physics.piece_owner(id).is_some() {
+                ctx.physics.return_own(id, def.body.as_ref(), base.t, base.q)?;
+            }
+            return Ok(had_playback);
+        };
         let gone = w.groups.iter().map(|g| g.body(id)).filter(|b| ctx.physics.piece_owner(b).is_some()).collect();
         ctx.physics.remove_pieces(&gone)?;
         if w.broken && def.traits.collision {
@@ -611,16 +760,227 @@ impl Wrecks {
         Ok(true)
     }
 
-    /// Before the solver runs: see what still holds and give new lumps their bodies.
+    /// Solve structural load transfer and connectivity across all entities welded in active
+    /// Cluster Unions (`clusterGroup` / `union`). Returns the entity IDs settled by union passes.
+    fn settle_unions(&mut self, ctx: &TickCtx<'_>) -> BTreeSet<String> {
+        let mut handled = BTreeSet::new();
+        if self.unions.is_empty() {
+            return handled;
+        }
+        let defs = self.defs.clone();
+        let unions: Vec<(String, Vec<String>)> = self
+            .unions
+            .iter()
+            .filter(|(_, members)| members.len() >= 2)
+            .map(|(g, m)| (g.clone(), m.iter().cloned().collect()))
+            .collect();
+        for (_group, members) in unions {
+            // Skip dormant unions where no member is unsure.
+            let active = members.iter().any(|id| {
+                self.live.get(id).is_some_and(|w| {
+                    w.unsure && defs.get(id).is_some_and(|d| (ctx.tick ^ d.seed) % PACE == 0)
+                })
+            });
+            if !active {
+                continue;
+            }
+            let present: Vec<(String, Motion)> = members
+                .iter()
+                .filter_map(|id| defs.contains_key(id).then(|| stand(ctx, id).map(|m| (id.clone(), m))).flatten())
+                .collect();
+            if present.len() < 2 {
+                continue;
+            }
+            // Build unified node table over all standing pieces of every entity in this union.
+            let mut nodes: Vec<support::UnionNode> = Vec::new();
+            let mut node_owner: Vec<(usize, usize)> = Vec::new(); // (entity_slot, part_idx)
+            let mut world_boxes: Vec<(Vec3, Vec3)> = Vec::new();
+            let mut part_to_node: Vec<Vec<Option<usize>>> = Vec::with_capacity(present.len());
+            let mut edges: Vec<support::UnionEdge> = Vec::new();
+            // Track intra-entity edges `(edge_idx, entity_slot, join_idx)` for overload checking.
+            let mut intra_edges: Vec<(usize, usize, usize)> = Vec::new();
+
+            for (ei, (id, base)) in present.iter().enumerate() {
+                let def = &defs[id];
+                let t = &def.table;
+                let w = self.live.get(id);
+                let mut map = vec![None; t.parts.len()];
+                for (pi, p) in t.parts.iter().enumerate() {
+                    let stands = w.is_none_or(|w| w.stands(pi));
+                    if !stands {
+                        continue;
+                    }
+                    let ni = nodes.len();
+                    let anchored = w.map_or(p.foot, |w| w.is_anchored(t, pi));
+                    let center = base.at(p.center);
+                    // Conservative rotated world AABB for cross-entity seam discovery.
+                    let q = base.turn();
+                    let mut lo = Vec3::MAX;
+                    let mut hi = Vec3::MIN;
+                    for k in 0..8 {
+                        let corner = p.center + p.half * Vec3::new([-1., 1.][k & 1], [-1., 1.][(k >> 1) & 1], [-1., 1.][k >> 2]);
+                        let wp = (base.move_() + q * corner.as_dvec3()).as_vec3();
+                        lo = lo.min(wp);
+                        hi = hi.max(wp);
+                    }
+                    nodes.push(support::UnionNode { center, mass: t.mass[pi], anchored });
+                    node_owner.push((ei, pi));
+                    world_boxes.push((lo, hi));
+                    map[pi] = Some(ni);
+                }
+                for (ji, j) in t.joins.iter().enumerate() {
+                    if w.is_some_and(|w| w.cut.contains(&(ji as u32))) {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (map[j.a], map[j.b]) {
+                        let edge_idx = edges.len();
+                        edges.push(support::UnionEdge { a, b, area: j.area });
+                        intra_edges.push((edge_idx, ei, ji));
+                    }
+                }
+                part_to_node.push(map);
+            }
+            // Discover cross-entity touching seams between distinct entities in the union.
+            for ea in 0..present.len() {
+                let pitch_a = defs[&present[ea].0].table.pitch;
+                for eb in (ea + 1)..present.len() {
+                    let pitch_b = defs[&present[eb].0].table.pitch;
+                    let tol = (0.18 * pitch_a.min(pitch_b)).max(0.12);
+                    for &na in part_to_node[ea].iter().flatten() {
+                        let (alo, ahi) = world_boxes[na];
+                        for &nb in part_to_node[eb].iter().flatten() {
+                            let (blo, bhi) = world_boxes[nb];
+                            let gap = alo.max(blo) - ahi.min(bhi);
+                            if gap.x <= tol && gap.y <= tol && gap.z <= tol {
+                                let mut dims = [
+                                    (ahi.x.min(bhi.x) - alo.x.max(blo.x)).max(0.1),
+                                    (ahi.y.min(bhi.y) - alo.y.max(blo.y)).max(0.1),
+                                    (ahi.z.min(bhi.z) - alo.z.max(blo.z)).max(0.1),
+                                ];
+                                dims.sort_by(f32::total_cmp);
+                                let area = (dims[1] * dims[2]).max(0.05);
+                                edges.push(support::UnionEdge { a: na, b: nb, area });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let carried = support::carry_union(&nodes, &edges);
+            let any_broken = present.iter().any(|(id, _)| self.live.get(id).is_some_and(|w| w.broken));
+
+            // Apply overload cuts and unsupported detachments back to each member entity.
+            let mut per_entity_over: Vec<Vec<(f32, usize)>> = vec![vec![]; present.len()];
+            for (edge_idx, ei, ji) in intra_edges {
+                let f = carried.force[edge_idx];
+                if f <= 0. { continue; }
+                let def = &defs[&present[ei].0];
+                let firm = self.live.get(&present[ei].0).map_or(1.0, |w| w.firm(&def.table, ji));
+                let ratio = f / support::strength(&def.table, ji, def.traits.reserve, firm, def.traits.cluster_strength);
+                if ratio > 1. {
+                    per_entity_over[ei].push((ratio, ji));
+                }
+            }
+            for (ei, (id, base)) in present.iter().enumerate() {
+                let def = &defs[id];
+                let t = &def.table;
+                let loose: Vec<u32> = part_to_node[ei]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pi, opt)| opt.filter(|&ni| !carried.held[ni]).map(|_| pi as u32))
+                    .collect();
+                let worst = per_entity_over[ei].iter().map(|o| o.0).fold(0., f32::max);
+                let has_over = worst > 0. && any_broken;
+                if loose.is_empty() && !has_over {
+                    if let Some(w) = self.live.get_mut(id) {
+                        w.unsure = false;
+                        // Still check collapse threshold for broken members.
+                        if !w.falling && w.broken && w.left(t) <= def.traits.collapse {
+                            w.unsure = true;
+                        }
+                        if w.falling {
+                            w.unsure = true;
+                        }
+                    }
+                    handled.insert(id.clone());
+                    continue;
+                }
+                let w = self.live.entry(id.clone()).or_insert_with(|| Wreck::new(t));
+                w.unsure = false;
+                let mut s = Scene { id, def, base: *base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                if !w.falling && w.broken && w.left(t) <= def.traits.collapse {
+                    w.falling = true;
+                    let top = (0..t.parts.len()).filter(|&i| w.stands(i)).map(|i| t.parts[i].center.y + t.parts[i].half.y).fold(t.floor, f32::max);
+                    let volume = (0..t.parts.len()).filter(|&i| w.stands(i)).map(|i| t.parts[i].volume).sum();
+                    s.tell(Kind::Collapse, Vec3::Y * (t.floor + top) * 0.5, t.radius, volume, 0., w.cause);
+                }
+                if w.falling {
+                    for i in 0..t.parts.len() {
+                        if w.stands(i) && w.is_anchored(t, i) && !t.parts[i].low {
+                            if s.roll(i, 8) < 0.22 {
+                                w.cut.extend(&t.touch[i]);
+                                w.crumble(&mut s, i, Motion::STILL, 0.);
+                            }
+                            w.unsure = true;
+                        }
+                    }
+                }
+                if has_over {
+                    w.cut.extend(per_entity_over[ei].iter().filter(|o| o.0 >= worst * 0.8).map(|o| o.1 as u32));
+                    w.unsure = true;
+                }
+                for lump in w.lumps(t, &loose) {
+                    let k = lump[0] as usize;
+                    let lean = Vec3::new(s.roll(k, 10) - 0.5, 0., s.roll(k, 11) - 0.5) * 0.12;
+                    w.release(&mut s, lump, Motion::STILL, Vec3::ZERO, lean, false);
+                }
+                if !loose.is_empty() {
+                    w.unsure = true;
+                }
+                w.change();
+                handled.insert(id.clone());
+            }
+            // Any union member that broke wakes all partners for the next paced pass.
+            let still_unsure = present.iter().any(|(id, _)| self.live.get(id).is_some_and(|w| w.unsure));
+            if still_unsure {
+                for (id, _) in &present {
+                    if let Some(w) = self.live.get_mut(id) {
+                        w.unsure = true;
+                    }
+                }
+            }
+        }
+        handled
+    }
+
+    /// Before the solver runs: tick scheduled fields, solve Cluster Unions & local structural
+    /// support, and give new lumps their physics bodies.
     pub fn before(&mut self, ctx: &mut TickCtx<'_>, most: usize) -> Result<()> {
+        // Tick active scheduled Chaos-style spatial fields in deterministic ID order.
+        if !self.fields.is_empty() {
+            let due: Vec<ScheduledField> = self
+                .fields
+                .iter()
+                .filter(|sf| ctx.tick >= sf.start && ctx.tick <= sf.end)
+                .cloned()
+                .collect();
+            for sf in due {
+                let _ = self.apply_field_now(ctx, sf.target.as_deref(), &sf.field)?;
+            }
+            self.fields.retain(|sf| ctx.tick < sf.end);
+        }
+        let union_handled = self.settle_unions(ctx);
         let defs = self.defs.clone();
         let mut solid: usize = self.live.values().flat_map(|w| &w.groups).filter(|g| g.solid).count();
         for (id, w) in &mut self.live {
-            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
-            if w.unsure && (ctx.tick ^ def.seed) % PACE == 0 {
-                w.settle(&mut Scene { id, def, base, tick: ctx.tick, log: &mut self.log });
+            if self.playbacks.contains_key(id) {
+                continue;
             }
-            w.wake(&mut Scene { id, def, base, tick: ctx.tick, log: &mut self.log }, most.saturating_sub(solid));
+            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
+            if !union_handled.contains(id) && w.unsure && (ctx.tick ^ def.seed) % PACE == 0 {
+                w.settle(&mut Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log });
+            }
+            w.wake(&mut Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log }, most.saturating_sub(solid));
             let mut groups = std::mem::take(&mut w.groups);
             for g in &mut groups {
                 let name = g.body(id);
@@ -657,26 +1017,155 @@ impl Wrecks {
         Ok(())
     }
 
-    /// After the solver ran: follow the lumps, break up what landed and leave what lies still.
+    /// Convert strong external physics collisions into localized structural damage on both intact
+    /// and broken breakable models (matching UE Chaos `bEnableDamageFromCollision`).
+    fn external_impacts(&mut self, ctx: &TickCtx<'_>, min_impact_floor: f32) {
+        let events = ctx.physics.events();
+        if self.defs.is_empty() || events.is_empty() {
+            return;
+        }
+        // Keep the strongest contact per (breakable_entity, hitter) in deterministic order.
+        let mut strongest: BTreeMap<(String, String), (f32, f32, Vec3, Vec3)> = BTreeMap::new();
+        for e in events.iter().filter(|e| !e.sensor && e.phase != ContactPhase::End) {
+            for (id, on, side) in [(&e.a, &e.b, 1.0f32), (&e.b, &e.a, -1.0f32)] {
+                if on == world::physics::GROUND_ID {
+                    continue;
+                }
+                let Some(def) = self.defs.get(id) else {
+                    continue;
+                };
+                if !def.traits.impact_damage {
+                    continue;
+                }
+                // Own falling lumps already transfer crush damage via `bear()`.
+                if ctx.physics.piece_owner(on) == Some(id.as_str()) {
+                    continue;
+                }
+                let imp = e.impulse;
+                if imp <= min_impact_floor {
+                    continue;
+                }
+                let into = -(Vec3::from_array(e.normal) * side).normalize_or_zero();
+                let key = (id.clone(), on.clone());
+                let replace = strongest.get(&key).is_none_or(|prev| prev.0 < imp);
+                if replace {
+                    strongest.insert(key, (imp, e.closing_speed, Vec3::from_array(e.point), into));
+                }
+            }
+        }
+        if strongest.is_empty() {
+            return;
+        }
+        let defs = self.defs.clone();
+        for ((id, _hitter), (impulse, closing_speed, point, into)) in strongest {
+            let Some(def) = defs.get(&id) else { continue };
+            let res = def.table.matter.resistance.max(0.05);
+            let explicit = def.traits.impact_threshold.is_some() || def.traits.impact_scale.is_some();
+            if !explicit {
+                let min_speed = 2.0 * (0.4 + 0.6 * res);
+                if closing_speed < min_speed {
+                    continue;
+                }
+            }
+            let threshold = def
+                .traits
+                .impact_threshold
+                .unwrap_or_else(|| (def.table.typical_mass.sqrt() * 20.0 * res).clamp(5.0, 2000.0))
+                .max(min_impact_floor);
+            if impulse <= threshold {
+                continue;
+            }
+            let scale = def
+                .traits
+                .impact_scale
+                .unwrap_or_else(|| (0.0045 / res) * (closing_speed / 10.0).clamp(0.5, 4.0));
+            if scale <= 0.0 {
+                continue;
+            }
+            let cap = if def.traits.impact_scale.is_some() {
+                def.traits.health
+            } else {
+                (def.traits.health * 0.5).max(1.0)
+            };
+            let damage = ((impulse - threshold) * scale).min(cap);
+            if damage <= 1e-4 {
+                continue;
+            }
+            let radius = def
+                .traits
+                .impact_radius
+                .unwrap_or_else(|| (def.table.pitch * 1.25).clamp(0.35, 12.0));
+            let blow = Strike {
+                from: point,
+                to: point + into * (radius * 0.25),
+                radius,
+                damage,
+                impulse: Some(impulse),
+                cause: crate::events::HIT,
+            };
+            self.strike(ctx, Some(&id), &blow);
+        }
+    }
+
+    /// After the solver ran: apply external impact damage, follow loose lumps, break up what
+    /// landed, emit water splashes, and leave what lies still.
     pub fn after(&mut self, ctx: &mut TickCtx<'_>) -> Result<()> {
-        if self.live.values().all(|w| !w.moves()) {
+        self.after_with_config(ctx, 0.0, false)
+    }
+
+    pub fn after_with_config(&mut self, ctx: &mut TickCtx<'_>, min_impact_floor: f32, couple_ocean: bool) -> Result<()> {
+        self.external_impacts(ctx, min_impact_floor);
+        let any_removal = self.live.iter().any(|(id, w)| {
+            self.defs.get(id).is_some_and(|d| d.traits.remove_after_ticks > 0) && !w.rest_age.is_empty()
+        });
+        if !any_removal && self.live.values().all(|w| !w.moves()) {
+            self.tick_caches(ctx);
             return Ok(());
         }
         let defs = self.defs.clone();
         let struck = hits(ctx.physics);
         let pull = Vec3::from_array(ctx.physics.config().gravity);
+        let water_field = couple_ocean.then(|| ctx.water()).flatten();
+        let sim_time = ctx.tick as f32 / world::HZ as f32;
         let mut gone = BTreeSet::new();
         for (id, w) in &mut self.live {
-            if !w.moves() {
+            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
+            let removal_ticks = def.traits.remove_after_ticks;
+            let has_removal = removal_ticks > 0 && !w.rest_age.is_empty();
+            if !w.moves() && !has_removal {
                 continue;
             }
-            let (Some(def), Some(base)) = (defs.get(id), stand(ctx, id)) else { continue };
             let home = base.undo();
+            // Advance optional removal-on-sleep timers for resting chunks.
+            if has_removal {
+                let mut expired = Vec::new();
+                for (&p, age) in &mut w.rest_age {
+                    if w.place[p as usize] == Place::Rests {
+                        *age = age.saturating_add(1);
+                        if *age >= removal_ticks {
+                            expired.push(p);
+                        }
+                    }
+                }
+                if !expired.is_empty() {
+                    let mut s = Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                    for p in expired {
+                        w.rest_age.remove(&p);
+                        if let Some(at) = w.lies.get(&p).copied() {
+                            w.crumble(&mut s, p as usize, at, 0.);
+                        }
+                    }
+                    w.change();
+                }
+            }
             for (h, _) in w.heaps.iter_mut().zip(&def.table.mounds) {
                 h.showed = h.shows;
                 h.shows += (h.holds - h.shows).clamp(0., 0.025);
             }
             for i in 0..w.place.len() {
+                if let Place::Crumbles(0) = w.place[i] {
+                    w.rest_age.remove(&(i as u32));
+                }
                 match w.place[i] {
                     Place::Crumbles(0) => {
                         w.place[i] = Place::Gone;
@@ -686,7 +1175,7 @@ impl Wrecks {
                     _ => {}
                 }
             }
-            let mut s = Scene { id, def, base, tick: ctx.tick, log: &mut self.log };
+            let mut s = Scene { id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
             let ground = |p: Vec3| ctx.stage.terrain.height(p.x, p.z);
             for mut g in std::mem::take(&mut w.groups) {
                 g.was = g.at;
@@ -721,6 +1210,22 @@ impl Wrecks {
                         asleep = true;
                     }
                     g.at = home.after(&Motion::new(p.as_dvec3(), q));
+                }
+                // Water-entry splash detection for loose chunks plunging into ocean/water.
+                if let Some(water) = water_field {
+                    let wp = base.at(Vec3::from_array(g.at.t));
+                    if let Some(sample) = water.sample(wp, sim_time) {
+                        if wp.y <= sample.height && !g.submerged {
+                            g.submerged = true;
+                            let vol: f32 = g.parts.iter().map(|&p| def.table.parts[p as usize].volume).sum();
+                            let spd = Vec3::from_array(g.speed).length();
+                            let rep = g.parts.first().map(|&p| p as usize);
+                            let at_water = base.back(Vec3::new(wp.x, sample.height, wp.z));
+                            s.tell_part(Kind::Land, at_water, def.table.pitch, vol, spd, w.cause, rep, Vec3::Y, true, Some(sample.height));
+                        } else if wp.y > sample.height + 0.25 {
+                            g.submerged = false;
+                        }
+                    }
                 }
                 // A blow that has cooled down is no new one: the solver still pushes a deep contact.
                 let hard = hit.filter(|h| h.speed >= CRACKS && (g.parts.len() > 1 || h.speed >= CRUSHES * 0.75) && before.length() > CRACKS * 0.7);
@@ -763,7 +1268,590 @@ impl Wrecks {
             }
             w.change();
         }
-        ctx.physics.remove_pieces(&gone)
+        ctx.physics.remove_pieces(&gone)?;
+        self.tick_caches(ctx);
+        Ok(())
+    }
+
+    /// Submit an immediate or scheduled Chaos-style spatial field against one or all breakable
+    /// entities. Returns `(affected_or_field_id, effective_tick)`.
+    pub fn submit_field(
+        &mut self,
+        ctx: &mut TickCtx<'_>,
+        target: Option<&str>,
+        field: Field,
+    ) -> Result<(u32, u32)> {
+        let duration = field.duration.max(1);
+        if field.delay == 0 && duration == 1 {
+            let affected = self.apply_field_now(ctx, target, &field)?;
+            return Ok((affected, ctx.tick));
+        }
+        if self.fields.len() >= MAX_WRECK_FIELDS {
+            return Err("too many concurrent scheduled breakable fields".into());
+        }
+        self.next_field = self.next_field.saturating_add(1).max(1);
+        let id = self.next_field;
+        let start = ctx.tick.saturating_add(field.delay);
+        let end = start.saturating_add(duration - 1);
+        let mut stored = field;
+        stored.duration = duration;
+        self.fields.push(ScheduledField {
+            id,
+            target: target.map(str::to_owned),
+            start,
+            end,
+            field: stored,
+        });
+        Ok((id, start))
+    }
+
+    pub fn cancel_field(&mut self, id: u32) -> bool {
+        let before = self.fields.len();
+        self.fields.retain(|f| f.id != id);
+        self.fields.len() != before
+    }
+
+    pub fn scheduled_fields(&self) -> &[ScheduledField] {
+        &self.fields
+    }
+
+    /// Apply one tick of a Chaos-style spatial field immediately.
+    fn apply_field_now(
+        &mut self,
+        ctx: &mut TickCtx<'_>,
+        target: Option<&str>,
+        field: &Field,
+    ) -> Result<u32> {
+        let defs = self.defs.clone();
+        let targets: Vec<String> = match target {
+            Some(id) => defs.contains_key(id).then(|| vec![id.to_owned()]).unwrap_or_default(),
+            None => defs.keys().cloned().collect(),
+        };
+        let mut total_affected = 0u32;
+        for id in targets {
+            let (Some(def), Some(base)) = (defs.get(&id), stand(ctx, &id)) else { continue };
+            let t = &def.table;
+            // Quick coarse AABB/radius rejection when querying all buildings.
+            if target.is_none() && field.shape != FieldShape::Uniform {
+                let reach = field.extent[0].max(field.extent[1]).max(field.extent[2]);
+                let fp = Vec3::from_array(field.point);
+                let dist = match field.to {
+                    Some(to) if field.shape == FieldShape::Ray => {
+                        segment_point_distance(fp, Vec3::from_array(to), Vec3::from_array(base.t))
+                    }
+                    _ => fp.distance(Vec3::from_array(base.t)),
+                };
+                if dist > t.radius + reach + t.pitch {
+                    continue;
+                }
+            }
+
+            match field.mode {
+                FieldMode::Strain => {
+                    let per_tick = field.amount / field.duration.max(1) as f32;
+                    if per_tick <= 0. {
+                        continue;
+                    }
+                    let mut fresh = None;
+                    let w = match self.live.get_mut(&id) {
+                        Some(w) => w,
+                        None => fresh.insert(Wreck::new(t)),
+                    };
+                    let mut weights = vec![0f32; t.parts.len()];
+                    let mut sum_stand = 0f32;
+                    let mut any = false;
+                    for (i, p) in t.parts.iter().enumerate() {
+                        let wp = match w.place[i] {
+                            Place::Stands if !p.low => base.at(p.center),
+                            Place::Rests => w.lies.get(&(i as u32)).map_or(base.at(p.center), |m| base.at(m.at(p.center))),
+                            _ => continue,
+                        };
+                        let wt = field_weight(field, wp);
+                        if wt > 0. && w.worn[i] < 1. {
+                            weights[i] = wt;
+                            any = true;
+                            if w.stands(i) {
+                                sum_stand += wt;
+                            }
+                        }
+                    }
+                    if !any {
+                        continue;
+                    }
+                    w.cause = field.cause;
+                    let left = per_tick / def.traits.health;
+                    let mut knocked = Vec::new();
+                    let mut took = vec![0f32; t.parts.len()];
+                    let denom = if sum_stand > 0. { sum_stand } else { weights.iter().sum::<f32>().max(1e-6) };
+                    for (i, &wt) in weights.iter().enumerate().filter(|(_, wt)| **wt > 0.) {
+                        let share = t.share[i].max(1e-4);
+                        let gets = (left * wt / denom / share).min(1. - w.worn[i]);
+                        w.worn[i] += gets;
+                        took[i] = gets;
+                        if w.worn[i] >= 0.9999 {
+                            w.worn[i] = 1.;
+                            knocked.push(i);
+                        }
+                    }
+                    // Propagate strain if configured on entity.
+                    if def.traits.propagation > 0. {
+                        let mut extra = vec![0f32; t.parts.len()];
+                        for i in 0..t.parts.len() {
+                            if took[i] <= 1e-6 { continue; }
+                            for &j in &t.touch[i] {
+                                if w.cut.contains(&j) { continue; }
+                                let other = t.joins[j as usize].other(i);
+                                if w.stands(other) && !t.parts[other].low && w.worn[other] < 1. {
+                                    let mult = support::cluster_multiplier(t, j as usize, def.traits.cluster_strength);
+                                    extra[other] += (took[i] * def.traits.propagation * 0.45) / mult;
+                                }
+                            }
+                        }
+                        for (i, add) in extra.into_iter().enumerate() {
+                            if add > 1e-6 && w.worn[i] < 1. {
+                                w.worn[i] = (w.worn[i] + add).min(1.);
+                                if w.worn[i] >= 0.9999 {
+                                    w.worn[i] = 1.;
+                                    knocked.push(i);
+                                }
+                            }
+                        }
+                    }
+                    w.unsure = true;
+                    let mut s = Scene { id: &id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                    for &i in &knocked {
+                        w.cut.extend(&t.touch[i]);
+                    }
+                    for &i in &knocked {
+                        let p = &t.parts[i];
+                        if w.place[i] == Place::Rests {
+                            let at = w.lies[&(i as u32)];
+                            w.crumble(&mut s, i, at, 0.);
+                            continue;
+                        }
+                        let brittle = t.part_matter(i).brittleness;
+                        if s.roll(i, 1) < 0.2 + 0.4 * brittle * weights[i] {
+                            w.crumble(&mut s, i, Motion::STILL, 0.);
+                            continue;
+                        }
+                        let wp = base.at(p.center);
+                        let dir = field
+                            .direction
+                            .map(Vec3::from_array)
+                            .unwrap_or_else(|| (wp - Vec3::from_array(field.point)).normalize_or(Vec3::Y))
+                            .normalize_or(Vec3::Y);
+                        let speed = match field.impulse {
+                            Some(n) => (n * weights[i] / knocked.len().max(1) as f32 / t.mass[i]).min(40.),
+                            None => 4. + 4. * s.roll(i, 3),
+                        };
+                        let turn = (Vec3::new(s.roll(i, 4), s.roll(i, 5), s.roll(i, 6)) - 0.5) * (speed / p.half.max_element().max(0.3)).min(3.);
+                        w.release(&mut s, vec![i as u32], Motion::STILL, dir * speed, turn, false);
+                        w.groups.last_mut().unwrap().thrown = true;
+                    }
+                    if knocked.is_empty() {
+                        s.tell(Kind::Hit, base.back(Vec3::from_array(field.point)), field.extent[0], 0., 0., field.cause);
+                    } else {
+                        w.change();
+                    }
+                    total_affected += knocked.len().max(1) as u32;
+                    if let Some(w) = fresh {
+                        self.live.insert(id, w);
+                    }
+                }
+                FieldMode::Impulse | FieldMode::RadialVelocity => {
+                    let Some(w) = self.live.get_mut(&id) else { continue };
+                    let per_tick = field.amount / field.duration.max(1) as f32;
+                    let origin = Vec3::from_array(field.point);
+                    for g in &mut w.groups {
+                        let wp = base.at(Vec3::from_array(g.at.t));
+                        let wt = field_weight(field, wp);
+                        if wt <= 0. {
+                            continue;
+                        }
+                        let dir = if field.mode == FieldMode::RadialVelocity {
+                            (wp - origin).normalize_or(Vec3::Y)
+                        } else {
+                            field
+                                .direction
+                                .map(Vec3::from_array)
+                                .unwrap_or_else(|| (wp - origin).normalize_or(Vec3::Y))
+                                .normalize_or(Vec3::Y)
+                        };
+                        let mass: f32 = g.parts.iter().map(|&p| t.mass[p as usize]).sum::<f32>().max(0.1);
+                        let delta_v = if field.mode == FieldMode::RadialVelocity {
+                            dir * (per_tick * wt).clamp(-80., 80.)
+                        } else {
+                            dir * ((per_tick * wt) / mass).clamp(-80., 80.)
+                        };
+                        let v = (Vec3::from_array(g.speed) + delta_v).clamp_length_max(80.);
+                        g.speed = v.to_array();
+                        g.quiet = 0;
+                        if g.solid {
+                            let name = g.body(&id);
+                            let imp = (delta_v * mass).to_array();
+                            let _ = ctx.physics.apply(&name, BodyAction::Impulse(imp));
+                        }
+                        total_affected += 1;
+                    }
+                }
+                FieldMode::Crumble => {
+                    let mut fresh = None;
+                    let w = match self.live.get_mut(&id) {
+                        Some(w) => w,
+                        None => fresh.insert(Wreck::new(t)),
+                    };
+                    let mut hit_any = 0u32;
+                    let mut s = Scene { id: &id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                    for i in 0..t.parts.len() {
+                        if t.parts[i].low { continue; }
+                        let at = match w.place[i] {
+                            Place::Stands => Motion::STILL,
+                            Place::Rests => w.lies.get(&(i as u32)).copied().unwrap_or(Motion::STILL),
+                            _ => continue,
+                        };
+                        let wp = base.at(at.at(t.parts[i].center));
+                        if field_weight(field, wp) > 0. {
+                            w.cause = field.cause;
+                            w.worn[i] = 1.;
+                            w.cut.extend(&t.touch[i]);
+                            w.rest_age.remove(&(i as u32));
+                            w.crumble(&mut s, i, at, 0.);
+                            hit_any += 1;
+                        }
+                    }
+                    if hit_any > 0 {
+                        w.unsure = true;
+                        w.change();
+                        total_affected += hit_any;
+                        if let Some(w) = fresh {
+                            self.live.insert(id, w);
+                        }
+                    }
+                }
+                FieldMode::Anchor | FieldMode::ReleaseAnchor => {
+                    let pin = field.mode == FieldMode::Anchor;
+                    let mut fresh = None;
+                    let w = match self.live.get_mut(&id) {
+                        Some(w) => w,
+                        None => fresh.insert(Wreck::new(t)),
+                    };
+                    let mut changed = 0u32;
+                    for (i, p) in t.parts.iter().enumerate() {
+                        if !w.stands(i) || p.low { continue; }
+                        let wp = base.at(p.center);
+                        if field_weight(field, wp) > 0. && w.is_anchored(t, i) != pin {
+                            w.anchors.insert(i as u32, pin);
+                            changed += 1;
+                        }
+                    }
+                    if changed > 0 {
+                        w.unsure = true;
+                        if !pin {
+                            w.broken = true;
+                        }
+                        w.change();
+                        total_affected += changed;
+                        if let Some(w) = fresh {
+                            self.live.insert(id, w);
+                        }
+                    }
+                }
+                FieldMode::Wake => {
+                    let Some(w) = self.live.get_mut(&id) else { continue };
+                    let mut to_wake = Vec::new();
+                    for (&p, &m) in &w.lies {
+                        if w.place[p as usize] == Place::Rests && field_weight(field, base.at(m.at(t.parts[p as usize].center))) > 0. {
+                            to_wake.push(p);
+                        }
+                    }
+                    if !to_wake.is_empty() {
+                        let mut s = Scene { id: &id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                        for lump in w.lumps(t, &to_wake) {
+                            let at = w.lies[&lump[0]];
+                            w.release(&mut s, lump, at, Vec3::ZERO, Vec3::ZERO, true);
+                            total_affected += 1;
+                        }
+                        w.change();
+                    }
+                }
+                FieldMode::Sleep => {
+                    let Some(w) = self.live.get_mut(&id) else { continue };
+                    let mut gone = BTreeSet::new();
+                    let mut kept = Vec::new();
+                    let mut s = Scene { id: &id, def, base, terrain: &ctx.stage.terrain, tick: ctx.tick, log: &mut self.log };
+                    for g in std::mem::take(&mut w.groups) {
+                        if field_weight(field, base.at(Vec3::from_array(g.at.t))) > 0. {
+                            if g.solid {
+                                gone.insert(g.body(&id));
+                            }
+                            w.rest(&mut s, g);
+                            total_affected += 1;
+                        } else {
+                            kept.push(g);
+                        }
+                    }
+                    w.groups = kept;
+                    if !gone.is_empty() {
+                        ctx.physics.remove_pieces(&gone)?;
+                    }
+                    if total_affected > 0 {
+                        w.change();
+                    }
+                }
+                FieldMode::Repair => {
+                    // Partial spatial repair with physics overlap clearance checking so a restored
+                    // wall never traps players, vehicles, or external bodies.
+                    let Some(w) = self.live.get_mut(&id) else { continue };
+                    let mut candidates = Vec::new();
+                    for (i, p) in t.parts.iter().enumerate() {
+                        if w.place[i] == Place::Stands && w.worn[i] <= 0. {
+                            continue;
+                        }
+                        if matches!(w.place[i], Place::Loose) {
+                            continue;
+                        }
+                        let wp = base.at(p.center);
+                        if field_weight(field, wp) > 0. {
+                            candidates.push(i);
+                        }
+                    }
+                    if candidates.is_empty() {
+                        continue;
+                    }
+                    let own_layer = def.body.as_ref().map_or(1, |b| b.layer);
+                    let own_mask = def.body.as_ref().map_or(u32::MAX, |b| b.mask);
+                    let mut restored = 0u32;
+                    for i in candidates {
+                        let p = &t.parts[i];
+                        if w.place[i] != Place::Stands {
+                            let query = world::physics::PhysicsQuery::Overlap {
+                                shape: Shape::Box { half_extents: (p.half - Vec3::splat(0.01)).max(Vec3::splat(0.02)).to_array() },
+                                translation: base.at(p.center).to_array(),
+                                rotation: base.q,
+                                filter: world::physics::QueryFilter {
+                                    layer: own_layer,
+                                    mask: own_mask,
+                                    ignore: Some(id.clone()),
+                                    sensors: false,
+                                    terrain: false,
+                                    limit: 16,
+                                    hit_regions: false,
+                                },
+                            };
+                            let blocked = ctx
+                                .physics
+                                .query(&ctx.stage.terrain, &query)
+                                .map(|hits| {
+                                    hits.iter().any(|h| {
+                                        h.penetration > 0.01
+                                            && h.id != id
+                                            && ctx.physics.piece_owner(&h.id) != Some(id.as_str())
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if blocked {
+                                continue;
+                            }
+                            w.place[i] = Place::Stands;
+                            w.lies.remove(&(i as u32));
+                            w.rest_age.remove(&(i as u32));
+                        }
+                        w.worn[i] = 0.;
+                        restored += 1;
+                    }
+                    if restored > 0 {
+                        // Reconnect joins whose endpoints now both stand.
+                        let place = &w.place;
+                        w.cut.retain(|&j| {
+                            let join = &t.joins[j as usize];
+                            !(place[join.a] == Place::Stands && place[join.b] == Place::Stands)
+                        });
+                        w.falling = false;
+                        w.unsure = true;
+                        w.reshape = true;
+                        w.change();
+                        total_affected += restored;
+                    }
+                }
+            }
+        }
+        Ok(total_affected)
+    }
+    /// Live structural, strain, cluster, and collision hull inspection for `debug-draw` overlays
+    /// (Chaos `ConnectionGraph` / `Strain` / `Collision` debug parity). Works on intact and broken
+    /// models without mutating state.
+    pub(super) fn inspect(&self, id: &str, args: &serde_json::Value, ctx: &world::plugin::QueryCtx<'_>) -> serde_json::Value {
+        use serde_json::json;
+        let Some(def) = self.defs.get(id) else {
+            return json!({"available": false});
+        };
+        let t = &def.table;
+        let base = ctx
+            .poses
+            .get(id)
+            .map(|p| Motion { t: p.translation, q: p.rotation })
+            .unwrap_or(Motion::STILL);
+        let w = self.live.get(id);
+        let stands = |i: usize| w.map_or(true, |w| w.stands(i));
+        let joined = |j: usize| w.map_or(true, |w| !w.cut.contains(&(j as u32)));
+        let anchored = |i: usize| w.map_or(t.parts[i].foot, |w| w.is_anchored(t, i));
+        let carried = support::carry_anchored(t, stands, joined, anchored);
+
+        let want_lines = args.get("lines").and_then(|v| v.as_bool()).unwrap_or(true);
+        let want_hulls = args.get("hulls").and_then(|v| v.as_bool()).unwrap_or(true);
+        let want_clusters = args.get("clusters").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        let mut debug_lines: Vec<serde_json::Value> = Vec::new();
+        let mut parts_json = Vec::with_capacity(t.parts.len());
+        let mut world_centers = Vec::with_capacity(t.parts.len());
+
+        // Map loose part -> group motion so world centers track moving lumps.
+        let mut loose_motion: BTreeMap<usize, Motion> = BTreeMap::new();
+        if let Some(w) = w {
+            for g in &w.groups {
+                let m = g.motion(&g.at);
+                for &p in &g.parts {
+                    loose_motion.insert(p as usize, m);
+                }
+            }
+        }
+
+        for (i, p) in t.parts.iter().enumerate() {
+            let place = w.map_or(Place::Stands, |w| w.place[i]);
+            let state_name = match place {
+                Place::Stands => "stands",
+                Place::Loose => "loose",
+                Place::Rests => "rests",
+                Place::Crumbles(_) => "crumbles",
+                Place::Gone => "gone",
+            };
+            let local_m = match place {
+                Place::Loose => loose_motion.get(&i).copied().unwrap_or(Motion::STILL),
+                Place::Rests | Place::Crumbles(_) => w.and_then(|w| w.lies.get(&(i as u32)).copied()).unwrap_or(Motion::STILL),
+                _ => Motion::STILL,
+            };
+            let wc = base.at(local_m.at(p.center));
+            world_centers.push(wc);
+            let is_anc = anchored(i);
+            let worn = w.map_or(0.0, |w| w.worn[i]);
+            let mat = t.part_matter(i).name.as_str();
+            parts_json.push(json!({
+                "index": i,
+                "state": state_name,
+                "worn": worn,
+                "material": mat,
+                "anchored": is_anc,
+                "low": p.low,
+                "held": carried.held[i],
+                "cluster": p.cluster,
+                "center": wc.to_array(),
+            }));
+            if want_lines && is_anc && stands(i) {
+                debug_lines.push(json!({
+                    "from": (wc - Vec3::Y * 0.15).to_array(),
+                    "to": (wc + Vec3::Y * 0.15).to_array(),
+                    "color": [0.2, 0.75, 0.98],
+                    "kind": "anchor",
+                }));
+            }
+        }
+
+        let mut joins_json = Vec::with_capacity(t.joins.len());
+        let mut max_ratio = 0.0f32;
+        for (ji, j) in t.joins.iter().enumerate() {
+            let is_cut = !joined(ji) || !stands(j.a) || !stands(j.b);
+            let firm = w.map_or(1.0, |w| w.firm(t, ji));
+            let cap = support::strength(t, ji, def.traits.reserve, firm, def.traits.cluster_strength);
+            let force = if is_cut { 0.0 } else { carried.force[ji] };
+            let ratio = if is_cut { 0.0 } else { (force / cap.max(1e-4)).min(10.0) };
+            if ratio > max_ratio {
+                max_ratio = ratio;
+            }
+            joins_json.push(json!({
+                "index": ji,
+                "a": j.a,
+                "b": j.b,
+                "cut": is_cut,
+                "level": j.level,
+                "area": j.area,
+                "strength": cap,
+                "force": force,
+                "ratio": ratio,
+            }));
+            if want_lines && !is_cut {
+                let color = if want_clusters && t.levels > 0 {
+                    if j.level == t.levels {
+                        [0.95, 0.45, 0.15] // inter-cluster boundary seam
+                    } else {
+                        [0.25, 0.85, 0.75] // stronger intra-cluster bond
+                    }
+                } else if ratio >= 0.85 {
+                    [0.95, 0.15, 0.12]
+                } else if ratio >= 0.40 {
+                    [0.95, 0.72, 0.10]
+                } else {
+                    [0.15, 0.85, 0.25]
+                };
+                debug_lines.push(json!({
+                    "from": world_centers[j.a].to_array(),
+                    "to": world_centers[j.b].to_array(),
+                    "color": color,
+                    "kind": if want_clusters && t.levels > 0 { "cluster" } else { "join" },
+                    "ratio": ratio,
+                }));
+            }
+        }
+
+        let mut lumps_json = Vec::new();
+        if let Some(w) = w {
+            for g in &w.groups {
+                let center = base.at(Vec3::from_array(g.at.t));
+                let collider = if g.parts.len() > 1 && g.parts.len() <= 128 { "compound" } else { "convex" };
+                lumps_json.push(json!({
+                    "id": g.id,
+                    "parts": g.parts,
+                    "solid": g.solid,
+                    "collider": collider,
+                    "center": center.to_array(),
+                    "speed": g.speed,
+                    "age": g.age,
+                    "quiet": g.quiet,
+                }));
+                if want_lines && want_hulls {
+                    let r = g.parts.iter().map(|&p| t.parts[p as usize].half.max_element()).fold(0.25f32, f32::max);
+                    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                        debug_lines.push(json!({
+                            "from": (center - axis * r).to_array(),
+                            "to": (center + axis * r).to_array(),
+                            "color": [0.92, 0.32, 0.92],
+                            "kind": "hull",
+                        }));
+                    }
+                }
+            }
+        }
+
+        let union_group = self
+            .unions
+            .iter()
+            .find_map(|(name, members)| members.contains(id).then_some(name.as_str()));
+
+        json!({
+            "available": true,
+            "target": id,
+            "broken": w.is_some_and(|w| w.broken),
+            "falling": w.is_some_and(|w| w.falling),
+            "levels": t.levels,
+            "maxStressRatio": max_ratio,
+            "union": union_group,
+            "playback": self.playbacks.get(id).map(|p| json!({
+                "name": p.name, "tick": p.tick_f, "rate": p.rate, "paused": p.paused, "loop": p.looping
+            })),
+            "parts": parts_json,
+            "joins": joins_json,
+            "lumps": lumps_json,
+            "debugLines": debug_lines,
+        })
     }
     /// What an entity can still take and whether it stands.
     pub(super) fn condition(&self, id: &str) -> Option<Condition> {
@@ -798,4 +1886,54 @@ pub(super) struct Condition {
     pub top: f32,
     pub broken: bool,
     pub falling: bool,
+}
+
+fn segment_point_distance(a: Vec3, b: Vec3, p: Vec3) -> f32 {
+    let ab = b - a;
+    let l2 = ab.length_squared();
+    if l2 < 1e-10 {
+        return a.distance(p);
+    }
+    let t = ((p - a).dot(ab) / l2).clamp(0., 1.);
+    (a + ab * t).distance(p)
+}
+
+/// Evaluate normalized spatial field weight in `0..=1` at a world point `p`.
+fn field_weight(field: &Field, p: Vec3) -> f32 {
+    let o = Vec3::from_array(field.point);
+    let d = p - o;
+    let e = Vec3::from_array(field.extent);
+    let r = match field.shape {
+        FieldShape::Uniform => 0.0,
+        FieldShape::Sphere => {
+            if e.x <= 1e-5 { return 0.; }
+            d.length() / e.x
+        }
+        FieldShape::Box => {
+            if e.x <= 1e-5 || e.y <= 1e-5 || e.z <= 1e-5 { return 0.; }
+            (d.x / e.x).abs().max((d.y / e.y).abs()).max((d.z / e.z).abs())
+        }
+        FieldShape::Slab => {
+            let l2 = e.length_squared();
+            if l2 <= 1e-10 { return 0.; }
+            d.dot(e).abs() / l2
+        }
+        FieldShape::Cylinder => {
+            if e.x <= 1e-5 || e.y <= 1e-5 { return 0.; }
+            (d.x.hypot(d.z) / e.x).max((d.y / e.y).abs())
+        }
+        FieldShape::Ray => {
+            if e.x <= 1e-5 { return 0.; }
+            let to = field.to.map(Vec3::from_array).unwrap_or(o);
+            segment_point_distance(o, to, p) / e.x
+        }
+    };
+    if r > 1.0 {
+        return 0.0;
+    }
+    match field.falloff {
+        FieldFalloff::None => 1.0,
+        FieldFalloff::Linear => (1.0 - r).max(1e-3),
+        FieldFalloff::Quadratic => (1.0 - r).powi(2).max(1e-3),
+    }
 }

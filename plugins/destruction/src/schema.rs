@@ -36,8 +36,20 @@ pub const COMPONENT_NAMES: [&str; 10] = [
 fn is_false(value: &bool) -> bool {
     !value
 }
+fn is_true(value: &bool) -> bool {
+    *value
+}
 fn is_zero_u32(value: &u32) -> bool {
     *value == 0
+}
+fn is_zero_f32(value: &f32) -> bool {
+    *value == 0.0
+}
+fn default_one_f32() -> f32 {
+    1.0
+}
+fn is_one_f32(value: &f32) -> bool {
+    (*value - 1.0).abs() < 1e-6
 }
 fn default_true() -> bool {
     true
@@ -1157,11 +1169,54 @@ pub struct BreakableComponent {
     /// Make what still stands solid. An authored Body keeps its layers and is replaced once a
     /// piece is gone.
     pub collision: bool,
+    /// Automatically damage this model from strong physics collisions (matches UE Chaos default).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub impact_damage: bool,
+    /// Optional minimum normal impulse (N·s) for automatic collision damage. When unset, scales
+    /// automatically from piece mass and material resistance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_threshold: Option<f32>,
+    /// Optional damage per N·s above `impactThreshold`. When unset, scales from material resistance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_scale: Option<f32>,
+    /// Optional impact radius in metres around a collision contact (`None` uses 1.25 * piece pitch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact_radius: Option<f32>,
+    /// Automatically emit WebGPU cosmetic shard debris on breaks, crumbles, and hard landings.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub debris: bool,
+    /// Share of damage/shock propagated across neighboring joins (`0..=1`, default `0`).
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub propagation: f32,
+    /// Strength multiplier applied per hierarchy cluster level (default `1`).
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub cluster_strength: f32,
+    /// Optional ticks after which isolated resting single pieces dissolve into rubble (`0` = keep).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub remove_after_ticks: u32,
+    /// Optional shared union name welding multiple breakable entities into one structural graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_group: Option<String>,
 }
 
 impl Default for BreakableComponent {
     fn default() -> Self {
-        Self { model: String::new(), health: 1000., reserve: 2.5, collapse: 0.3, collision: true }
+        Self {
+            model: String::new(),
+            health: 1000.,
+            reserve: 2.5,
+            collapse: 0.3,
+            collision: true,
+            impact_damage: true,
+            impact_threshold: None,
+            impact_scale: None,
+            impact_radius: None,
+            debris: true,
+            propagation: 0.0,
+            cluster_strength: 1.0,
+            remove_after_ticks: 0,
+            cluster_group: None,
+        }
     }
 }
 
@@ -1173,6 +1228,32 @@ impl BreakableComponent {
         }
         if !(0.001..=1e9).contains(&c.health) || !(1.0..=1000.).contains(&c.reserve) || !(0.0..=1.).contains(&c.collapse) {
             return Err("destruction.Breakable needs health above 0, reserve of 1 or more and collapse in 0..=1".into());
+        }
+        if let Some(v) = c.impact_threshold
+            && (!v.is_finite() || !(0.0..=1e9).contains(&v))
+        {
+            return Err("destruction.Breakable.impactThreshold must be within [0, 1e9]".into());
+        }
+        if let Some(v) = c.impact_scale
+            && (!v.is_finite() || !(0.0..=1e6).contains(&v))
+        {
+            return Err("destruction.Breakable.impactScale must be within [0, 1e6]".into());
+        }
+        if let Some(v) = c.impact_radius
+            && (!v.is_finite() || !(0.05..=1e4).contains(&v))
+        {
+            return Err("destruction.Breakable.impactRadius must be within [0.05, 10000]".into());
+        }
+        if !c.propagation.is_finite() || !(0.0..=1.0).contains(&c.propagation) {
+            return Err("destruction.Breakable.propagation must be within [0, 1]".into());
+        }
+        if !c.cluster_strength.is_finite() || !(0.1..=100.0).contains(&c.cluster_strength) {
+            return Err("destruction.Breakable.clusterStrength must be within [0.1, 100]".into());
+        }
+        if let Some(ref g) = c.cluster_group
+            && !valid_id(g)
+        {
+            return Err(format!("destruction.Breakable.clusterGroup {g:?} is not a valid id"));
         }
         Ok(c)
     }

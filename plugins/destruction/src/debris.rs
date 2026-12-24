@@ -10,6 +10,7 @@ use crate::pages::Cursor;
 use crate::requests::{self, arg_bool, arg_f32, arg_u32, arg_vec3};
 use crate::schema::FragmentPolicyComponent;
 use crate::sim::CollectionRuntime;
+use crate::wreck::{Kind as WreckKind, Wrecks};
 use crate::{
     ABSENT, DEFAULT_DEBRIS_PACKETS, ID, MALFORMED, MAX_BONDS, MAX_DEBRIS_PACKETS, MAX_PARTS,
     NO_MATCH, RANGE, Reply, STALE,
@@ -394,11 +395,99 @@ fn collect_mut(
     Ok(written)
 }
 
-/// Publish up to `max_packets` (`<= MAX_DEBRIS_PACKETS`) GPU debris packets across all debris-enabled collections.
+/// Emit deterministic GPU cosmetic debris packets from `Wrecks` break events.
+fn append_wreck_packets(
+    wrecks: &Wrecks,
+    tick: u32,
+    cap: usize,
+    max_fragments: u32,
+    default_wind: f32,
+    atmosphere_field: Option<&dyn AtmosphereField>,
+    couple_atmosphere: bool,
+    out: &mut Vec<DebrisPacket>,
+) {
+    if out.len() >= cap || max_fragments == 0 {
+        return;
+    }
+    let mut remaining_chips = max_fragments;
+    for (row, _def, matter) in wrecks.debris_events() {
+        if out.len() >= cap || remaining_chips == 0 {
+            break;
+        }
+        if row.tick > tick || matches!(row.kind, WreckKind::Collapse) {
+            continue;
+        }
+        let lifetime = if row.water { 0.55f32 } else { 3.4f32 };
+        if (tick - row.tick) as f32 > lifetime * 60.0 + 1.0 {
+            continue;
+        }
+        let base_count = u32::from(matter.count).max(1);
+        let scale = match row.kind {
+            WreckKind::Crumble => 1.5,
+            WreckKind::Land => 1.0,
+            WreckKind::Loose => 0.75,
+            WreckKind::Hit => 0.5,
+            WreckKind::Collapse => 0.0,
+        };
+        let requested = ((base_count as f32 * scale).round() as u32).clamp(1, 32);
+        let admitted = requested.min(remaining_chips).min(32);
+        if admitted == 0 {
+            continue;
+        }
+        remaining_chips = remaining_chips.saturating_sub(admitted);
+
+        let rgb = if row.color != [0.0; 3] { row.color } else { matter.color };
+        let appearance = [rgb[0], rgb[1], rgb[2], f32::from(matter.style)];
+        let dir = Vec3::from_array(row.dir);
+        let boost = row.speed.clamp(0.5, 16.0) * 0.35;
+        let launch = [
+            dir.x * boost,
+            (dir.y * boost).max(1.8) + 0.6,
+            dir.z * boost,
+            (1.6 + row.size.clamp(0.1, 3.0) * 0.9 + row.speed * 0.12).min(12.0),
+        ];
+        let chip_radius = (0.045 + row.size.clamp(0.1, 4.0) * 0.025).clamp(0.035, 0.18);
+        let physics = [chip_radius, 9.5 + matter.brittleness * 6.0, 9.81, matter.restitution.clamp(0.05, 0.65)];
+        let cleanup = [4.6, 0.4, lifetime, 1.0];
+        let drift = if couple_atmosphere
+            && let Some(atmo) = atmosphere_field
+        {
+            let sample = atmo.sample(Vec3::from_array(row.point), row.tick as f32 / world::HZ as f32);
+            [sample.wind.x * default_wind, 1.0, sample.wind.z * default_wind]
+        } else {
+            [default_wind, 0.0, 0.0]
+        };
+        out.push(make_packet(
+            &row.target,
+            row.sequence,
+            row.tick,
+            row.point,
+            appearance,
+            matter.finish,
+            launch,
+            physics,
+            cleanup,
+            row.floor,
+            requested,
+            admitted,
+            2,
+            drift,
+            row.water,
+            lifetime,
+        ));
+    }
+}
+
+/// Publish up to `max_packets` (`<= MAX_DEBRIS_PACKETS`) GPU debris packets across all debris-enabled
+/// collections and breakable models.
+#[allow(clippy::too_many_arguments)]
 pub fn publish(
     collections: &mut BTreeMap<String, CollectionRuntime>,
+    wrecks: &Wrecks,
     tick: u32,
     max_packets: usize,
+    max_fragments: u32,
+    default_wind: f32,
     atmosphere_field: Option<&dyn AtmosphereField>,
     couple_atmosphere: bool,
 ) -> Result<Vec<DebrisPacket>, u32> {
@@ -408,7 +497,7 @@ pub fn publish(
         .filter(|(_, rt)| rt.has_debris())
         .map(|(id, _)| id.clone())
         .collect();
-    if active_ids.is_empty() || cap == 0 {
+    if cap == 0 {
         return Ok(Vec::new());
     }
     let count = active_ids.len();
@@ -430,23 +519,36 @@ pub fn publish(
             )?;
         }
     }
+    append_wreck_packets(
+        wrecks,
+        tick,
+        cap,
+        max_fragments,
+        default_wind,
+        atmosphere_field,
+        couple_atmosphere,
+        &mut packets,
+    );
     Ok(packets)
 }
 
 /// Pure read-only rebuild of derived GPU `debris_packets` after binary snapshot restore.
 pub fn rebuild_packets(
     collections: &BTreeMap<String, CollectionRuntime>,
+    wrecks: &Wrecks,
     tick: u32,
     max_packets: usize,
+    max_fragments: u32,
+    default_wind: f32,
 ) -> Vec<DebrisPacket> {
     let cap = max_packets.min(MAX_DEBRIS_PACKETS);
+    if cap == 0 {
+        return Vec::new();
+    }
     let active: Vec<&CollectionRuntime> = collections
         .values()
         .filter(|rt| rt.has_debris())
         .collect();
-    if active.is_empty() || cap == 0 {
-        return Vec::new();
-    }
     let count = active.len();
     let mut packets = Vec::with_capacity(cap.min(DEFAULT_DEBRIS_PACKETS));
     for (k, rt) in active.iter().enumerate() {
@@ -529,6 +631,16 @@ pub fn rebuild_packets(
             written += 1;
         }
     }
+    append_wreck_packets(
+        wrecks,
+        tick,
+        cap,
+        max_fragments,
+        default_wind,
+        None,
+        false,
+        &mut packets,
+    );
     packets
 }
 

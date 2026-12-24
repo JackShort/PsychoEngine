@@ -1038,6 +1038,7 @@ pub fn assemble_in(
         revision,
         layers,
         fixed: BTreeMap::new(),
+        fixed_bounds: BTreeMap::new(),
         water_y,
         tiled: Some(Arc::new(Tiled {
             origin,
@@ -1247,6 +1248,7 @@ pub fn update_in(
         revision,
         layers,
         fixed: BTreeMap::new(),
+        fixed_bounds: BTreeMap::new(),
         water_y,
         tiled: Some(Arc::new(Tiled {
             origin,

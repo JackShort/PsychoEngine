@@ -36,8 +36,12 @@ pub(super) struct Patch {
     /// Counts every tick on which the mesh changed. Zero is the bake.
     epoch: u32,
     worked: u32,
-    /// Baked bodies away from their baked pose. None is a disabled body.
+    /// Baked bodies away from their baked pose. None is a disabled or demolished body.
     fixed: BTreeMap<String, Option<Pose>>,
+    /// Latest applied physics `shape_version` for baked bodies whose collider shape changed in
+    /// place (e.g. a breakable building losing wall pieces or settling rubble).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shape_versions: BTreeMap<String, u64>,
     /// Emptied columns that still wait for their floors, by profile order.
     dirty: BTreeSet<(u8, usize)>,
     /// Columns whose spans offer their generated links again.
@@ -111,7 +115,7 @@ fn removed() -> Link {
     hop::generated(Kind::Passage, 0, 0, [0.; 3], [0.; 3], 0.)
 }
 /// Grow [minX,minZ,maxX,maxZ] over a shape at a pose.
-fn footprint(shape: &Shape, pose: Pose, out: &mut [f32; 4]) {
+pub(super) fn footprint(shape: &Shape, pose: Pose, out: &mut [f32; 4]) {
     let q = glam::Quat::from_array(pose.1).normalize();
     let o = Vec3::from(pose.0);
     let mut add = |p: Vec3, r: f32| {
@@ -505,12 +509,14 @@ impl Agents {
         let mut moved = vec![];
         for (id, baked) in &base.fixed {
             let applied = self.patch.fixed.get(id).copied().unwrap_or(Some(*baked));
+            let applied_ver = self.patch.shape_versions.get(id).copied().unwrap_or(0);
             let now = physics
                 .pose(id)
                 .filter(|p| p.enabled)
                 .map(|p| (p.translation, p.rotation));
-            if now != applied {
-                moved.push((id.as_str(), applied, now));
+            let now_ver = physics.shape_version(id);
+            if now != applied || now_ver != applied_ver {
+                moved.push((id.as_str(), applied, now, now_ver));
             }
         }
         let work = self.patch.busy() && self.patch.worked != self.tick;
@@ -529,13 +535,20 @@ impl Agents {
         let mut cleared = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
         if !moved.is_empty() {
             let mut rects = vec![];
-            for (id, old, new) in moved {
-                let shape = &physics.body(id).ok_or_else(|| format!("missing baked body {id}"))?.shape;
-                let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-                for pose in [old, new].into_iter().flatten() {
-                    footprint(shape, pose, &mut rect)
+            for (id, old, new, now_ver) in moved {
+                let mut rect = base
+                    .fixed_bounds
+                    .get(id)
+                    .copied()
+                    .unwrap_or([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+                if let Some(body) = physics.body(id) {
+                    for pose in [old, new].into_iter().flatten() {
+                        footprint(&body.shape, pose, &mut rect)
+                    }
                 }
-                rects.push(rect);
+                if rect[0] <= rect[2] && rect[1] <= rect[3] {
+                    rects.push(rect);
+                }
                 match new {
                     Some(pose) => fixed.insert(id.to_string(), pose),
                     None => fixed.remove(id),
@@ -544,6 +557,11 @@ impl Agents {
                     patch.fixed.remove(id);
                 } else {
                     patch.fixed.insert(id.to_string(), new);
+                }
+                if now_ver == 0 {
+                    patch.shape_versions.remove(id);
+                } else {
+                    patch.shape_versions.insert(id.to_string(), now_ver);
                 }
             }
             if !patch.busy() {

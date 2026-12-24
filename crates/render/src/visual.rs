@@ -716,6 +716,11 @@ struct Part {
     traced: Vec<bool>,
     /// Slot index in `Visuals::traced.instances` for dynamic TLAS refit.
     traced_slot: Option<usize>,
+    /// Per-joint `(joint_index, traced_slot)` dynamic TLAS slots for `Form::Broken` parts so
+    /// standing, falling, and resting building pieces cast real-time traced GI/reflections/shadows.
+    broken_traced: Vec<(usize, usize)>,
+    /// Last `(traced_sent, pieces_version, active)` sent for `broken_traced` (0 updates at rest).
+    broken_told: Option<(u64, u64, bool)>,
     /// Rigid shadow fingerprint from the previous frame for driven parts, and
     /// frames remaining in the dynamic shadow bucket after a change.
     last_shadow_stamp: u64,
@@ -755,6 +760,12 @@ impl Part {
             && controlled
         {
             updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+        }
+        if !self.broken_traced.is_empty() {
+            self.broken_told = None;
+            for &(_, slot) in &self.broken_traced {
+                updates.push(crate::traced::DynamicUpdate { slot, world: Mat4::IDENTITY, tint: Vec3::ONE, emission: 0., active: false });
+            }
         }
     }
 }
@@ -1023,6 +1034,8 @@ impl Root {
                 tress: 0.,
                 traced: vec![],
                 traced_slot: None,
+                broken_traced: vec![],
+                broken_told: None,
                 last_shadow_stamp: 0,
                 last_non_lod_stamp: 0,
                 dynamic_ttl: 0,
@@ -1982,7 +1995,7 @@ impl Planner {
             let mut pelvis_drop = 0f32;
             for (part_index, part) in root.parts.iter_mut().enumerate() {
                 if !part.stands(&state) {
-                    part.withdraw(root.controller.is_some(), self.traced_sent, &mut self.traced_updates);
+                    part.withdraw(root.controller.is_some() || root.breaks, self.traced_sent, &mut self.traced_updates);
                     continue;
                 }
                 part.gone = None;
@@ -2306,14 +2319,15 @@ impl Planner {
                     part.tress = 0.;
                 }
                 let tint = Vec3::from_slice(&part.finish.color[..3]) * Vec3::from_array(state.tint);
-                let part_traced_active = part.traced_slot.is_some()
+                let has_traced = part.traced_slot.is_some() || (!part.broken_traced.is_empty() && broken.is_some());
+                let part_traced_active = has_traced
                     && state.opacity >= 0.9999
                     && world.is_finite()
                     && world.determinant().abs() >= 1e-12
                     && (0..part.traced.len().min(32)).all(|i| !part.traced[i] || (section_mask & (1u32 << i)) != 0);
                 part.told = part.told.filter(|t| rests && t.1 == part_traced_active);
                 if let Some(slot) = part.traced_slot
-                    && root.controller.is_some()
+                    && (root.controller.is_some() || root.breaks)
                     && part.told.get_or_insert((self.traced_sent, part_traced_active)).0 >= self.traced_sent
                 {
                     self.traced_updates.push(crate::traced::DynamicUpdate {
@@ -2323,6 +2337,34 @@ impl Planner {
                         emission: part.emission * state.emission,
                         active: part_traced_active,
                     });
+                }
+                if let Some(pieces) = broken
+                    && !part.broken_traced.is_empty()
+                {
+                    let unchanged = rests
+                        && part.broken_told.is_some_and(|(sent, ver, act)| {
+                            sent < self.traced_sent && ver == pieces.version && act == part_traced_active
+                        });
+                    if !unchanged {
+                        part.broken_told = Some((self.traced_sent, pieces.version, part_traced_active));
+                        let itint = traced::instance_tint(part, Vec3::from_array(state.tint));
+                        let em = part.emission * state.emission;
+                        for &(joint, slot) in &part.broken_traced {
+                            let jm = pieces.joints.get(joint).copied().unwrap_or(Mat4::ZERO);
+                            let pw = world * jm;
+                            let active = part_traced_active
+                                && jm != Mat4::ZERO
+                                && pw.is_finite()
+                                && pw.determinant().abs() >= 1e-12;
+                            self.traced_updates.push(crate::traced::DynamicUpdate {
+                                slot,
+                                world: if active { pw } else { Mat4::IDENTITY },
+                                tint: itint,
+                                emission: em,
+                                active,
+                            });
+                        }
+                    }
                 }
                 // First work out the pieces that are not known from the last frame.
                 fresh.clear();

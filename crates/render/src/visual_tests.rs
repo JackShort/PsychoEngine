@@ -4197,3 +4197,82 @@ fn a_part_moves_only_with_something_above_it_however_deep_it_lies() {
         assert!(moves(&p), "{n}");
     }
 }
+
+#[test]
+fn broken_models_trace_rigid_pieces_dynamically_in_tlas() {
+    use art::visual::{ModelVertex, Skin};
+    let p = project(json!([
+        {"id":"house","name":"House","components":{"Visual":{
+            "kind":"model","asset":"house","form":"whole",
+            "parts":[{"kind":"model","asset":"house.broken","form":"broken"}]
+        }}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    // Whole model (slot 0): 1 large rigid triangle.
+    let v_whole = g.vertices.len() as u32;
+    for pos in [[-2., 0., 0.], [2., 0., 0.], [0., 4., 0.]] {
+        g.vertices.push(ModelVertex::new(pos.into(), Vec3::Z, glam::Vec2::ZERO));
+    }
+    let i_whole = g.indices.len() as u32;
+    g.indices.extend([v_whole, v_whole + 1, v_whole + 2]);
+    m.visuals.models.push(Model {
+        source: "house".into(),
+        pieces: vec![Piece { first: i_whole, count: 3, min: [-2., 0., -0.1], max: [2., 4., 0.1], ..Default::default() }],
+        ..Default::default()
+    });
+    // Broken model (slot 1): 2 rigid skinned pieces (joint 0 and joint 1).
+    let i_broken = g.indices.len() as u32;
+    for (joint, x0) in [(0u16, -2.0f32), (1u16, 0.5f32)] {
+        let base = g.vertices.len() as u32;
+        for pos in [[x0, 0., 0.], [x0 + 1.5, 0., 0.], [x0 + 0.75, 2.0, 0.]] {
+            let mut v = ModelVertex::new(pos.into(), Vec3::Z, glam::Vec2::ZERO);
+            v.joints[0] = joint;
+            g.vertices.push(v);
+        }
+        g.indices.extend([base, base + 1, base + 2]);
+    }
+    m.visuals.models.push(Model {
+        source: "house.broken".into(),
+        pieces: vec![Piece { first: i_broken, count: 6, min: [-2., 0., -0.1], max: [2., 2., 0.1], skin: Some(0), ..Default::default() }],
+        rig: art::visual::Rig {
+            nodes: (0..2).map(|i| Node { name: format!("piece{i}"), ..Default::default() }).collect(),
+            skins: vec![Skin { joints: vec![0, 1], inverse: vec![Mat4::IDENTITY.to_cols_array(); 2] }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    m.visuals.slots = vec![0, 1];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let lib = plan.trace(&m.visuals, &m.traced, &g, 10_000);
+    // Whole part has 1 active TLAS slot; broken part has 2 initially-inactive rigid piece slots.
+    let whole_part = &plan.roots[0].parts[0];
+    let broken_part = &plan.roots[0].parts[1];
+    assert!(whole_part.traced_slot.is_some());
+    assert_eq!(broken_part.broken_traced.len(), 2);
+    let mut mesh = crate::traced::assemble(&[&lib], 0);
+    assert_eq!(mesh.placed.iter().filter(|p| p.active).count(), 1, "only whole model active while intact");
+
+    // Break the house: piece 0 moves down, piece 1 crumbles to Mat4::ZERO.
+    let broken_state = Presentation {
+        pieces: Some(world::visual::Pieces {
+            version: 101,
+            joints: vec![Mat4::from_translation(Vec3::new(0., -1., 0.)), Mat4::ZERO].into(),
+        }),
+        ..Default::default()
+    };
+    plan.extract(&m.visuals, &camera(), 0.0, true, false, 16, None, |_| Some(broken_state.clone()));
+    plan.traced_sent += 1;
+    let updates = plan.traced_updates.clone();
+    assert!(!updates.is_empty());
+    let top = mesh.refit_instances(0, &updates);
+    assert!(top.is_some(), "breaking a building must refit TLAS");
+    // Whole slot withdrew; piece 0 is active at new matrix; piece 1 (Mat4::ZERO) is inactive!
+    assert_eq!(mesh.placed.iter().filter(|p| p.active).count(), 1);
+    let active_p = mesh.placed.iter().find(|p| p.active).unwrap();
+    assert!((active_p.world.w_axis.y - (-1.0)).abs() < 1e-4, "{:?}", active_p.world);
+
+    // At rest (same pieces.version, advancing = false): zero redundant TLAS updates!
+    plan.extract(&m.visuals, &camera(), 0.0, false, false, 16, None, |_| Some(broken_state.clone()));
+    assert!(plan.traced_updates.is_empty(), "settled broken building must emit zero TLAS updates");
+}

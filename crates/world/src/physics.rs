@@ -1040,6 +1040,10 @@ struct Snapshot {
     /// Bodies that came off an entity, see `pieces`.
     #[serde(default, rename = "pieceOwners", skip_serializing_if = "BTreeMap::is_empty")]
     piece_owners: BTreeMap<String,String>,
+    /// Monotonic revision per entity bumped when `replace_own` / `return_own` mutates its collider
+    /// shape in place (used by navigation runtime rebaking to detect broken walls and rubble).
+    #[serde(default, rename = "shapeVersions", skip_serializing_if = "BTreeMap::is_empty")]
+    shape_versions: BTreeMap<String, u64>,
     events: Vec<ContactEvent>,
     /// Joints broken during the most recent physics tick, in joint index order.
     #[serde(default, rename = "brokenJoints", skip_serializing_if = "Vec::is_empty")]

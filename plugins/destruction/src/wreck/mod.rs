@@ -6,14 +6,16 @@
 //! health of the whole. A worn-out piece flies off or crumbles, the loads find new ways to the
 //! ground, and what they break or miss comes down as well. Loose pieces are bodies of the game's
 //! own physics. They break up where they land, come to rest and then cost nothing again.
+mod cache;
 mod fall;
 pub mod hull;
 mod script;
 mod support;
-mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 
+pub use cache::CacheTrack;
 pub use script::{command, methods, query};
 use crate::entity_key;
 use crate::schema::BreakableComponent;
@@ -84,8 +86,8 @@ impl Motion {
 
 /// What is known about a breakable entity before anything happens to it.
 pub struct Def {
-    table: Arc<Table>,
-    traits: BreakableComponent,
+    pub(crate) table: Arc<Table>,
+    pub(crate) traits: BreakableComponent,
     /// The body that the scene gave it.
     body: Option<Body>,
     seed: u32,
@@ -126,6 +128,9 @@ struct Group {
     /// A blow threw it out of its place.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     thrown: bool,
+    /// Currently below the ocean/water surface for one-shot splash emission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    submerged: bool,
     age: u32,
     quiet: u32,
 }
@@ -172,6 +177,12 @@ struct Wreck {
     /// Middles and reaches of what gave way, until what lay on it has fallen after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     holes: Vec<([f32; 3], f32)>,
+    /// Runtime anchor overrides from Anchor Fields (`true` = pinned, `false` = released).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    anchors: BTreeMap<u32, bool>,
+    /// Ticks each resting piece has lain still, for optional removal-on-sleep into rubble.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rest_age: BTreeMap<u32, u32>,
     cause: u32,
     #[serde(skip)]
     still: OnceLock<Arc<[Mat4]>>,
@@ -189,8 +200,13 @@ impl Wreck {
     fn stands(&self, part: usize) -> bool {
         self.place[part] == Place::Stands
     }
+    pub(super) fn is_anchored(&self, t: &Table, part: usize) -> bool {
+        self.anchors.get(&(part as u32)).copied().unwrap_or(t.parts[part].foot)
+    }
     fn moves(&self) -> bool {
-        !self.groups.is_empty() || self.place.iter().any(|p| matches!(p, Place::Crumbles(_))) || self.heaps.iter().any(|h| h.shows != h.holds || h.shows != h.showed)
+        !self.groups.is_empty()
+            || self.place.iter().any(|p| matches!(p, Place::Crumbles(_)))
+            || self.heaps.iter().any(|h| h.shows != h.holds || h.shows != h.showed)
     }
     /// The share of the health that is left.
     fn left(&self, t: &Table) -> f32 {
@@ -268,6 +284,30 @@ pub struct Break {
     /// Metres per second.
     pub speed: f32,
     pub cause: u32,
+    /// Material slot index in the target's table (`0` for single-material models).
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub material: u16,
+    /// World Y height of the landing floor below this event for GPU debris bounce.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub floor: f32,
+    /// Linear RGB tint for GPU cosmetic shards (`[0,0,0]` falls back to material default).
+    #[serde(default, skip_serializing_if = "is_zero_vec3")]
+    pub color: [f32; 3],
+    /// Outward launch direction hint in world space for GPU cosmetic shards.
+    #[serde(default, skip_serializing_if = "is_zero_vec3")]
+    pub dir: [f32; 3],
+    /// True when a loose lump plunged into water (emits splash droplets on the GPU).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub water: bool,
+}
+fn is_zero_u16(v: &u16) -> bool {
+    *v == 0
+}
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+fn is_zero_vec3(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Log {
@@ -285,12 +325,117 @@ impl Log {
     }
 }
 
+/// Spatial shape of a Chaos-style runtime field on breakable models.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FieldShape {
+    Uniform,
+    #[default]
+    Sphere,
+    Box,
+    Slab,
+    Cylinder,
+    Ray,
+}
+
+/// Spatial falloff curve from field center (`0`) to outer boundary (`1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FieldFalloff {
+    None,
+    Linear,
+    #[default]
+    Quadratic,
+}
+
+/// Operation performed by a runtime field on breakable pieces and active lumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FieldMode {
+    #[default]
+    Strain,
+    Impulse,
+    RadialVelocity,
+    Crumble,
+    Anchor,
+    ReleaseAnchor,
+    Wake,
+    Sleep,
+    Repair,
+}
+
+/// Immediate or scheduled Chaos-style spatial field targeting one or all breakable entities.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Field {
+    pub shape: FieldShape,
+    pub mode: FieldMode,
+    pub falloff: FieldFalloff,
+    pub point: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<[f32; 3]>,
+    pub extent: [f32; 3],
+    pub amount: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impulse: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<[f32; 3]>,
+    pub cause: u32,
+    pub delay: u32,
+    pub duration: u32,
+}
+impl Default for Field {
+    fn default() -> Self {
+        Self {
+            shape: FieldShape::Sphere,
+            mode: FieldMode::Strain,
+            falloff: FieldFalloff::Quadratic,
+            point: [0.; 3],
+            to: None,
+            extent: [3., 3., 3.],
+            amount: 0.,
+            impulse: None,
+            direction: None,
+            cause: 0,
+            delay: 0,
+            duration: 1,
+        }
+    }
+}
+
+/// Active scheduled field waiting for or spanning multiple simulation ticks.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduledField {
+    pub id: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub start: u32,
+    pub end: u32,
+    pub field: Field,
+}
+
+/// Maximum concurrent scheduled fields across breakable models.
+const MAX_WRECK_FIELDS: usize = 64;
+
 /// All breakable entities of a running game.
 #[derive(Clone, Default)]
 pub struct Wrecks {
     defs: Arc<BTreeMap<String, Def>>,
     live: BTreeMap<String, Wreck>,
     log: Log,
+    fields: Vec<ScheduledField>,
+    next_field: u32,
+    /// Cross-entity Cluster Unions (`group_name -> sorted member entity IDs`).
+    unions: BTreeMap<String, BTreeSet<String>>,
+    /// True once runtime `union` / `unweld` diverged from authored `cluster_group` defaults.
+    unions_dirty: bool,
+    /// Recorded or imported deterministic destruction cache tracks (`name -> track`).
+    caches: BTreeMap<String, cache::CacheTrack>,
+    /// Active cache recorders keyed by breakable entity ID.
+    recorders: BTreeMap<String, cache::Recorder>,
+    /// Active zero-physics cache playbacks keyed by breakable entity ID.
+    playbacks: BTreeMap<String, cache::Playback>,
 }
 impl std::fmt::Debug for Wrecks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -341,12 +486,16 @@ fn define(project: &Project, e: &Entity, known: &mut Vec<(String, Mat4, Arc<Tabl
 impl Wrecks {
     pub fn from_project(project: &Project) -> Result<Self> {
         let (mut defs, mut known) = (BTreeMap::new(), vec![]);
+        let mut unions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for e in &project.scene.entities {
             if let Some(def) = define(project, e, &mut known).map_err(|m| format!("entity {} destruction.Breakable: {m}", e.id))? {
+                if let Some(ref g) = def.traits.cluster_group {
+                    unions.entry(g.clone()).or_default().insert(e.id.clone());
+                }
                 defs.insert(e.id.clone(), def);
             }
         }
-        Ok(Self { defs: Arc::new(defs), ..Default::default() })
+        Ok(Self { defs: Arc::new(defs), unions, ..Default::default() })
     }
     /// What is wrong with the breakable entities, as entity and message.
     pub fn check(project: &Project) -> Vec<(String, String)> {
@@ -354,9 +503,18 @@ impl Wrecks {
         project.scene.entities.iter().filter_map(|e| define(project, e, &mut known).err().map(|m| (e.id.clone(), m))).collect()
     }
     pub fn is_empty(&self) -> bool {
-        self.live.is_empty() && self.log.sequence == 0
+        self.live.is_empty()
+            && self.log.sequence == 0
+            && self.fields.is_empty()
+            && !self.unions_dirty
+            && self.caches.is_empty()
+            && self.recorders.is_empty()
+            && self.playbacks.is_empty()
     }
     pub fn pieces(&self, entity: &str, alpha: f32) -> Option<Pieces> {
+        if let Some(cached) = self.playback_pieces(entity, alpha) {
+            return cached;
+        }
         let w = self.live.get(entity).filter(|w| w.broken)?;
         let t = &self.defs.get(entity)?.table;
         let high = u64::from(w.version) << 32;
@@ -367,10 +525,58 @@ impl Wrecks {
         })
     }
     pub fn save(&self) -> Vec<u8> {
-        serde_json::to_vec(&(&self.live, &self.log)).unwrap_or_default()
+        let v1_only = self.fields.is_empty()
+            && self.next_field == 0
+            && !self.unions_dirty
+            && self.caches.is_empty()
+            && self.recorders.is_empty()
+            && self.playbacks.is_empty();
+        if v1_only {
+            serde_json::to_vec(&(&self.live, &self.log)).unwrap_or_default()
+        } else {
+            serde_json::to_vec(&serde_json::json!({
+                "v": 2,
+                "live": &self.live,
+                "log": &self.log,
+                "fields": &self.fields,
+                "nextField": self.next_field,
+                "unions": self.unions_dirty.then_some(&self.unions),
+                "caches": &self.caches,
+                "recorders": &self.recorders,
+                "playbacks": &self.playbacks,
+            }))
+            .unwrap_or_default()
+        }
     }
     pub fn load(&mut self, bytes: &[u8]) -> Result<()> {
-        let (live, log): (BTreeMap<String, Wreck>, Log) = serde_json::from_slice(bytes).map_err(|e| format!("breakable models: {e}"))?;
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            V1(BTreeMap<String, Wreck>, Log),
+            V2 {
+                live: BTreeMap<String, Wreck>,
+                log: Log,
+                #[serde(default)]
+                fields: Vec<ScheduledField>,
+                #[serde(default, rename = "nextField")]
+                next_field: u32,
+                #[serde(default)]
+                unions: Option<BTreeMap<String, BTreeSet<String>>>,
+                #[serde(default)]
+                caches: BTreeMap<String, cache::CacheTrack>,
+                #[serde(default)]
+                recorders: BTreeMap<String, cache::Recorder>,
+                #[serde(default)]
+                playbacks: BTreeMap<String, cache::Playback>,
+            },
+        }
+        let (live, log, fields, next_field, saved_unions, caches, recorders, playbacks) =
+            match serde_json::from_slice::<Saved>(bytes).map_err(|e| format!("breakable models: {e}"))? {
+                Saved::V1(live, log) => (live, log, Vec::new(), 0, None, BTreeMap::new(), BTreeMap::new(), BTreeMap::new()),
+                Saved::V2 { live, log, fields, next_field, unions, caches, recorders, playbacks } => {
+                    (live, log, fields, next_field, unions, caches, recorders, playbacks)
+                }
+            };
         for (id, w) in &live {
             let t = &self.defs.get(id).ok_or_else(|| format!("{id} does not break in this scene"))?.table;
             let known = |p: &u32| (*p as usize) < t.parts.len();
@@ -379,17 +585,111 @@ impl Wrecks {
                 || w.heaps.len() != t.mounds.len()
                 || !w.cut.iter().all(|&j| (j as usize) < t.joins.len())
                 || !w.lies.keys().all(known)
+                || !w.anchors.keys().all(known)
+                || !w.rest_age.keys().all(known)
                 || !w.groups.iter().all(|g| !g.parts.is_empty() && g.parts.iter().all(known))
             {
                 return Err(format!("{id} was saved with other pieces"));
             }
         }
-        (self.live, self.log) = (live, log);
+        if fields.len() > MAX_WRECK_FIELDS {
+            return Err("breakable models: too many scheduled fields".into());
+        }
+        for track in caches.values() {
+            track.validate()?;
+        }
+        for rec in recorders.values() {
+            rec.track.validate()?;
+        }
+        let (unions, unions_dirty) = match saved_unions {
+            Some(u) => (u, true),
+            None => (self.authored_unions(), false),
+        };
+        self.live = live;
+        self.log = log;
+        self.fields = fields;
+        self.next_field = next_field;
+        self.unions = unions;
+        self.unions_dirty = unions_dirty;
+        self.caches = caches;
+        self.recorders = recorders;
+        self.playbacks = playbacks;
         Ok(())
+    }
+    fn authored_unions(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (id, def) in self.defs.iter() {
+            if let Some(ref g) = def.traits.cluster_group {
+                out.entry(g.clone()).or_default().insert(id.clone());
+            }
+        }
+        out
     }
     pub fn clear(&mut self) {
         self.live.clear();
         self.log = Log::default();
+        self.fields.clear();
+        self.next_field = 0;
+        self.unions = self.authored_unions();
+        self.unions_dirty = false;
+        self.caches.clear();
+        self.recorders.clear();
+        self.playbacks.clear();
+    }
+    /// Dynamically weld breakable entities into a shared Cluster Union.
+    pub fn join_union(&mut self, group: &str, targets: &[String]) -> u32 {
+        let mut added = 0u32;
+        for id in targets {
+            if !self.defs.contains_key(id) {
+                continue;
+            }
+            for members in self.unions.values_mut() {
+                members.remove(id);
+            }
+            self.unions.entry(group.to_owned()).or_default().insert(id.clone());
+            added += 1;
+        }
+        self.unions.retain(|_, m| !m.is_empty());
+        if added > 0 {
+            self.unions_dirty = true;
+            if let Some(members) = self.unions.get(group) {
+                for id in members {
+                    if let Some(w) = self.live.get_mut(id) {
+                        w.unsure = true;
+                    }
+                }
+            }
+        }
+        added
+    }
+    /// Remove a breakable entity from its Cluster Union and trigger structural re-evaluation on
+    /// both the detached entity and its former union partners.
+    pub fn leave_union(&mut self, target: &str) -> bool {
+        let mut affected_group = None;
+        for (g, members) in &mut self.unions {
+            if members.remove(target) {
+                affected_group = Some((g.clone(), members.clone()));
+                break;
+            }
+        }
+        let Some((_, others)) = affected_group else {
+            return false;
+        };
+        self.unions.retain(|_, m| !m.is_empty());
+        self.unions_dirty = true;
+        let defs = self.defs.clone();
+        for id in std::iter::once(target.to_owned()).chain(others) {
+            if let Some(def) = defs.get(&id) {
+                let w = self.live.entry(id).or_insert_with(|| Wreck::new(&def.table));
+                w.unsure = true;
+                w.broken = true;
+                w.change();
+            }
+        }
+        true
+    }
+    pub fn unions(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.unions
     }
     pub fn shift(&mut self, by: [f32; 3]) {
         // The pieces are kept around their entity, which moves by itself.
@@ -397,7 +697,33 @@ impl Wrecks {
             for (p, d) in row.point.iter_mut().zip(by) {
                 *p += d;
             }
+            row.floor += by[1];
         }
+        for sf in &mut self.fields {
+            for (p, d) in sf.field.point.iter_mut().zip(by) {
+                *p += d;
+            }
+            if let Some(ref mut to) = sf.field.to {
+                for (p, d) in to.iter_mut().zip(by) {
+                    *p += d;
+                }
+            }
+        }
+    }
+    /// Recent break events eligible for WebGPU cosmetic shard emission, newest first.
+    pub(crate) fn debris_events(&self) -> impl Iterator<Item = (&Break, &Def, &table::Matter)> {
+        self.log.rows.iter().rev().filter_map(|row| {
+            let def = self.defs.get(&row.target)?;
+            if !def.traits.debris {
+                return None;
+            }
+            let matter = def
+                .table
+                .materials
+                .get(usize::from(row.material))
+                .unwrap_or(&def.table.matter);
+            Some((row, def, matter))
+        })
     }
     /// Take over what happened to entities that come along to another level. What was still
     /// falling lies where it was.

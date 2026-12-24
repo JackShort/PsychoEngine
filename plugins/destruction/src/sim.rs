@@ -310,7 +310,14 @@ impl DestructionState {
 
     pub fn rebuild_derived(&mut self) {
         let cap = (self.config.max_debris_packets as usize).min(MAX_DEBRIS_PACKETS);
-        self.debris_packets = debris::rebuild_packets(&self.collections, self.tick, cap);
+        self.debris_packets = debris::rebuild_packets(
+            &self.collections,
+            &self.wrecks,
+            self.tick,
+            cap,
+            self.config.max_debris_fragments,
+            self.config.default_wind,
+        );
     }
 
     pub fn target_id(args: &Value) -> &str {
@@ -716,6 +723,7 @@ impl PluginState for DestructionState {
         wrecks.load(&bytes[12 + own.len()..])?;
         self.restore_assemblies(own)?;
         self.wrecks = wrecks;
+        self.rebuild_derived();
         Ok(())
     }
 }
@@ -1573,16 +1581,20 @@ impl SimPlugin for DestructionPlugin {
             }
         }
 
+        dest.wrecks.after_with_config(ctx, min_floor, couple_ocean)?;
         let max_packets = (dest.config.max_debris_packets as usize).min(MAX_DEBRIS_PACKETS);
         dest.debris_packets = debris::publish(
             &mut dest.collections,
+            &dest.wrecks,
             ctx.tick,
             max_packets,
+            dest.config.max_debris_fragments,
+            dest.config.default_wind,
             atmo_field,
             couple_atmo,
         )
         .map_err(|code| format!("destruction.debris.publish failed (code {code})"))?;
-        dest.wrecks.after(ctx)
+        Ok(())
     }
 
     fn shift_frame(&self, state: &mut dyn PluginState, delta: [f32; 3]) -> Result<()> {
@@ -2039,7 +2051,7 @@ impl SimPlugin for DestructionPlugin {
             "emission" => Ok(debris::emission(rt, args)),
             "bursts" => Ok(debris::bursts(rt)),
             "landings" => Ok(debris::landings(rt, args)),
-            _ => wreck::query(&dest.wrecks, method, args).ok_or_else(|| format!("unknown destruction query destruction.{method}")),
+            _ => wreck::query(&dest.wrecks, method, args, ctx).ok_or_else(|| format!("unknown destruction query destruction.{method}")),
         }
     }
 

@@ -153,6 +153,156 @@ pub(super) fn dequantize_opacity(q: u8) -> f32 {
     q as f32 / 255.0
 }
 
+/// Reserved component key carrying compact quantized `world::visual::Pieces` joint palettes
+/// for broken `destruction.breakable` entities under `mode: "projected"`.
+pub(super) const PIECES_COMPONENT_KEY: &str = "_pieces";
+
+fn mat4_is_identity(m: glam::Mat4) -> bool {
+    m.to_cols_array()
+        .iter()
+        .zip(glam::Mat4::IDENTITY.to_cols_array().iter())
+        .all(|(a, b)| (a - b).abs() <= 1e-5)
+}
+
+/// Quantize a `world::visual::Pieces` joint palette compactly for projected replication:
+/// - Identity joints (standing pieces) are omitted completely.
+/// - Zero joints (crumbled/gone pieces or empty rubble mounds) store only their index in `"z"`.
+/// - Rigid moved pieces store `[index, px_mm, py_mm, pz_mm, quat_s3]` in `"m"`.
+/// - Scaled pieces (crumbling pieces, growing rubble mounds) store `[index, px, py, pz, quat_s3, sx, sy, sz]` in `"s"`.
+pub(super) fn encode_quantized_pieces(pieces: &world::visual::Pieces) -> Value {
+    let mut zero: Vec<u32> = Vec::new();
+    let mut rigid: Vec<[i64; 5]> = Vec::new();
+    let mut scaled: Vec<[i64; 8]> = Vec::new();
+    for (idx, m) in pieces.joints.iter().enumerate() {
+        if *m == glam::Mat4::ZERO || !m.is_finite() {
+            zero.push(idx as u32);
+            continue;
+        }
+        if mat4_is_identity(*m) {
+            continue;
+        }
+        if m.determinant().abs() < 1e-10 {
+            zero.push(idx as u32);
+            continue;
+        }
+        let (s, r, t) = m.to_scale_rotation_translation();
+        if !s.is_finite() || !r.is_finite() || !t.is_finite() {
+            zero.push(idx as u32);
+            continue;
+        }
+        let pos = quantize_pos(t.to_array());
+        let rot = pack_quat_smallest_three(r.to_array());
+        let sc = quantize_scale(s.to_array());
+        if sc == [1000, 1000, 1000] {
+            rigid.push([
+                idx as i64,
+                i64::from(pos[0]),
+                i64::from(pos[1]),
+                i64::from(pos[2]),
+                i64::from(rot),
+            ]);
+        } else {
+            scaled.push([
+                idx as i64,
+                i64::from(pos[0]),
+                i64::from(pos[1]),
+                i64::from(pos[2]),
+                i64::from(rot),
+                i64::from(sc[0]),
+                i64::from(sc[1]),
+                i64::from(sc[2]),
+            ]);
+        }
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("v".into(), json!(pieces.version));
+    obj.insert("n".into(), json!(pieces.joints.len()));
+    if !zero.is_empty() {
+        obj.insert("z".into(), json!(zero));
+    }
+    if !rigid.is_empty() {
+        obj.insert("m".into(), json!(rigid));
+    }
+    if !scaled.is_empty() {
+        obj.insert("s".into(), json!(scaled));
+    }
+    Value::Object(obj)
+}
+
+/// Reconstruct `world::visual::Pieces` from a projected `"_pieces"` component payload.
+#[allow(dead_code)]
+pub(super) fn decode_quantized_pieces(raw: &Value) -> Option<world::visual::Pieces> {
+    let obj = raw.as_object()?;
+    let version = obj.get("v")?.as_u64()?;
+    let count = obj.get("n")?.as_u64()? as usize;
+    if count > 4096 {
+        return None;
+    }
+    let mut joints = vec![glam::Mat4::IDENTITY; count];
+    if let Some(zeros) = obj.get("z").and_then(Value::as_array) {
+        for z in zeros {
+            let idx = z.as_u64()? as usize;
+            if idx < count {
+                joints[idx] = glam::Mat4::ZERO;
+            }
+        }
+    }
+    if let Some(rigids) = obj.get("m").and_then(Value::as_array) {
+        for row in rigids {
+            let arr = row.as_array()?;
+            if arr.len() != 5 {
+                return None;
+            }
+            let idx = arr[0].as_u64()? as usize;
+            if idx >= count {
+                continue;
+            }
+            let pos = dequantize_pos([
+                arr[1].as_i64()? as i32,
+                arr[2].as_i64()? as i32,
+                arr[3].as_i64()? as i32,
+            ]);
+            let rot = unpack_quat_smallest_three(arr[4].as_u64()? as u32);
+            joints[idx] = glam::Mat4::from_rotation_translation(
+                glam::Quat::from_array(rot),
+                glam::Vec3::from_array(pos),
+            );
+        }
+    }
+    if let Some(scaled) = obj.get("s").and_then(Value::as_array) {
+        for row in scaled {
+            let arr = row.as_array()?;
+            if arr.len() != 8 {
+                return None;
+            }
+            let idx = arr[0].as_u64()? as usize;
+            if idx >= count {
+                continue;
+            }
+            let pos = dequantize_pos([
+                arr[1].as_i64()? as i32,
+                arr[2].as_i64()? as i32,
+                arr[3].as_i64()? as i32,
+            ]);
+            let rot = unpack_quat_smallest_three(arr[4].as_u64()? as u32);
+            let sc = dequantize_scale([
+                arr[5].as_i64()? as i32,
+                arr[6].as_i64()? as i32,
+                arr[7].as_i64()? as i32,
+            ]);
+            joints[idx] = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::from_array(sc),
+                glam::Quat::from_array(rot),
+                glam::Vec3::from_array(pos),
+            );
+        }
+    }
+    Some(world::visual::Pieces {
+        version,
+        joints: joints.into(),
+    })
+}
+
 pub(super) fn quantize_seconds(s: f32) -> u32 {
     if s.is_finite() && s > 0.0 {
         (s * 1000.0).round().min(u32::MAX as f32) as u32
@@ -396,6 +546,12 @@ impl TickSlab {
                     if !driver.data.is_null() {
                         components.insert("data".into(), driver.data.clone());
                     }
+                }
+                if let Some(pieces) = &pose.pieces {
+                    components.insert(
+                        PIECES_COMPONENT_KEY.into(),
+                        encode_quantized_pieces(pieces),
+                    );
                 }
                 let body_sleeping = play.physics.pose(id).is_some_and(|b| {
                     b.velocity.iter().all(|v| v.abs() < 1e-4)
@@ -659,5 +815,102 @@ mod tests {
         // Dormancy kicks in after 3 unchanged ticks for `statue` (unchanged since tick 0).
         assert!(slab.is_dormant(slab.table.get_id("statue").unwrap(), 3));
         assert!(!slab.is_dormant(slab.table.get_id("mover").unwrap(), 3));
+    }
+
+    #[test]
+    fn projected_mode_replicates_broken_pieces_quantized_and_goes_dormant_at_rest() {
+        let mut project = project::template("blank").unwrap();
+        project.game.play.as_mut().unwrap().sdk = None;
+        project.scene.entities.push(serde_json::from_value(json!({
+            "id": "house", "name": "House",
+            "components": {"Transform": {"translation": [10, 0, 0]}, "Driver": {}}
+        })).unwrap());
+        let code = world::cook_rules("return {step(){return {}}}").unwrap();
+        let mut run = project::run(&project, &code, 7, 0).unwrap();
+        let mut slab = TickSlab::new(&project);
+
+        // 1. Intact building: zero `_pieces` payload.
+        slab.capture(0, &run.state, &project);
+        let hid = slab.table.get_id("house").unwrap();
+        assert!(!slab.current[&hid].components.contains_key(PIECES_COMPONENT_KEY));
+
+        // 2. Break the building: joint 0 standing (omitted), joint 1 falling rigid, joint 2 gone, joint 3 mound scaled.
+        let rot = glam::Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.3, 0.2).normalize();
+        let m1 = glam::Mat4::from_rotation_translation(rot, glam::Vec3::new(1.25, -2.5, 0.4));
+        let m3 = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(0.8, 0.45, 0.8),
+            glam::Quat::IDENTITY,
+            glam::Vec3::new(0.0, 0.2, 0.0),
+        );
+        let pieces = world::visual::Pieces {
+            version: (5u64 << 32) | 1,
+            joints: vec![glam::Mat4::IDENTITY, m1, glam::Mat4::ZERO, m3].into(),
+        };
+        run.state.play.as_mut().unwrap().poses.get_mut("house").unwrap().pieces = Some(pieces.clone());
+
+        slab.capture(1, &run.state, &project);
+        assert_eq!(slab.last_tick_dirty, 1);
+        let encoded = slab.current[&hid].components.get(PIECES_COMPONENT_KEY).expect("missing _pieces");
+        // Standing identity joint 0 must be omitted from wire payload!
+        assert_eq!(encoded["z"], json!([2]));
+        assert_eq!(encoded["m"].as_array().unwrap().len(), 1);
+        assert_eq!(encoded["s"].as_array().unwrap().len(), 1);
+
+        // Round-trip through `0xB1` binary delta codec + decoder.
+        let delta = codec::BinaryEntityDelta::from_quantized(
+            &slab.current[&hid],
+            None,
+            Some(&slab.current[&hid].components),
+            None,
+        )
+        .unwrap();
+        let frame = codec::BinaryDeltaFrame {
+            flags: codec::FLAG_BASELINE | codec::FLAG_PROJECTED,
+            from_tick: 0,
+            to_tick: 1,
+            server_tick: 1,
+            ack: 0,
+            next_seq: 1,
+            seat: 0,
+            generation: 1,
+            digest: String::new(),
+            names: vec![(hid, "house".into())],
+            entities: vec![delta],
+            removed: vec![],
+            state_json: None,
+            events: vec![],
+            clock_json: None,
+            commits: vec![],
+            ack_seq: None,
+            ack_tick: None,
+        };
+        let wire = codec::encode_delta(&frame).unwrap();
+        let decoded = codec::decode_delta(&wire).unwrap();
+        let comps: BTreeMap<String, Value> =
+            serde_json::from_slice(decoded.entities[0].components_json.as_deref().unwrap()).unwrap();
+        let out = decode_quantized_pieces(&comps[PIECES_COMPONENT_KEY]).unwrap();
+        assert_eq!(out.version, pieces.version);
+        assert_eq!(out.joints.len(), 4);
+        assert_eq!(out.joints[0], glam::Mat4::IDENTITY);
+        assert_eq!(out.joints[2], glam::Mat4::ZERO);
+        for (a, b) in out.joints[1].to_cols_array().iter().zip(m1.to_cols_array().iter()) {
+            assert!((a - b).abs() < 2e-3, "rigid joint mismatch: {a} vs {b}");
+        }
+        for (a, b) in out.joints[3].to_cols_array().iter().zip(m3.to_cols_array().iter()) {
+            assert!((a - b).abs() < 2e-3, "scaled joint mismatch: {a} vs {b}");
+        }
+
+        // 3. Settled at rest (unchanged pieces): 0 dirty ticks -> goes dormant after 3 ticks!
+        for tick in 2..=5 {
+            slab.capture(tick, &run.state, &project);
+            assert_eq!(slab.last_tick_dirty, 0, "settled broken building must not re-dirty");
+        }
+        assert!(slab.is_dormant(hid, 3));
+
+        // 4. Repaired (`pieces = None`): dirties once and clears `_pieces` cleanly.
+        run.state.play.as_mut().unwrap().poses.get_mut("house").unwrap().pieces = None;
+        slab.capture(6, &run.state, &project);
+        assert_eq!(slab.last_tick_dirty, 1);
+        assert!(!slab.current[&hid].components.contains_key(PIECES_COMPONENT_KEY));
     }
 }

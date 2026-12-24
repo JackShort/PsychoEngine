@@ -302,3 +302,74 @@ fn a_crowd_recovers_when_a_wall_moves_through_its_routes() {
     assert!(a.gap > -0.01, "walkers overlapped by {}", -a.gap);
     assert_eq!(a.digest, run(9).digest);
 }
+
+#[test]
+fn breaking_and_restoring_a_static_wall_in_place_rebakes_navigation_automatically() {
+    let t = flat();
+    let mut p = Physics::default();
+    // Solid static wall completely sealing X = 0 across the room (-4..4 in Z).
+    wall(&mut p, "wall", BodyKind::Static, [0., 1., 0.], [0.4, 1., 4.0]);
+    let c: Config = parse(json!({"bounds": [-6, -4, 6, 4], "cell": 0.5, "rebakePerTick": 32}));
+    let base = Mesh::bake(&c, &t, -2., &p).unwrap();
+
+    // Initially, no route exists across X = 0.
+    let mut agents = Agents::default();
+    let req = |from: [f32; 3], to: [f32; 3]| Request {
+        profile: "walk".into(),
+        actor: None,
+        from: Some(from),
+        to,
+        exit: None,
+        to_level: None,
+        budget: Some(2000),
+    };
+    let blocked = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
+    assert_eq!(blocked["reachable"], json!(false), "intact wall must block route: {blocked}");
+
+    // Replace the wall in place (same pose!) with a breached mesh leaving a central 2m gap
+    // around Z = 0, mimicking `destruction.breakable` calling `physics.replace_own`.
+    let pillar = |z_lo: f32, z_hi: f32| -> (Vec<[f32; 3]>, Vec<[u16; 3]>) {
+        let lo = [-0.4f32, 0., z_lo];
+        let hi = [0.4f32, 2., z_hi];
+        let verts: Vec<[f32; 3]> = (0..8)
+            .map(|k| [[lo[0], hi[0]][k & 1], [lo[1], hi[1]][(k >> 1) & 1], [lo[2], hi[2]][k >> 2]])
+            .collect();
+        let quads = [[0u16, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]];
+        let tris = quads.iter().flat_map(|q| [[q[0], q[1], q[2]], [q[0], q[2], q[3]]]).collect();
+        (verts, tris)
+    };
+    let (mut verts, mut tris) = pillar(-4.0, -1.2);
+    let (v2, t2) = pillar(1.2, 4.0);
+    let off = verts.len() as u16;
+    verts.extend(v2);
+    tris.extend(t2.into_iter().map(|tri| tri.map(|i| i + off)));
+    let breached = world::Body {
+        kind: BodyKind::Static,
+        shape: Shape::Mesh { vertices: verts, triangles: tris },
+        ..Default::default()
+    };
+    p.replace_own("wall", Some(&breached), [0., 1., 0.], [0., 0., 0., 1.]).unwrap();
+    assert_eq!(p.shape_version("wall"), 1);
+
+    let mut tick = 0;
+    settle(&base, &t, &p, &mut agents, &mut tick);
+    let opened = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
+    assert_eq!(opened["reachable"], json!(true), "breached wall must rebake open path automatically: {opened}");
+
+    // Completely demolishing the wall (`replace_own(None)`) also rebakes cleanly without error.
+    p.replace_own("wall", None, [0., 1., 0.], [0., 0., 0., 1.]).unwrap();
+    settle(&base, &t, &p, &mut agents, &mut tick);
+    let demolished = agents.mesh(&base).route(&t, &p, &req([-3., 0., 2.5], [3., 0., 2.5]), 2000).unwrap();
+    assert_eq!(demolished["reachable"], json!(true), "demolished wall must remain walkable: {demolished}");
+
+    // Restoring the original intact wall (`return_own`) seals navigation back up!
+    let intact = world::Body {
+        kind: BodyKind::Static,
+        shape: Shape::Box { half_extents: [0.4, 1., 4.0] },
+        ..Default::default()
+    };
+    p.return_own("wall", Some(&intact), [0., 1., 0.], [0., 0., 0., 1.]).unwrap();
+    settle(&base, &t, &p, &mut agents, &mut tick);
+    let sealed = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
+    assert_eq!(sealed["reachable"], json!(false), "repaired wall must seal navmesh again: {sealed}");
+}

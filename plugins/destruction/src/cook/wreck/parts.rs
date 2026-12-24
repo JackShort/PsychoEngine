@@ -35,13 +35,21 @@ fn dots(t: &[Vec3; 3], size: f32, mut visit: impl FnMut(Vec3)) {
 
 struct Atom {
     cell: u32,
+    material: u16,
     area: f32,
     volume: f32,
     lo: Vec3,
     hi: Vec3,
 }
 /// `ground` is the first cell of what lies on the ground.
-pub(super) fn gather(triangles: &[Triangle], closed: &[bool], size: f32, base: f32, ground: u32) -> Parts {
+pub(super) fn gather(
+    triangles: &[Triangle],
+    closed: &[bool],
+    piece_mat: &[u16],
+    size: f32,
+    base: f32,
+    ground: u32,
+) -> Parts {
     // What one solid leaves in one cell moves together.
     let mut number: HashMap<(u32, u32), u32> = HashMap::new();
     let mut atoms: Vec<Atom> = vec![];
@@ -49,9 +57,10 @@ pub(super) fn gather(triangles: &[Triangle], closed: &[bool], size: f32, base: f
     let mut solids = vec![];
     for t in triangles {
         let next = atoms.len() as u32;
+        let mat = piece_mat.get(t.piece as usize).copied().unwrap_or(0);
         let i = *number.entry((t.solid, t.cell)).or_insert(next);
         if i == next {
-            atoms.push(Atom { cell: t.cell, area: 0., volume: 0., lo: Vec3::MAX, hi: Vec3::MIN });
+            atoms.push(Atom { cell: t.cell, material: mat, area: 0., volume: 0., lo: Vec3::MAX, hi: Vec3::MIN });
             solids.push(t.solid);
         }
         let a = &mut atoms[i as usize];
@@ -95,30 +104,41 @@ pub(super) fn gather(triangles: &[Triangle], closed: &[bool], size: f32, base: f
     }
     let mut touch: Vec<((u32, u32), f32)> = touch.into_iter().collect();
     touch.sort_unstable_by_key(|e| e.0);
-    // Within a cell, what touches is one piece.
+    // Within a cell, what touches and shares the same physical material is one piece.
     let mut parent: Vec<u32> = (0..atoms.len() as u32).collect();
     for &((a, b), _) in &touch {
-        if atoms[a as usize].cell == atoms[b as usize].cell {
+        if atoms[a as usize].cell == atoms[b as usize].cell
+            && atoms[a as usize].material == atoms[b as usize].material
+        {
             let (x, y) = (root(&mut parent, a), root(&mut parent, b));
             parent[x.max(y) as usize] = x.min(y);
         }
     }
     let group: Vec<u32> = (0..atoms.len() as u32).map(|i| root(&mut parent, i)).collect();
     let mut weight: BTreeMap<u32, f32> = BTreeMap::new();
-    let mut main: BTreeMap<u32, f32> = BTreeMap::new();
+    let mut main: BTreeMap<(u32, u16), f32> = BTreeMap::new();
     for (a, &g) in atoms.iter().zip(&group) {
         *weight.entry(g).or_default() += a.volume + a.area * 0.01;
     }
     for (a, &g) in atoms.iter().zip(&group) {
-        let m = main.entry(a.cell).or_default();
+        let m = main.entry((a.cell, a.material)).or_default();
         *m = m.max(weight[&g]);
     }
     let average = weight.values().sum::<f32>() / main.len().max(1) as f32;
-    // A crumb that a border cut off goes with the neighbour it touches most.
+    // A crumb that a border cut off goes with the neighbour it touches most (keeping distinct
+    // materials such as glass windows or timber beams separate from heavier concrete walls).
     let mut own: BTreeSet<u32> = BTreeSet::new();
+    let mut mat_avg: BTreeMap<u16, (f32, usize)> = BTreeMap::new();
+    for (a, &g) in atoms.iter().zip(&group) {
+        let e = mat_avg.entry(a.material).or_default();
+        e.0 += weight[&g];
+        e.1 += 1;
+    }
     for (a, &g) in atoms.iter().zip(&group) {
         let w = weight[&g];
-        if w >= 0.3 * main[&a.cell] && w >= 0.12 * average {
+        let (sum, cnt) = mat_avg[&a.material];
+        let local_avg = (sum / cnt.max(1) as f32).min(average);
+        if w >= 0.3 * main[&(a.cell, a.material)] && w >= 0.12 * local_avg {
             own.insert(g);
         }
     }
@@ -129,7 +149,7 @@ pub(super) fn gather(triangles: &[Triangle], closed: &[bool], size: f32, base: f
     for &((a, b), area) in &touch {
         let (x, y) = (group[a as usize], group[b as usize]);
         let lies = |g: u32| atoms[g as usize].cell >= ground;
-        if x != y && lies(x) == lies(y) {
+        if x != y && lies(x) == lies(y) && atoms[x as usize].material == atoms[y as usize].material {
             *beside.entry(x).or_default().entry(y).or_default() += area;
             *beside.entry(y).or_default().entry(x).or_default() += area;
         }
@@ -191,4 +211,111 @@ pub(super) fn gather(triangles: &[Triangle], closed: &[bool], size: f32, base: f
         parts,
         joins: joins.into_iter().map(|((a, b), area)| (a, b, area)).collect(),
     }
+}
+
+/// Multi-level hierarchical clustering over connected pieces (UE Geometry Collection hierarchy).
+/// Returns `(per_part_cluster_ids, join_levels, cluster_counts_per_level)`.
+pub(super) fn cluster(
+    parts: &[Part],
+    joins: &[(u32, u32, f32)],
+    pitch: f32,
+    levels: u8,
+    scale: f32,
+) -> (Vec<Vec<u32>>, Vec<u8>, Vec<usize>) {
+    let n = parts.len();
+    if levels == 0 || n == 0 {
+        return (vec![vec![]; n], vec![0; joins.len()], vec![]);
+    }
+    let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
+    for &(a, b, _) in joins {
+        adj[a as usize].push(b as usize);
+        adj[b as usize].push(a as usize);
+    }
+    let origin = parts.iter().fold(Vec3::MAX, |lo, p| lo.min(p.lo));
+    let mut per_part = vec![vec![0u32; usize::from(levels)]; n];
+    let mut counts = Vec::with_capacity(usize::from(levels));
+
+    // Bottom-up connected spatial clustering: each level grows spatial bucket pitch by `scale`
+    // and enforces graph connectivity inside every bucket so clusters are always contiguous chunks.
+    for lvl in 0..usize::from(levels) {
+        let step = (pitch * scale.powi(lvl as i32 + 1)).max(0.1);
+        let bucket: Vec<[i32; 3]> = parts
+            .iter()
+            .map(|p| {
+                let c = (p.lo + p.hi) * 0.5;
+                let g = ((c - origin) / step).floor().as_ivec3();
+                // Keep ground-lying pieces in their own layer so they never cluster with walls.
+                [g.x, if p.lies { i32::MIN } else { g.y }, g.z]
+            })
+            .collect();
+        let mut assigned = vec![u32::MAX; n];
+        let mut next_id = 0u32;
+        let mut queue = Vec::new();
+        for start in 0..n {
+            if assigned[start] != u32::MAX {
+                continue;
+            }
+            let key = bucket[start];
+            let prev_parent = if lvl > 0 { per_part[start][lvl - 1] } else { 0 };
+            let cid = next_id;
+            next_id += 1;
+            assigned[start] = cid;
+            queue.clear();
+            queue.push(start);
+            let mut cursor = 0;
+            while let Some(u) = queue.get(cursor).copied() {
+                cursor += 1;
+                for &v in &adj[u] {
+                    if assigned[v] != u32::MAX {
+                        continue;
+                    }
+                    let same_child = lvl > 0 && per_part[v][lvl - 1] == prev_parent;
+                    if bucket[v] == key || same_child {
+                        assigned[v] = cid;
+                        queue.push(v);
+                    }
+                }
+            }
+        }
+        // Guarantee strict parent-child nesting: if any level-(lvl-1) cluster spanned two buckets,
+        // unify all members of that child cluster to its lowest assigned parent ID.
+        if lvl > 0 {
+            let mut child_to_parent: BTreeMap<u32, u32> = BTreeMap::new();
+            for i in 0..n {
+                let child = per_part[i][lvl - 1];
+                let p = assigned[i];
+                child_to_parent.entry(child).and_modify(|e| *e = (*e).min(p)).or_insert(p);
+            }
+            let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+            let mut compact = 0u32;
+            for i in 0..n {
+                let raw = child_to_parent[&per_part[i][lvl - 1]];
+                let id = *remap.entry(raw).or_insert_with(|| {
+                    let c = compact;
+                    compact += 1;
+                    c
+                });
+                assigned[i] = id;
+            }
+            next_id = compact;
+        }
+        for i in 0..n {
+            per_part[i][lvl] = assigned[i];
+        }
+        counts.push(next_id as usize);
+    }
+
+    let join_levels: Vec<u8> = joins
+        .iter()
+        .map(|&(a, b, _)| {
+            let (ca, cb) = (&per_part[a as usize], &per_part[b as usize]);
+            for lvl in (0..usize::from(levels)).rev() {
+                if ca[lvl] != cb[lvl] {
+                    return (lvl + 1) as u8;
+                }
+            }
+            0
+        })
+        .collect();
+    (per_part, join_levels, counts)
 }

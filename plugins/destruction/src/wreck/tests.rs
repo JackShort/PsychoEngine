@@ -84,6 +84,18 @@ impl Town {
     fn wrecks(&self) -> &Wrecks {
         &self.state.as_any().downcast_ref::<DestructionState>().unwrap().wrecks
     }
+    fn ask(&self, method: &str, args: &Value) -> Option<Value> {
+        let ctx = world::plugin::QueryCtx {
+            tick: self.tick,
+            seed: 7,
+            stage: &self.stage,
+            physics: &self.physics,
+            poses: &self.poses,
+            states: &self.none,
+            registry: &self.plugins,
+        };
+        query(self.wrecks(), method, args, &ctx)
+    }
     fn strike(&mut self, target: Option<&str>, point: [f32; 3], radius: f32, damage: f32) -> usize {
         let blow = Strike { from: point.into(), to: point.into(), radius, damage, impulse: None, cause: 9 };
         self.with(|s, ctx| s.wrecks.strike(ctx, target, &blow)).len()
@@ -252,12 +264,404 @@ fn a_script_strikes_asks_and_reads_what_broke() {
     assert_eq!(call(&mut t, "strike", json!({"target": "house", "damage": 1}))["accepted"], false);
     assert_eq!(call(&mut t, "strike", json!({"point": [100, 10, 58], "radius": 3, "damage": 80, "cause": 4}))["affected"], 1);
     t.step(3);
-    let c = query(t.wrecks(), "condition", &json!({"target": "house"})).unwrap();
+    let c = t.ask("condition", &json!({"target": "house"})).unwrap();
     assert!(c["available"] == true && c["broken"] == true && c["health"].as_f64().unwrap() < 921., "{c}");
-    let b = query(t.wrecks(), "breaks", &json!({"after": 0})).unwrap();
+    let b = t.ask("breaks", &json!({"after": 0})).unwrap();
     let n = b["count"].as_u64().unwrap() as usize;
     assert!(n > 0 && b["kind"].as_array().unwrap().len() == n && b["cause"][0] == 4 && b["material"][0] == "concrete", "{b}");
-    assert_eq!(query(t.wrecks(), "breaks", &json!({"after": b["through"]})).unwrap()["count"], 0);
+    assert_eq!(t.ask("breaks", &json!({"after": b["through"]})).unwrap()["count"], 0);
     assert_eq!(call(&mut t, "collapse", json!({"target": "house"}))["affected"], 1);
     assert_eq!(call(&mut t, "repair", json!({"target": "house"}))["affected"], 1);
+}
+
+#[test]
+fn breakable_emits_gpu_debris_packets_and_rebuilds_on_restore() {
+    let mut t = tower(json!({}));
+    assert!(t.state.as_any().downcast_ref::<DestructionState>().unwrap().debris_packets.is_empty());
+    t.strike(Some("house"), [100., 14., 58.], 2., 30.);
+    // Run full SimPlugin post_physics so debris::publish populates GPU packets.
+    t.tick += 1;
+    t.with(|s, ctx| s.wrecks.before(ctx, 160)).unwrap();
+    t.physics.step(&t.stage.terrain, -100.).unwrap();
+    {
+        let mut ctx = TickCtx {
+            tick: t.tick,
+            dt: 1. / world::HZ as f32,
+            seed: 7,
+            stage: &t.stage,
+            physics: &mut t.physics,
+            poses: &mut t.poses,
+            other_states: &t.none,
+            registry: &t.plugins,
+        };
+        DestructionPlugin.post_physics(t.state.as_mut(), &mut ctx).unwrap();
+    }
+    let packets = t.state.as_any().downcast_ref::<DestructionState>().unwrap().debris_packets.clone();
+    assert!(!packets.is_empty(), "wreck breaks should automatically emit GPU debris packets");
+    // Snapshot restore deterministically rebuilds the exact same GPU packets.
+    let save = t.state.snapshot();
+    let mut restored = tower(json!({}));
+    restored.state.restore(&save).unwrap();
+    let rebuilt = &restored.state.as_any().downcast_ref::<DestructionState>().unwrap().debris_packets;
+    assert_eq!(rebuilt.len(), packets.len());
+
+    // Opting out with debris:false suppresses GPU debris packets while keeping the break log.
+    let mut quiet = tower(json!({"debris": false}));
+    quiet.strike(Some("house"), [100., 14., 58.], 2., 30.);
+    quiet.tick += 1;
+    let mut ctx = TickCtx {
+        tick: quiet.tick,
+        dt: 1. / world::HZ as f32,
+        seed: 7,
+        stage: &quiet.stage,
+        physics: &mut quiet.physics,
+        poses: &mut quiet.poses,
+        other_states: &quiet.none,
+        registry: &quiet.plugins,
+    };
+    DestructionPlugin.post_physics(quiet.state.as_mut(), &mut ctx).unwrap();
+    assert!(quiet.state.as_any().downcast_ref::<DestructionState>().unwrap().debris_packets.is_empty());
+}
+
+#[test]
+fn external_physics_impact_fractures_intact_building_automatically() {
+    // 1. A gentle slow bump does NOT fracture an intact concrete tower.
+    let mut gentle = tower(json!({}));
+    let slow_crate = world::physics::Body {
+        kind: BodyKind::Dynamic,
+        shape: Shape::Box { half_extents: [0.5, 0.5, 0.5] },
+        mass: 50.,
+        velocity: [0., 0., -0.8],
+        ..Default::default()
+    };
+    gentle.physics.insert("crate", &slow_crate, [100., 2., 57.1], [0., 0., 0., 1.]).unwrap();
+    gentle.step(20);
+    assert!(!gentle.now().broken && gentle.now().health == 1000., "{:?}", gentle.now());
+
+    // 2. A heavy, fast vehicle/ram hitting an untouched building fractures it natively!
+    let mut ram = tower(json!({}));
+    let truck = world::physics::Body {
+        kind: BodyKind::Dynamic,
+        shape: Shape::Box { half_extents: [1.5, 1.2, 2.5] },
+        mass: 4000.,
+        velocity: [0., 0., -22.],
+        ..Default::default()
+    };
+    ram.physics.insert("truck", &truck, [100., 4., 59.0], [0., 0., 0., 1.]).unwrap();
+    ram.step(25);
+    assert!(ram.now().broken && ram.now().standing < 96 && ram.now().health < 1000., "{:?}", ram.now());
+
+    // 3. Setting impactDamage:false disables collision fracturing.
+    let mut immune = tower(json!({"impactDamage": false}));
+    immune.physics.insert("truck", &truck, [100., 4., 59.0], [0., 0., 0., 1.]).unwrap();
+    immune.step(25);
+    assert!(!immune.now().broken && immune.now().health == 1000., "{:?}", immune.now());
+}
+
+#[test]
+fn multi_part_falling_lumps_use_compound_convex_colliders() {
+    let mut t = tower(json!({"collapse": 0.}));
+    // Knock out all ground-floor blocks so the 80-piece upper storeys detach as a multi-part lump.
+    for x in [94., 98., 102., 106.] {
+        for z in [44., 48., 52., 56.] {
+            t.strike(Some("house"), [x, 2., z], 1., 11.);
+        }
+    }
+    t.step(4);
+    let mut saw_compound = false;
+    for g in &t.wrecks().live["house"].groups {
+        if g.parts.len() > 1 && g.parts.len() <= 128 && g.solid {
+            let body = t.physics.body(&g.body("house")).unwrap();
+            if matches!(body.shape, Shape::Compound { .. }) {
+                saw_compound = true;
+            }
+        }
+    }
+    assert!(saw_compound, "multi-part detached lump (2..=128 pieces) should use Shape::Compound");
+}
+
+#[test]
+fn chaos_style_fields_anchors_propagation_removal_and_partial_repair() {
+    let call = |t: &mut Town, method: &str, args: Value| {
+        t.with(|s, ctx| command(&mut s.wrecks, method, &args, ctx)).unwrap().unwrap()
+    };
+
+    // 1. Anchor field pins upper storeys in mid-air; ReleaseAnchor drops the foundation.
+    let mut t = tower(json!({"collapse": 0.}));
+    // Pin top storey (y >= 20) in mid-air.
+    let r = call(&mut t, "applyField", json!({
+        "target": "house", "shape": "box", "mode": "anchor",
+        "point": [100, 22, 50], "extent": [10, 3, 10]
+    }));
+    assert_eq!(r["accepted"], true);
+    assert!(r["affected"].as_u64().unwrap() >= 16);
+    // Release ground floor anchors (y <= 4).
+    let r = call(&mut t, "applyField", json!({
+        "target": "house", "shape": "box", "mode": "releaseAnchor",
+        "point": [100, 2, 50], "extent": [10, 3, 10]
+    }));
+    assert_eq!(r["accepted"], true);
+    // Cut horizontal seam below top storey via strain field so lower storeys detach while top stays pinned.
+    call(&mut t, "applyField", json!({
+        "target": "house", "shape": "box", "mode": "crumble",
+        "point": [100, 18, 50], "extent": [10, 2.2, 10]
+    }));
+    t.step(12);
+    // Top storey (16 blocks) remains standing because it was dynamically anchored!
+    assert_eq!(t.now().standing, 16, "anchored top storey should stay held: {:?}", t.now());
+
+    // 2. Scheduled field + query + cancel + snapshot round-trip.
+    let mut s = tower(json!({"propagation": 0.8}));
+    let sched = call(&mut s, "applyField", json!({
+        "target": "house", "shape": "sphere", "mode": "strain",
+        "point": [100, 14, 58], "radius": 3.0, "amount": 120.0,
+        "delay": 4, "duration": 3, "cause": 77
+    }));
+    assert_eq!(sched["accepted"], true);
+    let fid = sched["affected"].as_u64().unwrap();
+    let list = s.ask("fields", &json!({})).unwrap();
+    assert_eq!(list["count"], 1);
+    let snap = s.state.snapshot();
+    let mut clone = tower(json!({"propagation": 0.8}));
+    clone.state.restore(&snap).unwrap();
+    assert_eq!(clone.ask("fields", &json!({})).unwrap()["count"], 1);
+    // Cancel on clone; let original execute across ticks 4..=6.
+    assert_eq!(call(&mut clone, "cancelField", json!({"field": fid}))["accepted"], true);
+    assert_eq!(clone.ask("fields", &json!({})).unwrap()["count"], 0);
+    s.step(10);
+    assert!(s.now().broken && s.now().standing < 96, "{:?}", s.now());
+    assert_eq!(s.ask("fields", &json!({})).unwrap()["count"], 0);
+
+    // 3. Partial spatial repair respects physics clearance, then restores when clear.
+    let mut rep = tower(json!({"collapse": 0.}));
+    call(&mut rep, "applyField", json!({
+        "target": "house", "shape": "sphere", "mode": "crumble",
+        "point": [100, 14, 58], "radius": 3.0
+    }));
+    rep.step(14);
+    let after_hole = rep.now().standing;
+    assert!(after_hole < 96);
+    // Place an obstacle inside the blown-out hole; partial repair must NOT restore obstructed pieces.
+    let blocker = world::physics::Body {
+        kind: BodyKind::Kinematic,
+        shape: Shape::Box { half_extents: [3., 3., 3.] },
+        ..Default::default()
+    };
+    rep.physics.insert("blocker", &blocker, [100., 14., 56.], [0., 0., 0., 1.]).unwrap();
+    let blocked_repair = call(&mut rep, "applyField", json!({
+        "target": "house", "shape": "sphere", "mode": "repair",
+        "point": [100, 14, 58], "radius": 3.5
+    }));
+    let standing_blocked = rep.now().standing;
+    assert!(standing_blocked < 96, "obstructed parts must not restore: {blocked_repair}");
+    // Disable blocker and run partial repair again -> hole is restored!
+    rep.physics.apply("blocker", world::physics::BodyAction::Enabled(false)).unwrap();
+    let clear_repair = call(&mut rep, "applyField", json!({
+        "target": "house", "shape": "sphere", "mode": "repair",
+        "point": [100, 14, 58], "radius": 3.5
+    }));
+    assert_eq!(clear_repair["accepted"], true);
+    assert!(rep.now().standing > standing_blocked, "cleared hole should repair back to standing");
+
+    // 4. Removal-on-sleep dissolves resting chunks into rubble after removeAfterTicks.
+    let mut clean = tower(json!({"removeAfterTicks": 15}));
+    clean.strike(Some("house"), [100., 14., 58.], 2., 25.);
+    clean.step(400);
+    let w = &clean.wrecks().live["house"];
+    assert!(w.lies.is_empty(), "resting chunks should dissolve into rubble after removeAfterTicks: {:?}", w.lies);
+}
+
+#[test]
+fn multi_level_cluster_strength_multiplies_intra_cluster_joins() {
+    let mut table_json = blocks([2, 2, 2], 4.);
+    table_json["version"] = json!(2);
+    table_json["levels"] = json!(2);
+    // Two level-0 clusters (left x=0, right x=1) inside one level-1 parent.
+    let mut clusters = vec![];
+    for k in 0..2 {
+        for j in 0..2 {
+            for i in 0..2 {
+                let _ = (j, k);
+                clusters.push(json!([i, 0]));
+            }
+        }
+    }
+    table_json["clusters"] = json!(clusters);
+    for join in table_json["joins"].as_array_mut().unwrap() {
+        let a = join[0].as_u64().unwrap() as usize;
+        let b = join[1].as_u64().unwrap() as usize;
+        let same_c0 = (a % 2) == (b % 2);
+        join.as_array_mut().unwrap().push(json!(if same_c0 { 0 } else { 1 }));
+        join.as_array_mut().unwrap().push(json!(1.0));
+    }
+    let t = Table::read(&table_json, Mat4::IDENTITY).unwrap();
+    assert_eq!(t.levels, 2);
+    let inner = t.joins.iter().position(|j| j.level == 0).unwrap();
+    let seam = t.joins.iter().position(|j| j.level == 1).unwrap();
+    let m_inner = support::cluster_multiplier(&t, inner, 2.0);
+    let m_seam = support::cluster_multiplier(&t, seam, 2.0);
+    assert!(m_inner > m_seam, "inner cluster bond ({m_inner}) must be stronger than inter-cluster seam ({m_seam})");
+}
+
+#[test]
+fn cross_entity_cluster_union_transfers_support_and_drops_deck_when_pillars_fail() {
+    let mut p = world::fixtures::example();
+    p.game.terrain = Some(Terrain { form: world::Landform::Flat, water: world::Water::Dry, ..Default::default() });
+    p.scene.entities.clear();
+    let asset = p.assets.values().next().cloned().unwrap_or_else(|| {
+        serde_json::from_value(json!({"source": "assets/a", "digest": "0", "format": "model", "bytes": 1, "license": "own", "author": "own"})).unwrap()
+    });
+    // Pillars: 1x2x1 blocks of 2m (height 4m), bottom block has foot=1.
+    let pillar_tbl = blocks([1, 2, 1], 2.);
+    // Deck: 3x1x1 blocks of 2m (length 6m), NONE of its own blocks touch the ground (foot=0)!
+    let mut deck_tbl = blocks([3, 1, 1], 2.);
+    for part in deck_tbl["parts"].as_array_mut().unwrap() {
+        part[7] = json!(0);
+    }
+    p.assets.insert("pillar.broken".into(), world::Asset { settings: json!({"breakable": pillar_tbl}), format: "model".into(), ..asset.clone() });
+    p.assets.insert("deck.broken".into(), world::Asset { settings: json!({"breakable": deck_tbl}), format: "model".into(), ..asset });
+
+    let mut physics = Physics::new(PhysicsConfig::default()).unwrap();
+    let mut poses = BTreeMap::new();
+    for (id, model_id, at, half, group) in [
+        ("pillar_l", "pillar.broken", [-2., 0., 0.], [1., 2., 1.], "bridge"),
+        ("pillar_r", "pillar.broken", [2., 0., 0.], [1., 2., 1.], "bridge"),
+        ("deck", "deck.broken", [0., 4., 0.], [3., 1., 1.], "bridge"),
+    ] {
+        let mut e: Entity = serde_json::from_value(json!({"id": id, "name": id, "components": {
+            "Transform": {"translation": at, "rotation": [0, 0, 0, 1], "scale": [1, 1, 1]},
+            "Visual": {"kind": "model", "asset": id, "form": "whole", "parts": [{"kind": "model", "asset": model_id, "form": "broken"}]},
+            "Body": {"kind": "static", "layer": 4, "shape": {"type": "box", "halfExtents": half}}
+        }})).unwrap();
+        e.components.plugin_data.insert(
+            "destruction.Breakable".into(),
+            json!({"model": model_id, "health": 100., "reserve": 20., "collapse": 0., "clusterGroup": group}),
+        );
+        physics.insert(id, e.components.body.as_ref().unwrap(), at, [0., 0., 0., 1.]).unwrap();
+        poses.insert(id.to_owned(), Presentation { translation: at, ..Default::default() });
+        p.scene.entities.push(e);
+    }
+    p.game.plugin_configs.insert("destruction".into(), json!({}));
+    let state = DestructionPlugin.init(&InitCtx { project: &p, config: &json!({}), seed: 7 }).unwrap();
+    let mut town = Town { stage: Stage::from_project(&p), physics, poses, state, none: Default::default(), plugins: PluginRegistry::new(), tick: 0 };
+
+    // Verify authored Cluster Union registration.
+    let u = town.ask("unions", &json!({})).unwrap();
+    assert_eq!(u["count"], 1);
+    assert_eq!(u["groups"]["bridge"].as_array().unwrap().len(), 3);
+
+    // Destroy pillar_l completely: deck remains standing, held across the union by pillar_r!
+    town.strike(Some("pillar_l"), [-2., 2., 0.], 4., 200.);
+    town.step(12);
+    assert_eq!(town.wrecks().condition("pillar_l").unwrap().standing, 0);
+    assert_eq!(town.wrecks().condition("deck").unwrap().standing, 3, "deck should stay supported by pillar_r across the Cluster Union");
+
+    // Now destroy pillar_r: deck loses ALL union paths to ground and collapses without ever being struck!
+    town.strike(Some("pillar_r"), [2., 2., 0.], 4., 200.);
+    town.step(20);
+    assert_eq!(town.wrecks().condition("pillar_r").unwrap().standing, 0);
+    let deck_cond = town.wrecks().condition("deck").unwrap();
+    assert!(deck_cond.broken && deck_cond.standing == 0, "deck should collapse once both union pillars fail: {deck_cond:?}");
+
+    // Test dynamic unweld + union + snapshot round-trip.
+    let call = |t: &mut Town, method: &str, args: Value| {
+        t.with(|s, ctx| command(&mut s.wrecks, method, &args, ctx)).unwrap().unwrap()
+    };
+    assert_eq!(call(&mut town, "unweld", json!({"target": "deck"}))["accepted"], true);
+    assert_eq!(town.ask("unions", &json!({})).unwrap()["groups"]["bridge"].as_array().unwrap().len(), 2);
+    assert_eq!(call(&mut town, "union", json!({"group": "new_group", "targets": ["deck", "pillar_r"]}))["affected"], 2);
+    let save = town.state.snapshot();
+    let mut restored = DestructionPlugin.init(&InitCtx { project: &p, config: &json!({}), seed: 7 }).unwrap();
+    restored.restore(&save).unwrap();
+    let qctx = world::plugin::QueryCtx {
+        tick: town.tick,
+        seed: 7,
+        stage: &town.stage,
+        physics: &town.physics,
+        poses: &town.poses,
+        states: &town.none,
+        registry: &town.plugins,
+    };
+    let u2 = query(&restored.as_any().downcast_ref::<DestructionState>().unwrap().wrecks, "unions", &json!({}), &qctx).unwrap();
+    assert_eq!(u2["groups"]["new_group"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn destruction_cache_records_scrubs_and_plays_deterministically_without_physics() {
+    let mut t = tower(json!({}));
+    let call = |t: &mut Town, method: &str, args: Value| {
+        t.with(|s, ctx| command(&mut s.wrecks, method, &args, ctx)).unwrap().unwrap()
+    };
+    // 1. Start recording while intact, strike & simulate 24 ticks, then stop recording.
+    assert_eq!(call(&mut t, "cacheRecord", json!({"target": "house", "name": "demo"}))["accepted"], true);
+    t.step(2);
+    t.strike(Some("house"), [100., 14., 58.], 3., 120.);
+    t.step(22);
+    assert_eq!(call(&mut t, "cacheRecord", json!({"target": "house", "stop": true}))["accepted"], true);
+
+    // 2. Export the recorded track and verify compact sparse frames + recorded break events.
+    let exp = t.ask("cacheExport", &json!({"name": "demo"})).unwrap();
+    assert_eq!(exp["available"], true);
+    let track_json = exp["track"].clone();
+    assert!(track_json["length"].as_u64().unwrap() >= 24);
+    assert!(!track_json["events"].as_array().unwrap().is_empty());
+
+    // 3. Load the track into a fresh scene and play it back with ZERO dynamic rigid bodies spawned!
+    let mut replay = tower(json!({}));
+    assert_eq!(call(&mut replay, "cacheLoad", json!({"name": "demo", "track": track_json}))["accepted"], true);
+    assert_eq!(call(&mut replay, "cachePlay", json!({"target": "house", "name": "demo", "tick": 0, "rate": 1.0, "emitEvents": true}))["accepted"], true);
+    // At tick 0 (before strike), the building renders as intact whole (`pieces == None`).
+    assert!(replay.wrecks().pieces("house", 0.0).is_none());
+    replay.step(15);
+    assert!(replay.wrecks().pieces("house", 0.5).is_some(), "mid-collapse cache frame must show broken pieces");
+    assert_eq!(replay.physics.len(), 1, "cached playback must spawn zero dynamic physics bodies");
+    assert!(replay.ask("breaks", &json!({"after": 0})).unwrap()["count"].as_u64().unwrap() > 0, "playback should replay break events for GPU debris");
+
+    // 4. Scrub backward to tick 0 -> intact again; scrub forward to tick 20 paused -> constant version!
+    assert_eq!(call(&mut replay, "cacheSeek", json!({"target": "house", "tick": 0.0, "paused": true}))["accepted"], true);
+    assert!(replay.wrecks().pieces("house", 0.0).is_none());
+    assert_eq!(call(&mut replay, "cacheSeek", json!({"target": "house", "tick": 20.0, "paused": true}))["accepted"], true);
+    let p_a = replay.wrecks().pieces("house", 0.0).unwrap();
+    let p_b = replay.wrecks().pieces("house", 0.75).unwrap();
+    assert_eq!(p_a.version, p_b.version, "paused playback must hold a constant version for zero TLAS refits");
+
+    // 5. Snapshot + restore preserves cached tracks and playback cursor cleanly.
+    let snap = replay.state.snapshot();
+    let mut restored = tower(json!({}));
+    restored.state.restore(&snap).unwrap();
+    let p_restored = restored.wrecks().pieces("house", 0.0).unwrap();
+    assert_eq!(p_restored.joints, p_a.joints);
+
+    assert_eq!(call(&mut replay, "cacheStop", json!({"target": "house"}))["accepted"], true);
+    assert!(replay.wrecks().pieces("house", 0.0).is_none());
+}
+
+#[test]
+fn inspect_breakable_reports_stress_ratios_clusters_lumps_and_debug_lines() {
+    let mut tbl = blocks([2, 3, 2], 4.);
+    tbl["levels"] = json!(1);
+    tbl["clusters"] = json!([[0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]]);
+    let mut t = Town::new(tbl, [10., 0., 20.], json!({"clusterStrength": 2.0}));
+
+    // Intact inspection works without waking or mutating the intact building.
+    let intact = t.ask("inspectBreakable", &json!({"target": "house", "lines": true, "clusters": true})).unwrap();
+    assert_eq!(intact["available"], true);
+    assert_eq!(intact["broken"], false);
+    assert_eq!(intact["levels"], 1);
+    assert_eq!(intact["parts"].as_array().unwrap().len(), 12);
+    assert!(!intact["joins"].as_array().unwrap().is_empty());
+    assert!(intact["maxStressRatio"].as_f64().unwrap() > 0.0);
+    assert!(intact["debugLines"].as_array().unwrap().iter().any(|l| l["kind"] == "anchor"));
+    assert!(intact["debugLines"].as_array().unwrap().iter().any(|l| l["kind"] == "cluster"));
+    assert!(t.wrecks().is_empty(), "inspecting an intact building must not allocate live Wreck state");
+
+    // Strike & step so a loose lump is airborne: inspect reports loose part, lump collider, and hull lines.
+    t.strike(Some("house"), [10., 8., 22.], 3., 400.);
+    t.step(4);
+    let broken = t.ask("inspectBreakable", &json!({"target": "house", "lines": true, "hulls": true})).unwrap();
+    assert_eq!(broken["broken"], true);
+    assert!(broken["parts"].as_array().unwrap().iter().any(|p| p["state"] != "stands"));
+    assert!(broken["joins"].as_array().unwrap().iter().any(|j| j["cut"] == true));
+    assert!(!broken["lumps"].as_array().unwrap().is_empty(), "{broken}");
+    assert!(broken["debugLines"].as_array().unwrap().iter().any(|l| l["kind"] == "hull"));
 }

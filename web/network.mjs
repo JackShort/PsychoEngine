@@ -512,6 +512,49 @@ function unpackQuatSmallestThree(bits){
   return out.map(v=>v/len)
 }
 
+function writeTrsMat4(dst,off,px,py,pz,q,sx,sy,sz){
+  const [x,y,z,w]=q
+  const x2=x+x,y2=y+y,z2=z+z
+  const xx=x*x2,xy=x*y2,xz=x*z2
+  const yy=y*y2,yz=y*z2,zz=z*z2
+  const wx=w*x2,wy=w*y2,wz=w*z2
+  dst[off+0]=(1-(yy+zz))*sx; dst[off+1]=(xy+wz)*sx;     dst[off+2]=(xz-wy)*sx;     dst[off+3]=0
+  dst[off+4]=(xy-wz)*sy;     dst[off+5]=(1-(xx+zz))*sy; dst[off+6]=(yz+wx)*sy;     dst[off+7]=0
+  dst[off+8]=(xz+wy)*sz;     dst[off+9]=(yz-wx)*sz;     dst[off+10]=(1-(xx+yy))*sz;dst[off+11]=0
+  dst[off+12]=px;            dst[off+13]=py;            dst[off+14]=pz;            dst[off+15]=1
+}
+
+export function decodeProjectedPieces(raw){
+  if(!raw||typeof raw!=='object')return null
+  const count=raw.n|0
+  if(count<=0||count>4096)return null
+  const joints=new Float32Array(count*16)
+  for(let i=0;i<count;i++){
+    const o=i*16
+    joints[o]=1;joints[o+5]=1;joints[o+10]=1;joints[o+15]=1
+  }
+  if(Array.isArray(raw.z)){
+    for(const idx of raw.z){
+      if(idx>=0&&idx<count)joints.fill(0,idx*16,idx*16+16)
+    }
+  }
+  if(Array.isArray(raw.m)){
+    for(const row of raw.m){
+      const idx=row[0]|0
+      if(idx<0||idx>=count)continue
+      writeTrsMat4(joints,idx*16,row[1]/1000,row[2]/1000,row[3]/1000,unpackQuatSmallestThree(row[4]>>>0),1,1,1)
+    }
+  }
+  if(Array.isArray(raw.s)){
+    for(const row of raw.s){
+      const idx=row[0]|0
+      if(idx<0||idx>=count)continue
+      writeTrsMat4(joints,idx*16,row[1]/1000,row[2]/1000,row[3]/1000,unpackQuatSmallestThree(row[4]>>>0),row[5]/1000,row[6]/1000,row[7]/1000)
+    }
+  }
+  return {version:raw.v??0,count,joints}
+}
+
 export function decodeBinaryDelta(input,state){
   const bytes=input instanceof Uint8Array?input:new Uint8Array(input)
   if(bytes.length<3||bytes[0]!==BINARY_DELTA_MAGIC||bytes[1]!==BINARY_DELTA_VERSION)
@@ -642,10 +685,11 @@ export function decodeBinaryDelta(input,state){
     nextBaselines.set(netId,cur)
     const id=nextNames.get(netId)||('#'+netId)
     const parent=cur.parentNetId?(nextNames.get(cur.parentNetId)||null):null
+    const pieces=cur.components?._pieces?decodeProjectedPieces(cur.components._pieces):null
     entities.push({
       id,netId,parent,at:cur.at,rotation:cur.rotation,scale:cur.scale,visible:cur.visible,
       clip:cur.clip||null,seconds:cur.seconds,tint:cur.tint,emission:cur.emission,
-      opacity:cur.opacity,components:cur.components
+      opacity:cur.opacity,components:cur.components,...(pieces?{pieces}:{})
     })
   }
 

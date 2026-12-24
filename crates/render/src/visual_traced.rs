@@ -38,6 +38,120 @@ fn traceable(part: &Part, i: usize, piece: &Piece) -> bool {
     opaque(&response, shading) && (!part.imported || response.color[3] >= 1.)
 }
 
+/// Whether a piece of a `Form::Broken` rigid-joint model can be traced per joint.
+fn traceable_broken(part: &Part, i: usize, piece: &Piece) -> bool {
+    let material = part.piece_materials.get(i).and_then(Option::as_ref);
+    if piece.morph.is_some()
+        || piece.tress.is_some()
+        || piece.material.wind.is_some()
+        || material.is_some_and(|m| m.sheer() || m.opacity.is_some_and(|o| o < 1.))
+    {
+        return false;
+    }
+    let mut response = if part.imported { piece.material.clone() } else { part.finish.clone() };
+    if part.override_layer.is_some() {
+        response.cutoff = part.finish.cutoff;
+    }
+    match material.and_then(|m| m.blend) {
+        Some(world::materials::BlendMode::Opaque) => response.blend = false,
+        Some(world::materials::BlendMode::Masked) => {
+            response.blend = false;
+            response.cutoff = response.cutoff.max(0.001);
+        }
+        Some(world::materials::BlendMode::Translucent) => response.blend = true,
+        None => {}
+    }
+    let shading = part.finish.shading.or(response.shading).unwrap_or_default();
+    opaque(&response, shading) && (!part.imported || response.color[3] >= 1.)
+}
+
+/// Maximum rigid joints traced per `Form::Broken` model (largest pieces by surface area).
+const MAX_BROKEN_TRACED_JOINTS: usize = 256;
+/// Minimum piece half-surface-area (m²) to include in the traced TLAS (small-piece culling).
+const MIN_BROKEN_TRACE_AREA: f32 = 0.08;
+
+/// Extract coarse model-space triangles grouped by rigid skin joint index (`joints[0]`) for
+/// `Form::Broken` destructible models.
+fn broken_joint_triangles(
+    model: &art::visual::Model,
+    stream: &Stream,
+    pieces: &[bool],
+    imported: bool,
+    override_layer: Option<u32>,
+    finish: &Finish,
+    coarse: Option<&Coarse>,
+) -> BTreeMap<usize, (Vec<Triangle>, Vec<TriangleSurface>, Bounds)> {
+    let mut by_joint: BTreeMap<usize, (Vec<Triangle>, Vec<TriangleSurface>, Bounds)> = BTreeMap::new();
+    for (k, (piece, _)) in model.pieces.iter().zip(pieces).enumerate().filter(|(_, (_, on))| **on) {
+        let Some((indices, _)) = piece_indices(model, k, stream, coarse) else {
+            continue;
+        };
+        let m = &piece.material;
+        let repeat = finish.repeat * if imported { m.repeat } else { 1. };
+        let (material_slot, emissive_slot, base_factor, fallback_average, base_glow, fallback_emissive) =
+            if imported {
+                if let Some(layer) = override_layer {
+                    (
+                        Some(layer),
+                        m.emissive_map,
+                        Vec3::from_slice(&m.color[..3]) * 0.75,
+                        Vec3::from_array(finish.average),
+                        Vec3::from_array(m.glow),
+                        Vec3::from_array(m.emissive_average.unwrap_or([1.; 3])),
+                    )
+                } else {
+                    (
+                        m.texture,
+                        m.emissive_map,
+                        Vec3::from_slice(&m.color[..3]) * (1. - m.metallic * 0.25),
+                        Vec3::from_array(m.average),
+                        Vec3::from_array(m.glow),
+                        Vec3::from_array(m.emissive_average.unwrap_or([1.; 3])),
+                    )
+                }
+            } else if let Some(layer) = override_layer {
+                (Some(layer), None, Vec3::ONE, Vec3::from_array(finish.average), Vec3::ZERO, Vec3::ONE)
+            } else {
+                (None, None, Vec3::ONE, Vec3::ONE, Vec3::ZERO, Vec3::ONE)
+            };
+        for t in indices.chunks_exact(3) {
+            let v = [t[0], t[1], t[2]].map(|i| &stream.vertices[i as usize]);
+            let joint = usize::from(v[0].joints[0]);
+            let pts = v.map(|vx| Vec3::from_array(vx.pos));
+            if (pts[1] - pts[0]).cross(pts[2] - pts[0]).length_squared() <= 1e-14 {
+                continue;
+            }
+            let n: Vec3 = v.iter().map(|vx| Vec3::new(vx.normal[0] as f32, vx.normal[1] as f32, vx.normal[2] as f32)).sum();
+            let vcol = v.iter().map(|vx| linear_vertex_rgb(vx.color)).sum::<Vec3>() / 3.;
+            let base_albedo = vcol * base_factor;
+            let albedo = base_albedo * fallback_average;
+            let glow = base_glow * fallback_emissive;
+            let emission = if glow.max_element() > 0. {
+                glow.max_element() / albedo.max_element().max(0.02)
+            } else {
+                0.
+            };
+            let entry = by_joint.entry(joint).or_insert_with(|| (Vec::new(), Vec::new(), Bounds::EMPTY));
+            let row = entry.0.len();
+            let tri = Triangle { points: pts, albedo, emission, two_sided: false }.facing(n);
+            entry.2 = entry.2.union(tri.bounds());
+            entry.0.push(tri);
+            entry.1.push(TriangleSurface {
+                row,
+                material_slot,
+                emissive_slot,
+                uvs: v.map(|vx| [vx.uv[0] * repeat, vx.uv[1] * repeat]),
+                base_albedo,
+                fallback_average,
+                base_glow,
+                fallback_emissive,
+                two_sided: false,
+            });
+        }
+    }
+    by_joint
+}
+
 pub(super) fn linear_vertex_rgb(c: [u8; 4]) -> Vec3 {
     let v = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.;
     v * v
@@ -166,14 +280,34 @@ impl Planner {
     pub(super) fn trace(&mut self, catalog: &Catalog, cooked: &Cooked, stream: &Stream, budget: usize) -> Library {
         let mut library = Library::new(budget);
         let mut candidates = Vec::new();
+        let mut broken_candidates = Vec::new();
         for (root_idx, root) in self.roots.iter_mut().enumerate() {
             let direct = root.controller.as_deref() == Some(root.id.as_str());
-            let reachable = root.visible || direct;
+            let reachable = root.visible || direct || root.breaks;
             for (part_idx, part) in root.parts.iter_mut().enumerate() {
                 let model = &catalog.models[part.slot];
                 part.traced = vec![false; model.pieces.len()];
                 part.traced_slot = None;
-                if budget == 0 || !reachable || !part.gi || !model.rig.is_empty() || part.finish.color[3] < 1. {
+                part.broken_traced.clear();
+                part.broken_told = None;
+                if budget == 0 || !reachable || !part.gi || part.finish.color[3] < 1. {
+                    continue;
+                }
+                if part.form == Some(world::visual::Form::Broken) && !model.rig.skins.is_empty() {
+                    let pieces: Vec<bool> = model.pieces.iter().enumerate().map(|(i, p)| traceable_broken(part, i, p)).collect();
+                    if pieces.contains(&true) {
+                        let repeat_key = if part.override_layer.is_some()
+                            || (part.imported && (part.finish.repeat - 1.).abs() > 1e-6)
+                        {
+                            part.finish.repeat.to_bits()
+                        } else {
+                            1.0f32.to_bits()
+                        };
+                        broken_candidates.push((root_idx, part_idx, pieces, repeat_key));
+                    }
+                    continue;
+                }
+                if !model.rig.is_empty() {
                     continue;
                 }
                 let pieces: Vec<bool> = model.pieces.iter().enumerate().map(|(i, p)| traceable(part, i, p)).collect();
@@ -281,11 +415,85 @@ impl Planner {
                 tint,
                 part.emission,
                 root.tag,
-                root.movable,
+                root.movable || root.breaks,
                 active,
             ) {
                 part.traced = cand.pieces;
                 part.traced_slot = Some(slot);
+            }
+        }
+
+        // Register shared per-piece BLASes and initially-inactive dynamic TLAS slots for
+        // `Form::Broken` destructible models (zero TLAS cost until broken; live per-frame refit
+        // while pieces fall; zero work once settled).
+        type BrokenKey = (usize, bool, Option<u32>, u32, Vec<bool>);
+        let mut broken_cache: BTreeMap<BrokenKey, Vec<(usize, usize)>> = BTreeMap::new();
+        for (root_idx, part_idx, pieces, repeat_key) in broken_candidates {
+            let root = &mut self.roots[root_idx];
+            let part = &mut root.parts[part_idx];
+            let model = &catalog.models[part.slot];
+            let key: BrokenKey = (part.slot, part.imported, part.override_layer, repeat_key, pieces.clone());
+            let joint_trees = broken_cache.entry(key).or_insert_with(|| {
+                let less = cooked.coarse(part.slot);
+                let grouped = broken_joint_triangles(
+                    model,
+                    stream,
+                    &pieces,
+                    part.imported,
+                    part.override_layer,
+                    &part.finish,
+                    less,
+                );
+                let mut ranked: Vec<(usize, f32, Vec<Triangle>, Vec<TriangleSurface>)> = grouped
+                    .into_iter()
+                    .filter_map(|(joint, (tris, surfs, bounds))| {
+                        let area = bounds.area();
+                        (!tris.is_empty() && area >= MIN_BROKEN_TRACE_AREA).then_some((joint, area, tris, surfs))
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                ranked.truncate(MAX_BROKEN_TRACED_JOINTS);
+                let mut out = Vec::with_capacity(ranked.len());
+                for (joint, _, mut tris, mut surfs) in ranked {
+                    if tris.len() > 256 {
+                        let (coarse, keep) = decimate_for_trace(&tris, 256);
+                        tris = coarse;
+                        surfs = keep
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(new_row, old_idx)| {
+                                let mut s = *surfs.get(old_idx)?;
+                                s.row = new_row;
+                                Some(s)
+                            })
+                            .collect();
+                    }
+                    if let Some(tree) = library.model_with_surfaces(&tris, &surfs, None) {
+                        out.push((joint, tree));
+                    }
+                }
+                out
+            });
+            if joint_trees.is_empty() {
+                continue;
+            }
+            let tint = instance_tint(part, Vec3::ONE);
+            let world = root.fallback * part.local;
+            for &(joint, tree) in joint_trees.iter() {
+                if let Some(slot) = library.place_instance(
+                    tree,
+                    world,
+                    tint,
+                    part.emission,
+                    root.tag,
+                    true,
+                    false,
+                ) {
+                    part.broken_traced.push((joint, slot));
+                }
+            }
+            if !part.broken_traced.is_empty() {
+                part.traced = pieces;
             }
         }
         library

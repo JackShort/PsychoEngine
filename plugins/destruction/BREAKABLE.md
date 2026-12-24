@@ -19,7 +19,13 @@ It makes the asset `office.broken` beside `office` and attaches it to every enti
 | `jitter` | `0.3` | How uneven the pieces are, `0` to `0.5`. |
 | `rough` | `0.45` | Metres by which the edge of a break wanders. |
 | `grain` | `1.1` | Solids up to this many metres long, like bricks, stay whole. |
-| `material` | `concrete` | Weight, friction and brittleness, as in `destruction.create`. |
+| `material` | `concrete` | Default weight, friction, resistance, and brittleness, as in `destruction.create`. |
+| `materials` | `{}` | Map of glTF material names to physics presets (`glass`, `wood`, `brick`, `concrete`, `stone`, `metal`, `ice`, `plaster`) for multi-material models. |
+| `autoMaterials` | `true` | Automatically infer per-part physics presets from glTF material names when `materials` does not override them. |
+| `pattern` | `voronoi` | Fracture pattern: `voronoi`, `masonry` (running-bond bricks), `directional` (wood/beam splinters), `clustered` (dense focal zones), `radial` (concentric spiderweb rings), or `planar` (exact custom slicing planes). |
+| `levels` | `0` | Multi-level clustering depth (`0` to `4`). Higher levels group touching pieces into nested parent clusters that break apart along coarse seams first and shatter into finer children on secondary impacts. |
+| `clusterScale` | `2.5` | Spatial growth factor per cluster hierarchy level. |
+| `ops` | `[]` | Procedural Dataflow-style modifier stack (`anchor`, `unbreakable`, `material`, `joinStrength`, `weakPlane`, `cluster`) evaluated after cutting. |
 | `paint`, `uv` | | Vertex color and texture place of the faces inside a break. |
 | `rubble` | `0.5` | Share of the crushed material that stays as heaps. `0` leaves none. |
 | `seed` | `1` | Another number makes other pieces. |
@@ -47,6 +53,15 @@ A part without a `form` has that of its parent. Parts with the form `whole`, suc
 | `reserve` | `2.5` | How many times its usual load a join bears. Lower values fall sooner. |
 | `collapse` | `0.3` | Share of the health at which the rest comes down. `0` keeps what still has support. |
 | `collision` | `true` | Whether what is left replaces the entity's own body. |
+| `impactDamage` | `true` | Automatically fracture when heavy/fast external physics bodies collide with the model. |
+| `impactThreshold` | auto | Optional impulse threshold (N·s) above which external collisions apply damage. |
+| `impactScale` | auto | Optional damage-per-excess-impulse multiplier for collision fracturing. |
+| `impactRadius` | auto | Optional impact radius (m) for collision damage. |
+| `debris` | `true` | Automatically emit GPU cosmetic shards, dust, and water-entry splashes on breaks. |
+| `propagation` | `0` | Chaos-style strain propagation factor (`0` to `4`) across neighboring standing joins. |
+| `clusterStrength` | `1.8` | Intra-cluster join strength multiplier per hierarchy level. |
+| `removeAfterTicks` | `0` | Optional sleep-removal delay (ticks) after which resting chunks crumble into rubble heaps. |
+| `clusterGroup` | | Optional Cluster Union group name welding adjacent breakable entities into one shared structural load graph. |
 
 ## Use it in a game
 
@@ -57,9 +72,13 @@ const {health, falling} = stone.condition({target: "office"})
 ```
 
 - `strike` damages everything breakable within `radius` of `point`. Add `target` to hit only one building, which then takes all of the damage however little of it is near. With `to`, the blow runs along a line, for a rail or a beam. `impulse` in newton seconds throws the pieces. Without it they fly just clear of the wall.
+- `applyField` / `cancelField` / `fields` apply immediate or scheduled Chaos-style spatial fields (`uniform`, `sphere`, `box`, `slab`, `cylinder`, `ray` with `none`/`linear`/`quadratic` falloff) in modes `strain`, `impulse`, `radialVelocity`, `crumble`, `anchor`, `releaseAnchor`, `wake`, `sleep`, and clearance-checked partial `repair`.
+- `union` / `unweld` / `unions` dynamically weld or detach multiple breakable entities in a shared Cross-Entity Cluster Union so support and collapse propagate across entity seams.
+- `cacheRecord` / `cachePlay` / `cacheSeek` / `cacheStop` / `cacheLoad` / `cacheExport` / `caches` record deterministic Chaos-style destruction cache tracks and replay or scrub them forward/backward with zero rigid-body physics overhead.
+- `inspectBreakable` inspects live structural load ratios (`force / strength`), piece states, cluster hierarchy IDs, active lump colliders, and ready-to-render `debugLines` for `debug-draw` overlays without mutating intact models.
 - `condition` returns `health`, `most`, `standing`, `pieces`, `moving`, `top` in metres above the entity, `broken` and `falling`.
 - `collapse` brings a building down at once. `repair` makes it whole again.
-- `breaks` returns up to 64 rows after a sequence number, oldest first, for dust, sound and damage to units. Each has a `kind`, `point`, `size` in metres, `volume` in cubic metres, `speed`, `cause` and `material`. The last 512 rows are kept.
+- `breaks` returns up to 64 rows after a sequence number, oldest first, for dust, sound and damage to units. Each has a `kind`, `point`, `size` in metres, `volume` in cubic metres, `speed`, `cause` and per-piece `material`. The last 512 rows are kept, and when `debris: true` they automatically feed the 3-pass WebGPU cosmetic debris and water-splash pipeline.
 
 | Kind | When |
 | --- | --- |
@@ -75,15 +94,16 @@ The damage of a blow comes off the building's health in full. It is spread over 
 
 ## What it costs
 
-- A building that was never struck takes no time and nothing in a save.
-- A loose lump is one convex body of the project's physics. `looseBodies` in `game.pluginConfigs.destruction` is how many there may be at a time, `160` by default. More lumps than that fall by themselves and hit only the ground.
-- What came to rest becomes part of the building's static body and costs no more than a wall. When its support goes, it falls again.
+- A building that was never struck takes no time, no GPU debris packets, no active broken TLAS nodes, and nothing in a save.
+- A loose lump uses a single convex hull for 1-part fragments or a multi-convex compound collider (`Shape::Compound`, up to 128 parts) for multi-part chunks so concave arches and L-walls keep their openings while falling. `looseBodies` in `game.pluginConfigs.destruction` caps active rigid bodies (`160` by default); overflow lumps fall analytically against the ground.
+- What came to rest becomes part of the building's static body and costs no more than a wall. When its support goes, it falls again (or optionally crumbles into rubble after `removeAfterTicks`).
+- Navigation automatically detects in-place static shape replacement (`replace_own`) and incrementally rebakes breached walls and collapsed rubble into the walkable NavMesh under `rebakePerTick`.
+- Mesh tracing (`traced`) pre-builds shared per-piece BLASes with inactive TLAS slots while intact, then withdraws the whole hull and refits only moved rigid pieces dynamically in the TLAS per frame (emitting zero updates at rest).
+- Multiplayer `mode: "projected"` quantizes broken piece transforms compactly into the shared `TickSlab` (omitting standing identity pieces, going dormant at rest with 0 bytes/tick, and respecting spatial relevancy).
 - On the graphics card, the pieces of a building take room for clusters only while it is broken. Copies of a model share its geometry.
 - Entities with a breakable model may be scaled. All copies of one size share the same tables.
 
 ## Limits
 
-- One model has at most 4,096 pieces.
-- Navigation keeps the outline of the whole building. Change it with a [navigation blocker](../../docs/navigation.md) when a way through opens.
-- Pieces are left out of [mesh tracing](../../docs/mesh-tracing.md), like all models with a skin. Their shadows, bounce light and occlusion follow them.
+- One model has at most 4,096 pieces (up to 256 largest pieces are dynamically mesh-traced in the TLAS per broken instance; smaller fragments still cast shadows and probe occlusion).
 - The [assemblies](RUNTIME.md) of `destruction.compile` are another tool, for a few hand-made parts that a game script controls one by one.

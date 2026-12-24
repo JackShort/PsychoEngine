@@ -189,3 +189,127 @@ fn what_lies_on_the_ground_stays_in_one_piece() {
         assert!(p[1].as_f64().unwrap() + p[4].as_f64().unwrap() < 0.6, "{p}");
     }
 }
+#[test]
+fn multi_level_clustering_builds_nested_connected_hierarchies() {
+    let whole = model(&[(v(0., 0., 0.), v(16., 12., 16.))]);
+    let recipe = Recipe { size: Some([2.5; 3]), rubble: 0., levels: 2, cluster_scale: 2.0, ..Default::default() };
+    let w = cut(&whole, &recipe).unwrap();
+    assert_eq!(w.table["version"], 2);
+    assert_eq!(w.table["levels"], 2);
+    let counts = w.report["clustersPerLevel"].as_array().unwrap();
+    let l0 = counts[0].as_u64().unwrap();
+    let l1 = counts[1].as_u64().unwrap();
+    let total = w.table["parts"].as_array().unwrap().len() as u64;
+    assert!(l0 < total && l1 < l0 && l1 >= 1, "expected strict coarsening {total} -> {l0} -> {l1}");
+    // Verify strict nesting: every level-0 cluster maps to exactly one level-1 parent.
+    let mut parent = BTreeMap::new();
+    for row in w.table["clusters"].as_array().unwrap() {
+        let c0 = row[0].as_u64().unwrap();
+        let c1 = row[1].as_u64().unwrap();
+        if let Some(&prev) = parent.get(&c0) {
+            assert_eq!(prev, c1, "level-0 cluster {c0} split across level-1 parents {prev} and {c1}");
+        }
+        parent.insert(c0, c1);
+    }
+    let join_levels: Vec<u64> = w.table["joins"].as_array().unwrap().iter().map(|j| j[3].as_u64().unwrap()).collect();
+    assert!(join_levels.contains(&0) && join_levels.contains(&1) && join_levels.contains(&2), "{join_levels:?}");
+}
+
+#[test]
+fn multi_material_auto_resolution_and_table_parsing() {
+    let mut stream = Stream::default();
+    let mut pieces = vec![];
+    for (name, lo, hi) in [
+        ("ConcreteWall", v(0., 0., 0.), v(8., 6., 1.)),
+        ("GlassWindow", v(2., 2., 1.), v(6., 4., 1.2)),
+        ("WoodBeam", v(0., 6., 0.), v(8., 6.6, 1.2)),
+    ] {
+        let first = stream.indices.len();
+        block(&mut stream, lo, hi);
+        let mut p = Piece::measure(&stream, first).unwrap();
+        p.material_name = Some(name.into());
+        pieces.push(p);
+    }
+    let whole = Imported { model: Model { source: "multi".into(), pieces, ..Default::default() }, stream, detail: Stream::default() };
+    let w = cut(&whole, &Recipe { size: Some([2., 2., 2.]), rubble: 0., ..Default::default() }).unwrap();
+    assert_eq!(w.table["version"], 2);
+    let table = crate::wreck::table::Table::read(&w.table, Mat4::IDENTITY).unwrap();
+    let names: Vec<&str> = table.materials.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"concrete") && names.contains(&"glass") && names.contains(&"wood"), "{names:?}");
+    let used_mats: std::collections::BTreeSet<u16> = table.parts.iter().map(|p| p.material).collect();
+    assert!(used_mats.len() >= 2, "expected multiple materials across pieces: {used_mats:?}");
+    let glass = table.materials.iter().find(|m| m.name == "glass").unwrap();
+    let wood = table.materials.iter().find(|m| m.name == "wood").unwrap();
+    assert_eq!(glass.style, 1);
+    assert_eq!(wood.style, 2);
+    assert!(glass.brittleness > 0.9 && wood.density < 1000.);
+}
+
+#[test]
+fn all_fracture_patterns_cut_cleanly_and_conserve_volume() {
+    let whole = model(&[(v(0., 0., 0.), v(10., 6., 8.))]);
+    for pattern in [
+        Pattern::Masonry { stagger: 0.5 },
+        Pattern::Directional { grain: [0., 1., 0.], elongation: 3.0 },
+        Pattern::Clustered { centers: vec![[5., 3., 4.]], spread: 2.0 },
+        Pattern::Radial { center: Some([5., 3., 4.]), axis: [0., 0., 1.], rings: 3, spokes: 6 },
+        Pattern::Planar {
+            planes: vec![
+                CutPlane { point: [5., 3., 4.], normal: [1., 0., 0.] },
+                CutPlane { point: [5., 3., 4.], normal: [0., 1., 0.] },
+                CutPlane { point: [5., 3., 4.], normal: [0., 0., 1.] },
+            ],
+        },
+    ] {
+        let recipe = Recipe { size: Some([2.5; 3]), rubble: 0., pattern: pattern.clone(), ..Default::default() };
+        let w = cut(&whole, &recipe).unwrap_or_else(|e| panic!("{pattern:?} failed: {e}"));
+        let (volume, open) = measure(&w);
+        let sum: f64 = volume.iter().sum();
+        assert!(volume.len() >= 4, "{pattern:?} produced too few pieces: {}", volume.len());
+        assert!((sum - 480.).abs() < 2.5, "{pattern:?} volume mismatch: {sum}");
+        assert_eq!(open, 0, "{pattern:?} left {open} open edges");
+        // Verify runtime Table::read accepts the output cleanly.
+        let table = crate::wreck::table::Table::read(&w.table, Mat4::IDENTITY).unwrap();
+        assert_eq!(table.parts.len(), volume.len());
+    }
+}
+
+#[test]
+fn dataflow_modifier_ops_override_materials_seams_anchors_and_clusters() {
+    let whole = model(&[(v(0., 0., 0.), v(12., 8., 8.))]);
+    let recipe = Recipe {
+        size: Some([3., 3., 3.]),
+        rubble: 0.,
+        levels: 1,
+        ops: vec![
+            Modifier::Material {
+                region: Some(Region::Box { center: [6., 7., 4.], half_extents: [7., 2., 5.] }),
+                material: "metal".into(),
+            },
+            Modifier::WeakPlane {
+                point: [6., 4., 4.],
+                normal: [0., 1., 0.],
+                thickness: 0.6,
+                multiplier: 0.2,
+            },
+            Modifier::Unbreakable {
+                region: Some(Region::Sphere { center: [2., 1., 4.], radius: 2.5 }),
+                material: None,
+            },
+            Modifier::Cluster {
+                region: Some(Region::Box { center: [6., 7., 4.], half_extents: [7., 2., 5.] }),
+                material: None,
+                level: 0,
+                id: 99,
+            },
+        ],
+        ..Default::default()
+    };
+    let w = cut(&whole, &recipe).unwrap();
+    let table = crate::wreck::table::Table::read(&w.table, Mat4::IDENTITY).unwrap();
+    assert!(table.materials.iter().any(|m| m.name == "metal"));
+    assert!(table.parts.iter().any(|p| table.materials[usize::from(p.material)].name == "metal"));
+    assert!(table.parts.iter().any(|p| p.low));
+    assert!(table.joins.iter().any(|j| (j.strength - 0.2).abs() < 0.01));
+    assert!(table.parts.iter().any(|p| p.cluster.first() == Some(&99)));
+}

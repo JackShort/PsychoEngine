@@ -9,6 +9,11 @@ impl Physics {
     pub fn piece_owner(&self, id: &str) -> Option<&str> {
         self.0.piece_owners.get(id).map(String::as_str)
     }
+    /// Monotonic shape revision incremented whenever `replace_own` or `return_own` swaps this
+    /// body's collider geometry in place (`0` while the original authored body stands unchanged).
+    pub fn shape_version(&self, id: &str) -> u64 {
+        self.0.shape_versions.get(id).copied().unwrap_or(0)
+    }
     /// Add a body that came off `owner`.
     pub fn insert_piece(&mut self, owner: &str, id: &str, body: &Body, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
         if !valid_id(owner) || owner == id {
@@ -38,6 +43,11 @@ impl Physics {
             self.insert(entity, body, translation, rotation)?;
             self.0.aside().piece_owners.insert(entity.into(), entity.into());
         }
+        self.0
+            .shape_versions
+            .entry(entity.into())
+            .and_modify(|v| *v = v.wrapping_add(1))
+            .or_insert(1);
         Ok(true)
     }
     /// Undo `replace_own` with the body that the entity had.
