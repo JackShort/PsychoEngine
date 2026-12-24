@@ -288,6 +288,98 @@ pub(super) fn manifold(a: Poly, b: Poly, margin: f64, mut add: impl FnMut(Contac
     }
 }
 
+/// Box-vs-mesh-triangle manifold with internal-edge / interior-vertex Voronoi
+/// normal filtering.
+///
+/// `filter(q_on_tri, n_from_tri_to_box)` returns `Some(clamped)` if `n` lies
+/// outside the valid Voronoi cone at `q_on_tri`, or `None` if valid.
+pub(super) fn manifold_mesh(
+    a: Poly,
+    b: Poly,
+    margin: f64,
+    mut filter: impl FnMut(V, V) -> Option<V>,
+    mut add: impl FnMut(Contact),
+) {
+    let (n, gap, feature) = separating_axis(a, b);
+    if gap > CAST_EPS && gap > margin {
+        return;
+    }
+    let mut found = [Contact::default(); 13];
+    let mut count = 0;
+    let deepest = witnesses(a, b, n, gap, feature, |c| {
+        found[count] = c;
+        count += 1;
+    });
+    if gap <= CAST_EPS && deepest.gap > margin {
+        return;
+    }
+
+    let mut clamped = None;
+    for &c in &found[..count] {
+        if c.gap <= margin
+            && let Some(n_filt) = filter(c.on_b(), n)
+        {
+            clamped = Some(n_filt);
+            break;
+        }
+    }
+    let Some(n_filt) = clamped else {
+        for &c in &found[..count] {
+            if c.gap <= margin {
+                add(c);
+            }
+        }
+        return;
+    };
+
+    // Separated ghost speculative side/edge contact across an internal seam:
+    // the neighboring triangle owns the real contact surface.
+    if gap > 0.0 {
+        return;
+    }
+
+    // Penetrating (`gap <= 0`): re-evaluate along the clamped valid normal.
+    let Poly::Tri([t0, t1, t2]) = b else {
+        unreachable!("manifold_mesh expects a triangle as b");
+    };
+    let tri_n = (t1 - t0).cross(t2 - t0).normalize();
+    if n_filt.dot(tri_n).abs() > 1.0 - 1.0e-6 {
+        let face_n = if n_filt.dot(tri_n) >= 0.0 {
+            tri_n
+        } else {
+            -tri_n
+        };
+        let (amin, _) = a.interval(face_n);
+        let (_, bmax) = b.interval(face_n);
+        let face_gap = amin - bmax;
+        if face_gap > margin {
+            return;
+        }
+        witnesses(a, b, face_n, face_gap, Feature::FaceB, |c| {
+            if c.gap <= margin {
+                add(c);
+            }
+        });
+    } else {
+        let (amin, _) = a.interval(n_filt);
+        let (_, bmax) = b.interval(n_filt);
+        let sep = amin - bmax;
+        if sep > margin {
+            return;
+        }
+        for &c in &found[..count] {
+            if c.gap <= margin {
+                let q = c.on_b();
+                add(Contact {
+                    p: q + n_filt * (0.5 * sep),
+                    n: n_filt,
+                    gap: sep,
+                });
+            }
+        }
+    }
+}
+
 fn witnesses(a: Poly, b: Poly, n: V, gap: f64, feature: Feature, mut push: impl FnMut(Contact)) -> Contact {
     if let Feature::Edge(i, j) = feature {
         let (u, v) = a.edge(i, -n);

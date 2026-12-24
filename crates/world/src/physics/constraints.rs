@@ -11,11 +11,15 @@
 //! - Substepped path (`step_substep` + `ccd::travel_islands`): used when fast
 //!   `ccd: true` bullet TOI, custom `WaterField`, planar mode, or dynamic
 //!   `Body.frame` requires per-substep narrowphase or per-island CCD barriers.
-use super::contact_solver::ContactConstraint;
+use super::contact_solver::{ContactConstraint, ContactPoint};
+use super::graph::{COLOR_COUNT, ColorGraph};
 use super::joint_solver::{self, JointRow, JointState, JointWorkspace};
-use super::solver_types::{SLOP, SolverBody};
+use super::solver_types::{LocalPair, SLOP, Softness, SolverBody};
+use super::wide::{self, WIDE_LANES, WideColorBatch, WideContact1};
 use super::*;
-use crate::parallel::SyncMutPtr;
+use crate::parallel::{
+    SyncMutPtr, par_for_each_mut_chunks, par_for_each_mut_dynamic, par_ranges, with_threads,
+};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -24,11 +28,43 @@ use std::sync::Mutex;
 const ISLAND_WORK_THRESHOLD: usize = if cfg!(debug_assertions) { 8 } else { 128 };
 /// Small islands share a task up to about this many weighted substep rows.
 const TASK_WEIGHT: usize = if cfg!(debug_assertions) { 1 } else { 64 };
+/// Minimum total constraints (`contacts + joints`) in an active island to route
+/// through the deterministic Box3D graph-colored 4-wide SoA solver instead of
+/// the in-place per-island solver. Must NEVER depend on `threads()`.
+const LARGE_ISLAND_GRAPH_THRESHOLD: usize = if cfg!(debug_assertions) { 32 } else { 128 };
+/// Minimum dynamic bodies in a large island before parallelizing kick / drift.
+const LARGE_BODY_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 256 } else { 1024 };
+/// Minimum touches in a large island before parallelizing `ContactConstraint::prepare`.
+const LARGE_PREPARE_PARALLEL_THRESHOLD: usize = 128;
+/// Minimum total packed 4-wide blocks across all colors before parallelizing
+/// single-barrier Jacobian refresh or Stage 2 unpack.
+const LARGE_WIDE_FLAT_PARALLEL_THRESHOLD: usize = if cfg!(debug_assertions) { 16 } else { 64 };
+/// Minimum touches in a large island before parallelizing manifold/event export.
+const LARGE_EXPORT_PARALLEL_THRESHOLD: usize = 256;
+/// Target 4-wide SoA blocks per worker for per-color `solve_parallel` / `apply_restitution_parallel`.
+/// Keeps tiny tail colors serial (0 barriers) while scaling workers proportionally to color size.
+const WIDE_SOLVE_BLOCKS_PER_WORKER: usize = if cfg!(debug_assertions) { 4 } else { 12 };
+/// Target 4-wide SoA blocks per worker for lighter per-color `warm_start_parallel`.
+const WIDE_WARM_BLOCKS_PER_WORKER: usize = if cfg!(debug_assertions) { 4 } else { 128 };
+/// Target multi-point contacts per worker for per-color multi-point passes.
+const MULTI_CONTACTS_PER_WORKER: usize = 16;
+/// Minimum joint groups in a color before dispatching parallel joint passes.
+const JOINT_COLOR_PARALLEL_THRESHOLD: usize = 16;
+/// Minimum chunk of joint groups per worker in a parallel joint color pass.
+const JOINT_COLOR_MIN_CHUNK: usize = 4;
 
 #[cfg(test)]
 thread_local! {
     /// Constraint passes this thread solved across parallel dynamic islands.
     pub(crate) static ISLAND_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Large-island graph-colored wide-SoA solves this thread dispatched in parallel.
+    pub(crate) static GRAPH_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[unsafe(no_mangle)]
+extern "C" fn __pe_world_test_graph_splits() -> usize {
+    GRAPH_SPLITS.with(std::cell::Cell::get)
 }
 
 /// One candidate solid dynamic contact pair entering island construction.
@@ -88,6 +124,39 @@ impl Shared {
     }
 }
 
+/// Reusable per-color joint batch for large jointed islands.
+#[derive(Default)]
+struct JointColorBatch {
+    /// Contiguous [`JointRow`]s for all active joints in this color, with
+    /// `row.pair` mapped to `(0, 1)` for conflict-free 2-body local solves.
+    rows: Vec<JointRow>,
+    /// `(row_range, orig_pair, local_joint_state_index)` per active joint in this color.
+    groups: Vec<(Range<usize>, LocalPair, u32)>,
+}
+
+/// Reusable large-island graph-colored wide-SoA solver workspace retained inside
+/// [`Scratch`] across ticks for zero per-tick heap allocations after warmup.
+#[derive(Default)]
+struct LargeIslandScratch {
+    rows: IslandRows,
+    color_graph: ColorGraph,
+    /// One reusable [`WideColorBatch`] per active parallel contact color.
+    wide_batches: Vec<WideColorBatch>,
+    /// One reusable [`JointColorBatch`] per active parallel joint color.
+    joint_batches: Vec<JointColorBatch>,
+    /// Serial fallback bucket for overflow joints.
+    joint_overflow: JointColorBatch,
+    /// Pre-resolved local `(a, b)` body indices for every touch in the large island.
+    touch_pairs: Vec<LocalPair>,
+    /// Pre-resolved local `(a, b)` body indices for every joint in the large island.
+    joint_pairs: Vec<LocalPair>,
+    /// `global_body_idx -> local_moving_idx` lookup for non-active bodies in a
+    /// large island (`NONE` when unmapped). Always reset via `non_active_dirty`.
+    non_active_local: Vec<u32>,
+    /// Global indices touched in `non_active_local` so reset is `O(K)`.
+    non_active_dirty: Vec<u32>,
+}
+
 /// Reusable scratch memory kept on the calling thread between ticks.
 /// Carries zero simulation state: every tick refills all buffers from scratch.
 #[derive(Default)]
@@ -109,6 +178,8 @@ pub(super) struct Scratch {
     island_touches: Vec<u32>,
     island_links: Vec<u32>,
     tasks: Vec<Task>,
+    large_island_indices: Vec<usize>,
+    large_scratch: LargeIslandScratch,
     check_rows: Vec<JointRow>,
     touch_results: Vec<Option<(Pair, Contact, f64)>>,
     exported: Vec<Option<CachedManifold>>,
@@ -1135,6 +1206,1112 @@ impl<'a> TickPass<'_, 'a> {
     }
 }
 
+#[inline]
+fn dummy_contact() -> ContactConstraint {
+    ContactConstraint {
+        pair: (0, 0),
+        global_pair: (0, 0),
+        seen_index: 0,
+        friction: 0.0,
+        restitution: 0.0,
+        softness: Softness::RIGID,
+        contact_speed: 0.0,
+        slop: SLOP,
+        points: [ContactPoint::default(); 4],
+        count: 0,
+    }
+}
+
+/// Unpack a single [`WideContact1`] block back into its disjoint
+/// [`ContactConstraint`] slots through a [`SyncMutPtr`] (for single-barrier
+/// parallel Stage 2 unpack across all graph colors).
+///
+/// # Safety
+/// Every active lane's `block.contact_index[k]` must be strictly unique across
+/// all concurrently executing blocks and in bounds of the slice backing `contacts`.
+#[inline]
+unsafe fn unpack_block_ptr(block: &WideContact1, contacts: &SyncMutPtr<ContactConstraint>) {
+    let lanes = (block.lane_count as usize).min(WIDE_LANES);
+    for k in 0..lanes {
+        let idx = block.contact_index[k] as usize;
+        // SAFETY: `ColorGraph` partitions contact indices into strictly disjoint sets.
+        let cp = unsafe { &mut (*contacts.add(idx)).points[0] };
+        cp.normal_impulse = block.normal_impulse[k];
+        cp.tangent_impulse = [block.tangent_0[k], block.tangent_1[k]];
+        cp.twist_impulse = block.twist_impulse[k];
+        cp.roll_impulse = [block.roll_0[k], block.roll_1[k]];
+        cp.accumulated_event_impulse = block.accumulated_event_impulse[k];
+        cp.bounced = block.bounced[k];
+        cp.touched = block.touched[k];
+
+        cp.ra_n = dvec3(block.ra_n_x[k], block.ra_n_y[k], block.ra_n_z[k]);
+        cp.rb_n = dvec3(block.rb_n_x[k], block.rb_n_y[k], block.rb_n_z[k]);
+        cp.ia_n = dvec3(block.ia_n_x[k], block.ia_n_y[k], block.ia_n_z[k]);
+        cp.ib_n = dvec3(block.ib_n_x[k], block.ib_n_y[k], block.ib_n_z[k]);
+        cp.normal_mass = block.normal_mass[k];
+
+        cp.ra_t = dvec3(block.ra_t_x[k], block.ra_t_y[k], block.ra_t_z[k]);
+        cp.rb_t = dvec3(block.rb_t_x[k], block.rb_t_y[k], block.rb_t_z[k]);
+        cp.ia_t = dvec3(block.ia_t_x[k], block.ia_t_y[k], block.ia_t_z[k]);
+        cp.ib_t = dvec3(block.ib_t_x[k], block.ib_t_y[k], block.ib_t_z[k]);
+
+        cp.ra_u = dvec3(block.ra_u_x[k], block.ra_u_y[k], block.ra_u_z[k]);
+        cp.rb_u = dvec3(block.rb_u_x[k], block.rb_u_y[k], block.rb_u_z[k]);
+        cp.ia_u = dvec3(block.ia_u_x[k], block.ia_u_y[k], block.ia_u_z[k]);
+        cp.ib_u = dvec3(block.ib_u_x[k], block.ib_u_y[k], block.ib_u_z[k]);
+
+        cp.tangent_inv = [block.t_inv_aa[k], block.t_inv_ab[k], block.t_inv_bb[k]];
+    }
+}
+
+/// Compute load-proportional worker count (`1..=max_threads`) for a single
+/// conflict-free color batch so small tail colors stay serial (0 barriers)
+/// while large colors saturate available cores.
+#[inline]
+fn color_workers(
+    batch: &WideColorBatch,
+    max_threads: usize,
+    blocks_per_worker: usize,
+) -> usize {
+    if max_threads <= 1 {
+        return 1;
+    }
+    let wb = batch.blocks.len() / blocks_per_worker;
+    let wm = batch.multi.len() / MULTI_CONTACTS_PER_WORKER;
+    wb.max(wm).min(max_threads).max(1)
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_joint_color_disjoint(batch: &JointColorBatch, bodies: &[SolverBody]) {
+    let mut dyn_ids = Vec::with_capacity(batch.groups.len() * 2);
+    for &(_, (ai, bi), _) in &batch.groups {
+        debug_assert_ne!(ai, bi, "joint pair must reference two distinct bodies");
+        if bodies[ai as usize].dynamic {
+            dyn_ids.push(ai);
+        }
+        if bodies[bi as usize].dynamic {
+            dyn_ids.push(bi);
+        }
+    }
+    dyn_ids.sort_unstable();
+    for w in dyn_ids.windows(2) {
+        debug_assert_ne!(
+            w[0], w[1],
+            "parallel JointColorBatch has conflicting dynamic body {}",
+            w[0]
+        );
+    }
+}
+
+impl JointColorBatch {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.groups.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        bucket: &[u32],
+        joints: &[Joint],
+        states: &mut [JointState],
+        bodies: &[SolverBody],
+        h: f64,
+        dt: f64,
+        is_first_substep: bool,
+    ) {
+        self.clear();
+        for &ji in bucket {
+            let state = &mut states[ji as usize];
+            let orig_pair = state.pair;
+            let a = &bodies[orig_pair.0 as usize];
+            let b = &bodies[orig_pair.1 as usize];
+            let start = self.rows.len();
+            state.pair = (0, 1);
+            joint_solver::build_substep_rows(
+                &joints[state.joint_index as usize],
+                state,
+                a,
+                b,
+                h,
+                dt,
+                is_first_substep,
+                &mut self.rows,
+            );
+            state.pair = orig_pair;
+            let end = self.rows.len();
+            if end > start {
+                self.groups.push((start..end, orig_pair, ji));
+            }
+        }
+    }
+
+    /// Build rows for a conflict-free color using disjoint `SyncMutPtr<JointState>` access.
+    ///
+    /// # Safety
+    /// Every `ji` in `bucket` must be unique and in bounds of `states`, and no
+    /// concurrent thread may access the same `JointState` indices.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn build_ptr(
+        &mut self,
+        bucket: &[u32],
+        joints: &[Joint],
+        states: &SyncMutPtr<JointState>,
+        bodies: &[SolverBody],
+        h: f64,
+        dt: f64,
+        is_first_substep: bool,
+    ) {
+        self.clear();
+        for &ji in bucket {
+            // SAFETY: Caller guarantees unique in-bounds `ji` per color.
+            let state = unsafe { &mut *states.add(ji as usize) };
+            let orig_pair = state.pair;
+            let a = &bodies[orig_pair.0 as usize];
+            let b = &bodies[orig_pair.1 as usize];
+            let start = self.rows.len();
+            state.pair = (0, 1);
+            joint_solver::build_substep_rows(
+                &joints[state.joint_index as usize],
+                state,
+                a,
+                b,
+                h,
+                dt,
+                is_first_substep,
+                &mut self.rows,
+            );
+            state.pair = orig_pair;
+            let end = self.rows.len();
+            if end > start {
+                self.groups.push((start..end, orig_pair, ji));
+            }
+        }
+    }
+
+    fn warm_start(&self, bodies: &mut [SolverBody], parallel: bool) {
+        if self.groups.is_empty() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if parallel {
+            debug_assert_joint_color_disjoint(self, bodies);
+        }
+        if parallel && self.groups.len() >= JOINT_COLOR_PARALLEL_THRESHOLD {
+            let body_ptr = SyncMutPtr::new(bodies);
+            let rows = &self.rows;
+            let groups = &self.groups;
+            par_ranges(
+                groups.len(),
+                JOINT_COLOR_PARALLEL_THRESHOLD,
+                JOINT_COLOR_MIN_CHUNK,
+                |range| {
+                    for (row_range, (ai, bi), _) in &groups[range] {
+                        // SAFETY: Dynamic bodies in this color are strictly disjoint;
+                        // non-dynamic bodies are read-only across all threads.
+                        let mut pair_bodies = unsafe {
+                            [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
+                        };
+                        joint_solver::warm_start_rows(&rows[row_range.clone()], &mut pair_bodies);
+                        if pair_bodies[0].dynamic {
+                            unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
+                        }
+                        if pair_bodies[1].dynamic {
+                            unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
+                        }
+                    }
+                },
+            );
+        } else {
+            for (row_range, (ai, bi), _) in &self.groups {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::warm_start_rows(&self.rows[row_range.clone()], &mut pair_bodies);
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        }
+    }
+
+    fn solve(
+        &mut self,
+        bodies: &mut [SolverBody],
+        inv_h: f64,
+        use_bias: bool,
+        forward: bool,
+        parallel: bool,
+    ) {
+        if self.groups.is_empty() {
+            return;
+        }
+        #[cfg(debug_assertions)]
+        if parallel {
+            debug_assert_joint_color_disjoint(self, bodies);
+        }
+        if parallel && self.groups.len() >= JOINT_COLOR_PARALLEL_THRESHOLD {
+            let body_ptr = SyncMutPtr::new(bodies);
+            let rows_ptr = SyncMutPtr::new(&mut self.rows);
+            let groups = &self.groups;
+            par_ranges(
+                groups.len(),
+                JOINT_COLOR_PARALLEL_THRESHOLD,
+                JOINT_COLOR_MIN_CHUNK,
+                |range| {
+                    for (row_range, (ai, bi), _) in &groups[range] {
+                        // SAFETY: Each group owns a disjoint contiguous sub-slice of
+                        // `self.rows` and strictly disjoint dynamic body indices.
+                        let group_rows = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                rows_ptr.add(row_range.start),
+                                row_range.len(),
+                            )
+                        };
+                        let mut pair_bodies = unsafe {
+                            [*body_ptr.add(*ai as usize), *body_ptr.add(*bi as usize)]
+                        };
+                        joint_solver::solve_rows_dir(
+                            group_rows,
+                            &mut pair_bodies,
+                            inv_h,
+                            use_bias,
+                            true,
+                        );
+                        if pair_bodies[0].dynamic {
+                            unsafe { *body_ptr.add(*ai as usize) = pair_bodies[0] };
+                        }
+                        if pair_bodies[1].dynamic {
+                            unsafe { *body_ptr.add(*bi as usize) = pair_bodies[1] };
+                        }
+                    }
+                },
+            );
+        } else if forward {
+            for (row_range, (ai, bi), _) in &self.groups {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::solve_rows_dir(
+                    &mut self.rows[row_range.clone()],
+                    &mut pair_bodies,
+                    inv_h,
+                    use_bias,
+                    true,
+                );
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        } else {
+            for (row_range, (ai, bi), _) in self.groups.iter().rev() {
+                let mut pair_bodies = [bodies[*ai as usize], bodies[*bi as usize]];
+                joint_solver::solve_rows_dir(
+                    &mut self.rows[row_range.clone()],
+                    &mut pair_bodies,
+                    inv_h,
+                    use_bias,
+                    true,
+                );
+                if pair_bodies[0].dynamic {
+                    bodies[*ai as usize] = pair_bodies[0];
+                }
+                if pair_bodies[1].dynamic {
+                    bodies[*bi as usize] = pair_bodies[1];
+                }
+            }
+        }
+    }
+
+    fn commit(&self, states: &mut [JointState]) {
+        for (row_range, _, ji) in &self.groups {
+            joint_solver::commit_substep_impulses(
+                &self.rows[row_range.clone()],
+                &mut states[*ji as usize],
+            );
+        }
+    }
+}
+
+/// Deterministic Box3D graph-colored 4-wide SoA solver for large connected islands.
+///
+/// Always executes on the outer thread (outside `IN_PARALLEL_SCOPE`) so every
+/// stage — contact preparation, color packing, body integration, per-color
+/// warm-start/bias/relax/restitution, Jacobian refresh, and manifold export —
+/// uses the full worker pool. The choice to enter this path depends solely on
+/// deterministic scene geometry (`touches + links >= LARGE_ISLAND_GRAPH_THRESHOLD`),
+/// and every parallel color executes the exact IEEE-754 operation sequence of
+/// serial execution (`1T == 2T == 4T == 8T == 16T == wasm32`).
+#[allow(clippy::too_many_arguments)]
+fn solve_large_island(
+    scene: &Scene,
+    bodies: &mut [Rigid],
+    impulses: &mut [[V; 2]],
+    touch_results: &mut [Option<(Pair, Contact, f64)>],
+    exported: &mut [Option<CachedManifold>],
+    patches: &[Witnessed],
+    touches: &[Touch],
+    cached_manifolds: &[CachedManifold],
+    slot: &[u32],
+    island_bodies: &[u32],
+    island_touches: &[u32],
+    island_links: &[u32],
+    frame_traj: &FrameTraj,
+    island: &Island,
+    large: &mut LargeIslandScratch,
+    shared_supports: &mut Vec<(u32, u32, u32, V)>,
+) -> Result<()> {
+    let substeps = usize::from(scene.config.substeps);
+    let h = scene.h;
+    let inv_h = 1.0 / h;
+    let hertz = f64::from(scene.config.contact_hertz);
+    let max_threads = threads();
+    let use_parallel = max_threads > 1;
+
+    let LargeIslandScratch {
+        rows,
+        color_graph,
+        wide_batches,
+        joint_batches,
+        joint_overflow,
+        touch_pairs,
+        joint_pairs,
+        non_active_local,
+        non_active_dirty,
+    } = large;
+
+    let body_ids = &island_bodies[island.bodies.clone()];
+    let touch_ids = &island_touches[island.touches.clone()];
+    let link_ids = &island_links[island.links.clone()];
+    let dynamic_count = body_ids.len();
+    let touch_count = touch_ids.len();
+
+    // -----------------------------------------------------------------------
+    // Stage 0: Gather SolverBodies, prepare contacts (parallel), color & pack
+    // -----------------------------------------------------------------------
+    rows.moving.clear();
+    rows.moving.reserve(dynamic_count);
+    let mut has_frame = false;
+    for &i in body_ids {
+        let r = &bodies[i as usize];
+        has_frame |= r.frame.is_some();
+        rows.moving.push(r.to_solver_body(i as usize));
+    }
+
+    if non_active_local.len() < bodies.len() {
+        non_active_local.resize(bodies.len(), NONE);
+    }
+    debug_assert!(non_active_dirty.is_empty());
+
+    let mut resolve_local = |i: usize, moving: &mut Vec<SolverBody>| -> u32 {
+        let r = &bodies[i];
+        if r.dynamic() && !r.sleeping {
+            return slot[i];
+        }
+        let existing = non_active_local[i];
+        if existing != NONE {
+            return existing;
+        }
+        let idx = moving.len() as u32;
+        let sb = if r.dynamic() {
+            r.to_immovable_solver_body(i)
+        } else {
+            r.to_solver_body(i)
+        };
+        moving.push(sb);
+        non_active_local[i] = idx;
+        non_active_dirty.push(i as u32);
+        idx
+    };
+
+    rows.touch_indices.clear();
+    rows.touch_indices.extend_from_slice(touch_ids);
+    touch_pairs.clear();
+    touch_pairs.reserve(touch_count);
+    let mut any_restitution = false;
+    for &t_idx in touch_ids {
+        let touch = &touches[t_idx as usize];
+        let (i, j) = patches[touch.patch as usize].pair;
+        any_restitution |=
+            bodies[i].body.restitution > 0.0 || bodies[j].body.restitution > 0.0;
+        let la = resolve_local(i, &mut rows.moving);
+        let lb = resolve_local(j, &mut rows.moving);
+        touch_pairs.push((la, lb));
+    }
+
+    rows.joint_states.clear();
+    rows.joint_states.reserve(link_ids.len());
+    rows.joint_ws.clear();
+    joint_pairs.clear();
+    joint_pairs.reserve(link_ids.len());
+    for &l_idx in link_ids {
+        let link = &scene.links[l_idx as usize];
+        let la = resolve_local(link.pair.0, &mut rows.moving);
+        let lb = resolve_local(link.pair.1, &mut rows.moving);
+        rows.joint_states
+            .push(JointState::from_impulses((la, lb), l_idx, impulses[l_idx as usize]));
+        joint_pairs.push((la, lb));
+    }
+
+    // Reset O(K) non-active lookup entries immediately so early error returns stay clean.
+    for g in non_active_dirty.drain(..) {
+        non_active_local[g as usize] = NONE;
+    }
+
+    // Build ContactConstraints in parallel into reusable buffer without redundant zero-fill.
+    if rows.contacts.len() < touch_count {
+        rows.contacts.resize(touch_count, dummy_contact());
+    }
+    let contacts = &mut rows.contacts[..touch_count];
+    {
+        let bodies_ref: &[Rigid] = bodies;
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let touch_pairs_ref: &[LocalPair] = touch_pairs;
+        let damping_ratio = f64::from(scene.config.contact_damping_ratio);
+        let contact_speed = f64::from(scene.config.contact_speed);
+        let prepare_one = |k: usize, slot_c: &mut ContactConstraint| {
+            let t_idx = touch_ids[k];
+            let touch = &touches[t_idx as usize];
+            let Witnessed {
+                pair: (i, j),
+                ref patch,
+                ..
+            } = patches[touch.patch as usize];
+            let pair = touch_pairs_ref[k];
+            let (a_rig, b_rig) = (&bodies_ref[i], &bodies_ref[j]);
+            let friction =
+                (f64::from(a_rig.body.friction) * f64::from(b_rig.body.friction)).sqrt();
+            let restitution = f64::from(a_rig.body.restitution.max(b_rig.body.restitution));
+            let cached =
+                (touch.cached != u32::MAX).then(|| &cached_manifolds[touch.cached as usize]);
+            *slot_c = ContactConstraint::prepare(
+                pair,
+                (i, j),
+                t_idx,
+                &moving_ref[pair.0 as usize],
+                &moving_ref[pair.1 as usize],
+                patch,
+                friction,
+                restitution,
+                hertz,
+                damping_ratio,
+                contact_speed,
+                SLOP,
+                h,
+                cached,
+            );
+        };
+        if use_parallel && touch_count >= LARGE_PREPARE_PARALLEL_THRESHOLD {
+            par_for_each_mut_chunks(
+                contacts,
+                LARGE_PREPARE_PARALLEL_THRESHOLD,
+                64,
+                |start, chunk| {
+                    for (off, slot_c) in chunk.iter_mut().enumerate() {
+                        prepare_one(start + off, slot_c);
+                    }
+                },
+            );
+        } else {
+            for (k, slot_c) in contacts.iter_mut().enumerate() {
+                prepare_one(k, slot_c);
+            }
+        }
+    }
+
+    // Build deterministic ColorGraph once for the tick (independent of `threads()`).
+    let body_count = rows.moving.len();
+    let use_colored_joints = rows.joint_states.len() >= LARGE_ISLAND_GRAPH_THRESHOLD;
+    {
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let is_dynamic = |idx: u32| moving_ref[idx as usize].dynamic;
+        if use_colored_joints {
+            color_graph.build(body_count, is_dynamic, touch_pairs, joint_pairs);
+        } else {
+            color_graph.build_contacts_only(body_count, is_dynamic, touch_pairs);
+        }
+    }
+
+    let active_contact_colors = color_graph.contact_parallel_colors();
+    if wide_batches.len() < active_contact_colors {
+        wide_batches.resize_with(active_contact_colors, WideColorBatch::new);
+    }
+    if use_parallel
+        && active_contact_colors > 1
+        && touch_count >= LARGE_PREPARE_PARALLEL_THRESHOLD
+    {
+        let cg_ref = &*color_graph;
+        let contacts_ref: &[ContactConstraint] = contacts;
+        par_for_each_mut_dynamic(&mut wide_batches[..active_contact_colors], 2, |c, batch| {
+            batch.pack(cg_ref.contact_bucket(c), contacts_ref);
+        });
+    } else {
+        for c in 0..active_contact_colors {
+            wide_batches[c].pack(color_graph.contact_bucket(c), contacts);
+        }
+    }
+    let overflow_contacts = color_graph.overflow_contacts();
+
+    // Prefix sum of 4-wide block counts across active colors so Jacobian refresh
+    // and Stage 2 unpack run in ONE single parallel dispatch across all colors.
+    let mut color_block_offsets = [0usize; COLOR_COUNT + 1];
+    let mut total_blocks = 0usize;
+    let mut any_multi = false;
+    for (c, batch) in wide_batches[..active_contact_colors].iter().enumerate() {
+        color_block_offsets[c] = total_blocks;
+        total_blocks += batch.blocks.len();
+        any_multi |= !batch.multi.is_empty();
+    }
+    color_block_offsets[active_contact_colors] = total_blocks;
+
+    let active_joint_colors = if use_colored_joints {
+        let n = color_graph.joint_parallel_colors();
+        if joint_batches.len() < n {
+            joint_batches.resize_with(n, JointColorBatch::default);
+        }
+        n
+    } else {
+        0
+    };
+    let overflow_joints = color_graph.overflow_joints();
+
+    #[cfg(test)]
+    if use_parallel {
+        let any_wide_parallel = wide_batches[..active_contact_colors]
+            .iter()
+            .any(|b| color_workers(b, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER) > 1);
+        let any_joint_parallel = use_colored_joints
+            && (0..active_joint_colors)
+                .any(|c| color_graph.joint_bucket(c).len() >= JOINT_COLOR_PARALLEL_THRESHOLD);
+        if any_wide_parallel || any_joint_parallel {
+            GRAPH_SPLITS.with(|n| n.set(n.get() + 1));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 1: Substep loop (all stages parallel across the full worker pool)
+    // -----------------------------------------------------------------------
+    for s in 0..substeps {
+        // 1. Integrate dynamic body velocities (parallel when dynamic_count >= 1024).
+        {
+            let bodies_ref: &[Rigid] = bodies;
+            if use_parallel && dynamic_count >= LARGE_BODY_PARALLEL_THRESHOLD {
+                let kick_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+                par_for_each_mut_chunks(
+                    &mut rows.moving[..dynamic_count],
+                    LARGE_BODY_PARALLEL_THRESHOLD,
+                    32,
+                    |_, chunk| {
+                        for sb in chunk {
+                            if sb.sleeping && !sb.woken {
+                                continue;
+                            }
+                            let rigid = &bodies_ref[sb.global as usize];
+                            let frame = rigid.frame.map(|fi| frame_traj.at(fi, s));
+                            if let Err(err) = rigid.kick_solver_body(
+                                sb,
+                                scene.gravity,
+                                scene.terrain,
+                                scene.water_y,
+                                frame,
+                                h,
+                            ) {
+                                let mut guard =
+                                    kick_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard
+                                    .as_ref()
+                                    .is_none_or(|(old, _)| (sb.global as usize) < *old)
+                                {
+                                    *guard = Some((sb.global as usize, err));
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some((_, err)) = kick_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+            } else {
+                for sb in &mut rows.moving[..dynamic_count] {
+                    if sb.sleeping && !sb.woken {
+                        continue;
+                    }
+                    let rigid = &bodies_ref[sb.global as usize];
+                    let frame = rigid.frame.map(|fi| frame_traj.at(fi, s));
+                    rigid.kick_solver_body(
+                        sb,
+                        scene.gravity,
+                        scene.terrain,
+                        scene.water_y,
+                        frame,
+                        h,
+                    )?;
+                }
+            }
+        }
+
+        // 2. Build substep joint rows (if any) & warm-start joints and contacts.
+        let has_joint_rows = if rows.joint_states.is_empty() {
+            false
+        } else if use_colored_joints {
+            if use_parallel && active_joint_colors > 1 {
+                let states_ptr = SyncMutPtr::new(&mut rows.joint_states);
+                let moving_ref: &[SolverBody] = &rows.moving;
+                let cg_ref = &*color_graph;
+                par_for_each_mut_dynamic(
+                    &mut joint_batches[..active_joint_colors],
+                    2,
+                    |c, batch| {
+                        // SAFETY: Each color bucket contains disjoint `JointState` indices.
+                        unsafe {
+                            batch.build_ptr(
+                                cg_ref.joint_bucket(c),
+                                &scene.config.joints,
+                                &states_ptr,
+                                moving_ref,
+                                h,
+                                scene.tick_dt,
+                                s == 0,
+                            );
+                        }
+                    },
+                );
+            } else {
+                for c in 0..active_joint_colors {
+                    joint_batches[c].build(
+                        color_graph.joint_bucket(c),
+                        &scene.config.joints,
+                        &mut rows.joint_states,
+                        &rows.moving,
+                        h,
+                        scene.tick_dt,
+                        s == 0,
+                    );
+                }
+            }
+            if !overflow_joints.is_empty() {
+                joint_overflow.build(
+                    overflow_joints,
+                    &scene.config.joints,
+                    &mut rows.joint_states,
+                    &rows.moving,
+                    h,
+                    scene.tick_dt,
+                    s == 0,
+                );
+            } else {
+                joint_overflow.clear();
+            }
+
+            for batch in &joint_batches[..active_joint_colors] {
+                batch.warm_start(&mut rows.moving, use_parallel);
+            }
+            joint_overflow.warm_start(&mut rows.moving, false);
+
+            joint_batches[..active_joint_colors]
+                .iter()
+                .any(|b| !b.groups.is_empty())
+                || !joint_overflow.groups.is_empty()
+        } else {
+            rows.joint_ws.build_substep(
+                &scene.config.joints,
+                &mut rows.joint_states,
+                &rows.moving,
+                h,
+                scene.tick_dt,
+                s == 0,
+            );
+            rows.joint_ws.warm_start(&mut rows.moving);
+            !rows.joint_ws.rows.is_empty()
+        };
+
+        for batch in &mut wide_batches[..active_contact_colors] {
+            let workers = color_workers(batch, max_threads, WIDE_WARM_BLOCKS_PER_WORKER);
+            if workers > 1 {
+                // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color
+                // and unique in-bounds contact indices in `batch.multi`.
+                with_threads(workers, || unsafe {
+                    batch.warm_start_parallel(contacts, &mut rows.moving, 1.0);
+                });
+            } else {
+                batch.warm_start(contacts, &mut rows.moving, 1.0);
+            }
+        }
+        for &idx in overflow_contacts {
+            contacts[idx as usize].warm_start(&mut rows.moving, 1.0);
+        }
+
+        // 3. Bias solve (`use_bias = true`): color-by-color parallel contacts + joints.
+        let joint_iters = if !has_joint_rows {
+            0
+        } else {
+            scene.bias_iters.max(16)
+        };
+        let contact_iters = scene.bias_iters;
+        let passes = contact_iters.max(joint_iters);
+        for p in 0..passes {
+            let run_joints = has_joint_rows;
+            let run_contacts = p < contact_iters || (run_joints && p + 1 == passes);
+            if run_joints {
+                if use_colored_joints {
+                    for batch in &mut joint_batches[..active_joint_colors] {
+                        batch.solve(&mut rows.moving, inv_h, true, true, use_parallel);
+                    }
+                    joint_overflow.solve(&mut rows.moving, inv_h, true, true, false);
+                } else {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, true);
+                }
+            }
+            if run_contacts {
+                for batch in &mut wide_batches[..active_contact_colors] {
+                    let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+                    if workers > 1 {
+                        // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                        with_threads(workers, || unsafe {
+                            batch.solve_parallel(contacts, &mut rows.moving, inv_h, true);
+                        });
+                    } else {
+                        batch.solve(contacts, &mut rows.moving, inv_h, true);
+                    }
+                }
+                for &idx in overflow_contacts {
+                    contacts[idx as usize].solve(&mut rows.moving, inv_h, true);
+                }
+            }
+            if run_joints {
+                if use_colored_joints {
+                    joint_overflow.solve(&mut rows.moving, inv_h, true, false, false);
+                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
+                        batch.solve(&mut rows.moving, inv_h, true, false, use_parallel);
+                    }
+                } else {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, true, false);
+                }
+            }
+        }
+
+        // 4. Integrate positions & orientations (parallel when dynamic_count >= 1024).
+        {
+            let bodies_ref: &[Rigid] = bodies;
+            if use_parallel && dynamic_count >= LARGE_BODY_PARALLEL_THRESHOLD {
+                let drift_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+                par_for_each_mut_chunks(
+                    &mut rows.moving[..dynamic_count],
+                    LARGE_BODY_PARALLEL_THRESHOLD,
+                    32,
+                    |_, chunk| {
+                        for sb in chunk {
+                            let rigid = &bodies_ref[sb.global as usize];
+                            let frame = rigid.frame.map(|fi| {
+                                (frame_traj.at(fi, s), frame_traj.at(fi, s + 1))
+                            });
+                            if let Err(err) = rigid.drift_solver_body(sb, frame, h) {
+                                let mut guard =
+                                    drift_err.lock().unwrap_or_else(|e| e.into_inner());
+                                if guard
+                                    .as_ref()
+                                    .is_none_or(|(old, _)| (sb.global as usize) < *old)
+                                {
+                                    *guard = Some((sb.global as usize, err));
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some((_, err)) = drift_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                    return Err(err);
+                }
+            } else {
+                for sb in &mut rows.moving[..dynamic_count] {
+                    let rigid = &bodies_ref[sb.global as usize];
+                    let frame = rigid
+                        .frame
+                        .map(|fi| (frame_traj.at(fi, s), frame_traj.at(fi, s + 1)));
+                    rigid.drift_solver_body(sb, frame, h)?;
+                }
+            }
+        }
+        for sb in &mut rows.moving[dynamic_count..] {
+            if sb.v != V::ZERO || sb.w != V::ZERO {
+                sb.dp += sb.v * h;
+                if sb.w != V::ZERO {
+                    sb.q = (Q::from_scaled_axis(sb.w * h) * sb.q).normalize();
+                }
+            }
+        }
+
+        // Refresh contact Jacobians after rotation in ONE single parallel dispatch
+        // across all colors (`rows.moving` is read-only and blocks are disjoint).
+        if use_parallel && total_blocks >= LARGE_WIDE_FLAT_PARALLEL_THRESHOLD {
+            let moving_ref: &[SolverBody] = &rows.moving;
+            let mut block_ptrs: [Option<SyncMutPtr<WideContact1>>; COLOR_COUNT] =
+                std::array::from_fn(|_| None);
+            for (c, batch) in wide_batches[..active_contact_colors].iter_mut().enumerate() {
+                if !batch.blocks.is_empty() {
+                    block_ptrs[c] = Some(SyncMutPtr::new(&mut batch.blocks));
+                }
+            }
+            let offsets = &color_block_offsets[..=active_contact_colors];
+            par_ranges(
+                total_blocks,
+                LARGE_WIDE_FLAT_PARALLEL_THRESHOLD,
+                16,
+                |range| {
+                    let mut c = 0usize;
+                    while c + 1 < active_contact_colors && offsets[c + 1] <= range.start {
+                        c += 1;
+                    }
+                    let mut idx = range.start;
+                    while idx < range.end {
+                        while idx >= offsets[c + 1] {
+                            c += 1;
+                        }
+                        let end_in_color = range.end.min(offsets[c + 1]);
+                        let ptr = block_ptrs[c].as_ref().expect("non-empty color block ptr");
+                        let base = offsets[c];
+                        for flat in idx..end_in_color {
+                            // SAFETY: Disjoint flat ranges map to unique `(c, flat - base)` blocks.
+                            let block = unsafe { &mut *ptr.add(flat - base) };
+                            if has_frame {
+                                wide::refresh_jacobians_block(block, moving_ref);
+                            } else {
+                                wide::refresh_rotating_jacobians_block(block, moving_ref);
+                            }
+                        }
+                        idx = end_in_color;
+                    }
+                },
+            );
+            if any_multi {
+                for batch in &mut wide_batches[..active_contact_colors] {
+                    for &idx in &batch.multi {
+                        let c = &mut contacts[idx as usize];
+                        let a = &rows.moving[c.pair.0 as usize];
+                        let b = &rows.moving[c.pair.1 as usize];
+                        if has_frame || a.w != V::ZERO || b.w != V::ZERO {
+                            c.refresh_jacobians(a, b);
+                        }
+                    }
+                }
+            }
+        } else {
+            for batch in &mut wide_batches[..active_contact_colors] {
+                if has_frame {
+                    batch.refresh_jacobians(contacts, &rows.moving);
+                } else {
+                    batch.refresh_rotating_jacobians(contacts, &rows.moving);
+                }
+            }
+        }
+        for &idx in overflow_contacts {
+            let c = &mut contacts[idx as usize];
+            let a = &rows.moving[c.pair.0 as usize];
+            let b = &rows.moving[c.pair.1 as usize];
+            if has_frame || a.w != V::ZERO || b.w != V::ZERO {
+                c.refresh_jacobians(a, b);
+            }
+        }
+
+        // 5. Bias-free velocity relaxation (`use_bias = false`): joints + reverse color sweep.
+        if has_joint_rows {
+            if use_colored_joints {
+                for _ in 0..12 {
+                    joint_overflow.solve(&mut rows.moving, inv_h, false, false, false);
+                    for batch in joint_batches[..active_joint_colors].iter_mut().rev() {
+                        batch.solve(&mut rows.moving, inv_h, false, false, use_parallel);
+                    }
+                    for batch in &mut joint_batches[..active_joint_colors] {
+                        batch.solve(&mut rows.moving, inv_h, false, true, use_parallel);
+                    }
+                    joint_overflow.solve(&mut rows.moving, inv_h, false, true, false);
+                }
+            } else {
+                for _ in 0..12 {
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, false);
+                    rows.joint_ws.solve_dir(&mut rows.moving, inv_h, false, true);
+                }
+            }
+        }
+        for &idx in overflow_contacts.iter().rev() {
+            contacts[idx as usize].solve(&mut rows.moving, inv_h, false);
+        }
+        for batch in wide_batches[..active_contact_colors].iter_mut().rev() {
+            let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+            if workers > 1 {
+                // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                with_threads(workers, || unsafe {
+                    batch.solve_parallel(contacts, &mut rows.moving, inv_h, false);
+                });
+            } else {
+                batch.solve(contacts, &mut rows.moving, inv_h, false);
+            }
+        }
+
+        // 6. Post-relaxation restitution (skipped completely when all pairs have restitution == 0).
+        if any_restitution {
+            for batch in &mut wide_batches[..active_contact_colors] {
+                let workers = color_workers(batch, max_threads, WIDE_SOLVE_BLOCKS_PER_WORKER);
+                if workers > 1 {
+                    // SAFETY: `ColorGraph` guarantees strictly disjoint dynamic bodies per color.
+                    with_threads(workers, || unsafe {
+                        batch.apply_restitution_parallel(contacts, &mut rows.moving);
+                    });
+                } else {
+                    batch.apply_restitution(contacts, &mut rows.moving);
+                }
+            }
+            for &idx in overflow_contacts {
+                contacts[idx as usize].apply_restitution(&mut rows.moving);
+            }
+        }
+
+        // 7. Record substep impulses & commit joint impulses.
+        if !rows.joint_states.is_empty() {
+            if use_colored_joints {
+                for batch in &joint_batches[..active_joint_colors] {
+                    batch.commit(&mut rows.joint_states);
+                }
+                joint_overflow.commit(&mut rows.joint_states);
+            } else {
+                rows.joint_ws.commit_impulses(&mut rows.joint_states);
+            }
+        }
+        for batch in &mut wide_batches[..active_contact_colors] {
+            batch.record_substep_impulse(contacts);
+        }
+        for &idx in overflow_contacts {
+            contacts[idx as usize].record_substep_impulse();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Stage 2: Unpack wide batches & write back bodies, joints, events, supports
+    // -----------------------------------------------------------------------
+    if use_parallel && total_blocks >= LARGE_WIDE_FLAT_PARALLEL_THRESHOLD {
+        let contacts_ptr = SyncMutPtr::new(contacts);
+        let batches_ref: &[WideColorBatch] = &wide_batches[..active_contact_colors];
+        let offsets = &color_block_offsets[..=active_contact_colors];
+        par_ranges(
+            total_blocks,
+            LARGE_WIDE_FLAT_PARALLEL_THRESHOLD,
+            16,
+            |range| {
+                let mut c = 0usize;
+                while c + 1 < active_contact_colors && offsets[c + 1] <= range.start {
+                    c += 1;
+                }
+                let mut idx = range.start;
+                while idx < range.end {
+                    while idx >= offsets[c + 1] {
+                        c += 1;
+                    }
+                    let end_in_color = range.end.min(offsets[c + 1]);
+                    let base = offsets[c];
+                    let blocks = &batches_ref[c].blocks;
+                    for flat in idx..end_in_color {
+                        // SAFETY: Every lane across all colors owns a distinct `contact_index`.
+                        unsafe { unpack_block_ptr(&blocks[flat - base], &contacts_ptr) };
+                    }
+                    idx = end_in_color;
+                }
+            },
+        );
+    } else {
+        for batch in &wide_batches[..active_contact_colors] {
+            batch.unpack_back(contacts);
+        }
+    }
+
+    for sb in &rows.moving[..dynamic_count] {
+        let r = &mut bodies[sb.global as usize];
+        r.p = sb.com_pos();
+        r.q = sb.q;
+        r.v = sb.v;
+        r.w = sb.w;
+        r.inverse = sb.inv_inertia;
+        r.up = sb.up;
+        if sb.woken {
+            r.wake();
+        }
+    }
+
+    for state in &rows.joint_states {
+        impulses[state.joint_index as usize] = state.impulses;
+    }
+
+    // Export touched contact events & cached manifolds in parallel (disjoint `t_idx` slots).
+    {
+        let bodies_ref: &[Rigid] = bodies;
+        let moving_ref: &[SolverBody] = &rows.moving;
+        let contacts_ref: &[ContactConstraint] = contacts;
+        let touch_indices_ref: &[u32] = &rows.touch_indices;
+        let results_ptr = SyncMutPtr::new(touch_results);
+        let exported_ptr = SyncMutPtr::new(exported);
+        let export_one = |k: usize| {
+            let t_idx = touch_indices_ref[k];
+            let c = &contacts_ref[k];
+            if !c.any_touched() {
+                return;
+            }
+            let touch = &touches[t_idx as usize];
+            let a = &moving_ref[c.pair.0 as usize];
+            let b = &moving_ref[c.pair.1 as usize];
+            if let Some(contact) = c.deepest_touched(moving_ref) {
+                // SAFETY: Every `k` maps to a distinct `t_idx` owned exclusively by this island.
+                unsafe {
+                    *results_ptr.add(t_idx as usize) =
+                        Some((c.global_pair, contact, c.total_event_impulse()));
+                }
+            }
+            let manifold = if body_still(a) && body_still(b) {
+                (touch.cached != u32::MAX && (a.dynamic || b.dynamic))
+                    .then(|| cached_manifolds[touch.cached as usize].clone())
+            } else {
+                c.export_manifold(
+                    bodies_ref[c.global_pair.0].id,
+                    bodies_ref[c.global_pair.1].id,
+                    a,
+                    b,
+                )
+            };
+            // SAFETY: Every `k` maps to a distinct `t_idx` owned exclusively by this island.
+            unsafe { *exported_ptr.add(t_idx as usize) = manifold };
+        };
+        if use_parallel && touch_count >= LARGE_EXPORT_PARALLEL_THRESHOLD {
+            par_ranges(touch_count, LARGE_EXPORT_PARALLEL_THRESHOLD, 128, |range| {
+                for k in range {
+                    export_one(k);
+                }
+            });
+        } else {
+            for k in 0..touch_count {
+                export_one(k);
+            }
+        }
+    }
+
+    // Record supports in canonical `touch_indices` order so equal-normal tie-breaking
+    // (`y > old`) is 100% bit-identical across all thread counts.
+    for (&t_idx, c) in rows.touch_indices.iter().zip(contacts.iter()) {
+        if !c.any_touched() {
+            continue;
+        }
+        c.check_supports(&rows.moving, |body_g, sup_g, n| {
+            let r = &mut bodies[body_g];
+            if r.dynamic() && !r.sleeping {
+                let y = n.dot(r.up);
+                r.mark_support(sup_g, y);
+            } else if r.dynamic() || r.body.kind == BodyKind::Kinematic {
+                shared_supports.push((t_idx, body_g as u32, sup_g as u32, n));
+            }
+        });
+    }
+
+    Ok(())
+}
+
 /// Fast once-per-tick Box3D Soft Step pipeline for 3D non-CCD worlds.
 pub(super) fn step_tick(
     scene: &Scene,
@@ -1218,35 +2395,25 @@ pub(super) fn step_tick(
             island_touches,
             island_links,
             tasks,
+            large_island_indices,
+            large_scratch,
             touch_results,
             exported,
             ..
         } = &mut memory.scratch;
 
-        let pass = TickPass {
-            scene,
-            bodies: SyncMutPtr::new(bodies),
-            impulses: SyncMutPtr::new(&mut memory.impulses),
-            touch_results: SyncMutPtr::new(touch_results),
-            exported: SyncMutPtr::new(exported),
-            patches: &memory.patches,
-            touches,
-            cached_manifolds,
-            slot,
-            island_bodies,
-            island_touches,
-            island_links,
-            frame_traj,
-            shared: Mutex::default(),
-        };
-
         tasks.clear();
-        let mut total = 0usize;
+        large_island_indices.clear();
+        let mut small_total = 0usize;
         for (k, island) in islands.iter().enumerate() {
             if island.dormant {
                 continue;
             }
-            total += island.weight;
+            if island.touches.len() + island.links.len() >= LARGE_ISLAND_GRAPH_THRESHOLD {
+                large_island_indices.push(k);
+                continue;
+            }
+            small_total += island.weight;
             match tasks.last_mut() {
                 Some(t) if t.islands.end == k && t.weight < TASK_WEIGHT => {
                     t.islands.end = k + 1;
@@ -1258,33 +2425,79 @@ pub(super) fn step_tick(
                 }),
             }
         }
-        // Heaviest tasks first (LPT scheduling) so long islands start immediately.
+        // Heaviest small tasks first (LPT scheduling) so longer islands start immediately.
         tasks.sort_by_key(|t| std::cmp::Reverse(t.weight));
 
-        let run = |task: &mut Task| {
-            ISLAND_ROWS.with_borrow_mut(|rows| {
-                for island in &islands[task.islands.clone()] {
-                    if !island.dormant {
-                        pass.solve_island(island, rows);
+        // 1. Solve all small independent islands in parallel via L1-hot in-place tasks.
+        let mut supports = Vec::new();
+        if !tasks.is_empty() {
+            let pass = TickPass {
+                scene,
+                bodies: SyncMutPtr::new(bodies),
+                impulses: SyncMutPtr::new(&mut memory.impulses),
+                touch_results: SyncMutPtr::new(touch_results),
+                exported: SyncMutPtr::new(exported),
+                patches: &memory.patches,
+                touches,
+                cached_manifolds,
+                slot,
+                island_bodies,
+                island_touches,
+                island_links,
+                frame_traj,
+                shared: Mutex::default(),
+            };
+
+            let run = |task: &mut Task| {
+                ISLAND_ROWS.with_borrow_mut(|rows| {
+                    for island in &islands[task.islands.clone()] {
+                        if !island.dormant {
+                            pass.solve_island(island, rows);
+                        }
                     }
-                }
-            });
-        };
-        if total >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
-            #[cfg(test)]
-            ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
-            crate::parallel::par_for_each_mut_dynamic(tasks, 2, |_, task| run(task));
-        } else {
-            tasks.iter_mut().for_each(run);
+                });
+            };
+            if small_total >= ISLAND_WORK_THRESHOLD && tasks.len() > 1 && threads() > 1 {
+                #[cfg(test)]
+                ISLAND_SPLITS.with(|n| n.set(n.get() + 1));
+                par_for_each_mut_dynamic(tasks, 2, |_, task| run(task));
+            } else {
+                tasks.iter_mut().for_each(run);
+            }
+
+            let Shared {
+                supports: small_supports,
+                error,
+            } = pass.shared.into_inner().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, err)) = error {
+                return Err(err);
+            }
+            supports = small_supports;
         }
 
-        let Shared {
-            mut supports,
-            error,
-        } = pass.shared.into_inner().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, err)) = error {
-            return Err(err);
+        // 2. Solve each large island on the outer thread using deterministic Box3D
+        //    graph coloring + 4-wide SoA batches across the full worker pool.
+        for &k in &*large_island_indices {
+            solve_large_island(
+                scene,
+                bodies,
+                &mut memory.impulses,
+                touch_results,
+                exported,
+                &memory.patches,
+                touches,
+                cached_manifolds,
+                slot,
+                island_bodies,
+                island_touches,
+                island_links,
+                frame_traj,
+                &islands[k],
+                large_scratch,
+                &mut supports,
+            )?;
         }
+
         supports.sort_by_key(|s| s.0);
         for (_, i, j, n) in supports {
             let r = &mut bodies[i as usize];

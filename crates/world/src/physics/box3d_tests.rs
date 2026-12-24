@@ -1484,3 +1484,78 @@ fn jointed_ccd_sub_island_respects_joints_and_slow_ccd_stays_clean() {
         "slow ccd body failed to rest and sleep cleanly: {ps:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3: Large-Island Graph-Colored Wide-SoA Solver Determinism & Stress
+// ---------------------------------------------------------------------------
+
+fn graph_splits() -> usize {
+    unsafe extern "C" {
+        fn __pe_world_test_graph_splits() -> usize;
+    }
+    // SAFETY: Exported by `physics/constraints.rs` under `#[cfg(test)]` in this crate.
+    unsafe { __pe_world_test_graph_splits() }
+}
+
+#[test]
+fn large_single_island_graph_coloring_is_bit_exact_across_threads() {
+    let terrain = Terrain::default();
+    let ticks = 120u32;
+
+    let run = |threads: usize, checkpoint_every: Option<u32>| -> (Vec<String>, usize) {
+        with_threads(threads, || {
+            let mut w = sphere_pit(256);
+            let before = graph_splits();
+            let mut digests = Vec::with_capacity(ticks as usize);
+            for tick in 1..=ticks {
+                w.step_at(&terrain, 0.0, tick).unwrap_or_else(|e| {
+                    panic!("sphere_pit(256) (threads={threads}) failed at tick {tick}: {e}")
+                });
+                assert_finite_poses(&w, &format!("sphere_pit(256) threads={threads} tick {tick}"));
+                digests.push(crate::fingerprint(&w));
+                if checkpoint_every.is_some_and(|stride| tick % stride == 0) {
+                    let json = serde_json::to_string(&w).unwrap();
+                    w = serde_json::from_str::<Physics>(&json).unwrap_or_else(|e| {
+                        panic!("sphere_pit(256) checkpoint restore failed at tick {tick}: {e}")
+                    });
+                    assert_eq!(
+                        crate::fingerprint(&w),
+                        *digests.last().unwrap(),
+                        "sphere_pit(256) checkpoint digest changed immediately after restore at tick {tick}"
+                    );
+                }
+            }
+            (digests, graph_splits() - before)
+        })
+    };
+
+    let (reference, splits_1) = run(1, None);
+    assert_eq!(
+        splits_1, 0,
+        "1 thread must not dispatch parallel graph-colored passes"
+    );
+
+    for threads in [2usize, 4, 8] {
+        let (parallel, splits) = run(threads, None);
+        assert!(
+            splits > 0,
+            "sphere_pit(256) at {threads} threads never entered parallel graph-colored wide solve (GRAPH_SPLITS == 0)"
+        );
+        let first_diff = reference.iter().zip(&parallel).position(|(a, b)| a != b);
+        assert_eq!(
+            first_diff,
+            None,
+            "sphere_pit(256): 1 thread vs {threads} threads diverged at tick {}",
+            first_diff.unwrap_or(0) + 1
+        );
+    }
+
+    let (checkpointed, _) = run(1, Some(30));
+    let first_diff = reference.iter().zip(&checkpointed).position(|(a, b)| a != b);
+    assert_eq!(
+        first_diff,
+        None,
+        "sphere_pit(256): uninterrupted vs periodic JSON checkpoint diverged at tick {}",
+        first_diff.unwrap_or(0) + 1
+    );
+}

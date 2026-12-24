@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 mod broad;
+mod broad_tree;
 mod checkpoint;
 mod cells;
 mod controller;
