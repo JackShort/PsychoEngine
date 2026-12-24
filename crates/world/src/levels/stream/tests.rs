@@ -965,12 +965,19 @@ fn a_run_resumes_from_the_state_that_a_digest_covered() {
         r
     };
     let (mut whole, mut rooms) = (start(), tracker());
-    let mut rows = vec![];
+    let (mut rows, mut states) = (vec![], vec![]);
     for tick in 0..=560 {
         if tick > 0 {
             whole.step().unwrap()
         }
+        states.push(whole.state.clone());
         rows.push((whole.saved().unwrap(), rooms.tick(&whole, tick), whole.frame_shift(), whole.events.len()));
+    }
+    // Bodies are formatted once and copied from then on, and neither a save nor a digest shows it.
+    for ((state, digest), row) in states.iter().zip(crate::State::digests(&states)).zip(&rows) {
+        let plain = serde_json::to_vec(state).unwrap();
+        assert!(row.0.strip_prefix(&plain[..]).is_some_and(|rest| rest[0] == b'\n'), "{}", state.tick);
+        assert_eq!((&digest, &state.digest()), (&crate::digest(&plain), &digest), "{}", state.tick);
     }
     let fades = (1..560).filter(|&t| rows[t].1.first().is_some_and(|r| r.level < 1.)).collect::<Vec<_>>();
     assert!(fades.len() > 10 && rows[100].2 != rows[300].2);

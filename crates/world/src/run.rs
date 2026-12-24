@@ -341,7 +341,7 @@ impl Run{
  /// What `resume` needs to go on from here: the JSON that the digest covers, and after a line
  /// break the births of particles, which it leaves out.
  pub fn saved(&self)->Result<Vec<u8>>{
-    let mut out=serde_json::to_vec(&self.state).map_err(|e|e.to_string())?;
+    let mut out=self.state.text().map_err(|e|e.to_string())?;
     out.push(b'\n');
     if let Some(play)=&self.state.play{serde_json::to_writer(&mut out,&play.emission).map_err(|e|e.to_string())?;}
     Ok(out)

@@ -2,7 +2,9 @@
 //! and its index are shared across snapshots and staged ticks. Only the authored
 //! body is serialized, compared or hashed.
 use super::*;
-use std::sync::Arc;
+use serde_json::value::{RawValue, to_raw_value};
+use std::cell::Cell;
+use std::sync::{Arc, OnceLock};
 #[path = "mesh_tree.rs"]
 mod tree;
 pub(super) use tree::{MeshTree, slab};
@@ -18,6 +20,24 @@ struct Definition {
     hull: Option<Box<convex::Hull>>,
     moments: V,
     orientation: Option<[f32; 4]>,
+    /// The body as JSON, from the first time that [`text`] needs it.
+    json: OnceLock<Box<RawValue>>,
+}
+thread_local! {
+    static TEXT: Cell<bool> = const { Cell::new(false) };
+}
+/// Write `v` as compact JSON. Every body is formatted once and copied from then on. The bytes are
+/// those of `serde_json::to_vec`. This is for text only: in a `Value`, a number read back from
+/// text differs from the one that a float converts to.
+pub(crate) fn text(v: &impl Serialize) -> serde_json::Result<Vec<u8>> {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEXT.set(self.0);
+        }
+    }
+    let _reset = Reset(TEXT.replace(true));
+    serde_json::to_vec(v)
 }
 impl SharedBody {
     pub fn new(mut body: Body) -> Result<Self> {
@@ -42,6 +62,7 @@ impl SharedBody {
             hull,
             moments,
             orientation,
+            json: OnceLock::new(),
         })))
     }
     /// Names this definition for as long as the name is held, without keeping
@@ -80,7 +101,17 @@ impl PartialEq for SharedBody {
 }
 impl Serialize for SharedBody {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.body.serialize(s)
+        if !TEXT.get() {
+            return self.0.body.serialize(s);
+        }
+        let json = match self.0.json.get() {
+            Some(json) => json,
+            None => {
+                let json = to_raw_value(&self.0.body).map_err(serde::ser::Error::custom)?;
+                self.0.json.get_or_init(|| json)
+            }
+        };
+        json.serialize(s)
     }
 }
 impl<'de> Deserialize<'de> for SharedBody {

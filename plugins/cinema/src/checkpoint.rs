@@ -35,9 +35,8 @@ pub(super) struct Ledger {
     pub events: Vec<(u32, String, String)>,
 }
 impl Ledger {
-    /// Add the tick that `run` is at. Its events start at `first`.
+    /// Add the tick that `run` is at, but for its digest. Its events start at `first`.
     pub fn note(&mut self, run: &Run, first: usize, tracker: Option<&mut RoomTracker>, shifts: u32) {
-        self.hashes.push(run.state.digest());
         self.frames.push(run.frame_shift());
         self.jumps.push(run.jumps());
         self.visits.push(run.active_level().map(|v| (v.id.clone(), v.entered)));
@@ -55,6 +54,32 @@ impl Ledger {
         self.rooms.append(&mut next.rooms);
         self.shifts.append(&mut next.shifts);
         self.events.append(&mut next.events);
+    }
+}
+
+/// The digests of ticks in a row, a few at a time on all threads. That of a large game takes longer
+/// than its tick, and a copy of a state shares what the next tick leaves alone.
+#[derive(Default)]
+pub(super) struct Digests {
+    waiting: Vec<world::State>,
+    done: Vec<String>,
+}
+impl Digests {
+    const WAITING: usize = 24;
+    pub fn add(&mut self, state: &world::State) {
+        self.waiting.push(state.clone());
+        if self.waiting.len() == Self::WAITING {
+            self.finish();
+        }
+    }
+    fn finish(&mut self) {
+        self.done.append(&mut world::State::digests(&self.waiting));
+        self.waiting.clear();
+    }
+    /// Those of every state since the last call.
+    pub fn take(&mut self) -> Vec<String> {
+        self.finish();
+        std::mem::take(&mut self.done)
     }
 }
 
