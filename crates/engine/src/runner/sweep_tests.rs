@@ -585,6 +585,27 @@ fn variants_fork_on_either_side_of_a_code_reload() -> Result<()> {
     assert!(error.contains("without module changes"), "{error}");
     Ok(())
 }
+/// A sealed build of the current revision with what a run reads, and where its world lies.
+fn seal(lab: &Lab) -> Result<(PathBuf, String)> {
+    let db = Db::open(&lab.root.join("game"), "ada")?;
+    let s = db.session("ada", &lab.session)?;
+    let p = store::read(&db.sql, &s.head)?;
+    let files = [("world.json", serde_json::to_vec(&p)?), ("orders.psbc", crate::project::check(&p)?.0)];
+    let id = world::digest(&files[0].1)[..20].to_owned();
+    let base = db.root.join(format!(".engine/builds/{id}"));
+    let app = base.join(format!("app-{id}"));
+    std::fs::create_dir_all(&app)?;
+    let mut list = json!({});
+    for (name, bytes) in &files {
+        std::fs::write(app.join(name), bytes)?;
+        list[*name] = json!({"sha256":crate::pack::sha(bytes)});
+    }
+    let manifest = serde_json::to_vec(&json!({"build":id,"files":list}))?;
+    std::fs::write(base.join("manifest.json"), &manifest)?;
+    db.sql.execute("insert into build_seals values(?,?,'{}','{}')", params![id, crate::pack::sha(&manifest)])?;
+    db.sql.execute("insert into builds values(?,?,?,?)", params![id, s.head, format!(".engine/builds/{id}"), store::now()])?;
+    Ok((app.join("world.json"), id))
+}
 /// Each call of one project finds the world open, each of the other opens it from the journal.
 #[test]
 fn a_world_that_stays_open_gives_what_the_journal_gives() -> Result<()> {
@@ -657,7 +678,10 @@ fn a_world_that_stays_open_gives_what_the_journal_gives() -> Result<()> {
     let press = |run: &str, at: u32, id: &str, x: f32| {
         both("run.input", json!({"run":run,"expectedTick":at,"command":{"id":id,"action":"input","input":{"moveX":x}}}), "")
     };
+    // Every run looked at has its world open, whatever was done to it.
     let look = |run: &str| -> Result<()> {
+        let id = names.borrow()[run][0].as_str().unwrap().to_owned();
+        assert!(warm::holds(&root(&open), &id), "{run}");
         for op in ["run.inspect", "run.events", "play.inspect", "play.actors", "run.recording"] {
             both(op, json!({"run":run}), "")?;
         }
@@ -709,9 +733,63 @@ fn a_world_that_stays_open_gives_what_the_journal_gives() -> Result<()> {
     both("run.start", json!({"seat":0,"revision":"old.revision"}), "e")?;
     step("e.run", 0, 40)?;
     both("run.reload", json!({"run":"a.run","expectedTick":73,"revision":"new.revision"}), "")?;
+    look("a.run")?;
     step("a.run", 73, 4)?;
     step("a.run", 77, 4)?;
     look("a.run")?;
+    // Back to before the patch and over it again. Then a fork on either side of it.
+    both("run.seek", json!({"run":"a.run","expectedTick":81,"tick":70}), "")?;
+    look("a.run")?;
+    step("a.run", 70, 11)?;
+    both("run.fork", json!({"run":"a.run","expectedTick":81,"tick":76,"experiment":true}), "f")?;
+    both("run.intervene", json!({"run":"f.run","expectedTick":76,"changes":{"gravity":[0,4,0]}}), "")?;
+    step("f.run", 76, 5)?;
+    look("f.run")?;
+    both("run.seek", json!({"run":"f.run","expectedTick":81,"tick":76}), "")?;
+    step("f.run", 76, 3)?;
+    look("f.run")?;
+    both("run.fork", json!({"run":"a.run","expectedTick":81,"tick":71}), "g")?;
+    step("g.run", 71, 9)?;
+    look("g.run")?;
+    // An input before the patch drops it.
+    both("run.seek", json!({"run":"a.run","expectedTick":81,"tick":72}), "")?;
+    press("a.run", 72, "earlier", 0.25)?;
+    step("a.run", 72, 9)?;
+    look("a.run")?;
+    // A patch that leaves the simulation as it is, and a new run of each revision.
+    let named = json!({"op":"rename","entity":"one","name":"First"});
+    let looks = both("scene.patch", json!({"base":"new.revision","ops":[named]}), "named")?;
+    assert!(looks["error"].is_null(), "{looks}");
+    both("run.start", json!({"seat":0,"revision":"new.revision"}), "h")?;
+    both("run.reload", json!({"run":"h.run","expectedTick":0,"revision":"named.revision"}), "")?;
+    step("h.run", 0, 20)?;
+    look("h.run")?;
+    for (revision, name) in [("new.revision", "i"), ("named.revision", "j"), ("old.revision", "k")] {
+        both("run.start", json!({"seat":0,"revision":revision}), name)?;
+        step(&format!("{name}.run"), 0, 20)?;
+        look(&format!("{name}.run"))?;
+    }
+    // Runs of a sealed build, one of them with a patch, and then the build is no longer whole.
+    let build = [&open, &shut].map(|lab| seal(lab).unwrap());
+    assert_eq!(build[0].1, build[1].1);
+    both("run.start", json!({"seat":0,"build":build[0].1,"seed":5}), "s")?;
+    press("s.run", 0, "go", 1.)?;
+    step("s.run", 0, 12)?;
+    look("s.run")?;
+    both("run.start", json!({"seat":0,"build":build[0].1}), "t")?;
+    step("t.run", 0, 12)?;
+    both("run.reload", json!({"run":"t.run","expectedTick":12,"revision":"old.revision"}), "")?;
+    step("t.run", 12, 12)?;
+    look("t.run")?;
+    both("run.seek", json!({"run":"t.run","expectedTick":24,"tick":5}), "")?;
+    look("t.run")?;
+    for (path, _) in &build {
+        std::fs::write(path, b"{}")?;
+    }
+    for (run, tick) in [("s.run", 12), ("t.run", 5)] {
+        step(run, tick, 1)?;
+    }
+    both("run.start", json!({"seat":0,"build":build[0].1}), "")?;
     // Another process moved the run on: the world that is open here is an old one.
     let old = warm::swap(&root(&open), vec![]);
     assert!(!old.is_empty());
@@ -721,7 +799,8 @@ fn a_world_that_stays_open_gives_what_the_journal_gives() -> Result<()> {
     look("d.run")?;
     both("run.stop", json!({"run":"d.run","expectedTick":54}), "")?;
     step("d.run", 54, 1)?;
-    let expected = ["tick_conflict", "experimental_run", "fixture stop", "fixture stop", "experimental_run", "unknown, stopped"];
+    let broken = "sealed world.json differs";
+    let expected = ["tick_conflict", "experimental_run", "fixture stop", "fixture stop", "experimental_run", "experimental_run", "experimental_run", broken, broken, broken, "unknown, stopped"];
     let refused = refused.into_inner();
     assert!(refused.len() == expected.len() && refused.iter().zip(expected).all(|(r, e)| r.contains(e)), "{refused:#?}");
     Ok(())

@@ -143,7 +143,7 @@ fn stored(db:&Db)->impl Fn(&str,Option<&str>,u32,u8)->Result<Run>+'_{
 }
 /// Without a seed, the project's own.
 fn begin(db:&Db,rev:&str,build:Option<&str>,seed:Option<u32>,seat:u8)->Result<Run>{
-    if build.is_none()&&let Some(run)=warm::start(&store::tree(&db.sql,rev)?,seed,seat){return Ok(run)}
+    if let Some(run)=warm::start(db,rev,build,seed,seat)?{return Ok(run)}
     let (p,code,run)=source(db,rev,build)?;
     project::begin(&p,&code,run,seed.unwrap_or(p.game.seed),seat)
 }
@@ -188,11 +188,11 @@ fn recover(db:&Db,s:&Session,id:&str,profile:bool)->Result<Live>{
     let (rev,data)=ledger(db,s,id)?;
     let old:Saved=serde_json::from_slice(&data)?;
     if profile{return from_saved(&stored(db),None,rev,old,true)}
-    if let Some(run)=warm::find(db,id,&rev,&data){return Ok(old.live(rev,run))}
+    if let Some(run)=warm::find(db,id,&rev,&data,&old){return Ok(old.live(rev,run))}
     let since=std::time::Instant::now();
     let live=from_saved(&stored(db),Some(db),rev,old,false)?;
     warm::waited(since);
-    warm::hold(db,id,&live,&data);
+    warm::hold(db,id,&live,&data,false);
     Ok(live)
 }
 /// With `keep`, go on from the end that the project keeps of this run, or replay and keep it.
@@ -240,8 +240,8 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     let create=op=="run.start"||op=="run.fork";
     let parent=if op=="run.start"{None}else{Some(a.text("run")?)};
     let mut live=match parent{Some(k)=>resume(db,s,k)?,None=>start(db,s,a)?};
-    // The project of a run with a live patch is not the one that its world opened with.
     let patched=op=="run.reload"||!live.run.epochs().is_empty();
+    let mut stays=true;
     let mut extra=json!({});let mut scheduled=None;let first=live.run.receipts.len();let expected=live.version;
     if parent.is_some()&&a.int("expectedTick",u32::MAX)?!=live.run.state.tick{
         return fault("tick_conflict","Read the current run tick before sending another input",json!({"tick":live.run.state.tick,"digest":live.run.state.digest()}))
@@ -310,6 +310,8 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                 }
             }else{
                 live.patches.push(json!({"tick":live.run.state.tick,"from":live.revision,"to":rev}));
+                // The run goes on in the world of the old revision, and the next call opens the new one.
+                stays=false;
             }
             live.revision=rev.into();live.build=None;
         }
@@ -356,7 +358,7 @@ pub fn mutate(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
     })?;
     if op!="run.stop"{
         live.keep(db,&now.recording);
-        if !patched{warm::hold(db,result.text("run")?,&live,&data);}
+        if stays{warm::hold(db,result.text("run")?,&live,&data,patched);}
     }
     Ok(result)
 }

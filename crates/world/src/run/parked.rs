@@ -17,19 +17,20 @@ pub struct Parked {
     events: Vec<Event>,
     receipts: Vec<Receipt>,
     horizon: u32,
+    edits: Vec<Intervention>,
+    transitions: Vec<reload::Transition>,
+    applied: usize,
+    parted: BTreeMap<String, reload::Parted>,
+    paused_error: Option<String>,
 }
 impl Run {
-    /// None for a run with live edits or a stopped script. Those need their replay.
-    pub fn park(&self) -> Option<Parked> {
-        if !self.transitions.is_empty() || !self.edits.is_empty() || self.paused_error.is_some() {
-            return None;
-        }
+    pub fn park(&self) -> Parked {
         let mut state = self.state.clone();
         if let Some(play) = &mut state.play {
             play.debug = Default::default();
             play.telemetry = Default::default();
         }
-        Some(Parked {
+        Parked {
             native_plugins: self.native_plugins.clone(),
             template: self.template.clone(),
             nav: self.nav.clone(),
@@ -42,7 +43,12 @@ impl Run {
             events: self.events.clone(),
             receipts: self.receipts.clone(),
             horizon: self.horizon,
-        })
+            edits: self.edits.clone(),
+            transitions: self.transitions.clone(),
+            applied: self.applied,
+            parted: self.parted.clone(),
+            paused_error: self.paused_error.clone(),
+        }
     }
 }
 impl Parked {
@@ -58,10 +64,16 @@ impl Parked {
         run.events = self.events.clone();
         run.receipts = self.receipts.clone();
         run.horizon = self.horizon;
+        run.edits = self.edits.clone();
+        run.transitions = self.transitions.clone();
+        run.applied = self.applied;
+        run.parted = self.parted.clone();
+        run.paused_error = self.paused_error.clone();
         run.cache.push_back(Snapshot { state: run.state.clone(), event_count: run.events.len(), receipt_count: run.receipts.len() });
         Ok(run)
     }
-    /// Another run of the same world, at tick 0.
+    /// Another run of the same world, at tick 0. After a live patch, the world is that of the
+    /// patch and the opening state is not.
     pub fn start(&self, seed: u32, seat: u8) -> Result<Run> {
         let mut run = self.blank()?;
         run.reset(seed, seat)?;

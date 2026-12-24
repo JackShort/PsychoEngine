@@ -200,6 +200,12 @@ pub(crate) fn manifest(db:&Db,build:&str)->Result<(PathBuf,Vec<u8>)>{
 /// Load only the simulation, even for a build with gigabytes of scenery.
 /// Check both payloads against the exact manifest bytes authenticated above.
 pub fn simulation(db:&Db,build:&str)->Result<(world::Project,Vec<u8>,String)>{
+    let ([project,code],seal)=payloads(db,build)?;
+    Ok((serde_json::from_slice(&project)?,code,seal))
+}
+/// The world and the program of a build as they were sealed, and the digest of its manifest.
+/// The checks take a small part of the time that opening the world does.
+pub(crate) fn payloads(db:&Db,build:&str)->Result<([Vec<u8>;2],String)>{
     let (base,signed)=manifest(db,build)?;
     let manifest:Value=serde_json::from_slice(&signed)?;
     let load=|name:&str|->Result<Vec<u8>>{
@@ -208,7 +214,7 @@ pub fn simulation(db:&Db,build:&str)->Result<(world::Project,Vec<u8>,String)>{
             "sealed {name} differs from the build");
         Ok(bytes)
     };
-    Ok((serde_json::from_slice(&load("world.json")?)?,load("orders.psbc")?,pack::sha(&signed)))
+    Ok(([load("world.json")?,load("orders.psbc")?],pack::sha(&signed)))
 }
 fn previous_build(db:&Db)->Option<pack::Previous>{
     let id:String=db.sql.query_row(

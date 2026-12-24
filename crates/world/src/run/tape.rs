@@ -199,7 +199,7 @@ mod tests {
                         run.restore_from(&plain, &saved, vec![], vec![]).unwrap();
                     }
                 }
-                6 => run = run.park().unwrap().open().unwrap(),
+                6 => run = run.park().open().unwrap(),
                 4 if roll(6) == 0 => run.reset(roll(9), 0).unwrap(),
                 5 => {
                     // One for a later tick, and its text has quotes and no whole number.

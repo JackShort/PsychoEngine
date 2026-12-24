@@ -72,25 +72,38 @@ fn key(db: &Db, id: &str, revision: &str, data: &[u8]) -> blake3::Hash {
     }
     hash.finalize()
 }
+/// What a world opens from: a sealed build or a project tree.
+fn source(db: &Db, revision: &str, build: Option<&str>) -> Result<String> {
+    build.map_or_else(|| store::tree(&db.sql, revision), |id| Ok(format!("build/{id}")))
+}
+/// Whether the files of these builds are still what was sealed. If not, opening one says why.
+fn sealed<'a>(db: &Db, builds: impl IntoIterator<Item = &'a str>) -> bool {
+    builds.into_iter().all(|id| crate::jobs::payloads(db, id).is_ok())
+}
 /// The run as the last call left it, if the journal still says the same of it.
-pub(super) fn find(db: &Db, id: &str, revision: &str, data: &[u8]) -> Option<Run> {
+pub(super) fn find(db: &Db, id: &str, revision: &str, data: &[u8], old: &Saved) -> Option<Run> {
     let key = key(db, id, revision, data);
     let parked = open().find(|e| e.key == key)?;
-    parked.open().ok()
+    let base = old.base();
+    let last = old.build.as_deref().filter(|id| base.as_deref() != Some(id));
+    sealed(db, base.as_deref().into_iter().chain(last)).then(|| parked.open().ok())?
 }
-/// Tick 0 of a project tree whose world is open.
-pub(super) fn start(tree: &str, seed: Option<u32>, seat: u8) -> Option<Run> {
-    let parked = open().find(|e| e.tree == tree)?;
-    parked.start(seed.unwrap_or(parked.template().game.seed), seat).ok()
+/// Tick 0 of a sealed build or a project tree whose world is open.
+pub(super) fn start(db: &Db, revision: &str, build: Option<&str>, seed: Option<u32>, seat: u8) -> Result<Option<Run>> {
+    let tree = source(db, revision, build)?;
+    let parked = open().find(|e| e.tree == tree);
+    Ok(parked.filter(|_| sealed(db, build)).and_then(|p| p.start(seed.unwrap_or(p.template().game.seed), seat).ok()))
 }
-/// Keep the world of a run whose ledger the journal has as `data`. Each call checks a sealed
-/// build against its files, so runs of one open as before.
-pub(super) fn hold(db: &Db, id: &str, live: &Live, data: &[u8]) {
-    if live.build.is_some() || live.base_build.is_some() {
-        return;
-    }
-    let Ok(tree) = store::tree(&db.sql, &live.revision) else { return };
-    let (Ok(text), Some(parked)) = (store::tree_size(&db.sql, &tree), live.run.park()) else { return };
+/// Keep the world of a run whose ledger the journal has as `data`. No other run starts from
+/// one that was `patched`, because what is open is not what its first tick had.
+pub(super) fn hold(db: &Db, id: &str, live: &Live, data: &[u8], patched: bool) {
+    let epochs = live.run.epochs().len() as u64;
+    let patched = patched || epochs > 0;
+    let from = live.base_build.as_deref().or(live.build.as_deref());
+    let Ok(text) = store::tree(&db.sql, &live.revision).and_then(|tree| store::tree_size(&db.sql, &tree)) else { return };
+    let Ok(tree) = (if patched { Ok(format!("run/{id}")) } else { source(db, &live.revision, from) }) else { return };
+    // A patched run also holds the worlds from before each patch, to go back to.
+    let (text, parked) = (text * (1 + epochs), live.run.park());
     let entry = Entry {
         run: (db.root.clone(), id.to_owned()),
         key: key(db, id, &live.revision, data),
@@ -131,6 +144,11 @@ pub(super) fn waited(since: Instant) {
 /// Whether this process has an open world, and waited long for it if that has to be so.
 pub fn worth_it(always: bool) -> bool {
     (always || WAITED.load(Ordering::Relaxed)) && !open().entries.is_empty()
+}
+/// Whether the world of a run is open.
+#[cfg(test)]
+pub(super) fn holds(root: &std::path::Path, id: &str) -> bool {
+    open().entries.iter().any(|e| e.run.0 == root && e.run.1 == id)
 }
 /// Take the open worlds of a project, and give some back.
 #[cfg(test)]

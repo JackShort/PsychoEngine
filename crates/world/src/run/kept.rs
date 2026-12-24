@@ -186,7 +186,7 @@ mod tests {
             crate::parallel::with_threads(threads, || {
                 let mut read = game(threads);
                 read.restore_from(&run.recording(), &state, run.events.clone(), run.receipts.clone()).unwrap();
-                let parked = run.park().unwrap();
+                let parked = run.park();
                 // Both an opened and a started run leave the parked one as it is.
                 parked.open().unwrap().advance(30).unwrap();
                 let (mut new, mut old) = (parked.start(4, 0).unwrap(), game(threads));
@@ -209,7 +209,7 @@ mod tests {
                     read.seek(tick).unwrap();
                     same(&here, &read, &format!("back at {tick}"));
                     // The recorded future is still there.
-                    same(&here.park().unwrap().open().unwrap(), &read.park().unwrap().open().unwrap(), "parked there");
+                    same(&here.park().open().unwrap(), &read.park().open().unwrap(), "parked there");
                 }
                 same(&new, &old, "at the start");
                 play(&mut new, 70);
