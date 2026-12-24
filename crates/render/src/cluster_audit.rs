@@ -326,7 +326,7 @@ mod tests{
     fn plan()->(Vec<Record>,Vec<Element>,Vec<[u32;2]>,Vec<u32>,Snapshot){
         let node=|mesh,tree|Record{lower:[-1.,-1.,-1.,0.],upper:[1.,1.,1.,1.25],mesh,tree};
         let records=vec![node([0,0,3,32],[u32::MAX,0,0,0]),node([32,0,6,0],[0,0,0,1]),node([32,6,6,0],[0,0,0,1])];
-        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:vec![],nodes:[0,3],instance:Some(0),program:0,skinned:false,roots:1}];
+        let elements=vec![Element{tag:2000,slot:0,piece:0,capacity:12,floor:[0,3],apex:vec![],nodes:[0,3],instance:Some(0),style:Default::default(),skinned:false,roots:1}];
         let mut committed=vec![[0u32;2];34];
         committed[0]=[0,1];
         committed[32]=[100,1];

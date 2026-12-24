@@ -77,6 +77,8 @@ struct Use {
     /// A clip poses the model's joints, or moves its nodes rigidly.
     clip: bool,
     blend: bool,
+    /// A material program moves its vertices, past the bounds of any node.
+    displaced: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -160,7 +162,7 @@ impl Models {
         !model.rig.morphs.is_empty() || model.pieces.iter().any(|p| p.morph.is_some())
     }
     pub fn new(p: &Project, models: &BTreeMap<String, Imported>) -> Self {
-        fn visit(v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
+        fn visit(p: &Project, v: &Visual, moving: bool, opaque: bool, out: &mut BTreeMap<String, Use>) {
             let opaque = opaque && v.opacity >= 0.9999;
             if let Some(name) = &v.asset {
                 let u = out.entry(name.clone()).or_default();
@@ -168,9 +170,13 @@ impl Models {
                 u.moving |= moving;
                 u.clip |= v.clip.is_some();
                 u.blend |= !opaque || v.shading.is_some_and(|s|s.transmission()>0.);
+                for m in v.material.iter().chain(v.materials.values()).filter_map(|id| world::materials::resolve(p, id)) {
+                    u.blend |= m.blend == world::materials::BlendMode::Translucent;
+                    u.displaced |= m.has_vertex();
+                }
             }
             for child in &v.parts {
-                visit(child, moving, opaque, out)
+                visit(p, child, moving, opaque, out)
             }
         }
         let mut uses = BTreeMap::new();
@@ -192,7 +198,7 @@ impl Models {
                         .is_some_and(|b| b.kind != world::physics::BodyKind::Static);
                 entity = e.parent.as_deref().and_then(|s| p.by_id(s));
             }
-            visit(v, moving, true, &mut uses);
+            visit(p, v, moving, true, &mut uses);
         }
         let geom = p.budgets().geometry;
         let max_vertices = geom.vertices.min(u32::MAX as usize);
@@ -209,6 +215,7 @@ impl Models {
                 .get(key)
                 .map_or(&serde_json::Value::Null, |a| &a.settings);
             let eligible = !u.blend
+                && !u.displaced
                 && !Self::model_transparent(&model.model)
                 && !Self::model_deformed(&model.model);
             let may_cluster = eligible
@@ -360,6 +367,9 @@ impl Models {
         let model = &data.model;
         if u.blend || Self::model_transparent(model) {
             return Ok("transparent");
+        }
+        if u.displaced {
+            return Ok("displaced");
         }
         // Skinning keeps clusters: nodes carry per-joint bounds and the
         // simplifier keeps weights where the dominant joint changes. Blend

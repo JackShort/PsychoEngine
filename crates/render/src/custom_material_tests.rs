@@ -3515,6 +3515,94 @@ fn gpu_phase3_deferred_masters_invariant_to_lighting_env_changes() {
     assert_eq!(compile_ms, 0.0);
 }
 
+/// A model with a cluster hierarchy whose material is a program. Its cut is
+/// drawn by the pipelines of the program, both from the thin G-buffer and
+/// forward, instead of falling back to the coarse foundation.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_material_programs_shade_clustered_models() {
+    let glow = |rgb: &str, mask: Option<&str>| MaterialAsset {
+        unlit: true,
+        blend: if mask.is_some() { BlendMode::Masked } else { BlendMode::Opaque },
+        surface: Some(format!("var o = oe_surface(p); o.base = vec3f(0.0); o.emission = vec3f({rgb}); return o;")),
+        mask: mask.map(Into::into),
+        ..Default::default()
+    };
+    let mats = BTreeMap::from([
+        ("red".to_string(), glow("0.95, 0.10, 0.12", None)),
+        // Opens the right half of its quad.
+        ("green".to_string(), glow("0.10, 0.95, 0.12", Some("return select(0.0, 1.0, p.uv.x < 0.5);"))),
+    ]);
+    let (mut project, manifest_text, base, code) = headless_quad_fixture(
+        mats,
+        BTreeMap::new(),
+        &[
+            ("right", [-19.8, -0.4, -18.4, 1.2], 0.0, "green"),
+            ("left", [8.4, -0.4, 9.8, 1.2], 0.0, "red"),
+            // Whole pieces of the same looks.
+            ("left_whole", [-1.6, -1.6, -0.2, -0.5], 0.0, "red"),
+            ("right_whole", [0.2, -1.6, 1.6, -0.5], 0.0, "green"),
+        ],
+    );
+    // Each stands elsewhere than its model does, so a pass that reads the
+    // placement of another draw misses the picture.
+    for (id, x) in [("left", -10.), ("right", 20.)] {
+        let entity = project.scene.entities.iter_mut().find(|e| e.id == id).unwrap();
+        entity.components.transform = serde_json::from_value(json!({"translation": [x, 0, 0]})).unwrap();
+    }
+    let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
+    // The detail pages never arrive, so each cut is its resident root.
+    for slot in 0..2 {
+        let page = 32 + slot;
+        manifest.pages.push(art::scene::Page { id: page, visual_vertices: 6, visual_indices: 6, ..Default::default() });
+        let piece = &manifest.visuals.models[slot as usize].pieces[0];
+        let node = |error, geometry, children| art::refinement::Node { min: piece.min, max: piece.max, error, geometry, children };
+        manifest.visuals.hierarchy.push(art::refinement::Group {
+            slot,
+            piece: 0,
+            materials: vec![],
+            roots: 1,
+            pixels: 1.25,
+            nodes: vec![
+                node(0.5, [0, piece.first, piece.count], [1, 2]),
+                node(0., [page, 0, 3], [0, 0]),
+                node(0., [page, 3, 3], [0, 0]),
+            ],
+            ..Default::default()
+        });
+    }
+    let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+    let mut renderer = crate::Renderer::open_headless(
+        &game,
+        &serde_json::to_string(&manifest).unwrap(),
+        false,
+        64,
+        64,
+        1.0,
+        false,
+        None,
+        None,
+        None,
+        crate::Level { base, coarse: None },
+    )
+    .expect("open_headless clustered programs");
+    for _ in 0..3 {
+        assert!(renderer.draw(&game, r#"{"eye":[0,0,4.0],"target":[0,0,0],"fov":50}"#).expect("clustered draw"));
+        let _ = renderer.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+    let rep: Value = serde_json::from_str(&renderer.report()).unwrap();
+    let visuals = &rep["geometry"]["visuals"];
+    assert_eq!(visuals["refinement"]["commands"], 2, "{visuals}");
+    assert_eq!(visuals["refinement"]["latest"]["indices"], 12, "both cuts are drawn: {}", visuals["refinement"]);
+    let at = |x, y| crate::render::native::wait(Some(&renderer.device), renderer.linear_pixels(x, y, 1, 1)).unwrap();
+    for y in [26, 50] {
+    let (red, green, open) = (at(17, y), at(40, y), at(54, y));
+    assert!(red[0] > 0.5 && red[0] > red[1] * 3., "the G-buffer program shades its cut, got {red:?}");
+    assert!(green[1] > 0.5 && green[1] > green[0] * 3., "the masked program shades its cut, got {green:?}");
+    assert!(open[1] < 0.4, "the mask opens its cut, got {open:?}");
+    }
+}
+
 /// Phase 3A-3: RTT camera renders a deferred custom opaque Master via
 /// `RttSlot::custom_gbuf` + `Pass::CustomGbuf` + `custom_resolve`, and the
 /// in-world monitor quad displays the resulting bright red RTT feed cleanly.

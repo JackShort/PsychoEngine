@@ -142,7 +142,7 @@ impl Element {
             piece: g.piece,
             tag,
             instance: None,
-            program: 0,
+            style: Default::default(),
             capacity: g.capacity() as u32,
             floor: [low.range[0], low.range[1]],
             apex: g.apex.iter().take(art::refinement::MAX_APEX).map(|a| [a.first, a.count]).collect(),
@@ -153,7 +153,7 @@ impl Element {
     }
     /// A row that nobody has. It draws nothing.
     fn vacant() -> Self {
-        Self { slot: 0, piece: 0, tag: 0, instance: None, program: 0, capacity: 0, floor: [0; 2], apex: vec![], nodes: [0; 2], skinned: false, roots: 0 }
+        Self { slot: 0, piece: 0, tag: 0, instance: None, style: Default::default(), capacity: 0, floor: [0; 2], apex: vec![], nodes: [0; 2], skinned: false, roots: 0 }
     }
 }
 

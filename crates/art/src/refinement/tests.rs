@@ -660,6 +660,21 @@ mod cooker{
     p.scene.entities[0].components.visual.as_mut().unwrap().clip=None;
     p.scene.entities[1].components.visual.as_mut().unwrap().opacity=0.5;
     assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
+    // An opaque material program keeps the hierarchy. One that blends or moves
+    // vertices cannot be drawn from it, so the whole mesh ships instead.
+    p.scene.entities[1].components.visual.as_mut().unwrap().opacity=1.;
+    let paint=|p:&mut world::Project,m:serde_json::Value|{
+        p.materials.insert("paint".into(),serde_json::from_value(m).unwrap());
+        p.scene.entities[1].components.visual.as_mut().unwrap().parts[0].material=Some("paint".into());
+    };
+    let surface="var o = oe_surface(p); return o;";
+    paint(&mut p,json!({"surface":surface}));
+    assert!(cook(&p).0.visuals.conventional.is_empty());
+    paint(&mut p,json!({"surface":surface,"blend":"translucent"}));
+    assert_eq!(cook(&p).0.visuals.conventional[&0],"transparent");
+    paint(&mut p,json!({"vertex":"var o = oe_vertex(v); return o;","maxDisplacementMeters":0.5}));
+    assert_eq!(cook(&p).0.visuals.conventional[&0],"displaced");
+    p.scene.entities[1].components.visual.as_mut().unwrap().parts[0].material=None;
     p.assets.get_mut("panels").unwrap().settings=json!({"clustered":false});
     assert_eq!(cook(&p).0.visuals.conventional[&0],"disabled");
  }

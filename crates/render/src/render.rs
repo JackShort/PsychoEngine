@@ -2812,7 +2812,6 @@ impl Renderer{
       let Some((m_vis,bind))=geo.visuals.as_ref().zip(b.visuals.as_ref())else{return};
       let ranges=m_vis.custom_gbuf_ranges();
       if ranges.is_empty(){return}
-      let draws=m_vis.opaque_draws_slice();
       let mut pass=e.begin_render_pass(&w::RenderPassDescriptor{
           label:Some("custom material gbuffer"),
           timestamp_writes:None,
@@ -2824,14 +2823,11 @@ impl Renderer{
           }),
           ..Default::default()
       });
-      m_vis.bind_model_buffers(&mut pass,true);
       for range in ranges{
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
           let (Some(pipe),Some(bg))=(active.programs.gbuf_model(),cbind.gbuf_model.as_ref())else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-          for item in &draws[range.start..range.end]{
-              pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
-          }
+          m_vis.draw_custom(&mut pass,range);
       }
   }
   pub(super) fn record_opaque_models(&self,pass:&mut w::RenderPass<'_>,i:usize){
@@ -2844,11 +2840,7 @@ impl Renderer{
           pass.set_pipeline(pipeline);pass.set_bind_group(0,&group[i],&[]);
           m_vis.draw_opaque(pass,program);
       }
-      let custom_ranges=m_vis.custom_forward_opaque_ranges();
-      if custom_ranges.is_empty(){return}
-      let draws=m_vis.opaque_draws_slice();
-      m_vis.bind_model_buffers(pass,true);
-      for range in custom_ranges{
+      for range in m_vis.custom_forward_opaque_ranges(){
           let Some((active,cbind))=p.custom.get(range.master).zip(bind.custom.get(&range.master))else{continue};
           let (pipe,bg)=match range.program{
               Program::Plain=>(active.programs.solid(),cbind.solid.as_ref()),
@@ -2857,9 +2849,7 @@ impl Renderer{
           };
           let (Some(pipe),Some(bg))=(pipe,bg)else{continue};
           pass.set_pipeline(pipe);pass.set_bind_group(0,&bg[i],&[]);
-          for item in &draws[range.start..range.end]{
-              pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
-          }
+          m_vis.draw_custom(pass,range);
       }
   }
   pub(super) fn record_transparent_models(
@@ -2936,26 +2926,18 @@ impl Renderer{
                         cur=Some(eff);
                     }
                 };
-                if let Some(c)=&v.cuts{
+                use crate::visual::Program;
+                for kind in [Program::Plain,Program::Deep,Program::Living].into_iter().filter(|&k|v.draws(k)){
                     set_id(pass,0);
-                    pass.set_vertex_buffer(0,v.vertices.slice(..));
-                    c.draw(pass,&v.instance_ids,4,None);
+                    v.draw_opaque(pass,kind);
                 }
-                let opaque_draws=v.opaque_draws_slice();
+                for range in v.custom_opaque_ranges(){
+                    set_id(pass,range.master);
+                    v.draw_custom(pass,range);
+                }
                 let trans_draws=v.transparent_draws_slice();
-                if !opaque_draws.is_empty()||!trans_draws.is_empty(){
+                if !trans_draws.is_empty(){
                     v.bind_model_buffers(pass,true);
-                    let builtin=v.builtin_opaque_draws();
-                    if !builtin.is_empty(){
-                        set_id(pass,0);
-                        for item in builtin{pass.draw_indexed(item.indices.clone(),0,item.instances.clone());}
-                    }
-                    for range in v.custom_opaque_ranges(){
-                        set_id(pass,range.master);
-                        for item in &opaque_draws[range.start..range.end]{
-                            pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
-                        }
-                    }
                     for item in trans_draws{
                         set_id(pass,item.custom_master);
                         pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
@@ -2987,26 +2969,25 @@ impl Renderer{
                         v.draw_direct(pass,kind,true);
                     }
                 }
-                let custom_ranges=v.custom_opaque_ranges();
-                if !custom_ranges.is_empty(){
-                    let draws=v.opaque_draws_slice();
-                    v.bind_model_buffers(pass,true);
-                    for range in custom_ranges{
-                        let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
-                        if range.masked{
-                            if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
-                                pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-                            }else{
-                                pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
-                            }
-                        }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
+                for range in v.custom_opaque_ranges(){
+                    let custom_pair=p.custom.get(range.master).zip(bind.custom.get(&range.master));
+                    if range.masked{
+                        if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.coverage(0).zip(cb.coverage[0].as_ref())){
                             pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
                         }else{
-                            pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+                            pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);
                         }
-                        for item in &draws[range.start..range.end]{
-                            pass.draw_indexed(item.indices.clone(),0,item.instances.clone());
-                        }
+                    }else if let Some((pipe,bg))=custom_pair.and_then(|(a,cb)|a.programs.solid_coverage().zip(cb.solid_coverage.as_ref())){
+                        pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
+                    }else{
+                        pass.set_pipeline(&program.solid_coverage);pass.set_bind_group(0,&bind.solid_coverage,&[]);
+                    }
+                    v.draw_custom_direct(pass,range);
+                    if range.cuts{
+                        // The solid programs find a piece by the index of its
+                        // draw, which every indirect draw of a cut shares.
+                        if !range.masked{pass.set_pipeline(&program.coverage[0]);pass.set_bind_group(0,&bind.coverage[0],&[]);}
+                        v.draw_custom_cuts(pass,range);
                     }
                 }
             }

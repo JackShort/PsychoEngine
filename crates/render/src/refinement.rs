@@ -34,13 +34,24 @@ const SW_CLUSTER_BYTES:usize=16;
 pub(crate) struct Jobs{
     pub rows:Vec<Job>,
 }
+/// The pipelines that draw a placement's clusters.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub(crate) struct Style{
+    /// The forward program that shades it.
+    pub program:u32,
+    /// Its compiled material program, or 0 for the built-in ones.
+    pub master:u32,
+    /// Whether a material program may discard some of it.
+    pub masked:bool,
+    /// Whether a material program shades it from the thin G-buffer.
+    pub deferred:bool,
+}
 #[derive(Debug)]
 pub(crate) struct Job{
     index:usize,
     tag:u32,
     pub instance:Option<u32>,
-    /// The forward program that shades this placement's clusters.
-    pub program:u32,
+    pub style:Style,
     matrix:Mat4,
     /// 1-based offset into `Visuals::joints` for GPU skinned cluster bounds (0 = rigid).
     joint_base:u32,
@@ -56,7 +67,7 @@ pub(crate) struct Job{
 impl Jobs{
     pub fn add(&mut self,index:usize,tag:u32)->usize{
         let entry=self.rows.len();
-        self.rows.push(Job{index,tag,instance:None,program:0,matrix:Mat4::IDENTITY,joint_base:0,vis_eligible:false,foliage:false,joints:vec![],wind:false});
+        self.rows.push(Job{index,tag,instance:None,style:Style::default(),matrix:Mat4::IDENTITY,joint_base:0,vis_eligible:false,foliage:false,joints:vec![],wind:false});
         entry
     }
     pub fn reset(&mut self){
@@ -66,13 +77,13 @@ impl Jobs{
         self.rows[index].wind=wind;
     }
     pub fn submit(&mut self,index:usize,instance:usize,matrix:Mat4){
-        self.submit_cluster(index,instance,matrix,0,0,false,false)
+        self.submit_cluster(index,instance,matrix,Style::default(),0,false,false)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn submit_cluster(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joint_base:u32,vis_eligible:bool,foliage:bool){
+    pub fn submit_cluster(&mut self,index:usize,instance:usize,matrix:Mat4,style:Style,joint_base:u32,vis_eligible:bool,foliage:bool){
         let row=&mut self.rows[index];
         row.instance=Some(instance as u32);
-        row.program=program;
+        row.style=style;
         row.matrix=matrix;
         row.joint_base=joint_base;
         row.vis_eligible=vis_eligible;
@@ -82,8 +93,8 @@ impl Jobs{
     /// A skinned placement also hands over its skin's current matrices for CPU
     /// fallback, plus its 1-based `joint_base` into `model_joints` for GPU posing.
     #[allow(clippy::too_many_arguments)]
-    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,program:u32,joint_base:u32,vis_eligible:bool,foliage:bool,joints:&[Mat4]){
-        self.submit_cluster(index,instance,matrix,program,joint_base,vis_eligible,foliage);
+    pub fn submit_skinned(&mut self,index:usize,instance:usize,matrix:Mat4,style:Style,joint_base:u32,vis_eligible:bool,foliage:bool,joints:&[Mat4]){
+        self.submit_cluster(index,instance,matrix,style,joint_base,vis_eligible,foliage);
         if joint_base==0{
             self.rows[index].joints.extend_from_slice(joints);
         }
@@ -130,7 +141,7 @@ pub(crate) struct Element{
     pub apex:Vec<[u32;2]>,
     pub nodes:[u32;2],
     pub instance:Option<u32>,
-    pub program:u32,
+    pub style:Style,
     pub skinned:bool,
     pub roots:u32,
 }
@@ -540,7 +551,7 @@ impl Cuts{
         debug_assert_eq!(self.elements.len(),jobs.rows.len());
         for (entry,job) in self.elements.iter_mut().zip(&jobs.rows){
             entry.instance=job.instance;
-            entry.program=job.program;
+            entry.style=job.style;
             let transform=job.matrix.transpose();
             let inst=job.instance.unwrap_or(0)&0x00ff_ffff;
             let vis_flag=(vis_enabled&&job.vis_eligible&&!self.prototype) as u32;
@@ -676,12 +687,12 @@ impl Cuts{
             }else{s.errors+=1}
         });
     }
-    /// Draw every submitted placement, or only those of one forward program.
-    pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64,program:Option<u32>){
+    /// Draw every submitted placement, or only those of one style.
+    pub fn draw(&self,p:&mut w::RenderPass<'_>,instances:&Buffer,stride:u64,style:Option<Style>){
         p.set_index_buffer(self.compacted.slice(..),w::IndexFormat::Uint32);
         for(i,item)in self.elements.iter().enumerate(){
             let Some(instance)=item.instance else{continue};
-            if program.is_some_and(|k|k!=item.program){continue}
+            if style.is_some_and(|k|k!=item.style){continue}
             let offset=stride*u64::from(instance);
             p.set_vertex_buffer(1,instances.slice(offset..offset+stride));
             p.draw_indexed_indirect(&self.commands,(i*COMMAND)as u64);

@@ -936,8 +936,16 @@ pub(crate) struct CustomRange {
     pub program: Program,
     pub masked: bool,
     pub deferred: bool,
+    /// Draws of whole pieces. Empty when only clustered placements look so.
     pub start: usize,
     pub end: usize,
+    /// Whether clustered placements look so too.
+    pub cuts: bool,
+}
+impl CustomRange {
+    fn style(&self) -> crate::refinement::Style {
+        crate::refinement::Style { program: self.program as u32, master: self.master, masked: self.masked, deferred: self.deferred }
+    }
 }
 
 /// Returns `true` when `shading` uses a composable Substrate feature that is
@@ -1158,6 +1166,7 @@ impl Batch {
                         deferred,
                         start: draw_idx,
                         end: draw_idx + 1,
+                        cuts: false,
                     });
                 }
             }
@@ -1170,6 +1179,18 @@ impl Batch {
             }
         }
         self.pending.clear();
+    }
+    /// Let the clustered placements of each `(program, range)` share the
+    /// passes of the whole pieces that are drawn by the same pipelines.
+    fn join_cuts(&mut self, cuts: &mut Vec<CustomRange>) {
+        for cut in cuts.drain(..) {
+            match self.custom_ranges.iter_mut().find(|r| r.style() == cut.style()) {
+                Some(range) => range.cuts = true,
+                None => self.custom_ranges.push(cut),
+            }
+        }
+        self.custom_ranges.sort_by_key(|r| (!r.deferred, r.master, r.program, r.masked));
+        self.custom_gbuf_end = self.custom_ranges.iter().take_while(|r| r.deferred).count();
     }
     /// The runs of a draw's instances that touch the space of one lamp face.
     fn near<'a>(&'a self, draw: &Draw, volume: &'a crate::shadows::Volume) -> impl Iterator<Item = Range<u32>> + 'a {
@@ -1200,6 +1221,8 @@ struct Stats {
     /// Placements drawn as clusters, by the forward program each needs.
     /// Each program draws only its own placements from the shared cut.
     cut_programs: [usize; 3],
+    /// Clustered placements that a material program shades.
+    custom_cuts: usize,
     /// Opaque pieces shaded by each program, those drawn as clusters included.
     programs: [usize; 3],
     hidden: usize,
@@ -1255,6 +1278,8 @@ enum ViewmodelSight {
 struct Planner {
     demand: demand::Demand,
     jobs:Jobs,
+    /// The looks of clustered placements that material programs shade.
+    custom_cuts:Vec<CustomRange>,
     coverage: Vec<f32>,
     cells: cells::Cells,
     /// Where the frame of a streamed world stands, in metres.
@@ -1540,6 +1565,7 @@ impl Planner {
         pres_sim.reserve_banks(&mut morphs.capacity)?;
         Ok(Self {
             jobs,
+            custom_cuts: vec![],
             coverage,
             cells,
             frame: None,
@@ -1686,6 +1712,7 @@ impl Planner {
         self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
+        self.custom_cuts.clear();
         self.viewmodel_opaque.clear();
         self.viewmodel_transparent.clear();
         let vm_sight_owned = self.viewmodel_sight;
@@ -2918,21 +2945,32 @@ impl Planner {
                             let scene = if object.custom_mat[0] != 0 { object.custom_mat[2] } else { 0 };
                             self.stats.bending += usize::from(scene & crate::materials::custom::BENDS_SCENE != 0);
                             self.stats.frosted += usize::from(made.family == 2 && made.roughness > 0.);
-                        } else if object.custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
+                        } else if !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                             used_cluster = true;
-                            let vis_eligible = program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && !made.wind && !made.slab;
+                            let master = object.custom_mat[0];
+                            let vis_eligible = master == 0 && program == Program::Plain && !item.masked && morph == 0 && !has_pres_sim && !made.wind && !made.slab;
+                            let style = if master == 0 {
+                                self.stats.cut_programs[program as usize] += 1;
+                                crate::refinement::Style { program: program as u32, ..Default::default() }
+                            } else {
+                                let range = CustomRange { master, program, masked: made.masked, deferred: made.deferred, start: 0, end: 0, cuts: true };
+                                self.stats.custom_cuts += 1;
+                                if !self.custom_cuts.iter().any(|r| r.style() == range.style()) {
+                                    self.custom_cuts.push(range);
+                                }
+                                range.style()
+                            };
                             // A skinned cluster poses its node bounds on the GPU from
                             // the same `model_joints` slice the vertex shader reads.
                             if let Some(skin)=piece.skin {
                                 let a=part.pose.starts[skin];
                                 let n=model.rig.skins[skin].joints.len();
-                                self.jobs.submit_skinned(job,self.instances.len(),matrix,program as u32,joints,vis_eligible,made.foliage,&part.pose.joints[a..a+n]);
+                                self.jobs.submit_skinned(job,self.instances.len(),matrix,style,joints,vis_eligible,made.foliage,&part.pose.joints[a..a+n]);
                             } else {
-                                self.jobs.submit_cluster(job,self.instances.len(),matrix,program as u32,0,vis_eligible,made.foliage);
+                                self.jobs.submit_cluster(job,self.instances.len(),matrix,style,0,vis_eligible,made.foliage);
                             }
                             self.jobs.set_wind(job, made.wind);
                             self.instances.push(object);
-                            self.stats.cut_programs[program as usize] += 1;
                             self.stats.programs[program as usize] += 1;
                         } else {
                             self.stats.programs[program as usize] += 1;
@@ -3198,6 +3236,7 @@ impl Planner {
             self.proxies.truncate(proxy_limit);
         }
         self.opaque.compile(&self.objects, &mut self.instances, false);
+        self.opaque.join_cuts(&mut self.custom_cuts);
         self.transparent.compile(&self.objects, &mut self.instances, true);
         self.viewmodel_opaque.compile(&self.objects, &mut self.instances, false);
         self.viewmodel_transparent.compile(&self.objects, &mut self.instances, true);
@@ -4438,6 +4477,25 @@ impl Visuals {
     pub fn has_viewmodel_transparent(&self) -> bool {
         !self.planner.viewmodel_transparent.draws.is_empty()
     }
+    /// What one material program draws in one way, whole pieces and clustered
+    /// placements alike. The caller has set a pipeline of the `visual` entry.
+    pub(crate) fn draw_custom(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
+        self.draw_custom_direct(p, range);
+        self.draw_custom_cuts(p, range);
+    }
+    /// The whole pieces of a range.
+    pub(crate) fn draw_custom_direct(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
+        self.draw_slice(p, &self.planner.opaque.draws[range.start..range.end], true);
+    }
+    /// The clustered placements of a range.
+    pub(crate) fn draw_custom_cuts(&self, p: &mut wgpu::RenderPass<'_>, range: &CustomRange) {
+        if range.cuts
+            && let Some(c) = &self.cuts
+        {
+            p.set_vertex_buffer(0, self.vertices.slice(..));
+            c.draw(p, &self.instance_ids, 4, Some(range.style()));
+        }
+    }
     /// Whether a forward program has clustered placements in view.
     pub fn has_cuts(&self, program: Program) -> bool {
         self.cuts.is_some() && self.planner.stats.cut_programs[program as usize] > 0
@@ -4446,7 +4504,7 @@ impl Visuals {
     pub fn draw_cuts(&self, p: &mut wgpu::RenderPass<'_>, program: Program) {
         if let Some(c) = self.cuts.as_ref().filter(|_| self.planner.stats.cut_programs[program as usize] > 0) {
             p.set_vertex_buffer(0, self.vertices.slice(..));
-            c.draw(p, &self.instance_ids, 4, Some(program as u32));
+            c.draw(p, &self.instance_ids, 4, Some(crate::refinement::Style { program: program as u32, ..Default::default() }));
         }
     }
     /// Whether a forward program has non-clustered opaque draws in the solid or masked slice.
@@ -4540,6 +4598,7 @@ impl Visuals {
         // Opaque pieces by forward program, and those that draw clusters.
         let names = ["plain", "deep", "living"];
         report["forwardPrograms"]=json!({"plain":s.programs[0],"deep":s.programs[1],"living":s.programs[2],
+            "customClusters":s.custom_cuts,
             "clusters":names.iter().zip(s.cut_programs).filter(|(_,n)|*n>0).map(|(k,_)|*k).collect::<Vec<_>>()});
         report["poseSamples"]=json!(s.sampled);
         report["sharedPoses"]=json!(s.reused);
