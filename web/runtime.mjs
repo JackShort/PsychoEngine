@@ -1120,7 +1120,7 @@ async function handle(data) {
       try {
         let until
         await navigate(next=>{
-          next.restore(data.record)
+          next.restoreSave(data.record)
           until=next.tick()
           if(data.rewind)next.seek(0)
         },()=>{

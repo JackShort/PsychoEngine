@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::VecDeque,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, MutexGuard},
 };
 use winit::window::{CursorGrabMode, Window};
 
@@ -202,9 +202,13 @@ fn session_seed_is_opt_in_stable_and_independent_of_numeric_starts() {
 enum Op {
     Reset { id: &'static str, seed: u32, seat: u8 },
     Save(String),
-    Restore { mode: &'static str, item: Value, external: bool },
+    Restore { slot: String, mode: &'static str, item: Value, external: bool },
     Seek(u32),
     Rebind { reset: bool, remap: Option<Map<String, Value>>, reference: Option<String>, key: Option<Value>, loading: bool },
+}
+/// The rows that the first scan of the saves fills in.
+fn lock(rows: &Mutex<Vec<Value>>) -> MutexGuard<'_, Vec<Value>> {
+    rows.lock().unwrap_or_else(|e| e.into_inner())
 }
 impl Op {
     /// Whether it leaves something on the disk.
@@ -310,7 +314,7 @@ pub struct Platform {
     persistence: Value,
     recoveries: VecDeque<Value>,
     /// Saves that this version of the game cannot open, once a thread has read them.
-    other_saves: Arc<OnceLock<Vec<Value>>>,
+    other_saves: Arc<Mutex<Vec<Value>>>,
     pub mixer: Mixer,
     pub output: Output,
     prefs: Value,
@@ -429,11 +433,14 @@ impl Platform {
         let menu_camera = presentation["openingCamera"].as_str().and_then(|id| cameras.get(id)).or_else(|| cameras.values().next()).cloned();
         let base_camera = presentation["camera"].as_str().and_then(|id| cameras.get(id)).cloned();
         let saves = Saves::new(&game_id, &build, &world.simulation, store.clone());
-        let stored = saves.open("local");
-        let other_saves = Arc::new(OnceLock::new());
+        let stored = saves.open("local").filter(|_| saves.openable("local").is_some_and(|item| item["from"].is_null()));
+        let other_saves = Arc::new(Mutex::new(vec![]));
         if remember {
             let (saves, found) = (Saves::new(&game_id, &build, &world.simulation, store.clone()), other_saves.clone());
-            std::thread::spawn(move || found.set(saves.others()));
+            std::thread::spawn(move || {
+                let rows = saves.others();
+                *lock(&found) = rows;
+            });
         }
         let persistence = match &stored {
             Some(s) => json!({"mode":"persistent","slot":"local","tick":s["tick"],"generation":s["generation"],"recovered":truthy(&s["recovered"]),"legacy":truthy(&s["legacy"])}),
@@ -704,7 +711,7 @@ impl Platform {
             Err(e) => self.persistence["error"] = json!(e),
         }
     }
-    fn restore(&mut self, item: Option<Value>, mode: &'static str, external: bool) {
+    fn restore(&mut self, slot: &str, item: Option<Value>, mode: &'static str, external: bool) {
         let Some(item) = item else {
             return;
         };
@@ -713,7 +720,7 @@ impl Platform {
             self.cursor.release();
         }
         self.persistence["error"] = Value::Null;
-        self.ops.push(Op::Restore { mode, item, external });
+        self.ops.push(Op::Restore { slot: slot.into(), mode, item, external });
     }
     /// A recording dropped on the window stands in for the page's file picker.
     pub fn import(&mut self, path: &std::path::Path) {
@@ -733,7 +740,7 @@ impl Platform {
             .and_then(|_| std::fs::read_to_string(path).map_err(|e| e.to_string()))
             .and_then(|text| self.saves.import_recording(&text));
         match result {
-            Ok(item) => self.restore(Some(item), if replay { "replay" } else { "load" }, true),
+            Ok(item) => self.restore("", Some(item), if replay { "replay" } else { "load" }, true),
             Err(e) => self.persistence["error"] = json!(e),
         }
     }
@@ -906,9 +913,12 @@ impl Platform {
                     item["resumes"] = json!(true);
                     item
                 });
-                self.restore(item.or_else(|| self.saves.open(&slot)), "load", false);
+                match item {
+                    Some(item) => self.restore("recovery", Some(item), "load", false),
+                    None => self.restore(&slot, self.saves.openable(&slot), "load", false),
+                }
             }
-            "replay" => self.restore(self.saves.open(&slot), "replay", false),
+            "replay" => self.restore(&slot, self.saves.openable(&slot), "replay", false),
             "exportRecording" => self.download(&slot),
             "importRecording" => {
                 self.import = Some(d["replay"] == true);
@@ -1034,7 +1044,7 @@ impl Platform {
                     Err(e) => self.persistence["error"] = json!(e),
                 }
             }
-            Op::Restore { mode, item, external } => {
+            Op::Restore { slot, mode, item, external } => {
                 let load = mode == "load";
                 let interface = item["interface"].as_str().filter(|_| load && item["build"] == self.build.as_str());
                 let record = item["record"].as_str().unwrap_or_default();
@@ -1062,7 +1072,15 @@ impl Platform {
                     }
                     Err(reason) => {
                         self.previous = 0.;
-                        self.persistence["error"] = json!(reason);
+                        if !reason.contains(world::OTHER_VERSION) {
+                            self.persistence["error"] = json!(reason);
+                        } else if external {
+                            self.persistence["error"] = json!("This recording is from another version of the game and does not fit this one.");
+                        } else {
+                            self.saves.refuse(&slot, &item);
+                            *lock(&self.other_saves) = self.saves.others();
+                            self.slot_available &= slot != "local";
+                        }
                     }
                 }
             }
@@ -1663,12 +1681,15 @@ impl Platform {
         let menu = self.phase == "menu" || self.phase == "loading";
         let recovery = self.recovery.as_ref().filter(|_| self.phase == "menu");
         let continues = recovery.filter(|r| r.continues);
+        let others = lock(&self.other_saves).clone();
+        // Another version's save may fit. Only opening it shows that.
+        let older = others.iter().find(|row| !self.slot_available && row["slot"] == "local" && row["refused"] == false).map(|row| row["tick"].clone());
         let mut model = json!({"phase":sent.phase,"input":if playing{Value::Null}else{Value::Object(input)},"title":self.game["name"],"description":self.game["description"],
             "cameras":self.cameras,"view":self.camera,"cursor":self.cursor.read(),
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
-            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some(),"lastSaved":continues.map_or_else(||self.last_saved.clone(),|r|json!(r.tick())),
-            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":self.other_saves.get().map_or(&[][..],Vec::as_slice),"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
+            "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some()||older.is_some(),"lastSaved":continues.map_or_else(||older.unwrap_or_else(||self.last_saved.clone()),|r|json!(r.tick())),
+            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":others,"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }

@@ -407,6 +407,12 @@ impl Game{
         let r:Recording=world::parse_json(text).map_err(err)?;
         self.run.restore_known(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()
     }
+    /// Open a save of any version of this game. See `Run::restore_across`.
+    #[wasm_bindgen(js_name=restoreSave)]
+    pub fn restore_save(&mut self,text:&str)->JsResult<()>{
+        let r:Recording=world::parse_json(text).map_err(|e|err(format!("{}: {e}",world::OTHER_VERSION)))?;
+        self.run.restore_across(&r).map_err(err)?;self.renderer_epoch=scene_epoch();self.preview_params.clear();self.sync_level()
+    }
     pub fn save(&self)->String{serde_json::to_string(&self.run.recording()).unwrap()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}
     /// Configured simulation/geometry/particle budgets alongside live and peak usage for F1 telemetry.

@@ -17,8 +17,8 @@ function Menu(p,u){
         <Key id="begin" main>{p.start||"Start"}</Key>
         {u.game.hasSave&&<Key id="load">Continue</Key>}
       </panel>
-      {!u.game.hasSave&&!!u.game.otherSaves?.length&&<text id="other-saves" class="tips" role="status">{
-        u.game.otherSaves[0].reason==="version"
+      {!u.game.hasSave&&!!u.game.otherSaves?.some(s=>s.refused||s.reason==="damaged")&&<text id="other-saves" class="tips" role="status">{
+        u.game.otherSaves.some(s=>s.refused)
           ?"A saved game from another version of this game is still on this device. This version cannot open it."
           :"A saved game on this device is damaged and cannot be opened."}</text>}
       <text class="tips">{p.tips}</text>

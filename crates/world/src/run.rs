@@ -12,6 +12,8 @@ use std::collections::{BTreeMap,VecDeque};
 use serde_json::{json,Value};
 pub const SNAP_INTERVAL:u32=120;
 const SNAP_CAP:usize=48;
+/// How the error of `Run::restore_across` begins for a save that this version can't go on from.
+pub const OTHER_VERSION:&str="other_version";
 
 #[derive(Clone,Serialize,Deserialize,PartialEq,Debug)]
 #[serde(deny_unknown_fields)]
@@ -313,6 +315,25 @@ impl Run{
     while fresh.state.tick<end&&fresh.state.result.is_none(){fresh.step()?;see(&fresh)?;}
     fresh.state.invariant()?;
     if fresh.recording()!=*r{return Err("recording_mismatch".into())}
+    *self=fresh; Ok(())
+ }
+ /// Restore what any version of this game recorded, if its inputs lead to the same state here.
+ /// The digest covers the whole state, so an equal one proves that the run can go on. The
+ /// identity can't: it changes with every script, and an engine may move bodies in another
+ /// way under the same one. A save that does not fit gives `OTHER_VERSION`.
+ pub fn restore_across(&mut self,r:&Recording)->Result<()>{
+    let r=&*r.as_written();
+    if !r.intact(){return Err("damaged_recording".into())}
+    let other=|e:String|format!("{OTHER_VERSION}: {e}");
+    if !r.epochs.is_empty()||!self.transitions.is_empty(){return self.restore_known(r).map_err(other)}
+    let here=Recording{simulation:self.simulation.clone(),..r.clone()};
+    let mut fresh=self.loaded(&here).map_err(other)?;
+    while fresh.state.tick<r.ticks.min(fresh.state.limit)&&fresh.state.result.is_none(){fresh.step().map_err(other)?;}
+    fresh.state.invariant().map_err(other)?;
+    let now=fresh.recording();
+    if now.ticks!=r.ticks||now.digest!=r.digest||now.inputs!=r.inputs||now.seat!=r.seat{
+        return Err(format!("{OTHER_VERSION}: the same inputs lead to another state here"))
+    }
     *self=fresh; Ok(())
  }
  /// Restore without a replay, from what an earlier run had at the last tick of `r`: what it

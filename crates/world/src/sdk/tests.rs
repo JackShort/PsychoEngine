@@ -93,6 +93,35 @@ fn run(p:&Project)->Run{
     r.seek(2).unwrap();r.advance(6).unwrap();assert_eq!(end,r.state.digest());
     r.restore(&saved).unwrap();r.advance(5).unwrap();assert_eq!(end,r.state.digest());
 }
+#[test]fn a_save_of_another_version_opens_if_the_same_inputs_lead_to_the_same_state(){
+    let game=|step:&str|run(&build("return {step(f){STEP return {}}}".replace("STEP",step).as_str(),"return {onStart(c){c.state.starts++},onTick(c){c.state.n++}}",false));
+    let late="const s=f.state;s.coins=(s.coins||0)+1;if(f.tick>40)s.coins+=9;";
+    let mut old=game("f.state.coins=(f.state.coins||0)+1;");
+    old.advance(30).unwrap();
+    let save=old.recording();
+    // Another script and another identity, but nothing that this run met.
+    let mut new=game(late);
+    assert_ne!(new.simulation,save.simulation);
+    assert_eq!(new.restore(&save),Err("incompatible_recording".into()));
+    new.restore_across(&save).unwrap();
+    assert_eq!(new.state.digest(),old.state.digest());
+    // It is a run of this version from here on.
+    new.advance(20).unwrap();
+    let mut whole=game(late);whole.advance(50).unwrap();
+    assert_eq!(new.recording(),whole.recording());
+    new.restore(&whole.recording()).unwrap();
+    // One that this version would have played in another way is left alone, and so is the run.
+    old.advance(20).unwrap();
+    let error=new.restore_across(&old.recording()).unwrap_err();
+    assert!(error.starts_with(crate::OTHER_VERSION),"{error}");
+    assert_eq!(new.recording(),whole.recording());
+    // The same reason if only the engine changed and the identity did not.
+    let mut moved=whole.recording();
+    moved.digest=save.digest.clone();moved.integrity.clear();moved.integrity=crate::fingerprint(&moved);
+    assert!(new.restore_across(&moved).unwrap_err().starts_with(crate::OTHER_VERSION));
+    moved.seed+=1;
+    assert_eq!(new.restore_across(&moved),Err("damaged_recording".into()));
+}
 #[test]fn transactional_errors_are_located(){
     for (s,why) in [
        ("c.write(c.me,'counter',{n:200})","counter.n"),

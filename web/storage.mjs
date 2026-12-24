@@ -1,6 +1,6 @@
 // Local platform adapter. A slot has two journal generations scoped to the
 // simulation, so a patched game cannot silently consume a different replay.
-// `others` names the ones it leaves alone.
+// `openable` offers one of another version for a try, and `others` names them all.
 // This checksum catches storage damage. The Rust recorder independently
 // validates version, input integrity and replayed state before committing.
 const validSlot=name=>typeof name==='string'&&/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(name)
@@ -13,11 +13,13 @@ function checksum(text){
 function parse(raw){
    try{return typeof raw==='string'&&raw.length<limit?JSON.parse(raw):null}catch{return null}
 }
+// One written generation of a slot.
+const mark=(simulation,slot,item)=>simulation+'.'+item.generation+'.'+slot
 export class Saves {
   constructor(game,build,simulation,disk=()=>globalThis.localStorage){
     this.game=game;this.build=build;this.simulation=simulation
     this.prefix='game.'+game+'.save-v1.'+simulation+'.'
-    this.disk=disk;this.memory=new Map()
+    this.disk=disk;this.memory=new Map();this.marked=[]
   }
   usable(item){
     if(!item||item.schema!==1||item.game!==this.game||typeof item.record!=='string')return false
@@ -83,23 +85,57 @@ export class Saves {
       return {mode:'memory',slot:name,tick,reason:'Save available in this tab only'}
     }
   }
-  // Saves of this game that `open` does not give: 'version' if another version of the game
-  // wrote them, 'damaged' if neither generation can be read. They stay where they are, so
-  // the version that wrote one still opens it.
-  others(){
+  // The identity and the slot of every save of this game, of whatever version.
+  written(){
     const family='game.'+this.game+'.save-v1.',found=[]
     try{
       const disk=this.disk()
       for(let i=0;i<disk.length;i++){
         const key=disk.key(i)
         const parts=key?.startsWith(family)&&/^([^.]+)\.head\.(.+)$/.exec(key.slice(family.length))
-        if(!parts||!validSlot(parts[2]))continue
-        const [,simulation,slot]=parts
-        const item=new Saves(this.game,this.build,simulation,this.disk).open(slot)
-        if(!item)found.push({slot,reason:'damaged'})
-        else if(simulation!==this.simulation)found.push({slot,reason:'version',tick:item.tick,build:item.build})
+        if(parts&&validSlot(parts[2]))found.push({simulation:parts[1],slot:parts[2]})
       }
     }catch{}
+    return found
+  }
+  writer(simulation){return new Saves(this.game,this.build,simulation,this.disk)}
+  // What `load` tries for a slot: the save of this version, or else the longest one that
+  // another version wrote there. `from` names the identity that wrote it. Only a replay
+  // shows whether it fits. One that did not is left out from then on.
+  openable(name){
+    const own=this.open(name)
+    if(own&&!this.refused(this.simulation,name,own))return own
+    return this.written().filter(s=>s.slot===name&&s.simulation!==this.simulation)
+      .map(s=>({...this.writer(s.simulation).open(name),from:s.simulation}))
+      .filter(item=>item.record&&!this.refused(item.from,name,item))
+      .sort((a,b)=>b.tick-a.tick||(a.from<b.from?1:-1))[0]??null
+  }
+  // Remember that this build can't go on from a save, so it is not offered again.
+  refuse(name,item){
+    this.marked=[...new Set([...this.marks(),mark(item.from??this.simulation,name,item)])].slice(-64)
+    try{this.disk().setItem('game.'+this.game+'.save-refused-v1',JSON.stringify({build:this.build,saves:this.marked}))}catch{}
+  }
+  refused(simulation,name,item){return this.marks().includes(mark(simulation,name,item))}
+  // Another build may have another engine, so what it refused counts for nothing here.
+  marks(){
+    try{
+      const kept=parse(this.disk().getItem('game.'+this.game+'.save-refused-v1'))
+      if(kept?.build===this.build&&Array.isArray(kept.saves))return kept.saves
+    }catch{}
+    return this.marked
+  }
+  // Saves of this game that `open` does not give: 'version' if another version of the game
+  // wrote them, 'damaged' if neither generation can be read. `refused` says that this build
+  // tried one and it did not fit. They stay where they are, so the version that wrote one
+  // still opens it.
+  others(){
+    const found=[]
+    for(const {simulation,slot} of this.written()){
+      const item=this.writer(simulation).open(slot)
+      if(!item){found.push({slot,reason:'damaged'});continue}
+      const refused=this.refused(simulation,slot,item)
+      if(refused||simulation!==this.simulation)found.push({slot,reason:'version',tick:item.tick,build:item.build,refused})
+    }
     const order=v=>v.slot+' '+v.build
     return found.sort((a,b)=>(b.tick??-1)-(a.tick??-1)||(order(a)<order(b)?-1:1)).slice(0,32)
   }

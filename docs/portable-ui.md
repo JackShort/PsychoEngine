@@ -194,13 +194,17 @@ The offer ends once a game was played and closed in order. If the game that was 
 
 ### Saves of another version
 
-A save opens only in the version of the game that wrote it, or in one with the same simulation. A save that does not fit is never deleted. `u.game.otherSaves` lists each one, so a menu can say why **Continue** is missing. Each entry has the `slot` and a `reason`: `version` if another version of the game wrote it, `damaged` if it can't be read. For `version` it also has the `tick` and the `build` that wrote it. The list holds up to 32 entries with the longest run first. A new project's menu shows a line about it. In an older interface, add one:
+A save is the list of what the player did, and loading plays it again. After an update of the game, **Continue** also tries a save that another version wrote. It opens if the same input leads to exactly the same state here. That is so after a change that this run never met, such as another menu, a new sound or a later level. It is not so once the update changes what happened in the run, for example how fast something moves or how bodies collide.
+
+A save that does not fit is never deleted, and the version that wrote it still opens it. `u.game.otherSaves` lists each save from another version, so a menu can say why **Continue** is missing. An entry has the `slot` and a `reason`: `version` if another version of the game wrote it, `damaged` if it can't be read. For `version` it also has the `tick`, the `build` that wrote it, and `refused`, which is true once this build tried it and it did not fit. The list holds up to 32 entries with the longest run first.
+
+`u.game.hasSave` is true while the slot `local` has a save to open, also an untried one of another version. `load` takes the slot's own save first, then the longest one of another version. If that one does not fit, `hasSave` turns false and its entry is `refused`. No error is set. The player remembers this for the build, so it does not offer the same save again at the next start. After the next update it tries again. A new project's menu shows a line about a refused save. In an older interface, add one:
 
 ```jsx
-{!u.game.hasSave && u.game.otherSaves?.[0]?.reason === "version" && <text role="status">Your saved game is from another version of this game and cannot be opened here.</text>}
+{!u.game.hasSave && u.game.otherSaves?.some(s => s.refused) && <text role="status">Your saved game is from another version of this game and cannot be opened here.</text>}
 ```
 
-The desktop player reads these files beside the running menu, so the list is empty for the first frames. The version that wrote a save still opens it from the same folder, or on the web from the same address.
+Listing saves plays nothing, so the menu does not wait for it. The desktop player reads the files beside the running menu, so the list is empty for the first frames. Opening a save takes as long as the engine needs to simulate the run, whichever version wrote it. For ten minutes of play that was 7 to 32 seconds in three example games on a desktop PC, so expect one to three minutes for an hour. The picture stands still meanwhile.
 
 ### Window modes
 

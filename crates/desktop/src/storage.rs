@@ -146,6 +146,11 @@ fn follows(earlier: &Value, later: &Value) -> bool {
         && all[first.len()..].iter().all(|input| input["tick"].as_u64() >= Some(at))
 }
 
+/// One written generation of a slot.
+fn mark(simulation: &str, slot: &str, item: &Value) -> String {
+    format!("{simulation}.{}.{slot}", item["generation"])
+}
+
 pub struct Saves {
     game: String,
     build: String,
@@ -153,6 +158,7 @@ pub struct Saves {
     prefix: String,
     store: Store,
     memory: HashMap<String, Value>,
+    marked: Vec<String>,
 }
 impl Saves {
     pub fn new(game: &str, build: &str, simulation: &str, store: Store) -> Self {
@@ -163,6 +169,7 @@ impl Saves {
             prefix: format!("game.{game}.save-v1.{simulation}."),
             store,
             memory: HashMap::new(),
+            marked: vec![],
         }
     }
     fn usable(&self, item: &Value) -> bool {
@@ -273,36 +280,86 @@ impl Saves {
         })
     }
     /// Saves of this game that `open` does not give: `version` if another version of the game
-    /// wrote them, `damaged` if neither generation can be read. They stay where they are, so
-    /// the version that wrote one still opens it. Reads every one of them whole.
+    /// wrote them, `damaged` if neither generation can be read. `refused` says that this build
+    /// tried one and it did not fit. They stay where they are, so the version that wrote one
+    /// still opens it. Reads every one of them whole.
     pub fn others(&self) -> Vec<Value> {
-        let family = format!("game.{}.save-v1.", self.game);
         let mut found: Vec<Value> = self
-            .store
-            .keys(&family)
-            .iter()
-            .filter_map(|key| key[family.len()..].split_once('.'))
-            .filter_map(|(simulation, rest)| Some((simulation, rest.strip_prefix("head.")?)))
-            .filter(|(_, slot)| valid_slot(slot))
+            .written()
+            .into_iter()
             .filter_map(|(simulation, slot)| {
-                let writer = Self::new(&self.game, &self.build, simulation, self.store.clone());
-                match writer.open(slot) {
-                    Some(_) if simulation == self.simulation => None,
-                    Some(item) => Some(json!({"slot":slot,"reason":"version","tick":item["tick"],"build":item["build"]})),
-                    None => Some(json!({"slot":slot,"reason":"damaged"})),
-                }
+                let Some(item) = self.writer(&simulation).open(&slot) else {
+                    return Some(json!({"slot":slot,"reason":"damaged"}));
+                };
+                let refused = self.refused(&simulation, &slot, &item);
+                (refused || simulation != self.simulation)
+                    .then(|| json!({"slot":slot,"reason":"version","tick":item["tick"],"build":item["build"],"refused":refused}))
             })
             .collect();
         found.sort_by_key(|v| (std::cmp::Reverse(v["tick"].as_u64()), v["slot"].to_string(), v["build"].to_string()));
         found.truncate(OTHERS);
         found
     }
+    /// What `load` tries for a slot: the save of this version, or else the longest one that
+    /// another version wrote there. `from` names the identity that wrote it. Only a replay
+    /// shows whether it fits. One that did not is left out from then on.
+    pub fn openable(&self, name: &str) -> Option<Value> {
+        let own = self.open(name).filter(|item| !self.refused(&self.simulation, name, item));
+        own.or_else(|| {
+            let found = self.written().into_iter().filter(|(simulation, slot)| slot == name && *simulation != self.simulation);
+            let mut items: Vec<Value> = found
+                .filter_map(|(simulation, slot)| {
+                    let mut item = self.writer(&simulation).open(&slot)?;
+                    item["from"] = json!(simulation);
+                    (!self.refused(&simulation, &slot, &item)).then_some(item)
+                })
+                .collect();
+            items.sort_by_key(|item| (item["tick"].as_u64(), item["from"].to_string()));
+            items.pop()
+        })
+    }
+    /// Remember that this build can't go on from a save, so it is not offered again.
+    pub fn refuse(&mut self, name: &str, item: &Value) {
+        let mark = mark(item["from"].as_str().unwrap_or(&self.simulation), name, item);
+        let mut marks = self.marks();
+        if !marks.contains(&mark) {
+            marks.push(mark);
+        }
+        let extra = marks.len().saturating_sub(2 * OTHERS);
+        marks.drain(..extra);
+        let _ = self.store.set(&self.refused_key(), &json!({"build":self.build,"saves":marks}).to_string());
+        self.marked = marks;
+    }
+    fn refused(&self, simulation: &str, name: &str, item: &Value) -> bool {
+        self.marks().contains(&mark(simulation, name, item))
+    }
+    /// Another build may have another engine, so what it refused counts for nothing here.
+    fn marks(&self) -> Vec<String> {
+        let kept = parse(self.store.get(&self.refused_key())).filter(|kept| kept["build"] == self.build.as_str());
+        kept.and_then(|kept| serde_json::from_value(kept["saves"].clone()).ok()).unwrap_or_else(|| self.marked.clone())
+    }
+    fn refused_key(&self) -> String {
+        format!("game.{}.save-refused-v1", self.game)
+    }
+    fn writer(&self, simulation: &str) -> Self {
+        Self::new(&self.game, &self.build, simulation, self.store.clone())
+    }
+    /// The identity and the slot of every save of this game, of whatever version.
+    fn written(&self) -> Vec<(String, String)> {
+        let family = format!("game.{}.save-v1.", self.game);
+        let keys = self.store.keys(&family);
+        let parts = keys.iter().filter_map(|key| key[family.len()..].split_once('.'));
+        parts
+            .filter_map(|(simulation, rest)| Some((simulation.to_string(), rest.strip_prefix("head.")?.to_string())))
+            .filter(|(_, slot)| valid_slot(slot))
+            .collect()
+    }
     fn seen_key(&self) -> String {
         format!("{}recovery-seen", self.prefix)
     }
     /// What an error left behind, unless a game was played and closed in order since.
     pub fn recovery(&self) -> Option<Recovery> {
-        let item = self.open("recovery")?;
+        let item = self.open("recovery").filter(|item| !self.refused(&self.simulation, "recovery", item))?;
         if self.store.get(&self.seen_key()).is_some_and(|seen| seen == item["generation"].to_string()) {
             return None;
         }
@@ -381,16 +438,29 @@ mod tests {
         assert!(old.others().is_empty());
         // Another game in the same folder is nobody's business.
         Saves::new("a", "x", "sim", store.clone()).commit("local", &json!({"tick":1,"record":record(1)})).unwrap();
-        let new = Saves::new("a/game", "second", "newer", store.clone());
+        let mut new = Saves::new("a/game", "second", "newer", store.clone());
         assert!(new.open("local").is_none());
-        let rows = json!([{"slot":"camp.2","reason":"version","tick":30,"build":"first"},{"slot":"local","reason":"version","tick":9,"build":"first"}]);
+        let rows = json!([{"slot":"camp.2","reason":"version","tick":30,"build":"first","refused":false},{"slot":"local","reason":"version","tick":9,"build":"first","refused":false}]);
         assert_eq!(json!(new.others()), rows);
+        // It is worth a try until it turns out not to fit. A later build tries again.
+        let item = new.openable("local").unwrap();
+        assert_eq!((&item["tick"], &item["from"]), (&json!(9), &json!("sim")));
+        new.refuse("local", &item);
+        assert!(new.openable("local").is_none() && new.openable("camp.2").is_some());
+        assert_eq!(new.others()[1]["refused"], true);
+        assert!(Saves::new("a/game", "third", "newer", store.clone()).openable("local").is_some());
+        // Under the same identity too, if the engine moves bodies in another way.
+        new.commit("own", &json!({"tick":3,"record":record(3).replace("sim\"", "newer\"")})).unwrap();
+        let own = new.openable("own").unwrap();
+        new.refuse("own", &own);
+        assert!(new.openable("own").is_none() && new.open("own").is_some());
+        assert_eq!(new.others()[2], json!({"slot":"own","reason":"version","tick":3,"build":"second","refused":true}));
         // The version that wrote them still opens them.
         assert_eq!(Saves::new("a/game", "first", "sim", store.clone()).open("local").unwrap()["tick"], 9);
         store.set("game.a/game.save-v1.sim.0.local", "{").unwrap();
         assert!(old.open("local").is_none());
-        assert_eq!(json!(old.others()), json!([{"slot":"local","reason":"damaged"}]));
-        assert_eq!(new.others()[1], json!({"slot":"local","reason":"damaged"}));
+        assert_eq!(old.others().last(), Some(&json!({"slot":"local","reason":"damaged"})));
+        assert!(new.others().contains(&json!({"slot":"local","reason":"damaged"})));
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

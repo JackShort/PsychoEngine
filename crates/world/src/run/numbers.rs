@@ -28,7 +28,8 @@ fn decimal(value:&mut Value){
     }
 }
 impl Recording{
-    fn intact(&self)->bool{
+    /// Whether nothing was changed since it was recorded.
+    pub(super) fn intact(&self)->bool{
         let mut r=self.clone();r.integrity.clear();
         fingerprint(&r)==self.integrity
     }

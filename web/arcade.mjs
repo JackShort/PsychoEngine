@@ -128,6 +128,7 @@ function menu(){
   $('resume').querySelector('span').textContent=s('continue','Continue')
   $('begin').classList.toggle('primary',!resumeSlot())
   cover(ui.eyebrow,ui.title,ui.description??game.description,resumeSlot()?['resume','begin']:['begin'])
+  tellForeign()
 }
 function pause(){
   if(mode==='replay')return replayPaused(true)
@@ -177,7 +178,9 @@ const prefix=()=> 'arcade.'+game.id+'.'+sim+'.'
 const slotNames={manual:'Saved game',auto:'Autosave',last:'Last run',recovery:'Recovery',imported:'Imported file'}
 const sorted=()=>[...records.values()].sort((a,b)=>b.date-a.date)
 const latest=()=>sorted()[0]
-const resumeSlot=()=>sorted().find(r=>!['last','imported'].includes(r.slot)&&!r.ended&&!r.invalid)
+const resumes=r=>!['last','imported'].includes(r.slot)&&!r.ended&&!r.invalid
+// Another version's save may fit. Only opening it shows that.
+const resumeSlot=()=>sorted().find(resumes)??foreign.find(resumes)
 // A long analog recording can exceed the synchronous storage quota. Use an
 // asynchronous local archive and fall back to key/value storage or this tab.
 let archive
@@ -224,13 +227,25 @@ function tellForeign(){
   foreignTold=true
   notice('A saved game from another version is still here. See Saves & replays.',8000)
 }
+// What this build tried and could not go on from. Another build tries again.
+const mark=item=>(item.from??sim)+'.'+item.slot+'.'+item.date
+function marks(){
+  const kept=storage.read('arcade.'+game.id+'.refused')
+  return kept?.build===build&&Array.isArray(kept.saves)?kept.saves:[]
+}
+function refuse(item){
+  item.invalid=item.other=true
+  storage.write('arcade.'+game.id+'.refused',{build,saves:[...marks(),mark(item)].slice(-64)})
+}
 async function readForeign(){
-  const family='arcade.'+game.id+'.',items=new Map()
+  const family='arcade.'+game.id+'.',items=new Map(),refused=marks()
   const add=(key,item)=>{
     const [from,slot,more]=key.slice(family.length).split('.')
     if(from===sim||more!==undefined||!Object.hasOwn(slotNames,slot)||typeof item?.record!=='string')return
     if(!Number.isFinite(new Date(item.date).getTime())||items.get(key)?.date>=item.date)return
-    items.set(key,{...item,slot})
+    const row={...item,slot,from}
+    row.invalid=row.other=refused.includes(mark(row))
+    items.set(key,row)
   }
   const db=await database()
   const keys=db?await new Promise(resolve=>{
@@ -256,7 +271,7 @@ async function readSlots(){
     const fallback=storage.read(prefix()+slot)
     const item=fallback&&(!saved[i]||fallback.date>saved[i].date)?fallback:saved[i]
     if(!item?.record||!Number.isFinite(new Date(item.date).getTime())||records.has(slot))continue
-    try{const {ticks}=parseRecord(item.record);records.set(slot,{...item,ticks,slot})}catch{}
+    try{const {ticks}=parseRecord(item.record);const row={...item,ticks,slot};row.invalid=row.other=marks().includes(mark(row));records.set(slot,row)}catch{}
   }
   updateSlots()
   await readForeign()
@@ -304,7 +319,7 @@ function showSlots(){
     }
     if(!item.ended&&!item.invalid)button('Continue',()=>start(item))
     if(item.ticks&&!item.invalid)button('Replay',()=>start(item,true))
-    if(item.invalid)group.append('Cannot restore this recording.')
+    if(item.invalid)group.append(item.other?'From another version of this game. It does not fit this one.':'Cannot restore this recording.')
     button('Download',()=>download(item))
     list.append(group)
   }
@@ -314,9 +329,12 @@ function showSlots(){
     name.textContent=slotNames[item.slot]+' · '+clock(item.ticks/60)+'  '
     date.dateTime=new Date(item.date).toISOString()
     date.textContent=new Date(item.date).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
-    name.append(date);group.append(name,'Made by another version of this game. Only that version can open it.')
-    const save=document.createElement('button')
-    save.textContent='Download';save.onclick=()=>download(item);group.append(save)
+    name.append(date);group.append(name,item.invalid?'From another version of this game. It does not fit this one.':'From another version of this game.')
+    const button=(title,fn)=>{
+      const b=document.createElement('button');b.textContent=title;b.onclick=fn;group.append(b)
+    }
+    if(!item.ended&&!item.invalid)button('Continue',()=>start(item))
+    button('Download',()=>download(item))
     list.append(group)
   }
 }
@@ -710,11 +728,15 @@ function receive({data:d}){
     case 'reset':case 'restored':opened(d.id);break
     case 'snapshot':store(d);break
     case 'seeked':seeked(d);break
-    case 'invalid':
-      if(operation?.item)operation.item.invalid=true
+    case 'invalid':{
+      const other=operation?.item&&String(d.reason).includes('other_version')
+      if(other)refuse(operation.item)
+      else if(operation?.item)operation.item.invalid=true
+      if(other)foreignTold=true
       if(operation?.previous==='paused'){phase('playing');pause();operation=null}
       else menu()
-      notice('This recording could not be restored. '+d.reason,4400);break
+      notice(other?'This save is from another version of the game and does not fit this one. It stays stored.':'This recording could not be restored. '+d.reason,other?8000:4400);break
+    }
     case 'statistics':metrics.graphics={frame:d.frame,internal:d.internal,bytes:d.bytes,gi:d.gi,profile:d.profile};break
     case 'recovering':suspendGraphics(false);break
     case 'recovered':recovered();break

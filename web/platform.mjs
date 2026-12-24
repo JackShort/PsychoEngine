@@ -388,6 +388,8 @@ function accessibility(packet){
     entry.hidden=true
   }
 }
+// Another version's save may fit. Only opening it shows that.
+function older(){return otherSaves.find(s=>s.slot==='local'&&s.refused===false)}
 function storageKey(name){return 'game.'+game.id+'.'+(name||'local')}
 function download(name){
   try{
@@ -399,9 +401,9 @@ function download(name){
     setTimeout(()=>URL.revokeObjectURL(a.href),30000)
   }catch(e){persistence={...persistence,error:e.message}}
 }
-function restore(item,mode,external=false){
+function restore(item,mode,external=false,slot=''){
   if(!item||restoring)return
-  restoring=true
+  restoring={slot,item,external}
   // A load initiated in the menu may still carry its trusted click. An
   // active surface must relinquish ownership before replacing the world.
   if(mode!=='load'||cursor.active)cursor.release()
@@ -491,7 +493,7 @@ function command(c,list){
       try{localStorage.setItem('game.input.haptics',haptics.enabled?'on':'off')}catch{}
       break
     case 'save':send('save',{id:d.slot||'local'});break
-    case 'load':case 'replay':restore(saves.open(d.slot||'local'),c.name);break
+    case 'load':case 'replay':restore(saves.openable(d.slot||'local'),c.name,false,d.slot||'local');break
     case 'exportRecording':download(d.slot||'local');break
     case 'importRecording':importRecording(d.replay===true);break
     case 'seek':send('seek',{tick:d.tick,id:'seek'});break
@@ -764,7 +766,7 @@ function receive({data:d}){
       menuCamera=cameras[presentation.openingCamera]||Object.values(cameras)[0]
       camera=baseCamera=cameras[presentation.camera]
       saves=new Saves(game.id,build,d.simulation)
-      const storedSave=saves.open('local')
+      const openable=saves.openable('local'),storedSave=openable?.from?null:openable
       otherSaves=saves.others()
       slotAvailable=!!storedSave
       if(storedSave){
@@ -855,7 +857,14 @@ function receive({data:d}){
       break
    case 'invalid':case 'rejected':
       if(d.id==='load'||d.id==='replay'){
-        restoring=false;previous=0;persistence={...persistence,error:d.reason}
+        const {slot,item,external}=restoring
+        restoring=false;previous=0
+        if(!String(d.reason).includes('other_version'))persistence={...persistence,error:d.reason}
+        else if(external)persistence={...persistence,error:'This recording is from another version of the game and does not fit this one.'}
+        else{
+          saves.refuse(slot,item);otherSaves=saves.others()
+          if(slot==='local')slotAvailable=false
+        }
       }else sample(errors,d.reason)
       break
    // A skipped draw can still acknowledge simulation ticks. A skip before
@@ -950,7 +959,7 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,otherSaves,persistence,touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable||!!older(),lastSaved:slotAvailable?lastSaved:older()?.tick??lastSaved,otherSaves,persistence,touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view

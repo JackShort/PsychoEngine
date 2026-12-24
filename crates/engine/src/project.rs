@@ -419,8 +419,10 @@ mod template_tests {
             let nodes=view.inspect(0,200,true);
             Ok(nodes["rows"].as_array().unwrap().iter().find(|n|n["id"]=="other-saves").map(Value::to_string))
         };
-        let old=json!([{"slot":"local","reason":"version","tick":900,"build":"b"}]);
+        let old=json!([{"slot":"local","reason":"version","tick":900,"build":"b","refused":true}]);
         assert_eq!(line(0.,false,json!([]))?,None);
+        let untried=json!([{"slot":"camp","reason":"version","tick":900,"build":"b","refused":false}]);
+        assert_eq!(line(0.5,false,untried)?,None);
         assert!(line(1.,false,old.clone())?.unwrap().contains("from another version"));
         assert!(line(2.,false,json!([{"slot":"local","reason":"damaged"}]))?.unwrap().contains("damaged"));
         assert_eq!(line(3.,true,old)?,None);

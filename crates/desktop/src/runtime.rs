@@ -3647,7 +3647,7 @@ impl Runtime {
         };
         self.navigate(
             |next| {
-                next.restore(record)?;
+                next.restore_save(record)?;
                 until = next.tick();
                 if rewind {
                     next.seek(0)?;
