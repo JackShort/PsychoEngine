@@ -33,6 +33,30 @@ fn names<'a>(all: impl Iterator<Item = &'a str>) -> String {
     all.join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() }
 }
 
+/// Why cloth or hair stays still, and what its author can do.
+fn stiffness(what: &str, why: &str, room: u64) -> (String, &'static str) {
+    let hair = what.ends_with("hair");
+    match why {
+        "memory" => (
+            format!("it does not fit in the {room} MiB of graphics memory that all live cloth and hair share"),
+            match what {
+                "cloth" => "Prepare the model with a lower coarseTriangles, or place fewer of it.",
+                "fine cloth" => "Prepare the model with fewer triangles, or with threshold:8192 to keep the moving coarse mesh in view.",
+                _ => "Give the hair fewer strands, or place fewer of it.",
+            },
+        ),
+        "too many vertices" => (
+            "one of its pieces has more than a million vertices".into(),
+            if hair { "Give the hair fewer strands." } else { "Prepare the model with a lower coarseTriangles." },
+        ),
+        "too few triangles" => ("its pieces have fewer than 8 triangles".into(), "Prepare the model with a higher coarseTriangles."),
+        "clusters" => ("the pieces of a clustered model stay stiff".into(), "Leave clustered out of the model's settings."),
+        "blend shapes" => ("pieces with blend shapes stay stiff".into(), "Give the cloth a piece without blend shapes."),
+        "first-person view" => ("models in a first-person view stay stiff".into(), "Move it with an animation clip there."),
+        _ => ("the mesh has no surface that can bend".into(), "Look at the mesh with models.inspect."),
+    }
+}
+
 /// Everything that a renderer's report shows to be below what was asked.
 pub(crate) fn notices(report: &Value) -> Vec<Value> {
     let mut out = vec![];
@@ -85,6 +109,27 @@ pub(crate) fn notices(report: &Value) -> Vec<Value> {
         why.dedup();
         say("models_not_clustered", format!("{} asked for clusters and kept whole levels ({}).", names(refused.iter().map(|r| r.0)), why.join(", ")),
             "The warnings of build.create say what each of them needs.");
+    }
+
+    // Live cloth and hair.
+    let sims = &visuals["presentationSim"];
+    for (what, kind, whose) in [("cloth", "cloth_stiff", "The cloth"), ("hair", "hair_stiff", "The hair"),
+        ("fine cloth", "cloth_detail_stiff", "Near the camera the cloth"), ("fine hair", "hair_detail_stiff", "Near the camera the hair")] {
+        let stiff = sims["stiff"].as_array().into_iter().flatten().filter(|s| s["what"] == what).collect::<Vec<_>>();
+        let mut reasons = stiff.iter().filter_map(|s| s["why"].as_str()).collect::<Vec<_>>();
+        reasons.sort_unstable();
+        reasons.dedup();
+        let (mut message, mut hint) = (vec![], vec![]);
+        for why in reasons {
+            let who = names(stiff.iter().filter(|s| s["why"] == why).map(|s| s["model"].as_str().unwrap_or_default()));
+            let (cause, remedy) = stiffness(what, why, mib(&sims["limit"]));
+            message.push(format!("{whose} of {who} does not move: {cause}."));
+            hint.push(remedy);
+        }
+        if !message.is_empty() {
+            hint.dedup();
+            say(kind, message.join(" "), &hint.join(" "));
+        }
     }
 
     // Materials.
@@ -160,6 +205,24 @@ mod tests {
         assert!(said.iter().all(|n| n["hint"].as_str().is_some_and(|h| h.ends_with('.'))));
         report["geometry"]["visuals"]["refinement"]["errorScaleCause"] = json!("output");
         assert!(notices(&report)[1]["message"].as_str().unwrap().contains("within the 2000 triangles"));
+    }
+
+    #[test]
+    fn stiff_cloth_and_hair_name_the_model_the_reason_and_the_remedy() {
+        let stiff = |model: &str, what: &str, why: &str| json!({"model":model,"what":what,"why":why,"pieces":2});
+        let report = json!({"geometry":{"visuals":{"presentationSim":{"limit":256u64 << 20,"stiff":[
+            stiff("banner","cloth","clusters"), stiff("cape","cloth","memory"), stiff("tent","cloth","memory"), stiff("mane","fine hair","memory")]}}}});
+        assert_eq!(kinds(&report), ["cloth_stiff", "hair_detail_stiff"]);
+        let said = notices(&report);
+        let (message, hint) = (said[0]["message"].as_str().unwrap(), said[0]["hint"].as_str().unwrap());
+        assert!(message.starts_with("The cloth of banner does not move") && message.contains("cape, tent") && message.contains("256 MiB"), "{message}");
+        assert!(hint.contains("clustered") && hint.contains("coarseTriangles"), "{hint}");
+        assert!(said[1]["message"].as_str().unwrap().starts_with("Near the camera the hair of mane"), "{}", said[1]);
+        // Each reason that the simulation reports has its own words.
+        let other = stiffness("cloth", "no usable surface", 1).0;
+        for why in ["memory", "too many vertices", "too few triangles", "clusters", "blend shapes", "first-person view"] {
+            assert_ne!(stiffness("cloth", why, 1).0, other, "{why}");
+        }
     }
 
     #[test]

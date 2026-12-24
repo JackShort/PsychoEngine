@@ -1274,6 +1274,33 @@ struct Crew {
     count: usize,
 }
 
+/// Bytes of the buffers that hold a cloth's nodes, distance constraints and bend constraints.
+fn table_bytes(sim: &XpbdClothSim) -> [usize; 3] {
+    [
+        sim.positions.len().next_multiple_of(256 / size_of::<SimNodeGpu>()) * size_of::<SimNodeGpu>(),
+        sim.distance_constraints.len() * size_of::<DistanceConstraintGpu>(),
+        sim.bend_constraints.len() * size_of::<BendConstraintGpu>(),
+    ]
+}
+
+/// How many of the small cloths each crew takes, in their order, so that no shared buffer
+/// outgrows what a shader can bind and no dispatch has too many workgroups.
+fn crew_sizes(tables: &[[usize; 3]], most_bytes: usize, most: usize) -> Vec<usize> {
+    let mut crews = vec![];
+    let (mut count, mut sum) = (0, [0; 3]);
+    for own in tables {
+        let with = [0, 1, 2].map(|i| sum[i] + own[i]);
+        if count > 0 && (count == most || with.iter().any(|&b| b > most_bytes)) {
+            crews.push(count);
+            (count, sum) = (0, [0; 3]);
+        }
+        count += 1;
+        sum = [0, 1, 2].map(|i| sum[i] + own[i]);
+    }
+    crews.extend((count > 0).then_some(count));
+    crews
+}
+
 /// The place of a small cloth in its crew.
 #[derive(Clone, Copy)]
 struct Seat {
@@ -2345,6 +2372,8 @@ enum EntryRef {
 }
 
 struct ClothEntry {
+    /// The model's name, for messages.
+    model: Arc<str>,
     sim: XpbdClothSim,
     stand_in: stand_in::StandIn,
     base_wind: Vec3,
@@ -2368,6 +2397,8 @@ struct ClothEntry {
 const MAX_CUT_STEP: f32 = 1.5;
 
 struct GroomEntry {
+    /// The model's name, for messages.
+    model: Arc<str>,
     sim: HairStrandGroomSim,
     base_wind: Vec3,
     bindings: Vec<HairRenderBinding>,
@@ -2394,6 +2425,7 @@ struct GroomEntry {
 /// Pre-reserved delta-bank slot for a cooked `Tress::Strands` detail piece whose
 /// fine vertices stream in later via `Visuals::install`.
 struct PendingDetailGroom {
+    model: Arc<str>,
     key: SimPieceKey,
     model_slot: usize,
     params: HairSimParams,
@@ -2556,6 +2588,27 @@ fn parse_groom_config(val: &Value) -> (HairSimParams, Vec<ClothCollider>) {
     (params, parse_colliders(val))
 }
 
+/// What keeps a piece still that its settings want to move, in the words of the report.
+fn still_because(piece: &art::visual::Piece, clustered: bool, viewmodel: bool) -> Option<&'static str> {
+    if viewmodel {
+        Some("first-person view")
+    } else if clustered {
+        Some("clusters")
+    } else if piece.morph.is_some() {
+        Some("blend shapes")
+    } else if piece.count < 24 {
+        Some("too few triangles")
+    } else {
+        None
+    }
+}
+
+/// Why a piece that may move could not be made to.
+fn unusable_because(indices: &[u32]) -> &'static str {
+    let ends = indices.iter().min().zip(indices.iter().max());
+    if ends.is_some_and(|(lo, hi)| hi - lo >= MAX_PIECE_VERTEX_SPAN) { "too many vertices" } else { "no usable surface" }
+}
+
 fn is_auto_cloth_piece(
     project: &world::Project,
     model: &art::visual::Model,
@@ -2564,7 +2617,7 @@ fn is_auto_cloth_piece(
     clustered: bool,
     viewmodel: bool,
 ) -> Option<(ClothParams, Vec<ClothCollider>)> {
-    if viewmodel || clustered || piece.morph.is_some() || piece.count < 24 {
+    if still_because(piece, clustered, viewmodel).is_some() {
         return None;
     }
     if asset_cloth_disabled(project, &model.source) {
@@ -3110,6 +3163,10 @@ pub struct PresentationSim {
     reserved_fine: Vec<cloth_wrap::Reserved>,
     /// Fine cloth meshes without room, which stay at rest.
     stiff_fine: usize,
+    /// How many pieces of a model stay still although they were to move: (model, what, why).
+    stiff: BTreeMap<(Arc<str>, &'static str, &'static str), usize>,
+    /// Bytes that all live cloth and hair may take in `Visuals::deltas`.
+    bank_limit: usize,
     fitting: Vec<FineFitting>,
     /// How far the origin of a streamed world has moved since the level opened, and since the last
     /// step on the graphics card. Cloth and hair hold places in the world.
@@ -3206,16 +3263,28 @@ impl PresentationSim {
             .iter()
             .map(|g| (g.slot as usize, g.piece as usize))
             .collect();
+        // Models whose settings ask for motion: what keeps some of their pieces still.
+        let mut still = BTreeMap::new();
 
         for part in parts {
             let Some(model) = catalog.models.get(part.model_slot) else {
                 continue;
             };
+            let name = || Arc::<str>::from(model.source.as_str());
             for (piece_idx, piece) in model.pieces.iter().enumerate() {
                 let is_c = clustered.contains(&(part.model_slot, piece_idx));
                 let first = piece.first as usize;
                 let end = first.saturating_add(piece.count as usize).min(stream.indices.len());
                 let piece_indices = &stream.indices[first..end];
+                let strands = piece.tress == Some(art::visual::Tress::Strands);
+                let asked = || if strands {
+                    asset_groom_setting(project, &model.source).is_some()
+                } else {
+                    asset_cloth_setting(project, &model.source).is_some() && !asset_cloth_disabled(project, &model.source)
+                };
+                if let Some(why) = still_because(piece, is_c, part.viewmodel) && asked() {
+                    *still.entry((name(), if strands { "hair" } else { "cloth" }, why)).or_insert(0) += 1;
+                }
 
                 // 1. Hair-strand groom discovery (`Tress::Strands`).
                 if is_auto_groom_piece(piece, is_c, part.viewmodel) {
@@ -3241,7 +3310,7 @@ impl PresentationSim {
                             .map(|&s| ext.base_vertex + s)
                             .collect();
                         let dominant_bone = detect_dominant_bone(&stream.vertices, &unique, piece.skin);
-                        sim.push_groom_entry(base_key, ext, hair_params.wind, dominant_bone);
+                        sim.push_groom_entry(name(), base_key, ext, hair_params.wind, dominant_bone);
                     }
                     // Reserve a detail-LOD groom slot when strands arrive via a detail page.
                     if let Some(detail) = &model.detail {
@@ -3253,8 +3322,11 @@ impl PresentationSim {
                                 .find(|p| p.id == detail.page)
                                 .map_or(0, |p| p.visual_vertices)
                         };
-                        if (4..=MAX_PIECE_VERTEX_SPAN).contains(&detail_v) {
+                        if detail_v > MAX_PIECE_VERTEX_SPAN {
+                            sim.stays_stiff(&name(), "fine hair", "too many vertices");
+                        } else if detail_v >= 4 {
                             sim.pending_detail_grooms.push(PendingDetailGroom {
+                                model: name(),
                                 key: SimPieceKey {
                                     root_index: part.root_index,
                                     part_index: part.part_index,
@@ -3281,13 +3353,12 @@ impl PresentationSim {
                     piece,
                     is_c,
                     part.viewmodel,
-                ) && let Some(ext) = build_cloth_from_piece(
-                    &stream.vertices,
-                    piece_indices,
-                    cloth_params,
-                    &cloth_cols,
-                    None,
                 ) {
+                    let Some(ext) = build_cloth_from_piece(&stream.vertices, piece_indices, cloth_params, &cloth_cols, None)
+                    else {
+                        sim.stays_stiff(&name(), "cloth", unusable_because(piece_indices));
+                        continue;
+                    };
                     let dominant_bone = detect_dominant_bone(&stream.vertices, &ext.unique, piece.skin);
                     let key = SimPieceKey {
                         root_index: part.root_index,
@@ -3295,7 +3366,7 @@ impl PresentationSim {
                         piece_index: piece_idx,
                         high_lod: false,
                     };
-                    let cloth = sim.push_cloth_entry(key, ext, cloth_params.wind, cloth_cols, dominant_bone);
+                    let cloth = sim.push_cloth_entry(name(), key, ext, cloth_params.wind, cloth_cols, dominant_bone);
                     // The fine mesh arrives later and needs its place now.
                     if let Some(detail) = &model.detail
                         && let Some(&[_, corners]) = detail.ranges.get(piece_idx)
@@ -3317,11 +3388,24 @@ impl PresentationSim {
                 }
             }
         }
+        // A model that moves in part is as its author made it: a cape with stiff buckles.
+        still.retain(|(name, what, _), _| match *what {
+            "hair" => sim.grooms.iter().all(|e| e.model != *name),
+            _ => sim.cloth.iter().all(|e| e.model != *name),
+        });
+        for (key, pieces) in still {
+            *sim.stiff.entry(key).or_insert(0) += pieces;
+        }
         sim
+    }
+
+    fn stays_stiff(&mut self, model: &Arc<str>, what: &'static str, why: &'static str) {
+        *self.stiff.entry((model.clone(), what, why)).or_insert(0) += 1;
     }
 
     fn push_cloth_entry(
         &mut self,
+        model: Arc<str>,
         key: SimPieceKey,
         ext: ExtractedCloth,
         base_wind: Vec3,
@@ -3330,6 +3414,7 @@ impl PresentationSim {
     ) -> usize {
         let idx = self.cloth.len();
         self.cloth.push(ClothEntry {
+            model,
             stand_in: stand_in::StandIn::new(&ext.sim.rest_positions, &ext.sim.triangles, &ext.sim.inv_masses),
             sim: ext.sim,
             base_wind,
@@ -3353,6 +3438,7 @@ impl PresentationSim {
 
     fn push_groom_entry(
         &mut self,
+        model: Arc<str>,
         key: SimPieceKey,
         ext: ExtractedGroom,
         base_wind: Vec3,
@@ -3361,6 +3447,7 @@ impl PresentationSim {
         let idx = self.grooms.len();
         let bank_bytes = ext.vertex_span * STREAM_VERTEX_BYTES;
         self.grooms.push(GroomEntry {
+            model,
             sim: ext.sim,
             base_wind,
             bindings: ext.bindings,
@@ -3404,7 +3491,7 @@ impl PresentationSim {
         }
         let ext = build_cloth_from_piece(vertices, indices, params, &local_colliders, pinned)
             .ok_or("piece geometry is ineligible for XPBD cloth simulation")?;
-        Ok(self.push_cloth_entry(key, ext, params.wind, local_colliders, dominant_bone))
+        Ok(self.push_cloth_entry("".into(), key, ext, params.wind, local_colliders, dominant_bone))
     }
 
     /// Explicitly register a live Verlet/FTL hair-strand groom simulation on a placed piece.
@@ -3425,7 +3512,7 @@ impl PresentationSim {
         }
         let ext = build_groom_from_piece(vertices, indices, guides, params, local_colliders)
             .ok_or("piece geometry is ineligible for hair-strand groom simulation")?;
-        Ok(self.push_groom_entry(key, ext, params.wind, dominant_bone))
+        Ok(self.push_groom_entry("".into(), key, ext, params.wind, dominant_bone))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3446,8 +3533,83 @@ impl PresentationSim {
 
     /// Reserve ping-pong delta banks inside `Visuals::deltas` after all descriptor rows
     /// and plugin deformation buffers. Allocates 0 bytes when no live sims exist.
+    /// What does not fit stays still and is named in the report.
     pub fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
-        self.reserve_banks_budget(rows_capacity, self.device_storage_limit)
+        self.leave_out_what_does_not_fit(*rows_capacity);
+        self.reserve_banks_budget(rows_capacity)
+    }
+
+    fn bank_budget(&self, descriptor_rows: usize) -> usize {
+        let room = self.device_storage_limit.map_or(usize::MAX, |hw| hw.saturating_sub(descriptor_rows.saturating_mul(16)));
+        MAX_SIM_DELTA_BYTES.min(room)
+    }
+
+    /// Cloth and hair that find no room leave the simulation, and the level runs with them at
+    /// rest. The first placed keep their room. Only for a level that is being made.
+    fn leave_out_what_does_not_fit(&mut self, descriptor_rows: usize) {
+        if self.is_empty() {
+            return;
+        }
+        let budget = self.bank_budget(descriptor_rows);
+        self.bank_limit = budget;
+        let most = self.device_storage_limit.unwrap_or(usize::MAX);
+        let mut taken = 0;
+        // `own`: the largest buffer that the piece needs for itself.
+        let mut fits = |bank: u32, own: usize| {
+            let all = taken + 2 * bank as usize;
+            let fits = all <= budget && own <= most;
+            if fits {
+                taken = all;
+            }
+            fits
+        };
+        let cloth: Vec<bool> = self.cloth.iter().map(|e| fits(e.coarse.bank(), table_bytes(&e.sim).into_iter().max().unwrap_or(0))).collect();
+        let grooms: Vec<bool> = self.grooms.iter().map(|e| fits(e.bank_bytes, size_of_val(&*e.hair_binds_gpu))).collect();
+        let fine: Vec<bool> = self.pending_detail_grooms.iter().map(|e| fits(e.bank_bytes, 0)).collect();
+        if cloth.iter().chain(&grooms).chain(&fine).all(|&fits| fits) {
+            return;
+        }
+        // Where an entry stands once those before it have gone.
+        let places = |kept: &[bool]| -> Vec<Option<usize>> {
+            let mut next = 0..;
+            kept.iter().map(|&k| if k { next.next() } else { None }).collect()
+        };
+        let (cloth_at, groom_at) = (places(&cloth), places(&grooms));
+        let mut gone: Vec<(Arc<str>, &'static str)> = vec![];
+        for (entry, _) in self.cloth.iter().zip(&cloth).filter(|(_, fits)| !**fits) {
+            gone.push((entry.model.clone(), "cloth"));
+        }
+        for (entry, _) in self.grooms.iter().zip(&grooms).filter(|(_, fits)| !**fits) {
+            gone.push((entry.model.clone(), "hair"));
+        }
+        for (entry, _) in self.pending_detail_grooms.iter().zip(&fine).filter(|(_, fits)| !**fits) {
+            gone.push((entry.model.clone(), "fine hair"));
+        }
+        for (model, what) in gone {
+            self.stays_stiff(&model, what, "memory");
+        }
+        let mut kept = cloth.into_iter();
+        self.cloth.retain(|_| kept.next() == Some(true));
+        let mut kept = grooms.into_iter();
+        self.grooms.retain(|_| kept.next() == Some(true));
+        let mut kept = fine.into_iter();
+        self.pending_detail_grooms.retain(|_| kept.next() == Some(true));
+        self.lookup = std::mem::take(&mut self.lookup)
+            .into_iter()
+            .filter_map(|(key, at)| {
+                let at = match at {
+                    EntryRef::Cloth(i) => EntryRef::Cloth(cloth_at[i]?),
+                    EntryRef::Fine(i) => EntryRef::Fine(cloth_at[i]?),
+                    EntryRef::Groom(i) => EntryRef::Groom(groom_at[i]?),
+                };
+                Some((key, at))
+            })
+            .collect();
+        self.reserved_fine.retain_mut(|r| {
+            let at = cloth_at[r.cloth];
+            r.cloth = at.unwrap_or_default();
+            at.is_some()
+        });
     }
 
     /// Reserve ping-pong delta banks clamped to a runtime storage-buffer binding limit
@@ -3458,14 +3620,10 @@ impl PresentationSim {
         max_storage_binding_bytes: usize,
     ) -> Result<(), String> {
         self.device_storage_limit = Some(max_storage_binding_bytes);
-        self.reserve_banks_budget(rows_capacity, Some(max_storage_binding_bytes))
+        self.reserve_banks(rows_capacity)
     }
 
-    fn reserve_banks_budget(
-        &mut self,
-        rows_capacity: &mut usize,
-        device_storage_limit: Option<usize>,
-    ) -> Result<(), String> {
+    fn reserve_banks_budget(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
         if self.is_empty() {
             return Ok(());
         }
@@ -3475,10 +3633,7 @@ impl PresentationSim {
         let start_bytes = (*rows_capacity as u32)
             .checked_mul(16)
             .ok_or("presentation-sim descriptor offset overflow")?;
-        let budget = match device_storage_limit {
-            Some(hw) => MAX_SIM_DELTA_BYTES.min(hw.saturating_sub(start_bytes as usize)),
-            None => MAX_SIM_DELTA_BYTES,
-        };
+        let budget = self.bank_budget(*rows_capacity);
         let mut at = start_bytes;
         let mut total_bank_bytes = 0usize;
         let mut alloc = |bank_bytes: u32| -> Result<u32, String> {
@@ -3516,12 +3671,16 @@ impl PresentationSim {
             }
         }
         let before = self.reserved_fine.len();
+        let (cloth, stiff) = (&self.cloth, &mut self.stiff);
         self.reserved_fine.retain_mut(|r| match alloc(r.vertices.saturating_mul(STREAM_VERTEX_BYTES)) {
             Ok(offset) => {
                 r.offset = offset;
                 true
             }
-            Err(_) => false,
+            Err(_) => {
+                *stiff.entry((cloth[r.cloth].model.clone(), "fine cloth", "memory")).or_insert(0) += 1;
+                false
+            }
         });
         self.stiff_fine += before - self.reserved_fine.len();
         self.delta_bank_bytes = total_bank_bytes;
@@ -3543,7 +3702,7 @@ impl PresentationSim {
         for entry in &mut self.grooms {
             entry.initialized = false;
         }
-        self.reserve_banks(rows_capacity)
+        self.reserve_banks_budget(rows_capacity)
     }
 
     /// Use the pipelines of another level, or of the renderer.
@@ -3575,11 +3734,15 @@ impl PresentationSim {
             entry.gpu = Some(runner.attach_cloth(d, &entry.sim, deltas));
             self.gpu_buffer_bytes += entry.gpu.as_ref().map_or(0, |a| a.bytes);
         }
-        if !small.is_empty() {
-            let sims: Vec<_> = small.iter().map(|e| &e.sim).collect();
+        let sizes: Vec<_> = small.iter().map(|e| table_bytes(&e.sim)).collect();
+        let workgroups = d.limits().max_compute_workgroups_per_dimension as usize;
+        let mut small = small.into_iter();
+        for count in crew_sizes(&sizes, self.device_storage_limit.unwrap_or(usize::MAX), workgroups) {
+            let members: Vec<_> = small.by_ref().take(count).collect();
+            let sims: Vec<_> = members.iter().map(|e| &e.sim).collect();
             let (crew, attached) = runner.attach_crew(d, self.crews.len(), &sims, deltas);
             self.crews.push(crew);
-            for (entry, att) in small.into_iter().zip(attached) {
+            for (entry, att) in members.into_iter().zip(attached) {
                 self.gpu_buffer_bytes += att.bytes;
                 entry.gpu = Some(att);
             }
@@ -3695,7 +3858,7 @@ impl PresentationSim {
                 detect_dominant_bone(&detail_stream.vertices, &local_unique, piece_skin);
             // Rebase `base_vertex` into global `Visuals::vertices` coordinates.
             ext.base_vertex += detail_base;
-            let idx = self.push_groom_entry(item.key, ext, item.params.wind, dominant_bone);
+            let idx = self.push_groom_entry(item.model, item.key, ext, item.params.wind, dominant_bone);
             // Reuse the pre-reserved bank slot in place (tight bank_bytes <= item.bank_bytes).
             self.grooms[idx].bank_offset_bytes = item.bank_offset_bytes;
         }
@@ -3731,6 +3894,8 @@ impl PresentationSim {
             match start() {
                 Some(fitting) => self.fitting.push(fitting),
                 None => {
+                    let name = self.cloth[cloth].model.clone();
+                    self.stays_stiff(&name, "fine cloth", "no usable surface");
                     let before = self.reserved_fine.len();
                     self.reserved_fine.retain(|r| (r.model, r.piece) != (model, piece));
                     self.stiff_fine += before - self.reserved_fine.len();
@@ -4230,6 +4395,8 @@ impl PresentationSim {
             "vertices": cloth_verts + groom_verts,
             "fineVertices": fine_verts,
             "stiffFine": self.stiff_fine,
+            "stiff": self.stiff.iter().map(|((model, what, why), pieces)| json!({"model": &**model, "what": what, "why": why, "pieces": pieces})).collect::<Vec<_>>(),
+            "limit": self.bank_limit,
             "tears": tears,
             "bytes": self.total_bytes(),
             "gpuDispatches": self.gpu_dispatches.load(Ordering::Relaxed),
@@ -4265,8 +4432,8 @@ impl PresentationSimHandle for PresentationSim {
         PresentationSim::header_rows(self)
     }
 
-    fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
-        PresentationSim::reserve_banks(self, rows_capacity)
+    fn reserve_banks(&mut self, rows_capacity: &mut usize, room: usize) -> Result<(), String> {
+        PresentationSim::reserve_banks_with_limit(self, rows_capacity, room)
     }
 
     fn repack_banks(
@@ -4466,6 +4633,8 @@ impl PresentationSimHost for ClothPresentationSimHost {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod cloth_wrap_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod limits_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
     use super::*;
     use art::cloth::Pattern;
@@ -4514,6 +4683,11 @@ pub(crate) mod tests {
     /// where `scripts/with-env` finds it in `target/native`. The compiler in Windows refuses
     /// `xpbd_small_cloths`.
     pub(crate) fn gpu() -> Option<(Device, Queue)> {
+        gpu_within(w::Limits::default())
+    }
+
+    /// The same with other limits, none above the defaults.
+    pub(super) fn gpu_within(required_limits: w::Limits) -> Option<(Device, Queue)> {
         let instance = w::Instance::new(w::InstanceDescriptor::new_without_display_handle_from_env());
         let options = w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, ..Default::default() };
         let adapter = match wait(None, instance.request_adapter(&options)) {
@@ -4528,7 +4702,7 @@ pub(crate) mod tests {
             without_gpu(format!("{} on {} has too low limits", info.name, info.backend));
             return None;
         }
-        let desc = w::DeviceDescriptor { label: Some("cloth test device"), ..Default::default() };
+        let desc = w::DeviceDescriptor { label: Some("cloth test device"), required_limits, ..Default::default() };
         let opened = wait(None, adapter.request_device(&desc));
         Some(opened.unwrap_or_else(|e| panic!("{} did not open on {}: {e}", info.name, info.backend)))
     }
@@ -5218,7 +5392,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn test_sight(origin: Vec3) -> ::render::rig::View {
+    pub(super) fn test_sight(origin: Vec3) -> ::render::rig::View {
         let eye = origin + vec3(0.0, -0.2, 1.8);
         let view = Mat4::look_at_rh(eye, origin + vec3(0.0, -0.2, 0.0), Vec3::Y);
         let proj = perspective_reverse_z(std::f32::consts::FRAC_PI_3, 1.0, 0.05, 50.0);

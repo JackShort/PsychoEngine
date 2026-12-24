@@ -25,6 +25,8 @@ Models that ask for clusters and can't have them are also [warnings of `build.cr
 | `detail_waiting` | The named models draw a coarser shape until their pages are loaded |
 | `placements_cut` | Some placements draw their coarsest shape, because the frame ran out of triangles |
 | `models_not_clustered` | The named models asked for clusters and kept whole levels |
+| `cloth_stiff`, `hair_stiff` | [Live cloth or hair](cloth.md#settingslivecloth) of the named models stays still |
+| `cloth_detail_stiff`, `hair_detail_stiff` | The same for the fine mesh only, which shows near the camera |
 | `maps_cut` | Materials on screen draw from smaller maps than they ask for |
 | `tiles_off` | [Virtual textures](virtual-texturing.md) can't stream |
 | `lamps_cut` | More lamps meet in one place than can light it |

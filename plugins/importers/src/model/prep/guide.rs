@@ -234,7 +234,7 @@ fn live_groom() -> Value {
 fn colliders() -> Value {
     let xyz = json!({"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3});
     let radius = json!({"type":"number","exclusiveMinimum":0.0001});
-    json!({"type":"array","maxItems":8,"items":{"oneOf":[
+    json!({"type":"array","maxItems":64,"items":{"oneOf":[
         {"type":"object","additionalProperties":false,"required":["a","b","radius"],"properties":{"a":xyz,"b":xyz,"radius":radius}},
         {"type":"object","additionalProperties":false,"required":["center","radius"],"properties":{"center":xyz,"radius":radius}}]}})
 }

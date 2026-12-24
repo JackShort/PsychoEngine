@@ -1583,7 +1583,12 @@ impl Planner {
             }
         }
     }
+    #[cfg(test)]
     fn new(p: &Project, manifest: &Manifest, stream: &mut Stream) -> Result<Self, String> {
+        Self::within(p, manifest, stream, usize::MAX)
+    }
+    /// `morph_room`: bytes that the rows of blend shapes and live cloth may take.
+    fn within(p: &Project, manifest: &Manifest, stream: &mut Stream, morph_room: usize) -> Result<Self, String> {
         let catalog = &manifest.visuals;
         catalog.validate_for(stream, p.budgets().is_native())?;
         art::refinement::validate_models(manifest,stream)?;
@@ -1767,7 +1772,7 @@ impl Planner {
         );
         morphs.capacity += pres_sim.header_rows();
         let descriptor_limit = morphs.capacity;
-        pres_sim.reserve_banks(&mut morphs.capacity)?;
+        pres_sim.reserve_banks(&mut morphs.capacity, morph_room)?;
         let mut ready = ready::Ready::default();
         ready.find(&roots, catalog);
         Ok(Self {
@@ -3909,7 +3914,9 @@ impl Visuals {
         let reserved: usize = manifest.visuals.copies()?.iter().zip(&manifest.visuals.models).map(|(c, m)| c[1] as usize * m.pieces.len()).sum();
         let shared_pieces = pieces - reserved;
         let instance_cap = instance_capacity(shared_pieces, local_maps, storage_limit)?;
-        let mut planner = Box::new(Planner::new(p, manifest, &mut stream)?);
+        let delta_bytes = (stream.deltas.len() + manifest.visuals.detail_deltas()) * size_of::<MorphDelta>();
+        let morph_room = (limits.max_storage_buffer_binding_size as usize).saturating_sub(delta_bytes);
+        let mut planner = Box::new(Planner::within(p, manifest, &mut stream, morph_room)?);
         // Checked as it was made. Packing can round what was not cooked for it.
         stream.pack();
         let most = storage_limit as usize / size_of::<Object>() / (1 + crate::cascades::CASCADES + usize::from(local_maps));

@@ -112,7 +112,9 @@ pub trait SimPrograms: w::WasmNotSendSync + 'static {
 pub trait PresentationSimHandle: w::WasmNotSendSync {
     fn is_empty(&self) -> bool;
     fn header_rows(&self) -> usize;
-    fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String>;
+    /// Take places behind the rows for a level that is being made. All rows together may take
+    /// `room` bytes. A piece that does not fit stays still and shows in `report`.
+    fn reserve_banks(&mut self, rows_capacity: &mut usize, room: usize) -> Result<(), String>;
     fn repack_banks(
         &mut self,
         descriptor_rows: usize,
@@ -261,9 +263,9 @@ impl PresentationSim {
         self.inner.as_ref().map_or(0, |s| s.header_rows())
     }
 
-    pub fn reserve_banks(&mut self, rows_capacity: &mut usize) -> Result<(), String> {
+    pub fn reserve_banks(&mut self, rows_capacity: &mut usize, room: usize) -> Result<(), String> {
         if let Some(s) = &mut self.inner {
-            s.reserve_banks(rows_capacity)
+            s.reserve_banks(rows_capacity, room)
         } else {
             Ok(())
         }
@@ -443,6 +445,8 @@ impl PresentationSim {
             "vertices": 0,
             "fineVertices": 0,
             "stiffFine": 0,
+            "stiff": [],
+            "limit": 0,
             "tears": 0,
             "bytes": 0,
             "gpuDispatches": 0,

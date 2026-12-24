@@ -199,6 +199,8 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 | `vertices` | Total simulated render vertices across active cloth and groom pieces. |
 | `fineVertices` | How many of them belong to fine cloth meshes. |
 | `stiffFine` | Fine cloth meshes that stay stiff, because the delta buffer had no room for them. |
+| `stiff` | Models whose cloth or hair stays still although it was to move, each with `what` (`cloth`, `hair`, `fine cloth` or `fine hair`), `why` and the number of `pieces`. |
+| `limit` | Bytes that all live cloth and hair may take in the delta buffer, 0 without any. |
 | `tears` | Cumulative torn edge count across active cloth instances. |
 | `bytes` | Total GPU bytes allocated for XPBD compute buffers and ping-pong delta banks (`0` when unused). |
 | `gpuDispatches` | Cumulative GPU compute dispatches encoded by `PresentationSim`. |
@@ -207,7 +209,7 @@ An emitter without a `simulation` keeps no births. All its particles disappear a
 
 Give it in the `settings` of `models.prepare`, or of `asset.import` for a model. `true` uses the defaults, `false` keeps a tagged piece stiff and an object sets values. The coarse mesh is simulated, and the fine mesh follows it near the camera. `coarseTriangles` therefore sets how small the folds can be and what the simulation costs. Cloths of up to 3,200 triangles that load together are simulated in one step on the graphics card, so many of them cost about as much as one. Folds that only the fine mesh has keep their shape and turn with the cloth.
 
-All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes 64 bytes per vertex of it. A fine mesh that no longer fits stays stiff near the camera and counts in `stiffFine`. Then use fewer `triangles`, or set `threshold:8192` to keep the moving coarse mesh in use.
+All live cloth and hair of a scene share 256 MiB, or what one buffer of the graphics card may hold if that is less, which can be 128 MiB in a browser. Each mesh takes 64 bytes per vertex of it, coarse meshes and hair first, in the order of the scene. A piece without room stays still while the rest of the level runs, and a [notice](quality-notices.md) names its model, the reason and what to change. The same goes for models with `liveCloth` that can't move at all, for example because they are clustered. A fine mesh without room stays stiff near the camera only and counts in `stiffFine`. Then use fewer `triangles`, or set `threshold:8192` to keep the moving coarse mesh in use.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -218,7 +220,7 @@ All live cloth and hair of a scene share 32 MiB, and each placed fine mesh takes
 | `friction`, `thickness` | 0.35, 0.004 | Against colliders, 0–1 and 0–0.25 metres. |
 | `substeps`, `iterations` | 4, 4 | 1–16 each. `substeps` counts for 1/60 s: a frame of 1/30 s takes twice as many and one of 1/120 s half, so the cloth is as stiff at any frame rate. With 1 or 2, that only holds up to 60 or 120 frames per second. |
 | `maxStretchRatio` | none | Edges stretched past this ratio tear. Above 1 and below 10. Cloth that can tear is simulated on the CPU. |
-| `colliders` | none | Up to eight `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
+| `colliders` | none | Up to 64 `{a,b,radius}` capsules or `{center,radius}` spheres in fitted model coordinates. They follow the bone that moves most of the piece. |
 
 `{"liveCloth":{"wind":[0,0,-6],"colliders":[{"a":[0,1.4,0],"b":[0,0.9,0],"radius":0.18}]}}` is a cape in a head wind that rests on a torso.
 
