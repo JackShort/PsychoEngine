@@ -21,6 +21,8 @@ mod coarse_uv;
 mod foliage;
 #[path = "optimize.rs"]
 mod optimize;
+#[path = "shells.rs"]
+mod shells;
 #[path = "morph.rs"]
 mod morph;
 use morph::RawDelta;
@@ -1243,11 +1245,33 @@ fn simplify_piece_with(
         } else {
             options
         };
-        let mut result = simplify(initial_flags, achieved_error.as_deref_mut());
-        if !preserve && !strict_shape && (result.is_empty() || result.len() > max * 2) {
-            let simpler = meshopt::simplify_sloppy(&piece.indices, &adapter, max, 1., None);
-            if !simpler.is_empty() {
-                result = simpler;
+        let mut off = 0.;
+        let mut result = simplify(initial_flags, Some(&mut off));
+        if let Some(error) = achieved_error.as_deref_mut() {
+            *error = off;
+        }
+        let stuck = result.is_empty() || result.len() > max * 2;
+        if !preserve && !strict_shape && (stuck || coarse && off > shells::TORN) {
+            // Taking edges from loose planks and boxes ends in shreds. Seams
+            // stay if that does not cost too much.
+            let keep = |flags| {
+                let some = |indices: &[u32], off| {
+                    meshopt::simplify_with_attributes_and_locks(indices, &adapter, &attr, &weights, weights.len() * 4, &locks, max, off, flags, None)
+                };
+                shells::keep(piece, max, some)
+            };
+            let firm = if coarse {
+                keep(S::Regularize | S::Prune).filter(|f| f.len() <= max * 2).or_else(|| keep(initial_flags))
+            } else {
+                None
+            };
+            if let Some(firm) = firm {
+                result = firm;
+            } else if stuck {
+                let simpler = meshopt::simplify_sloppy(&piece.indices, &adapter, max, 1., None);
+                if !simpler.is_empty() {
+                    result = simpler;
+                }
             }
         }
         // Even an extremely small material island retains at least one face.
