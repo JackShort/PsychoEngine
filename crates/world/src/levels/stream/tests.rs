@@ -1196,6 +1196,53 @@ fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
     assert!(r.frame_shift()[1] < -64., "{:?}", r.frame_shift());
 }
 
+/// Shared bodies lie on the ground of their own place, also where no cell is live and wherever the
+/// origin is.
+#[test]
+fn ground_under_shared_bodies_does_not_follow_the_frame_origin() {
+    let play = |recenter: u32| {
+        let mut p = world(IDLE, [0; 3], 40, 32, [40., 0., 0.]);
+        let shape = json!({"type":"box","halfExtents":[0.5,0.5,0.5]});
+        for (id, x) in [("near", -9.), ("far", -90.)] {
+            let e = json!({"id":id,"name":id,"components":{"Transform":{"translation":[x,8,-6]},"Body":{"shape":shape,"canSleep":false}}});
+            p.scene.entities.push(serde_json::from_value(e).unwrap());
+        }
+        p.scene.entities[1].components.body.as_mut().unwrap().gravity_scale = 0.;
+        let play = p.game.play.as_mut().unwrap();
+        play.physics.gravity = [0., -20., 0.];
+        let levels = play.levels.as_mut().unwrap();
+        levels.shared.extend(["near".into(), "far".into()]);
+        levels.cells.as_mut().unwrap().stream.as_mut().unwrap().recenter = Some(recenter);
+        p.validate().unwrap();
+        run(&p)
+    };
+    let (mut moving, mut fixed) = (play(1), play(8));
+    let w = moving.stream_world().unwrap();
+    let at = |r: &Run| ["near", "far"].map(|id| r.state.play.as_ref().unwrap().physics.pose(id).unwrap().translation[1]);
+    let mut lie = [0.; 2];
+    for tick in 1..=300 {
+        moving.step().unwrap();
+        fixed.step().unwrap();
+        // Inside the patch, at its edge, and far from it.
+        for (x, z) in [(-9., -6.), (-90., -6.), (-48.3, 47.9), (150., -45.5), (-300.3, 200.7)] {
+            let cell = [x, z].map(|v: f32| (v / 32.).round());
+            let own = w.ground([cell[0] as i32, 0, cell[1] as i32], 1).unwrap();
+            let wanted = own.height(x - cell[0] * 32., z - cell[1] * 32.);
+            for r in [&moving, &fixed] {
+                let (terrain, shift) = (&r.nav.stage.as_ref().unwrap().terrain, r.frame_shift());
+                assert!((terrain.height(x + shift[0], z + shift[2]) - wanted).abs() < 1e-3, "{x} {z} at tick {tick}");
+            }
+        }
+        let now = at(&moving);
+        assert!(now.iter().zip(at(&fixed)).all(|(a, b)| (a - b).abs() < 1e-3), "tick {tick}");
+        if tick == 90 {
+            lie = now;
+        }
+        assert!(tick < 90 || now.iter().zip(lie).all(|(a, b)| (a - b).abs() < 1e-3), "{now:?} {lie:?} at tick {tick}");
+    }
+    assert!(live(&moving).rebases >= 2 && live(&fixed).rebases == 0);
+}
+
 /// Plugins that keep places of their own hear of a new origin, in every way of reaching a tick.
 #[test]
 fn plugins_move_their_places_with_the_frame_origin() {

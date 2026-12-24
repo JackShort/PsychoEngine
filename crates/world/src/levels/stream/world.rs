@@ -39,11 +39,16 @@ pub struct World {
     pub(super) queue: Mutex<warm::Queue>,
     /// Cached region ground patch by `(origin, span)`. Pure function of catalog.
     pub(super) ground_cache: Mutex<Option<(Cell, u32, Terrain)>>,
+    /// Quads of the lattice under bodies past the live ground, `QUADS` x `QUADS` by place.
+    quads: Mutex<Vec<Option<Quad>>>,
     /// Cached last built region for incremental live-set updates. Pure function of `(world, live)`.
     pub(super) region_cache: Mutex<Option<region::CachedRegion>>,
     /// Milliseconds the warm worker waits before each cell. Tests and tools.
     pub delay: std::sync::atomic::AtomicU32,
 }
+const QUADS: usize = 32;
+/// The first corner and stratum of a quad, with its samples as `World::quad` gives them.
+type Quad = (([i64; 2], i32), [i16; 4]);
 /// Where an authored actor belongs.
 struct Home {
     cell: Cell,
@@ -124,6 +129,7 @@ impl World {
             cooked: Default::default(),
             queue: Mutex::new(warm::Queue::default()),
             ground_cache: Mutex::new(None),
+            quads: Mutex::new(vec![None; QUADS * QUADS]),
             region_cache: Mutex::new(None),
             delay: Default::default(),
             owners: layout.owners.clone(),
@@ -324,6 +330,20 @@ impl World {
         }
         let h = if count == 0 { self.project.game.terrain().elevation } else { sum / count as f32 };
         self.tiles.finish(h, [gx, gz])
+    }
+    /// The samples of `lattice` at `at` and one step on along x, z and both.
+    /// Kept for who asks for the same ones again and again, as contacts do.
+    pub(crate) fn quad(&self, at: [i64; 2], stratum: i32) -> [i16; 4] {
+        let slot = at.map(|g| g.rem_euclid(QUADS as i64) as usize);
+        let slot = slot[1] * QUADS + slot[0];
+        if let Some((key, quad)) = self.quads.lock().unwrap()[slot]
+            && key == (at, stratum)
+        {
+            return quad;
+        }
+        let quad = [[0, 0], [1, 0], [0, 1], [1, 1]].map(|[i, j]| self.lattice(at[0] + i, at[1] + j, stratum));
+        self.quads.lock().unwrap()[slot] = Some(((at, stratum), quad));
+        quad
     }
     /// A ground patch of `span` x `span` cells around `origin`.
     pub fn ground(&self, origin: Cell, span: u32) -> Result<Terrain> {

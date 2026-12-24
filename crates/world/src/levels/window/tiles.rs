@@ -49,12 +49,29 @@ pub struct Patch {
     /// Metres that the layer of these cells lies above the frame that asks for heights.
     #[serde(skip)]
     pub lift: f32,
+    /// The ground past the patch. Without it, the samples at the edge go on outward.
+    #[serde(skip)]
+    pub(crate) beyond: Beyond,
     /// Graphics uses the originating tile's colors, even outside the central
     /// cell. Trails are sampled to the same spacing as collision and meshes.
     #[serde(skip)]
     colors: Vec<[u32; 2]>,
     #[serde(skip)]
     trails: Option<Arc<[u16]>>,
+}
+/// Asks a streamed world for the ground that a patch doesn't hold. Every answer follows from the
+/// catalogue, like the patch itself, so it takes no part in a comparison.
+#[derive(Clone, Default)]
+pub(crate) struct Beyond(pub Option<std::sync::Weak<crate::levels::stream::World>>);
+impl PartialEq for Beyond {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl std::fmt::Debug for Beyond {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "World" } else { "Edge" })
+    }
 }
 fn three(v: &u32) -> bool {
     *v == 3
@@ -217,6 +234,7 @@ impl Tiles {
             owners,
             span,
             lift: 0.,
+            beyond: Beyond::default(),
             colors,
             trails: None,
         };
@@ -320,6 +338,16 @@ pub(crate) fn address(i: i32, n: i32) -> (i32, i32) {
     let k = h.div_euclid(n);
     (k, k - i32::from(h.rem_euclid(n) == 0))
 }
+/// Opposite corners (0,0) and (1,1) form the diagonal of each ground
+/// quad. Evaluate those exact triangles instead of a bilinear surrogate.
+fn triangle(u: f32, v: f32, at: impl Fn(usize, usize) -> f32) -> f32 {
+    let (top, bottom) = (at(0, 0), at(1, 1));
+    if u >= v {
+        top * (1. - u) + at(1, 0) * (u - v) + bottom * v
+    } else {
+        top * (1. - v) + at(0, 1) * (v - u) + bottom * u
+    }
+}
 impl Patch {
     pub(crate) fn global(&self, i: i32, j: i32) -> [i64; 2] {
         [
@@ -340,8 +368,6 @@ impl Patch {
         (turf, beach, k)
     }
 
-    /// Opposite corners (0,0) and (1,1) form the diagonal of each ground
-    /// quad. Evaluate those exact triangles instead of a bilinear surrogate.
     fn sample(&self, x: f32, z: f32, at: impl Fn(usize) -> f32) -> f32 {
         let width = (self.segments * self.span) as usize + 3;
         let axis = |p: f32| {
@@ -353,16 +379,25 @@ impl Patch {
         let (i, u) = axis(x);
         let (j, v) = axis(z);
         let a = j * width + i;
-        let top = at(a);
-        let bottom = at(a + width + 1);
-        if u >= v {
-            top * (1. - u) + at(a + 1) * (u - v) + bottom * v
-        } else {
-            top * (1. - v) + at(a + width) * (v - u) + bottom * u
+        triangle(u, v, |i, j| at(a + j * width + i))
+    }
+    /// The height past the patch in centimetres, on the same lattice.
+    fn past(&self, x: f32, z: f32) -> Option<f32> {
+        let edge = ((self.segments * self.span) / 2 + 1) as f32 * self.spacing;
+        if x.abs() <= edge && z.abs() <= edge || !(x + z).is_finite() {
+            return None;
         }
+        let world = self.beyond.0.as_ref()?.upgrade()?;
+        let axis = |p: f32| {
+            let q = f64::from(p) / f64::from(self.spacing);
+            (q.floor() as i32, (q - q.floor()) as f32)
+        };
+        let ((i, u), (j, v)) = (axis(x), axis(z));
+        let quad = world.quad(self.global(i, j), self.origin[1]);
+        Some(triangle(u, v, |i, j| f32::from(quad[i + 2 * j])))
     }
     pub(crate) fn height(&self, field: &HeightField, x: f32, z: f32) -> f32 {
-        let height = self.sample(x, z, |i| f32::from(field.cm[i])) * 0.01;
+        let height = self.past(x, z).unwrap_or_else(|| self.sample(x, z, |i| f32::from(field.cm[i]))) * 0.01;
         if self.lift == 0. { height } else { height + self.lift }
     }
     pub(crate) fn road(&self, x: f32, z: f32) -> f32 {

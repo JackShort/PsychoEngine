@@ -35,6 +35,16 @@ fn span(origin: Cell, cells: &[Cell]) -> u32 {
     2 * r + 1
 }
 
+/// The ground of a patch, which goes on past it wherever the origin is: a shared body can be
+/// anywhere.
+fn ground(w: &Arc<World>, origin: Cell, span: u32) -> Result<crate::Terrain> {
+    let mut ground = w.ground(origin, span)?;
+    if let Some(patch) = &mut ground.cell_patch {
+        patch.beyond.0 = Some(Arc::downgrade(w));
+    }
+    Ok(ground)
+}
+
 /// True when any cell-owned entity requires full `Stage::from_project` / `Navigation::cook`
 /// subsystem reconstruction (legacy colliders, NPCs, ragdolls, extensions, or animated clips).
 fn needs_full_stage(p: &Project, entities: &[crate::Entity], shared_count: usize) -> bool {
@@ -208,7 +218,7 @@ impl Region {
                 "a live region of {span} cells per edge exceeds the 4097-sample ground patch. Lower cells.stream release or cells.terrain.segments"
             ));
         }
-        let terrain = w.ground(live.origin, span)?;
+        let terrain = ground(w, live.origin, span)?;
         let cell_extras = needs_full_stage(&w.project, &entities, shared_count);
         let (project, navigation) = make_project(w, entities, terrain, initial)?;
         let mut nav = if !cell_extras && w.project.game.play.as_ref().is_some_and(|v| v.navigation.is_some() && v.sdk.is_none()) {
@@ -282,7 +292,7 @@ impl Region {
                 .terrain
                 .clone()
         } else {
-            w.ground(live.origin, span)?
+            ground(w, live.origin, span)?
         };
         let ground = if same_patch {
             nav.ground.clone()
