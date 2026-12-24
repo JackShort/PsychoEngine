@@ -2,7 +2,7 @@
 
 Each plugins/<id>/examples/use.psy must finish. The exported WebAssembly player must then reach the same digest,
 also after a seek and a restore. The picture of a plugin that draws must differ from the same scene without it,
-and the mesh and the flipbook of an effect must show.
+the mesh and the flipbook of an effect must show, and a still of a detailed fire must show how far it has burned.
     python3 tests/plugins/plugin_packages.py [ID...] [--no-pictures]
 """
 from argparse import ArgumentParser
@@ -29,10 +29,29 @@ const look=await call("scene.patch",{base:edit.revision,requestKey:ctx.task+"/lo
   }}`}]})
 return {revision:look.revision,tick:90}
 """
+# A detailed fire, whose flames only the graphics card has.
+FIRE = """
+const setup=await call("fluids.configure",{base:ctx.revision,value:{},requestKey:ctx.task+"/plugin"})
+const {plan}=await call("fluids.compile",{preset:"campfire"})
+const look=await call("scene.patch",{base:setup.revision,requestKey:ctx.task+"/look",ops:[
+  {op:"terrain.configure",value:{form:"flat",water:"dry"}},
+  {op:"set",entity:"camera",component:"Transform",field:"translation",value:[0,1.5,5]},
+  {op:"set",entity:"camera",component:"Camera",field:"target",value:[0,1.2,0]},
+  {op:"game.set",field:"rules",value:"game"},
+  {op:"script.set",id:"game",source:`const calls=${JSON.stringify(plan.calls)}
+  return {step(f){
+    const fluids=f.plugin("fluids").methods
+    if(f.tick===1)for(const [i,c] of calls.entries())fluids[c.method]("call"+i,c.args)
+    return {}
+  }}`}]})
+return {revision:look.revision}
+"""
 # Where the mesh and the flipbook of plugins/vfx/examples/graphics.psy appear, as [x, y, width, height].
 PLACES = {"mesh": [180, 120, 118, 120], "flipbook": [342, 120, 118, 120]}
 # What these leave in the picture is large enough to measure: the least share of changed pixels.
 DRAWN = {"atmosphere": .005, "cloth": .01, "fluids": .04, "ocean": .3, "vegetation": .003, "vfx": .008}
+# The same between two stills of a fire, one at its start.
+FLAMES = .02
 CLEAR = {"ocean": "water.clear"}
 # A plot keeps the plugin at work without its settings.
 PLOTS = {"vegetation": ["oak"]}
@@ -93,6 +112,18 @@ def pictures(project):
     return seen
 
 
+def burning(project):
+    """A still shows the flames that have grown until its tick, in the browser and natively."""
+    revision = project.call("script.run", source=FIRE, requestKey="fire")["result"]["revision"]
+    seen = {}
+    for backend in ("browser", "native"):
+        shots = [project.call("render.capture", revision=revision, tick=tick, backend=backend, resolution=[640, 360],
+                              requestKey=f"{backend}/{tick}")["image"]["id"] for tick in (3, 120)]
+        seen[backend] = project.call("view.compare", left=shots[0], right=shots[1], threshold=6)["difference"]["fraction"]
+    assert min(seen.values()) >= FLAMES, seen
+    return seen
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("only", nargs="*", metavar="ID")
@@ -107,6 +138,10 @@ if __name__ == "__main__":
             made, digest = play(project, examples()[name])
             drawn = f", {look(project, name, made):.1%} of the picture" if name in DRAWN and not options.no_pictures else ""
             print(f"{name}: tick {made['tick']}, {digest}{drawn}", flush=True)
+        if name == "fluids" and not options.no_pictures:
+            with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="plugin-") as folder:
+                seen = burning(Project(args, Path(folder)))
+                print("fluids:", ", ".join(f"a fire covers {share:.1%} in a {backend} still" for backend, share in seen.items()), flush=True)
         if name == "vfx" and not options.no_pictures:
             with tempfile.TemporaryDirectory(dir=ROOT/"target", prefix="plugin-") as folder:
                 seen = pictures(Project(args, Path(folder)))

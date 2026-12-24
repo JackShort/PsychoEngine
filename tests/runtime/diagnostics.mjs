@@ -5,6 +5,7 @@ async function prepare({page,report,camera},loadAll=true){
   const start=await page.evaluate(async({tick,all,view})=>{
     if(all)await Promise.all(meta.pages.slice(1).map(p=>load(p.id)))
     if(tick)g.advance(tick)
+    await follow(null,()=>view,restBefore(tick))
     const tiles=all?await settleTiles(first=>draw({...view,debug:0,cut:first})):null
     await draw({...view,cut:true,clearGi:!!tiles},8)
     return {digest:g.digest(),tick:g.tick(),frame:JSON.parse(r.report()),tiles}

@@ -5,6 +5,7 @@
 //! keeping `wgpu::Device` and compiled WGSL `Programs` hot across calls.
 use super::{
     ProgressTracker,
+    history::{self, Lens, Way},
     image_io::encode_png,
     session::{
         Active, CELL_SETTLE_LIMIT, DETAIL_SETTLE_CALM, DETAIL_SETTLE_LIMIT, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
@@ -98,7 +99,7 @@ fn preset_shot(name: &str) -> Option<Value> {
 
 /// Drive a native `Renderer` GPU readback future (`cluster_snapshot`, `linear_pixels`)
 /// to completion by pumping the wgpu device until its mapping callback fires.
-fn wait_on<F: Future>(renderer: &Renderer, future: F) -> F::Output {
+pub(super) fn wait_on<F: Future>(renderer: &Renderer, future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut task = Context::from_waker(Waker::noop());
     loop {
@@ -534,15 +535,25 @@ fn resolve_diagnose_lens(
     Ok(Value::Object(cam))
 }
 
+/// The options of a draw that shows what plugins have come to. Reports name the camera without them.
+fn with_history(camera: &Value, way: &Option<Way>) -> Map<String, Value> {
+    let mut camera = camera.as_object().cloned().unwrap_or_default();
+    if let Some(run) = history::option(way) {
+        camera.insert("filmHistory".into(), run);
+    }
+    camera
+}
+
 fn draw_sequence(
     active: &mut Active,
     camera: &Value,
+    way: &Option<Way>,
     count: u32,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<()> {
-    let first_text = camera.to_string();
-    let mut rest_cam = camera.as_object().cloned().unwrap_or_default();
+    let mut rest_cam = with_history(camera, way);
+    let first_text = Value::Object(rest_cam.clone()).to_string();
     rest_cam.insert("cut".into(), json!(false));
     rest_cam.insert("clearGi".into(), json!(false));
     let rest_text = Value::Object(rest_cam).to_string();
@@ -571,6 +582,12 @@ fn draw_sequence(
     Ok(())
 }
 
+/// Bring plugins that simulate on the graphics card to the game's tick.
+fn follow(active: &mut Active, way: &mut Option<Way>, start: Option<u32>, lens: Lens, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<()> {
+    let r = active.view.spatial_mut().ok_or("view.diagnose requires a spatial 3D scene")?;
+    history::follow(r, &mut active.game, way, &Value::Null, lens, start, cancelled, progress)
+}
+
 /// Load every page and cell of a streamed world that the camera can see, as an
 /// ordinary picture does before it is drawn. Null for any other world.
 fn settle_cells(active: &mut Active, camera: &Value, cancelled: &AtomicBool, progress: &ProgressTracker) -> Res<Value> {
@@ -587,6 +604,7 @@ fn settle_cells(active: &mut Active, camera: &Value, cancelled: &AtomicBool, pro
 fn settle_tiles_diagnose(
     active: &mut Active,
     camera: &Value,
+    way: &Option<Way>,
     cancelled: &AtomicBool,
     progress: &ProgressTracker,
 ) -> Res<Value> {
@@ -607,7 +625,7 @@ fn settle_tiles_diagnose(
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
-        let mut opts = camera.as_object().cloned().unwrap_or_default();
+        let mut opts = with_history(camera, way);
         opts.insert("cut".into(), json!(frames == 0));
         if !r.draw(&active.game, &Value::Object(opts).to_string())? {
             return Err("frame not presented".into());
@@ -890,25 +908,21 @@ fn run_diagnose(
 
     install_level_for_diagnose(active, &held, compact, cancelled, progress)?;
 
-    let before = resolve_diagnose_lens(
-        &active.world,
-        &active.game,
-        shot,
-        preset.as_ref(),
-        custom,
-        alpha,
-        isolate,
-        tick,
-        previous,
-    )?;
+    let world = active.world.clone();
+    let lens = |game: &render::Game| {
+        resolve_diagnose_lens(&world, game, shot, preset.as_ref(), custom, alpha, isolate, tick, game.tick())
+    };
+    let before = lens(&active.game)?;
+    let mut way = None;
+    follow(active, &mut way, Some(history::start(tick)), &lens, cancelled, progress)?;
 
     progress.step_phase("warmup", Some(0), Some(u64::from(warmup)));
     settle_cells(active, &before, cancelled, progress)?;
-    let mut tiles = settle_tiles_diagnose(active, &before, cancelled, progress)?;
+    let mut tiles = settle_tiles_diagnose(active, &before, &way, cancelled, progress)?;
     let mut before_warmup = before.as_object().cloned().unwrap_or_default();
     before_warmup.insert("cut".into(), json!(true));
     before_warmup.insert("clearGi".into(), json!(true));
-    draw_sequence(active, &Value::Object(before_warmup), warmup, cancelled, progress)?;
+    draw_sequence(active, &Value::Object(before_warmup), &way, warmup, cancelled, progress)?;
 
     if tick > 0 {
         active.game.advance(1)?;
@@ -931,17 +945,8 @@ fn run_diagnose(
         return Err("Replay digest differs at the requested tick".into());
     }
 
-    let camera = resolve_diagnose_lens(
-        &active.world,
-        &active.game,
-        shot,
-        preset.as_ref(),
-        custom,
-        alpha,
-        isolate,
-        tick,
-        tick,
-    )?;
+    let camera = lens(&active.game)?;
+    follow(active, &mut way, None, &lens, cancelled, progress)?;
 
     for id in &held_vec {
         let exists = active.scenery["pages"]
@@ -955,11 +960,11 @@ fn run_diagnose(
     // The last tick may have moved the camera or changed which cells are live.
     let cells = settle_cells(active, &camera, cancelled, progress)?;
     if cut {
-        tiles = settle_tiles_diagnose(active, &camera, cancelled, progress)?;
+        tiles = settle_tiles_diagnose(active, &camera, &way, cancelled, progress)?;
         let mut cam_warmup = camera.as_object().cloned().unwrap_or_default();
         cam_warmup.insert("cut".into(), json!(true));
         cam_warmup.insert("clearGi".into(), json!(true));
-        draw_sequence(active, &Value::Object(cam_warmup), warmup, cancelled, progress)?;
+        draw_sequence(active, &Value::Object(cam_warmup), &way, warmup, cancelled, progress)?;
     }
 
     // Pre-draw fingerprint: read-only diagnostics must leave simulation & camera untouched.
@@ -972,7 +977,7 @@ fn run_diagnose(
             .spatial_mut()
             .ok_or("view.diagnose requires a spatial 3D scene")?;
         r.request_capture();
-        if !r.draw(&active.game, &camera.to_string())? {
+        if !r.draw(&active.game, &Value::Object(with_history(&camera, &way)).to_string())? {
             return Err("frame not presented".into());
         }
         let presented = r

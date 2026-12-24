@@ -341,9 +341,60 @@ export async function initFixture(page,config){
         for(const id of ids)await load(id)
       }
     }
+    // Detailed fire, splashes and the sea's foam show what the GPU has simulated until then. A
+    // picture takes them there from rest, tick by tick, as a film does on the way to a shot. The
+    // next picture can go on from there if its own way starts at the same tick and with the same
+    // camera. Mirrors crates/desktop/src/preview_worker/history.rs.
+    let way=null
+    // As LEAD in plugins/cinema/src/lead.rs.
+    const restBefore=tick=>Math.max(0,tick-480)
+    const levelAt=()=>{
+      const {id,entered=0}=(window.g.levelStatus&&JSON.parse(window.g.levelStatus()))||{}
+      return {id,entered}
+    }
+    const leavePast=()=>{way=null}
+    // What a draw of the game's tick needs in its options.
+    const pastRun=()=>way?.tick===window.g.tick()?[0,way.from]:undefined
+    async function stepPast(from,lens){
+      const g=window.g,tick=g.tick()
+      r.filmHistoryStep(g,JSON.stringify({...lens(),scale,alpha:1,seconds:tick/60,jitter:false,cut:true,clearGi:true,audit:false,shadowAttribution:false,filmHistory:[0,from]}),false)
+      // Bound the backlog.
+      if(tick%16===0){await r.linearPixels(0,0,1,1);await window.previewStep?.()}
+    }
+    // Go to `tick` with `advance` and take along what the last picture has come to.
+    async function along(tick,camera,lens,advance){
+      const g=window.g
+      if(way&&way.camera===JSON.stringify(camera)&&way.tick===g.tick()){
+        const here=JSON.stringify(levelAt())
+        while(g.tick()+1<tick){
+          const next=g.tick()+1
+          await advance(next)
+          // Another level brings other plugins.
+          if(g.tick()!==next||JSON.stringify(levelAt())!==here)break
+          await stepPast(way.from,lens)
+        }
+      }
+      await advance(tick)
+    }
+    // Bring the plugins to the tick before the game's, which the next draw steps itself. Without
+    // a `start` it is that of the last picture, as for the frames of one clip.
+    async function follow(camera,lens,start){
+      const g=window.g,tick=g.tick(),last=way
+      way=null
+      if(!r.filmHistoryStep||!r.filmHistory(g))return
+      const from=Math.max(start??last?.from??restBefore(tick),levelAt().entered)
+      const key=JSON.stringify(camera)
+      const next=r.filmHistoryOpen(0,from,tick,last?.from!==from||last.camera!==key)+1
+      if(next<tick){
+        g.seek(next)
+        while(g.tick()<tick){await stepPast(from,lens);g.advance(1)}
+      }
+      way={from,camera:key,tick}
+    }
     async function draw(cam={},count=1){
         let last=performance.now()
         const intervals=[]
+        cam={filmHistory:pastRun(),...cam}
         const opts=JSON.stringify({scale, ...cam,cut:false,clearGi:false})
         for(let i=0;i<count;i++){
            await new Promise(requestAnimationFrame)
@@ -354,7 +405,7 @@ export async function initFixture(page,config){
         return intervals
     }
     const {serveTiles,settleTiles}=tileStream(r,prepare_virtual_page,fetchItem)
-    Object.assign(window,{r,g,wasm,fetchItem,draw,load,loadBackground,serveTiles,settleTiles,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
+    Object.assign(window,{r,g,wasm,fetchItem,draw,along,follow,restBefore,leavePast,pastRun,load,loadBackground,serveTiles,settleTiles,settlePages,meta:JSON.parse(meta),world:JSON.parse(world)})
     return {wasm:t1-start,startup:t2-t1,memory:wasm.memory.buffer.byteLength,adapter:{vendor:adapter.info.vendor,arch:adapter.info.architecture},info:JSON.parse(r.report()).device}
   },{...config,batchSource:pipelineBatch.toString()})
 }

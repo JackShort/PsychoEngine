@@ -76,7 +76,8 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   // and a level cut) so velocity also has an explicit sampling interval.
   if(g.tick()!==previous)return {ended:g.tick(),requested:tick}
   await install()
-  const before=lens(previous)
+  const before=lens(previous),now=()=>lens(g.tick())
+  await follow(null,now,restBefore(tick))
   await settlePages(first=>draw({...before,cut:first}),held)
   let tiles=await stream(before)
   await draw({...before,cut:true,clearGi:true},args.warmup)
@@ -86,6 +87,7 @@ async function prepare({args,recording,recordingText,shots,folder,resources}) {
   if(cut)await install()
   if(recording&&tick===recording.ticks&&g.digest()!==recording.digest)throw Error('Replay digest differs at the requested tick')
   const camera=lens(tick)
+  await follow(null,now)
   for(const id of held)if(!meta.pages.some(p=>p.id===id))throw Error('Unknown delayed page '+id)
   if(cut){
     await settlePages(first=>draw({...camera,cut:first}),held)

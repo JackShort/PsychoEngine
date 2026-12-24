@@ -173,9 +173,18 @@ Every view starts from a reconstructed replay and fresh GI state. `gpuSim` parti
 - If the way starts where the level was entered, flames and foam closely follow a player that drew every tick. Further into a level a fire is developed too, but its flames have other shapes and heights, because small differences grow in a fire. Foam and wet sand older than 8 seconds are missing.
 - The state before an exposure is held on the graphics card for its passes and for the next frame, 15 MiB for detailed fluids and 3 MiB for a sea. States from every 64 ticks also stay, for a shot that runs backwards, up to 128 MiB in all.
 - Only the beauty and motion passes and the interface step them. The other passes do not show water or fire.
+- [Stills and clips](#stills-and-clips) go the same way.
 - Their ticks and seconds count in `reports.<pass>.simulation` too.
 
 A compiled plugin with its own renderer takes part when it implements `keeps_history`, `resume` and `history` of `RenderPluginInstance`.
+
+#### Stills and clips
+
+`render.capture`, `render.sweep`, `view.capture`, `view.diagnose`, `gi.inspect` and `view.visibility` bring fire, splashes and foam to the tick of their picture in the same way, natively and in the browser. A still, the last frame of a clip and a film frame at one tick therefore show the same flames, as long as the tick is at most 480 after the level was entered. Later than that the way of a clip starts 480 ticks before its first frame and that of a still 480 ticks before the still. Both show a developed fire, with other shapes in its flames.
+
+On the way only these plugins run and nothing is drawn, so a project without them takes as long as before. With them a picture takes longer the later its tick, up to 480 ticks. On an Apple M2 Max that other programs kept very busy, a native still at tick 300 took 16 s instead of 6 s for the `campfire` preset, 24 s instead of 6 s for `burst` and 3 s instead of 1.7 s for a shore. A still of another view goes the whole way again. The next frame of a clip goes on from the last, and so does the next tick of one series in a sweep during the first 8 seconds of a level.
+
+Cloth, hair, ribbons and droplets do not have such a way in a still. They start with the picture, and in a clip with its first frame.
 
 ### Channels and sound
 

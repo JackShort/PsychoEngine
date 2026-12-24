@@ -3,6 +3,7 @@
 use super::{
     ProgressTracker,
     audio_mix,
+    history::{self, Way},
     image_io::{compose_grid, compose_sweep_sheet, encode_png, encode_thumbnail},
     interface_host::{InterfaceHost, Stage},
 };
@@ -893,6 +894,7 @@ impl PreviewSession {
         let mut notices = Vec::new();
         let mut done = 0u64;
 
+        let mut way = None;
         for spec in views {
             for i in 0..frames {
                 if cancelled.load(Ordering::Acquire) {
@@ -901,11 +903,15 @@ impl PreviewSession {
                 let t = tick + ((f64::from(i) * 60.0 / f64::from(fps)).round() as u32);
                 let first = i == 0;
                 let draw_count = if first { warmup + 1 } else { 1 };
-                if let Some(host) = &mut interface {
-                    host.advance(active.view.stage(), &mut active.game, t, cancelled, progress)?;
-                }
+                let spatial = active.view.spatial().is_some();
+                let lens = |game: &Game| resolve_lens(&active.world, game, spec, spatial);
+                history::along(&mut active.view, &mut active.game, &way, spec, &lens, t, |view, game, to| match &mut interface {
+                    Some(host) => host.advance(view.stage(), game, to, cancelled, progress),
+                    None => advance_to(game, to, "replay", t, cancelled, progress),
+                })?;
                 let (image8, lens, settled) = draw_view(
                     active,
+                    &mut way,
                     spec,
                     t,
                     draw_count,
@@ -2208,6 +2214,7 @@ struct Settled {
 #[allow(clippy::too_many_arguments)]
 fn draw_view_with_game(
     view: &mut HeadlessView,
+    way: &mut Option<Way>,
     game: &mut Game,
     world: &Value,
     store: &BuildStore,
@@ -2231,6 +2238,14 @@ fn draw_view_with_game(
         return Err(format!("Simulation ended before tick {tick}"));
     }
     let spatial = view.spatial().is_some();
+    if debug != 0 {
+        // The other passes do not show water or fire.
+        *way = None;
+    } else if let Some(r) = view.spatial_mut() {
+        let start = first.then(|| history::start(tick));
+        history::follow(r, game, way, spec, &|game| resolve_lens(world, game, spec, true), start, cancelled, progress)?;
+    }
+    let past = history::option(way);
     let lens = resolve_lens(world, game, spec, spatial)?;
 
     let present_spatial = |r: &mut Renderer,
@@ -2248,6 +2263,9 @@ fn draw_view_with_game(
         opts.insert("clearGi".into(), json!(reset));
         if dbg != 0 {
             opts.insert("debug".into(), json!(dbg));
+        }
+        if let Some(run) = &past {
+            opts.insert("filmHistory".into(), run.clone());
         }
         if capture {
             r.request_capture();
@@ -2385,6 +2403,7 @@ fn draw_view_with_game(
 #[allow(clippy::too_many_arguments)]
 fn draw_view(
     active: &mut Active,
+    way: &mut Option<Way>,
     spec: &Value,
     tick: u32,
     count: u32,
@@ -2399,6 +2418,7 @@ fn draw_view(
     sync_active_level(active, cancelled, progress)?;
     draw_view_with_game(
         &mut active.view,
+        way,
         &mut active.game,
         &active.world,
         &active.store,
@@ -2524,6 +2544,7 @@ fn run_sweep(
         if let Some(host) = &mut interface {
             host.restart();
         }
+        let mut way = None;
         for sample in samples {
             if cancelled.load(Ordering::Acquire) {
                 return Err("Capture cancelled".into());
@@ -2531,12 +2552,16 @@ fn run_sweep(
             let spec = sample.get("camera").unwrap_or(&Value::Null);
             let tick = sample["tick"].as_u64().ok_or("Sample missing tick")? as u32;
             let label = sample["label"].as_str().unwrap_or_default().to_string();
-            if let Some(host) = &mut interface {
-                host.advance(active.view.stage(), game, tick, cancelled, progress)?;
-            }
+            let spatial = active.view.spatial().is_some();
+            let lens = |game: &Game| resolve_lens(&active.world, game, spec, spatial);
+            history::along(&mut active.view, game, &way, spec, &lens, tick, |view, game, to| match &mut interface {
+                Some(host) => host.advance(view.stage(), game, to, cancelled, progress),
+                None => advance_to(game, to, "replay", tick, cancelled, progress),
+            })?;
 
             let (image8, lens, settled) = draw_view_with_game(
                 &mut active.view,
+                &mut way,
                 game,
                 &active.world,
                 &active.store,

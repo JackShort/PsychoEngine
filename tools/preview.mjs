@@ -119,6 +119,7 @@ async function loadScene(q){
     await page.goto(origin)
     await page.evaluate(installReplay)
     await page.evaluate(installLevels,!!q.compact)
+    await page.evaluate('window.lensOf='+lensOf)
     const app='app-'+build
     await initFixture(page,{width,height,client:app,content:app,scale:1,compact:!!q.compact,previewRanges:true,wholeTextures:true})
     await page.evaluate(async app=>{
@@ -209,14 +210,13 @@ async function openInterface({options,size,app,tick,profile}){
   if(g.digest()!==digest)throw Error('Replay for the interface reached another state')
 }
 async function pose({tick,recording}){
+  leavePast()
   await replayTo(recording,tick)
   if(g.tick()!==tick)throw Error('Run ended at '+g.tick()+', requested '+tick)
   return g.digest()
 }
-async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=true,debug=0}){
-  await (interfaceMode?interfaceTo(tick):advanceTo(tick))
-  if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
-  await showLevel()
+// The camera `spec` of a view at the game's tick.
+function lensOf(spec){
   const cameras=world.scene.entities.filter(e=>e.components.Camera)
   let cam
   if(spec==null||spec==='$game')cam=JSON.parse(g.game_camera(1))
@@ -234,9 +234,20 @@ async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=t
   // What a camera may set beyond its pose, passed on as the player does.
   for(const key of ['nearMeters','farMeters','viewmodelFov','viewmodelNearMeters','viewmodel','grade','optics'])
     if(cam[key]!=null)lens[key]=cam[key]
+  return lens
+}
+async function drawView({spec,tick,interfaceMode,count,first,clip=false,jitter=true,debug=0}){
+  const look=()=>lensOf(spec)
+  await along(tick,spec,look,interfaceMode?interfaceTo:to=>advanceTo(to,'replay',tick))
+  if(tick!==g.tick())throw Error('Simulation ended before tick '+tick)
+  await showLevel()
+  // The other passes do not show water or fire.
+  if(debug)leavePast()
+  else await follow(spec,look,first?restBefore(tick):undefined)
+  const lens=look(),{eye}=lens,filmHistory=pastRun()
   const present=async(reset,extra)=>{
     await new Promise(requestAnimationFrame)
-    if(!r.draw(g,JSON.stringify({...lens,...extra,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
+    if(!r.draw(g,JSON.stringify({...lens,...extra,filmHistory,scale:1,alpha:1,seconds:tick/60,jitter,cut:reset,clearGi:reset})))throw Error('No frame presented')
     await previewStep()
   }
   if(first)r.freshCapture?.(clip)
@@ -473,6 +484,7 @@ async function resetSeries({seed,seat=0,commands=[],state,code}){
     window.baseGame=g
     window.g=next
   }
+  leavePast()
   g.reset(seed??world.game.seed,seat)
   for(const [i,cmd] of commands.entries()){
     g.command(JSON.stringify({seat,id:'sample-'+i,...cmd}))

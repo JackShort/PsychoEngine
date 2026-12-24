@@ -86,6 +86,7 @@ The region's `material` still sets density, viscosity, damping, tint, absorption
 - **Skipped ticks.** Gaps of up to 12 ticks keep the simulation and still release the exact amount of liquid. The motion itself advances by at most three ticks per drawn frame.
 - **Seeks, restores and lost devices.** The detailed state is never saved. After a longer jump, a rewind, a restore or a new device, the layer starts again from the committed state. A liquid returns at once with the right volume and shape. Smoke returns in its coarse shape, and flames need about a second to build up again.
 - **Film.** A film [steps the detailed layer on the way to each frame](../../docs/cinema.md#fire-splashes-and-foam), from rest up to 8 seconds before the shot, so flames and splashes are developed. A frame rendered by itself is the same as in the whole film.
+- **Stills and clips** [do the same](../../docs/cinema.md#stills-and-clips), so a still shows the fire that a player would see at that tick, and takes longer the later the tick, up to 8 seconds of play.
 - **Split screen.** The engine draws only one view per frame while a plugin with its own render passes is on. It refuses a `views` request with two entries. This is not specific to the detailed layer.
 
 ## Cost

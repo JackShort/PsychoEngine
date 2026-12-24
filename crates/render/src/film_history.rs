@@ -1,7 +1,8 @@
 //! Plugins such as detailed fire or a rough sea step a simulation on the GPU and show where it
 //! has come to. A film takes them there from rest before it draws an exposure, one tick at a
-//! time, and keeps what they had come to so that every pass goes on from the same state.
-use super::cinema::{Film, Run};
+//! time, and keeps what they had come to so that every pass goes on from the same state. A still
+//! and a clip go the same way and keep nothing, since each of their pictures goes on from the last.
+use super::cinema::Run;
 use super::*;
 use crate::plugin::{GpuCtx, HeldHistory, Kept, RenderStage};
 
@@ -93,22 +94,17 @@ impl PluginLead {
     }
 }
 
-fn started<'a>(film: &'a mut Option<Film>) -> JsResult<&'a mut PluginLead> {
-    film.as_mut().map(Film::plugins).ok_or_else(|| err("film not started"))
-}
-
 #[wasm_bindgen]
 impl Renderer {
     /// Whether a plugin shows at the game's tick what it has simulated on the GPU until then. The
     /// draws of the exposure then name the run as `filmHistory`.
     #[wasm_bindgen(js_name = filmHistory)]
     pub fn film_history(&mut self, game: &Game) -> bool {
-        let Some(film) = &mut self.film else { return false };
         let keeps = self.native_plugins.iter()
             .map(|p| p.keeps_history(game.run.plugin_state(p.id())))
             .collect::<Vec<_>>();
         let any = keeps.contains(&true);
-        let lead = film.plugins();
+        let lead = &mut self.plugin_lead;
         if lead.keeps != keeps {
             lead.keeps = keeps;
             lead.at = None;
@@ -122,7 +118,7 @@ impl Renderer {
     #[wasm_bindgen(js_name = filmHistoryOpen)]
     pub fn film_history_open(&mut self, shot: u32, from: u32, tick: u32, afresh: bool) -> JsResult<i32> {
         let (run, tick) = (Run(shot, from), i64::from(tick));
-        let lead = started(&mut self.film)?;
+        let lead = &mut self.plugin_lead;
         lead.clock += 1;
         let live = lead.at.filter(|p| !afresh && p.run == run && (p.tick < tick || p.drawn && p.tick == tick));
         let held = (0..lead.held.len())
@@ -136,25 +132,25 @@ impl Renderer {
                 place.tick = m.tick;
             }
             lead.at = Some(place);
-            self.put_history(held)?;
+            self.put_history(held);
         }
-        Ok(started(&mut self.film)?.at.map_or(-1, |p| p.tick as i32))
+        Ok(self.plugin_lead.at.map_or(-1, |p| p.tick as i32))
     }
 
     /// Step the plugins to the game's tick, from the one before, and draw nothing. `keep` holds
-    /// the result for the exposure at hand.
+    /// the result for the exposure at hand of a film.
     #[wasm_bindgen(js_name = filmHistoryStep)]
     pub fn film_history_step(&mut self, game: &Game, options: &str, keep: bool) -> JsResult<()> {
-        started(&mut self.film)?.advancing = true;
+        self.plugin_lead.advancing = true;
         // Between two samples of an exposure their light goes on.
         let light = (self.light_frame, self.generation);
         let outcome = self.draw(game, options);
         (self.light_frame, self.generation) = light;
-        let lead = started(&mut self.film)?;
+        let lead = &mut self.plugin_lead;
         lead.advancing = false;
         outcome?;
         let Place { run, tick, drawn } = lead.at.ok_or_else(|| err("the plugins did not step"))?;
-        if drawn || !keep && !on_stride(run, tick) {
+        if self.film.is_none() || drawn || !keep && !on_stride(run, tick) {
             return Ok(());
         }
         let mut commands = self.device.create_command_encoder(&Default::default());
@@ -175,8 +171,8 @@ impl Renderer {
 
 impl Renderer {
     /// Put the plugins where they were at a held moment, or at rest.
-    fn put_history(&mut self, held: Option<usize>) -> JsResult<()> {
-        let lead = started(&mut self.film)?;
+    fn put_history(&mut self, held: Option<usize>) {
+        let lead = &self.plugin_lead;
         let held = held.map(|i| &lead.held[i]);
         let extent = [self.targets.color.width, self.targets.color.height];
         let gpu = GpuCtx { device: &self.device, queue: &self.queue, hdr_format: HDR, depth_format: DEPTH, extent,
@@ -187,21 +183,19 @@ impl Renderer {
             HeldHistory::restore(held.map(|m| &m.plugins[i]), &self.device, &mut commands, &plugin.history());
         }
         self.queue.submit([commands.finish()]);
-        Ok(())
     }
 
-    /// The plugins that this draw of a film shows with their history. Without a run they start
+    /// The plugins that this draw shows with their history. Without a run they start
     /// again, as in any other draw.
     pub(super) fn film_history_draw(&mut self, game: &Game, run: Option<Run>) -> JsResult<Vec<bool>> {
-        let Some(film) = &mut self.film else { return Ok(vec![]) };
-        let lead = film.plugins();
+        let lead = &mut self.plugin_lead;
         let Some(run) = run else {
             lead.at = None;
             return Ok(vec![]);
         };
         let tick = i64::from(game.run.state.tick);
         lead.at.filter(|p| p.run == run && (p.tick == tick && p.drawn || p.tick + 1 == tick))
-            .ok_or_else(|| err(format!("the film did not step its plugins to tick {tick}")))?;
+            .ok_or_else(|| err(format!("the plugins were not stepped to tick {tick}")))?;
         lead.at = Some(Place { run, tick, drawn: true });
         Ok(lead.keeps.clone())
     }
@@ -209,9 +203,9 @@ impl Renderer {
     /// The part of a draw that steps the plugins by one tick.
     pub(super) fn advance_history(&mut self, game: &Game, f: &Frame, camera: &Camera, alpha: f32) -> JsResult<()> {
         let tick = game.run.state.tick;
-        let lead = started(&mut self.film)?;
+        let lead = &mut self.plugin_lead;
         let place = lead.at.filter(|p| Some(p.run) == camera.film_history && p.tick + 1 == i64::from(tick))
-            .ok_or_else(|| err(format!("the film cannot step its plugins to tick {tick}")))?;
+            .ok_or_else(|| err(format!("the plugins cannot be stepped to tick {tick}")))?;
         lead.at = Some(Place { tick: i64::from(tick), ..place });
         let keeps = lead.keeps.clone();
         let extent = [self.targets.color.width, self.targets.color.height];

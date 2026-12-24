@@ -3,7 +3,6 @@
 //! lens, lighting and screen-space effects are evaluated on the entire image.
 use super::*;
 use crate::{gpu_sim, particles};
-use super::film_history::PluginLead;
 use std::sync::Arc;
 use wgpu::BufferUsages as B;
 
@@ -13,7 +12,6 @@ pub(super) struct Film {
     resolve: ComputePipeline,
     channels: [BindGroup; 3],
     lead: Lead,
-    plugins: PluginLead,
 }
 
 /// Names a stretch of ticks that the simulation of cloth, hair and particles goes through in
@@ -64,11 +62,7 @@ impl Film {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.sum.size() as usize + 16 + self.lead.held.iter().map(Moment::bytes).sum::<usize>() + self.plugins.bytes()
-    }
-
-    pub(super) fn plugins(&mut self) -> &mut PluginLead {
-        &mut self.plugins
+        self.sum.size() as usize + 16 + self.lead.held.iter().map(Moment::bytes).sum::<usize>()
     }
 }
 
@@ -136,7 +130,7 @@ impl Renderer {
         });
         let resolve = cs(d, &shader, "accumulate");
         let channels = channels(d, &self.targets, &resolve, &sum, &params);
-        self.film = Some(Film{ sum, params, resolve, channels, lead: Lead::default(), plugins: PluginLead::default() });
+        self.film = Some(Film{ sum, params, resolve, channels, lead: Lead::default() });
         Ok(())
     }
 
