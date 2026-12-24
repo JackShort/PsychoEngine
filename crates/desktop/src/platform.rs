@@ -1087,17 +1087,13 @@ impl Platform {
     /// Tell the player of the saves that now lie on the disk.
     fn saved(&mut self) {
         for written in self.saving.written() {
-            match written.status {
-                Ok(status) if written.slot == "local" => {
-                    self.slot_available = true;
-                    self.last_saved = written.tick;
-                    self.persistence = status;
-                    if let (Some(_), Some(now)) = (&self.recovery, written.recovery) {
-                        self.recovery = now;
-                    }
+            written.tell(&mut self.persistence);
+            if written.status.is_ok() && written.slot == "local" {
+                self.slot_available = true;
+                self.last_saved = written.tick;
+                if let (Some(_), Some(now)) = (&self.recovery, written.recovery) {
+                    self.recovery = now;
                 }
-                Ok(_) => {}
-                Err(e) => self.persistence["error"] = json!(e),
             }
         }
     }

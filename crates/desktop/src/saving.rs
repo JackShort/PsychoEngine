@@ -22,6 +22,27 @@ pub struct Written {
     /// What `Saves::recovery` says now, if the job asked for it.
     pub recovery: Option<Option<Recovery>>,
 }
+impl Written {
+    /// Why the save is not on the disk. Without room or rights the store holds it in memory.
+    pub fn error(&self) -> Option<String> {
+        match &self.status {
+            Ok(status) => (status["mode"] != "persistent").then(|| status["reason"].as_str().unwrap_or_default().into()),
+            Err(reason) => Some(reason.clone()),
+        }
+    }
+    /// What a game hears of this save as `u.game.persistence`: the state of its own slot, and an
+    /// error of any slot until a later save is written. `told` in `web/storage.mjs` is the same.
+    pub fn tell(&self, persistence: &mut Value) {
+        if let (Ok(status), "local") = (&self.status, self.slot.as_str()) {
+            *persistence = status.clone();
+        }
+        let Some(fields) = persistence.as_object_mut() else { return };
+        match self.error() {
+            Some(error) => drop(fields.insert("error".into(), error.into())),
+            None => drop(fields.shift_remove("error")),
+        }
+    }
+}
 #[derive(Default)]
 struct Queue {
     waiting: Vec<Job>,
@@ -171,6 +192,37 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(new().open("local").unwrap()["tick"], 11);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_save_that_cannot_be_written_says_so() {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-unwritten-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let new = || Saves::new("game", "build", "sim", Store::new(&dir));
+        let saving = Saving::new(new());
+        let mut persistence = json!({"mode":"empty"});
+        let mut tell = |slot: &str, tick: u64| {
+            saving.save(job(slot, tick));
+            drop(saving.saves());
+            let written = saving.written();
+            written[0].tell(&mut persistence);
+            (written.len(), persistence["mode"].clone(), written[0].error(), persistence["error"].as_str().map(str::to_owned))
+        };
+        let unwritten = Some("Save available in this session only".to_owned());
+        assert_eq!(tell("camp", 1), (1, json!("empty"), None, None));
+        // A file where the folder was: nothing can be written there.
+        let folder = dir.join("storage");
+        std::fs::rename(&folder, dir.join("away")).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        assert_eq!(tell("camp", 2), (1, json!("empty"), unwritten.clone(), unwritten.clone()));
+        assert_eq!(tell("local", 2), (1, json!("memory"), unwritten.clone(), unwritten.clone()));
+        assert_eq!(saving.saves().open("camp").unwrap()["tick"], 2, "it is still there to load");
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(dir.join("away"), &folder).unwrap();
+        assert_eq!(new().open("camp").unwrap()["tick"], 1, "the older one is whole");
+        assert_eq!(tell("camp", 3), (1, json!("memory"), None, None), "a save that was written ends the message");
+        assert_eq!(tell("local", 3), (1, json!("persistent"), None, None));
+        assert_eq!(new().open("camp").unwrap()["tick"], 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
