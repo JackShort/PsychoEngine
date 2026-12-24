@@ -75,6 +75,17 @@ The player catches these failures in error scopes, so none of them reaches `erro
 
 Each entry also has `offered`, whether the adapter offers ray queries, and a `reason` holding wgpu's error, the switch for `switched off`, or why they were `passed over`. For tests, `PSYCHOENGINE_RAY_QUERY=fail-device`, `fail-pipeline` or `fail-build` makes that step fail on purpose: the device request asks for a texture limit no adapter meets, the pipeline gets a type error, or the build reads past the end of its vertices.
 
+### Ray queries on Windows
+
+On Vulkan and Direct3D 12 the player uses ray queries for the probes and the forward pass. Measured on an RTX 4090 Laptop with Windows 11, both pay:
+
+- The probe update takes a sixth to a third of the walk's time on Vulkan and about half of it or less on Direct3D 12. That saves 0.04 to 0.21 ms a frame.
+- In the forward pass they save the most where many surfaces reflect: 3.6 ms a frame on Vulkan and 1.5 ms on Direct3D 12 in the showcase. In a large scene with hardly any reflections they cost 0.26 ms on Vulkan.
+- They take up to 45 MiB more of the card's memory, not the gigabytes they take on a Mac.
+- On Direct3D 12 the first frame of the courtyard comes about 0.9 s later. On Vulkan it does not.
+
+See [the measurements](#measurements).
+
 ## What is traced
 
 The trees hold the resident coarse geometry of the level, gathered when it loads. The shape of each model's tree comes cooked in the package (see [cooked tree shapes](#cooked-tree-shapes)); the builder in `crates/art/src/trace.rs` builds any tree the package does not describe.
@@ -342,6 +353,19 @@ The figures of the first table are also from before the forward pass could trace
 
 The two draw the same scene. Held to 30 frames a second, so that both had drawn equally many frames, captures of the reflections fixture and the showcase were 0.01 to 2.3 steps of 255 apart, and at most 0.4 percent of the pixels differed by more than 8 steps.
 
+On Windows 11 with an RTX 4090 Laptop, the desktop renderer drew three scenes at 2560 × 1440 without a window, each variant three times in a process of its own. The figures are medians of the runs at about 2.3 GHz with the camera still, and a slowly moving camera gave the same differences. "Probes only" leaves the forward pass to the walk. With the walk the frame also holds the [pass for glossy surfaces](#a-pass-for-glossy-surfaces), which takes 0.2 to 0.7 ms in the first two scenes. The large scene has 192 placements of 16 models with 79,616 triangles.
+
+| Scene, back end | Probes, walk → ray queries | Forward pass, walk → ray queries | Frame, walk → probes only → both | Card memory, walk → both |
+| --- | --- | --- | --- | --- |
+| Courtyard, Vulkan | 0.28 → 0.07 ms | 3.10 → 2.99 ms | 6.94 → 6.59 → 6.02 ms | 846 → 889 MiB |
+| Courtyard, Direct3D 12 | 0.18 → 0.08 ms | 2.71 → 3.34 ms | 6.66 → 6.45 → 6.57 ms | 990 → 998 MiB |
+| Showcase, Vulkan | 0.12 → 0.04 ms | 5.96 → 3.40 ms | 12.47 → 12.39 → 8.85 ms | 843 → 886 MiB |
+| Showcase, Direct3D 12 | 0.08 → 0.05 ms | 4.60 → 3.73 ms | 10.45 → 10.51 → 8.95 ms | 1,085 → 995 MiB |
+| Large scene, Vulkan | 0.22 → 0.04 ms | 1.94 → 2.20 ms | 5.11 → 4.88 → 5.12 ms | 1,115 → 1,160 MiB |
+| Large scene, Direct3D 12 | about 0.25 → 0.06 ms | not comparable | not comparable | 1,244 → 1,252 MiB |
+
+The large scene has one run each at full clock on Vulkan. On Direct3D 12 the card never reached it there, and its clock differed from run to run, so only the probes, whose difference is far larger, can be told apart. With the shaders cached, the first frame of the courtyard came after 1.9 to 2.3 s with ray queries and 2.3 to 2.4 s with the walk on Vulkan, and after 5.4 to 5.6 s and 4.3 to 4.8 s on Direct3D 12. In the other scenes it varied more between runs than between variants.
+
 The hardware saves less than the traced share of the pass, which the browser measured at 0.33 to 0.39 ms in the courtyard: each probe ray still walks the box hierarchy in software first, and lights its hit with the sun's shadow, the lamps and the probe field, none of which the ray query replaces. The forward pass does not change, since its traced reflections and lamp shadows still walk. The ray-query row buffer takes 553 KB and 926 KB on top of the walk's rows, which stay in the occluder buffer for the forward pass; the acceleration structures' own memory is not reported. The compact profile, with nothing traced, builds an empty top-level structure and draws without errors.
 
 These times are from before the probes learned to [rest](bounce-light.md#rest-and-wake). The indirect pass then traced 27,504 probe rays and 2,400 box reflection probe rays a frame on the standard profile, whichever representation was on. A still scene now takes about 1,900 probe rays; traced, each ray also walks the triangle hierarchy, and each that ends on a traced surface reads the probe field there. In the forward pass a traced reflection lights its hit with the sun and its shadow, every lamp and the probe field, and each lamp with proxy shadows casts one shadow ray. Switching traced lamp shadows off alone took about 0.07 ms off the indirect pass in the showcase and in the lighting-depth fixture, whose lamps have proxy shadows. In the forward pass the difference was within run-to-run noise. The courtyard's lamps all have shadow maps.
@@ -356,7 +380,7 @@ These times are from before the probes learned to [rest](bounce-light.md#rest-an
 - Screen-space near-field SSGI only sees geometry present in the current depth buffer; off-screen emitters and occluded surfaces continue to come from the coarse DDGI probe field.
 - A traced reflection takes one ray, or one for four pixels in the pass for glossy surfaces, and the traced hit is lit without its own specular response.
 - Box hits and traced hits are separate walks on the software path, so a ray pays for both.
-- Hardware ray queries are native desktop only (`EXPERIMENTAL_RAY_QUERY`); browsers keep the portable compute/fragment software walk. Updated hardware timings for forward ray queries, TLAS refit, 3D froxel RIS, and SSGI have not yet been measured on desktop/browser GPUs.
+- Hardware ray queries are native desktop only (`EXPERIMENTAL_RAY_QUERY`); browsers keep the portable compute/fragment software walk. TLAS refit, 3D froxel RIS, and SSGI have not yet been timed on desktop/browser GPUs, nor ray queries on AMD and Intel cards or on Linux.
 
 ## Verification
 
