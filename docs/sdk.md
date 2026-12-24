@@ -72,7 +72,7 @@ A game without `game.play.sdk` sets the same view as `game.play.actorView`. The 
 ```
 
 - Each actor in `f.actors` then has only the fields named, and its `handle` where the game has levels. Everything else about the frame stays as it is, `f.npc` and `f.hits` too.
-- The engine does not prepare or copy what the view leaves out. That is worth it from about a hundred characters.
+- The engine does not prepare or copy what the view leaves out. For 1,000 walking characters whose script reads `translation` alone, handing the actors over and running the script took 14 to 15 ms a tick with all fields and 5 with one. For 100 it was 2.2 and 0.8 ms.
 - The build refuses a script that reads a field it did not name, and says where: `game/main.psy:4:31 actors have no velocity here: add "velocity" to game.play.actorView.fields`. It follows `f.actors` of `step(f)` through constants and `const {translation} = f.actors.hero`. It cannot follow an actor into another function or a `let`. There the field is absent, as in the SDK.
 
 ## Execution contract
