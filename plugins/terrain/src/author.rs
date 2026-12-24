@@ -1,4 +1,4 @@
-//! `TerrainPlugin: AuthorPlugin` registration for UE6-aligned Mesh Terrain commands.
+//! `TerrainPlugin: AuthorPlugin` registration for Mesh Terrain commands.
 
 use crate::TerrainPlugin;
 use crate::cache::TerrainPlan;
@@ -469,7 +469,7 @@ pub fn command_defs() -> Vec<CommandDef> {
             effect: "edit",
             signature: "base spec:object requestKey?",
             result: "revision details:object",
-            summary: "Author or update a non-destructive UE6-aligned Partitioned 3D Mesh Terrain recipe (bounds, named semantic regions, triplanar material palette, and ordered modifiers for landforms, GPU erosion, pads, roads, rivers, caves, arches, overhangs, booleans, remeshing, and weight rules).",
+            summary: "Author or update a non-destructive Partitioned 3D Mesh Terrain recipe (bounds, named semantic regions, triplanar material palette, and ordered modifiers for landforms, GPU erosion, pads, roads, rivers, caves, arches, overhangs, booleans, remeshing, and weight rules).",
             handler: build_handler(),
         },
         CommandDef {
@@ -668,7 +668,7 @@ impl AuthorPlugin for TerrainPlugin {
                 "spec".to_string(),
                 json!({
                     "type": "object",
-                    "description": "UE6-aligned Partitioned 3D Mesh Terrain recipe with bounds, partitionSize, resolution, materials, named semantic regions, and ordered non-destructive modifiers.",
+                    "description": "Partitioned 3D Mesh Terrain recipe with bounds, partitionSize, resolution, materials, named semantic regions, and ordered non-destructive modifiers.",
                     "required": ["id", "bounds"],
                     "properties": {
                         "id": { "type": "string" },

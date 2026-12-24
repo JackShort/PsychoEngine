@@ -27,7 +27,7 @@ pub struct Config {
     pub state_schema:Option<Schema>,
     /// Preserve binary32 payloads across the VM and typed extension boundary.
     #[serde(skip_serializing_if="std::ops::Not::not")]pub preserve_f32:bool,
-    /// Opt into UE6-style Scene Graph traversal, hierarchy-scoped events and uniform subtree simulation.
+    /// Opt into Scene Graph traversal, hierarchy-scoped events and uniform subtree simulation.
     #[serde(skip_serializing_if="std::ops::Not::not")]pub scene_graph:bool,
     #[serde(skip_serializing_if="Option::is_none")]pub actor_view:Option<ActorView>,
     pub components:Map<String,Schema>,

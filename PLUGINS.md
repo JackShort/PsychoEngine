@@ -109,7 +109,7 @@ Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register
 | `pe-navigation` | `plugins/navigation` | `navigation` | Optional (`is_used`) | 3D walk-mesh baking, dynamic blocker rebaking, traversal links, and crowd avoidance |
 | `pe-npc` | `plugins/npc` | `npc` | Optional (`is_used`) | Vision/hearing perception, fact memory, declarative policies, and scored claimable spots |
 | `pe-ui` | `plugins/ui` | `ui` | Optional (`is_used`) | Portable Psychoscript JSX/CSS layout, typography, world billboards, and 3D diegetic panels |
-| `pe-terrain` | `plugins/terrain` | `terrain` | Author-only (0 B) | UE6-aligned Partitioned 3D Mesh Terrain: landforms, GPU erosion, 3D SDF caves/arches/overhangs, pads/roads/rivers/lakes, triplanar PBR, and topographic inspection |
+| `pe-terrain` | `plugins/terrain` | `terrain` | Author-only (0 B) | Partitioned 3D Mesh Terrain: landforms, GPU erosion, 3D SDF caves/arches/overhangs, pads/roads/rivers/lakes, triplanar PBR, and topographic inspection |
 | `pe-pcg` | `plugins/pcg` | `pcg` | Author-only (0 B) | Curves, sweeps, polygons, 3D terrain-aware scatter/PCG graphs, 2D→3D walkable interiors, and collision fitting |
 | `pe-importers` | `plugins/importers` | `importers` | Author-only (0 B) | Interchange model/texture/FBX/glTF/USD/KTX2/Draco importers, character assembly, and Fab provenance |
 | `pe-cinema` | `plugins/cinema` | `cinema` | Author-only (0 B) | Offline multi-shot timelines, focus solving, actor direction, and OpenEXR/MP4/WebM/WAV film delivery |

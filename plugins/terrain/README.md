@@ -1,6 +1,6 @@
 # `pe-terrain` — Partitioned 3D Mesh Terrain Plugin
 
-UE6-aligned, agent-native **Partitioned 3D Mesh Terrain** authoring plugin for PsychoEngine. Compiles declarative JSON modifier stacks into watertight spatial `VMD1` `.model` mesh partitions, deduplicated 4-layer world-space triplanar PBR `MaterialInstance`s, and static `Shape::Mesh` colliders.
+Agent-native **Partitioned 3D Mesh Terrain** authoring plugin for PsychoEngine. Compiles declarative JSON modifier stacks into watertight spatial `VMD1` `.model` mesh partitions, deduplicated 4-layer world-space triplanar PBR `MaterialInstance`s, and static `Shape::Mesh` colliders.
 
 - **Author-only Tier-1 crate**: Links into `pe` (`author` feature). Shipped game players (`crates/player` `.wasm` and `crates/desktop`) link **0 bytes** of `pe-terrain` code.
 - **GPU erosion isolation**: `crates/pe` stays 100% `wgpu`-free; WGSL compute erosion dispatches transparently to the warm headless `psychoengine-player --preview-worker` (with bit-for-bit scalar CPU fallback).

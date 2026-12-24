@@ -1,5 +1,5 @@
 #![deny(clippy::all)]
-//! End-to-end integration tests for Phase 1 UE6-aligned Partitioned 3D Mesh
+//! End-to-end integration tests for Phase 1 Partitioned 3D Mesh
 //! Terrain (`pe-terrain`): VMD1 chunk cooking, deduplicated programmable
 //! triplanar materials, static `Shape::Mesh` collision + `pe-navigation`
 //! walk-mesh routing across partition seams, and headless native GPU
