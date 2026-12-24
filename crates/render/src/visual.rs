@@ -802,6 +802,15 @@ impl Shown {
     }
 }
 /// How often a piece has lately changed what a lamp sees of it.
+/// How far limbs, loose pieces and cloth may get in one frame, in metres. Only
+/// the pace at which small shadows of lamps follow them depends on it.
+const STRIDE: f32 = 0.1;
+/// How far a surface within `radius` of a rigid model got at most.
+fn travelled(from: Mat4, to: Mat4, radius: f32) -> f32 {
+    let turn = [(from.x_axis, to.x_axis), (from.y_axis, to.y_axis), (from.z_axis, to.z_axis)];
+    let turn = turn.map(|(a, b)| (a - b).length() / b.length().max(1e-6)).into_iter().fold(0f32, f32::max);
+    (from.w_axis - to.w_axis).length() + 2. * turn * radius
+}
 #[derive(Clone, Copy, Default)]
 struct Stir {
     stamp: u64,
@@ -3354,17 +3363,21 @@ impl Planner {
                                 piece_stamp = still_stamp;
                             }
                             let gust = u64::from(self.wind.to_bits()) << 32 | u64::from(self.wind_clock.to_bits());
+                            let turns = part_rigged || broken.is_some() || morph != 0 || has_pres_sim || has_wpo;
+                            let can = turns || root.controller.is_some();
                             let caster = crate::shadows::Caster {
                                 center: reach.center(),
                                 radius,
                                 stamp: still_stamp,
                                 sway: if wind_moving { gust } else { 0 },
                                 cut: lamp_cut,
+                                step: if rests { 0. } else if turns { STRIDE } else { travelled(old, matrix, radius) },
                             };
                             // What sways has turns of its own. An exposure of a
                             // film may not depend on earlier ones.
-                            let can = part_rigged || root.controller.is_some() || morph != 0 || has_pres_sim || has_wpo;
-                            if can && !wind_moving && !self.filming && part.stirs[i].moves(still_stamp) {
+                            // The pieces of a broken model are movers from the first moment on.
+                            let moves = part.stirs[i].moves(still_stamp) || broken.is_some();
+                            if can && !wind_moving && !self.filming && moves {
                                 radius = -radius;
                                 self.shadow_movers.push(caster);
                             } else {

@@ -45,9 +45,11 @@ const CARRIED: f32 = 2e-3;
 /// Frames in a row that the view must need at most half of the atlas
 /// before it shrinks. Growing waits for no more than the next frame.
 pub const SHRINK_FRAMES: u32 = 120;
-/// Frames after which a face whose casters sway goes before all others that
+/// Frames after which a face that shows older depth goes before all others that
 /// wait for the same reason, however small it is on screen.
 pub const LATE: u64 = 8;
+/// How far moving casters get on screen, in pixels, before their shadow follows.
+const STEP: f32 = 0.5;
 
 /// Atlas and update limits of one graphics profile.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -121,6 +123,9 @@ pub struct Caster {
     pub sway: u64,
     /// Whether it draws clusters, whose detail follows the camera.
     pub cut: bool,
+    /// How far any of it got since the last frame, at most, in metres. Only
+    /// moving casters are asked for it.
+    pub step: f32,
 }
 /// Which cut a face draws its clustered casters from.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -168,10 +173,10 @@ pub struct Key {
     pub sway: u64,
 }
 impl Key {
-    /// Whether depth drawn for this key still serves `now`: all but the
-    /// sway of the casters is the same.
+    /// Whether depth drawn for this key can stand in for `now` until its turn:
+    /// the lamp is where it was, and only casters around it have changed.
     fn serves(&self, now: &Key) -> bool {
-        Key { sway: now.sway, ..*self } == *now
+        Key { sway: now.sway, group: now.group, ..*self } == *now
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,6 +209,10 @@ pub struct Entry {
     /// that are drawn over it.
     shown: Option<Key>,
     shown_actors: u64,
+    /// How far moving casters got on screen since they were last drawn, in
+    /// pixels, and the generation of that.
+    drift: f32,
+    composed: u64,
     /// Generation in which the depth it shows last matched its casters' sway.
     exact: u64,
     seen: u64,
@@ -220,8 +229,8 @@ pub struct Entry {
 pub enum State {
     Proxy,
     Cached,
-    /// Its depth is as old as the last turn it had, and only the wind has
-    /// moved its casters since.
+    /// Its depth is as old as the last turn it had. Its casters have changed
+    /// or moved since.
     Held,
     Updated,
     Composed,
@@ -233,11 +242,16 @@ impl Entry {
     }
     /// The static depth this face can show without a new draw: under its
     /// tile, or in the cache for one that moving casters are drawn over. With
-    /// `hold` it may be behind the wind.
+    /// `hold` it may be behind its casters.
     fn kept(&self, now: &Key, cache: bool, hold: bool) -> Option<Key> {
         let fits = |k: &Key| k == now || (hold && k.serves(now));
         let bare = !cache || (self.actors, self.shown_actors) == (0, 0);
         self.shown.filter(|k| bare && fits(k)).or(self.drawn.filter(|k| cache && fits(k)))
+    }
+    /// Whether its tile has a picture that can stay until its turn. It is of
+    /// this lamp, and what has changed since are casters.
+    fn shows(&self, now: &Key, hold: bool) -> bool {
+        hold && self.shown.is_some_and(|k| k.serves(now))
     }
 }
 /// One face to draw this frame. `slot` names its pose uniform.
@@ -537,6 +551,7 @@ struct Request {
     scale: f32,
     want: u8,
     actors: u64,
+    step: f32,
     cut: bool,
 }
 
@@ -923,9 +938,11 @@ impl Plan {
                 }
             }
             let mut moving = [0u64; 6];
+            let mut steps = [0f32; 6];
             for c in actors.iter().filter(|c| c.center.distance_squared(origin) <= (c.radius + 0.001 + range).powi(2)) {
                 for face in faces(c) {
                     moving[face] = (moving[face].wrapping_mul(1099511628211) ^ c.stamp ^ c.sway).max(1);
+                    steps[face] = steps[face].max(c.step);
                     cut[face] |= c.cut;
                 }
             }
@@ -938,7 +955,7 @@ impl Plan {
                 let score = importance
                     * (1.3 + axis.dot(face_direction))
                     * if starved { 1.18 } else if prev.is_some() { 1.1 } else { 1. };
-                out.push(Request { key, origin, axis, range, half, importance: score, scale, want, actors: moving[face as usize], cut: cut[face as usize] });
+                out.push(Request { key, origin, axis, range, half, importance: score, scale, want, actors: moving[face as usize], step: steps[face as usize], cut: cut[face as usize] });
             }
         }
         out
@@ -968,6 +985,8 @@ impl Plan {
                 drawn: None,
                 shown: None,
                 shown_actors: 0,
+                drift: 0.,
+                composed: 0,
                 exact: 0,
                 seen: 0,
                 cut: false,
@@ -1010,6 +1029,7 @@ impl Plan {
             }
             (e.key, e.axis, e.range, e.half, e.near) = (r.key, r.axis, r.range, r.half, near_plane(r.range));
             (e.importance, e.scale, e.want, e.actors, e.cut, e.seen) = (r.importance, r.scale, r.want, r.actors, r.cut, self.generation);
+            e.drift += r.step * r.scale;
             next.push(e);
         }
         // Parked faces keep their depth, the least recently seen first out.
@@ -1092,51 +1112,87 @@ impl Plan {
             }
         }
     }
-    /// The faces whose turn it is among those that show older depth, and
-    /// whether they wait for other detail alone. They get the static draws
-    /// left over by faces that have nothing to show, so neither wind nor new
-    /// detail ever costs a face its shadow.
+    /// The faces whose turn it is to draw their still casters among those that
+    /// show older depth, and whether they wait for other detail alone. They get
+    /// the static draws left over by faces that have nothing to show, so no
+    /// change around a lamp ever costs it its shadow.
     ///
-    /// Where casters sway, a shadow steps farther the longer it waits and the
-    /// closer it is, and the face that may take the largest step on screen
-    /// goes first. The importance says nothing of that: it favours the faces
-    /// that light what the camera looks at, and all faces of a lamp step alike.
-    /// Faces whose clustered casters have other detail by now follow, those
-    /// with the oldest depth first. Whichever has waited for long goes ahead.
+    /// A shadow steps farther the longer it waits and the closer it is, and the
+    /// face that may take the largest step on screen goes first, faces around
+    /// which a caster has changed before those where casters only sway. The
+    /// importance says nothing of that: it favours the faces that light what the
+    /// camera looks at, and all faces of a lamp step alike. Faces whose clustered
+    /// casters have other detail by now follow, those with the oldest depth
+    /// first. Of all that casters did not change, one that has waited for long
+    /// goes ahead.
     ///
-    /// Also says how many are left that wait for detail.
-    fn turns(&self, requested: usize) -> (Vec<(usize, bool)>, usize) {
+    /// Also says how many draws are left for faces with nothing to show, and
+    /// how many faces are left that wait for a change or for detail.
+    fn turns(&self, requested: usize) -> (Vec<(usize, bool)>, usize, usize) {
         // The faces of one round share a cut.
         let round = self.detail.rests || self.generation >= self.refreshed_at + Self::ROUND;
         let (mut empty, mut due) = (0, vec![]);
         for (i, e) in self.entries[..requested].iter().enumerate().filter(|(_, e)| e.tile.is_some()).take(VIEWS) {
             let now = e.wanted(e.tile.unwrap());
             let gap = (e.origin.distance(self.look.eye) - e.range).max(0.);
-            match e.kept(&now, self.cache, self.hold) {
+            let kept = e.kept(&now, self.cache, self.hold);
+            let wait = self.generation - e.exact;
+            let rank = |changed: bool| (i, false, changed, (wait >= LATE).then_some(wait), wait as f32 * e.scale);
+            match kept {
+                None if e.shows(&now, self.hold) => due.push(rank(true)),
                 None => empty += 1,
-                Some(k) if k != now => {
-                    let wait = self.generation - e.exact;
-                    due.push((i, false, (wait >= LATE).then_some(wait), wait as f32 * e.scale));
-                }
+                Some(k) if k != now => due.push(rank(k.group != now.group)),
                 Some(_) if round && e.cut && e.look.outdated(&self.look, self.detail.rests, gap) => {
                     let wait = self.generation - e.look.drawn;
-                    due.push((i, true, (wait >= Look::LONG).then_some(wait), 0.));
+                    due.push((i, true, false, (wait >= Look::LONG).then_some(wait), 0.));
                 }
                 _ => {}
             }
         }
         let drawn = |i: usize| self.entries[i].look.drawn;
-        due.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.total_cmp(&a.3)).then(drawn(a.0).cmp(&drawn(b.0))));
-        let later = due.split_off(self.budget.statics.saturating_sub(empty).min(due.len()));
-        (due.into_iter().map(|d| (d.0, d.1)).collect(), later.iter().filter(|d| d.1).count())
+        due.sort_by(|a, b| b.2.cmp(&a.2).then(b.3.cmp(&a.3)).then(b.4.total_cmp(&a.4)).then(drawn(a.0).cmp(&drawn(b.0))));
+        let empty = empty.min(self.budget.statics);
+        let later = due.split_off((self.budget.statics - empty).min(due.len()));
+        (due.into_iter().map(|d| (d.0, d.1)).collect(), empty, later.iter().filter(|d| d.1 || d.2).count())
+    }
+    /// The faces that draw their moving casters over the depth they have. First
+    /// those that can show nothing meanwhile, then those whose casters got
+    /// farthest on screen since. A lamp nearby follows in every frame, and one
+    /// far away, whose shadow is small, takes a new picture every few frames.
+    /// What casters changed without a move, such as one of them being gone,
+    /// weighs more the longer it waits.
+    ///
+    /// `drawn` faces draw everything in this frame. Also says how many are left.
+    fn movers(&self, requested: usize, drawn: usize, turns: &[(usize, bool)]) -> (Vec<usize>, usize) {
+        if !self.cache {
+            return (vec![], 0);
+        }
+        let mut due = vec![];
+        for (i, e) in self.entries[..requested].iter().enumerate().filter(|(_, e)| e.tile.is_some()).take(VIEWS) {
+            let now = e.wanted(e.tile.unwrap());
+            let Some(kept) = e.kept(&now, true, self.hold) else { continue };
+            if (e.actors == e.shown_actors && e.shown == Some(kept)) || turns.iter().any(|t| t.0 == i) {
+                continue;
+            }
+            let shows = e.shows(&now, self.hold);
+            let wait = (self.generation - e.composed) as f32 / LATE as f32;
+            let step = e.drift.max(STEP * wait);
+            if !shows || e.shown != Some(kept) || e.actors == 0 || step >= STEP {
+                due.push((i, !shows, step));
+            }
+        }
+        due.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.total_cmp(&a.2)));
+        let later = due.split_off(self.budget.composed.saturating_sub(drawn).min(due.len()));
+        (due.into_iter().map(|d| d.0).collect(), later.len())
     }
     /// Choose this frame's draws within the budget and fill the book.
     fn schedule(&mut self) {
         let requested = self.entries.iter().take_while(|e| e.seen == self.generation);
         let count = requested.count();
         self.cache |= self.entries[..count].iter().any(|e| e.actors != 0 && e.tile.is_some());
-        let (turns, later) = self.turns(count);
-        self.waiting = later;
+        let (turns, empty, later) = self.turns(count);
+        let (movers, behind) = self.movers(count, empty + turns.len(), &turns);
+        self.waiting = later + behind;
         let mut slot = 0;
         for i in 0..count {
             let e = &mut self.entries[i];
@@ -1148,20 +1204,25 @@ impl Plan {
             }
             let now = e.wanted(tile);
             let kept = e.kept(&now, self.cache, self.hold);
-            let room = self.updates.len() < self.budget.statics && (!self.cache || self.compositions.len() < self.budget.composed);
-            if kept.is_none() && !room {
-                self.waiting += 1;
-                continue;
-            }
+            let shows = e.shows(&now, self.hold);
+            let room = self.updates.len() < self.budget.statics;
             let turn = turns.iter().find(|t| room && t.0 == i);
-            let fresh = kept.is_none() || turn.is_some();
-            let compose = self.cache && (fresh || e.actors != e.shown_actors || e.shown != kept);
-            if compose && self.compositions.len() >= self.budget.composed {
+            let fresh = turn.is_some() || (kept.is_none() && !shows && room);
+            let compose = self.cache && (fresh || movers.contains(&i));
+            // It goes on with what its tile shows.
+            let behind = !fresh && (kept.is_none() || (self.cache && !compose && (e.actors != e.shown_actors || e.shown != kept)));
+            if behind && !shows {
                 self.waiting += 1;
                 continue;
             }
             let draw = Draw { slot, tile, clip: e.key.clip, axis: e.axis, volume: Volume::new(&e.key.clip, e.origin, e.range, e.half) };
-            let depth = if fresh { Some(now) } else { kept };
+            let depth = if fresh {
+                Some(now)
+            } else if behind {
+                e.shown
+            } else {
+                kept
+            };
             if turn.is_some_and(|t| t.1) {
                 self.refreshed += 1;
                 self.refreshed_at = self.generation;
@@ -1176,21 +1237,23 @@ impl Plan {
             if compose {
                 self.compositions.push(draw);
                 e.shown_actors = e.actors;
+                (e.drift, e.composed) = (0., self.generation);
             }
+            let late = behind || depth != Some(now);
             e.state = if fresh {
                 State::Updated
             } else if compose {
                 State::Composed
-            } else if depth == Some(now) {
-                State::Cached
-            } else {
+            } else if late {
                 State::Held
+            } else {
+                State::Cached
             };
             if depth == Some(now) {
                 e.exact = self.generation;
             }
             self.hits += (e.state == State::Cached) as usize;
-            self.held += (depth != Some(now)) as usize;
+            self.held += late as usize;
             if fresh || compose {
                 e.shown = depth;
                 slot += 1;
@@ -1419,7 +1482,7 @@ mod tests {
     fn retain_depth_for_color_changes_and_discard_moving_casters() {
         let mut p = plan(&[("entry", Shadow::Map)], Tier::Standard);
         let mut lights = [lamp(0.)];
-        let mut objects = [Caster { center: Vec3::Y, radius: 0.5, stamp: 3, sway: 0, cut: false }];
+        let mut objects = [Caster { center: Vec3::Y, radius: 0.5, stamp: 3, sway: 0, cut: false, step: 1. }];
         run(&mut p, &lights, &objects, &[]);
         // Faces looking at the camera's side of the room come first.
         assert_eq!((p.updates.len(), p.hits, p.requested), (4, 0, 6));
@@ -1428,7 +1491,7 @@ mod tests {
         film.film();
         assert!(film.slots() >= 6);
         for sway in 0..3 {
-            let plant = [Caster { center: Vec3::Y, radius: 0.5, stamp: 10, sway, cut: false }];
+            let plant = [Caster { center: Vec3::Y, radius: 0.5, stamp: 10, sway, cut: false, step: 1. }];
             run(&mut film, &lights, &plant, &[]);
             assert_eq!((film.updates.len(), film.views), (6, 6));
             // Its atlas has its size from the first picture on.
@@ -1453,7 +1516,7 @@ mod tests {
         let mut p = plan(&[("a", Shadow::Map), ("b", Shadow::Map)], Tier::Standard);
         let mut lights = [lamp(-1.), lamp(1.)];
         // Clusters around the first lamp, whole pieces around the other.
-        let casters = [(-1., true), (1., false)].map(|(x, cut)| Caster { center: vec3(x, 1., 0.), radius: 0.5, stamp: 3, sway: 0, cut });
+        let casters = [(-1., true), (1., false)].map(|(x, cut)| Caster { center: vec3(x, 1., 0.), radius: 0.5, stamp: 3, sway: 0, cut, step: 1. });
         let mut view = camera();
         for _ in 0..4 {
             look(&mut p, &lights, &casters, &[], &view);
@@ -1491,7 +1554,7 @@ mod tests {
         assert_eq!((p.views, p.hits), (all, all));
         assert!(p.entries.iter().filter(|e| e.cut).all(|e| e.look.turn == 5));
         // With actors about, the static depth under them is what gets redrawn.
-        let actor = [Caster { center: vec3(-1., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false }];
+        let actor = [Caster { center: vec3(-1., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
         for _ in 0..4 {
             look(&mut p, &lights, &casters, &actor, &view);
         }
@@ -1506,7 +1569,7 @@ mod tests {
         // Wind around the other lamp takes every draw. New detail still gets
         // its turn before long, and no face loses its shadow.
         lights[1].pos_radius[0] = 9.;
-        let mut casters = [casters[0], Caster { center: vec3(9., 1., 0.), radius: 2., stamp: 3, sway: 0, cut: false }];
+        let mut casters = [casters[0], Caster { center: vec3(9., 1., 0.), radius: 2., stamp: 3, sway: 0, cut: false, step: 1. }];
         view.eye.x = 4.;
         for _ in 0..12 {
             look(&mut p, &lights, &casters, &[], &view);
@@ -1637,8 +1700,8 @@ mod tests {
     fn actors_compose_over_cached_static_depth() {
         let mut p = plan(&[("bulb", Shadow::Map)], Tier::Standard);
         let lights = [lamp(0.)];
-        let walls = [Caster { center: vec3(1., 1., 0.), radius: 0.2, stamp: 12, sway: 0, cut: false }];
-        let mut actor = [Caster { center: vec3(0., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false }];
+        let walls = [Caster { center: vec3(1., 1., 0.), radius: 0.2, stamp: 12, sway: 0, cut: false, step: 1. }];
+        let mut actor = [Caster { center: vec3(0., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
         for _ in 0..3 {
             run(&mut p, &lights, &walls, &[]);
         }
@@ -1674,7 +1737,7 @@ mod tests {
         let p = plan(&[("a", Shadow::Map), ("b", Shadow::Map), ("far", Shadow::Map)], Tier::Standard);
         let mut far = lamp(0.);
         far.pos_radius[2] = -30.;
-        (p, [lamp(-2.), lamp(2.), far], [Caster { center: vec3(0., 0., -15.), radius: 24., stamp: 5, sway: 0, cut: false }])
+        (p, [lamp(-2.), lamp(2.), far], [Caster { center: vec3(0., 0., -15.), radius: 24., stamp: 5, sway: 0, cut: false, step: 1. }])
     }
     #[test]
     fn swaying_casters_keep_every_face_and_all_take_turns() {
@@ -1714,39 +1777,105 @@ mod tests {
         }
     }
     #[test]
-    fn a_changed_caster_is_never_shown_from_held_depth() {
+    fn a_changed_caster_keeps_its_shadow_until_its_turn() {
         let (mut p, lights, plants) = bed();
-        let mut casters = [plants[0], Caster { center: vec3(-2., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false }];
+        let mut casters = [plants[0], Caster { center: vec3(-2., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false, step: 0. }];
         for frame in 1..20 {
             casters[0].sway = frame;
             run(&mut p, &lights, &casters, &[]);
         }
         let all = p.requested;
         assert_eq!(p.views, all);
-        // The post under the first lamp moves in every frame and takes every
-        // draw. Its faces without one show proxies and no older depth. The
-        // plants of the other lamps stand still meanwhile.
-        let mut short = 0;
+        // The post under the first lamp changes in every frame and takes every
+        // draw. The lamp's faces take turns, and none goes without a shadow.
+        // The plants of the other lamps stand still meanwhile.
+        let mut longest = 0;
         for frame in 20..60 {
             casters[0].sway = frame;
             casters[1].stamp = frame;
             run(&mut p, &lights, &casters, &[]);
-            let reached = p.entries.iter().filter(|e| e.key.lamp == 0).collect::<Vec<_>>();
-            assert!(reached.len() > 4 && reached.iter().any(|e| e.state == State::Updated));
-            for e in reached {
-                let touched = touches_face(casters[1].center - e.origin, 1.001, e.key.face as usize);
-                assert!(!touched || matches!(e.state, State::Updated | State::Proxy), "{:?}", e.state);
-                short += (e.state == State::Proxy) as usize;
+            assert_eq!((p.views, p.updates.len()), (all, 4));
+            for e in p.entries.iter().filter(|e| e.key.lamp == 0) {
+                if touches_face(casters[1].center - e.origin, 1.001, e.key.face as usize) {
+                    longest = longest.max(p.generation - e.exact);
+                }
             }
-            assert!(p.entries.iter().filter(|e| e.key.lamp != 0).all(|e| e.valid));
-            assert!(p.updates.len() <= 4);
         }
-        assert!(short > 0);
+        assert!((1..=2).contains(&longest), "{longest}");
+        // Once it rests, all have what it is now.
+        for _ in 0..all {
+            run(&mut p, &lights, &casters, &[]);
+        }
+        assert_eq!((p.hits, p.held), (all, 0));
+        // A lamp that moves has nothing old to show.
+        let mut moved = lights;
+        moved[0].pos_radius[0] -= 1.;
+        run(&mut p, &moved, &casters, &[]);
+        assert_eq!(p.updates.len(), 4);
+        assert!(p.views < all && p.entries.iter().all(|e| e.valid || e.key.lamp == 0));
+    }
+    /// Twelve lamps in two rows, near and far, with one moving caster at each.
+    fn street() -> (Plan, Vec<Radiance>, Vec<Caster>) {
+        let names: Vec<_> = (0..12).map(|i| format!("lamp-{i}")).collect();
+        let p = plan(&names.iter().map(|n| (n.as_str(), Shadow::Map)).collect::<Vec<_>>(), Tier::Standard);
+        let at = |i: usize| vec3((i % 6) as f32 * 3. - 7.5, 0., if i < 6 { -4. } else { -90. });
+        let lights = (0..12).map(|i| {
+            let mut l = lamp(at(i).x);
+            l.pos_radius[2] = at(i).z;
+            l
+        });
+        let casters = (0..12).map(|i| Caster { center: at(i) + vec3(0., 1., 1.2), radius: 0.4, stamp: 1, sway: 0, cut: false, step: 0.02 });
+        (p, lights.collect(), casters.collect())
+    }
+    #[test]
+    fn lamps_take_turns_at_moving_casters_and_none_goes_dark() {
+        let (mut p, lights, mut actors) = street();
+        p.budget.composed = 8;
+        for _ in 0..40 {
+            run(&mut p, &lights, &[], &[]);
+        }
+        let all = p.requested;
+        assert!(p.views == all && all > 40, "{} of {all}", p.views);
+        let mut drawn = [0; 2];
+        let mut longest = 0;
+        for frame in 1..=240 {
+            actors.iter_mut().for_each(|a| a.stamp = frame);
+            run(&mut p, &lights, &[], &actors);
+            assert!(p.views == all && p.compositions.len() <= 8, "{} of {all}", p.views);
+            if frame > 40 {
+                for e in p.entries.iter().filter(|e| e.actors != 0) {
+                    longest = longest.max(p.generation - e.composed);
+                    drawn[(e.key.lamp >= 6) as usize] += (e.composed == p.generation) as u32;
+                }
+            }
+        }
+        // Those nearby follow more often, those far away before long.
+        assert!(drawn[1] > 0 && drawn[0] > drawn[1] * 2, "{drawn:?}");
+        assert!(longest < 40, "{longest}");
+        // What got nowhere to be seen needs no new picture in every frame.
+        p.budget.composed = 200;
+        actors.iter_mut().for_each(|a| a.step = 1e-5);
+        let mut some = 0;
+        for frame in 241..=280 {
+            actors.iter_mut().for_each(|a| a.stamp = frame);
+            run(&mut p, &lights, &[], &actors);
+            some += p.compositions.len();
+        }
+        let touched = p.entries.iter().filter(|e| e.actors != 0).count();
+        assert!((3 * touched..=7 * touched).contains(&some), "{some} for {touched}");
+        // When all rest, the last ones catch up and then nothing is drawn.
+        for _ in 0..=LATE {
+            run(&mut p, &lights, &[], &actors);
+        }
+        assert_eq!((p.hits, p.held, p.compositions.len()), (all, 0, 0));
+        // Gone, they leave no shadow behind.
+        run(&mut p, &lights, &[], &[]);
+        assert!(p.entries.iter().all(|e| e.valid && e.shown_actors == 0));
     }
     #[test]
     fn actors_compose_over_held_depth() {
         let (mut p, lights, mut plants) = bed();
-        let mut actor = [Caster { center: vec3(-2., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false }];
+        let mut actor = [Caster { center: vec3(-2., 1., 1.2), radius: 0.4, stamp: 0, sway: 0, cut: false, step: 1. }];
         for frame in 1..20 {
             (plants[0].sway, actor[0].stamp) = (frame, frame);
             run(&mut p, &lights, &plants, &actor);
@@ -1794,7 +1923,7 @@ mod tests {
     fn compact_prioritizes_visible_lights_and_never_shows_stale_faces() {
         let mut p = plan(&[("a", Shadow::Map), ("b", Shadow::Map), ("c", Shadow::None)], Tier::Compact);
         let mut lights = [lamp(22.), lamp(0.), lamp(0.)];
-        let mut objects = [Caster { center: vec3(22., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false }];
+        let mut objects = [Caster { center: vec3(22., 0., 0.), radius: 1., stamp: 1, sway: 0, cut: false, step: 1. }];
         for _ in 0..6 {
             run(&mut p, &lights, &objects, &[])
         }
