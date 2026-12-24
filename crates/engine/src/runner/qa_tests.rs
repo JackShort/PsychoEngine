@@ -226,6 +226,15 @@ fn qa_check_passes_clean_project_and_catches_broken_references() -> Result<()> {
         ("spare", "return {helper(n) { return n + 1 }}"),
     ];
     assert_eq!(scripts(&good)?, Vec::<Value>::new());
+
+    // Without a list of hooks, every hook that the script has runs.
+    let rev = lab.commit_raw(|p| {
+        let sdk = p.game.play.as_mut().unwrap().sdk.as_mut().unwrap();
+        sdk.behaviors.get_mut("patrol").unwrap().hooks.clear();
+    })?;
+    let report = lab.call("qa.check", json!({"revision": rev}))?;
+    let about = report["issues"].as_array().unwrap().iter().filter(|i| i["target"] == "sdk.behaviors/patrol").collect::<Vec<_>>();
+    assert!(about.is_empty(), "{about:?}");
     for (id, source, expected) in [
         ("rules_lib", "return {next(n) { return n + }}", "failed to compile"),
         ("rules_lib", "const n = missing.value\nreturn {next() { return n }}", "missing"),

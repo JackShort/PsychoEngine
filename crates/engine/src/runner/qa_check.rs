@@ -628,15 +628,6 @@ fn audit_references(db: &Db, p: &Project, audit: &mut Audit) -> Value {
                         );
                     }
                 }
-                if beh.hooks.is_empty() {
-                    audit.push(
-                        "warning",
-                        "empty_behavior_hooks",
-                        format!("sdk.behaviors/{beh_id}"),
-                        format!("Behavior '{beh_id}' declares no lifecycle hooks and will never run"),
-                        "Declare at least one hook such as onTick, onBatch, or onMessage.",
-                    );
-                }
             }
             for entity in &p.scene.entities {
                 if let Some(driver) = &entity.components.driver {
