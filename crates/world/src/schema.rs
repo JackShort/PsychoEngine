@@ -990,7 +990,7 @@ impl Project {
             if let Some(plan)=&play.sdk{
                 if let Err(e)=plan.validate_project(self){check(false,"sdk.invalid","game.play.sdk",&e)}
             }
-            if let Err(e)=play.validate(){check(false,"play.invalid","game.play",&e)}
+            if let Err(e)=play.validate_with_budgets(&resolved_budgets){check(false,"play.invalid","game.play",&e)}
             if let Err(e)=crate::audio::validate_rooms(self){check(false,"audio.room","game.play.audio.graphMix.zones",&e)}
             if let Err(e)=crate::npc::validate_project_entities(self){check(false,"npc.invalid","scene",&e)}
         }

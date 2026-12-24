@@ -674,3 +674,35 @@ fn bodies_of_one_group_pass_through_each_other() {
     // The field is absent from bodies that do not use it.
     assert!(!serde_json::to_string(&body(sphere(0.2))).unwrap().contains("group"));
 }
+
+#[test]
+fn more_than_4096_joints_validate_add_step_and_roundtrip() {
+    let initial = 4_200usize;
+    let joints = (0..initial)
+        .map(|i| link(&format!("b{i}"), "anchor", [0.; 3], [0.; 3], JointKind::Rope { length: 500. }))
+        .collect::<Vec<_>>();
+    let mut w = Physics::new(PhysicsConfig {
+        gravity: [0.; 3],
+        substeps: 1,
+        iterations: 1,
+        joints,
+        ..Default::default()
+    })
+    .unwrap();
+    put(&mut w, "anchor", solid(sphere(0.2)), [-5., 0., -5.]);
+    for i in 0..=initial {
+        let x = (i % 65) as f32 * 2.;
+        let z = (i / 65) as f32 * 2.;
+        put(&mut w, &format!("b{i}"), body(sphere(0.2)), [x, 0., z]);
+    }
+    let added = w
+        .add_joint(link(&format!("b{initial}"), "anchor", [0.; 3], [0.; 3], JointKind::Rope { length: 500. }))
+        .unwrap();
+    assert_eq!(added, initial);
+    assert_eq!(w.config().joints.len(), initial + 1);
+    w.step(&void(), 0.).unwrap();
+    let wire = serde_json::to_vec(&w).unwrap();
+    let restored: Physics = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(restored.config().joints.len(), initial + 1);
+    assert_eq!(restored, w);
+}

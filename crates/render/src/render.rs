@@ -1058,22 +1058,31 @@ pub struct Renderer{
 /// up to three times. Put large parts behind a `Box`, and create them in a function of their
 /// own, so that they leave the stack before the next one starts.
 #[cfg(target_arch="wasm32")]const _:()=assert!(std::mem::size_of::<Renderer>()<=8*1024);
-fn display_dims(w:u32,h:u32)->[u32;2]{[w.clamp(8,3840),h.clamp(8,2160)]}
+const MAX_DISPLAY_DIM:u32=16_384;
+const MAX_RENDER_SCALE:f32=2.0;
+fn display_dims(w:u32,h:u32,max_dim:u32)->[u32;2]{
+    let cap=max_dim.clamp(8,MAX_DISPLAY_DIM);
+    [w.clamp(8,cap),h.clamp(8,cap)]
+}
 fn resolve_dims(display:[u32;2],resolve:Option<[u32;2]>)->[u32;2]{
     match resolve{
         Some([rw,rh]) if rw>0&&rh>0=>[rw.clamp(8,display[0]),rh.clamp(8,display[1])],
         _=>display,
     }
 }
-fn dims(w:u32,h:u32,scale:f32)->[u32;4]{
-    let [x,y]=display_dims(w,h);
-    let inner=|v:u32|((v as f32*scale.clamp(0.46,1.))as u32).max(8).next_multiple_of(2);
+fn dims(w:u32,h:u32,scale:f32,max_dim:u32)->[u32;4]{
+    let cap=max_dim.clamp(8,MAX_DISPLAY_DIM);
+    let [x,y]=display_dims(w,h,cap);
+    let max_even=(cap&!1).max(8);
+    let max_scale=(max_even as f32/x as f32).min(max_even as f32/y as f32);
+    let s=(if scale.is_finite(){scale.clamp(0.46,MAX_RENDER_SCALE)}else{1.}).min(max_scale);
+    let inner=|v:u32|(((v as f32*s)as u32).max(8).next_multiple_of(2)).min(max_even);
     [inner(x),inner(y),x,y]
 }
-/// Standard and Compact pass the host's scale through unchanged.
-fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier)->[u32;4]{
-    let [x,y]=display_dims(w,h);
-    dims(w,h,tier.internal_scale(scale,x,y))
+/// Non-mobile tiers pass the host's scale through unchanged.
+fn tier_dims(w:u32,h:u32,scale:f32,tier:crate::tier::Tier,max_dim:u32)->[u32;4]{
+    let [x,y]=display_dims(w,h,max_dim);
+    dims(x,y,tier.internal_scale(scale,x,y),max_dim)
 }
 #[path="planar.rs"]pub(crate) mod planar;
 struct Context{
@@ -1160,6 +1169,39 @@ fn web_model_limits(adapter: &w::Limits, pages: impl Iterator<Item = (u32, u32)>
     limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size
         .max(index_bytes).min(adapter.max_storage_buffer_binding_size).min(limits.max_buffer_size);
     limits
+}
+
+#[test]
+fn display_and_internal_dims_support_high_res_supersampling_and_clamp_to_device() {
+    use crate::tier::Tier;
+    // 5K, 8K, ultrawide, and portrait 4K pass through unclipped on a 16K device.
+    assert_eq!(display_dims(5120, 1440, 16_384), [5120, 1440]);
+    assert_eq!(display_dims(5120, 2880, 16_384), [5120, 2880]);
+    assert_eq!(display_dims(7680, 4320, 16_384), [7680, 4320]);
+    assert_eq!(display_dims(1920, 3840, 16_384), [1920, 3840]);
+    // Static safety ceiling at 16384 even if adapter reports larger.
+    assert_eq!(display_dims(20_000, 20_000, u32::MAX), [16_384, 16_384]);
+    // Device max_texture_dimension_2d clamps 8K-only adapters cleanly.
+    assert_eq!(display_dims(10_240, 4320, 8192), [8192, 4320]);
+    assert_eq!(display_dims(2, 4, 8192), [8, 8]);
+
+    // Supersampling up to 2.0 on a 16K device.
+    assert_eq!(dims(1920, 1080, 1.0, 16_384), [1920, 1080, 1920, 1080]);
+    assert_eq!(dims(1920, 1080, 1.5, 16_384), [2880, 1620, 1920, 1080]);
+    assert_eq!(dims(1920, 1080, 2.0, 16_384), [3840, 2160, 1920, 1080]);
+    assert_eq!(dims(1920, 1080, 2.5, 16_384), [3840, 2160, 1920, 1080]);
+    assert_eq!(dims(5120, 2880, 2.0, 16_384), [10_240, 5760, 5120, 2880]);
+    // Supersampling on an 8K device clamps cleanly to max_texture_dimension_2d while keeping even dims and aspect.
+    let ss_8k = dims(5120, 2880, 2.0, 8192);
+    assert_eq!(ss_8k, [8192, 4608, 5120, 2880]);
+    assert!(ss_8k[0] % 2 == 0 && ss_8k[1] % 2 == 0 && ss_8k[0] <= 8192 && ss_8k[1] <= 8192);
+    // Lower bound and non-finite fallback.
+    assert_eq!(dims(1920, 1080, 0.2, 16_384), [884, 496, 1920, 1080]);
+    assert_eq!(dims(1920, 1080, f32::NAN, 16_384), [1920, 1080, 1920, 1080]);
+    // Non-mobile tiers pass supersampling through; Mobile keeps its 0.8 / 960x540 cap.
+    assert_eq!(tier_dims(1920, 1080, 1.5, Tier::Ultra, 16_384), [2880, 1620, 1920, 1080]);
+    let mobile = tier_dims(1920, 1080, 2.0, Tier::Mobile, 16_384);
+    assert_eq!(mobile, [960, 540, 1920, 1080]);
 }
 
 #[test]
@@ -1300,7 +1342,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       device.set_device_lost_callback(move|reason,message|{
          *loss.lock().unwrap()=Some(format!("device_lost: {reason:?} {message}"))
       });
-      let dim=dims(w,h,1.);
+      let dim=dims(w,h,1.,granted.max_texture_dimension_2d);
       let hint=match options.display_range.as_deref(){None=>None,Some("high")=>Some(true),Some("standard")=>Some(false),
          Some(other)=>return Err(err(format!("unknown display range {other}: expected high or standard")))};
       if options.headroom.is_some_and(|h|!(1. ..=world::grading::MAX_HEADROOM).contains(&h)){return Err(err("headroom must be in [1,64]"))}
@@ -1560,8 +1602,9 @@ impl Plan{
          #[cfg(not(target_arch="wasm32"))]probe,#[cfg(not(target_arch="wasm32"))]polled:0.,resized:None};
       let compact=tier.compact();
       let switching=game.run.active_level().is_some();
+      let max_dim=device.limits().max_texture_dimension_2d;
       let [rw,rh]=resolve_dims([config.width,config.height],resolve);
-      let dim=tier_dims(rw,rh,scale,tier);
+      let dim=tier_dims(rw,rh,scale,tier,max_dim);
       let shadow_size=render_budgets.sun_shadow;
       let uniform=empty(&device,"view",w::BufferUsages::UNIFORM|w::BufferUsages::COPY_DST,std::mem::size_of::<Frame>());
       let shadow=crate::sun_pair::SunPair::new(&device,shadow_size);
@@ -1731,10 +1774,11 @@ impl Renderer{
    }
    pub fn resize(&mut self,w:u32,h:u32,scale:f32,resolve_w:Option<u32>,resolve_h:Option<u32>){
        if self.film.is_some(){return}
-       let display=display_dims(w,h);
+       let max_dim=self.device.limits().max_texture_dimension_2d;
+       let display=display_dims(w,h,max_dim);
        self.resolve=resolve_w.zip(resolve_h).map(|(rw,rh)|[rw,rh]);
        let [rw,rh]=resolve_dims(display,self.resolve);
-       let value=tier_dims(rw,rh,scale,self.tier);
+       let value=tier_dims(rw,rh,scale,self.tier,max_dim);
        if display[0]!=self.config.width||display[1]!=self.config.height{
           self.config.width=display[0];self.config.height=display[1];
           if let Some(output)=&self.output{output.configure(&self.device,&self.config);}
@@ -2638,7 +2682,7 @@ impl Renderer{
           None=>json!({"unavailable":"No completed timestamp batch ran the visibility buffer."}),
       };
       let [iw,ih,rw,rh]=self.targets.dimensions();
-      let scale=self.frame.lens.w.clamp(0.,1.);
+      let scale=if self.frame.lens.w.is_finite(){self.frame.lens.w.clamp(0.,MAX_RENDER_SCALE)}else{1.};
       let rcas_gain=quality::tsr_rcas_gain(scale,!self.quality.offline&&self.quality.has(quality::TSR_RCAS),self.frame.settings[2],self.frame.display[0].w);
       let up=&mut report["upscaling"];
       up["internal"]=json!([iw,ih]);

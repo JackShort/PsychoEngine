@@ -189,3 +189,27 @@ fn reject_ambiguous_controls_and_excessive_work() {
         assert!(EventBank::compile(&c).is_err())
     }
 }
+
+#[test]
+fn voice_limits_accept_up_to_max_voices_and_preserve_defaults() {
+    assert_eq!(DEFAULT_TRACKED_VOICES, 32);
+    assert_eq!(DEFAULT_ACTIVE_VOICES, 44);
+    for ok in [
+        json!({"voiceLimits": {"tracked": 32, "active": 44}}),
+        json!({"voiceLimits": {"tracked": 128, "active": 256}}),
+        json!({"voiceLimits": {"tracked": MAX_VOICES, "active": MAX_VOICES}}),
+    ] {
+        assert!(EventBank::compile(&ok).is_ok(), "rejected {ok}");
+    }
+    for bad in [
+        json!({"voiceLimits": []}),
+        json!({"voiceLimits": {"tracked": 0}}),
+        json!({"voiceLimits": {"active": 0}}),
+        json!({"voiceLimits": {"tracked": MAX_VOICES + 1}}),
+        json!({"voiceLimits": {"active": MAX_VOICES + 1}}),
+        json!({"voiceLimits": {"tracked": 12.5}}),
+        json!({"voiceLimits": {"unknown": 16}}),
+    ] {
+        assert!(EventBank::compile(&bad).is_err(), "accepted {bad}");
+    }
+}

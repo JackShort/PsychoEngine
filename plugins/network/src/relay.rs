@@ -1,6 +1,6 @@
 //! Standalone zero-trust WebSocket + HTTP room relay (`pe relay`).
 //! Holds no game state, sessions, or authoring authority: it only forwards
-//! bounded opaque frames between an outbound-connected host and up to 16 peers
+//! bounded opaque frames between an outbound-connected host and up to 254 peers
 //! per room, plus proxies read-only sealed game files when requested over HTTP.
 use super::*;
 use rfc6455::{
@@ -19,13 +19,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_PEERS_PER_ROOM: usize = 128;
+const MAX_PEERS_PER_ROOM: usize = crate::config::MAX_SEATS;
 /// Live connections allowed beyond one host and a full set of peers per room:
 /// handshakes in progress and short HTTP requests.
 const TRANSIENT_CONNECTIONS: usize = 256;
 const MAX_PEER_FRAME: usize = 65536;
 const MAX_HOST_FRAME: usize = 32 * 1024 * 1024;
-const HOST_OUTBOUND_CAP: usize = 128;
+/// Bounded outbound queue toward the host; sized above `MAX_PEERS_PER_ROOM` so
+/// a full-room burst does not drop peers.
+const HOST_OUTBOUND_CAP: usize = 512;
 const PEER_OUTBOUND_CAP: usize = 48;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(25);
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -799,4 +801,29 @@ pub fn run_relay_cli(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_peer_limit_matches_max_seats() {
+        assert_eq!(MAX_PEERS_PER_ROOM, crate::config::MAX_SEATS);
+        assert_eq!(MAX_PEERS_PER_ROOM, 254);
+        assert!(HOST_OUTBOUND_CAP >= MAX_PEERS_PER_ROOM);
+        let relay = start_relay(RelayConfig {
+            bind: "127.0.0.1:0".into(),
+            max_rooms: 2,
+            max_ttl: 60,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(relay.info["maxPeersPerRoom"], 254);
+        assert_eq!(
+            relay.info["maxConnections"],
+            2 * (254 + 1) + TRANSIENT_CONNECTIONS
+        );
+        relay.stop();
+    }
 }

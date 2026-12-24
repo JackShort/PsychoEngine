@@ -308,10 +308,10 @@ impl Config {
                 .iter()
                 .filter(|e| e.components.light.is_some() && layout.includes(&e.id, name))
                 .count()
-                > 64
+                > 256
             {
                 return Err(format!(
-                    "{name}: a level may contain at most 64 local lights"
+                    "{name}: a level may contain at most 256 local lights"
                 ));
             }
             if let Some(t) = &d.terrain {

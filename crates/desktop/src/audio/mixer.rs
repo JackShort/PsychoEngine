@@ -472,7 +472,10 @@ pub struct Counters {
 
 impl Mixer {
     pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, budgets: &Value) -> Self {
-        let limit = |key: &str, max: f64| clamp(config["voiceLimits"][key].as_f64().unwrap_or(max), 1., max) as usize;
+        let max_voices = world::audio::MAX_VOICES as f64;
+        let limit = |key: &str, default: f64| {
+            clamp(config["voiceLimits"][key].as_f64().unwrap_or(default), 1., max_voices) as usize
+        };
         let ambient = match &config["ambient"] {
             Value::Array(list) => list.iter().map(options).take(4).collect(),
             other => vec![options(other)],
@@ -1039,7 +1042,7 @@ impl Mixer {
         if let Some(cue) = cue {
             let instance = event["instance"].as_str().unwrap_or(cue).to_string();
             self.sustained.retain(|s| s.instance != instance);
-            if self.sustained.len() >= 1024 {
+            if self.sustained.len() >= world::audio::MAX_VOICES {
                 self.sustained.remove(0);
             }
             self.sustained.push(Sustained { cue: cue.into(), instance, event: event.clone(), tick, at, since: tick, velocity, obstruction: None });
@@ -2130,5 +2133,46 @@ mod tests {
         let merged = audio_config(&base, &json!({"cues":{"tap":"click"},"music":{"file":"song"}}));
         assert_eq!(merged, json!({"cues":{"hit":{"file":"hit"},"tap":"click"},"music":{"file":"song"}}));
         assert_eq!(audio_config(&base, &Value::Null), base);
+    }
+
+    #[test]
+    fn voice_limits_keep_defaults_and_scale_up_to_max_voices() {
+        let dir = std::env::temp_dir().join(format!("pe-audio-voices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"voices-test","files":{}}"#).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+        let make = |config: Value| {
+            let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
+            (Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null), engine)
+        };
+        // Omitted voiceLimits retain the original 32/44 defaults.
+        let (mut default_mixer, _) = make(json!({}));
+        assert_eq!(default_mixer.inspect("null")["voiceLimits"], json!({"tracked": 32, "active": 44}));
+
+        // Configured voiceLimits above 32/44 are honored and admit >44 simultaneous voices.
+        let (mut wide_mixer, wide_engine) = make(json!({"voiceLimits": {"tracked": 128, "active": 256}}));
+        assert_eq!(wide_mixer.inspect("null")["voiceLimits"], json!({"tracked": 128, "active": 256}));
+        {
+            let mut e = wide_engine.lock().unwrap();
+            for i in 0..100 {
+                let mut meta = Meta::new(0, &format!("v{i}"), 2, 0.5);
+                meta.priority = 1.;
+                assert!(wide_mixer.voice(&mut e, meta).is_some(), "voice {i} should be admitted");
+            }
+            assert_eq!(wide_mixer.active.len(), 100);
+            assert_eq!(wide_mixer.counters.stolen, 0);
+            assert_eq!(wide_mixer.counters.dropped, 0);
+        }
+
+        // Upper clamp matches world::audio::MAX_VOICES (4096) and lower clamp stays at 1.
+        let (mut maxed, _) = make(json!({"voiceLimits": {"tracked": 99_999, "active": 99_999}}));
+        assert_eq!(
+            maxed.inspect("null")["voiceLimits"],
+            json!({"tracked": world::audio::MAX_VOICES, "active": world::audio::MAX_VOICES})
+        );
+        let (mut floored, _) = make(json!({"voiceLimits": {"tracked": 0, "active": -5}}));
+        assert_eq!(floored.inspect("null")["voiceLimits"], json!({"tracked": 1, "active": 1}));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -43,8 +43,8 @@ pub use wheel::{MAX_WHEELS, Wheel, WheelContact};
 
 pub const GROUND_ID: &str = "@terrain";
 pub const MAX_BODIES: usize = 8192;
-pub const MAX_CONTACTS: usize = 16384;
-pub const MAX_JOINTS: usize = 4096;
+pub const MAX_CONTACTS: usize = crate::budgets::SAFE_MAX_COUNT;
+pub const MAX_JOINTS: usize = crate::budgets::SAFE_MAX_COUNT;
 /// Every index of a mesh triangle is a u16.
 pub const MAX_MESH_VERTICES: usize = 65_536;
 pub const MAX_MESH_TRIANGLES: usize = 131_072;

@@ -109,7 +109,7 @@ export function mount(container, options = {}) {
   let quality = profile(options.quality ?? 'standard')
   let speed = playbackSpeed(options.speed ?? 1)
   const scale = options.scale ?? 1
-  if (!Number.isFinite(scale) || scale <= 0 || scale > 1) throw new RangeError('Expected scale in (0, 1]')
+  if (!Number.isFinite(scale) || scale <= 0 || scale > 2) throw new RangeError('Expected scale in (0, 2]')
   const strictDetail = options.readyWhen === 'detail-strict' || Boolean(options.strictDetail)
   const waitDetail = options.readyWhen === 'detail' || options.readyWhen === 'detail-strict'
   if (options.readyWhen !== undefined && !waitDetail && options.readyWhen !== 'frame')
@@ -156,7 +156,7 @@ export function mount(container, options = {}) {
     } else manual = null
     const w = manual?.width ?? Math.max(1, container.clientWidth)
     const h = manual?.height ?? Math.max(1, container.clientHeight)
-    const ratio = Math.min(devicePixelRatio, (quality === 'standard' ? 2048 : 1366) / w, 1280 / h)
+    const ratio = Math.min(devicePixelRatio, (quality === 'standard' ? 8192 : 1366) / w, (quality === 'standard' ? 8192 : 1280) / h)
     size = {width: Math.max(1, Math.round(w * ratio)), height: Math.max(1, Math.round(h * ratio))}
     cut = true
     schedule()

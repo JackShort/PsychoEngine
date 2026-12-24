@@ -628,6 +628,15 @@ pub fn release(db: &Db, s: &Session) {
     }
 }
 
+/// Maximum still/clip dimension per axis (matches WebGPU max 2D texture dimension).
+const MAX_PREVIEW_DIM: u32 = 8192;
+/// Maximum total clip pixels (`width * height * frames`): covers up to 600 frames
+/// at 4K (3840×2160) or 150 frames at 8K UHD (7680×4320).
+const MAX_CLIP_PIXELS: u64 = 5_000_000_000;
+/// Maximum combined still/contact-sheet pixels (`width * height * views`): covers
+/// a full 8192×8192 still, two 8K UHD views, or eight 4K UHD views.
+const MAX_STILL_PIXELS: u64 = (MAX_PREVIEW_DIM as u64) * (MAX_PREVIEW_DIM as u64);
+
 struct Settings {
     size: [u32; 2],
     sweep: bool,
@@ -648,8 +657,8 @@ impl Settings {
         let [w, h]: [u32; 2] =
             serde_json::from_value(a.get("resolution").cloned().unwrap_or(json!([1280, 720])))?;
         ensure!(
-            (64..=3840).contains(&w) && (64..=2160).contains(&h),
-            "resolution must be [width,height] up to 3840x2160"
+            (64..=MAX_PREVIEW_DIM).contains(&w) && (64..=MAX_PREVIEW_DIM).contains(&h),
+            "resolution must be [width,height] up to {MAX_PREVIEW_DIM}x{MAX_PREVIEW_DIM}"
         );
         let sweep = op == "render.sweep";
         if sweep {
@@ -717,7 +726,7 @@ impl Settings {
         let audio_samples = (u64::from(frames) * 48000 + u64::from(fps) / 2) / u64::from(fps);
         ensure!(
             tick.saturating_add(((frames - 1) * 60 + fps / 2) / fps) <= world::MAX_TICKS as u32
-                && u64::from(w) * u64::from(h) * u64::from(frames) <= 300_000_000,
+                && u64::from(w) * u64::from(h) * u64::from(frames) <= MAX_CLIP_PIXELS,
             "preview tick or clip pixel budget exceeded"
         );
         if let Some(rec) = a.get("recording") {
@@ -735,8 +744,8 @@ impl Settings {
             "choose one camera or 1..8 still views"
         );
         ensure!(
-            u64::from(w) * u64::from(h) * count as u64 <= 16_000_000,
-            "contact sheet exceeds 16 megapixels"
+            u64::from(w) * u64::from(h) * count as u64 <= MAX_STILL_PIXELS,
+            "contact sheet exceeds {MAX_PREVIEW_DIM}x{MAX_PREVIEW_DIM} pixels ({MAX_STILL_PIXELS})"
         );
         Ok(Self {
             size: [w, h],
@@ -1116,6 +1125,45 @@ mod tests {
         assert_eq!(pass_code("shadows").unwrap(), ("shadows", 6));
         assert_eq!(pass_code("indirect").unwrap(), ("indirect", 2));
         assert!(pass_code("unknown").is_err());
+    }
+
+    #[test]
+    fn preview_settings_accept_4k_and_8k_stills_and_clips() {
+        // 4K, 8K UHD, and 8192x8192 stills succeed.
+        for [w, h] in [[3840, 2160], [7680, 4320], [8192, 8192]] {
+            let s = Settings::read("render.capture", &json!({"resolution": [w, h]})).unwrap();
+            assert_eq!(s.size, [w, h]);
+        }
+        // Multi-view contact sheet of 8x 4K UHD stills fits in MAX_STILL_PIXELS.
+        let eight_views = vec![Value::Null; 8];
+        Settings::read(
+            "render.capture",
+            &json!({"resolution": [3840, 2160], "views": eight_views}),
+        )
+        .unwrap();
+
+        // 4K 600-frame clip and 8K UHD 120-frame clip fit cleanly in MAX_CLIP_PIXELS.
+        Settings::read(
+            "render.capture",
+            &json!({"resolution": [3840, 2160], "frames": 600, "fps": 24}),
+        )
+        .unwrap();
+        Settings::read(
+            "render.capture",
+            &json!({"resolution": [7680, 4320], "frames": 120, "fps": 24}),
+        )
+        .unwrap();
+
+        // Dimensions beyond 8192, clip pixel budget overflow, and oversized contact sheet fail.
+        for bad in [
+            json!({"resolution": [8193, 2160]}),
+            json!({"resolution": [3840, 8193]}),
+            json!({"resolution": [63, 720]}),
+            json!({"resolution": [8192, 8192], "frames": 100, "fps": 24}),
+            json!({"resolution": [8192, 8192], "views": [null, null]}),
+        ] {
+            assert!(Settings::read("render.capture", &bad).is_err(), "{bad}");
+        }
     }
 
     /// Lines arrive after a delay each. The end of the list is a closed socket.

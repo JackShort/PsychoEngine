@@ -5,7 +5,7 @@ use base64::{Engine,engine::general_purpose::STANDARD};
 use rusqlite::{params,Connection,OptionalExtension};
 use serde_json::{Value,json};
 use std::{fs,io::Write,path::PathBuf,process::Stdio,thread,time::{Instant,Duration}};
-const CAP:usize=64*1024*1024;
+const CAP:usize=512*1024*1024;
 #[path="diagnostics/mod.rs"]mod diagnostics;
 pub(crate) use diagnostics::guide as diagnostic_guide;
 
@@ -420,16 +420,16 @@ fn validate_lighting_trial(a:&Value)->Result<()>{
     let n=a.int("pairs",48)?;
     ensure!((16..=256).contains(&n)&&n.is_multiple_of(2),"GI timing needs an even 16 to 256 pairs");
     let scale=a.get("scale").map_or(Some(1.0),Value::as_f64).context("expected a numeric scale")?;
-    ensure!((0.46..=1.0).contains(&scale),"GI scale must be 0.46 to 1.0");
-    ensure!(a.int("width",1920)?<=3840&&a.int("height",1080)?<=2160,"GI timing is limited to 3840x2160");
+    ensure!((0.46..=2.0).contains(&scale),"GI scale must be 0.46 to 2.0");
+    ensure!(a.int("width",1920)?<=8192&&a.int("height",1080)?<=8192,"GI timing is limited to 8192x8192");
     Ok(())
 }
 fn validate_forward_trial(a:&Value)->Result<()>{
     let n=a.int("pairs",8)?;
     ensure!((4..=64).contains(&n)&&n.is_multiple_of(2),"forward timing needs an even 4 to 64 pairs");
     let scale=a.get("scale").map_or(Some(1.0),Value::as_f64).context("expected a numeric scale")?;
-    ensure!((0.46..=1.0).contains(&scale),"forward scale must be 0.46 to 1.0");
-    ensure!(a.int("width",1920)?<=3840&&a.int("height",1080)?<=2160,"forward timing is limited to 3840x2160");
+    ensure!((0.46..=2.0).contains(&scale),"forward scale must be 0.46 to 2.0");
+    ensure!(a.int("width",1920)?<=8192&&a.int("height",1080)?<=8192,"forward timing is limited to 8192x8192");
     if let Some(features)=a.get("features"){
         let list=features.as_array().context("expected an array of shading feature names")?;
         ensure!(!list.is_empty()&&list.len()<=16,"specify 1 to 16 shading features");
@@ -447,10 +447,10 @@ fn validate_forward_trial(a:&Value)->Result<()>{
 }
 pub fn validate_workload(a:&Value)->Result<()>{
     if let Some(hz)=a.get("frameLimit"){
-        ensure!(matches!(hz.as_u64(),Some(30|40|60|90|120)),"profile frameLimit must be 30, 40, 60, 90 or 120");
+        ensure!(matches!(hz.as_u64(),Some(30|40|60|90|120|144|165|240|360)),"profile frameLimit must be 30, 40, 60, 90, 120, 144, 165, 240 or 360");
     }
     if let Some(scale)=a.get("scale"){
-        ensure!(scale.as_f64().is_some_and(|s|(0.46..=1.0).contains(&s)),"profile scale must be 0.46 to 1.0");
+        ensure!(scale.as_f64().is_some_and(|s|(0.46..=2.0).contains(&s)),"profile scale must be 0.46 to 2.0");
     }
     if let Some(start)=a.get("start"){error::id(start.as_str().context("expected a starting UI node")?)?;}
     if let Some(steps)=a.get("actions"){
@@ -647,10 +647,10 @@ fn forward_trial_validates_pairs_scale_and_feature_names(){
 #[test]
 fn measurement_accepts_only_public_fixed_cadences(){
     assert!(validate_workload(&json!({})).is_ok());
-    for hz in [30,40,60,90,120]{
+    for hz in [30,40,60,90,120,144,165,240,360]{
         assert!(validate_workload(&json!({"frameLimit":hz})).is_ok());
     }
-    for bad in [json!(null),json!("90"),json!(60.5),json!(0),json!(50),json!(240)]{
+    for bad in [json!(null),json!("90"),json!(60.5),json!(0),json!(50),json!(500)]{
         assert!(validate_workload(&json!({"frameLimit":bad})).is_err());
     }
 }

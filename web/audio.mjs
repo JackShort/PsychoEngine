@@ -123,6 +123,7 @@ export function spatial(at,camera,range=20){
   return {pan,gain:gain*(1-.14*behind),hz:1300+17400*Math.sqrt(gain)*(1-.78*behind)}
 }
 
+const MAX_VOICES=4096
 const UNLIMITED=Number.MAX_SAFE_INTEGER
 const sourceId=id=>typeof id==='string'&&/^[A-Za-z0-9][\w.-]{0,95}$/.test(id)
 const overBudget=reason=>Error(`Audio budget exceeded: ${reason} (raise the audio limits in game.budgets.assets)`)
@@ -501,7 +502,7 @@ export class Mixer {
     this.instances=new Map()
     this.virtual=new Map()
     this.virtualizations=this.promotions=this.stolen=0
-    this.budget={tracked:clamp(config?.voiceLimits?.tracked??32,1,32),active:clamp(config?.voiceLimits?.active??44,1,44)}
+    this.budget={tracked:clamp(config?.voiceLimits?.tracked??32,1,MAX_VOICES),active:clamp(config?.voiceLimits?.active??44,1,MAX_VOICES)}
     this.realignments=0
     this.history=[]
     this.scheduled=this.dropped=this.eventsSeen=this.late=this.duplicates=0
@@ -704,7 +705,8 @@ export class Mixer {
     const c=this.ctx
     if(this.active.size>=this.budget.active){
       const live=[...this.active].filter(v=>!v.ending)
-      if(this.active.size>=this.budget.active+8){this.dropped++;return null}
+      const overflow=this.budget.active+Math.max(8,Math.floor(this.budget.active/5))
+      if(this.active.size>=overflow){this.dropped++;return null}
       if(live.length>=this.budget.active){
         const victim=live.filter(v=>v.priority<(params.priority||0)).sort((a,b)=>a.priority-b.priority)[0]
         if(!victim){this.dropped++;return null}
@@ -961,6 +963,7 @@ export class Mixer {
     }
   }
   get silent(){return !this.ctx||!this.prefs.sound}
+  get waitLimit(){return Math.max(32,this.budget.tracked,this.budget.active)}
   sustains(id){
     const graph=Object.hasOwn(this.config.cues||{},id)?options(this.config.cues[id]).graph:id
     return Object.hasOwn(this.config.graphs||{},graph)&&this.config.graphs[graph]?.continuous===true
@@ -973,7 +976,8 @@ export class Mixer {
     if(cue!=null){
       const instance=event.instance??cue
       this.sustained.delete(instance)
-      if(this.sustained.size>=1024)this.sustained.delete(this.sustained.keys().next().value)
+      const sustainedLimit=Math.max(1024,this.budget.tracked,this.budget.active)
+      if(this.sustained.size>=sustainedLimit)this.sustained.delete(this.sustained.keys().next().value)
       this.sustained.set(instance,{cue,event,tick,since:tick,at:vector(event.at)?event.at:null,velocity:event.velocity})
     }else if(event.stop)this.sustained.delete(event.stop)
     else if(event.parameter){
@@ -986,7 +990,7 @@ export class Mixer {
         s.since=tick
       }
     }
-    if(this.silent||!this.graphs&&this.waiting.length>=32)this.lagging=true
+    if(this.silent||!this.graphs&&this.waiting.length>=this.waitLimit)this.lagging=true
   }
   // Bring the stream up to date with what it missed. Each sound joins where
   // the game has it now. One-shot cues that were missed stay missed.
@@ -1002,7 +1006,7 @@ export class Mixer {
     if(this.silent)return
     if(this.graphLoad&&(def.graph||Object.hasOwn(this.config.graphs,id))){
       if(this.graphs)this.graphs.play(id,event,when)
-      else if(this.graphFailure||this.waiting.length>=32)this.dropped++
+      else if(this.graphFailure||this.waiting.length>=this.waitLimit)this.dropped++
       else this.waiting.push([id,event,when||this.ctx.currentTime])
       return
     }
@@ -1083,7 +1087,8 @@ export class Mixer {
         this.eventsSeen++
         const id=e.id??e.tick+'/'+i+'/'+e.kind+'/'+e.detail
         if(this.seen.has(id)){this.duplicates++;continue}
-        if(this.seen.size>=768)this.seen.delete(this.seen.values().next().value)
+        const seenLimit=Math.max(768,this.budget.active*16)
+        if(this.seen.size>=seenLimit)this.seen.delete(this.seen.values().next().value)
         this.seen.add(id)
       }
       let data
@@ -1099,7 +1104,7 @@ export class Mixer {
         this.track(null,control)
         if(past||this.silent)continue
         if(this.graphs)this.graphs.play(null,control,now)
-        else if(this.graphFailure||this.waiting.length>=32)this.dropped++
+        else if(this.graphFailure||this.waiting.length>=this.waitLimit)this.dropped++
         else this.waiting.push([null,control,now])
         continue
       }

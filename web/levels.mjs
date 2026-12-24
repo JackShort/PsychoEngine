@@ -113,7 +113,7 @@ export class LevelStream {
     const lengths=required.map(key=>this.files[key]?.bytes)
     const measured=lengths.every(n=>Number.isSafeInteger(n)&&n>0)
     hint.bytes=measured?lengths.reduce((sum,n)=>sum+n,0):0
-    if(!Number.isInteger(cap)||cap<1024||cap>64*1024*1024||
+    if(!Number.isInteger(cap)||cap<1024||cap>512*1024*1024||
        !Array.isArray(pkg?.foundation)||pkg.foundation.length!==required.length||
        !required.every(name=>pkg.foundation.includes(name))||
        !measured||hint.bytes!==pkg.foundationBytes||

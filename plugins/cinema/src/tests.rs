@@ -655,3 +655,96 @@ fn a_named_take_proves_its_last_checkpoint() {
     }
     fs::remove_dir_all(folder).unwrap();
 }
+
+#[test]
+fn film_and_game_lights_allow_up_to_256_local_lights() {
+    let p = project::template("blank").unwrap();
+    let existing = p
+        .scene
+        .entities
+        .iter()
+        .filter(|e| e.components.light.is_some())
+        .count();
+    let code = world::cook_rules(&engine::kit::program(&p).unwrap()).unwrap();
+    let run = world::Run::new(&p, &code, p.game.seed, 0).unwrap();
+
+    let build_seq = |adds: usize| -> Sequence {
+        let mut fixtures = serde_json::Map::new();
+        for i in 0..adds {
+            fixtures.insert(
+                format!("lamp_{i}"),
+                json!({"tracks": {"position": [i as f64 * 0.5, 2.0, 0.0], "lumens": 120.0}}),
+            );
+        }
+        let seq: Sequence = serde_json::from_value(json!({
+            "version": 1,
+            "title": "Many Lights",
+            "fps": [24, 1],
+            "sensorMm": 36,
+            "aspect": [16, 9],
+            "shots": [{
+                "id": "lit",
+                "range": [0, 2],
+                "startTick": 0,
+                "speed": 0,
+                "muteEvents": true,
+                "camera": "camera",
+                "lights": fixtures
+            }]
+        }))
+        .unwrap();
+        seq.validate(&p).unwrap();
+        seq
+    };
+
+    // 256 combined local lights (> legacy 64 cap) match renderer clusters::MAX_LAMPS.
+    let at_limit = lights::MAX_LOCAL_LIGHTS - existing;
+    let seq_ok = build_seq(at_limit);
+    let take_ok = clock::Take::record(
+        &p,
+        &code,
+        &seq_ok,
+        &p,
+        &json!({"recording": run.recording()}),
+        None,
+        None,
+    )
+    .unwrap();
+    let director_ok = clock::Director {
+        p: &p,
+        seq: &seq_ok,
+        take: &take_ok,
+        width: 1280,
+        height: 720,
+    };
+    let cam = director_ok.camera(&seq_ok.shots[0], 0.0).unwrap();
+    assert_eq!(cam.lighting["filmLights"].as_array().unwrap().len(), at_limit);
+
+    // 257 combined local lights are rejected with the updated 256 message.
+    let seq_over = build_seq(at_limit + 1);
+    let take_over = clock::Take::record(
+        &p,
+        &code,
+        &seq_over,
+        &p,
+        &json!({"recording": run.recording()}),
+        None,
+        None,
+    )
+    .unwrap();
+    let director_over = clock::Director {
+        p: &p,
+        seq: &seq_over,
+        take: &take_over,
+        width: 1280,
+        height: 720,
+    };
+    let err = format!(
+        "{:#}",
+        director_over
+            .camera(&seq_over.shots[0], 0.0)
+            .err()
+            .expect("expected >256 local lights error")
+    );
+    assert!(err.contains("exceed 256 local lights"), "{err}");
+}

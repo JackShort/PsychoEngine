@@ -569,7 +569,7 @@ function configure(data){
 function resize(){
   const w=Math.max(innerWidth,1),h=Math.max(innerHeight,1)
   const compact=reduced()
-  const ratio=Math.min(devicePixelRatio,(compact?1280:1920)/Math.max(w,h),(compact?720:1080)/Math.min(w,h))
+  const ratio=Math.min(devicePixelRatio,(compact?1280:8192)/Math.max(w,h),(compact?720:8192)/Math.min(w,h))
   width=Math.max(1,Math.round(w*ratio));height=Math.max(1,Math.round(h*ratio))
   scale=quality==='mobile'?.7:compact?.74:.84
   display?.resize(w,h,compact)

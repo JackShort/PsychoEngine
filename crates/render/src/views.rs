@@ -102,7 +102,8 @@ impl Renderer{
         let rects=rects.iter().copied().chain(lenses.iter().map(|l|l.rect)).collect::<Vec<_>>();
         let ports=rects.iter().map(|r|place(*r,display)).collect::<Vec<_>>();
         if ports.iter().any(|p|p[2]<8||p[3]<8){return Err("a view covers at least 8 by 8 display pixels".into())}
-        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale)}).collect::<Vec<_>>();
+        let max_dim=self.device.limits().max_texture_dimension_2d;
+        let sizes=rects.iter().map(|r|{let [_,_,w,h]=place(*r,resolve);dims(w,h,scale,max_dim)}).collect::<Vec<_>>();
         if sizes[0]!=self.targets.dimensions(){
             self.targets=Targets::new(&self.device,&self.program,&self.steady,sizes[0],self.frame.uses_lens());
             self.resize_native_plugins();

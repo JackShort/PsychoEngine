@@ -146,7 +146,8 @@ impl Connecting {
         let mut prepared = self.work.join().map_err(|failure| failure.reason)?;
         let Plan { context, scale: old, resolve: asked, .. } = &mut prepared.plan;
         (*old, *asked) = (scale, resolve);
-        [context.config.width, context.config.height] = display_dims(width, height);
+        [context.config.width, context.config.height] =
+            display_dims(width, height, context.device.limits().max_texture_dimension_2d);
         let picture = self.before.and_then(|before| before.retire());
         prepared.plan.context.present();
         let mut opening = prepared.begin()?;
@@ -160,7 +161,7 @@ impl Connecting {
 impl Connecting<planar::Flat> {
     pub fn adopt(self, width: u32, height: u32) -> JsResult<planar::PlanarRenderer> {
         let flat = self.work.join().map_err(|failure| failure.reason)?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
 }
 
@@ -192,7 +193,8 @@ impl Screen {
     pub(super) fn resize(&mut self, width: u32, height: u32, scale: f32) {
         self.plan.scale = scale;
         let context = &mut self.plan.context;
-        let [width, height] = display_dims(width, height);
+        let [width, height] =
+            display_dims(width, height, context.device.limits().max_texture_dimension_2d);
         if [width, height] != [context.config.width, context.config.height] {
             (context.config.width, context.config.height) = (width, height);
             context.present();

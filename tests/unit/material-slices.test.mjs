@@ -298,7 +298,7 @@ test('startup waits for the last row of hinted detail and leaves ordinary work q
 test('a loading frame uploads for its time, reads ahead within a bound and keeps base maps first',async()=>{
   const early=(slot,edge)=>({...layer(slot,edge),early:true})
   const base=[1,2,3,4,5].map(slot=>early(slot,512))
-  const t=stream([layer(7,512),...base,early(1,1024),early(2,2048),early(3,2048)],{pages:1})
+  const t=stream([layer(7,512),...base,early(1,1024),early(2,2048),early(3,2048),early(4,2048),early(5,2048),early(6,2048),early(8,2048)],{pages:1})
   const {ctx,events}=t
   const gets=()=>events.filter(e=>e[0]==='get').map(e=>e[1].slice(10,-4))
   t.tick(true)
@@ -309,18 +309,23 @@ test('a loading frame uploads for its time, reads ahead within a bound and keeps
   assert.equal(events.filter(e=>e[0]==='full').length,4)
   assert.deepEqual(gets().slice(4),['5-512'])
   await settle()
-  // One 2K pair fits beside the 1K pair, a second does not.
+  // Up to the 256 MiB startup bound fits in one read-ahead batch; the overflow waits.
   t.tick(true)
-  assert.deepEqual(gets().slice(5),['1-1024','2-2048'])
+  const batch=gets().slice(5)
+  assert.ok(batch.length>=2&&batch.length<7,`expected bounded startup batch, got ${batch.length}`)
+  assert.equal(batch[0],'1-1024')
+  assert.equal(batch[1],'2-2048')
   await settle()
   // Each packet's rows are finished before the next packet's begin.
   t.tick(true)
-  assert.deepEqual(events.filter(e=>e[0]==='part').map(e=>e.slice(1)),[
+  const parts=events.filter(e=>e[0]==='part').map(e=>e.slice(1))
+  assert.deepEqual(parts.slice(0,6),[
     [1,1024,0],[1,1024,10],[1,1024,20],[2,2048,0],[2,2048,10],[2,2048,20]
   ])
-  assert.deepEqual(gets().slice(7),['3-2048'])
-  await settle()
-  t.tick(true)
+  for(let i=0;i<16&&ctx.complete.length+ctx.activeLoads+ctx.reading.length>0;i++){
+    await settle()
+    t.tick(true)
+  }
   assert.equal(ctx.complete.length+ctx.activeLoads+ctx.reading.length,0)
   assert.deepEqual(ctx.materialRequests.map(r=>r.slot),[7])
   assert.deepEqual(t.warnings,[])

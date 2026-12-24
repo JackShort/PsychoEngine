@@ -281,7 +281,7 @@ impl Command{
         if self.effect=="edit"{sig.push_str(" dryRun?:boolean stage?:boolean message? requestKey?")}
         let mut result=schema(&sig,false);
         if self.name=="profile.measure"{
-            result["properties"]["frameLimit"]=json!({"type":"integer","enum":[30,40,60,90,120],
+            result["properties"]["frameLimit"]=json!({"type":"integer","enum":[30,40,60,90,120,144,165,240,360],
                 "description":"Fixed presentation target in Hz on portable UI builds. Omit for automatic pacing. Does not change fixed simulation rate."});
         }
         if matches!(self.name,"render.capture"|"render.sweep"){

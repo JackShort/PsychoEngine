@@ -141,7 +141,7 @@ fn load(db: &Db, item: &Value) -> Result<Vec<u8>> {
     let h = m.int("height", 0)?;
     let stride = Kind::of(m.text("label")?)?.stride();
     ensure!(
-        (1..=2048).contains(&w) && (1..=2048).contains(&h),
+        (1..=MAX_DIM).contains(&w) && (1..=MAX_DIM).contains(&h),
         "bad readback dimensions"
     );
     let n = w as usize * h as usize * stride;

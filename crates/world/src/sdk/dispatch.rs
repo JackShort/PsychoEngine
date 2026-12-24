@@ -268,7 +268,8 @@ impl<'a> Turn<'a>{
         Ok(frame)
     }
     fn execute(&mut self,store:&Storage,mode:&str,module:&str,owners:&[String],rules:&mut impl OrderPolicy,temp:&mut Scratch)->Result<Reply>{
-        let budget=self.plan.config.behaviors.get(module).map_or(250_000,|b|b.budget);
+        let world_budget=250_000u32.saturating_mul(self.stage.budgets.simulation.vm_scale());
+        let budget=self.plan.config.behaviors.get(module).map_or(world_budget,|b|b.budget);
         self.remaining=self.remaining.checked_sub(budget).ok_or("SDK aggregate instruction reservation exceeded")?;
         let clock=temp.clock.filter(|_|temp.profile.capture||temp.profile.metrics.enabled);
         let time=||clock.map_or(0.,|f|f());
@@ -312,7 +313,7 @@ impl<'a> Turn<'a>{
         if output.results.len()!=owners.len()||output.results.iter().zip(owners).any(|(r,k)|r.owner!=*k){
             return Err(format!("{module}: bad return ownership"))
         }
-        if output.visits>16384||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
+        if output.visits>crate::sdk::world_view::MAX_VISITS||output.matched>output.visits{return Err(format!("{module}: invalid query metering"))}
         // Each invocation receives its own copy of the frozen view. Reserve
         // returned handles from a tick-local list before the next call.
         // The live store and actor view change only in the commit phase.

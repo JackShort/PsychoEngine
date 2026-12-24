@@ -450,7 +450,7 @@ function command(c,list){
     case 'frameLimit':
       if(cadence.configure(d.hz,currentFrame())){
         try{localStorage.setItem('game.renderer.cadence',String(d.hz))}catch{}
-      }else sample(errors,'Expected frame limit auto, 30, 40, 60, 90 or 120',24)
+      }else sample(errors,'Expected frame limit auto, 30, 40, 60, 90, 120, 144, 165, 240 or 360',24)
       break
     case 'output':
       // A new surface format: the worker reconnects and replies 'recovered'.
@@ -963,7 +963,7 @@ function step(time,eyes){
 // The worker draws at the headset layer's size, within the texture limit,
 // and resolves the scene within a budget like the page's.
 function headsetShape([w,h]){
- const k=Math.min(1,4096/w,4096/h)
+ const k=Math.min(1,8192/w,8192/h)
  const width=Math.max(64,Math.round(w*k)),height=Math.max(48,Math.round(h*k))
  const s=Math.min(1,Math.sqrt((profile==='standard'?2.6e6:1.3e6)/(width*height)))
  return {width,height,resolveWidth:Math.max(64,Math.round(width*s)),resolveHeight:Math.max(48,Math.round(height*s))}

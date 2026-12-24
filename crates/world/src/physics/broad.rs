@@ -94,7 +94,7 @@ pub(super) fn collect<T: Copy + Send + Sync>(
         let mut part = vec![];
         let fits = grid.cells(rows, &mut |a, b| push(&mut part, a, b)).is_ok();
         let mut found = found.lock().unwrap_or_else(|e| e.into_inner());
-        found.1 &= fits && found.0.len() + part.len() <= most;
+        found.1 &= fits && found.0.len().saturating_add(part.len()) <= most;
         if found.1 {
             found.0.extend_from_slice(&part);
         }

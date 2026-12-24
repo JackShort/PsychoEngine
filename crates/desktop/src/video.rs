@@ -8,20 +8,24 @@ use serde_json::{Value, json};
 const OUTPUT: &str = "game.renderer.outputResolution";
 const AA: &str = "game.renderer.antiAliasing";
 const SCALE: &str = "game.renderer.resolution";
-const HEIGHTS: [(&str, u32); 6] = [
+const MAX_DIM: u32 = 16_384;
+const HEIGHTS: [(&str, u32); 8] = [
     ("540p", 540),
     ("720p", 720),
     ("900p", 900),
     ("1080p", 1080),
     ("1440p", 1440),
     ("2160p", 2160),
+    ("2880p", 2880),
+    ("4320p", 4320),
 ];
 
-// Fit the physical viewport at its original aspect ratio inside the spatial
-// renderer's 3840 by 2160 ceiling, even on ultrawide and Retina displays.
+// Fit the physical viewport at its original aspect ratio inside the requested
+// line count and the renderer's 16384-pixel safety ceiling.
 fn fit([width, height]: [u32; 2], lines: u32) -> [u32; 2] {
-    let (w, h) = (width as f64, height as f64);
-    let scale = 1f64.min(3840. / w).min(lines.min(2160) as f64 / h);
+    let (w, h) = ((width as f64).max(1.), (height as f64).max(1.));
+    let limit = MAX_DIM as f64;
+    let scale = 1f64.min(limit / w).min(lines.min(MAX_DIM) as f64 / h);
     [
         ((w * scale).round() as u32).max(64),
         ((h * scale).round() as u32).max(48),
@@ -81,7 +85,7 @@ impl Video {
     }
 
     pub fn output(&mut self, requested: &str, size: Size) -> Result<(), &'static str> {
-        let height = fit([size.width, size.height], 2160)[1];
+        let height = fit([size.width, size.height], MAX_DIM)[1];
         self.output = choices(height, self.output)
             .find(|&m| m == requested)
             .ok_or("Output resolution unavailable")?;
@@ -119,7 +123,7 @@ impl Video {
             let lines = HEIGHTS
                 .iter()
                 .find(|(id, _)| *id == self.output)
-                .map_or(2160, |&(_, h)| h);
+                .map_or(MAX_DIM, |&(_, h)| h);
             fit(physical, lines)
         };
         Size {
@@ -133,7 +137,7 @@ impl Video {
     }
 
     pub fn describe(&self, display: &mut Value, size: Size) {
-        let height = fit([size.width, size.height], 2160)[1];
+        let height = fit([size.width, size.height], MAX_DIM)[1];
         display["outputResolution"] = json!(self.output);
         display["outputResolutions"] =
             Value::Array(choices(height, self.output).map(Value::from).collect());
@@ -179,9 +183,26 @@ mod tests {
         );
         video.output("native", compact).unwrap();
         assert_eq!(model(&video, 2560, 1440)["outputSize"], json!([2560, 1440]));
-        assert_eq!(model(&video, 5120, 1440)["outputSize"], json!([3840, 1080]));
-        assert_eq!(model(&video, 1920, 3840)["outputSize"], json!([1080, 2160]));
+        assert_eq!(model(&video, 5120, 1440)["outputSize"], json!([5120, 1440]));
+        assert_eq!(model(&video, 1920, 3840)["outputSize"], json!([1920, 3840]));
+        assert_eq!(model(&video, 5120, 2880)["outputSize"], json!([5120, 2880]));
+        assert_eq!(model(&video, 7680, 4320)["outputSize"], json!([7680, 4320]));
+        assert_eq!(model(&video, 20_480, 10_240)["outputSize"], json!([16_384, 8192]));
         assert_eq!(model(&video, 960, 600)["outputSize"], json!([960, 600]));
+        let five_k = measure(&video, 5120, 2880);
+        assert_eq!(
+            model(&video, 5120, 2880)["outputResolutions"],
+            json!(["auto", "540p", "720p", "900p", "1080p", "1440p", "2160p", "native"])
+        );
+        video.output("2160p", five_k).unwrap();
+        assert_eq!(model(&video, 5120, 2880)["outputSize"], json!([3840, 2160]));
+        let eight_k = measure(&video, 7680, 4320);
+        assert_eq!(
+            model(&video, 7680, 4320)["outputResolutions"],
+            json!(["auto", "540p", "720p", "900p", "1080p", "1440p", "2160p", "2880p", "native"])
+        );
+        video.output("2880p", eight_k).unwrap();
+        assert_eq!(model(&video, 7680, 4320)["outputSize"], json!([5120, 2880]));
     }
 
     #[test]

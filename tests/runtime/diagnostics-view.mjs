@@ -193,7 +193,7 @@ export async function diagnose(ctx) {
   }
   Object.assign(report,data,{readbacks:{}})
   await snap('presented')
-  const budget={remaining:96*1024*1024}
+  const budget={remaining:1024*1024*1024}
   await collect(ctx,false,budget)
   if(args.isolate)await collect(ctx,true,budget)
   report.unchanged=await page.evaluate(()=>verifyProbe())

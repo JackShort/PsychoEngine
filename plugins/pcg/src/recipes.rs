@@ -316,7 +316,24 @@ pub(super) fn generate(p: &mut Project, a: &Value) -> Result<Value> {
         changed = *current != merged;
         *current = merged;
     } else if old.is_none() || a.flag("restoreRemoved") {
-        ensure!(p.scene.entities.len() < 16384, "Entity budget exceeded");
+        let wb = p.budgets().world;
+        ensure!(
+            p.scene.entities.len() < wb.entities,
+            "Entity capacity exceeded (limit {}; raise game.budgets.world.entities)",
+            wb.entities
+        );
+        if generated.components.body.is_some() {
+            ensure!(
+                p.scene
+                    .entities
+                    .iter()
+                    .filter(|e| e.components.body.is_some())
+                    .count()
+                    < wb.bodies,
+                "Body capacity exceeded (limit {}; raise game.budgets.world.bodies)",
+                wb.bodies
+            );
+        }
         p.scene.entities.push(generated);
         changed = true;
     } else {

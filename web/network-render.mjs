@@ -5,11 +5,11 @@ import {compileLater,pipelineBatch} from './pipelines.mjs'
 
 const extent=(value,fallback)=>{
   const size=value??fallback
-  if(!Number.isSafeInteger(size)||size<64||size>4096)throw Error('Choose a canvas dimension from 64 through 4096 pixels')
+  if(!Number.isSafeInteger(size)||size<64||size>8192)throw Error('Choose a canvas dimension from 64 through 8192 pixels')
   return size
 }
 const scaleValue=value=>{
-  if(!Number.isFinite(value)||value<.5||value>1)throw Error('Choose a rendering scale from 0.5 through 1')
+  if(!Number.isFinite(value)||value<.5||value>2)throw Error('Choose a rendering scale from 0.5 through 2')
   return value
 }
 const decode=bytes=>new TextDecoder().decode(bytes)

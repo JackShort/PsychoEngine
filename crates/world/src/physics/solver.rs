@@ -14,8 +14,8 @@ mod constraints;
 mod fluid;
 
 const MARGIN: f64 = 0.00025;
-const MAX_IMPACTS: usize = 32;
-const MAX_CANDIDATES: usize = 65536;
+const MAX_IMPACTS: usize = 4096;
+const MAX_CANDIDATES: usize = crate::budgets::SAFE_MAX_COUNT;
 type Pair = (usize, usize);
 
 /// All externally visible poses have a fixed precision floor, including near
@@ -804,7 +804,7 @@ impl<'a> Scene<'a> {
             out.push((i, j));
             paired = true;
         }
-        if paired && out.len() + ground.len() > MAX_CANDIDATES {
+        if paired && out.len().saturating_add(ground.len()) > MAX_CANDIDATES {
             return Err("Physics broad-phase pair budget exceeded".into());
         }
         out.extend(ground.map(|k| (k, end)));
@@ -825,7 +825,7 @@ impl<'a> Scene<'a> {
             intervals.push((i, near.padded[i]));
         }
         let Near { bounds, pairs, .. } = near;
-        for (padded, most) in [(true, 2 * MAX_CANDIDATES), (false, MAX_CANDIDATES)] {
+        for (padded, most) in [(true, MAX_CANDIDATES.saturating_mul(2)), (false, MAX_CANDIDATES)] {
             pairs.clear();
             if !padded {
                 intervals.iter_mut().for_each(|(i, b)| *b = bounds[*i]);

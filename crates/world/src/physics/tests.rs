@@ -1427,7 +1427,7 @@ fn rotating_capsule_is_invariant_to_axial_spin() {
 #[test]
 fn contact_and_snapshot_limits_are_enforced_atomically() {
     let mut w = free();
-    // 182 coincident sensors touch in 16,471 pairs, just past the budget.
+    // 182 coincident sensors touch in 16,471 pairs, beyond the legacy 16,384 cap.
     for i in 0..182 {
         put(
             &mut w,
@@ -1439,12 +1439,95 @@ fn contact_and_snapshot_limits_are_enforced_atomically() {
             [0.; 3],
         );
     }
-    let before = w.clone();
-    assert!(w.step(&void(), 0.).unwrap_err().contains("contact pairs"));
-    assert_eq!(w, before);
-    let mut data = serde_json::to_value(w).unwrap();
-    data["bodies"]["s0"]["pose"]["rotation"] = serde_json::json!([0., 0., 0., 0.]);
-    assert!(serde_json::from_value::<Physics>(data).is_err());
+    w.step(&void(), 0.).unwrap();
+    assert_eq!(w.events().len(), 182 * 181 / 2);
+    let data = serde_json::to_value(&w).unwrap();
+    let restored: Physics = serde_json::from_value(data.clone()).unwrap();
+    assert_eq!(restored, w);
+
+    // Invalid snapshots are still rejected.
+    let mut bad = data;
+    bad["bodies"]["s0"]["pose"]["rotation"] = serde_json::json!([0., 0., 0., 0.]);
+    assert!(serde_json::from_value::<Physics>(bad).is_err());
+
+    // Step failures remain atomic and leave committed state untouched.
+    let mut atomic = free();
+    put(
+        &mut atomic,
+        "edge",
+        Body {
+            velocity: [100., 0., 0.],
+            ..body(sphere(0.5))
+        },
+        [MAX_POSITION - 0.01, 0., 0.],
+    );
+    let before = atomic.clone();
+    assert!(atomic.step(&void(), 0.).is_err());
+    assert_eq!(atomic, before);
+}
+
+#[test]
+fn large_broadphase_candidates_and_ccd_impacts_succeed() {
+    // 364 coincident sensors generate 66,066 pairs (> legacy 65,536 MAX_CANDIDATES and 16,384 MAX_CONTACTS).
+    let mut w = Physics::new(PhysicsConfig {
+        gravity: [0.; 3],
+        substeps: 1,
+        iterations: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..364 {
+        put(
+            &mut w,
+            &format!("s{i}"),
+            Body {
+                sensor: true,
+                ..body(sphere(1.))
+            },
+            [0.; 3],
+        );
+    }
+    w.step(&void(), 0.).unwrap();
+    assert_eq!(w.events().len(), 364 * 363 / 2);
+
+    // 40 staggered CCD projectiles hit 40 walls at 40 distinct fractions within one substep (> legacy 32 MAX_IMPACTS).
+    let mut ccd = Physics::new(PhysicsConfig {
+        gravity: [0.; 3],
+        substeps: 1,
+        iterations: 4,
+        ..Default::default()
+    })
+    .unwrap();
+    for i in 0..40 {
+        let z = i as f32 * 2.;
+        put(
+            &mut ccd,
+            &format!("w{i}"),
+            Body {
+                friction: 0.,
+                restitution: 0.,
+                ..solid(cube(0.05, 0.5, 0.5))
+            },
+            [0.05, 0., z],
+        );
+        put(
+            &mut ccd,
+            &format!("p{i}"),
+            Body {
+                velocity: [20., 0., 0.],
+                friction: 0.,
+                restitution: 0.,
+                ccd: true,
+                ..body(sphere(0.01))
+            },
+            [-(0.02 + 0.005 * i as f32), 0., z],
+        );
+    }
+    ccd.step(&void(), 0.).unwrap();
+    for i in 0..40 {
+        let pos = ccd.pose(&format!("p{i}")).unwrap().translation;
+        assert!(pos[0] < 0., "p{i} tunneled past wall: {pos:?}");
+    }
 }
 
 #[test]

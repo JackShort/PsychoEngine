@@ -681,11 +681,11 @@ impl planar::PlanarRenderer {
     }
     pub fn open(canvas: impl Into<Canvas> + Clone, compact: bool, width: u32, height: u32) -> JsResult<Self> {
         let flat = crate::backend::open(|attempt| wait(None, planar::Flat::connect(Some(canvas.clone().into()), compact, width, height, attempt)))?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
     pub fn open_headless(compact: bool, width: u32, height: u32) -> JsResult<Self> {
         let flat = crate::backend::open_headless(|attempt| wait(None, planar::Flat::connect(None, compact, width, height, attempt)))?;
-        Ok(flat.present(display_dims(width, height)))
+        Ok(flat.present([width, height]))
     }
     pub fn pump(&self) {
         let _ = self.device.poll(w::PollType::Poll);

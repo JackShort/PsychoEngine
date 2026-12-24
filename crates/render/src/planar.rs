@@ -71,7 +71,8 @@ impl Flat {
     /// The renderer, once the window is free for it: see `Context::present`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn present(mut self, size: [u32; 2]) -> PlanarRenderer {
-        [self.context.config.width, self.context.config.height] = size;
+        [self.context.config.width, self.context.config.height] =
+            display_dims(size[0], size[1], self.context.device.limits().max_texture_dimension_2d);
         self.context.present();
         self.assemble()
     }
@@ -104,7 +105,7 @@ impl Flat {
 #[wasm_bindgen]
 impl PlanarRenderer {
     pub fn resize(&mut self, w: u32, h: u32) {
-        let [_, _, width, height] = dims(w, h, 1.);
+        let [width, height] = display_dims(w, h, self.device.limits().max_texture_dimension_2d);
         if width != self.config.width || height != self.config.height {
             self.presented = false;
             self.config.width = width;
@@ -211,7 +212,7 @@ impl PlanarRenderer {
         }
         json!({"interface":ui,"plane":self.overlay.as_ref().map(|u|&u.plane_report),"mode":"planar","device":self.device_info,
         "profile":if self.compact{"compact"}else{"standard"},"frame":self.frames,"tick":self.last_tick,
-        "matrix":self.matrix(),"internal":dims(self.config.width,self.config.height,1.),
+        "matrix":self.matrix(),"internal":dims(self.config.width,self.config.height,1.,self.device.limits().max_texture_dimension_2d),
         "memoryEstimate":interface_bytes+timestamps+self.depth.bytes,"allocations":[{"id":"interface","bytes":interface_bytes},
         {"id":"timestamps","bytes":timestamps},{"id":"depthBinding","bytes":self.depth.bytes}],
         "lighting":{"bytes":0,"unavailable":"Unlit orthographic scene"},"localLights":[],"materialBytes":0,"materials":[],

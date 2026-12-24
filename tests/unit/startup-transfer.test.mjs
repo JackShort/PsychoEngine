@@ -41,7 +41,7 @@ test('size, truncation, trailing bytes, window and dictionary are guarded',()=>{
   const src=Buffer.alloc(50000,77)
   const encoded=encode(src,8)
   assert.ok(src.equals(unpack(encoded,src.length)))
-  for(const bad of [0,-1,NaN,32.75,src.length+1,src.length-1,64*1024*1024+1])
+  for(const bad of [0,-1,NaN,32.75,src.length+1,src.length-1,512*1024*1024+1])
     assert.throws(()=>unpack(encoded,bad))
   for(let i=0;i<encoded.length;i++) assert.throws(()=>unpack(encoded.subarray(0,i),src.length))
   const altered=Buffer.from(encoded)

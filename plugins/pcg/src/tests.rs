@@ -1032,3 +1032,54 @@ fn interior_surface_style_wires_shading_opacity_and_emission() {
         world::shading::Family::Clearcoat
     );
 }
+
+#[test]
+fn generated_mesh_recipe_respects_world_entity_and_body_budgets() -> Result<()> {
+    let mut p = engine::project::template("blank")?;
+    let initial = p.scene.entities.len();
+    for i in initial..16_384 {
+        p.scene.entities.push(world::Entity {
+            id: format!("pad_{i}"),
+            name: format!("pad_{i}"),
+            parent: None,
+            tags: vec![],
+            components: world::Components::default(),
+        });
+    }
+    assert_eq!(p.scene.entities.len(), 16_384);
+
+    // Unconstrained default allows generating past the legacy 16,384 entity ceiling.
+    recipes::generate(&mut p, &json!({"id":"deck_unconstrained","recipe":deck()}))?;
+    assert_eq!(p.scene.entities.len(), 16_385);
+
+    // Explicit web guardrail enforces 16,384 entities.
+    p.game.budgets = Some(world::Budgets {
+        profile: Some("web".into()),
+        ..Default::default()
+    });
+    let err = recipes::generate(&mut p, &json!({"id":"deck_web_blocked","recipe":deck()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Entity capacity exceeded"), "{err}");
+
+    // Raising game.budgets.world.entities lifts the explicit ceiling cleanly.
+    p.game.budgets = Some(world::Budgets {
+        world: Some(world::WorldBudgets {
+            entities: Some(16_386),
+            bodies: Some(1),
+        }),
+        ..Default::default()
+    });
+    // One collision body already exists from deck_unconstrained; another colliding mesh hits wb.bodies.
+    let body_err = recipes::generate(&mut p, &json!({"id":"deck_body_blocked","recipe":deck()}))
+        .unwrap_err()
+        .to_string();
+    assert!(body_err.contains("Body capacity exceeded"), "{body_err}");
+
+    // Non-colliding recipe succeeds within the raised entity budget.
+    let mut no_collision = deck();
+    no_collision["collision"] = json!(false);
+    recipes::generate(&mut p, &json!({"id":"deck_raised","recipe":no_collision}))?;
+    assert_eq!(p.scene.entities.len(), 16_386);
+    Ok(())
+}

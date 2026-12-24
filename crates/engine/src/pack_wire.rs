@@ -18,7 +18,7 @@ pub(super) fn needs_gzip_digest(version: &Value) -> bool {
 // The explicit fallback handles only files consumed by the verified binary
 // loader. Ordinary HTTP still negotiates the same RFC 7932 stream. Avoid a
 // 122,784-byte shared dictionary in the fallback decoder.
-const MAX_DIRECT: usize = 64 * 1024 * 1024;
+const MAX_DIRECT: usize = 512 * 1024 * 1024;
 
 pub(super) fn standalone(name: &str, bytes: usize) -> bool {
     (32_768..=MAX_DIRECT).contains(&bytes)
@@ -155,7 +155,8 @@ pub fn warm_player() -> Result<Value> {
     let info = fs::symlink_metadata(&player)?;
     ensure!(
         info.is_file() && (1 << 20..=MAX_DIRECT as u64).contains(&info.len()),
-        "expected a 1–64 MiB WebAssembly player"
+        "expected a 1–{} MiB WebAssembly player",
+        MAX_DIRECT / (1024 * 1024)
     );
     let source = fs::read(player)?;
     ensure!(
@@ -240,10 +241,13 @@ mod tests {
 
     #[test]
     fn direct_streams_bound_resources_and_save_a_request_margin() {
+        assert_eq!(MAX_DIRECT, 512 * 1024 * 1024);
         for ext in ["wasm", "act", "mesh", "pui", "mat", "sky", "psbc"] {
             let name = format!("app/assets/file.{ext}");
             assert!(direct(&name, 32_768, 20_000, 11_808));
             assert!(!direct(&name, 32_767, 20_000, 11_808));
+            assert!(direct(&name, 128 * 1024 * 1024, 20_000, 11_808));
+            assert!(direct(&name, MAX_DIRECT, 20_000, 11_808));
             assert!(!direct(&name, MAX_DIRECT + 1, 20_000, 11_808));
             assert!(!direct(&name, 2_097_153, 20_000, 11_809));
             assert!(!direct(&name, 2_097_152, 20_000, 18_977));

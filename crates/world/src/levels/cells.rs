@@ -209,9 +209,9 @@ impl Grid {
             if !(0.01..=self.size as f32).contains(&h.distance)
                 || !(h.distance..=self.size as f32 * 2.).contains(&h.release)
                 || h.linger_ticks > 3600
-                || !(1024..=(64 << 20)).contains(&h.max_bytes)
+                || !(1024..=(512 << 20)).contains(&h.max_bytes)
             {
-                return Err("cells.prefetch expects distance 0.01–size, release distance–2×size, lingerTicks 0–3600 and maxBytes 1 KiB–64 MiB".into());
+                return Err("cells.prefetch expects distance 0.01–size, release distance–2×size, lingerTicks 0–3600 and maxBytes 1 KiB–512 MiB".into());
             }
         }
         let r = self.rates;

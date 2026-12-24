@@ -7,11 +7,13 @@ const heights=[540,720,900,1080,1440,2160]
 const outputs=['auto',...heights.map(h=>h+'p'),'native']
 export const outputPreference=value=>outputs.includes(value)?value:'auto'
 
+export const MAX_CANVAS_DIMENSION=8192
 // The page and UI keep the full canvas. The scene resolves to a separate
 // pixel grid, with the existing profile budget in Auto. Render scale applies
 // *inside* this grid. Keep the saved choice through temporary resizes.
-export function sceneSize(w,h,pixelRatio,profile,mode){
-  const ratio=Math.min(pixelRatio||1,2,3840/w,2160/h)
+export function sceneSize(w,h,pixelRatio,profile,mode,maxDimension=MAX_CANVAS_DIMENSION){
+  const limit=Number.isFinite(maxDimension)&&maxDimension>=64?Math.floor(maxDimension):MAX_CANVAS_DIMENSION
+  const ratio=Math.min(pixelRatio||1,2,limit/w,limit/h)
   const width=Math.round(w*ratio),height=Math.round(h*ratio)
   const low=profile!=='standard'
   const auto=Math.min(ratio,(low?1280:1920)/w,(low?960:1200)/h)
@@ -184,7 +186,7 @@ export class Resolution {
     if(mode==='auto'){
       this.mode='auto'
       this.scale=this.start
-    }else if(typeof mode==='number'&&mode>=.46&&mode<=1){
+    }else if(typeof mode==='number'&&Number.isFinite(mode)&&mode>=.46&&mode<=2){
       this.mode=this.scale=mode
     }else return false
     this.memory=null
@@ -352,7 +354,7 @@ export class Cadence {
     this.configure(preference)
   }
   configure(hz,frame=0){
-    if(hz!=='auto'&&![30,40,60,90,120].includes(hz))return false
+    if(hz!=='auto'&&![30,40,60,90,120,144,165,240,360].includes(hz))return false
     this.mode=hz
     this.reset(frame)
     return true
@@ -369,12 +371,12 @@ export class Cadence {
   callback(scan){
     // Median scan duration rejects a single missed callback, a display
     // transition, or a delayed timestamp. Never infer Hz from gameplay FPS.
-    if(!Number.isFinite(scan)||scan<3||scan>45)return
+    if(!Number.isFinite(scan)||scan<1.5||scan>45)return
     this.display.push(scan)
     if(this.display.length>=32){
       this.display.sort((a,b)=>a-b)
       const hz=1000/((this.display[15]+this.display[16])*.5)
-      const common=[24,30,48,50,60,72,75,80,90,96,100,120,144,165,240]
+      const common=[24,30,48,50,60,72,75,80,90,96,100,120,144,165,240,360,480]
       const rate=common.find(x=>Math.abs(hz-x)<x*.016)??Math.round(hz)
       this.refresh=1000/rate
       this.display=[]
@@ -396,8 +398,8 @@ export class Cadence {
     this.times=[]
     const displayHz=Math.round(1000/this.refresh)
     // Choose a whole number of refreshes per update whenever possible.
-    // Respect Compact's power target, even on a 120 Hz display.
-    const fastHz=this.base===60?Math.min(120,displayHz):
+    // Respect Compact's power target, even on high-refresh displays.
+    const fastHz=this.base===60?displayHz:
       displayHz/Math.ceil(displayHz/45)
     const eligible=displayHz>=80&&fastHz>=this.base+5
     const ceiling=Math.min(1000/fastHz*1.16,1000/this.base*.64)

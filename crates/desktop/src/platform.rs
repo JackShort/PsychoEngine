@@ -766,7 +766,7 @@ impl Platform {
                 if self.cadence.configure(&d["hz"], self.current_frame() as u32) {
                     let _ = self.store.set("game.renderer.cadence", &text(&d["hz"]));
                 } else {
-                    self.note("Expected frame limit auto, 30, 40, 60, 90 or 120");
+                    self.note("Expected frame limit auto or 20–1000 Hz");
                 }
             }
             "output" => {

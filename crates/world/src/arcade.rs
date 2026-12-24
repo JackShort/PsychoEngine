@@ -180,6 +180,9 @@ pub struct Play{
 }
 impl Play {
     pub fn validate(&self)->Result<()>{
+        self.validate_with_budgets(&crate::ResolvedBudgets::default())
+    }
+    pub fn validate_with_budgets(&self,budgets:&crate::ResolvedBudgets)->Result<()>{
         self.physics.validate()?;
         if let Some(cfg)=&self.navigation{cfg.validate()?}
         crate::audio::validate_play(self)?;
@@ -188,11 +191,18 @@ impl Play {
         if let Some(npc)=&self.npc{npc.validate()?}
         if let Some(net)=&self.network{net.validate()?}
         crate::params::validate_specs(&self.params,&self.triggers)?;
-        if !self.state.is_null(){crate::state_size::check("play.state",&self.state,32)?}
+        let unconstrained=budgets.simulation.is_unconstrained();
+        if !self.state.is_null(){crate::state_size::check_for_budgets("play.state",&self.state,32,budgets)?}
         for (k,v) in [("ui",&self.ui),("controls",&self.controls)]{
-            if !v.is_null()&&(!v.is_object()||v.to_string().len()>32*1024){return Err(format!("play.{k} must be an object up to 32 KiB"))}
+            if !v.is_null(){
+                if !v.is_object(){return Err(format!("play.{k} must be an object"))}
+                if !unconstrained{
+                    let kib=32usize.saturating_mul(budgets.simulation.vm_scale() as usize);
+                    if v.to_string().len()>kib.saturating_mul(1024){return Err(format!("play.{k} must be an object up to {kib} KiB"))}
+                }
+            }
         }
-        if !self.audio.is_null(){crate::state_size::check_audio(&self.audio)?}
+        if !self.audio.is_null(){crate::state_size::check_audio_for_budgets(&self.audio,budgets)?}
         Ok(())
     }
 }
@@ -1278,8 +1288,13 @@ impl Arcade{
         xr::merge_actions(self.xr.as_ref(),previous_xr,&mut held,&mut pressed,&mut released);
         let contacts=self.physics.pending_contacts();
         let recv_limit=stage.budgets.simulation.receiving_actors;
-        if contacts.len()>1024{
-            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit 1024 (filter layers)",contacts.len()))
+        let contact_limit=if stage.budgets.simulation.is_unconstrained(){
+            crate::budgets::SAFE_MAX_COUNT
+        }else{
+            1024usize.saturating_mul(stage.budgets.simulation.vm_scale() as usize)
+        };
+        if contacts.len()>contact_limit{
+            return Err(format!("physics.contacts budget exceeded: observed {} contacts, limit {contact_limit} (filter layers)",contacts.len()))
         }
         if receiving>recv_limit{
             return Err(format!("simulation.receivingActors budget exceeded: observed {receiving} active actors, limit {recv_limit} (filter layers, disable Driver.receive, or raise game.budgets.simulation.receivingActors)"))
@@ -1945,11 +1960,15 @@ impl State{
             step.events.push(Event::new(tick,&format!("trigger.{}",fired.name),&json!({"source":fired.source,"count":fired.count,"detail":fired.detail}).to_string()));
         }
         if let Some(state)=changes.state.take(){
-            crate::state_size::check("state",&state,64)?;
+            crate::state_size::check_for_budgets("state",&state,64,&stage.budgets)?;
             game.state=state;
         }
         if let Some(ui)=changes.ui.take(){
-            if !ui.is_object()||ui.to_string().len()>32768{return Err("ui must be an object up to 32 KiB".into())}
+            if !ui.is_object(){return Err("ui must be an object".into())}
+            if !stage.budgets.simulation.is_unconstrained(){
+                let kib=32usize.saturating_mul(stage.budgets.simulation.vm_scale() as usize);
+                if ui.to_string().len()>kib.saturating_mul(1024){return Err(format!("ui must be an object up to {kib} KiB"))}
+            }
             game.ui=ui;
         }
         // Immediate mode: each step replaces the set. Stored as returned and never read here.
@@ -1997,15 +2016,20 @@ impl State{
                 entry.snap|=batch.snap;
             }
         }
+        let unconstrained=stage.budgets.simulation.is_unconstrained();
+        let scale=stage.budgets.simulation.vm_scale() as usize;
+        let query_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{64usize.saturating_mul(scale)};
         let change_limit=stage.budgets.simulation.actor_changes;
-        if changes.queries.len()>64{
-            return Err(format!("simulation.queries budget exceeded: observed {}, limit 64",changes.queries.len()))
+        if changes.queries.len()>query_limit{
+            return Err(format!("simulation.queries budget exceeded: observed {}, limit {query_limit}",changes.queries.len()))
         }
         if changes.actors.len()>change_limit{
             return Err(format!("simulation.actorChanges budget exceeded: observed {} distinct actors, limit {change_limit} (raise game.budgets.simulation.actorChanges)",changes.actors.len()))
         }
         game.telemetry.record_changes(changes.actors.len());
-        if changes.joints.len()>256{return Err("tick budget is 256 joint changes".into())}
+        let joint_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{256usize.saturating_mul(scale)};
+        if changes.joints.len()>joint_limit{return Err(format!("tick budget is {joint_limit} joint changes"))}
+        let hit_limit=if unconstrained{crate::budgets::SAFE_MAX_COUNT}else{512usize.saturating_mul(scale)};
         let mut hits=serde_json::Map::new();
         let mut results=0;
         let cache=crate::physics::FrameQueries::default();
@@ -2052,7 +2076,7 @@ impl State{
                     .map_err(|e|format!("queries.{key}: {e}"))?;
                 results+=list.len();json!(list)
             };
-            if results>512{return Err("more than 512 hits in a single tick".into())}
+            if results>hit_limit{return Err(format!("more than {hit_limit} hits in a single tick"))}
             hits.insert(key,value);
         }
         game.hits=Value::Object(hits);
@@ -2862,5 +2886,122 @@ mod tests{
         let mut bad_r=Run::new(&bad_p,&cook_rules(bad_src).unwrap(),42,0).unwrap();
         assert!(bad_r.advance(1).is_err(),"expected error for {bad_src}");
     }
+ }
+ #[test]fn unconstrained_lifts_arcade_caps_while_web_profile_enforces_guardrails(){
+    // 1. Play::validate accepts >32 KiB play.state/ui/controls/audio by default; web profile enforces them.
+    let big_play=Play{
+        state:json!({"blob":"a".repeat(40*1024)}),
+        ui:json!({"blob":"b".repeat(40*1024)}),
+        controls:json!({"blob":"c".repeat(40*1024)}),
+        audio:json!({"music":{"preset":"d".repeat(40*1024)}}),
+        ..Default::default()
+    };
+    big_play.validate().unwrap();
+    let web_budgets=crate::ResolvedBudgets::web();
+    assert!(big_play.validate_with_budgets(&web_budgets).unwrap_err().contains("up to 32 KiB"));
+    let non_obj_play=Play{state:json!([]),..Default::default()};
+    assert!(non_obj_play.validate().is_err());
+
+    let web_cfg=||Some(crate::Budgets{profile:Some("web".into()),..Default::default()});
+
+    // 2. Runtime state (>64 KiB) and ui (>32 KiB) succeed when unconstrained and fail on web profile.
+    let state_ui_src=r#"return {step(){return {state:{blob:"x".repeat(80000)},ui:{blob:"y".repeat(40000)}}}}"#;
+    let mut r_unconstrained=start(state_ui_src);
+    r_unconstrained.step().unwrap();
+    assert_eq!(r_unconstrained.state.play.as_ref().unwrap().state["blob"].as_str().unwrap().len(),80000);
+    assert_eq!(r_unconstrained.state.play.as_ref().unwrap().ui["blob"].as_str().unwrap().len(),40000);
+
+    for (src,expect) in [
+        (r#"return {step(){return {state:{blob:"x".repeat(80000)}}}}"#,"up to 64 KiB"),
+        (r#"return {step(){return {ui:{blob:"y".repeat(40000)}}}}"#,"ui must be an object up to 32 KiB"),
+    ]{
+        let mut p=fixtures::example();
+        p.game.budgets=web_cfg();
+        p.game.play=Some(Play::default());p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"mover","name":"Actor","components":{"Driver":{}}}
+        ]})).unwrap();
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        let mut r=Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap();
+        let err=r.step().unwrap_err();
+        assert!(err.contains(expect),"{err}");
+    }
+
+    // 3. >1024 contacts in a tick (47 coincident dynamic sensors = 1,081 pairs).
+    let contact_project=|budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let mut entities=vec![json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}})];
+        for i in 0..47{
+            entities.push(json!({"id":format!("s{i}"),"name":"Sensor","components":{
+                "Transform":{"translation":[0,2,0]},
+                "Body":{"kind":"dynamic","sensor":true,"terrain":false,"shape":{"type":"sphere","radius":1}}
+            }}));
+        }
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        let src="return {step(f){return {state:{count:f.contacts.length}}}}";
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+    };
+    let mut rc_ok=contact_project(None);
+    rc_ok.advance(2).unwrap();
+    assert_eq!(rc_ok.state.play.as_ref().unwrap().state["count"],1081);
+    let mut rc_web=contact_project(web_cfg());
+    let err=rc_web.advance(2).unwrap_err();
+    assert!(err.contains("physics.contacts")&&err.contains("1081")&&err.contains("limit 1024"),"{err}");
+
+    // 4. >256 joint changes in a tick (270 named rope joints).
+    let joint_project=|budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        let joints=(0..270).map(|i|json!({"id":format!("j{i}"),"a":"mover","b":"anchor","kind":{"type":"rope","length":5}})).collect::<Vec<_>>();
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1,"joints":joints}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let body=|kind:&str|json!({"kind":kind,"terrain":false,"shape":{"type":"sphere","radius":0.25}});
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":[
+            {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}},
+            {"id":"mover","name":"Mover","components":{"Transform":{"translation":[1,2,0]},"Driver":{},"Body":body("dynamic")}},
+            {"id":"anchor","name":"Anchor","components":{"Transform":{"translation":[0,2,0]},"Body":body("static")}}
+        ]})).unwrap();
+        let src=r#"return {step(){const joints={};for(let i=0;i<270;i++)joints["j"+i]={length:6};return {joints}}}"#;
+        p.scripts.insert(p.game.rules.clone(),src.into());
+        Run::new(&p,&cook_rules(src).unwrap(),119,0).unwrap()
+    };
+    joint_project(None).step().unwrap();
+    let jerr=joint_project(web_cfg()).step().unwrap_err();
+    assert!(jerr.contains("256 joint changes"),"{jerr}");
+
+    // 5. >64 queries and >512 hits in a tick (10 static sensors x 70 queries = 700 hits).
+    let query_project=|count:usize,budgets:Option<crate::Budgets>|{
+        let mut p=fixtures::example();
+        p.game.budgets=budgets;
+        p.game.play=Some(serde_json::from_value(json!({"physics":{"gravity":[0,0,0],"substeps":1,"iterations":1}})).unwrap());
+        p.game.terrain=Some(Terrain::default());
+        p.kits.clear();p.game.requirements.clear();
+        let mut entities=vec![json!({"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,4,7]},"Camera":{"target":[0,0,0],"fov":45}}})];
+        for i in 0..10{
+            entities.push(json!({"id":format!("t{i}"),"name":"Target","components":{
+                "Transform":{"translation":[0,1,0]},
+                "Body":{"kind":"static","sensor":true,"terrain":false,"shape":{"type":"sphere","radius":1}}
+            }}));
+        }
+        p.scene=serde_json::from_value(json!({"schema":1,"scene":p.game.scene,"entities":entities})).unwrap();
+        let src=format!(r#"return {{step(f){{const queries={{}};for(let i=0;i<{count};i++)queries["q"+i]={{type:"overlap",translation:[0,1,0],shape:{{type:"sphere",radius:1}},filter:{{sensors:true,terrain:false,limit:16}}}};return {{queries,state:{{prev:f.hits?Object.keys(f.hits).length:0}}}}}}}}"#);
+        p.scripts.insert(p.game.rules.clone(),src.clone());
+        Run::new(&p,&cook_rules(&src).unwrap(),119,0).unwrap()
+    };
+    let mut rq_ok=query_project(70,None);
+    rq_ok.advance(2).unwrap();
+    assert_eq!(rq_ok.state.play.as_ref().unwrap().state["prev"],70);
+    let qerr=query_project(65,web_cfg()).step().unwrap_err();
+    assert!(qerr.contains("simulation.queries")&&qerr.contains("limit 64"),"{qerr}");
+    let herr=query_project(60,web_cfg()).step().unwrap_err();
+    assert!(herr.contains("512 hits"),"{herr}");
  }
 }

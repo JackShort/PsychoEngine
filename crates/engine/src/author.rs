@@ -55,7 +55,8 @@ fn entity<'a>(p:&'a mut Project,k:&str)->Result<&'a mut Entity>{
     p.scene.entities.iter_mut().find(|e|e.id==k).with_context(||format!("unknown entity {k}"))
 }
 fn add(p:&mut Project,e:Entity)->Result<()>{
-    ensure!(p.scene.entities.len()<16384,"entity budget exceeded");
+    let max_entities = p.budgets().world.entities;
+    ensure!(p.scene.entities.len()<max_entities,"entity budget exceeded (limit {max_entities})");
     id(&e.id)?;ensure!(p.by_id(&e.id).is_none(),"entity already exists: {}",e.id);
     p.scene.entities.push(e);Ok(())
 }

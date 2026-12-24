@@ -28,9 +28,9 @@ use std::{
     time::Duration,
 };
 
-/// 96 MiB readback budget matching `tests/runtime/diagnostics-view.mjs` and
+/// 1 GiB readback budget matching `tests/runtime/diagnostics-view.mjs` and
 /// `crates/engine/src/diagnostics/mod.rs`.
-const READBACK_BUDGET: usize = 96 * 1024 * 1024;
+const READBACK_BUDGET: usize = 1024 * 1024 * 1024;
 
 /// Virtual tile settle period / limit / calm window matching `tests/runtime/harness.mjs`.
 const VIRTUAL_SETTLE_PERIOD: u32 = 64;

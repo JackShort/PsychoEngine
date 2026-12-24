@@ -121,7 +121,7 @@ function destroy(){
 function size(){
   const box=el('platform')
   const w=Math.max(64,box.clientWidth),h=Math.max(64,box.clientHeight)
-  const ratio=Math.min(devicePixelRatio||1,2,3840/w,2160/h)
+  const ratio=Math.min(devicePixelRatio||1,2,8192/w,8192/h)
   const scene=Math.min(ratio,1280/w,960/h)
   const css=getComputedStyle(box)
   const safeArea=['Top','Right','Bottom','Left'].map(k=>parseFloat(css['padding'+k])||0)

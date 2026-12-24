@@ -63,8 +63,18 @@ impl<'a> Changeset<'a>{
         }else{out["actors"]=json!({});}
         Ok(Self{seed,store,game,nav,plan,stage,step,tick,out,writes,retire:Set::new(),cache:scene.cache,poses:Default::default(),creators:Map::new(),root_births:0,root_retires:0,queries:scene.queries,visits:0,commands:0,results:Map::new()})
     }
+    fn unconstrained(&self)->bool{
+        self.stage.budgets.simulation.is_unconstrained()
+    }
+    fn cap(&self,web_limit:usize)->usize{
+        if self.unconstrained(){
+            crate::budgets::SAFE_MAX_COUNT
+        }else{
+            web_limit.saturating_mul(self.stage.budgets.simulation.vm_scale() as usize)
+        }
+    }
     fn log(&mut self,kind:&str,detail:Value)->Result<()>{
-        if self.step.events.len()>=512{return Err("SDK event budget exceeded".into())}
+        if self.step.events.len()>=self.cap(512){return Err("SDK event budget exceeded".into())}
         self.step.events.push(Event::new(self.tick,kind,&detail.to_string()));Ok(())
     }
     fn module(&self,owner:&str)->Option<&Behavior>{
@@ -258,7 +268,8 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         let schema=self.plan.config.events.get(name).ok_or_else(||format!("unknown event {name}"))?;
         if self.module(owner).is_some_and(|m|!m.publish.contains(name)){return Err(format!("publish {name} not declared"))}
         let data=schema.value(name,&c["data"])?;
-        if data.to_string().len()>4096{return Err("message payload exceeds 4096 bytes".into())}
+        let payload_limit=self.cap(4096);
+        if data.to_string().len()>payload_limit{return Err(format!("message payload exceeds {payload_limit} bytes"))}
         let h=target(c)?;
         self.store.resolve(&h)?;
         if self.creators.get(&h.id).is_some_and(|creator|creator!=owner){
@@ -302,8 +313,9 @@ fn change(&mut self,owner:&str,id:&str,v:&Value,required:Option<&str>)->Result<(
         }
         let sender=owner.split_once('/').map(|(id,_)|self.store.members[id].handle.clone());
         let scope=if down{"down"}else{"up"};
+        let queue_limit=self.cap(512);
         for address in addresses{
-            if self.store.queue.len()>=512{return Err("message delivery budget exceeded".into())}
+            if self.store.queue.len()>=queue_limit{return Err("message delivery budget exceeded".into())}
             self.store.serial=self.store.serial.checked_add(1).ok_or("message counter exhausted")?;
             let packet=Envelope{tick:self.tick,sequence:self.store.serial,source:owner.into(),sender:sender.clone(),target:address,name:name.into(),data:data.clone()};
             self.log("message.sent",json!({"to":packet.target,"from":owner,"name":name,"sequence":packet.sequence,"scope":scope}))?;
@@ -316,7 +328,8 @@ fn message(&mut self,owner:&str,c:&Value,broadcast:bool)->Result<()>{
         let schema=self.plan.config.events.get(name).ok_or_else(||format!("unknown event {name}"))?;
         if self.module(owner).is_some_and(|m|!m.publish.contains(name)){return Err(format!("publish {name} not declared"))}
         let data=schema.value(name,&c["data"])?;
-        if data.to_string().len()>4096{return Err("message payload exceeds 4096 bytes".into())}
+        let payload_limit=self.cap(4096);
+        if data.to_string().len()>payload_limit{return Err(format!("message payload exceeds {payload_limit} bytes"))}
         let addresses=if broadcast{
             let mut list=self.plan.subscribers.get(name).cloned().unwrap_or_default();
             list.retain(|a|self.store.instance(a).is_some_and(|b|b.enabled));
@@ -333,8 +346,9 @@ fn message(&mut self,owner:&str,c:&Value,broadcast:bool)->Result<()>{
             list
         };
         let sender=owner.split_once('/').map(|(id,_)|self.store.members[id].handle.clone());
+        let queue_limit=self.cap(512);
         for address in addresses{
-            if self.store.queue.len()>=512{return Err("message delivery budget exceeded".into())}
+            if self.store.queue.len()>=queue_limit{return Err("message delivery budget exceeded".into())}
             self.store.serial=self.store.serial.checked_add(1).ok_or("message counter exhausted")?;
             let packet=Envelope{tick:self.tick,sequence:self.store.serial,source:owner.into(),sender:sender.clone(),target:address,name:name.into(),data:data.clone()};
             self.log("message.sent",json!({"to":packet.target,"from":owner,"name":name,"sequence":packet.sequence}))?;
@@ -350,15 +364,17 @@ fn message(&mut self,owner:&str,c:&Value,broadcast:bool)->Result<()>{
             self.log("timer.cancelled",json!({"owner":owner,"key":name,"removed":removed}))
         }else{
             let delay=value::<u32>(&c["delay"])?.max(1);let interval=value::<u32>(&c["interval"])?;
-            if delay>crate::MAX_TICKS||interval>crate::MAX_TICKS||c["data"].to_string().len()>2048{return Err("timer outside allowed duration or data size".into())}
+            let data_limit=self.cap(2048);
+            if delay>crate::MAX_TICKS||interval>crate::MAX_TICKS||c["data"].to_string().len()>data_limit{return Err("timer outside allowed duration or data size".into())}
             self.store.timers.insert(slot,Timer{owner:owner.into(),key:name.into(),due:self.tick+delay,interval,data:c["data"].clone()});
-            if self.store.timers.len()>1024{return Err("too many live timers".into())}
+            if self.store.timers.len()>self.cap(1024){return Err("too many live timers".into())}
             Ok(())
         }
     }
 fn query(&mut self,owner:&str,c:&Value)->Result<()>{
         self.queries+=1;
-        if self.queries>64{return Err("at most 64 SDK queries per tick".into())}
+        let query_limit=self.cap(64);
+        if self.queries>query_limit{return Err(format!("at most {query_limit} SDK queries per tick"))}
         let key=key(c)?;
         let query=&c["value"];
         let coord=|key:&str|->Result<[f32;2]>{
@@ -440,7 +456,7 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
                 if query["type"]=="sight"{json!({"visible":self.nav.sight(a,b,query["except"].as_str().unwrap_or(""))})}
                 else{
                     self.visits+=4096;
-                    if self.visits>16384{return Err("navigation budget exceeded".into())}
+                    if self.visits>self.cap(16384){return Err("navigation budget exceeded".into())}
                     let path=self.nav.path(a,b,(r*100.).round()as i32);
                     let points=if query["type"]=="path"{path.iter().flatten().take(128).map(|p|p.xy()).collect::<Vec<_>>()}else{vec![]};
                     json!({"reachable":path.is_some(),"points":points,"truncated":path.is_some_and(|p|p.len()>128)})
@@ -480,7 +496,7 @@ fn query(&mut self,owner:&str,c:&Value)->Result<()>{
     }
     fn command(&mut self,owner:&str,c:&Value)->Result<()>{
         self.commands+=1;
-        if self.commands>2048{return Err("too many SDK commands".into())}
+        if self.commands>self.cap(2048){return Err("too many SDK commands".into())}
         let op=c["op"].as_str().ok_or("expected intent")?;
         match op{
             "spawn"=>self.spawn(owner,c),
@@ -548,10 +564,15 @@ fn update(&mut self,r:&mut Row,reload:bool)->Result<()>{
             self.store.streams=std::mem::take(&mut r.streams);
             self.store.version=self.plan.config.version;
         }else{
+            let unconstrained=self.unconstrained();
+            let scale=self.stage.budgets.simulation.vm_scale() as usize;
             let inst=self.store.instance_mut(&r.owner).ok_or("binding vanished")?;
             let spec=&self.plan.config.behaviors[&inst.module];
             inst.state=spec.state.value(&format!("{}.state",r.owner),&r.state)?;
-            if inst.state.to_string().len()>16384{return Err("binding state exceeds 16 KiB".into())}
+            if !unconstrained{
+                let kib=16usize.saturating_mul(scale);
+                if inst.state.to_string().len()>kib.saturating_mul(1024){return Err(format!("binding state exceeds {kib} KiB"))}
+            }
             inst.streams=std::mem::take(&mut r.streams);inst.version=spec.version;
             if !reload{inst.started=true;inst.active=inst.enabled;}
         }
