@@ -78,17 +78,20 @@ mod cooker{
  use crate::{Vec2,visual::{ModelVertex,Imported,Piece,Stream},scene::{Geometry,Manifest}};
 
  fn grid() -> Imported {
+    grid_of(64,48)
+ }
+ fn grid_of(wide:u32,high:u32) -> Imported {
     // Corner-expanded input with duplicated positions on a discontinuous
     // UV seam. The two charts have a common, unbroken geometric border.
     let mut source=Imported::default();
     let mesh=&mut source.stream;
-    for y in 0..48{
-        for x in 0..64{
+    for y in 0..high{
+        for x in 0..wide{
             for (dx,dy) in [(0,0),(1,0),(1,1),(1,1),(0,1),(0,0)]{
-                let u=(x+dx)as f32/64.;
-                let v=(y+dy)as f32/48.;
+                let u=(x+dx)as f32/wide as f32;
+                let v=(y+dy)as f32/high as f32;
                 let height=(u*14.).sin()*(v*12.).cos()*0.02;
-                let uv=Vec2::new(if x>=32{2.*u-1.}else{2.*u},v);
+                let uv=Vec2::new(if x*2>=wide{2.*u-1.}else{2.*u},v);
                 mesh.indices.push(mesh.vertices.len()as u32);
                 mesh.vertices.push(ModelVertex::new(Vec3::new(u,v,height),Vec3::Z,uv));
             }
@@ -590,9 +593,12 @@ mod cooker{
     p
  }
  fn cook(p:&world::Project)->(Manifest,Stream,BTreeMap<u32,Stream>){
+    cook_of(p,grid())
+ }
+ fn cook_of(p:&world::Project,panels:Imported)->(Manifest,Stream,BTreeMap<u32,Stream>){
     let mut m=Manifest::default();
     let mut base=Stream::default();
-    let mut models=BTreeMap::from([("panels".to_owned(),grid())]);
+    let mut models=BTreeMap::from([("panels".to_owned(),panels)]);
     let details=crate::visual::compile(p,&BTreeMap::new(),std::mem::take(&mut models),&mut m.visuals,&mut base).unwrap();
     let page=|id,g:&Stream|Page{id,visual_vertices:g.vertices.len()as u32,visual_indices:g.indices.len()as u32,..Default::default()};
     m.pages.push(page(0,&base));
@@ -762,8 +768,10 @@ mod cooker{
 
  #[test]
  fn model_roots_keep_the_original_range_before_optional_source_faces(){
-    let (mut manifest,mut base,_)=cook(&scene());
+    // Small enough for its roots to stay in the foundation.
+    let (mut manifest,mut base,_)=cook_of(&scene(),grid_of(48,36));
     let forest=&mut manifest.visuals.hierarchy[0];
+    assert!(!forest.streams_roots());
     // Drop the apex, which would otherwise follow any support spans.
     if let Some(apex)=forest.apex.first().copied(){
         forest.apex.clear();
