@@ -12,6 +12,9 @@ pub(super) struct Lists {
     pub models: Vec<Batch>,
     #[serde(skip)]
     pub model_masters: Vec<u32>,
+    /// The plain indices that the ranges of `models` count in.
+    #[serde(skip)]
+    pub model_indices: Option<Buffer>,
     indirect: [(usize,usize);2],
 }
 impl Lists {
@@ -41,7 +44,12 @@ impl Lists {
             models.push((indices, copies));
             model_masters.push(master);
         }
+        let model_indices = match &geo.visuals {
+            Some(v) if !models.is_empty() => Some(unfold(r, v, &mut models)?),
+            _ => None,
+        };
         Ok(Self {
+            model_indices,
             sorted,
             instances,
             models,
@@ -86,6 +94,47 @@ impl Lists {
         group("visual", &self.models);
         json!({"count":total,"omitted":total-rows.len(),"rows":rows})
     }
+}
+
+/// Gather the triangles of some ranges into plain indices, each range once,
+/// and point the ranges there. Pages of the hierarchy hold packed triangles.
+fn unfold(r: &Renderer, v: &crate::visual::Visuals, batches: &mut [Batch]) -> JsResult<Buffer> {
+    /// Indices in a job.
+    const JOB: u32 = 64 * 12;
+    let d = &r.device;
+    let mut pages = v.cuts.iter().flat_map(|c| &c.committed).filter(|a| a[1] != 0 && a[0] >= v.fixed_indices()).map(|a| a[0]).collect::<Vec<_>>();
+    pages.sort_unstable();
+    let (mut jobs, mut places, mut total) = (Vec::<[u32; 4]>::new(), std::collections::BTreeMap::new(), 0u32);
+    for (span, _) in batches {
+        let to = *places.entry((span.start, span.end)).or_insert_with(|| {
+            let page = pages.partition_point(|&first| first <= span.start).checked_sub(1).map(|k| pages[k]);
+            let (first, page) = page.map_or((span.start, 0), |p| (span.start - p, p / 3 + 1));
+            jobs.extend((0..span.len() as u32).step_by(JOB as usize).map(|at| [first + at, JOB.min(span.len() as u32 - at), total + at, page]));
+            total += span.len() as u32;
+            total - span.len() as u32
+        });
+        *span = to..to + span.len() as u32;
+    }
+    let limit = u64::from(d.limits().max_storage_buffer_binding_size);
+    if u64::from(total) * 4 > limit || jobs.len() as u64 * 16 > limit {
+        return Err(err("the drawn triangles exceed this graphics card's storage limit"));
+    }
+    let list = empty(d, "drawn model indices", Usage::STORAGE | Usage::INDEX | Usage::COPY_SRC, (total as usize * 4).max(4));
+    if jobs.is_empty() {
+        return Ok(list);
+    }
+    let module = d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("drawn model triangles"),
+        source: w::ShaderSource::Wgsl(include_str!("../shaders/diagnostic_spans.wgsl").into()),
+    });
+    let pipeline = cs(d, &module, "unfold");
+    let rows = upload(d, "drawn model ranges", Usage::STORAGE, &jobs);
+    let binding = group(d, &pipeline, &[buf(0, &v.indices), buf(1, &rows), buf(2, &list)]);
+    let mut e = d.create_command_encoder(&Default::default());
+    let n = jobs.len() as u32;
+    dispatch(&mut e, "drawn model triangles", &pipeline, &binding, n.min(65_535), n.div_ceil(65_535), None);
+    r.queue.submit([e.finish()]);
+    Ok(list)
 }
 
 /// Edges are expanded once per source, not per instance. Vertex buffers and
@@ -141,11 +190,9 @@ impl Lines {
         };
         let sorted = generate(&s.sorted, batches.sorted)?;
         let instances = generate(&s.source, end(&batches.instances))?;
-        let models = match &s.visuals {
-            Some(scene) if !batches.models.is_empty() => {
-                generate(&scene.indices, scene.index_count())?
-            }
-            _ => None,
+        let models = match &batches.model_indices {
+            Some(list) => generate(list, end(&batches.models))?,
+            None => None,
         };
         r.queue.submit([e.finish()]);
         Ok(Self {
@@ -237,7 +284,7 @@ impl Stages {
             if slot == 14 {
                 let vis = s.world.visuals.as_ref().unwrap();
                 list.push(buf(15, &vis.instances));
-                list.push(buf(26, &vis.deltas));
+                list.extend([buf(26, &vis.deltas), buf(60, &vis.vertices)]);
             }
         }
         match self.step {
@@ -397,9 +444,8 @@ impl Stages {
             .zip(models.as_ref())
             .zip(geo.visuals.as_ref())
         {
-            pass.set_vertex_buffer(0, v.vertices.slice(..));
-            pass.set_vertex_buffer(1, v.instance_ids.slice(..));
-            let source = lines.and_then(|e| e.models.as_ref()).unwrap_or(&v.indices);
+            pass.set_vertex_buffer(0, v.instance_ids.slice(..));
+            let source = lines.and_then(|e| e.models.as_ref()).or(lists.model_indices.as_ref()).unwrap_or(&v.indices);
             pass.set_index_buffer(source.slice(..), w::IndexFormat::Uint32);
             let mut active_master: Option<u32> = None;
             for ((indices, copies), &master) in lists.models.iter().zip(&lists.model_masters) {

@@ -241,7 +241,7 @@ The vertex frame follows a coarse sphere within the 8-bit tangent's precision. T
 
 ### Cost
 
-A vertex grows from 40 to 44 bytes: four signed bytes, the tangent's direction and its handedness. Weights and tangent share one vertex attribute as two words, because the instance takes locations 6 to 15 and a pipeline reads at most 16. The forward programs pass one more four-component varying.
+A vertex grows from 40 to 44 bytes: four signed bytes, the tangent's direction and its handedness. Weights and tangent share one vertex attribute as two words, because the instance takes locations 6 to 15 and a pipeline reads at most 16. (Vertices have since been [packed](packed-geometry.md), and a tangent takes 0 to 10 bits.) The forward programs pass one more four-component varying.
 
 Measured before and after on two fixtures. Before is `main` at 1c7a6b6, its engine and client; after is this build. The shading rows author the scene as it was before its tangent row, so both builds hold the same models:
 

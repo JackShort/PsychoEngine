@@ -419,7 +419,7 @@ impl SteadyBindings{
             if slot==14{
                 let m=models.unwrap();
                 list.push(buf(15,&m.instances));
-                list.push(buf(26,&m.deltas));
+                list.extend([buf(26,&m.deltas),buf(60,&m.vertices)]);
             }
         }
         if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
@@ -440,20 +440,20 @@ impl SteadyBindings{
     });
     let visuals=p.visuals.as_ref().zip(models).map(|(programs,models)|{
         let visibility=|uniform:&Buffer,pass:&RenderPipeline,feedback:bool,mask_orm:bool,uses_params:bool|{
-            let mut list=vec![buf(0,uniform),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+            let mut list=vec![buf(0,uniform),sample(9,&p.tile),tex(10,&maps.maps[0]),buf(12,&maps.settings),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas),buf(60,&models.vertices)];
             if feedback{list.extend(decals.clone())}
             if mask_orm{list.push(tex(11,&maps.maps[1]));}
             if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
             material_group(d,p,maps,pass,&list)
         };
         let make_solid_coverage=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
-            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas),buf(60,&models.vertices)];
             if p.signals.feedback{list.extend([buf(29,&t.cluster_words),buf(42,&maps.tiles.table)]);}
             if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
             group(d,pass,&list)
         };
         let make_shadow_opaque=|uniform:&Buffer,pass:&RenderPipeline,uses_params:bool|{
-            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas)];
+            let mut list=vec![buf(0,uniform),buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas),buf(60,&models.vertices)];
             if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
             group(d,pass,&list)
         };
@@ -465,7 +465,7 @@ impl SteadyBindings{
             let mut list=vec![
                 buf(0,uniform),tex(8,&r.noise),sample(9,&p.tile),
                 tex(10,&maps.maps[0]),tex(11,&maps.maps[1]),buf(12,&maps.settings),
-                buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas),
+                buf(14,&models.joints),buf(15,&models.instances),buf(26,&models.deltas),buf(60,&models.vertices),
                 buf(29,&t.cluster_words),
             ];
             if uses_params{list.push(buf(16,&r.custom_materials.buffer));}
@@ -1171,21 +1171,19 @@ fn surface_target(canvas:Canvas)->w::SurfaceTarget<'static>{w::SurfaceTarget::Of
 #[cfg(not(target_arch="wasm32"))]
 use native::{Canvas,surface_target};
 // The default WebGPU device can be smaller than its adapter. Ask only for
-// the two buffer limits used by this scene's model pages. The index buffer
-// is storage-bound, the vertex buffer is not. Cluster eviction may shrink
-// either allocation further, so leave the final check to Visuals::new.
+// the two buffer limits used by this scene's model pages, as blocks of vertices
+// and words of indices. Shaders read both as storage. Cluster eviction may
+// shrink either allocation further, so leave the final check to Visuals::new.
 #[cfg(any(target_arch = "wasm32", test))]
 fn web_model_limits(adapter: &w::Limits, pages: impl Iterator<Item = (u32, u32)>) -> w::Limits {
-    let (vertices, indices) = pages.fold((0u64, 0u64), |(v, i), (nv, ni)| {
+    let (blocks, words) = pages.fold((0u64, 0u64), |(v, i), (nv, ni)| {
         (v.saturating_add(u64::from(nv)), i.saturating_add(u64::from(ni)))
     });
-    let vertex_bytes = vertices.saturating_mul(size_of::<art::visual::ModelVertex>() as u64);
-    let index_bytes = indices.saturating_mul(size_of::<u32>() as u64);
+    let bytes = blocks.saturating_mul(crate::visual::BLOCK as u64).max(words.saturating_mul(4));
     let mut limits = w::Limits::default();
-    limits.max_buffer_size = limits.max_buffer_size
-        .max(vertex_bytes).max(index_bytes).min(adapter.max_buffer_size);
+    limits.max_buffer_size = limits.max_buffer_size.max(bytes).min(adapter.max_buffer_size);
     limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size
-        .max(index_bytes).min(adapter.max_storage_buffer_binding_size).min(limits.max_buffer_size);
+        .max(bytes).min(adapter.max_storage_buffer_binding_size).min(limits.max_buffer_size);
     limits
 }
 
@@ -1231,12 +1229,12 @@ fn web_model_limits_follow_scene_and_adapter() {
         max_texture_dimension_2d: base.max_texture_dimension_2d * 2,
         ..base.clone()
     };
-    let pages = [(4_000_000, 8_000_000), (3_600_000, 14_000_000)];
+    let pages = [(400_000, 8_000_000), (300_000, 14_000_000)];
     assert_eq!(web_model_limits(&base, pages.into_iter()), base);
     assert_eq!(web_model_limits(&large, [(77, 21)].into_iter()), base);
-    let vertex_bytes = 7_600_000 * size_of::<art::visual::ModelVertex>() as u64;
+    let bytes = 700_000 * 256;
     assert_eq!(web_model_limits(&large, pages.into_iter()), w::Limits {
-        max_buffer_size: vertex_bytes, ..base.clone()
+        max_storage_buffer_binding_size: bytes, ..base.clone()
     });
     let indices = web_model_limits(&large, [(2, 80_000_000)].into_iter());
     assert_eq!(indices.max_buffer_size, 320_000_000);
@@ -1250,20 +1248,20 @@ fn web_model_limits_follow_scene_and_adapter() {
 #[test]
 fn a_later_level_keeps_its_page_pool_inside_the_first_levels_limits() {
     use crate::tier::Tier;
-    let stride = size_of::<art::visual::ModelVertex>();
+    let stride = crate::visual::BLOCK;
     let adapter = w::Limits { max_buffer_size: 4 << 30, max_storage_buffer_binding_size: 2 << 30, ..Default::default() };
-    let small = [(70_000, 210_000); 20];
+    let small = [(4_000, 70_000); 20];
     // Rich in vertices, rich in indices, and even.
-    let scenes = [[(200_000, 30_000); 300], [(10_000, 1_500_000); 300], [(90_000, 270_000); 300]];
+    let scenes = [[(12_000, 10_000); 300], [(600, 500_000); 300], [(5_000, 90_000); 300]];
     for first in [&small[..], &scenes[0], &scenes[1], &scenes[2]] {
         let limits = web_model_limits(&adapter, first.iter().copied());
         for tier in [Tier::Mobile, Tier::Compact, Tier::Standard, Tier::High, Tier::Ultra] {
-            let budget = tier.geometry_budget().min(limits.max_storage_buffer_binding_size as usize);
-            for later in &scenes {
+                        for later in &scenes {
                 let largest = later[0].0 as usize * stride + later[0].1 as usize * 4;
+                let budget = crate::visual::fit_residency_budget(tier.geometry_budget(), [0; 2], later, limits.max_storage_buffer_binding_size as usize);
                 let pool = crate::residency::Residency::new(budget, stride, later);
                 let (vertices, indices) = pool.pool();
-                assert!(vertices as u64 * stride as u64 <= limits.max_buffer_size, "{tier:?} {vertices}");
+                assert!(vertices as u64 * stride as u64 <= limits.max_storage_buffer_binding_size, "{tier:?} {vertices}");
                 assert!(indices as u64 * 4 <= limits.max_storage_buffer_binding_size, "{tier:?} {indices}");
                 // A device that allows more does not make the pool larger.
                 assert!(pool.pool_bytes() <= tier.geometry_budget() + 2 * largest, "{tier:?}");
@@ -1315,7 +1313,7 @@ async fn connect_surface(canvas:Option<Canvas>,w:u32,h:u32,options:&ConnectOptio
       let descriptor=w::DeviceDescriptor{
           label:Some("Game renderer"),
           required_features:requested,
-          required_limits:web_model_limits(&adapter.limits(),pages.iter().map(|p|(p.visual_vertices,p.visual_indices))),
+          required_limits:web_model_limits(&adapter.limits(),pages.iter().map(|p|p.room(false).into())),
           ..Default::default()
       };
       #[cfg(not(target_arch="wasm32"))]
@@ -1906,6 +1904,7 @@ impl Renderer{
            Some(clock)=>clock.report(),
            None=>json!({"unavailable":"GPU timestamp queries unavailable on this adapter."}),
        };
+       report["notices"]=json!(crate::notices::notices(&report));
        report.to_string()
    }
    pub fn matrix(&self)->Vec<f32>{self.frame.clip.to_cols_array().to_vec()}

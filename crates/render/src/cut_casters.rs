@@ -217,7 +217,7 @@ impl Cuts {
         p.set_index_buffer(c.compacted.slice(..), w::IndexFormat::Uint32);
         for (job, instance) in casters {
             let at = u64::from(instance) * 4;
-            p.set_vertex_buffer(1, ids.slice(at..at + 4));
+            p.set_vertex_buffer(0, ids.slice(at..at + 4));
             p.draw_indexed_indirect(&self.commands, (job * COMMAND) as u64);
         }
     }

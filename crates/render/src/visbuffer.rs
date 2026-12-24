@@ -130,7 +130,7 @@ impl VisTargets {
             &[
                 buf(0, uniform),
                 buf(1, sw_queue),
-                buf(2, &models.vertices),
+                buf(60, &models.vertices),
                 buf(3, &models.indices),
                 buf(4, &models.instances),
                 buf(5, &models.joints),
@@ -143,7 +143,7 @@ impl VisTargets {
             &[
                 buf(0, uniform),
                 buf(1, sw_queue),
-                buf(2, &models.vertices),
+                buf(60, &models.vertices),
                 buf(3, &models.indices),
                 buf(4, &models.instances),
                 buf(5, &models.joints),
@@ -157,7 +157,7 @@ impl VisTargets {
             &[
                 buf(0, uniform),
                 buf(1, sw_queue),
-                buf(2, &models.vertices),
+                buf(60, &models.vertices),
                 buf(3, &models.indices),
                 buf(4, &models.instances),
                 buf(5, &models.joints),

@@ -536,3 +536,104 @@ struct Quad {
   let uv=vec2f(f32((i<<1u)&2u),f32(i&2u));
   var o:Quad;o.pos=vec4f(uv*vec2f(2.,-2.)+vec2f(-1.,1.),0.,1.);o.uv=uv;return o;
 }
+
+// Model vertices, packed in groups of up to 1024. `Head` in
+// crates/art/src/visual/pack.rs describes the 16 words of a group's header.
+// An index holds the group's first block of 64 words and the vertex in it.
+@group(0) @binding(60) var<storage,read> model_words:array<u32>;
+struct ModelVertex{
+  pos:vec3f,
+  norm:vec4f,
+  color:vec4f,
+  joints:vec4u,
+  uv:vec2f,
+  weights:vec4f,
+  // With its handedness. Zero when the model has none.
+  tangent:vec4f,
+}
+// Bits of a group's records, counted from its word `data`. A count from the
+// start of the buffer would pass 32 bits at 512 MiB.
+fn model_bits(data:u32,at:u32,n:u32)->u32{
+  let word=data+(at>>5u);
+  let shift=at&31u;
+  var v=model_words[word]>>shift;
+  if shift+n>32u{v|=model_words[word+1u]<<(32u-shift);}
+  return extractBits(v,0u,n);
+}
+// A header's least value, and one vertex's distance from it.
+fn model_coordinate(word:u32,data:u32,at:u32)->f32{
+  let n=(word>>24u)&31u;
+  let least=extractBits(bitcast<i32>(word),0u,24u);
+  if n==0u{return f32(least);}
+  return f32(least+bitcast<i32>(model_bits(data,at,n)));
+}
+// Up to four bytes at once: their least values, and widths of four bits each.
+fn model_bytes(least:u32,widths:u32,data:u32,at:u32)->vec4u{
+  let w=(vec4u(widths)>>vec4u(0u,4u,8u,12u))&vec4u(15u);
+  let low=(vec4u(least)>>vec4u(0u,8u,16u,24u))&vec4u(255u);
+  let n=w.x+w.y+w.z+w.w;
+  if n==0u{return low;}
+  let v=model_bits(data,at,n);
+  return low+vec4u(extractBits(v,0u,w.x),extractBits(v,w.x,w.y),extractBits(v,w.x+w.y,w.z),extractBits(v,w.x+w.y+w.z,w.w));
+}
+fn nibbles(widths:u32)->u32{return (widths&15u)+((widths>>4u)&15u)+((widths>>8u)&15u)+((widths>>12u)&15u);}
+// The number of a vertex within its scene, which blend shapes count by.
+fn model_vertex_number(index:u32)->u32{return model_words[(index>>10u)*64u]+(index&1023u);}
+fn model_vertex(index:u32)->ModelVertex{
+  let head=(index>>10u)*64u;
+  let px=model_words[head+1u];
+  let py=model_words[head+2u];
+  let pz=model_words[head+3u];
+  let format=model_words[head+4u];
+  let data=head+16u;
+  var at=(index&1023u)*(format>>16u);
+  var v:ModelVertex;
+  let unit=bitcast<f32>(((format&255u)-1u)<<23u);
+  let nx=(px>>24u)&31u;
+  let ny=(py>>24u)&31u;
+  let nz=(pz>>24u)&31u;
+  v.pos=vec3f(model_coordinate(px,data,at),model_coordinate(py,data,at+nx),model_coordinate(pz,data,at+nx+ny))*unit;
+  at+=nx+ny+nz;
+  let tx=model_words[head+5u];
+  let ty=model_words[head+6u];
+  let nu=(tx>>24u)&31u;
+  v.uv=vec2f(model_coordinate(tx,data,at),model_coordinate(ty,data,at+nu))*bitcast<f32>((((format>>8u)&255u)-1u)<<23u);
+  at+=nu+((ty>>24u)&31u);
+  let widths=model_words[head+9u];
+  v.color=vec4f(model_bytes(model_words[head+7u],widths,data,at))/255.;
+  at+=nibbles(widths);
+  let turned=vec4i(model_bytes(model_words[head+8u],widths>>16u,data,at))-vec4i(128);
+  at+=nibbles(widths>>16u);
+  v.norm=max(vec4f(turned)/127.,vec4f(-1.));
+  let side=model_words[head+10u];
+  let ns=(side>>16u)&15u;
+  let turn=(side&65535u)+model_bits(data,at,ns);
+  at+=ns;
+  v.tangent=vec4f(0.);
+  if turn>0u{
+    // The angle around the normal from a direction that the normal alone
+    // decides: `across` in pack.rs.
+    let raw=vec3f(turned.xyz);
+    let n=select(vec3f(0.,1.,0.),normalize(raw),any(turned.xyz!=vec3i(0)));
+    let s=select(1.,-1.,turned.z<0);
+    let a=-1./(s+n.z);
+    let b=n.x*n.y*a;
+    let angle=f32((turn-1u)>>1u)*(6.283185307/511.);
+    v.tangent=vec4f(vec3f(1.+s*n.x*n.x*a,s*b,-s*n.x)*cos(angle)+vec3f(b,s+n.y*n.y*a,-n.y)*sin(angle),select(1.,-1.,((turn-1u)&1u)!=0u));
+  }
+  let skin=model_words[head+13u];
+  let j=(vec4u(skin)>>vec4u(0u,5u,10u,15u))&vec4u(31u);
+  let j01=model_words[head+11u];
+  let j23=model_words[head+12u];
+  v.joints=vec4u(j01&65535u,j01>>16u,j23&65535u,j23>>16u);
+  let w=(vec3u(skin)>>vec3u(20u,24u,28u))&vec3u(15u);
+  let l=model_words[head+14u];
+  var share=vec3u(l&255u,(l>>8u)&255u,(l>>16u)&255u);
+  if skin!=0u{
+    v.joints+=vec4u(model_bits(data,at,j.x),model_bits(data,at+j.x,j.y),model_bits(data,at+j.x+j.y,j.z),model_bits(data,at+j.x+j.y+j.z,j.w));
+    at+=j.x+j.y+j.z+j.w;
+    share+=vec3u(model_bits(data,at,w.x),model_bits(data,at+w.x,w.y),model_bits(data,at+w.x+w.y,w.z));
+  }
+  v.weights=vec4f(vec3f(share),255.-f32(share.x+share.y+share.z))/255.;
+  return v;
+}

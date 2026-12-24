@@ -128,7 +128,7 @@ impl Binding {
                         buf(0, u),
                         buf(14, &m.joints),
                         buf(15, &m.instances),
-                        buf(26, &m.deltas),
+                        buf(26, &m.deltas), buf(60, &m.vertices),
                     ];
                     if bu.vertex_uses_params {
                         list.push(buf(16, &r.custom_materials.buffer));
@@ -143,7 +143,7 @@ impl Binding {
                         buf(12, &maps.settings),
                         buf(14, &m.joints),
                         buf(15, &m.instances),
-                        buf(26, &m.deltas),
+                        buf(26, &m.deltas), buf(60, &m.vertices),
                     ];
                     if bu.mask_uses_orm {
                         list.push(tex(11, &maps.maps[1]));
@@ -174,7 +174,7 @@ impl Binding {
                     buf(12, &maps.settings),
                     buf(14, &m.joints),
                     buf(15, &m.instances),
-                    buf(26, &m.deltas),
+                    buf(26, &m.deltas), buf(60, &m.vertices),
                 ];
                 super::material_group(d, p, maps, &g.shadow[0], &list)
             }),

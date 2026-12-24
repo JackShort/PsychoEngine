@@ -275,12 +275,6 @@ impl Residency{
         *pool=Pool::holding(pool.capacity(),runs.into_iter());
         moves
     }
-    /// The pool is on its way to a smaller size.
-    #[cfg(not(target_arch="wasm32"))]
-    pub fn shrinking(&self)->bool{
-        let [v,i]=self.capacity(self.budget);
-        self.resizing&&(v<self.vertices.capacity()||i<self.indices.capacity())
-    }
     /// The buffers now have the size that `fit` asked for.
     #[cfg(any(test,not(target_arch="wasm32")))]
     pub fn swapped(&mut self,[v,i]:[u32;2]){
@@ -323,8 +317,6 @@ impl Residency{
         let asked=missing.filter(|p|!self.entries.contains_key(p)).filter_map(|p|self.sizes.get(&p)).sum::<usize>();
         (held+asked) as f32/self.budget.max(1) as f32
     }
-    /// One past the last pooled index any resident page owns.
-    pub fn index_end(&self)->u32{self.indices.end()}
     pub fn pool(&self)->(u32,u32){(self.vertices.capacity(),self.indices.capacity())}
     pub fn pool_bytes(&self)->usize{self.vertices.capacity() as usize*self.stride+self.indices.capacity() as usize*4}
     #[cfg(any(test, feature = "verification"))]
@@ -457,13 +449,13 @@ impl Residency{
     pub fn report(&self,demand:&Demand)->Value{
         let candidates=self.candidates(demand);
         json!({"budget":self.budget,"limit":self.limit,"poolBytes":self.pool_bytes(),
-            "poolVertices":self.vertices.capacity(),"poolIndices":self.indices.capacity(),
+            "poolVertexBytes":self.vertices.capacity()as usize*self.stride,"poolTriangleBytes":self.indices.capacity()as usize*4,
             "residentBytes":self.used,"peakResidentBytes":self.peak,"residentPages":self.entries.len(),
             "evictablePages":candidates.len(),"protectedPages":self.entries.len()-candidates.len(),
             "evictions":self.evictions,"returns":self.returns,"deferred":self.deferred,
             "evictedPages":self.evicted.iter().filter(|p|!self.entries.contains_key(p)).collect::<Vec<_>>(),
             "lastEvicted":self.last_evicted,
-            "largestFreeVertices":self.vertices.largest(),"largestFreeIndices":self.indices.largest(),
+            "largestFreeVertexBytes":self.vertices.largest()as usize*self.stride,"largestFreeTriangleBytes":self.indices.largest()as usize*4,
             "compactions":self.compactions,"movedBytes":self.moved_bytes,"resizing":self.resizing,"resizes":self.resizes,
             "hold":HOLD,"observedFrame":demand.seen})
     }

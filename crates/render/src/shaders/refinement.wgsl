@@ -33,6 +33,7 @@ struct Grant { wanted:u32, least:u32, first:u32, mode:u32, floor:u32, node:u32, 
 // Compute software-rasterized cluster entry (16 bytes). Packed with its
 // indirect dispatch arguments and atomic counter in one buffer so pack_cut
 // stays at 8/8 storage buffers under WebGPU's portable baseline.
+// `corners` in vis_raster.wgsl reads the first two and bit 25 of the last.
 struct SwCluster { first_index:u32, tri_count:u32, instance:u32, packed:u32 }
 struct SwQueue {
   dispatch_x:u32, dispatch_y:u32, dispatch_z:u32, count:atomic<u32>,
@@ -541,7 +542,9 @@ fn share_out(lane:u32,again:bool){
 // empty launches. Counters gather here and reach the shared feedback once
 // per workgroup instead of once per node.
 const PACKED:u32=64u;
-var<workgroup> spans:array<vec3u,PACKED>;
+// First index, count, destination, and for a page with packed triangles one
+// more than where they start. The first index then counts from there.
+var<workgroup> spans:array<vec4u,PACKED>;
 var<workgroup> supports:array<vec2u,PACKED>;
 var<workgroup> tally:array<atomic<u32>,FIELDS>;
 fn count(field:u32,value:u32){atomicAdd(&tally[field],value);}
@@ -565,7 +568,7 @@ fn settle(i:u32,lane:u32){
     if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
     }else{
-      spans[lane]=vec3u(grant.floor,granted,grant.first);
+      spans[lane]=vec4u(grant.floor,granted,grant.first,0u);
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);
@@ -579,12 +582,15 @@ fn settle(i:u32,lane:u32){
   if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
   if reason<=3u{
     let page=pages[node.mesh.x];
-    let first=page.x+node.mesh.y;
+    // The foundation holds plain indices, every other page one word for a triangle.
+    let plain=node.mesh.x==0u;
+    let first=page.x+select(node.mesh.y/3u,node.mesh.y,plain);
+    let end=first+select(node.mesh.z/3u,node.mesh.z,plain);
     let extra=select(0u,node.tree.w>>8u,reason==2u);
     let size=node.mesh.z+extra;
     let level=node.tree.w&255u;
     let sw=is_sw_node(flags,reason);
-    if page.y==0u||first+node.mesh.z>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
+    if page.y==0u||end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
         (!sw&&whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
       count(7u,1u);
     }else{
@@ -596,14 +602,15 @@ fn settle(i:u32,lane:u32){
           let slot=atomicAdd(&sw_queue.count,1u);
           if slot<arrayLength(&sw_queue.items){
             let foliage_bit=select(0u,1u<<24u,(flags&FOLIAGE_DENSE)!=0u);
-            sw_queue.items[slot]=SwCluster(first,node.mesh.z/3u,grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit);
+            let before=select(node.mesh.y/3u,0u,plain);
+            sw_queue.items[slot]=SwCluster(first,node.mesh.z/3u|(before<<10u),grant.pad.x,(draw&65535u)|((level&255u)<<16u)|foliage_bit|select(0u,1u<<25u,plain));
             count(20u,1u);
             count(21u,node.mesh.z);
           }else{
             count(7u,1u);
           }
         }else{
-          spans[lane]=vec3u(first,node.mesh.z,offset);
+          spans[lane]=vec4u(select(node.mesh.y,first,plain),node.mesh.z,offset,select(page.x+1u,0u,plain));
           supports[lane]=vec2u(node.tree.z,extra);
           count(10u,size);
           count(22u,1u);
@@ -636,7 +643,7 @@ fn settle(i:u32,lane:u32){
 fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=(id.x+id.y*65535u)*PACKED+lane;
   if lane<FIELDS{atomicStore(&tally[lane],0u);}
-  spans[lane]=vec3u(0u);
+  spans[lane]=vec4u(0u);
   supports[lane]=vec2u(0u);
   workgroupBarrier();
   if i<arrayLength(&nodes){settle(i,lane);}
@@ -652,7 +659,16 @@ fn pack_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lan
   for(var j=0u;j<PACKED;j++){
     let span=spans[j];
     let support=supports[j];
-    for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
+    if span.w==0u{
+      for(var k=lane;k<span.y;k+=64u){compacted[span.z+k]=source[span.x+k];}
+    }else{
+      // The vertex group of every 256 triangles stands before them, last first.
+      for(var k=lane;k<span.y;k+=64u){
+        let t=(span.x+k)/3u;
+        let corner=(source[span.w-1u+t]>>((span.x+k)%3u*10u))&1023u;
+        compacted[span.z+k]=(source[span.w-2u-(t>>8u)]<<10u)|corner;
+      }
+    }
     // Source faces cover sampled interior gaps while a parent is waiting.
     // They are absent in every ordinary cut.
     for(var k=lane;k<support.y;k+=64u){compacted[span.z+span.y+k]=source[support.x+k];}

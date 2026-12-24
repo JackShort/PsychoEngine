@@ -22,8 +22,8 @@
 //      `model_joints` (6 / 3 storage buffers).
 
 struct SwCluster {
-    first_index: u32,
-    tri_count: u32,
+    first_index: u32, // of a triangle word, or a plain index
+    tri_count: u32,   // and the triangles before it on its page << 10
     instance: u32,
     packed: u32,
 }
@@ -51,7 +51,6 @@ struct ModelJoint {
 
 // Visibility buffer rasterization & unpack bindings (sw_queue is read-only after pack_cut).
 @group(0) @binding(1) var<storage, read> sw_queue: SwQueue;
-@group(0) @binding(2) var<storage, read> vertices: array<u32>;
 @group(0) @binding(3) var<storage, read> indices: array<u32>;
 @group(0) @binding(4) var<storage, read> model_instances: array<ModelInstance>;
 @group(0) @binding(5) var<storage, read> model_joints: array<ModelJoint>;
@@ -87,34 +86,26 @@ struct NodeBone {
 @group(0) @binding(15) var<storage, read_write> cluster_floors: array<Floor>;
 
 const SHADE_VERTEX_TANGENTS: u32 = 8388608u;
-const VERTEX_WORDS: u32 = 11u; // 44 bytes = ModelVertex
 // Defense-in-depth bbox ceiling (4x above `refinement.wgsl::SW_MAX_BBOX_PIXELS = 4096`)
 // so clusters admitted by `sw_bbox_safe` never drop triangles while malformed inputs stay TDR-safe.
 const MAX_RASTER_BBOX_PIXELS: i32 = 16384;
 
-struct RawVertex {
-    pos: vec3f,
-    norm: vec4f,
-    color: vec4f,
-    joints: vec4u,
-    uv: vec2f,
-    weights: vec4f,
-    tangent: vec4f,
+// A cluster of a hierarchy page has one word for a triangle, with ten bits
+// for each corner. The blocks of the vertex groups, one for every 256
+// triangles, lie before them, last first. Other pages hold plain indices.
+const PLAIN: u32 = 1u << 25u;
+fn corners(cluster: SwCluster, tri: u32) -> vec3u {
+    if (cluster.packed & PLAIN) != 0u {
+        let base = cluster.first_index + tri * 3u;
+        return vec3u(indices[base], indices[base + 1u], indices[base + 2u]);
+    }
+    let word = indices[cluster.first_index + tri];
+    let before = cluster.tri_count >> 10u;
+    let block = indices[cluster.first_index - before - 1u - ((before + tri) >> 8u)] << 10u;
+    return vec3u(block) | ((vec3u(word) >> vec3u(0u, 10u, 20u)) & vec3u(1023u));
 }
-
-fn load_vertex(vi: u32) -> RawVertex {
-    let b = vi * VERTEX_WORDS;
-    let j01 = vertices[b + 5u];
-    let j23 = vertices[b + 6u];
-    return RawVertex(
-        vec3f(bitcast<f32>(vertices[b]), bitcast<f32>(vertices[b + 1u]), bitcast<f32>(vertices[b + 2u])),
-        unpack4x8snorm(vertices[b + 3u]),
-        unpack4x8unorm(vertices[b + 4u]),
-        vec4u(j01 & 65535u, j01 >> 16u, j23 & 65535u, j23 >> 16u),
-        vec2f(bitcast<f32>(vertices[b + 7u]), bitcast<f32>(vertices[b + 8u])),
-        unpack4x8unorm(vertices[b + 9u]),
-        unpack4x8snorm(vertices[b + 10u]),
-    );
+fn triangles(cluster: SwCluster) -> u32 {
+    return cluster.tri_count & 1023u;
 }
 
 fn affine(x: vec4f, y: vec4f, z: vec4f) -> mat4x4f {
@@ -127,7 +118,7 @@ fn model_joint(index: u32, previous: bool) -> mat4x4f {
 }
 
 const JOINT_MASK: u32 = 0x000fffffu;
-fn deform_mat(v: RawVertex, instance: ModelInstance, previous: bool) -> mat4x4f {
+fn deform_mat(v: ModelVertex, instance: ModelInstance, previous: bool) -> mat4x4f {
     var m = affine(instance.mx, instance.my, instance.mz);
     if previous { m = affine(instance.lx, instance.ly, instance.lz); }
     let joint_base = instance.refs.y & JOINT_MASK;
@@ -177,15 +168,11 @@ struct TriScreen {
 fn setup_tri(cluster: SwCluster, tri: u32, dim: vec2f, dim_i: vec2i) -> TriScreen {
     var out: TriScreen;
     out.valid = false;
-    let base = cluster.first_index + tri * 3u;
-    if base + 2u >= arrayLength(&indices) { return out; }
-    let i0 = indices[base];
-    let i1 = indices[base + 1u];
-    let i2 = indices[base + 2u];
+    let corner = corners(cluster, tri);
     let instance = model_instances[cluster.instance];
-    let v0 = load_vertex(i0);
-    let v1 = load_vertex(i1);
-    let v2 = load_vertex(i2);
+    let v0 = model_vertex(corner.x);
+    let v1 = model_vertex(corner.y);
+    let v2 = model_vertex(corner.z);
     let c0 = f.clip * (deform_mat(v0, instance, false) * vec4f(v0.pos, 1.));
     let c1 = f.clip * (deform_mat(v1, instance, false) * vec4f(v1.pos, 1.));
     let c2 = f.clip * (deform_mat(v2, instance, false) * vec4f(v2.pos, 1.));
@@ -236,7 +223,7 @@ fn vis_raster_depth(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_
     let stride = u32(dim_i.x);
     for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
         let cluster = sw_queue.items[cluster_idx];
-        for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
+        for (var tri = lane; tri < triangles(cluster); tri += 64u) {
             let t = setup_tri(cluster, tri, dim, dim_i);
             if !t.valid { continue; }
             let tl0 = is_top_left(t.p1, t.p2);
@@ -277,7 +264,7 @@ fn vis_raster_payload(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocatio
     let stride = u32(dim_i.x);
     for (var cluster_idx = wg.x; cluster_idx < total; cluster_idx += VIS_RASTER_WORKGROUPS) {
         let cluster = sw_queue.items[cluster_idx];
-        for (var tri = lane; tri < cluster.tri_count; tri += 64u) {
+        for (var tri = lane; tri < triangles(cluster); tri += 64u) {
             let t = setup_tri(cluster, tri, dim, dim_i);
             if !t.valid { continue; }
             let tl0 = is_top_left(t.p1, t.p2);
@@ -334,11 +321,11 @@ fn vis_unpack(@builtin(global_invocation_id) id: vec3u) {
         return;
     }
     let cluster = sw_queue.items[cluster_idx];
-    let base = cluster.first_index + tri_id * 3u;
+    let corner = corners(cluster, tri_id);
     let instance = model_instances[cluster.instance];
-    let v0 = load_vertex(indices[base]);
-    let v1 = load_vertex(indices[base + 1u]);
-    let v2 = load_vertex(indices[base + 2u]);
+    let v0 = model_vertex(corner.x);
+    let v1 = model_vertex(corner.y);
+    let v2 = model_vertex(corner.z);
 
     let m0 = deform_mat(v0, instance, false);
     let m1 = deform_mat(v1, instance, false);

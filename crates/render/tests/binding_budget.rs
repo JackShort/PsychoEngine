@@ -204,9 +204,8 @@ fn forward_keeps_three_textures_free() {
 }
 
 /// Model vertex entry points fetch per-instance data from storage binding 15,
-/// freeing vertex attribute locations from 16/16 down to 6/16 (depth) and 7/16
-/// (`visual` and the sun's cascades, keeping one portable u32 instance ID for
-/// indirect cuts).
+/// and their vertices from 60. Only `visual` and the sun's cascades keep an
+/// attribute, one portable u32 instance ID for indirect cuts.
 /// Visibility buffer compute and resolve entry points stay well inside WebGPU's
 /// portable limits.
 #[test]
@@ -240,16 +239,18 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
         assert!(n <= 16, "vertex entry {} exceeds 16 locations ({n})", entry.name);
         locs.insert(entry.name.clone(), n);
     }
-    assert_eq!(locs["visual_depth"], 6, "visual_depth must use 6/16 vertex attribute locations");
-    assert_eq!(locs["visual_near"], 7, "visual_near must use 7/16 vertex attribute locations");
-    assert_eq!(locs["visual_far"], 7, "visual_far must use 7/16 vertex attribute locations");
-    assert_eq!(locs["visual"], 7, "visual must use 7/16 vertex attribute locations");
+    assert_eq!(locs["visual_depth"], 0, "visual_depth reads its vertices from storage");
+    for entry in ["visual", "visual_near", "visual_far"] {
+        assert_eq!(locs[entry], 1, "{entry} takes only its instance as an attribute");
+    }
 
     let all = all();
     for v_entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
         let (c, list) = &all[&format!("forward+tiles/{v_entry}:Vertex")];
         assert!(c.storage <= 8, "{v_entry}: {c:?}");
         assert!(list.iter().any(|(b, _)| *b == 15), "{v_entry} must read model_instances at @binding(15)");
+        assert!(list.iter().any(|(b, _)| *b == 60), "{v_entry} must read its vertices at @binding(60)");
+        assert_eq!(c.storage, 4, "{v_entry}: {c:?}");
     }
     let (vr, vr_list) = &all["forward+tiles/vis_resolve:Fragment"];
     assert!(vr.sampled <= 15, "vis_resolve sampled: {vr:?}");
@@ -494,12 +495,12 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 "{name} uniform exceeds 49,152 B headroom: {c:?}"
             );
         }
-        // Vertex budgets: uniforms <= 2, storage <= 3, vertex attribute locations <= 7.
+        // Vertex budgets: uniforms <= 2, storage <= 4, one attribute.
         let module = naga::front::wgsl::parse_str(&src).unwrap();
         for v_entry in ["visual", "visual_depth", "visual_near", "visual_far"] {
             let (c, list) = &entries[&format!("{label}/{v_entry}:Vertex")];
             assert!(c.uniforms <= 2, "{label}/{v_entry} vertex uniforms: {c:?}");
-            assert!(c.storage <= 3, "{label}/{v_entry} vertex storage: {c:?}");
+            assert!(c.storage <= 4, "{label}/{v_entry} vertex storage: {c:?}");
             assert_eq!(
                 list.iter().any(|(b, _)| *b == 16),
                 compiled.bindings.vertex_uses_params,
@@ -512,7 +513,7 @@ fn forward_with_custom_materials_stays_within_portable_limits() {
                 .iter()
                 .map(|a| count_locations(&module, a.ty, a.binding.as_ref()))
                 .sum();
-            let max_locs = if v_entry == "visual_depth" { 6 } else { 7 };
+            let max_locs = if v_entry == "visual_depth" { 0 } else { 1 };
             assert!(loc_count <= max_locs, "{label}/{v_entry} locations {loc_count} > {max_locs}");
         }
         // Verify exact @binding(16) size (32,768 B) and MasterBindingUsage match.

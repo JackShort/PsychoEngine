@@ -244,8 +244,11 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  // Rounding slack may improve a masked parent only after every other range fits.
  let ceiling=scenery_vertices.saturating_sub(details.values().map(|page|page.mesh.verts.len()).sum());
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
- let model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
+ let mut model_pages=crate::visual::compile(project,meshes,models,&mut index.visuals,&mut base.visuals)?;
  index.traced=crate::trace::cook(project,&index.visuals,&mut base);
+ let clustered=index.visuals.hierarchy.iter().flat_map(|g|&g.nodes).map(|n|n.geometry[0]).collect::<std::collections::BTreeSet<_>>();
+ base.visuals.pack();
+ for(id,page)in &mut model_pages{if clustered.contains(id){page.pack_page()}else{page.pack()}}
  let mut pages=vec![];
  let names=["foundation","arcade","village","copse-north","copse-south","camp","imports","canopy","outcrops"];
  for (id,g) in [(0,base)].into_iter().chain(details){

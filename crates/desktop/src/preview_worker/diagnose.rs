@@ -1118,6 +1118,11 @@ fn run_diagnose(
     if !all_unchanged {
         report["reason"] = json!("Observation changed the presentation or replay state");
     }
+    let mut notices = vec![];
+    crate::notices::gather(&mut notices, &after_frame);
+    if !notices.is_empty() {
+        report["notices"] = Value::Array(notices);
+    }
 
     Ok(DiagnoseOutcome::Complete)
 }

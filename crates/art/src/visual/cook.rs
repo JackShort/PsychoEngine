@@ -178,10 +178,13 @@ impl Cook<'_> {
 pub fn compile(
     project: &Project,
     prototypes: &BTreeMap<String, Mesh>,
-    models: BTreeMap<String, Imported>,
+    mut models: BTreeMap<String, Imported>,
     catalog: &mut Catalog,
     base: &mut Stream,
 ) -> Result<BTreeMap<u32, Stream>, String> {
+    for m in models.values_mut() {
+        pack::snap([&mut m.stream.vertices[..], &mut m.detail.vertices[..]]);
+    }
     let mut c = Cook {
         project,
         clusters: crate::refinement::Models::new(project, &models),

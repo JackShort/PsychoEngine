@@ -378,6 +378,7 @@ pub(super) fn summary(out: &Value, summary: &mut Value) {
         "jointCount",
         "subject",
         "unchanged",
+        "notices",
         "draws",
         "depthRange",
         "measurements",

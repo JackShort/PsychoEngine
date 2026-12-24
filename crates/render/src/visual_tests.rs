@@ -1639,26 +1639,11 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
         source: w::ShaderSource::Wgsl(linked.into()),
     });
 
-    let model_vertex_layout = [Some(w::VertexBufferLayout {
-        array_stride: std::mem::size_of::<ModelVertex>() as u64,
-        step_mode: w::VertexStepMode::Vertex,
-        attributes: &[
-            w::VertexAttribute { format: w::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
-            w::VertexAttribute { format: w::VertexFormat::Snorm8x4, offset: 12, shader_location: 1 },
-            w::VertexAttribute { format: w::VertexFormat::Unorm8x4, offset: 16, shader_location: 2 },
-            w::VertexAttribute { format: w::VertexFormat::Uint16x4, offset: 20, shader_location: 3 },
-            w::VertexAttribute { format: w::VertexFormat::Float32x2, offset: 28, shader_location: 4 },
-            w::VertexAttribute { format: w::VertexFormat::Uint32x2, offset: 36, shader_location: 5 },
-        ],
+    let model_layouts = [Some(w::VertexBufferLayout {
+        array_stride: 4,
+        step_mode: w::VertexStepMode::Instance,
+        attributes: &[w::VertexAttribute { format: w::VertexFormat::Uint32, offset: 0, shader_location: 6 }],
     })];
-    let model_layouts = [
-        model_vertex_layout[0].clone(),
-        Some(w::VertexBufferLayout {
-            array_stride: 4,
-            step_mode: w::VertexStepMode::Instance,
-            attributes: &[w::VertexAttribute { format: w::VertexFormat::Uint32, offset: 0, shader_location: 6 }],
-        }),
-    ];
 
     let depth_pipe = d.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("visual_depth test"),
@@ -1667,7 +1652,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             module: &module,
             entry_point: Some("visual_depth"),
             compilation_options: Default::default(),
-            buffers: &model_vertex_layout,
+            buffers: &[],
         },
         fragment: None,
         primitive: Default::default(),
@@ -1780,7 +1765,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     let mut verts = Vec::new();
     verts.extend_from_slice(&make_quad(0.0, 1.0, 0.0)); // anchored root (weight 0)
     verts.extend_from_slice(&make_quad(3.0, 4.0, 1.0)); // flexible crown (weight 1)
-    let vbuf = upload(&d, "wind test verts", B::VERTEX, &verts);
+    let vbuf = upload(&d, "wind test verts", B::STORAGE, &art::visual::pack::vertices(&verts));
 
     let cfg = Wind { amplitude: 0.35, flutter: 0.06, frequency: 1.0 };
     let shading_bits = ((world::shading::Shading {
@@ -1839,10 +1824,10 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
     let color_view = color_tex.create_view(&Default::default());
     let depth_view = depth_tex.create_view(&Default::default());
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
-    let bind_color = group(&d, &color_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
-    let bind_always = group(&d, &color_always_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
-    let bind_shadow = group(&d, &shadow_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas), buf(60, &vbuf)]);
+    let bind_color = group(&d, &color_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas), buf(60, &vbuf)]);
+    let bind_always = group(&d, &color_always_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas), buf(60, &vbuf)]);
+    let bind_shadow = group(&d, &shadow_pipe, &[buf(0, &uniform), buf(14, &joints), buf(15, &instances_buf), buf(26, &deltas), buf(60, &vbuf)]);
 
     let read_rgba = |tex: &w::Texture| -> Vec<[f32; 4]> {
         let pitch = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -1907,8 +1892,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             });
             pass.set_pipeline(&shadow_pipe);
             pass.set_bind_group(0, &bind_shadow, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, inst_ids.slice(..));
+            pass.set_vertex_buffer(0, inst_ids.slice(..));
             pass.draw(0..12, inst_idx..inst_idx + 1);
         } else if mode == 1 {
             let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
@@ -1924,8 +1908,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
             });
             pass.set_pipeline(&color_always_pipe);
             pass.set_bind_group(0, &bind_always, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, inst_ids.slice(..));
+            pass.set_vertex_buffer(0, inst_ids.slice(..));
             pass.draw(0..12, inst_idx..inst_idx + 1);
         } else {
             // Depth prepass via production `visual_depth`, then `visual` with Equal depth compare!
@@ -1942,7 +1925,6 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
                 });
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &bind_depth, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..12, inst_idx..inst_idx + 1);
             }
             {
@@ -1963,8 +1945,7 @@ fn gpu_imported_foliage_wind_preserves_roots_coverage_motion_and_shadows() {
                 });
                 pass.set_pipeline(&color_pipe);
                 pass.set_bind_group(0, &bind_color, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_vertex_buffer(1, inst_ids.slice(..));
+                pass.set_vertex_buffer(0, inst_ids.slice(..));
                 pass.draw(0..12, inst_idx..inst_idx + 1);
             }
         }
@@ -2390,11 +2371,11 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
         ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
         ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
     ];
-    let vbuf = upload(&d, "quad verts", B::VERTEX, &verts);
+    let vbuf = upload(&d, "quad verts", B::STORAGE, &art::visual::pack::vertices(&verts));
     let ibuf = empty(&d, "inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>());
     let inst_ids = upload(&d, "inst ids", B::VERTEX, &[0u32]);
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
     let bind_color = group(
         &d,
         &color_pipe,
@@ -2423,7 +2404,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             sample(34, &shadow_sampler),
             buf(14, &joints_buf),
             buf(15, &ibuf),
-            buf(26, &deltas_buf),
+            buf(26, &deltas_buf), buf(60, &vbuf),
         ],
     );
 
@@ -2499,7 +2480,6 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -2528,8 +2508,7 @@ fn gpu_material_wetness_scales_rain_albedo_and_specular_independently() {
             });
             pass.set_pipeline(&color_pipe);
             pass.set_bind_group(0, &bind_color, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, inst_ids.slice(..));
+            pass.set_vertex_buffer(0, inst_ids.slice(..));
             pass.draw(0..6, 0..1);
         }
         let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -2919,11 +2898,11 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
         ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
         ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
     ];
-    let vbuf = upload(&d, "quad verts", B::VERTEX, &verts);
+    let vbuf = upload(&d, "quad verts", B::STORAGE, &art::visual::pack::vertices(&verts));
     let id_buf = upload(&d, "inst ids", B::VERTEX, &[0u32]);
     let ibuf = empty(&d, "inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>());
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
     let make_color_bg = |pipe: &w::RenderPipeline| {
         group(
             &d,
@@ -2953,7 +2932,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
                 sample(34, &shadow_sampler),
                 buf(14, &joints_buf),
                 buf(15, &ibuf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
             ],
         )
     };
@@ -3010,7 +2989,6 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -3025,8 +3003,7 @@ fn gpu_runtime_material_overrides_and_dynamic_custom_params() {
             });
             pass.set_pipeline(if use_deep { &deep_pipe } else { &model_pipe });
             pass.set_bind_group(0, if use_deep { &bind_deep } else { &bind_model }, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, id_buf.slice(..));
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..1);
         }
         let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -3292,7 +3269,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
         ModelVertex::new(vec3(2.0, 0.0, 2.0), Vec3::Y, vec2(1., 1.)),
         ModelVertex::new(vec3(2.0, 0.0, -2.0), Vec3::Y, vec2(1., 0.)),
     ];
-    let vbuf = upload(&d, "floor verts", B::VERTEX, &verts);
+    let vbuf = upload(&d, "floor verts", B::STORAGE, &art::visual::pack::vertices(&verts));
     let id_buf = upload(&d, "floor inst ids", B::VERTEX, &[0u32]);
     let (meta2, meta3, cm2) = pack_material_slots(NO_LAYER, NO_LAYER, 0, 0, 0);
     let inst = Object {
@@ -3307,7 +3284,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
     };
     let ibuf = upload(&d, "inst", B::STORAGE | B::COPY_DST, &[inst]);
 
-    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+    let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
     let bind_color = group(
         &d,
         &color_pipe,
@@ -3336,7 +3313,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
             sample(34, &shadow_sampler),
             buf(14, &joints_buf),
             buf(15, &ibuf),
-            buf(26, &deltas_buf),
+            buf(26, &deltas_buf), buf(60, &vbuf),
         ],
     );
 
@@ -3385,7 +3362,6 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &bind_depth, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..6, 0..1);
         }
         {
@@ -3400,8 +3376,7 @@ fn gpu_dynamic_runtime_decal_past_256_projects_with_zero_static_decals() {
             });
             pass.set_pipeline(&color_pipe);
             pass.set_bind_group(0, &bind_color, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
-            pass.set_vertex_buffer(1, id_buf.slice(..));
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..1);
         }
         let row_bytes = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);

@@ -123,7 +123,7 @@ Projects targeting desktop only (`game.budgets.target = "native"`, or the `"desk
 | Interface package, images unpacked / atlas side | 32 MiB / 4,096 px | 256 MiB / 8,192 px |
 | Scenery & clustering vertex/index stream | Follows `game.budgets.geometry` (2.4M / 5.4M on `"web"`) | Follows `game.budgets.geometry` (unconstrained up to 32-bit addressable geometry) |
 
-At load time, the clustered geometry pool fits independently within the active GPU's `maxBufferSize` (vertices) and `maxStorageBufferBindingSize` (indices) rather than clamping the whole pool to `maxStorageBufferBindingSize`. `export.web` refuses builds targeting `"native"`. `build.plan` reports the active build ceilings under `limits`.
+At load time, the vertices and the triangles of the clustered geometry pool each fit within the active GPU's `maxStorageBufferBindingSize`, beside the models that always stay loaded. The pool as a whole may be larger. Both are [packed](packed-geometry.md). `export.web` refuses builds targeting `"native"`. `build.plan` reports the active build ceilings under `limits`.
 
 ## Reading the pools
 

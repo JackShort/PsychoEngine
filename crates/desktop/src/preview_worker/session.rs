@@ -885,6 +885,7 @@ impl PreviewSession {
         let mut virtual_tiles: Vec<Value> = Vec::new();
         let mut geometry_pages = Vec::new();
         let mut streamed_cells: Vec<Value> = Vec::new();
+        let mut notices = Vec::new();
         let mut done = 0u64;
 
         for spec in views {
@@ -924,6 +925,7 @@ impl PreviewSession {
                     virtual_tiles.extend(settled.tiles);
                     geometry_pages.extend(settled.pages);
                     streamed_cells.extend(settled.cells);
+                    crate::notices::gather(&mut notices, &active.view.report());
                 } else if let Some(cells) = settled.cells && cells["settled"] == false {
                     streamed_cells.pop();
                     streamed_cells.push(cells);
@@ -1003,6 +1005,9 @@ impl PreviewSession {
         }
         if !streamed_cells.is_empty() {
             out["streamedCells"] = Value::Array(streamed_cells);
+        }
+        if !notices.is_empty() {
+            out["notices"] = Value::Array(notices);
         }
         if let Some(report) = audio_report {
             out["audioReport"] = report;
@@ -2381,12 +2386,16 @@ fn inspect_tile(
     let frame = view.frame_number();
     let tick = game.tick();
 
-    Ok(json!({
+    let mut out = json!({
         "frame": frame,
         "tick": tick,
         "digest": game.digest(),
         "internal": report["internal"],
-    }))
+    });
+    if report["notices"].as_array().is_some_and(|n| !n.is_empty()) {
+        out["notices"] = report["notices"].clone();
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

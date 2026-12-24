@@ -31,28 +31,26 @@ struct Views {
     @location(2) weight: vec2f,
 }
 @vertex fn model(
-    @location(0) p: vec3f,
-    @location(1) norm: vec4f,
-    @location(2) color: vec4f,
-    @location(3) uv: vec2f,
+    @builtin(vertex_index) corner: u32,
     @builtin(instance_index) view: u32,
 ) -> V {
+    let vertex = model_vertex(corner);
     let at = vec2u(view % FRAMES, view / FRAMES);
     let d = frame_dir(at);
     let right = frame_right(d);
     let up = cross(d, right);
-    let q = (piece.place * vec4f(p, 1.)).xyz - look.centre.xyz;
+    let q = (piece.place * vec4f(vertex.pos, 1.)).xyz - look.centre.xyz;
     let half = frame_half(look.size, d);
-    let n = normalize((piece.turn * vec4f(norm.xyz, 0.)).xyz + vec3f(1e-20));
+    let n = normalize((piece.turn * vec4f(vertex.norm.xyz, 0.)).xyz + vec3f(1e-20));
     let spot = vec2f(dot(q, right), dot(q, up)) / half * vec2f(.5, -.5) + .5;
     let atlas = (vec2f(at) + spot) / f32(FRAMES);
     var v: V;
     v.near = dot(q, d) / look.centre.w * .5 + .5;
     v.pos = vec4f(atlas * vec2f(2., -2.) + vec2f(-1., 1.), v.near, 1.);
-    v.uv = uv * piece.map.w;
+    v.uv = vertex.uv * piece.map.w;
     v.n = vec3f(dot(n, right), dot(n, up), dot(n, d));
-    v.color = color;
-    v.bend = max(norm.w, 0.) * piece.turn[0].w;
+    v.color = vertex.color;
+    v.bend = max(vertex.norm.w, 0.) * piece.turn[0].w;
     return v;
 }
 @fragment fn paint(v: V) -> Views {

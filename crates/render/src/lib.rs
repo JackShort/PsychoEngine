@@ -66,6 +66,7 @@ mod pools;
 #[cfg(not(target_arch="wasm32"))]mod card;
 #[cfg(windows)]mod loss;
 mod output;
+mod notices;
 mod render;
 #[cfg(not(target_arch="wasm32"))]mod loading;
 #[cfg(not(target_arch="wasm32"))]pub use loading::{Brand,Loading};

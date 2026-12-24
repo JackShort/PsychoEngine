@@ -19,29 +19,16 @@ impl Visuals {
     /// replaced and their bindings must be made again.
     pub fn fit_pool(&mut self, q: &Queue) -> bool {
         let (Some(r), Some(cuts)) = (&mut self.residency, &mut self.cuts) else { return false };
-        // The first slide needs a shader, which can take longer to compile
-        // than a frame. The pages wait for it where they are.
-        if r.shrinking() && self.relocation.is_none() {
-            let Some(work) = self.warming.take_if(|w| w.is_finished()) else {
-                let (device, largest) = (self.device.clone(), self.largest_page);
-                self.warming.get_or_insert_with(|| std::thread::spawn(move || Relocation::new(&device, largest)));
-                return false;
-            };
-            self.relocation = work.join().ok();
-        }
-        let stride = std::mem::size_of::<ModelVertex>();
         let limits = self.device.limits();
-        let storage = limits.max_storage_buffer_binding_size as usize;
-        // The software rasterizer reads the vertices as storage.
-        let vertex_room = if self.vis_supported { storage } else { limits.max_buffer_size as usize } / stride;
-        let index_room = storage.min(limits.max_buffer_size as usize) / 4;
-        let most = [vertex_room - self.fixed_vertices, index_room - self.fixed_indices].map(|n| n.min(u32::MAX as usize) as u32);
+        let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
+        let most = [(storage / BLOCK).min(pack::MOST_BLOCKS) - self.fixed[0], storage / 4 - self.fixed[1]].map(|n| n.min(u32::MAX as usize) as u32);
         let held = (self.vertices.size() + self.indices.size()) as usize;
         let mut store = Store {
             device: &self.device,
             vertices: &mut self.vertices,
             indices: &mut self.indices,
-            fixed: (self.fixed_vertices, self.fixed_indices),
+            fixed: self.fixed,
+            starts: &self.starts,
             relocation: &mut self.relocation,
             making: &mut self.making,
             largest: self.largest_page,
@@ -49,7 +36,7 @@ impl Visuals {
         match store.step(q, r, most) {
             Step::Still => false,
             Step::Moved(moves) => {
-                Relocation::publish(q, cuts, self.fixed_indices, &moves);
+                Relocation::publish(q, cuts, self.fixed, &moves, &self.starts);
                 false
             }
             Step::Replaced => {
@@ -81,22 +68,22 @@ struct Store<'a> {
     device: &'a Device,
     vertices: &'a mut Buffer,
     indices: &'a mut Buffer,
-    /// Vertices and indices in front of the pool, which never move.
-    fixed: (usize, usize),
+    /// Vertex blocks and indices in front of the pool, which never move.
+    fixed: [usize; 2],
+    starts: &'a Starts,
     relocation: &'a mut Option<Relocation>,
     making: &'a mut Option<Making>,
-    largest: (u32, u32),
+    largest: [u32; 2],
 }
 impl Store<'_> {
     fn make(&self, size: [u32; 2]) -> Making {
         let device = self.device.clone();
-        let stride = std::mem::size_of::<ModelVertex>();
-        let (vertices, indices) = (self.fixed.0 + size[0] as usize, self.fixed.1 + size[1] as usize);
+        let (vertices, indices) = (self.fixed[0] + size[0] as usize, self.fixed[1] + size[1] as usize);
         let usage = [self.vertices.usage(), self.indices.usage()];
         let work = std::thread::spawn(move || {
             let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
             let made = [
-                empty(&device, "model vertices", usage[0], (vertices * stride).max(stride)),
+                empty(&device, "model vertices", usage[0], vertices.max(1) * BLOCK),
                 empty(&device, "model indices", usage[1], (indices * 4).max(4)),
             ];
             (!refused(scope)).then_some(made)
@@ -104,12 +91,11 @@ impl Store<'_> {
         Making { size, work }
     }
     fn step(&mut self, q: &Queue, r: &mut crate::residency::Residency, most: [u32; 2]) -> Step {
-        let stride = std::mem::size_of::<ModelVertex>();
         match r.fit(most) {
             Fit::Settled | Fit::Crowded => Step::Still,
             Fit::Slide(moves) => {
                 self.relocation.get_or_insert_with(|| Relocation::new(self.device, self.largest))
-                    .apply(self.device, q, self.vertices, self.indices, self.fixed, &moves);
+                    .apply(self.device, q, self.vertices, self.indices, self.fixed, &moves, self.starts);
                 Step::Moved(moves)
             }
             Fit::Swap(size) => {
@@ -127,8 +113,8 @@ impl Store<'_> {
                 let end = r.ends();
                 let mut e = self.device.create_command_encoder(&Default::default());
                 for (old, new, elements, unit) in [
-                    (&*self.vertices, &vertices, self.fixed.0 + end[0] as usize, stride),
-                    (&*self.indices, &indices, self.fixed.1 + end[1] as usize, 4),
+                    (&*self.vertices, &vertices, self.fixed[0] + end[0] as usize, BLOCK),
+                    (&*self.indices, &indices, self.fixed[1] + end[1] as usize, 4),
                 ] {
                     if elements > 0 {
                         e.copy_buffer_to_buffer(old, 0, new, 0, (elements * unit) as u64);
@@ -153,4 +139,4 @@ fn refused(scope: wgpu::ErrorScopeGuard) -> bool {
 
 #[cfg(test)]
 #[path = "visual_pool_tests.rs"]
-mod tests;
+pub(super) mod tests;

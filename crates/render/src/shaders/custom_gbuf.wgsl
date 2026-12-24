@@ -99,14 +99,6 @@ struct CustomGbufOut{
    @location(1) gbuf1:vec4u,
 }
 
-struct ModelVertex {
-    @location(0) pos:vec3f,
-    @location(1) norm:vec4f,
-    @location(2) color:vec4f,
-    @location(3) joints:vec4u,
-    @location(4) uv:vec2f,
-    @location(5) pair:vec2u,
-}
 struct ModelInstance {
     mx:vec4f, my:vec4f, mz:vec4f,
     lx:vec4f, ly:vec4f, lz:vec4f,
@@ -220,7 +212,7 @@ fn deform(v:ModelVertex,instance:ModelInstance,previous:bool)->mat4x4f{
     let joint_base=instance.refs.y&JOINT_MASK;
     if joint_base==0u{return m;}
     let joint=v.joints+vec4u(joint_base-1u);
-    let weights=unpack4x8unorm(v.pair.x);
+    let weights=v.weights;
     var skin=model_joint(joint.x,previous)*weights.x;
     if weights.y>0.{skin+=model_joint(joint.y,previous)*weights.y;}
     if weights.z>0.{skin+=model_joint(joint.z,previous)*weights.z;}
@@ -367,7 +359,9 @@ fn metal_and_glow(y:f32)->u32{
     return u32(round(sat(y-select(0.,2.,live))*255.))|select(0u,256u,live);
 }
 
-@vertex fn visual(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) index:u32)->Varying{
+@vertex fn visual(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->Varying{
+    let v=model_vertex(corner);
+    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
     var o:Varying;
     let m=deform(v,instance,false);
@@ -383,7 +377,7 @@ fn metal_and_glow(y:f32)->u32{
     let old_p=model_foliage(rest_old,old[3].xyz,v.norm.w,instance.refs.z,true);
     o.old=f.previous*vec4f(old_p,1.);
     o.n=transform_normal(m,shape.normal);
-    let tangent=unpack4x8snorm(v.pair.y);
+    let tangent=v.tangent;
     let mirrored=dot(m[0].xyz,cross(m[1].xyz,m[2].xyz))<0.;
     o.tangent=vec4f((m*vec4f(tangent.xyz,0.)).xyz,select(tangent.w,-tangent.w,mirrored));
     o.flow=(m*vec4f(fibre_flow(v.norm),0.)).xyz;
@@ -426,7 +420,9 @@ fn metal_and_glow(y:f32)->u32{
 struct DepthPoint{
     @invariant @builtin(position) pos:vec4f,
 }
-@vertex fn visual_depth(v:ModelVertex,@builtin(vertex_index) index:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+@vertex fn visual_depth(@builtin(vertex_index) corner:u32,@builtin(instance_index) inst:u32)->DepthPoint{
+    let v=model_vertex(corner);
+    let index=model_vertex_number(corner);
     let instance=model_instances[inst];
     let m=deform(v,instance,false);
     let point=morph_point(v,instance.refs.w,index);
@@ -448,7 +444,9 @@ struct ModelShadow {
     @location(3) @interpolate(flat) custom_mat:vec4u,
     @location(4) p:vec3f,
 }
-fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->ModelShadow{
+fn model_shadow(corner:u32,instance:ModelInstance,light:mat4x4f)->ModelShadow{
+    let v=model_vertex(corner);
+    let index=model_vertex_number(corner);
     let m=deform(v,instance,false);
     let mask=instance.glow.w>0.&&instance.response.w<.5;
     let shape=morph_vertex(v,instance.refs.w,index);
@@ -471,8 +469,8 @@ fn model_shadow(v:ModelVertex,instance:ModelInstance,light:mat4x4f,index:u32)->M
         vec4f(tint_alpha*select(v.color.a,1.,mask),instance.glow.w,instance.response.w,select(1.,v.color.a,mask)),
         instance.custom_mat,swayed);
 }
-@vertex fn visual_near(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_near,i);}
-@vertex fn visual_far(v:ModelVertex,@location(6) inst:u32,@builtin(vertex_index) i:u32)->ModelShadow{return model_shadow(v,model_instances[inst],f.sun_far,i);}
+@vertex fn visual_near(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_near);}
+@vertex fn visual_far(@location(6) inst:u32,@builtin(vertex_index) corner:u32)->ModelShadow{return model_shadow(corner,model_instances[inst],f.sun_far);}
 
 fn model_alpha(kind:u32,uv:vec2f,dx:vec2f,dy:vec2f)->f32{
     if kind<64u||kind>=MODEL_LAYER_END{return 1.;}

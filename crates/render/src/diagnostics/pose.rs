@@ -5,6 +5,7 @@
 use super::overlay::Sketch;
 use super::*;
 use crate::visual::{MeasuredBatch, PosedJoint, VertexPayload};
+use art::visual::{ModelVertex, pack};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -59,6 +60,46 @@ async fn gather(
     mapped(&staging)
         .await
         .map_err(|_| "diagnostic geometry readback failed".into())
+}
+/// The packed vertices of some ranges of plain model indices, each with its
+/// number in the scene.
+async fn model_vertices(r: &Renderer, vertices: &Buffer, indices: &Buffer, ranges: &[Range<u32>], budget: &mut Budget) -> Result<Vec<Vec<(u32, ModelVertex)>>, String> {
+    let raw = gather(r, indices, ranges, 4, budget).await?;
+    let mut raw = raw.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+    let lists = ranges
+        .iter()
+        .map(|s| {
+            let mut ids = raw.by_ref().take(s.len()).collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect::<Vec<_>>();
+    let words = |bytes: Vec<u8>| bytemuck::pod_collect_to_vec::<u8, u32>(&bytes);
+    let groups = lists.iter().flatten().map(|id| id >> pack::LOCAL_BITS).collect::<BTreeSet<_>>();
+    // The first block of a group says how many there are.
+    let spans = groups.iter().map(|&b| b..b + 1).collect::<Vec<_>>();
+    let heads = words(gather(r, vertices, &spans, pack::BLOCK * 4, budget).await?);
+    let spans = groups.iter().zip(heads.chunks_exact(pack::BLOCK)).map(|(&b, head)| b..b + (head[15] >> 16)).collect::<Vec<_>>();
+    let data = words(gather(r, vertices, &spans, pack::BLOCK * 4, budget).await?);
+    let mut at = 0;
+    let mut heads = BTreeMap::new();
+    for (span, group) in spans.iter().zip(groups) {
+        let head = pack::Head::read(&data[at..]).ok_or("damaged vertex group on the graphics card")?;
+        at += span.len() * pack::BLOCK;
+        heads.insert(group, head);
+    }
+    lists
+        .into_iter()
+        .map(|ids| {
+            ids.into_iter()
+                .map(|id| {
+                    let (head, k) = (&heads[&(id >> pack::LOCAL_BITS)], id & (pack::GROUP as u32 - 1));
+                    ((k as usize) < head.count).then(|| (head.first + k, head.vertex(k as usize))).ok_or_else(|| "damaged model index".to_owned())
+                })
+                .collect()
+        })
+        .collect()
 }
 async fn vertices<V: bytemuck::Pod>(
     r: &Renderer,
@@ -218,8 +259,10 @@ async fn visual_bounds(
         .iter()
         .map(|entry| entry.range.clone())
         .collect::<Vec<_>>();
-    let data =
-        vertices::<art::visual::ModelVertex>(r, &v.vertices, &v.indices, &ranges, budget).await?;
+    let Some(indices) = &lists.model_indices else {
+        return Ok(());
+    };
+    let data = model_vertices(r, &v.vertices, indices, &ranges, budget).await?;
     // Both tick streams and morphs share the model delta buffer. Gather
     // only the addressed words, even if their backing allocations are far apart.
     let words = u32::try_from(v.deltas.size() / 4).unwrap_or(u32::MAX);

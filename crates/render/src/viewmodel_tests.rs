@@ -542,7 +542,7 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         ModelVertex::new(vec3(0.5, 0.5, 0.0), Vec3::Z, vec2(1., 1.)),
         ModelVertex::new(vec3(-0.5, 0.5, 0.0), Vec3::Z, vec2(0., 1.)),
     ];
-    let vbuf = upload(&d, "unit quad", B::VERTEX, &verts);
+    let vbuf = upload(&d, "unit quad", B::STORAGE, &art::visual::pack::vertices(&verts));
     let id_buf = upload(&d, "inst ids", B::VERTEX, &[0u32, 1, 2, 3]);
     let world_ibuf = empty(&d, "world inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>() * 4);
     let vm_ibuf = empty(&d, "vm inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>() * 4);
@@ -576,13 +576,13 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
                 sample(34, &shadow_sampler),
                 buf(14, &joints_buf),
                 buf(15, inst_buf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
             ],
         )
     };
-    let world_depth_bg = group(&d, &depth_pipe, &[buf(0, &world_frame_buf), buf(14, &joints_buf), buf(15, &world_ibuf), buf(26, &deltas_buf)]);
+    let world_depth_bg = group(&d, &depth_pipe, &[buf(0, &world_frame_buf), buf(14, &joints_buf), buf(15, &world_ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
     let world_color_bg = make_forward_bg(&world_frame_buf, &world_ibuf);
-    let vm_depth_bg = group(&d, &depth_pipe, &[buf(0, &vm_frame_buf), buf(14, &joints_buf), buf(15, &vm_ibuf), buf(26, &deltas_buf)]);
+    let vm_depth_bg = group(&d, &depth_pipe, &[buf(0, &vm_frame_buf), buf(14, &joints_buf), buf(15, &vm_ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
     let vm_color_bg = make_forward_bg(&vm_frame_buf, &vm_ibuf);
 
     let color_view = color_tex.create_view(&Default::default());
@@ -704,12 +704,11 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
                 let n = world_objs.len() as u32;
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &world_depth_bg, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..6, 0..n);
 
                 pass.set_pipeline(&color_pipe);
                 pass.set_bind_group(0, &world_color_bg, &[]);
-                pass.set_vertex_buffer(1, id_buf.slice(..));
+                pass.set_vertex_buffer(0, id_buf.slice(..));
                 pass.draw(0..6, 0..n);
             }
         }
@@ -727,12 +726,11 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
             });
             pass.set_pipeline(&depth_pipe);
             pass.set_bind_group(0, &vm_depth_bg, &[]);
-            pass.set_vertex_buffer(0, vbuf.slice(..));
             pass.draw(0..6, 0..n);
 
             pass.set_pipeline(&color_pipe);
             pass.set_bind_group(0, &vm_color_bg, &[]);
-            pass.set_vertex_buffer(1, id_buf.slice(..));
+            pass.set_vertex_buffer(0, id_buf.slice(..));
             pass.draw(0..6, 0..n);
         }
         // 3. DoF prefilter reading color_tex (where viewmodel pixels carry negative distance in .a).

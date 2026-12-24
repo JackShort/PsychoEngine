@@ -19,6 +19,7 @@ mod icon;
 mod input;
 mod instance;
 mod levels;
+mod notices;
 mod pacing;
 mod placement;
 mod platform;

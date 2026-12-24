@@ -1,7 +1,7 @@
 use super::*;
 use crate::residency::{Demand, HOLD, Residency};
 
-fn block<F: Future>(f: F) -> F::Output {
+pub(crate) fn block<F: Future>(f: F) -> F::Output {
     let mut f = std::pin::pin!(f);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -16,7 +16,7 @@ fn gpu() -> Option<(Device, Queue)> {
     let adapter = block(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
     block(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
 }
-fn read(d: &Device, q: &Queue, b: &Buffer) -> Vec<u32> {
+pub(crate) fn read(d: &Device, q: &Queue, b: &Buffer) -> Vec<u32> {
     let copy = empty(d, "read", B::MAP_READ | B::COPY_DST, b.size() as usize);
     let mut e = d.create_command_encoder(&Default::default());
     e.copy_buffer_to_buffer(b, 0, &copy, 0, b.size());
@@ -28,8 +28,13 @@ fn read(d: &Device, q: &Queue, b: &Buffer) -> Vec<u32> {
     out
 }
 
-const WORDS: usize = std::mem::size_of::<ModelVertex>() / 4;
-const FIXED: (usize, usize) = (7, 11);
+const WORDS: usize = pack::BLOCK;
+const FIXED: [usize; 2] = [7, 11];
+
+/// The blocks that the triangles of a page start from, from its first.
+fn starts([blocks, words]: [u32; 2]) -> Vec<u32> {
+    (0..words.div_ceil(pack::RUN as u32 + 1)).map(|k| k * 7 % blocks).collect()
+}
 
 struct Rig {
     d: Device,
@@ -39,6 +44,7 @@ struct Rig {
     relocation: Option<Relocation>,
     making: Option<Making>,
     r: Residency,
+    starts: Starts,
     pages: Vec<(u32, u32)>,
 }
 impl Rig {
@@ -47,32 +53,35 @@ impl Rig {
         let r = Residency::new(budget, WORDS * 4, &pages);
         let (v, i) = r.pool();
         let usage = B::COPY_SRC | B::COPY_DST | B::STORAGE;
-        let vertices = empty(&d, "v", usage | B::VERTEX, (FIXED.0 + v as usize) * WORDS * 4);
-        let indices = empty(&d, "i", usage | B::INDEX, (FIXED.1 + i as usize) * 4);
-        q.write_buffer(&vertices, 0, bytemuck::cast_slice(&vec![9u32; FIXED.0 * WORDS]));
-        q.write_buffer(&indices, 0, bytemuck::cast_slice(&vec![5u32; FIXED.1]));
-        Some(Self { d, q, vertices, indices, relocation: None, making: None, r, pages })
+        let vertices = empty(&d, "v", usage, (FIXED[0] + v as usize) * WORDS * 4);
+        let indices = empty(&d, "i", usage | B::INDEX, (FIXED[1] + i as usize) * 4);
+        q.write_buffer(&vertices, 0, bytemuck::cast_slice(&vec![9u32; FIXED[0] * WORDS]));
+        q.write_buffer(&indices, 0, bytemuck::cast_slice(&vec![5u32; FIXED[1]]));
+        Some(Self { d, q, vertices, indices, relocation: None, making: None, r, starts: BTreeMap::new(), pages })
     }
-    /// Load a page as `Visuals::install` does. Every vertex names its page
-    /// and place, and the indices count backward through them.
+    /// Load a page as `Visuals::install` does. Every block and triangle names
+    /// its page and place, after the blocks that the triangles start from.
     fn load(&mut self, page: u32, frame: u64, need: &Demand) -> bool {
         let (v, i) = self.pages[page as usize - 32];
         let Some(room) = self.r.admit(page, v, i, frame, need) else { return false };
         assert!(room.moves.is_empty());
-        let first = FIXED.0 as u32 + room.vertex;
+        let first = FIXED[0] as u32 + room.vertex;
         let vertices = (0..v).flat_map(|k| [page << 16 | k; WORDS]).collect::<Vec<_>>();
-        let indices = (0..i).map(|k| first + v - 1 - k % v).collect::<Vec<_>>();
+        let starts = starts([v, i]);
+        let mut words = pack::run_heads(&starts, first);
+        words.extend((words.len() as u32..i).map(|k| page << 16 | k));
         self.q.write_buffer(&self.vertices, u64::from(first) * WORDS as u64 * 4, bytemuck::cast_slice(&vertices));
-        self.q.write_buffer(&self.indices, (FIXED.1 as u64 + u64::from(room.index)) * 4, bytemuck::cast_slice(&indices));
+        self.q.write_buffer(&self.indices, (FIXED[1] as u64 + u64::from(room.index)) * 4, bytemuck::cast_slice(&words));
+        self.starts.insert(page, starts);
         true
     }
     /// One step. New buffers are waited for, so it is still only when
     /// nothing is left to do.
     fn step(&mut self) -> Step {
-        let largest = self.pages.iter().fold((0, 0), |a, p| (a.0.max(p.0), a.1.max(p.1)));
+        let largest = self.pages.iter().fold([0; 2], |a, p| [a[0].max(p.0), a[1].max(p.1)]);
         loop {
             let step = Store {
-                device: &self.d, vertices: &mut self.vertices, indices: &mut self.indices, fixed: FIXED,
+                device: &self.d, vertices: &mut self.vertices, indices: &mut self.indices, fixed: FIXED, starts: &self.starts,
                 relocation: &mut self.relocation, making: &mut self.making, largest,
             }
             .step(&self.q, &mut self.r, [u32::MAX; 2]);
@@ -86,23 +95,26 @@ impl Rig {
     fn check(&self) {
         let vertices = read(&self.d, &self.q, &self.vertices);
         let indices = read(&self.d, &self.q, &self.indices);
-        assert_eq!(vertices.len(), (FIXED.0 + self.r.pool().0 as usize) * WORDS);
-        assert_eq!(indices.len(), FIXED.1 + self.r.pool().1 as usize);
-        assert!(vertices[..FIXED.0 * WORDS].iter().all(|&w| w == 9) && indices[..FIXED.1].iter().all(|&w| w == 5));
+        assert_eq!(vertices.len(), (FIXED[0] + self.r.pool().0 as usize) * WORDS);
+        assert_eq!(indices.len(), FIXED[1] + self.r.pool().1 as usize);
+        assert!(vertices[..FIXED[0] * WORDS].iter().all(|&w| w == 9) && indices[..FIXED[1]].iter().all(|&w| w == 5));
         for (&page, e) in self.r.resident() {
             let [v, i] = [e.vertex[1], e.index[1]];
-            for k in 0..i {
-                let vertex = indices[FIXED.1 + (e.index[0] + k) as usize] as usize;
-                assert_eq!(&vertices[vertex * WORDS..][..WORDS], [page << 16 | (v - 1 - k % v); WORDS], "page {page}, index {k}");
-            }
+            let first = FIXED[0] + e.vertex[0] as usize;
+            assert!((0..v).all(|k| vertices[(first + k as usize) * WORDS..][..WORDS] == [page << 16 | k; WORDS]), "page {page}");
+            let words = &indices[FIXED[1] + e.index[0] as usize..][..i as usize];
+            let heads = starts([v, i]);
+            let (at, triangles) = words.split_at(heads.len());
+            assert_eq!(at, pack::run_heads(&heads, first as u32), "page {page}");
+            assert!(triangles.iter().zip(heads.len() as u32..).all(|(&w, k)| w == page << 16 | k), "page {page}");
         }
     }
 }
 
-/// Pages of many sizes, some of them much richer in indices than others, so
+/// Pages of many sizes, some of them much richer in triangles than others, so
 /// the two pools never fill alike.
 fn pages() -> Vec<(u32, u32)> {
-    (0..90u32).map(|k| (40 + k * 37 % 200, 3 * (50 + k * 53 % 300))).collect()
+    (0..90u32).map(|k| (4 + k * 37 % 20, 150 + 3 * (k * 53 % 300))).collect()
 }
 fn bytes(p: &(u32, u32)) -> usize {
     p.0 as usize * WORDS * 4 + p.1 as usize * 4
@@ -187,7 +199,7 @@ fn pages_in_use_are_never_dropped_to_reach_a_smaller_pool() {
 }
 
 #[test]
-fn one_step_moves_more_pages_than_one_batch_holds() {
+fn one_step_can_move_every_page() {
     let pages = pages();
     let all = pages.iter().map(bytes).sum::<usize>();
     let Some(mut rig) = Rig::new(pages, all) else { return };
@@ -205,7 +217,7 @@ fn one_step_moves_more_pages_than_one_batch_holds() {
     let (v, i) = rig.r.pool();
     let held = rig.r.resident().fold([0, 0], |n, (_, e)| [n[0] + e.vertex[1], n[1] + e.index[1]]);
     let moves = rig.r.gather(v - held[0], i - held[1]);
-    assert!(moves.len() > 2 * Relocation::JOBS, "{}", moves.len());
-    Relocation::new(&rig.d, (300, 1200)).apply(&rig.d, &rig.q, &rig.vertices, &rig.indices, FIXED, &moves);
+    assert!(moves.len() > 80, "{}", moves.len());
+    Relocation::new(&rig.d, [30, 1200]).apply(&rig.d, &rig.q, &rig.vertices, &rig.indices, FIXED, &moves, &rig.starts);
     rig.check();
 }

@@ -273,7 +273,8 @@ impl Need{
         if self.output>1.{return wider}
         // A page counts as needed for some frames after the cut let it go.
         if self.pool>1.{return if self.settled{wider}else{now}}
-        if self.output>=0.6||self.pool>=0.75||narrower<=self.refused||self.pool>0.4&&!self.settled{return now}
+        // A step brings in a fifth more at most, so a quarter is room enough.
+        if self.output>=0.75||self.pool>=0.75||narrower<=self.refused||self.pool>0.4&&!self.settled{return now}
         narrower
     }
 }
@@ -287,9 +288,13 @@ struct Valve{
     /// The last scale that crowded the pool, and until which frame it is
     /// not tried again.
     refused:(f32,u64),
+    /// What was full when the scale last grew.
+    full:Full,
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Full{Output,Pool}
 impl Default for Valve{
-    fn default()->Self{Self{scale:1.,adjusted:0,roomy:0,refused:(0.,0)}}
+    fn default()->Self{Self{scale:1.,adjusted:0,roomy:0,refused:(0.,0),full:Full::Pool}}
 }
 impl Valve{
     /// Widen the limit while the cut wants more than the output or the page
@@ -304,6 +309,7 @@ impl Valve{
             refused:if frame<self.refused.1{self.refused.0}else{0.}};
         let next=need.scale(self.scale);
         if next>self.scale&&pool>1.{self.refused=(self.scale,frame+REFUSED);}
+        if next>self.scale{self.full=if output>1.{Full::Output}else{Full::Pool};}
         if next!=self.scale{self.scale=next;self.adjusted=frame;}
     }
 }
@@ -538,10 +544,12 @@ impl Cuts{
     }
     /// Publish a page after its vertex and index writes are queued.
     /// `length` is the number of indices its allocation holds.
-    pub fn install(&mut self,q:&Queue,page:u32,first:u32,length:u32){
+    /// `first` is where the words of its triangles start. Here they count as
+    /// three indices each, which keeps them apart from the plain ones before.
+    pub fn install(&mut self,q:&Queue,page:u32,first:u32,triangles:u32){
         if !self.pages.contains(&page){return}
-        self.offsets[page as usize]=[first,1];
-        self.extent[page as usize]=length;
+        self.offsets[page as usize]=[first*3,1];
+        self.extent[page as usize]=triangles*3;
         self.version+=1;
         q.write_buffer(&self.addresses,u64::from(page)*8,bytemuck::cast_slice(&[first,1u32]));
     }
@@ -783,7 +791,7 @@ impl Cuts{
             let Some(instance)=item.instance else{continue};
             if style.is_some_and(|k|k!=item.style){continue}
             let offset=stride*u64::from(instance);
-            p.set_vertex_buffer(1,instances.slice(offset..offset+stride));
+            p.set_vertex_buffer(0,instances.slice(offset..offset+stride));
             p.draw_indexed_indirect(&self.commands,(i*COMMAND)as u64);
         }
     }
@@ -836,6 +844,7 @@ impl Cuts{
             "feedbackSamples":s.samples,"skipped":s.skipped,"failed":s.errors,"bufferBytes":self.bytes,
             "commands":self.elements.iter().filter(|e|e.instance.is_some()).count(),"indexCapacity":self.output,"outputLimit":self.cap,
             "wholeCut":self.sizing.whole,"floors":self.sizing.floors,"apexes":self.elements.iter().filter(|e|!e.apex.is_empty()).count(),"errorScale":self.scale(),
+            "errorScaleCause":(self.scale()>1.).then(||match self.valve.full{Full::Output=>"output",Full::Pool=>"pool"}),
             "skinned":self.elements.iter().filter(|e|e.skinned).count(),"skinnedGpu":self.skinned_gpu.is_some(),"casters":casters,"cpuMs":self.cpu_ms})
     }
 }
@@ -1048,7 +1057,8 @@ mod tests{
         assert_eq!(need(0.1,3.,true,0.).scale(15.),16.);
         // Back to the full picture, with room in both.
         assert_eq!(need(0.1,0.1,false,0.).scale(1.05),1.);
-        assert_eq!(need(0.7,0.1,true,0.).scale(1.5),1.5);
+        assert_eq!(need(0.8,0.1,true,0.).scale(1.5),1.5);
+        assert!(need(0.7,0.1,true,0.).scale(1.5)<1.5);
         assert_eq!(need(0.1,0.8,true,0.).scale(1.5),1.5);
         assert_eq!(need(0.1,0.5,false,0.).scale(1.5),1.5);
         assert!(need(0.1,0.5,true,0.).scale(1.5)<1.5);

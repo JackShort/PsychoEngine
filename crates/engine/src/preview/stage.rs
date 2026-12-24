@@ -493,7 +493,7 @@ pub(super) fn component_hashes(p: &Project) -> Result<ComponentHashes> {
     // Raise the number whenever the cooker writes something else for the same
     // project, or previews keep the old files.
     let cook_key_full = world::fingerprint(&(
-        "pe-preview-cook-v2",
+        "pe-preview-cook-v3",
         crate::VERSION,
         planar,
         &fixed_scenery,

@@ -188,9 +188,21 @@ pub struct Page{
     pub id:u32,pub name:String,pub digest:String,pub vertex_count:u32,pub index_count:u32,
     #[serde(default,skip_serializing_if="zero")]pub visual_vertices:u32,
  #[serde(default,skip_serializing_if="zero")]pub visual_indices:u32,
+ /// Blocks of packed vertices, see `visual::pack`. Zero in a build that was made before they were packed.
+ #[serde(default,skip_serializing_if="zero")]pub visual_blocks:u32,
  pub cluster_count:u32,pub bytes:usize,pub sphere:[f32;4],pub priority:u32,
 }
 
+impl Page{
+    /// Blocks of vertices and words of indices that its models need on the
+    /// graphics card. `clustered` for a page of the hierarchy.
+    pub fn room(&self,clustered:bool)->[u32;2]{
+        use crate::visual::pack;
+        let (vertices,indices)=(self.visual_vertices as usize,self.visual_indices as usize);
+        let blocks=if self.visual_blocks>0{self.visual_blocks as usize}else if clustered{pack::most_page_blocks(indices)}else{pack::most_blocks(vertices)};
+        [blocks as u32,if clustered{pack::page_words(indices/3)}else{indices}as u32]
+    }
+}
 fn zero(n:&u32)->bool{*n==0}
 pub const CAST:u32=1;
 pub const GRASS_ONLY:u32=2;
@@ -228,7 +240,7 @@ impl Geometry{
     buf.extend_from_slice(bytemuck::cast_slice(&self.mesh.indices));
     buf.extend_from_slice(bytemuck::cast_slice(&self.clusters));
     self.visuals.write(&mut buf);
-    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority};
+    let page=Page{id,name:name.into(),visual_vertices:self.visuals.vertices.len()as u32,visual_indices:self.visuals.indices.len()as u32,visual_blocks:self.visuals.blocks()as u32,digest:world::digest(&buf),vertex_count:header[2],index_count:header[3],cluster_count:header[4],sphere:self.mesh.bounds(),bytes:buf.len(),priority};
     (page,buf)
  }
  pub fn decode(page:&Page,bytes:&[u8])->Result<Self,String>{
@@ -249,7 +261,7 @@ impl Geometry{
     let indices=list::<u32>(&mut cursor,header[3])?;
     let clusters=list::<Cluster>(&mut cursor,header[4])?;
     let visuals=crate::visual::Stream::read_for(cursor,native)?;
-    if visuals.vertices.len()!=page.visual_vertices as usize||visuals.indices.len()!=page.visual_indices as usize||indices.iter().any(|i|*i>=header[2])||clusters.iter().any(|c|
+    if visuals.blocks()!=page.visual_blocks as usize||visuals.vertices.len()!=page.visual_vertices as usize||visuals.indices.len()!=page.visual_indices as usize||indices.iter().any(|i|*i>=header[2])||clusters.iter().any(|c|
         !c.valid_range(page.id,header[3])||c.sphere.iter().any(|v|!v.is_finite()))||
         // A page with optional suffixes is packed in draw order. Check
         // every adjacent range, including later ordinary spans that could

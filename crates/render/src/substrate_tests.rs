@@ -400,12 +400,13 @@ impl SubstrateGpu {
         let lamp_tables_buf = uniform_zero(crate::shadows::TABLE_BYTES);
         let frame_buf = empty(&d, "sub frame", B::UNIFORM | B::COPY_DST, std::mem::size_of::<crate::lighting::Frame>());
 
-        let vbuf = upload(&d, "sub verts", B::VERTEX, vertices);
-        let idx_buf = upload(&d, "sub indices", B::INDEX, indices);
+        let (vertices, indices) = art::visual::pack::card(vertices, indices);
+        let vbuf = upload(&d, "sub verts", B::STORAGE, &vertices);
+        let idx_buf = upload(&d, "sub indices", B::INDEX, &indices);
         let ibuf = empty(&d, "sub inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>() * 8);
         let inst_ids = upload(&d, "sub ids", B::VERTEX, &[0u32, 1, 2, 3, 4, 5, 6, 7]);
 
-        let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+        let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
         let bind_shadow = group(
             &d,
             &shadow_pipe,
@@ -416,7 +417,7 @@ impl SubstrateGpu {
                 buf(12, &surfaces_buf),
                 buf(14, &joints_buf),
                 buf(15, &ibuf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
             ],
         );
         let mk_fwd = |pipe: &w::RenderPipeline| {
@@ -448,7 +449,7 @@ impl SubstrateGpu {
                     sample(34, &shadow_sampler),
                     buf(14, &joints_buf),
                     buf(15, &ibuf),
-                    buf(26, &deltas_buf),
+                    buf(26, &deltas_buf), buf(60, &vbuf),
                 ],
             )
         };
@@ -569,7 +570,6 @@ impl SubstrateGpu {
             });
             pass.set_pipeline(&self.depth_pipe);
             pass.set_bind_group(0, &self.bind_depth, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());
@@ -606,8 +606,7 @@ impl SubstrateGpu {
             };
             pass.set_pipeline(p);
             pass.set_bind_group(0, bg, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+            pass.set_vertex_buffer(0, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());
@@ -679,8 +678,7 @@ impl SubstrateGpu {
             });
             pass.set_pipeline(&self.shadow_pipe);
             pass.set_bind_group(0, &self.bind_shadow, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+            pass.set_vertex_buffer(0, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());

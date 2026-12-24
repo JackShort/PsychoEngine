@@ -15,6 +15,7 @@ mod morph;
 pub use morph::*;
 pub mod flow;
 pub mod glass;
+pub mod pack;
 pub mod pane;
 pub mod groom;
 pub mod skin;
@@ -55,6 +56,9 @@ const PACKED_MAGIC: u32 = u32::from_le_bytes(*b"VIZ5");
 /// read with no tangent.
 const LEGACY_MAGIC: u32 = u32::from_le_bytes(*b"VIZ1");
 const LEGACY_MORPH_MAGIC: u32 = u32::from_le_bytes(*b"VIZ2");
+/// Vertices in [`pack`]ed groups. Then their blocks and the words of a page's
+/// triangles, which are zero when plain indices follow.
+const GROUPED_MAGIC: u32 = u32::from_le_bytes(*b"VIZ6");
 
 /// Distinct from the older scenery format. Float UVs preserve repeat and
 /// mirrored islands. Normalized weights sum to 255, including rigid vertices.
@@ -109,6 +113,11 @@ pub struct Stream {
     /// vertices. `trace::Coarse` says which model each run belongs to. They
     /// are never drawn.
     pub traced: Vec<u32>,
+    /// `vertices` as the graphics card reads them, in [`pack`]ed groups, and
+    /// the triangles of a hierarchy page with one word each. Prepared assets
+    /// leave both empty.
+    pub groups: Vec<u32>,
+    pub triangles: Vec<u32>,
 }
 // A serialized visual page can be larger than any one project's preset.
 // The cooker and player enforce project budgets. The wire format needs
@@ -134,9 +143,46 @@ impl Stream {
     pub fn take_tracks(&mut self) -> Tracks {
         Tracks { exact: std::mem::take(&mut self.keys), packed: std::mem::take(&mut self.packed) }
     }
+    /// Pack the vertices for the graphics card. `vertices` then holds what it
+    /// will read. Their order and the indices stay.
+    pub fn pack(&mut self) {
+        if self.vertices.is_empty() || !self.groups.is_empty() {
+            return;
+        }
+        self.groups = pack::vertices(&self.vertices);
+        self.unpack();
+    }
+    /// Pack a page of the hierarchy, triangles included. The vertices get a
+    /// new order, and some of them two places.
+    pub fn pack_page(&mut self) {
+        if self.vertices.is_empty() || !self.groups.is_empty() {
+            return;
+        }
+        (self.groups, self.triangles, self.vertices, self.indices) = pack::page(&self.vertices, &self.indices);
+        self.unpack();
+    }
+    fn unpack(&mut self) {
+        self.vertices.clear();
+        for h in pack::heads(&self.groups) {
+            self.vertices.extend((0..h.count).map(|k| h.vertex(k)));
+        }
+    }
+    pub fn blocks(&self) -> usize {
+        self.groups.len() / pack::BLOCK
+    }
     pub fn byte_len(&self) -> usize {
         if self.vertices.is_empty() {
             return 0;
+        }
+        if !self.groups.is_empty() {
+            let geometry = self.groups.len() + if self.triangles.is_empty() { self.indices.len() } else { self.triangles.len() };
+            return 24
+                + geometry * 4
+                + self.keys.len() * size_of::<Key>()
+                + 8
+                + self.packed.len() * 4
+                + self.deltas.len() * size_of::<MorphDelta>()
+                + if self.traced.is_empty() { 0 } else { 8 + self.traced.len() * 4 };
         }
         16 + self.vertices.len() * std::mem::size_of::<ModelVertex>()
             + self.indices.len() * 4
@@ -152,6 +198,25 @@ impl Stream {
     pub fn write(&self, out: &mut Vec<u8>) {
         if self.vertices.is_empty() {
             return;
+        }
+        if !self.groups.is_empty() {
+            let header = [
+                GROUPED_MAGIC,
+                self.vertices.len() as u32,
+                self.indices.len() as u32,
+                self.keys.len() as u32,
+                self.blocks() as u32,
+                self.triangles.len() as u32,
+            ];
+            out.extend_from_slice(bytemuck::cast_slice(&header));
+            out.extend_from_slice(bytemuck::cast_slice(&self.groups));
+            out.extend_from_slice(bytemuck::cast_slice(if self.triangles.is_empty() { &self.indices } else { &self.triangles }));
+            out.extend_from_slice(bytemuck::cast_slice(&self.keys));
+            out.extend_from_slice(&(self.packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&self.packed));
+            out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
+            return self.write_traced(out);
         }
         let header = [
             if !self.packed.is_empty() {
@@ -177,6 +242,9 @@ impl Stream {
             out.extend_from_slice(&(self.deltas.len() as u32).to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.deltas));
         }
+        self.write_traced(out);
+    }
+    fn write_traced(&self, out: &mut Vec<u8>) {
         if !self.traced.is_empty() {
             out.extend_from_slice(bytemuck::cast_slice(&[TRACED_MAGIC, self.traced.len() as u32]));
             out.extend_from_slice(bytemuck::cast_slice(&self.traced));
@@ -202,7 +270,7 @@ impl Stream {
             Ok(items)
         }
         let h = read::<u32>(&mut bytes, 4)?;
-        if !matches!(h[0], MAGIC | MORPH_MAGIC | PACKED_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
+        if !matches!(h[0], MAGIC | MORPH_MAGIC | PACKED_MAGIC | GROUPED_MAGIC | LEGACY_MAGIC | LEGACY_MORPH_MAGIC)
             || !addressable_geometry(h[1] as usize, h[2] as usize)
             || h[3] as usize > max_keys(native)
             || h[1] == 0
@@ -212,7 +280,31 @@ impl Stream {
             return Err("invalid visual stream header".into());
         }
         let legacy = matches!(h[0], LEGACY_MAGIC | LEGACY_MORPH_MAGIC);
-        let vertices = if legacy {
+        let grouped = h[0] == GROUPED_MAGIC;
+        let mut out = Self::default();
+        if grouped {
+            let [blocks, triangles] = read::<u32>(&mut bytes, 2)?[..] else { unreachable!() };
+            if triangles != 0 && triangles != h[2] / 3 || blocks as usize > pack::MOST_BLOCKS {
+                return Err("invalid grouped geometry".into());
+            }
+            out.groups = read(&mut bytes, blocks as usize * pack::BLOCK)?;
+            out.triangles = read(&mut bytes, triangles as usize)?;
+            let (mut next, mut held) = (0, 0);
+            for g in pack::heads(&out.groups) {
+                if g.first != next {
+                    return Err("vertex groups out of order".into());
+                }
+                next += g.count as u32;
+                held += g.blocks;
+            }
+            if next != h[1] || held != blocks as usize {
+                return Err("incomplete vertex groups".into());
+            }
+            out.unpack();
+        }
+        let vertices = if grouped {
+            std::mem::take(&mut out.vertices)
+        } else if legacy {
             read::<LegacyVertex>(&mut bytes, h[1] as usize)?
                 .into_iter()
                 .map(|old| {
@@ -228,20 +320,24 @@ impl Stream {
         let morph_cap = max_morph_deltas(native);
         let stream = Self {
             vertices,
-            indices: read(&mut bytes, h[2] as usize)?,
+            indices: if out.triangles.is_empty() {
+                read(&mut bytes, h[2] as usize)?
+            } else {
+                pack::page_indices(&out.groups, &out.triangles).ok_or("invalid packed triangles")?
+            },
             keys: read(&mut bytes, h[3] as usize)?,
-            packed: if h[0] == PACKED_MAGIC {
+            packed: if h[0] == PACKED_MAGIC || grouped {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
-                if !(1..=max_packed(native)).contains(&count) {
+                if !(usize::from(!grouped)..=max_packed(native)).contains(&count) {
                     return Err("invalid packed clip size".into());
                 }
                 read(&mut bytes, count)?
             } else {
                 vec![]
             },
-            deltas: if matches!(h[0], MORPH_MAGIC | PACKED_MAGIC | LEGACY_MORPH_MAGIC) {
+            deltas: if grouped || matches!(h[0], MORPH_MAGIC | PACKED_MAGIC | LEGACY_MORPH_MAGIC) {
                 let count = read::<u32>(&mut bytes, 1)?[0] as usize;
-                if !(usize::from(h[0] != PACKED_MAGIC)..=morph_cap).contains(&count) {
+                if !(usize::from(h[0] != PACKED_MAGIC && !grouped)..=morph_cap).contains(&count) {
                     return Err("invalid morph delta count".into());
                 }
                 read(&mut bytes, count)?
@@ -257,6 +353,8 @@ impl Stream {
                 }
                 read(&mut bytes, h[1] as usize)?
             },
+            groups: out.groups,
+            triangles: out.triangles,
         };
         if !bytes.is_empty() {
             return Err("trailing visual bytes".into());

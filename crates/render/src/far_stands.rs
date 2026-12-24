@@ -228,29 +228,24 @@ impl Baker {
             source: w::ShaderSource::Wgsl(crate::gpu::shader_source::far_bake().into()),
         });
         let group = |entries: &[w::BindGroupLayoutEntry]| d.create_bind_group_layout(&w::BindGroupLayoutDescriptor { label: Some("far pictures"), entries });
-        let look = group(&[uniform_entry(0, false), uniform_entry(1, true), texture_entry(2, w::TextureViewDimension::D2Array), sampler_entry(3)]);
+        let vertices = w::BindGroupLayoutEntry {
+            binding: 60,
+            visibility: w::ShaderStages::VERTEX,
+            ty: w::BindingType::Buffer { ty: w::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let look = group(&[uniform_entry(0, false), uniform_entry(1, true), texture_entry(2, w::TextureViewDimension::D2Array), sampler_entry(3), vertices]);
         let finer = group(&[texture_entry(0, w::TextureViewDimension::D2)]);
-        use std::mem::offset_of;
-        use w::VertexFormat as F;
-        type M = art::visual::ModelVertex;
-        let at = |format: F, offset: usize, shader_location: u32| w::VertexAttribute { format, offset: offset as u64, shader_location };
-        let attributes = [
-            at(F::Float32x3, offset_of!(M, pos), 0),
-            at(F::Snorm8x4, offset_of!(M, normal), 1),
-            at(F::Unorm8x4, offset_of!(M, color), 2),
-            at(F::Float32x2, offset_of!(M, uv), 3),
-        ];
-        let mesh = [Some(w::VertexBufferLayout { array_stride: std::mem::size_of::<M>() as u64, step_mode: w::VertexStepMode::Vertex, attributes: &attributes })];
         let plain = TextureFormat::Rgba8Unorm;
-        let make = |vs: &str, fs: &str, group: &w::BindGroupLayout, targets: &[TextureFormat], vertices: bool| {
+        let make = |vs: &str, fs: &str, group: &w::BindGroupLayout, targets: &[TextureFormat], deep: bool| {
             let layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor { label: Some(fs), bind_group_layouts: &[Some(group)], immediate_size: 0 });
             let targets = targets.iter().map(|&format| Some(w::ColorTargetState { format, blend: None, write_mask: w::ColorWrites::ALL })).collect::<Vec<_>>();
             d.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(fs),
                 layout: Some(&layout),
-                vertex: w::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: if vertices { &mesh } else { &[] } },
+                vertex: w::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: &[] },
                 primitive: w::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: vertices.then(|| w::DepthStencilState {
+                depth_stencil: deep.then(|| w::DepthStencilState {
                     format: TextureFormat::Depth32Float,
                     depth_write_enabled: Some(true),
                     depth_compare: Some(w::CompareFunction::Greater),
@@ -344,6 +339,7 @@ impl Baker {
                 },
                 tex(2, colors),
                 sample(3, &self.repeat),
+                buf(60, &visuals.vertices),
             ],
         });
         let mut e = d.create_command_encoder(&w::CommandEncoderDescriptor { label: Some("far pictures") });
@@ -360,7 +356,6 @@ impl Baker {
                 ..Default::default()
             });
             pass.set_pipeline(&self.paint);
-            pass.set_vertex_buffer(0, visuals.vertices.slice(..));
             pass.set_index_buffer(visuals.indices.slice(..), w::IndexFormat::Uint32);
             for (k, p) in shape.pieces.iter().enumerate() {
                 pass.set_bind_group(0, &bind, &[(k * STRIDE) as u32]);

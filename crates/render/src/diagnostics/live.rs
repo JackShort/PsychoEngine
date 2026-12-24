@@ -432,7 +432,7 @@ impl LiveInspector {
             if slot == 14 {
                 let vis = s.world.visuals.as_ref().unwrap();
                 list.push(buf(15, &vis.instances));
-                list.push(buf(26, &vis.deltas));
+                list.extend([buf(26, &vis.deltas), buf(60, &vis.vertices)]);
             }
         }
         match kind {
@@ -564,7 +564,6 @@ impl LiveInspector {
             if let Some(c) = &v.cuts {
                 pass.set_pipeline(prog);
                 pass.set_bind_group(0, bg, &[]);
-                pass.set_vertex_buffer(0, v.vertices.slice(..));
                 c.draw(&mut pass, &v.instance_ids, 4, None);
             }
             v.bind_model_buffers(&mut pass, true);
@@ -597,7 +596,7 @@ impl LiveInspector {
         let d = &r.device;
         let (expand_static_pipe, expand_indirect_pipe) = (&pipes.expand_static, &pipes.expand_indirect);
         let geo = &r.steady.world;
-        let model_indices = geo.visuals.as_ref().map_or(0, |v| v.index_count());
+        let model_indices = geo.visuals.as_ref().map_or(0, |v| v.fixed_indices());
         let sorted_cap = geo.sorted.size();
         let valid = self.wire_cache.as_ref().is_some_and(|c| {
             c.model_generation == geo.model_generation
@@ -632,7 +631,7 @@ impl LiveInspector {
             let models_edges = geo
                 .visuals
                 .as_ref()
-                .and_then(|v| expand_static(e, &v.indices, v.index_count()));
+                .and_then(|v| expand_static(e, &v.indices, v.fixed_indices()));
             let sorted_edges = if sorted_cap >= 12 && sorted_cap * 2 <= limit && sorted_cap <= limit
             {
                 Some(empty(
@@ -743,8 +742,7 @@ impl LiveInspector {
             .zip(geo.visuals.as_ref())
             .zip(cache.models_edges.as_ref())
         {
-            pass.set_vertex_buffer(0, v.vertices.slice(..));
-            pass.set_vertex_buffer(1, v.instance_ids.slice(..));
+            pass.set_vertex_buffer(0, v.instance_ids.slice(..));
             pass.set_index_buffer(edges.slice(..), w::IndexFormat::Uint32);
             let mut active_master: Option<u32> = None;
             for (span, copies, master) in v.submitted_with_masters() {

@@ -343,6 +343,7 @@ pub struct Platform {
     intervals: VecDeque<f64>,
     events: Vec<Value>,
     telemetry: Value,
+    notices: crate::notices::Notices,
     last_input: Map<String, Value>,
     errors: VecDeque<String>,
     level_metrics: VecDeque<Value>,
@@ -523,6 +524,7 @@ impl Platform {
             intervals: VecDeque::new(),
             events: vec![],
             telemetry: json!({}),
+            notices: Default::default(),
             last_input: Map::new(),
             errors: VecDeque::new(),
             level_metrics: VecDeque::new(),
@@ -1603,6 +1605,7 @@ impl Platform {
                         }
                     }
                     self.telemetry = self.describe_graphics(&report, level, gpu, tick);
+                    self.notices.follow(&report).iter().for_each(|line| render::journal::say(line));
                 }
             }
         }
@@ -1860,7 +1863,7 @@ impl Platform {
             "geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
             "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
             "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
-            "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"]})
+            "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"],"notices":report["notices"]})
     }
     pub fn inspect(&mut self) -> Value {
         // Whoever asks wants the picture on screen, not that of up to 31 frames ago.

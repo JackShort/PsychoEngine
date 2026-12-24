@@ -25,7 +25,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | Pictures of distant models `shade_stand` | 7 (9 under lamps) | 4 (5) | 1 (4) | 0 | 3 (5) | 11,632 B (44,032 B) |
 | Forward `transparent`, tiles | 15 (16 `+rtt`) | 6 (7 `+rtt`) | 5 (6 `+rays`) | 0 | 5 | 44,032 B |
 | Coverage / cutout / ID (`coverage`, `cutout`, `id_coverage`, `diagnostic_sight`), tiles | 4 | 2 | 1 | 0 | 3 | 8,560 B |
-| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 3 | 0 | 1 | 8,560 B |
+| Model vertex (`visual`, `visual_depth`, `visual_near`, `visual_far`) | 0 | 0 | 4 | 0 | 1 | 8,560 B |
 | Probe update (web) | 6 | 3 | 7 | 1 | 3 | 44,032 B |
 | Probe update (native, ray queries) | 6 | 3 | 8 | 1 | 3 | 44,032 B |
 | Glossy reflections `glossy_trace` | 8 | 3 | 4 | 2 | 3 | 44,032 B |
@@ -62,7 +62,7 @@ Each row is one entry point with every optional feature linked: 1K and 2K materi
 | VisBuffer `vis_unpack` | 0 | 0 | 7 | 2 | 1 | 8,560 B |
 | Skinned cluster bounds `pose_skinned_nodes` / `pose_skinned_floors` | 0 | 0 | 6 / 3 | 0 | 0 | 0 B |
 
-The model vertex entry points bind 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures (and zero RTT bindings); and standalone presentation physics/particle compute passes (`emission`, `particles`, `sim_xpbd`) sit in separate passes with zero impact on forward surface limits.
+The model vertex entry points bind 4 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`, `model_words`) and 0 textures; coverage and depth-only fragment passes read at most 1 storage buffer and 4 textures (and zero RTT bindings); and standalone presentation physics/particle compute passes (`emission`, `particles`, `sim_xpbd`) sit in separate passes with zero impact on forward surface limits.
 
 ## What each binding holds
 
@@ -102,6 +102,7 @@ Every binding is in group 0 unless the table says otherwise. The forward surface
 | 52, 53 | `rtt_targets`, `rtt_sampler` | 2D array, sampler | Live RenderTarget camera atlas (optical scopes, monitors, mirrors), linked dynamically only when RTT views are active | per project (lazy) | forward shaded passes (`+rtt`) only; 0 non-forward passes |
 | 54, 55 | `land`, `land_maps` | storage, 2D array | A landscape’s heights and holes with its settings, and its maps of normals, paths, sand and painted weights | 4 B a corner; up to 2,048² (1,024²) × 4 B × 2 with mips | the ground’s own entry points (`land_*`) only |
 | 58, 59 | `traced_scene`, `traced_rows` | acceleration structure, storage | Native hardware ray-query TLAS and triangle-row lookup table (`trace_native.wgsl`, native desktop only) | per scene (dynamic refit) | `probes+rays` (8/8 storage), `forward+tiles+rays` (6/8, `vis_resolve` 7/8, `custom_resolve` 5/8) |
+| 60 | `model_words` | storage | The [packed vertices](packed-geometry.md) of all models | about 12 to 20 B a vertex | model vertex stages, visbuffer raster and unpack, pictures of distant models |
 
 Native probe updates and native forward shaders add the hardware ray-query acceleration structure at `@58` and its row table at `@59` (`probes+rays` stays at 8/8 storage buffers; `forward+tiles+rays` uses 6/8 on surface/transparent, 5/8 on `custom_resolve`, and 7/8 on `vis_resolve`; volumetric cloud shadows add zero storage buffers).
 
@@ -134,12 +135,12 @@ Model per-instance payloads (176 bytes: current and previous affine rows, tint, 
 
 | Pipeline | Per vertex | Per instance | Locations |
 |---|---|---|---|
-| Models depth (`visual_depth`) | 0–5: position, normal, colour, joints, UV, weights and tangent in one `Uint32x2`; 44 bytes | fetched from `@binding(15)` via `@builtin(instance_index)` | **6 of 16** (10 free) |
-| Models forward & coverage (`visual`), the sun's cascades (`visual_near`, `visual_far`) | 0–5: same 44-byte `ModelVertex` | 6: portable 4-byte `u32` instance ID (`instance_ids`) indexing `@binding(15)`, keeping indirect cluster draws independent of `INDIRECT_FIRST_INSTANCE` | **7 of 16** (9 free) |
+| Models depth (`visual_depth`) | read from `@binding(60)` via `@builtin(vertex_index)` | fetched from `@binding(15)` via `@builtin(instance_index)` | **0 of 16** |
+| Models forward & coverage (`visual`), the sun's cascades (`visual_near`, `visual_far`) | read from `@binding(60)` | 6: portable 4-byte `u32` instance ID (`instance_ids`) indexing `@binding(15)`, keeping indirect cluster draws independent of `INDIRECT_FIRST_INSTANCE` | **1 of 16** (15 free) |
 | Scenery and figures | 0–5 | 6–10 | 11 of 16 |
 | Far field | 0–2 | 2–4 | 5 of 16 |
 
-The `visual`, `visual_near` and `visual_far` entry points keep a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw` and `Cuts::draw_casters`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth` never runs indirect cluster cuts and indexes `model_instances` directly via `@builtin(instance_index)` (6/16 locations). Every model vertex stage binds 3 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`), and rendered values are bit-for-bit identical. `crates/render/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
+The `visual`, `visual_near` and `visual_far` entry points keep a single 4-byte `u32` identity instance-ID stream at `@location(6)` (sliced per placement in `Cuts::draw` and `Cuts::draw_casters`) so indirect cluster draws stay 100% portable without requiring WebGPU's optional `INDIRECT_FIRST_INSTANCE` feature and without duplicating pipelines. `visual_depth` never runs indirect cluster cuts and indexes `model_instances` directly via `@builtin(instance_index)`. Every model vertex stage binds 4 of 8 storage buffers (`model_joints`, `model_instances`, `model_deltas`, `model_words`). `crates/render/tests/binding_budget.rs::vertex_attribute_locations_and_visbuffer_budgets_hold` enforces these counts via Naga.
 
 ## Visibility buffer & compute rasterizer budget
 

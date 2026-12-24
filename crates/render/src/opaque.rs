@@ -663,12 +663,12 @@ mod tests {
                 let (_, vd_bindings) = analyze(&module, "visual_depth");
                 let (_, sd_bindings) = analyze(&module, "solid_depth");
                 let depth_bindings: BTreeSet<_> = vd_bindings.union(&sd_bindings).copied().collect();
-                assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]));
+                assert_eq!(depth_bindings, BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26), (0, 60)]));
 
                 let (_, vis_bindings) = analyze(&module, "visual");
                 let (_, sc_bindings) = analyze(&module, "solid_coverage");
                 let solid_cov_bindings: BTreeSet<_> = vis_bindings.union(&sc_bindings).copied().collect();
-                let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26)]);
+                let mut expected = BTreeSet::from([(0, 0), (0, 14), (0, 15), (0, 26), (0, 60)]);
                 if demand.feedback {
                     expected.extend([(0, 29), (0, 42)]);
                 }

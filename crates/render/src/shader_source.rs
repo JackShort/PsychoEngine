@@ -80,7 +80,7 @@ pub fn far_stands(lamps: bool) -> String {
     [&far_field(lamps), include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_stands.wgsl")].join("\n")
 }
 pub fn far_bake() -> String {
-    [include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_bake.wgsl")].join("\n")
+    link(&[include_str!("shaders/far_views.wgsl"), include_str!("shaders/far_bake.wgsl")].join("\n"), false)
 }
 
 pub fn image_formation() -> String {

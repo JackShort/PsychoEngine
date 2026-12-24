@@ -369,8 +369,9 @@ impl CustomGpuHarness {
             std::mem::size_of::<crate::lighting::Frame>(),
         );
 
-        let vbuf = upload(&d, "cm verts", B::VERTEX, vertices);
-        let idx_buf = upload(&d, "cm indices", B::INDEX, indices);
+        let (vertices, indices) = art::visual::pack::card(vertices, indices);
+        let vbuf = upload(&d, "cm verts", B::STORAGE, &vertices);
+        let idx_buf = upload(&d, "cm indices", B::INDEX, &indices);
         let cap = max_instances.max(8);
         let ibuf = empty(&d, "cm inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<Object>() * cap);
         let ids: Vec<u32> = (0..cap as u32).collect();
@@ -409,7 +410,7 @@ impl CustomGpuHarness {
                 buf(0, &frame_buf),
                 buf(14, &joints_buf),
                 buf(15, &ibuf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
             ];
             if bu.vertex_uses_params {
                 solid_depth_entries.push(buf(16, &custom.buffer));
@@ -424,7 +425,7 @@ impl CustomGpuHarness {
                     buf(12, &surfaces_buf),
                     buf(14, &joints_buf),
                     buf(15, &ibuf),
-                    buf(26, &deltas_buf),
+                    buf(26, &deltas_buf), buf(60, &vbuf),
                 ];
                 if bu.mask_uses_orm {
                     list.push(tex(11, &mat_orm));
@@ -463,7 +464,7 @@ impl CustomGpuHarness {
                     sample(34, &shadow_sampler),
                     buf(14, &joints_buf),
                     buf(15, &ibuf),
-                    buf(26, &deltas_buf),
+                    buf(26, &deltas_buf), buf(60, &vbuf),
                 ];
                 if bu.surface_uses_params || bu.vertex_uses_params {
                     list.push(buf(16, &custom.buffer));
@@ -607,7 +608,6 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             if !solid_draws.is_empty() {
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
                 for (idx, inst, master) in solid_draws {
                     let hm = &self.masters[master];
@@ -617,8 +617,7 @@ impl CustomGpuHarness {
                 }
             }
             if !masked_draws.is_empty() {
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+                pass.set_vertex_buffer(0, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
                 for (idx, inst, master) in masked_draws {
                     let hm = &self.masters[master];
@@ -654,8 +653,7 @@ impl CustomGpuHarness {
                 ..Default::default()
             });
             if !solid_draws.is_empty() || !masked_draws.is_empty() {
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+                pass.set_vertex_buffer(0, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
                 for (idx, inst, master) in solid_draws.iter().chain(masked_draws.iter()) {
                     let hm = &self.masters[master];
@@ -665,8 +663,7 @@ impl CustomGpuHarness {
                 }
             }
             if !transparent_draws.is_empty() {
-                pass.set_vertex_buffer(0, self.vbuf.slice(..));
-                pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+                pass.set_vertex_buffer(0, self.inst_ids.slice(..));
                 pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
                 for (idx, inst, master) in transparent_draws {
                     let hm = &self.masters[master];
@@ -778,8 +775,7 @@ impl CustomGpuHarness {
                 }),
                 ..Default::default()
             });
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+            pass.set_vertex_buffer(0, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst, master) in draws {
                 let hm = &self.masters[master];

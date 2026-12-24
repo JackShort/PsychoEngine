@@ -2112,11 +2112,11 @@ mod tests {
             art::visual::ModelVertex::new(vec3(2.0, 2.0, 0.0), Vec3::Z, vec2(1., 1.)),
             art::visual::ModelVertex::new(vec3(-2.0, 2.0, 0.0), Vec3::Z, vec2(0., 1.)),
         ];
-        let vbuf = upload(&d, "rtt quad verts", B::VERTEX, &verts);
+        let vbuf = upload(&d, "rtt quad verts", B::STORAGE, &art::visual::pack::vertices(&verts));
         let id_buf = upload(&d, "rtt quad inst ids", B::VERTEX, &[0u32]);
         let ibuf = empty(&d, "rtt quad inst", B::STORAGE | B::COPY_DST, std::mem::size_of::<TestObj>());
 
-        let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)]);
+        let bind_depth = group(&d, &depth_pipe, &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)]);
         let bind_color = group(
             &d,
             &color_pipe,
@@ -2145,7 +2145,7 @@ mod tests {
                 sample(34, &shadow_sampler),
                 buf(14, &joints_buf),
                 buf(15, &ibuf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
                 tex(52, &rtt_array_view),
                 sample(53, &linear_sampler),
             ],
@@ -2221,7 +2221,6 @@ mod tests {
                 });
                 pass.set_pipeline(&depth_pipe);
                 pass.set_bind_group(0, &bind_depth, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..6, 0..1);
             }
             {
@@ -2250,8 +2249,7 @@ mod tests {
                 });
                 pass.set_pipeline(&color_pipe);
                 pass.set_bind_group(0, &bind_color, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_vertex_buffer(1, id_buf.slice(..));
+                pass.set_vertex_buffer(0, id_buf.slice(..));
                 pass.draw(0..6, 0..1);
             }
             let pitch = (size * 16).next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);

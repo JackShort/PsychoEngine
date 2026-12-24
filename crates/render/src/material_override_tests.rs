@@ -543,8 +543,9 @@ impl GpuHarness {
             std::mem::size_of::<crate::lighting::Frame>(),
         );
 
-        let vbuf = upload(&d, "mo verts", B::VERTEX, vertices);
-        let idx_buf = upload(&d, "mo indices", B::INDEX, indices);
+        let (vertices, indices) = art::visual::pack::card(vertices, indices);
+        let vbuf = upload(&d, "mo verts", B::STORAGE, &vertices);
+        let idx_buf = upload(&d, "mo indices", B::INDEX, &indices);
         let ibuf = empty(
             &d,
             "mo inst",
@@ -556,7 +557,7 @@ impl GpuHarness {
         let bind_depth = group(
             &d,
             &depth_pipe,
-            &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf)],
+            &[buf(0, &frame_buf), buf(14, &joints_buf), buf(15, &ibuf), buf(26, &deltas_buf), buf(60, &vbuf)],
         );
         let bind_color = group(
             &d,
@@ -586,7 +587,7 @@ impl GpuHarness {
                 sample(34, &shadow_sampler),
                 buf(14, &joints_buf),
                 buf(15, &ibuf),
-                buf(26, &deltas_buf),
+                buf(26, &deltas_buf), buf(60, &vbuf),
             ],
         );
 
@@ -675,7 +676,6 @@ impl GpuHarness {
             });
             pass.set_pipeline(&self.depth_pipe);
             pass.set_bind_group(0, &self.bind_depth, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());
@@ -707,8 +707,7 @@ impl GpuHarness {
             });
             pass.set_pipeline(&self.color_pipe);
             pass.set_bind_group(0, &self.bind_color, &[]);
-            pass.set_vertex_buffer(0, self.vbuf.slice(..));
-            pass.set_vertex_buffer(1, self.inst_ids.slice(..));
+            pass.set_vertex_buffer(0, self.inst_ids.slice(..));
             pass.set_index_buffer(self.idx_buf.slice(..), w::IndexFormat::Uint32);
             for (idx, inst) in draws {
                 pass.draw_indexed(idx.clone(), 0, inst.clone());
