@@ -458,6 +458,10 @@ impl Atlas {
         let eye = f.eye.truncate();
         let camera = Camera { eye, forward: (f.view.truncate() - eye).normalize_or_zero(), clip: f.clip, focal: f.lens.x.max(1.) };
         let maps = f.shading[0] & crate::quality::LOCAL_MAPS != 0;
+        // An exposure gives out the tiles anew.
+        if offline && f.counts[3] == 0 {
+            self.plan.clear();
+        }
         self.plan.plan(lights, &camera, geometry, &[], wind, overrides, skip, maps, plugins && self.legacy_group.is_some());
         if !offline && f.shading[2] > 0 {
             clusters.budget_mesh_lamps(&mut self.plan.modes, lights, crate::lighting::clusters::MAX_MESH_LAMPS_PER_CELL);

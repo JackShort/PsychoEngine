@@ -378,6 +378,8 @@ pub struct Plan {
     pub resizes: u32,
     /// The atlas grew this frame: tiles that pressure shrank may grow.
     regrow: bool,
+    /// Whether the edge stays, whatever the view asks for.
+    fixed: bool,
     /// Per-frame active local light shadow mode tallies: [proxy, map, none].
     pub mode_counts: [usize; 3],
     pub total_lamps: usize,
@@ -484,6 +486,7 @@ impl Plan {
             resize: None,
             resizes: 0,
             regrow: false,
+            fixed: false,
             mode_counts: [0; 3],
             total_lamps: 0,
             active_lamps: 0,
@@ -519,9 +522,15 @@ impl Plan {
         if self.faces == 0 { 0 } else { self.budget.statics.max(self.budget.composed) }
     }
     /// A film takes the time to draw every face that has changed, so none of
-    /// them falls back to the coarse trace.
+    /// them falls back to the coarse trace. It has the largest atlas its
+    /// lamps can fill from the start, so no picture tells how far earlier
+    /// ones made it grow.
     pub fn film(&mut self) {
         let all = self.faces.min(VIEWS);
+        if all > 0 {
+            self.resize = Some(self.budget.atlas(all as u64 * (self.budget.largest as u64).pow(2), all));
+        }
+        self.fixed = true;
         self.budget.statics = self.budget.statics.max(all);
         self.budget.composed = self.budget.composed.max(all);
     }
@@ -650,6 +659,9 @@ impl Plan {
         let kept: u64 = requests.iter().map(|r| area(held.get(&(r.key.lamp, r.key.face)).map_or(r.want, |&l| (l + 1).min(r.want)))).sum();
         self.wanted = self.budget.atlas(self.demand, requests.len());
         self.shrink = self.budget.atlas(self.demand.max(kept), requests.len());
+        if self.fixed {
+            return;
+        }
         if self.wanted > self.edge {
             (self.resize, self.small) = (Some(self.wanted), 0);
         } else if self.shrink < self.edge {
@@ -1212,6 +1224,8 @@ mod tests {
             let plant = [Caster { center: Vec3::Y, radius: 0.5, stamp: 10 + sway }];
             run(&mut film, &lights, &plant, &[]);
             assert_eq!((film.updates.len(), film.views), (6, 6));
+            // Its atlas has its size from the first picture on.
+            assert_eq!((film.edge, film.resizes), (4096, 1));
         }
         run(&mut p, &lights, &objects, &[]);
         assert_eq!((p.updates.len(), p.hits), (2, 4));
