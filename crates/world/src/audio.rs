@@ -17,6 +17,8 @@ mod graph;
 mod sample;
 mod continuous;
 pub use continuous::{MAX_BLOCK, MAX_STREAM_COST, Stream, StreamEvent};
+#[cfg(target_arch = "x86_64")]
+mod lanes;
 mod library;
 pub use library::{DSP_VERSION, dsp_plugins, link_libraries, linked_config};
 mod parameters;
