@@ -418,7 +418,7 @@ function viewModel(mode){
   return {phase:mode,cursor:controls.cursor,title:description.name,description:description.description,
     cameras:description.cameras,view:camera,network:net,
     display:{profile:'compact',scale:1,frameLimit:'auto',targetHz:60},settings:effects.settings,
-    hasSave:false,persistence:{mode:'network'},caption:'',
+    hasSave:false,otherSaves:[],persistence:{mode:'network'},caption:'',
     touch:navigator.maxTouchPoints>0}
 }
 async function enterSeat(){

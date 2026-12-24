@@ -410,6 +410,23 @@ mod template_tests {
         Ok(())
     }
     #[test]
+    fn a_new_games_menu_names_a_save_of_another_version() -> Result<()> {
+        let p=template("blank")?;
+        let mut view=interface::Surface::load(&crate::ui::cook(&p,Path::new("."))?).map_err(anyhow::Error::msg)?;
+        let mut line=|time:f32,saved:bool,others:Value|->Result<Option<String>>{
+            let model=json!({"phase":"menu","title":"T","description":"D","settings":{"sound":true},"hasSave":saved,"otherSaves":others,"persistence":{"mode":"none"}});
+            view.update(&model,Default::default(),time,None).map_err(anyhow::Error::msg)?;
+            let nodes=view.inspect(0,200,true);
+            Ok(nodes["rows"].as_array().unwrap().iter().find(|n|n["id"]=="other-saves").map(Value::to_string))
+        };
+        let old=json!([{"slot":"local","reason":"version","tick":900,"build":"b"}]);
+        assert_eq!(line(0.,false,json!([]))?,None);
+        assert!(line(1.,false,old.clone())?.unwrap().contains("from another version"));
+        assert!(line(2.,false,json!([{"slot":"local","reason":"damaged"}]))?.unwrap().contains("damaged"));
+        assert_eq!(line(3.,true,old)?,None);
+        Ok(())
+    }
+    #[test]
     fn json_file_and_source_inspect_accept_records_above_32_mib() -> Result<()> {
         let dir=std::env::temp_dir().join(format!(
             "pe-large-json-{}-{}",

@@ -1,5 +1,6 @@
 // Local platform adapter. A slot has two journal generations scoped to the
 // simulation, so a patched game cannot silently consume a different replay.
+// `others` names the ones it leaves alone.
 // This checksum catches storage damage. The Rust recorder independently
 // validates version, input integrity and replayed state before committing.
 const validSlot=name=>typeof name==='string'&&/^[a-z0-9][a-z0-9._-]{0,95}$/i.test(name)
@@ -81,6 +82,26 @@ export class Saves {
       this.memory.set(name,item)
       return {mode:'memory',slot:name,tick,reason:'Save available in this tab only'}
     }
+  }
+  // Saves of this game that `open` does not give: 'version' if another version of the game
+  // wrote them, 'damaged' if neither generation can be read. They stay where they are, so
+  // the version that wrote one still opens it.
+  others(){
+    const family='game.'+this.game+'.save-v1.',found=[]
+    try{
+      const disk=this.disk()
+      for(let i=0;i<disk.length;i++){
+        const key=disk.key(i)
+        const parts=key?.startsWith(family)&&/^([^.]+)\.head\.(.+)$/.exec(key.slice(family.length))
+        if(!parts||!validSlot(parts[2]))continue
+        const [,simulation,slot]=parts
+        const item=new Saves(this.game,this.build,simulation,this.disk).open(slot)
+        if(!item)found.push({slot,reason:'damaged'})
+        else if(simulation!==this.simulation)found.push({slot,reason:'version',tick:item.tick,build:item.build})
+      }
+    }catch{}
+    const order=v=>v.slot+' '+v.build
+    return found.sort((a,b)=>(b.tick??-1)-(a.tick??-1)||(order(a)<order(b)?-1:1)).slice(0,32)
   }
   recording(name){
     const item=this.open(name)

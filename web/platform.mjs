@@ -37,7 +37,7 @@ function resetPresentation(frame=currentFrame()){resolution.reset(frame);cadence
 let worker,game,hud,ready=false,busy=false,restoring=false,tick=0,sequence=0,frame,phase='menu',camera,menuCamera,view
 let cameraArm
 let presentation={},controls={},cameras={},baseCamera,previousMode='playing',replayUntil=0,lastSaved,slotAvailable=false
-let saves,persistence={mode:"none"},recoveries=[],recovering=false
+let saves,otherSaves=[],persistence={mode:"none"},recoveries=[],recovering=false
 let audio,axes=[],previous=0,cut=true,caption='',captionUntil=0
 let speed=1,nextId=1
 let settings={locale:'',theme:'',scale:1,textScale:1,variables:{},reducedMotion:matchMedia('(prefers-reduced-motion:reduce)').matches,
@@ -765,6 +765,7 @@ function receive({data:d}){
       camera=baseCamera=cameras[presentation.camera]
       saves=new Saves(game.id,build,d.simulation)
       const storedSave=saves.open('local')
+      otherSaves=saves.others()
       slotAvailable=!!storedSave
       if(storedSave){
         persistence={mode:'persistent',slot:'local',tick:storedSave.tick,generation:storedSave.generation,
@@ -949,7 +950,7 @@ function step(time,eyes){
  const loading=phase==='loading',menu=loading||phase==='menu'
  const model={phase,input:phase==='playing'?undefined:{...controls,...bindingState},title:game.name,description:game.description,cameras,view:camera,
     ...(loading&&{loading:{ready:startupGate.status.ready,total:startupGate.status.total}}),
-    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,persistence,touch:navigator.maxTouchPoints>0,
+    cursor:cursor.read(),display:{...windowDisplay(),...graphicsDisplay(),profile,resolution:resolution.mode,scale:view.scale,relief:resolution.relief.active?{tier:resolution.relief.tier,label:resolution.relief.label,disabled:resolution.relief.disabled.slice()}:null,frameLimit:cadence.mode,targetHz:cadence.selected,output:{requested:outputChoice,mode:telemetry.output?.mode??'sdr'},xr:xrDisplay},settings:prefs,caption:now()<captionUntil?caption:'',hasSave:slotAvailable,lastSaved,otherSaves,persistence,touch:navigator.maxTouchPoints>0,
     // A page cannot close its own tab, so a menu hides the entry.
     quit:{supported:false,requested:false}}
  const shape=eyes?headsetShape(eyes.size):view

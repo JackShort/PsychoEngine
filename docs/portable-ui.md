@@ -192,6 +192,16 @@ if(e.action==="resume")command("load",{slot:"recovery"})
 
 The offer ends once a game was played and closed in order. If the game that was taken up fails again within a minute, Continue means the player's own save from then on. Only the desktop player does this. A page offers the recording as a download.
 
+### Saves of another version
+
+A save opens only in the version of the game that wrote it, or in one with the same simulation. A save that does not fit is never deleted. `u.game.otherSaves` lists each one, so a menu can say why **Continue** is missing. Each entry has the `slot` and a `reason`: `version` if another version of the game wrote it, `damaged` if it can't be read. For `version` it also has the `tick` and the `build` that wrote it. The list holds up to 32 entries with the longest run first. A new project's menu shows a line about it. In an older interface, add one:
+
+```jsx
+{!u.game.hasSave && u.game.otherSaves?.[0]?.reason === "version" && <text role="status">Your saved game is from another version of this game and cannot be opened here.</text>}
+```
+
+The desktop player reads these files beside the running menu, so the list is empty for the first frames. The version that wrote a save still opens it from the same folder, or on the web from the same address.
+
 ### Window modes
 
 Read `u.game.display` on each frame. Show a selector when `windowModes` contains more than one choice. Translate `windowed`, `borderless` and `fullscreen` to **Windowed**, **Windowed fullscreen** and **Fullscreen**. Use `windowMode` for the current value. Disable the control while `windowPending` is true and show `windowError` if the host declined the request. A system shortcut can change the current value independently of the UI.

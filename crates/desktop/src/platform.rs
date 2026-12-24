@@ -16,7 +16,11 @@ use crate::storage::{Recovery, Saves, Store};
 use crate::video::Video;
 use render::input::{Modifiers, Moment, Motion, Order, PlayerInput, Sample};
 use serde_json::{Map, Value, json};
-use std::{collections::VecDeque, path::PathBuf, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 use winit::window::{CursorGrabMode, Window};
 
 /// The stored settings that need another renderer.
@@ -305,6 +309,8 @@ pub struct Platform {
     saves: Saves,
     persistence: Value,
     recoveries: VecDeque<Value>,
+    /// Saves that this version of the game cannot open, once a thread has read them.
+    other_saves: Arc<OnceLock<Vec<Value>>>,
     pub mixer: Mixer,
     pub output: Output,
     prefs: Value,
@@ -424,6 +430,11 @@ impl Platform {
         let base_camera = presentation["camera"].as_str().and_then(|id| cameras.get(id)).cloned();
         let saves = Saves::new(&game_id, &build, &world.simulation, store.clone());
         let stored = saves.open("local");
+        let other_saves = Arc::new(OnceLock::new());
+        if remember {
+            let (saves, found) = (Saves::new(&game_id, &build, &world.simulation, store.clone()), other_saves.clone());
+            std::thread::spawn(move || found.set(saves.others()));
+        }
         let persistence = match &stored {
             Some(s) => json!({"mode":"persistent","slot":"local","tick":s["tick"],"generation":s["generation"],"recovered":truthy(&s["recovered"]),"legacy":truthy(&s["legacy"])}),
             None => json!({"mode":"none"}),
@@ -476,6 +487,7 @@ impl Platform {
             saves,
             persistence,
             recoveries: VecDeque::new(),
+            other_saves,
             mixer,
             output,
             prefs,
@@ -1656,7 +1668,7 @@ impl Platform {
             "display":{"profile":self.runtime.tier,"quality":self.runtime.quality.name(),"resolution":self.resolution.mode(),"scale":self.view.size.scale,"relief":self.resolution.relief(),"frameLimit":self.cadence.mode(),"targetHz":self.cadence.selected,
                 "output":{"requested":self.runtime.output,"mode":self.telemetry["output"]["mode"].as_str().unwrap_or("sdr")}},
             "settings":self.prefs,"caption":if self.now()<self.caption_until{self.caption.as_str()}else{""},"hasSave":self.slot_available||continues.is_some(),"lastSaved":continues.map_or_else(||self.last_saved.clone(),|r|json!(r.tick())),
-            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
+            "recovery":recovery.map(|r|json!({"tick":r.tick(),"continues":r.continues})),"otherSaves":self.other_saves.get().map_or(&[][..],Vec::as_slice),"persistence":self.persistence,"touch":false,"quit":self.closing.model()});
         if let (Some(display), Value::Object(fields)) = (model["display"].as_object_mut(), self.display.model()) {
             display.extend(fields);
         }

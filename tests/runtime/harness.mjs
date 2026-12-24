@@ -221,7 +221,7 @@ export function installInterface(){
     const model={phase,input,title:game.name,description:game.description,selected:[],teams:game.armies,cameras,view:cameras[presentation.camera],
       cursor:{mode:'visible',actual:'visible',supported:false,locked:false,pending:false,attempts:0},
       display:{profile,resolution:'fixed',scale:1,relief:null,output:{requested:'sdr',mode:'sdr'},xr:{supported:false,active:false}},
-      settings:prefs,hasSave:false,persistence:{mode:'none'},touch:false}
+      settings:prefs,hasSave:false,otherSaves:[],persistence:{mode:'none'},touch:false}
     let at=-1,seen=0,caption='',until=0,last=new Map()
     // The mixer shows the caption of each cue it is given to play.
     const listen=()=>{

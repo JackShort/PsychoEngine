@@ -3,6 +3,8 @@ import {Saves} from '../../web/storage.mjs'
 
 class Disk {
   entries=new Map()
+  get length(){return this.entries.size}
+  key(i){return [...this.entries.keys()][i]??null}
   getItem(k){return this.entries.get(k)??null}
   setItem(k,v){
     if(this.interrupt&&k.includes('.head.'))throw Error('interrupted')
@@ -48,6 +50,23 @@ check.equal(denied.commit(slot,sample(13)).mode,'memory')
 check.equal(denied.open(slot).tick,13)
 check.equal(reload().open(slot).tick,12)
 check.throws(()=>reload().commit('invalid/slot',sample(27)))
+// Saves of another version stay, are named, and still open in the version that wrote them.
+{
+  const disk=new Disk(),open=(sim,build='first',game='a/game')=>new Saves(game,build,sim,()=>disk)
+  const old=open('binaryA')
+  old.commit('local',sample(9));old.commit('camp.2',sample(30))
+  open('binaryA','x','a').commit('local',sample(1))
+  check.deepEqual(old.others(),[])
+  const next=open('binaryB','second')
+  check.equal(next.open('local'),null)
+  check.deepEqual(next.others(),[{slot:'camp.2',reason:'version',tick:30,build:'first'},{slot:'local',reason:'version',tick:9,build:'first'}])
+  check.equal(open('binaryA').open('local').tick,9)
+  disk.setItem(old.prefix+'0.local','{')
+  check.equal(old.open('local'),null)
+  check.deepEqual(old.others(),[{slot:'local',reason:'damaged'}])
+  check.deepEqual(next.others()[1],{slot:'local',reason:'damaged'})
+  check.deepEqual(denied.others(),[])
+}
 // Lifted 128 MiB recording import limit accepts recordings larger than the old 16 MiB cap.
 {
   const pad='a'.repeat(17*1024*1024)

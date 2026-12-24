@@ -2,6 +2,7 @@
 //! `localStorage` with one small file per key, replaced atomically. `Saves`
 //! is `web/storage.mjs`: two journal generations per slot, scoped to the
 //! simulation, so a patched game cannot silently consume another replay.
+//! `Saves::others` names the ones it leaves alone.
 //! The checksum catches storage damage. The Rust recorder independently
 //! validates version, input integrity and replayed state before committing.
 use serde_json::{Value, json};
@@ -12,6 +13,8 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 512 * 1024 * 1024;
+/// The most saves of other versions that a menu is told of.
+const OTHERS: usize = 32;
 
 /// Where this game keeps its files. `PSYCHOENGINE_PLAYER_DATA` or `--data`
 /// replaces the per-user location.
@@ -79,6 +82,27 @@ impl Store {
     pub fn remove(&self, key: &str) {
         let _ = fs::remove_file(self.path(key));
     }
+    /// The keys that begin with `prefix`, in no particular order.
+    pub fn keys(&self, prefix: &str) -> Vec<String> {
+        let files = fs::read_dir(&self.folder).into_iter().flatten().flatten();
+        files.filter_map(|f| key_of(f.file_name().to_str()?)).filter(|k| k.starts_with(prefix)).collect()
+    }
+}
+
+/// The key that `Store::path` made this file name from.
+fn key_of(file: &str) -> Option<String> {
+    let mut bytes = file.strip_suffix(".json")?.bytes();
+    let mut key = vec![];
+    while let Some(b) = bytes.next() {
+        key.push(match b {
+            b'%' => {
+                let pair = [bytes.next()?, bytes.next()?];
+                u8::from_str_radix(std::str::from_utf8(&pair).ok()?, 16).ok()?
+            }
+            _ => b,
+        });
+    }
+    String::from_utf8(key).ok()
 }
 
 fn valid_slot(name: &str) -> bool {
@@ -248,6 +272,31 @@ impl Saves {
             }
         })
     }
+    /// Saves of this game that `open` does not give: `version` if another version of the game
+    /// wrote them, `damaged` if neither generation can be read. They stay where they are, so
+    /// the version that wrote one still opens it. Reads every one of them whole.
+    pub fn others(&self) -> Vec<Value> {
+        let family = format!("game.{}.save-v1.", self.game);
+        let mut found: Vec<Value> = self
+            .store
+            .keys(&family)
+            .iter()
+            .filter_map(|key| key[family.len()..].split_once('.'))
+            .filter_map(|(simulation, rest)| Some((simulation, rest.strip_prefix("head.")?)))
+            .filter(|(_, slot)| valid_slot(slot))
+            .filter_map(|(simulation, slot)| {
+                let writer = Self::new(&self.game, &self.build, simulation, self.store.clone());
+                match writer.open(slot) {
+                    Some(_) if simulation == self.simulation => None,
+                    Some(item) => Some(json!({"slot":slot,"reason":"version","tick":item["tick"],"build":item["build"]})),
+                    None => Some(json!({"slot":slot,"reason":"damaged"})),
+                }
+            })
+            .collect();
+        found.sort_by_key(|v| (std::cmp::Reverse(v["tick"].as_u64()), v["slot"].to_string(), v["build"].to_string()));
+        found.truncate(OTHERS);
+        found
+    }
     fn seen_key(&self) -> String {
         format!("{}recovery-seen", self.prefix)
     }
@@ -320,6 +369,28 @@ mod tests {
         assert!(Saves::new("game", "build", "other", store).open("local").is_none());
         assert!(saves.import_recording(&record(7)).is_ok());
         assert!(saves.import_recording("{}").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn saves_of_another_version_stay_and_are_named() {
+        let dir = scratch("others");
+        let store = Store::new(&dir);
+        let mut old = Saves::new("a/game", "first", "sim", store.clone());
+        old.commit("local", &json!({"tick":9,"record":record(9)})).unwrap();
+        old.commit("camp.2", &json!({"tick":30,"record":record(30)})).unwrap();
+        assert!(old.others().is_empty());
+        // Another game in the same folder is nobody's business.
+        Saves::new("a", "x", "sim", store.clone()).commit("local", &json!({"tick":1,"record":record(1)})).unwrap();
+        let new = Saves::new("a/game", "second", "newer", store.clone());
+        assert!(new.open("local").is_none());
+        let rows = json!([{"slot":"camp.2","reason":"version","tick":30,"build":"first"},{"slot":"local","reason":"version","tick":9,"build":"first"}]);
+        assert_eq!(json!(new.others()), rows);
+        // The version that wrote them still opens them.
+        assert_eq!(Saves::new("a/game", "first", "sim", store.clone()).open("local").unwrap()["tick"], 9);
+        store.set("game.a/game.save-v1.sim.0.local", "{").unwrap();
+        assert!(old.open("local").is_none());
+        assert_eq!(json!(old.others()), json!([{"slot":"local","reason":"damaged"}]));
+        assert_eq!(new.others()[1], json!({"slot":"local","reason":"damaged"}));
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

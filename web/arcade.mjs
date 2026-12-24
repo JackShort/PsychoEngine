@@ -217,6 +217,38 @@ function parseRecord(record){
   if(meta?.simulation!==sim||!Number.isInteger(meta.ticks)||meta.ticks<0)throw Error('This save requires a different game or version.')
   return meta
 }
+// Saves that another version of the game wrote. They stay stored under its fingerprint.
+let foreign=[],foreignTold=false
+function tellForeign(){
+  if(foreignTold||!foreign.length||mode!=='menu'||resumeSlot())return
+  foreignTold=true
+  notice('A saved game from another version is still here. See Saves & replays.',8000)
+}
+async function readForeign(){
+  const family='arcade.'+game.id+'.',items=new Map()
+  const add=(key,item)=>{
+    const [from,slot,more]=key.slice(family.length).split('.')
+    if(from===sim||more!==undefined||!Object.hasOwn(slotNames,slot)||typeof item?.record!=='string')return
+    if(!Number.isFinite(new Date(item.date).getTime())||items.get(key)?.date>=item.date)return
+    items.set(key,{...item,slot})
+  }
+  const db=await database()
+  const keys=db?await new Promise(resolve=>{
+    try{
+      const read=db.transaction('slots').objectStore('slots').getAllKeys(IDBKeyRange.bound(family,family+'\uffff'))
+      read.onsuccess=()=>resolve(read.result);read.onerror=()=>resolve([])
+    }catch{resolve([])}
+  }):[]
+  for(const key of keys)add(key,await transact(key))
+  try{
+    for(let i=0;i<localStorage.length;i++){
+      const key=localStorage.key(i)
+      if(key.startsWith(family))add(key,storage.read(key))
+    }
+  }catch{}
+  foreign=[...items.values()].sort((a,b)=>b.date-a.date)
+  updateSlots();tellForeign()
+}
 async function readSlots(){
   const slots=Object.keys(slotNames).filter(s=>s!=='imported')
   const saved=await Promise.all(slots.map(slot=>transact(prefix()+slot)))
@@ -227,6 +259,7 @@ async function readSlots(){
     try{const {ticks}=parseRecord(item.record);records.set(slot,{...item,ticks,slot})}catch{}
   }
   updateSlots()
+  await readForeign()
 }
 async function store({id:slot,record,hud:state}){
   if(!Object.hasOwn(slotNames,slot)||!game)return
@@ -256,7 +289,7 @@ function download(item){
 function showSlots(){
   const list=$('slots')
   list.replaceChildren()
-  if(!records.size)list.textContent='No saved games yet.'
+  if(!records.size&&!foreign.length)list.textContent='No saved games yet.'
   for(const item of sorted()){
     const group=document.createElement('section'),name=document.createElement('strong')
     group.className='slot'
@@ -273,6 +306,17 @@ function showSlots(){
     if(item.ticks&&!item.invalid)button('Replay',()=>start(item,true))
     if(item.invalid)group.append('Cannot restore this recording.')
     button('Download',()=>download(item))
+    list.append(group)
+  }
+  for(const item of foreign){
+    const group=document.createElement('section'),name=document.createElement('strong'),date=document.createElement('time')
+    group.className='slot';group.dataset.slot='other'
+    name.textContent=slotNames[item.slot]+' · '+clock(item.ticks/60)+'  '
+    date.dateTime=new Date(item.date).toISOString()
+    date.textContent=new Date(item.date).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'})
+    name.append(date);group.append(name,'Made by another version of this game. Only that version can open it.')
+    const save=document.createElement('button')
+    save.textContent='Download';save.onclick=()=>download(item);group.append(save)
     list.append(group)
   }
 }
