@@ -115,10 +115,13 @@ Two walls in the shade, with a flag of 2 m or a head of hair hanging in front of
 
 ## Light stays behind walls
 
-Two rules keep light out of closed rooms:
+Three rules keep light out of closed rooms:
 
 * **A ray sees the far wall.** A ray that meets nothing within its reach gets the light of the sky. The fine probes used to look only 11 m far, so a probe at one end of a 16 m hall saw sky where the far wall was.
 * **Each axis is tested alone.** A surface asks how far a probe can see in its direction. The distances along the axes used to be blended, so a probe just under a floor seemed to see up through it at a slant. Now each axis counts as a wall across it, at the distance the probe measured. For flat walls along the axes this is exact, corners included.
+* **A probe remembers only near distances.** It keeps the mean and the spread of the distances around it, up to 1.5 cells along each axis, which is as far as the points that read it lie. The limit used to be 11 to 80 m. Over a roof that ends beside the probe a few rays then fell past the edge to the street, the spread grew, and the whole roof seemed open. The inner edges of a room lie just there, so they had a bright line by day and a dark one by night.
+
+In a closed hall with a roof 0.3 m thick, the light by day and by night should be the same. It differed by 1.7 percent on average and by 40 in the worst thousandth of the pixels on Standard. Now that is 0.03 and 0.7 percent. On Compact, whose cells are a third larger, it goes from 1.9 and 64 percent to 1.2 and 24.
 
 Mean light in a room 16 m wide with walls 0.3 m thick, against the [path-traced reference](mesh-tracing.md#path-traced-reference) at 512 paths a pixel. Error is the summed difference over the reference's light, and includes the reference's own noise of 4 to 12 percent.
 
@@ -207,7 +210,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 ## Limits
 
 * On open ground the light lies 4 to 19 percent above the reference, more in red than in blue.
-* Within about a metre of a hole's rim the ground takes some light from probes over the lit room. In the test landscape it is up to 31 percent too bright in the sun and 62 percent in the rim's shade.
+* The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.
 * Objects past 80 m block no bounce light. A closed hall longer than that would let sky in.
@@ -234,4 +237,4 @@ The moving planes, the sleeping probes and the blend at grid edges follow [Scali
 cargo test --locked -p render lighting
 ```
 
-The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.
+The tests check how far the grids reach, that one step replaces one plane, that a still scene stays under a tenth of the earlier rays, that less than 13 percent of the old light remains around the focus half a second after a change, that no frame traces more rays than the limit and no probe waits for ever, that a slow change never restarts the probes, that only probes with old light hold back, and that only probes near a change wake. Three run the shaders' own lookup on the graphics card: a probe must light its room up to the corners and nothing past a wall, also over the edge of a roof, evenly lit ground must read the same light out to a kilometre, uphill and downhill, and the floor of a room in a hole must read the probes that see it rather than the bright ones outside.

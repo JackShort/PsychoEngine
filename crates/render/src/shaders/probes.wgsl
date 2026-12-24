@@ -286,8 +286,10 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
     let slot=vec3u(index%dim.x,index/(dim.x*dim.z),(index/dim.x)%dim.z);
     let cell=grid_wrap(slot,dim.xyz-(f.grid_shift[level].xyz&vec3u(0xffffu)),dim);
     let loc=grid_origin(level).xyz+vec3f(cell)*step_size;
-    // The distances a probe keeps for its visibility test stop here.
-    let limit=select(select(22.,11.,level==1u),OBJECT_REACH,level==2u);
+    // The distances a probe keeps for its visibility test stop a little past
+    // the points that read it. Farther ones would only blur the test: the few
+    // rays that miss the edge of a roof would open the whole roof.
+    let limit=1.5*step_size;
     // Each update turns the rays by the next step of a sequence that fills
     // the sphere evenly, so a probe can rest on few of them. Neighbours
     // start apart.
@@ -318,11 +320,11 @@ fn probe_weights(ray:vec3f)->array<vec3f,2>{
        let c=ray_color(pos,ray,hit,GROUND_REACH);
        // A ray inside a traced solid sees no light, and its short depth
        // keeps the probe from lighting points past that surface.
-       let reach=min(hit.d,limit);
+       let reach=min(vec3f(hit.d),limit);
        let depth=select(reach,reach*.2,hit.inside);
        sum.enclosed+=select(0u,1u,hit.inside);
        let w=probe_weights(ray);
-       sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=sq(depth)*w[0];sum.sv+=sq(depth)*w[1];
+       sum.mu+=depth*w[0];sum.mv+=depth*w[1];sum.su+=depth*depth*w[0];sum.sv+=depth*depth*w[1];
        sum.color+=c;sum.xx+=c*ray.x;sum.yy+=c*ray.y;sum.zz+=c*ray.z;
        if luma(c)>luma(sum.top){sum.top=c;sum.way=ray;}
     }

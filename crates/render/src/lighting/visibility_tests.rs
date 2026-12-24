@@ -1,5 +1,6 @@
 //! What a probe may light, tested on the GPU with the shaders' own functions:
-//! a probe in a closed room reaches every corner of it and nothing past a wall.
+//! a probe in a closed room reaches every corner of it and nothing past a wall,
+//! and one over a roof nothing below it, also near the roof's edge.
 //! And what a point reads from the three grids together.
 use super::field::Field;
 use crate::gpu::{buf, empty, group, upload};
@@ -162,17 +163,23 @@ fn a_probe_lights_its_room_up_to_the_corners_and_nothing_past_the_walls() {
         part(light, "struct Probe {", "@group"),
         part(light, "fn probe_visibility(", "fn observed("),
         part(trace, "fn probe_ray(", "@compute"),
-        "const TAU=6.2831853;fn sq(x:f32)->f32{return x*x;}
+        "const TAU=6.2831853;
 @group(0) @binding(0) var<storage,read_write> out:array<f32>;
-// A room of 16 by 2.9 by 16 m, seen by a probe at `o` with rays as long as a fine one's.
-fn seen(o:vec3f)->Probe{
+// The distances a probe of the fine grid at `o` keeps: in a room of 16 by 2.9
+// by 16 m, or over a roof that ends .6 m beside it, 4.5 m above the ground.
+fn seen(o:vec3f,roof:bool)->Probe{
     var a=vec3f(0.);var b=a;var mu=a;var mv=a;var su=a;var sv=a;
     for(var j=0u;j<3000u;j++){
         let r=probe_ray(j,3000u,.5,0.);
         let t=max((vec3f(-8.,0.,-8.)-o)/r,(vec3f(8.,2.9,8.)-o)/r);
-        let depth=min(11.,min(t.x,min(t.y,t.z)));
+        var hit=min(t.x,min(t.y,t.z));
+        if roof{
+            let top=select(1e9,(3.2-o.y)/r.y,r.y<0.);
+            hit=select(select(1e9,(-1.3-o.y)/r.y,r.y<0.),top,o.x+top*r.x>-8.3);
+        }
+        let depth=min(vec3f(hit),1.5*vec3f(1.22,1.04,1.22));
         let k=probe_weights(r);
-        a+=k[0];b+=k[1];mu+=depth*k[0];mv+=depth*k[1];su+=sq(depth)*k[0];sv+=sq(depth)*k[1];
+        a+=k[0];b+=k[1];mu+=depth*k[0];mv+=depth*k[1];su+=depth*depth*k[0];sv+=depth*depth*k[1];
     }
     mu/=a;su/=a;mv/=b;sv/=b;
     var p:Probe;
@@ -183,8 +190,9 @@ fn seen(o:vec3f)->Probe{
 fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,normalize(d),length(d));}
 @compute @workgroup_size(1) fn main(){
     // Lookups lean .14 m off the surface they light.
-    let low=vec3f(-7.2,1.4,-7.2);let near=seen(low);
-    let under=vec3f(.3,2.85,-2.);let high=seen(under);
+    let low=vec3f(-7.2,1.4,-7.2);let near=seen(low,false);
+    let under=vec3f(.3,2.85,-2.);let high=seen(under,false);
+    let above=vec3f(-7.7,3.7,-2.);let over=seen(above,true);
     var least=1.;var past=0.;
     for(var i=0u;i<=8u;i++){for(var j=0u;j<=8u;j++){
         let u=f32(i)/8.;let v=f32(j)/8.;
@@ -194,6 +202,8 @@ fn share(p:Probe,o:vec3f,at:vec3f)->f32{let d=at-o;return probe_visibility(p,nor
         // The next room, past a wall .3 m thick, and the floor above.
         past=max(past,share(near,low,vec3f(-8.44,mix(.14,2.4,u),mix(-7.86,-6.2,v))));
         past=max(past,share(high,under,vec3f(under.x+1.2*u,3.34,under.z+1.2*v)));
+        // The room again, from over the edge of its roof.
+        past=max(past,share(over,above,vec3f(mix(-7.86,-6.5,u),2.76,above.z+1.2*v)));
     }}
     out[0]=least;out[1]=past;
 }",
