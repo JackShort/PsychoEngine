@@ -2288,11 +2288,11 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
           ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
       self.box_signature=signature;
+      if let Some(models)=&mut r.world.visuals{
+          r.transport.refit_traced(&self.queue,models.take_traced_updates());
+      }
       let moving=r.world.visuals.as_ref().map(|models|models.proxies()).unwrap_or(&[]);
       let planes=r.world.visuals.as_ref().map(|m|m.planes()).unwrap_or_default();
-      if let Some(models)=&r.world.visuals{
-          r.transport.refit_traced(&self.queue,models.traced_updates());
-      }
       f.mesh[3]=quality.mesh_visits;f.mesh_reach=Vec4::from_array(quality.mesh);
       r.transport.update(&self.queue,&mut f,anchor,t,env.water_y,moving,&camera.boxes,lights,new_light,camera.rays,(0,planes),quality.has(quality::MESH_TRACING));
       let shadow_keys=r.world.visuals.as_ref().map(|v|v.shadow_keys()).unwrap_or_default();

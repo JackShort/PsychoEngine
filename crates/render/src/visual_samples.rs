@@ -103,6 +103,12 @@ pub(super) struct Stamps(Vec<u64>);
 /// words, so it needs no protection against made-up collisions.
 #[derive(Default)]
 pub(super) struct Fold(u64);
+impl Fold {
+    /// Go on from what another one has folded.
+    pub fn after(stamp: u64) -> Self {
+        Self(stamp)
+    }
+}
 impl Hasher for Fold {
     fn write(&mut self, bytes: &[u8]) {
         let mut words = bytes.chunks_exact(8);

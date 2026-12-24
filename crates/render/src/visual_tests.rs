@@ -866,6 +866,21 @@ fn static_opaque_parts_are_traced_and_flag_their_proxies() {
     let hidden = Presentation { visible: false, ..Default::default() };
     plan.extract(&m.visuals, &camera(), 0.3, false, false, 128, None, |id| (id == "driven").then(|| hidden.clone()));
     assert!(plan.traced_updates.iter().any(|u| u.slot == 2 && !u.active));
+
+    // What stays as it is repeats itself until a list has reached the traced scene.
+    let mut told = |state: &Presentation, reached: bool| {
+        plan.extract(&m.visuals, &camera(), 0.4, false, false, 128, None, |id| (id == "driven").then(|| state.clone()));
+        plan.traced_sent += u64::from(reached);
+        plan.traced_updates.iter().map(|u| (u.slot, u.active)).collect::<Vec<_>>()
+    };
+    for (state, active) in [(&hidden, false), (&moved, true), (&faded, false), (&moved, true), (&hidden, false)] {
+        for reached in [false, false, true] {
+            assert!(told(state, reached).contains(&(2, active)));
+        }
+        // An actor that shows itself comes to rest in its second frame.
+        assert_eq!(told(state, true), [], "at rest as {active}");
+        assert_eq!(told(state, true), []);
+    }
 }
 
 #[test]
@@ -1330,6 +1345,110 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     plan.extract(&m.visuals, &camera(), 2.0, false, false, 16, None, |_| None);
     assert_ne!(plan.sun_dynamic_hash[0], h1, "dynamic sun shadow hash must advance with wind clock");
     assert_ne!(plan.shadow_keys.as_ref().unwrap()[0].stamp, k1.stamp, "local shadow stamp must advance with wind clock");
+}
+
+/// All that a frame hands on, to compare two planners.
+fn handed_on(plan: &Planner) -> String {
+    let batch = |b: &Batch| b.draws.iter().map(|d| (d.indices.clone(), d.instances.clone())).collect::<Vec<_>>();
+    let keys: Vec<_> = plan.shadow_keys.iter().flatten().map(|k| (k.center, k.radius, k.stamp)).collect();
+    format!(
+        "{:?} {:?} {:?} {keys:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        bytemuck::cast_slice::<_, u32>(&plan.instances),
+        plan.proxies.iter().map(|p| (p.min, p.max, p.albedo)).collect::<Vec<_>>(),
+        plan.planes.0.iter().map(|(i, p)| (i, p.min, p.max, p.albedo)).collect::<Vec<_>>(),
+        [&plan.opaque, &plan.transparent, &plan.shadow].map(batch),
+        [&plan.sun_static, &plan.sun_dynamic].map(|b| b.each_ref().map(batch)),
+        [plan.sun_static_hash, plan.sun_dynamic_hash, plan.sun_wind_hash, plan.sun_non_wind_dynamic_hash],
+        (plan.sun_static_count, plan.sun_dynamic_count, &plan.sun_piece_masks, plan.has_wind),
+        (plan.stats.submitted, plan.stats.culled, plan.stats.hidden, plan.stats.visible, plan.stats.high),
+        (plan.stats.triangles, plan.stats.opaque_triangles, plan.stats.programs, plan.stats.families),
+    )
+}
+
+#[test]
+fn an_actor_at_rest_is_drawn_from_what_was_kept_as_if_it_were_worked_out_again() {
+    use art::visual::wind::Wind;
+    use crate::cascades::Frustum;
+
+    let p = project(json!([
+        {"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[0,5,5]},"Light":{"color":"#ffffff","radius":25,"lumens":1200,"shadow":"map"}}},
+        {"id":"tree","name":"Tree","components":{"Driver":{},"Visual":{"kind":"model","asset":"tree"}}},
+        {"id":"wall","name":"Wall","components":{"Driver":{},"Visual":{"kind":"model","asset":"wall","translation":[1,0,0]}}},
+        {"id":"shade","name":"Shade","components":{"Driver":{},"Visual":{"kind":"model","asset":"shade","shadowOnly":true}}}
+    ]));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "tree");
+    triangle(&mut m, &mut g, "trunk");
+    let trunk = m.visuals.models.pop().unwrap().pieces.remove(0);
+    m.visuals.models[0].pieces.push(trunk);
+    triangle(&mut m, &mut g, "wall");
+    triangle(&mut m, &mut g, "shade");
+    m.visuals.models[0].pieces[0].material.wind = Some(Wind { amplitude: 0.22, flutter: 0.04, frequency: 1.5 });
+    m.visuals.models[1].pieces[0].boxes = vec![[[-1., 0., -0.1], [0., 1., 0.1]], [[0., 0., -0.1], [1., 1., 0.1]]];
+    m.visuals.models[1].pieces[0].material.glow = [0.5; 3];
+    m.visuals.models[1].detail = Some(Detail { page: 32, threshold: 1., ranges: vec![[0, 3]] });
+    m.pages.push(scene::Page { id: 32, visual_vertices: 3, visual_indices: 3, ..Default::default() });
+    m.visuals.slots = vec![0, 1, 2];
+    let wide = Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.));
+    let [mut kept, mut anew] = [(); 2].map(|_| {
+        let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+        plan.sun_frustums = Some([wide; crate::cascades::CASCADES]);
+        plan
+    });
+    let mut state = Presentation::default();
+    let bend = crate::bends::Row {
+        base: vec4(0., 0., 0., 1.),
+        turn: Vec4::W,
+        size: vec4(1., 0.5, 1., 0.2),
+        reach: vec4(4., 1., 0.1, 0.),
+    };
+    // Each change lasts for some frames, so that the actors come to rest again.
+    for frame in 0..60 {
+        match frame {
+            5 => [&mut kept, &mut anew].map(|p| p.wind = 1.5).iter().for_each(drop),
+            10 => [&mut kept, &mut anew].map(|p| p.bends = vec![bend]).iter().for_each(drop),
+            15 => state.translation = [0.5, 0., 0.],
+            20 => state.tint = [0.2, 0.5, 0.9],
+            25 => state.visible = false,
+            27 => state.visible = true,
+            30 => state.opacity = 0.7,
+            33 => state.opacity = 1.,
+            35 => state.section_mask = 1,
+            40 => state.section_mask = u32::MAX,
+            45 => {
+                for plan in [&mut kept, &mut anew] {
+                    plan.models[1].loaded = Some(12);
+                    plan.forget();
+                }
+            }
+            50 => state.emission = 3.,
+            55 => [&mut kept, &mut anew].map(|p| p.set_origin(vec3(64., 0., 0.))).iter().for_each(drop),
+            _ => {}
+        }
+        let limit = if frame % 2 == 0 { 16 } else { 3 };
+        for plan in [&mut kept, &mut anew] {
+            plan.wind_clock = frame as f32;
+            if frame > 5 && frame % 3 == 0 {
+                plan.wind = 1. + frame as f32 * 0.01;
+            }
+        }
+        anew.forget();
+        for plan in [&mut kept, &mut anew] {
+            // From afar the wall goes back to its simple mesh.
+            let view = View { px: if (47..49).contains(&frame) { 0.1 } else { 700. }, ..camera() };
+            plan.extract(&m.visuals, &view, frame as f32, frame == 0, false, limit, None, |_| Some(state.clone()));
+            assert_eq!(plan.stats.high, usize::from(frame >= 45 && view.px > 1.), "frame {frame}");
+        }
+        assert_eq!(handed_on(&kept), handed_on(&anew), "frame {frame}");
+        let ready = |p: &Planner| p.roots.iter().flat_map(|r| &r.parts).flat_map(|p| p.rest.iter().flat_map(|k| &k.rows)).filter(|r| r.ready).count();
+        assert_eq!(ready(&anew), 0);
+        if frame % 5 == 4 && state.section_mask == u32::MAX {
+            assert_eq!(ready(&kept), 4, "frame {frame}");
+            assert_eq!(kept.stats.submitted, 3, "the shade is not seen");
+        }
+    }
+    assert!(!kept.planes.0.is_empty());
 }
 
 #[cfg(not(target_arch = "wasm32"))]

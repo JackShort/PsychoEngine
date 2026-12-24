@@ -5,7 +5,9 @@ use super::{Bounds, BoxProxy, Mat4, Vec3};
 #[derive(Default)]
 pub(super) struct Rigid(pub Vec<(usize, BoxProxy)>);
 impl Rigid {
-    pub fn consider(&mut self, index: usize, rest: Bounds, world: Mat4, proxy: &mut BoxProxy) {
+    /// The planes of a box that is thin or long enough to need them. May grow
+    /// the proxy to hold what they pad.
+    pub fn planes(rest: Bounds, world: Mat4, proxy: &mut BoxProxy) -> Option<BoxProxy> {
         let axes = [
             world.x_axis.truncate(),
             world.y_axis.truncate(),
@@ -18,7 +20,7 @@ impl Rigid {
         let long = (lengths.max_element().sqrt() * 100.).round();
         let thin = (lengths.min_element().sqrt() * 100.).round();
         if long < 90. || long < 2. * thin || !long.is_finite() {
-            return;
+            return None;
         }
         let mut rows = [[0.; 4]; 3];
         let mut envelope = Vec3::ZERO;
@@ -26,11 +28,11 @@ impl Rigid {
             // Cross the other two basis vectors to include mirrored,
             // non-uniform and sheared transforms without assuming TRS.
             let Some(n) = axes[(i + 1) % 3].cross(axes[(i + 2) % 3]).try_normalize() else {
-                return;
+                return None;
             };
             let height = axes[i].dot(n).abs();
             if !height.is_finite() || height < 1e-8 {
-                return;
+                return None;
             }
             // Keep paper-thin panels visible to indirect rays. Bound padding
             // in world space even for a nearly singular sheared transform.
@@ -40,7 +42,7 @@ impl Rigid {
             rows[i] = n.extend(half).to_array();
         }
         if !envelope.is_finite() {
-            return;
+            return None;
         }
         // The broad phase must contain the padded slab in every direction.
         let center = rest.transform(world).center();
@@ -48,14 +50,11 @@ impl Rigid {
             proxy.min[i] = proxy.min[i].min(center[i] - envelope[i]);
             proxy.max[i] = proxy.max[i].max(center[i] + envelope[i]);
         }
-        self.0.push((
-            index,
-            BoxProxy {
-                min: rows[0],
-                max: rows[1],
-                albedo: rows[2],
-            },
-        ))
+        Some(BoxProxy {
+            min: rows[0],
+            max: rows[1],
+            albedo: rows[2],
+        })
     }
 
     /// Pressure selection preserves source order. Discard removed leaves
@@ -96,10 +95,7 @@ mod tests {
                 );
                 world.z_axis += world.y_axis.normalize() * 0.012;
                 let center = rest.transform(world).center();
-                let mut rigid = Rigid::default();
-                rigid.consider(0, rest, world, &mut BoxProxy::default());
-                assert_eq!(rigid.0.len(), 1);
-                let (_index, p) = rigid.0[0];
+                let p = Rigid::planes(rest, world, &mut BoxProxy::default()).unwrap();
                 for mask in 0..8 {
                     let mut x = rest.lo;
                     for i in 0..3 {
@@ -125,9 +121,7 @@ mod tests {
         };
         let m = Mat4::from_rotation_z(0.61);
         let mut proxy = BoxProxy::default();
-        let mut rigid = Rigid::default();
-        rigid.consider(1, pane, m, &mut proxy);
-        assert_eq!(rigid.0[0].1.max[3], 0.015);
+        assert_eq!(Rigid::planes(pane, m, &mut proxy).unwrap().max[3], 0.015);
         for x in [-2., 2.] {
             for y in [-0.015, 0.015] {
                 for z in [-1., 1.] {
@@ -147,12 +141,8 @@ mod tests {
             hi: Vec3::ONE,
         };
         for i in 0..10 {
-            set.consider(
-                i,
-                b,
-                Mat4::from_scale(vec3(1. + i as f32, 1., 1.)),
-                &mut BoxProxy::default(),
-            );
+            let planes = Rigid::planes(b, Mat4::from_scale(vec3(1. + i as f32, 1., 1.)), &mut BoxProxy::default());
+            set.0.extend(planes.map(|p| (i, p)));
         }
         set.retain(&[(0, 0.), (2, 0.), (3, 0.), (8, 0.)]);
         let got = set
