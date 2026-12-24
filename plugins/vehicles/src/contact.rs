@@ -254,7 +254,10 @@ pub fn probe(
         }
         .clamp(-1.25, 1.25);
         let (s, cos) = sin_cos(desired);
-        let t = (cos - vcfg.ackermann * x * s / wheelbase).max(0.15);
+        // A wheel that steers against the others still has the centre of the turn
+        // on the same side.
+        let side = x * roles[i][0].signum();
+        let t = (cos - vcfg.ackermann * side * s / wheelbase).max(0.15);
         let steer = angle(s, t);
         out.wheels[i] = [rest, steer, w.omega, w.phase];
 

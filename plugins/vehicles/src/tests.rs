@@ -469,6 +469,50 @@ fn electric_straight_line_acceleration_and_braking_parity() {
     );
 }
 
+/// The wheels of a turning car roll about one point, so the inner one turns
+/// further, wherever the wheels sit that steer.
+#[test]
+fn the_inner_wheel_turns_further_whichever_axle_steers() {
+    let turned = |front: f32, rear: f32| {
+        let mut cfg = VehicleComponent::default();
+        let mounts = cfg.mounts[..cfg.count as usize].to_vec();
+        let (min, max) = mounts.iter().fold((f32::MAX, f32::MIN), |(a, b), m| (a.min(m[2]), b.max(m[2])));
+        for (role, m) in cfg.roles.iter_mut().zip(&mounts) {
+            role[0] = if m[2] == min { front } else { rear };
+        }
+        let half = mounts[0][0].abs();
+        let spread = 2.0 * cfg.ackermann * half / (max - min);
+        let car = make_entity(
+            "car",
+            [0.0, 0.63, 0.0],
+            car_body(1450.0),
+            BTreeMap::from([("vehicles.Vehicle".into(), serde_json::to_value(&cfg).unwrap())]),
+        );
+        let mut h = Harness::new(&make_project(flat_terrain(), vec![car], Some(VehiclesConfig::default())), vec![]);
+        // To the right, which is +X.
+        h.command("drive", json!({"target": "car", "throttle": 0.1, "steer": 1.0, "brake": 0.0, "park": 0.0}));
+        h.step_n(60);
+        for (axle, role) in [(min, front), (max, rear)] {
+            let angle = |right: bool| {
+                let i = mounts.iter().position(|m| m[2] == axle && (m[0] > 0.0) == right).unwrap();
+                h.query("wheel", json!({"target": "car", "index": i}))["state"][1].as_f64().unwrap() as f32
+            };
+            let (inner, outer) = (angle(true), angle(false));
+            println!("steers {role}: inner {inner}, outer {outer}");
+            if role == 0.0 {
+                assert_eq!((inner, outer), (0.0, 0.0));
+                continue;
+            }
+            assert!(inner * role > 0.0 && inner.abs() > outer.abs() + 0.01, "{inner} {outer}");
+            let off = 1.0 / outer.abs().tan() - 1.0 / inner.abs().tan() - spread;
+            assert!(off.abs() < 1e-3, "{off} of {spread}");
+        }
+    };
+    turned(1.0, 0.0);
+    turned(0.0, -1.0);
+    turned(1.0, -0.4);
+}
+
 #[test]
 fn raycast_mode_airborne_ten_wheel_and_surface_grip_table() {
     // Airborne (void terrain)
