@@ -113,6 +113,17 @@ At 2560 × 1440 in Chrome, the median of two runs of 900 frames each, alone on t
 
 So the update is cheaper, and reading the probes costs more: 0.2 to 0.3 ms a frame in the street, up to 0.2 ms on open ground.
 
+Most of that pays for light that was not there before. Past about 40 m, and outside the height the grids used to have, a surface took the colour of the sky and read no probe. Now it reads the wide grid. The parts of the forward pass, measured by leaving them out of the shader, at the same size and scaled to 1,800 MHz. The first two rows are single runs:
+
+| In ms | Street | Room at 30 m | View over the city from 30 m |
+| --- | --- | --- | --- |
+| Everything but the probe light | 1.13 | 1.35 | 1.18 |
+| Without the wide grid and its edge | 1.58 | 1.82 | 1.29 |
+| All of it | 1.83 | 1.86 | 1.75 |
+| The earlier grids | 1.44 | 1.25 | 1.34 |
+
+The tests of what a probe sees cost up to 0.1 ms, blending past the edge of the wide grid nothing that shows. Neither memory nor the order of the loop is the limit: it is no faster when every pixel reads the same eight probes, and when all pixels take their first grid in the same turn. A lookup that computes the same with fewer steps saved at most 0.04 ms (medians of four runs each, in turn), so it was left out. Only fewer taps would save more: half of them take off 0.2 to 0.3 ms, with another picture.
+
 On this card most of the time does not depend on the rays, so a still scene saves little. At the same number of rays the field costs about a tenth more than the earlier grids. A slower card should gain more from the rays that rest, which is not measured.
 
 After a cold start or a cut the grids need about ten seconds until all of them rest, because the wide one takes its samples slowly. Compact goes from 5,958 to 553 rays at rest.
