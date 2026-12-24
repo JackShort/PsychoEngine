@@ -55,7 +55,7 @@ impl Grid {
         ]
     }
 }
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Stats {
     pub samples: usize,
@@ -240,7 +240,8 @@ pub struct Mesh {
     pub config: Config,
     pub revision: String,
     pub(super) water_y: f32,
-    pub(super) layers: BTreeMap<String, Layer>,
+    /// Shared, since a repair changes one or two of them in a tick and a state is kept beside it.
+    pub(super) layers: BTreeMap<String, Arc<Layer>>,
     /// Poses whose geometry is baked into walkability. A moving body
     /// belongs in the live index, never silently on a stale static surface.
     pub(super) fixed: BTreeMap<String, (Point, [f32; 4])>,
@@ -394,7 +395,7 @@ impl Mesh {
                 .map(|id| physics.body(id).unwrap())
                 .collect::<Vec<_>>();
             world::fingerprint(&(
-                if shapes.iter().any(|b| matches!(b.shape,Shape::Compound{..})) { "walk-2-compound" } else { "walk-1" },
+                if shapes.iter().any(|b| matches!(b.shape,Shape::Compound{..})) { "walk-3-compound" } else { "walk-3" },
                 config,
                 terrain,
                 water_y,
@@ -461,7 +462,7 @@ impl Mesh {
                 layer.links = config.links.iter().map(|_| Err("walkOnly".into())).collect();
                 layer.index();
             }
-            layers.insert(name.clone(), layer);
+            layers.insert(name.clone(), Arc::new(layer));
         }
         Ok(Self {
             config: config.clone(),
@@ -476,6 +477,7 @@ impl Mesh {
     pub(super) fn layer(&self, name: &str) -> Result<&Layer> {
         self.layers
             .get(name)
+            .map(Arc::as_ref)
             .ok_or_else(|| format!("unknown navigation profile {name}"))
     }
     /// Read-only lookup of the nearest walkable cell centre on `profile` within
@@ -640,6 +642,19 @@ pub(super) fn swept(
         }
     };
     Ok(index.query(terrain, &query)?.into_iter().next())
+}
+
+/// Whether nothing is in the way of a shape held `lift` above the feet. Quicker than `swept`, which
+/// looks for the nearest thing.
+pub(super) fn free(
+    index: &QueryIndex<'_>,
+    (shape, lift): (Shape, f32),
+    filter: &QueryFilter,
+    from: Point,
+    to: Point,
+) -> Result<bool> {
+    let way = (Vec3::from(to) - Vec3::from(from)).to_array();
+    Ok(!index.touches(&shape, [from[0], from[1] + lift, from[2]], way, filter)?)
 }
 
 impl Context<'_> {
@@ -817,6 +832,11 @@ impl Context<'_> {
                     .then_with(|| b.1[1].total_cmp(&a.1[1]))
             });
             candidates.dedup_by(|a, b| a.2 == b.2 && (a.0[1] - b.0[1]).abs() < 0.0001);
+            // Where the body's middle is over a floor, from and to. A face in between is in the way.
+            let (Shape::Capsule { radius, half_height }, hold) = p.shape() else { unreachable!() };
+            let (low, high) = (hold - radius - half_height + 0.01, hold + radius + half_height - 0.01);
+            let faces = candidates.iter().filter(|c| c.2 != GROUND_ID).map(|c| c.0[1]).collect::<Vec<_>>();
+            let under = |y: f32, raised: f32| faces.iter().any(|f| *f > y + raised + low && *f < y + high);
             for (mut at, normal, id) in candidates.drain(..) {
                 stats.samples += 1;
                 if normal[1] + 0.0001 < floor_y {
@@ -860,6 +880,12 @@ impl Context<'_> {
                 {
                     continue;
                 }
+                // The floor below may still rise by a tread and by the slant under a round foot. Under
+                // a ceiling neither helps, and most floors of a building are told by this alone.
+                if normal[1] + 0.0001 >= floor_y && under(at[1], p.step_height + p.radius * (1. / normal[1] - 1.)) {
+                    stats.headroom += 1;
+                    continue;
+                }
                 if id != GROUND_ID && !self.footprint(p, at, normal)? {
                     stats.ledge += 1;
                     continue;
@@ -890,14 +916,8 @@ impl Context<'_> {
                         at[1] += lift - h.distance;
                     }
                 }
-                if !self.empty
-                    && let Some(h) = blocked(self.index, t, p, at, at, None)?
-                {
-                    if h.normal[1] < -0.1 {
-                        stats.headroom += 1
-                    } else {
-                        stats.blocked += 1
-                    }
+                if !self.empty && !free(self.index, p.shape(), &p.filter(None), at, at)? {
+                    if under(at[1], 0.) { stats.headroom += 1 } else { stats.blocked += 1 }
                     continue;
                 }
                 if floors

@@ -211,7 +211,7 @@ Generated links run along the four grid axes only. Authored hop links apply to e
 
 A static body that the bake included can move, be disabled or come back during a run. The engine notices on the next navigation tick and repairs the affected part of the mesh instead of baking again.
 
-1. Every grid column the body touched, at its old and its new pose, is emptied at once. No route can use floor that may be gone.
+1. Every grid column the body touched, at its old and its new pose, is emptied at once. No route can use floor that may be gone. A mesh with `triangle_sections`, such as a breakable building, that only lost or changed sections in place empties just the columns under those sections.
 2. Each tick rebuilds up to `rebakePerTick` of those columns: floors, clearance, edges and links to the columns around them. Generated traversal links near the change are offered again in the same budget.
 3. When no column is left, polygons and portals are merged again.
 

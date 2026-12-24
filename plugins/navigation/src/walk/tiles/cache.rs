@@ -19,7 +19,7 @@ impl Tile {
             && self.layers.values().all(|layer| layer.valid_cache(k))
             && self.digest
                 == world::fingerprint(&(
-                    "tile-3",
+                    "tile-4",
                     k,
                     m,
                     self.grid_min.to_bits(),

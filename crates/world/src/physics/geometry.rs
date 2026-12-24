@@ -1414,6 +1414,18 @@ fn cast_carried(a: Motion, b: Motion, corners: [V; 3]) -> Option<Cast> {
 /// first reached after the best accepted hit are skipped. Leaf order is
 /// kept, so the winner among equal hits does not depend on what is skipped.
 fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
+    walk_fixed_mesh(a, b, flip, false, accept)
+}
+/// Whether a body on its way touches another that stands still: whether `cast` finds anything. It
+/// stops at the first triangle, where a cast goes on to the nearest.
+pub(super) fn touches(a: Motion, b: Motion) -> bool {
+    let simple = !matches!(a.collider.shape, Shape::Compound { .. } | Shape::Mesh { .. });
+    if simple && matches!(b.collider.shape, Shape::Mesh { .. }) && b.spin == V::ZERO && b.travel == V::ZERO {
+        return walk_fixed_mesh(a, b, false, true, &|_| true).is_some();
+    }
+    cast(a, b, |_| true).is_some()
+}
+fn walk_fixed_mesh(a: Motion, b: Motion, flip: bool, any: bool, accept: &impl Fn(Cast) -> bool) -> Option<Cast> {
     let Shape::Mesh {
         vertices,
         triangles,
@@ -1436,6 +1448,9 @@ fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> b
     let reached = std::cell::Cell::new(f64::INFINITY);
     let mut best: Option<Cast> = None;
     let mut test = |index: usize| {
+        if any && best.is_some() {
+            return;
+        }
         let p = triangles[index].map(|i| b.collider.p + b.collider.q * vec(vertices[usize::from(i)]));
         if !Bounds::point(p[0]).with(p[1]).with(p[2]).intersects(filter) {
             return;
@@ -1450,7 +1465,7 @@ fn cast_fixed_mesh(a: Motion, b: Motion, flip: bool, accept: &impl Fn(Cast) -> b
             }
             if accept(hit) && better(hit, best) {
                 best = Some(hit);
-                reached.set(hit.fraction);
+                reached.set(if any { f64::NEG_INFINITY } else { hit.fraction });
             }
         }
     };

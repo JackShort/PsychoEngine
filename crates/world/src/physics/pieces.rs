@@ -2,7 +2,58 @@
 //! is left. A simulation plugin puts them in and takes them away while the game runs. They
 //! collide, get hit and rest like any other body, and have no actor of their own.
 use super::*;
+use glam::{Quat, Vec3};
 use std::collections::BTreeSet;
+
+/// How many versions of a shape are remembered for `reshaped`.
+const REMEMBERED: usize = 4;
+
+/// The version of a shape and the world bounds of every section in which it differs from the
+/// version before.
+pub(super) type Change = (u64, Vec<[[f32; 3]; 2]>);
+
+/// The sections in which two versions of a mesh differ, in world space. None when the two can't be
+/// compared piece by piece.
+fn difference(old: &Body, new: &Body, at: Vec3, turn: Quat) -> Option<Vec<[[f32; 3]; 2]>> {
+    let alike = |b: &Body| (b.kind, b.sensor, b.layer, b.mask);
+    if alike(old) != alike(new) {
+        return None;
+    }
+    let sections = |b: &Body| {
+        let Shape::Mesh { vertices, triangles } = &b.shape else { return None };
+        if triangles.is_empty() || b.triangle_sections.len() != triangles.len() {
+            return None;
+        }
+        let mut out = BTreeMap::<u16, (blake3::Hasher, Vec3, Vec3)>::new();
+        for (t, s) in triangles.iter().zip(&b.triangle_sections) {
+            let (hash, lo, hi) =
+                out.entry(*s).or_insert_with(|| (blake3::Hasher::new(), Vec3::INFINITY, Vec3::NEG_INFINITY));
+            for &v in t {
+                let p = vertices[usize::from(v)];
+                hash.update(bytemuck::bytes_of(&p));
+                (*lo, *hi) = (lo.min(p.into()), hi.max(p.into()));
+            }
+        }
+        Some(out.into_iter().map(|(s, (hash, lo, hi))| (s, (*hash.finalize().as_bytes(), lo, hi))).collect::<BTreeMap<_, _>>())
+    };
+    let (old, new) = (sections(old)?, sections(new)?);
+    let mut out = vec![];
+    for s in old.keys().chain(new.keys().filter(|s| !old.contains_key(s))) {
+        let (a, b) = (old.get(s), new.get(s));
+        if a.map(|v| v.0) == b.map(|v| v.0) {
+            continue;
+        }
+        let (mut lo, mut hi) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        for (_, l, h) in [a, b].into_iter().flatten() {
+            for k in 0..8 {
+                let p = at + turn * Vec3::new([l.x, h.x][k & 1], [l.y, h.y][k >> 1 & 1], [l.z, h.z][k >> 2]);
+                (lo, hi) = (lo.min(p), hi.max(p));
+            }
+        }
+        out.push([lo.to_array(), hi.to_array()]);
+    }
+    Some(out)
+}
 
 impl Physics {
     /// The entity that a body came off. An entity whose own body was replaced owns itself.
@@ -13,6 +64,16 @@ impl Physics {
     /// body's collider geometry in place (`0` while the original authored body stands unchanged).
     pub fn shape_version(&self, id: &str) -> u64 {
         self.0.shape_versions.get(id).copied().unwrap_or(0)
+    }
+    /// The world bounds of all that changed about this body's shape after its version `since`: a
+    /// wall that lost three stones says where these were. None when that isn't known, and then
+    /// anything about the body may have changed.
+    pub fn reshaped(&self, id: &str, since: u64) -> Option<Vec<[[f32; 3]; 2]>> {
+        let now = self.shape_version(id);
+        let known = self.0.shape_changes.get(id).map_or(&[][..], |v| v);
+        let later = known.iter().filter(|(v, _)| *v > since).collect::<Vec<_>>();
+        (now >= since && later.len() as u64 == now - since)
+            .then(|| later.into_iter().flat_map(|(_, b)| b.iter().copied()).collect())
     }
     /// Add a body that came off `owner`.
     pub fn insert_piece(&mut self, owner: &str, id: &str, body: &Body, translation: [f32; 3], rotation: [f32; 4]) -> Result<()> {
@@ -36,18 +97,32 @@ impl Physics {
         if self.held(entity) || self.cell_owner(entity).is_some() {
             return Ok(false);
         }
-        if self.body(entity).is_some() {
+        let mut change = None;
+        if let Some(old) = self.body(entity) {
+            let pose = self.pose(entity).unwrap();
+            if let Some(new) = body
+                && pose.enabled
+                && (pose.translation, pose.rotation) == (translation, rotation)
+            {
+                change = difference(old, new, translation.into(), Quat::from_array(rotation).normalize());
+            }
             self.remove(entity)?;
         }
         if let Some(body) = body {
             self.insert(entity, body, translation, rotation)?;
             self.0.aside().piece_owners.insert(entity.into(), entity.into());
         }
-        self.0
-            .shape_versions
-            .entry(entity.into())
-            .and_modify(|v| *v = v.wrapping_add(1))
-            .or_insert(1);
+        let version = self.shape_version(entity) + 1;
+        self.0.shape_versions.insert(entity.into(), version);
+        if let Some(change) = change {
+            let known = self.0.shape_changes.entry(entity.into()).or_default();
+            known.push((version, change));
+            if known.len() > REMEMBERED {
+                known.remove(0);
+            }
+        } else {
+            self.0.shape_changes.remove(entity);
+        }
         Ok(true)
     }
     /// Undo `replace_own` with the body that the entity had.

@@ -300,3 +300,51 @@ fn bodies_rest_a_fast_ball_stops_and_a_walker_crosses_a_large_mesh() {
     assert!(walker.grounded && walker.translation[0] > -14.5, "{walker:?}");
     assert_eq!(walker.support.as_deref(), Some("ground"));
 }
+
+/// A touch says whether a query hits anything, and looks at fewer triangles to know it.
+#[test]
+fn a_touch_agrees_with_a_sweep_and_an_overlap() {
+    let mut world = Physics::default();
+    let still = [0., 0., 0., 1.];
+    world.insert("field", &fixed(field(40, 6., 1.2)), [0.; 3], still).unwrap();
+    let rock = Shape::Box { half_extents: [0.7, 0.9, 0.4] };
+    for (k, layer) in [1, 2, 1].into_iter().enumerate() {
+        let body = Body { kind: BodyKind::Static, shape: rock.clone(), layer, ..Default::default() };
+        world.insert(&format!("rock{k}"), &body, [k as f32 * 3. - 3., 2., 1.], still).unwrap();
+    }
+    let gate = Body { kind: BodyKind::Static, sensor: true, shape: rock, ..Default::default() };
+    world.insert("gate", &gate, [4., 3., -3.], still).unwrap();
+    let index = world.query_index_where(|_, _, _| true);
+    let ground = crate::Terrain::default();
+    let mut seed = 5u32;
+    let (mut hits, mut misses, mut looked, mut all) = (0, 0, 0, 0);
+    for case in 0..600 {
+        let radius = [0.2f32, 0.6, 2.][case % 3];
+        let shape = if case % 2 == 0 { Shape::Sphere { radius } } else { Shape::Capsule { radius, half_height: 0.8 } };
+        let mut near = |size: f64| (random(&mut seed) * size) as f32;
+        let at = [near(6.), 2.2 + near(2.), near(6.)];
+        let way = if case % 5 == 0 { [0.; 3] } else { [near(3.), near(0.8), near(3.)] };
+        let filter = QueryFilter {
+            terrain: false,
+            limit: 1,
+            mask: if case % 7 == 0 { 2 } else { u32::MAX },
+            ignore: (case % 4 == 0).then(|| "rock0".into()),
+            ..Default::default()
+        };
+        let (translation, rotation) = (at, still);
+        let query = if way == [0.; 3] {
+            PhysicsQuery::Overlap { shape: shape.clone(), translation, rotation, filter: filter.clone() }
+        } else {
+            PhysicsQuery::Sweep { shape: shape.clone(), translation, rotation, displacement: way, filter: filter.clone() }
+        };
+        TESTED.with(|n| n.set(0));
+        let touch = index.touches(&shape, at, way, &filter).unwrap();
+        looked += TESTED.with(|n| n.replace(0));
+        let hit = !index.query(&ground, &query).unwrap().is_empty();
+        all += TESTED.with(|n| n.get());
+        assert_eq!(touch, hit, "case {case}: {query:?}");
+        if hit { hits += 1 } else { misses += 1 }
+    }
+    assert!(hits > 150 && misses > 150, "{hits} {misses}");
+    assert!(looked * 3 < all * 2, "{looked} of {all} triangles");
+}

@@ -412,7 +412,7 @@ pub fn bake_in(
             },
         );
     }
-    let digest = world::fingerprint(&("tile-3", k, m, grid_min.to_bits(), spacing.to_bits(), &layers));
+    let digest = world::fingerprint(&("tile-4", k, m, grid_min.to_bits(), spacing.to_bits(), &layers));
     Ok(Tile {
         side: k,
         margin: m,
@@ -1033,7 +1033,7 @@ pub fn assemble_in(
             &mut once,
             &mut touched,
         )?;
-        layers.insert(name.clone(), layer);
+        layers.insert(name.clone(), Arc::new(layer));
         ranges.insert(name.clone(), range);
         touches.insert(name.clone(), touched);
     }
@@ -1240,7 +1240,7 @@ pub fn update_in(
             &mut once,
             &mut touched,
         )?;
-        layers.insert(name.clone(), layer);
+        layers.insert(name.clone(), Arc::new(layer));
         ranges.insert(name.clone(), range);
         touches.insert(name.clone(), touched);
     }

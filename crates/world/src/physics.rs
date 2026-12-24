@@ -1055,6 +1055,9 @@ struct Snapshot {
     /// shape in place (used by navigation runtime rebaking to detect broken walls and rubble).
     #[serde(default, rename = "shapeVersions", skip_serializing_if = "BTreeMap::is_empty")]
     shape_versions: BTreeMap<String, u64>,
+    /// Where the latest versions of a shape differ from the ones before, see `reshaped`.
+    #[serde(default, rename = "shapeChanges", skip_serializing_if = "BTreeMap::is_empty")]
+    shape_changes: BTreeMap<String, Vec<pieces::Change>>,
     events: Lent<Vec<ContactEvent>>,
     /// Joints broken during the most recent physics tick, in joint index order.
     #[serde(default, rename = "brokenJoints", skip_serializing_if = "Vec::is_empty")]

@@ -4,8 +4,11 @@ use super::*;
 use bake::{Context, Layer, Span};
 use world::Body;
 
-/// Metres a walk through the bake moves in one tick, 3 m/s.
-const STRIDE: f32 = 0.05;
+/// Metres a walk through the bake moves in one tick: 3 m/s for a person, up to 15 for what is five
+/// times as wide or more.
+fn stride(p: &Profile) -> f32 {
+    (p.radius * 0.1).clamp(0.05, 0.25)
+}
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]
 pub(super) struct Edge {
@@ -118,7 +121,7 @@ pub(super) fn walk(
         ..Default::default()
     };
     let ends = ends.map(|[x, y, z]| [x, y + half, z]);
-    index.walk(terrain, &body, ends, STRIDE, &p.controller([0.; 3]), ignore)
+    index.walk(terrain, &body, ends, stride(p), &p.controller([0.; 3]), ignore)
 }
 
 impl Context<'_> {
@@ -173,9 +176,8 @@ impl Context<'_> {
         if self.empty {
             return Ok([true; 2]);
         }
-        let free = |shape, a, b| -> Result<bool> {
-            Ok(bake::swept(self.index, self.terrain, shape, p.filter(None), a, b)?.is_none())
-        };
+        let filter = p.filter(None);
+        let free = |shape, a, b| bake::free(self.index, shape, &filter, a, b);
         let (low, _, front) = tread(p, a, b);
         if free(p.crown(p.step_height), a, b)?
             && (!step || free(p.crown(p.step_height), front, low)?)

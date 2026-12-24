@@ -373,3 +373,63 @@ fn breaking_and_restoring_a_static_wall_in_place_rebakes_navigation_automaticall
     let sealed = agents.mesh(&base).route(&t, &p, &req([-3., 0., 0.], [3., 0., 0.]), 2000).unwrap();
     assert_eq!(sealed["reachable"], json!(false), "repaired wall must seal navmesh again: {sealed}");
 }
+
+/// A building of stones loses one after another. Only the ground around each is worked out again,
+/// and the result is still the bake of what stands.
+#[test]
+fn a_wall_that_loses_a_stone_is_repaired_only_there() {
+    let t = flat();
+    let mut p = Physics::default();
+    let stones = |gone: &[usize]| {
+        let (mut vertices, mut triangles, mut sections) = (vec![], vec![], vec![]);
+        for i in (0..20usize).filter(|i| !gone.contains(i)) {
+            let first = vertices.len() as u16;
+            let z = i as f32 - 10.;
+            vertices.extend((0..8).map(|k| [[-0.4, 0.4][k & 1], [-1f32, 1.][k >> 1 & 1], [z, z + 1.][k >> 2]]));
+            for q in [[0u16, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+                let q = q.map(|v| v + first);
+                triangles.extend([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]);
+                sections.extend([i as u16; 2]);
+            }
+        }
+        world::Body {
+            kind: BodyKind::Static,
+            shape: Shape::Mesh { vertices, triangles },
+            triangle_sections: sections,
+            ..Default::default()
+        }
+    };
+    let (at, turn) = ([0., 1., 0.], [0., 0., 0., 1.]);
+    p.insert("wall", &stones(&[]), at, turn).unwrap();
+    let c: Config = parse(json!({"bounds": [-6, -14, 6, 14], "cell": 0.5}));
+    let base = Mesh::bake(&c, &t, -2., &p).unwrap();
+    let mut agents = Agents::default();
+    let mut tick = 0;
+    let columns = |a: &Agents| a.summary()["rebake"]["columns"].as_u64().unwrap_or(0);
+    let mut before = 0;
+    for (gone, most) in [(&[4][..], 90), (&[4, 5], 90), (&[4, 5, 17], 90)] {
+        p.replace_own("wall", Some(&stones(gone)), at, turn).unwrap();
+        settle(&base, &t, &p, &mut agents, &mut tick);
+        let fresh = Mesh::bake(&c, &t, -2., &p).unwrap();
+        same(shape(agents.mesh(&base)), shape(&fresh));
+        let work = columns(&agents) - before;
+        assert!((1..=most).contains(&work), "{work} columns for a stone");
+        before = columns(&agents);
+    }
+    // Several changes between two looks add up, and a save in between forgets none of them.
+    p.replace_own("wall", Some(&stones(&[4, 5, 17, 0])), at, turn).unwrap();
+    let mut p: Physics = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    p.replace_own("wall", Some(&stones(&[5, 17, 0])), at, turn).unwrap();
+    settle(&base, &t, &p, &mut agents, &mut tick);
+    same(shape(agents.mesh(&base)), shape(&Mesh::bake(&c, &t, -2., &p).unwrap()));
+    let work = columns(&agents) - before;
+    assert!((90..=180).contains(&work), "{work} columns for two stones");
+    before = columns(&agents);
+    // More changes than are remembered mean the whole wall.
+    for k in 0..6 {
+        p.replace_own("wall", Some(&stones(&[k])), at, turn).unwrap();
+    }
+    settle(&base, &t, &p, &mut agents, &mut tick);
+    same(shape(agents.mesh(&base)), shape(&Mesh::bake(&c, &t, -2., &p).unwrap()));
+    assert!(columns(&agents) - before > 200);
+}

@@ -414,7 +414,7 @@ impl Patch {
         }
         let authored = base.config.links.len();
         for (name, strip) in &self.layers {
-            let Some(layer) = mesh.layers.get_mut(name) else {
+            let Some(layer) = mesh.layers.get_mut(name).map(Arc::make_mut) else {
                 continue;
             };
             layer.spans.resize_with(strip.len.max(layer.spans.len()), blank);
@@ -516,7 +516,11 @@ impl Agents {
                 .map(|p| (p.translation, p.rotation));
             let now_ver = physics.shape_version(id);
             if now != applied || now_ver != applied_ver {
-                moved.push((id.as_str(), applied, now, now_ver));
+                // A wall that lost a stone in its place changed only there.
+                let parts = (now == applied && now.is_some())
+                    .then(|| physics.reshaped(id, applied_ver))
+                    .flatten();
+                moved.push((id.as_str(), applied, now, now_ver, parts));
             }
         }
         let work = self.patch.busy() && self.patch.worked != self.tick;
@@ -535,19 +539,23 @@ impl Agents {
         let mut cleared = layers.keys().map(|k| (k.clone(), BTreeSet::new())).collect::<BTreeMap<_, _>>();
         if !moved.is_empty() {
             let mut rects = vec![];
-            for (id, old, new, now_ver) in moved {
-                let mut rect = base
-                    .fixed_bounds
-                    .get(id)
-                    .copied()
-                    .unwrap_or([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
-                if let Some(body) = physics.body(id) {
-                    for pose in [old, new].into_iter().flatten() {
-                        footprint(&body.shape, pose, &mut rect)
+            for (id, old, new, now_ver, parts) in moved {
+                if let Some(parts) = parts {
+                    rects.extend(parts.iter().map(|[lo, hi]| [lo[0], lo[2], hi[0], hi[2]]));
+                } else {
+                    let mut rect = base
+                        .fixed_bounds
+                        .get(id)
+                        .copied()
+                        .unwrap_or([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+                    if let Some(body) = physics.body(id) {
+                        for pose in [old, new].into_iter().flatten() {
+                            footprint(&body.shape, pose, &mut rect)
+                        }
                     }
-                }
-                if rect[0] <= rect[2] && rect[1] <= rect[3] {
-                    rects.push(rect);
+                    if rect[0] <= rect[2] && rect[1] <= rect[3] {
+                        rects.push(rect);
+                    }
                 }
                 match new {
                     Some(pose) => fixed.insert(id.to_string(), pose),
@@ -587,7 +595,10 @@ impl Agents {
                         set.extend((x[0]..=x[1]).map(|col| row * grid.width + col));
                     }
                 }
-                layer.clear(set, authored, touched.get_mut(name).unwrap());
+                if set.is_empty() {
+                    continue;
+                }
+                Arc::make_mut(layer).clear(set, authored, touched.get_mut(name).unwrap());
                 let ordinal = ordinal as u8;
                 patch.dirty.extend(set.iter().map(|&c| (ordinal, c)));
                 if layer.profile.medium.is_walk() && layer.profile.traversal.generates() {
@@ -606,6 +617,7 @@ impl Agents {
             }
             patch.relink = true;
         }
+        let mut relinked = false;
         if patch.busy() && patch.worked != tick {
             patch.worked = tick;
             let index = physics.query_index_where(|id, _, _| fixed.contains_key(id));
@@ -642,7 +654,7 @@ impl Agents {
                 let (name, layer) = layers.iter_mut().nth(ordinal as usize).ok_or("navigation patch names a missing profile")?;
                 cleared.get_mut(name).unwrap().insert(column);
                 let c = context(layer);
-                layer.rebuild(&c, &base.config, column, &mut room, touched.get_mut(name).unwrap())?;
+                Arc::make_mut(layer).rebuild(&c, &base.config, column, &mut room, touched.get_mut(name).unwrap())?;
             }
             while left > 0
                 && patch.dirty.is_empty()
@@ -651,16 +663,17 @@ impl Agents {
                 left -= 1;
                 let (name, layer) = layers.iter_mut().nth(ordinal as usize).ok_or("navigation patch names a missing profile")?;
                 let c = context(layer);
-                layer.reoffer(&c, &base.config, column, touched.get_mut(name).unwrap())?;
+                Arc::make_mut(layer).reoffer(&c, &base.config, column, touched.get_mut(name).unwrap())?;
             }
             if patch.dirty.is_empty() && patch.sources.is_empty() && patch.relink {
                 patch.relink = false;
-                for (name, layer) in layers.iter_mut() {
+                relinked = authored > 0;
+                for (name, layer) in layers.iter_mut().filter(|_| authored > 0) {
                     if !layer.profile.medium.is_walk() {
                         continue;
                     }
                     let c = context(layer);
-                    layer.relink(&c, &base.config, touched.get_mut(name).unwrap())?;
+                    Arc::make_mut(layer).relink(&c, &base.config, touched.get_mut(name).unwrap())?;
                 }
             }
         }
@@ -670,16 +683,26 @@ impl Agents {
             *revision = world::fingerprint(&(&base.revision, patch.epoch));
         }
         for ((name, layer), stats) in layers.iter_mut().zip(stats) {
-            layer.stats = stats;
+            if layer.stats != stats {
+                Arc::make_mut(layer).stats = stats;
+            }
             let set = &touched[name];
-            if !set.is_empty() || patch.layers.contains_key(name) {
+            if set.is_empty() && !patch.layers.contains_key(name) {
+                continue;
+            }
+            // The other profiles wait for their turn as they are.
+            if !set.is_empty() || !cleared[name].is_empty() || relinked {
+                let layer = Arc::make_mut(layer);
                 layer.index();
                 layer.strip(patch.layers.entry(name.clone()).or_default(), authored, set, &cleared[name]);
                 if patch.busy() {
                     layer.unmerge()
-                } else {
-                    layer.remerge()
                 }
+            } else if patch.busy() && !layer.polygons.is_empty() {
+                Arc::make_mut(layer).unmerge()
+            }
+            if !patch.busy() {
+                Arc::make_mut(layer).remerge()
             }
         }
         if changed {

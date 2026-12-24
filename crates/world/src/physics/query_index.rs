@@ -288,6 +288,44 @@ impl QueryIndex<'_> {
     pub fn query(&self, terrain: &Terrain, q: &PhysicsQuery) -> Result<Vec<Hit>> {
         self.physics.query_at(terrain, q, ScanTime::Indexed(self), None)
     }
+    /// Whether an upright round solid touches any body on a straight way: whether a sweep there
+    /// (an overlap, without a displacement) hits anything but the ground. A sweep looks for the
+    /// nearest hit and describes it. This stops at the first.
+    pub fn touches(&self, shape: &Shape, at: [f32; 3], displacement: [f32; 3], filter: &QueryFilter) -> Result<bool> {
+        if !matches!(shape, Shape::Sphere { .. } | Shape::Capsule { .. }) || self.config_plane() {
+            return Err("only a sphere or a capsule in a 3D world can be asked for a touch".into());
+        }
+        shape.validate()?;
+        check_transform(at, IDENTITY)?;
+        if !bounded(displacement, MAX_POSITION) {
+            return Err("Invalid sweep displacement".into());
+        }
+        let motion = Motion {
+            collider: Collider { shape, hull: None, tree: None, p: vec(at), q: Q::IDENTITY },
+            travel: vec(displacement),
+            spin: V::ZERO,
+            center: V::ZERO,
+        };
+        let bounds = motion.bounds().grow(CAST_EPS);
+        let mut hit = false;
+        self.visit(bounds, &mut |id, e| {
+            if hit
+                || !e.pose.enabled
+                || filter.ignore.as_deref() == Some(id)
+                || (!filter.sensors && e.body.sensor)
+                || e.body.layer & filter.mask == 0
+                || e.body.mask & filter.layer == 0
+            {
+                return;
+            }
+            let other = Collider::from_entry(e);
+            hit = bounds.intersects(other.bounds()) && geometry::touches(motion, Motion::still(other));
+        });
+        Ok(hit)
+    }
+    fn config_plane(&self) -> bool {
+        self.physics.config().plane.is_some()
+    }
 }
 
 /// A dispatch can re-enter the host for arbitrary queries. Hold only IDs in
