@@ -1,7 +1,7 @@
 // PsychoEngine Programmable Material Standard Library (pure WGSL, zero globals).
 // All helper symbols are prefixed with `oe_` to avoid colliding with `global.wgsl`
 // or `main.wgsl`. Fragment-only helpers (`oe_bump_height`, `oe_sample`,
-// `oe_triplanar`) are injected by the host shader wrapper for fragment stages.
+// `oe_triplanar`, `oe_depth_fade`) are injected by the host shader wrapper for fragment stages.
 
 struct MaterialInput {
     base: vec3f,

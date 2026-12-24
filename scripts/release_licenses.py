@@ -46,6 +46,7 @@ WORKSPACE_MANIFESTS = {
     "pe-pcg": "plugins/pcg/Cargo.toml",
     "pe-ui": "plugins/ui/Cargo.toml",
     "pe-importers": "plugins/importers/Cargo.toml",
+    "pe-terrain": "plugins/terrain/Cargo.toml",
 }
 WORKSPACE = set(WORKSPACE_MANIFESTS)
 REVIEW = "PSYCHOENGINE_NOTICE_SUPPLEMENT"

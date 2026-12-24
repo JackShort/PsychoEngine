@@ -187,7 +187,7 @@ The OS user account is the local service boundary. Narrow access with `--root DI
 
 ### Plugins and asset provenance
 
-First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content, UE6-aligned 3D mesh terrain (`pe-terrain`), and interface. A project that doesn't use a plugin doesn't pay for it, and `pe build --custom` builds stripped players linking only the plugins a game uses. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
+First-party plugins live in `plugins/` as Rust crates that are compiled into the engine and the players: VFX, audio, ocean, atmosphere, character animation, cloth, vegetation, crowds, vehicles, destruction, fluids, cinema, importers, navigation, network, NPCs, procedural content, 3D mesh terrain (`pe-terrain`), and interface. A project that doesn't use a plugin doesn't pay for it, and `pe build --custom` builds stripped players linking only the plugins a game uses. Kits in `kits/` hold portable gameplay libraries, prefabs and scenes. See the [plugin guide](PLUGINS.md).
 
 A `blank` project works with no marketplace downloads. Licensed Fab assets require explicit user consent recorded locally via `pe fab.accept`, and raw source packs stay outside exported games. See [Fab acquisition](docs/fab.md).
 

@@ -509,10 +509,10 @@ impl Kept {
     }
 }
 
-/// A tick of a world without bodies.
-pub(super) fn rest() {
+/// A skipped tick, which would have needed memory for this many bodies and pairs.
+pub(super) fn rest(need: usize) {
     let mut kept = KEPT.take();
-    kept.settle(0);
+    kept.settle(need);
     KEPT.set(kept);
 }
 
@@ -1130,6 +1130,8 @@ fn quiet_islands(
     quiet
 }
 
+/// Advance one tick. Returns the number of bodies and pairs if no body was awake
+/// and the tick left the state as it was.
 pub(super) fn step(
     world: &mut Snapshot,
     terrain: &Terrain,
@@ -1138,7 +1140,7 @@ pub(super) fn step(
     moves: &BTreeMap<String, Movement>,
     wheels: &wheel::WheelPlan,
     water: Option<&dyn crate::plugin::services::WaterField>,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let config = &world.config;
     if config.plane.is_none() {
         surface::check(terrain)?;
@@ -1334,7 +1336,13 @@ pub(super) fn step(
         bodies[..entries.len()].iter().filter(|_| framed).map(frame_motion).collect::<Vec<_>>();
     seen.finite(&bodies)?;
     // Nothing fails from here on, so the tick may use up the old state.
+    let still = !world.callbacks_consumed
+        && bodies.iter().all(|r| !r.enabled || !r.dynamic() || r.sleeping)
+        && entries.iter().zip(&outputs).all(|((_, e), (pose, quiet))| e.stays(pose, *quiet))
+        && rest::same_impulses(&world.joint_impulses, &joint_impulses);
+    let before = still.then(|| world.events.clone());
     let events = seen.events(&bodies, std::mem::take(&mut world.events));
+    let still = before.is_some_and(|b| b.len() == events.len() && b.iter().zip(&events).all(|(b, e)| b.stays(e)));
     kept.bodies = recycle(bodies);
     kept.settle(need);
     KEPT.set(kept);
@@ -1353,5 +1361,5 @@ pub(super) fn step(
     world.joint_impulses = joint_impulses;
     world.callbacks_consumed = false;
     world.water_tick = water.map(|_| end_tick);
-    Ok(())
+    Ok(still.then_some(need))
 }

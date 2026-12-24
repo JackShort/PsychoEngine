@@ -27,6 +27,7 @@ pub(crate) const PARAM_BUFFER_BYTES: usize = MAX_MATERIAL_PARAMS_VEC4 * 16;
 /// - bit 2 (`4`): `unlit`
 /// - bit 3 (`8`): `translucent` (`BlendMode::Translucent`)
 /// - bit 4 (`16`): `has_vertex` (World Position Offset vertex shader hook)
+/// - bit 5 (`32`): [`READS_SCENE`], which the caller adds
 pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     let mut flags = 0u32;
     if resolved.two_sided {
@@ -46,6 +47,9 @@ pub(crate) fn material_flags(resolved: &ResolvedMaterial<'_>) -> u32 {
     }
     flags
 }
+
+/// The surface fades near the opaque scene, so its transparent pass binds the scene depth.
+pub(crate) const READS_SCENE: u32 = 32;
 
 /// Computes an aggregate BLAKE3 digest across all programmable Master Material
 /// shader fingerprints in `project`. Editing ONLY `MaterialInstance` values or
@@ -95,6 +99,8 @@ pub(crate) struct CustomMaterials {
     data: Vec<[f32; 4]>,
     cursor: u32,
     static_slots: BTreeMap<String, StaticSlot>,
+    /// Masters whose surface calls `oe_depth_fade`.
+    scene_readers: std::collections::BTreeSet<u32>,
 }
 
 impl CustomMaterials {
@@ -117,6 +123,7 @@ impl CustomMaterials {
             data: vec![[0.0; 4]; MAX_MATERIAL_PARAMS_VEC4],
             cursor: 1,
             static_slots: BTreeMap::new(),
+            scene_readers: Default::default(),
         };
         out.refresh(project);
         out
@@ -133,10 +140,14 @@ impl CustomMaterials {
         self.master_ids = master_indices(project);
         self.layouts.clear();
         self.master_row_counts.clear();
+        self.scene_readers.clear();
         for (id, &master_id) in &self.master_ids {
             if let Some(mat) = project.materials.get(id) {
                 let layout = layout_params(&mat.params);
                 self.master_row_counts.insert(master_id, layout.vec4_count);
+                if world::materials::surface_reads_scene(project, mat) {
+                    self.scene_readers.insert(master_id);
+                }
                 self.layouts.insert(id.clone(), layout);
             }
         }
@@ -220,7 +231,10 @@ impl CustomMaterials {
             } else {
                 0
             };
-            let flags = material_flags(&resolved);
+            let mut flags = material_flags(&resolved);
+            if self.scene_readers.contains(&master_id) {
+                flags |= READS_SCENE;
+            }
             let max_displacement_m = resolved.max_displacement_m.unwrap_or(0.0).max(0.0);
             self.static_slots.insert(
                 id.to_owned(),

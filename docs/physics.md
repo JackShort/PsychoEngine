@@ -387,6 +387,33 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
   | 1,000 machines of five bodies | 20 | 102 → 71 | 79 → 21 | 73 → 17 |
 
   With the processor at about 90% load, 60 ticks of 4,096 boxes took 175 → 113 ms on one thread and 140 → 23 ms on 16. All digests are the same before and after, at every thread count and in WebAssembly.
+
+  The same change and the ones after it, up to 23 December 2026, on a 16-core Apple M3 Max (12 fast and 4 slow cores). It was fully loaded with other builds, so these times are too high as well. Milliseconds a tick over 240 ticks, the better of two rounds:
+
+  | Scene | 1 thread | 8 threads | 16 threads |
+  | --- | --- | --- | --- |
+  | 1,024 boxes | 3.3 → 1.7 | 5.4 → 1.7 | 5.0 → 1.7 |
+  | 4,096 boxes | 14.5 → 7.2 | 12.2 → 4.8 | 12.0 → 6.0 |
+  | 2,048 spheres in a pit | 22.4 → 16.8 | 22.4 → 16.4 | 28.7 → 12.8 |
+  | 4,096 spheres in a pit | 58.8 → 45.6 | 49.9 → 41.1 | 56.8 → 36.6 |
+  | 4,352 chained links | 16.8 → 17.4 | 12.8 → 8.8 | 13.2 → 10.0 |
+  | Ragdolls of 1,028 bodies | 21.2 → 20.3 | 11.6 → 7.5 | 12.5 → 9.2 |
+  | Machines of 5,000 bodies | 42.4 → 30.2 | 42.6 → 10.5 | 61.9 → 11.8 |
+
+  Digests match here too. Between 8 and 16 threads a second run found no clear winner.
+- A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. This changes nothing about when bodies fall asleep or wake. One body that moves is enough for full ticks. So is a body with `buoyancy` in a world with a water field, because rising water can lift a body that sleeps.
+- Awake and sleeping ticks differ so much that a mean or a median over both says little. The medians in the first point above come from ticks in which nearly all boxes slept. The next table keeps them apart, in milliseconds a tick, before → after resting worlds were skipped, on the Windows laptop. Old and new build took turns, four runs each, with the processor's performance limit at 86% and other work on it. Two copies of the same program differed by up to 10% in the awake ticks there, so those differences mean nothing. A scene falls and settles in its first 44 ticks. The mean of the sleeping ticks still contains the two or three full ones that find the world at rest. Every later one takes less than a microsecond, or about 30 µs on the largest height field, which is compared in every tick.
+
+  | Scene | Threads | 44 awake ticks | Sleeping ticks |
+  | --- | --- | --- | --- |
+  | 1,024 boxes | 1 | 9.3 → 9.7 | 0.95 → 0.02 |
+  | 1,024 boxes | 16 | 2.6 → 2.9 | 1.00 → 0.02 |
+  | 4,096 boxes | 1 | 37.0 → 37.3 | 6.31 → 0.06 |
+  | 4,096 boxes | 8 | 14.9 → 10.8 | 5.59 → 0.06 |
+  | 4,096 boxes | 16 | 12.8 → 10.3 | 5.68 → 0.07 |
+  | 8,192 boxes | 16 | 22.7 → 24.2 | 10.9 → 0.24 |
+
+  `physics_bench` prints both means as `awake` and `asleep`.
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 

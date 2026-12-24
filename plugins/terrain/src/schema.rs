@@ -1,4 +1,4 @@
-//! Declarative, non-destructive schema for UE6-aligned Partitioned 3D Mesh Terrain.
+//! Declarative, non-destructive schema for Partitioned 3D Mesh Terrain.
 //!
 //! Every terrain is a deterministic recipe: spatial bounds, partition sizing,
 //! adaptive resolution budget, triplanar material palette, named semantic

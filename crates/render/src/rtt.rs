@@ -1052,6 +1052,7 @@ impl Renderer {
                     false,
                     false,
                     false,
+                    false,
                 );
             }
             let mut e = self
@@ -1221,12 +1222,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
             if let Some(m) = geo.visuals.as_ref().filter(|_| p.visuals.is_some() && b.visuals.is_some()) {
                 let refract = self.quality.has(quality::REFRACTION) && m.refractive();
+                let split = refract || m.fading();
                 let spread = p
                     .skin
                     .as_ref()
                     .zip(slot.skin.as_ref())
                     .filter(|_| f.shading[1] & 1 != 0);
-                if refract || spread.is_some() {
+                if split || spread.is_some() {
                     drop(pass);
                     if let Some((filter, inputs)) = spread {
                         let mut pass = e.begin_render_pass(&w::RenderPassDescriptor {
@@ -1278,7 +1280,7 @@ impl Renderer {
                         ..Default::default()
                     });
                 }
-                self.record_transparent_models(&mut pass, probe_idx, refract, slot.refract.as_ref(), &slot.custom_refract);
+                self.record_transparent_models(&mut pass, probe_idx, split, slot.refract.as_ref(), &slot.custom_refract);
             }
         }
         if !depth_cut {

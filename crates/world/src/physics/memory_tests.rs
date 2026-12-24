@@ -3,19 +3,26 @@
 //! warm memory must equal one that starts every tick with none.
 use super::*;
 
+/// A copy that does not know whether it is at rest, so its next tick runs.
+pub(super) fn restless(w: &Physics) -> Physics {
+    let mut w = w.clone();
+    std::ops::DerefMut::deref_mut(&mut w.0);
+    w
+}
+
 /// Step a copy on a new thread, which has no memory of earlier ticks.
 fn cold(w: &Physics, t: &Terrain) -> Physics {
-    let mut w = w.clone();
+    let mut w = restless(w);
     std::thread::scope(|s| s.spawn(move || (w.step(t, 0.).unwrap(), w).1).join().unwrap())
 }
 
-fn step_both(w: &mut Physics, t: &Terrain, what: &str) {
+pub(super) fn step_both(w: &mut Physics, t: &Terrain, what: &str) {
     let expected = cold(w, t);
     w.step(t, 0.).unwrap();
     assert_eq!(crate::fingerprint(w), crate::fingerprint(&expected), "{what}");
 }
 
-fn stacks() -> Physics {
+pub(super) fn stacks() -> Physics {
     let mut w = Physics::new(PhysicsConfig::default()).unwrap();
     for k in 0..12u8 {
         let (x, y) = (f32::from(k / 3) * 1.5, 0.26 + f32::from(k % 3) * 0.51);
@@ -135,6 +142,7 @@ fn no_edit_leaves_a_stale_contact() {
     let t = Terrain::default();
     let mut done = std::collections::BTreeMap::<&str, usize>::new();
     let mut reused = 0;
+    let mut skipped = 0;
     for (threads, seed) in [(1, 1u32), (8, 2), (3, 3)] {
         crate::physics::set_threads(threads);
         let mut w = stacks();
@@ -207,8 +215,9 @@ fn no_edit_leaves_a_stale_contact() {
             if tick % 50 == 0 {
                 past.push(w.clone());
             }
-            let mut cold = w.clone();
+            let mut cold = restless(&w);
             std::thread::scope(|s| s.spawn(|| cold.step_locked(&t, 0., tick, &locks, None).unwrap()).join().unwrap());
+            skipped += usize::from(locks.actors.is_empty() && w.0.resting());
             w.step_locked(&t, 0., tick, &locks, None).unwrap();
             assert_eq!(crate::fingerprint(&w), crate::fingerprint(&cold), "{what} {id}, tick {tick}, {threads} threads");
             reused += w.poses().filter(|(_, p)| p.sleeping).count();
@@ -217,6 +226,7 @@ fn no_edit_leaves_a_stale_contact() {
     crate::physics::set_threads(0);
     assert!(done.len() == 9 && done.values().all(|&n| n >= 5), "{done:?}");
     assert!(reused > 5000, "only {reused} bodies at rest");
+    assert!(skipped > 40, "only {skipped} ticks skipped");
 }
 
 /// 300 boxes that rest on the ground, far more than `stacks` holds.

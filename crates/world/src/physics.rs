@@ -28,6 +28,7 @@ mod motion;
 mod planar;
 pub use planar::Plane;
 mod query;
+mod rest;
 mod solver;
 mod stream;
 pub use solver::{set_threads, threads};
@@ -873,7 +874,7 @@ struct Snapshot {
 /// including after checkpoint restore, so equality is reflexive.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "Snapshot")]
-pub struct Physics(Snapshot);
+pub struct Physics(rest::State);
 
 impl Eq for Physics {}
 
@@ -883,10 +884,7 @@ impl Physics {
     pub fn new(mut config: PhysicsConfig) -> Result<Self> {
         config.validate()?;
         checkpoint::config(&mut config);
-        Ok(Self(Snapshot {
-            config,
-            ..Default::default()
-        }))
+        Ok(Self(Snapshot { config, ..Default::default() }.into()))
     }
     /// Construct a physics world with an explicit project-configured body cap.
     pub fn with_body_limit(mut config: PhysicsConfig, max_bodies: usize) -> Result<Self> {
@@ -895,11 +893,12 @@ impl Physics {
         }
         config.validate()?;
         checkpoint::config(&mut config);
-        Ok(Self(Snapshot {
+        let state = Snapshot {
             config,
             body_limit: (max_bodies < crate::budgets::UNLIMITED_COUNT).then_some(max_bodies),
             ..Default::default()
-        }))
+        };
+        Ok(Self(state.into()))
     }
     pub fn max_bodies(&self) -> usize {
         self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)
@@ -1156,13 +1155,10 @@ impl Physics {
         } else {
             None
         };
-        let entry = self
-            .0
-            .bodies
-            .get_mut(id)
-            .ok_or_else(|| format!("Unknown body {id}"))?;
+        let state = &mut *self.0;
+        let entry = state.bodies.get_mut(id).ok_or_else(|| format!("Unknown body {id}"))?;
         let was_frame = entry.pose.frame.clone();
-        motion::apply(entry, action, self.0.config.plane)?;
+        motion::apply(entry, action, state.config.plane)?;
         if entry.pose.frame != was_frame {
             entry.frame_motion = seed_motion;
         }
@@ -1200,6 +1196,13 @@ impl Physics {
         tick: u32,
         water: Option<&dyn crate::plugin::services::WaterField>,
     ) -> Result<()> {
+        if tick > 0
+            && water_y.is_finite()
+            && let Some(need) = self.0.skip(terrain, water.map(|_| tick))
+        {
+            solver::rest(need);
+            return Ok(());
+        }
         self.check_links()?;
         if tick == 0 {
             return Err("Physics step must end at a positive tick".into());
@@ -1208,12 +1211,16 @@ impl Physics {
             return Err("Invalid water level".into());
         }
         if self.is_empty() {
-            solver::rest();
+            solver::rest(0);
             return Ok(());
         }
         let moves = self.moves(terrain)?;
         let wheels = self.wheels(terrain)?;
-        solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)
+        let still = solver::step(&mut self.0, terrain, water_y, tick, &moves, &wheels, water)?;
+        if let Some(need) = still {
+            self.0.settle(terrain, need);
+        }
+        Ok(())
     }
 }
 

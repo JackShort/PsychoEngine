@@ -1,6 +1,6 @@
 # Partitioned 3D Mesh Terrain (`pe-terrain`)
 
-PsychoEngine authors outdoor landscapes, cliffs, caves, arches, overhangs, terraced plateaus, eroded river basins, and switchback mountain roads as **UE6-aligned Partitioned 3D Mesh Terrain** via the compiled Tier-1 authoring plugin `pe-terrain` (`plugins/terrain`).
+PsychoEngine authors outdoor landscapes, cliffs, caves, arches, overhangs, terraced plateaus, eroded river basins, and switchback mountain roads as **Partitioned 3D Mesh Terrain** via the compiled Tier-1 authoring plugin `pe-terrain` (`plugins/terrain`).
 
 Legacy 2.5D CDLOD heightfield landscapes (`terrain.landscape`, `terrain.paint`, `terrain.hole`, `terrain.brush`, `terrain.path`) are retired. Instead of maintaining a separate heightfield renderer and 2.5D hole hacks, `pe-terrain` evaluates a deterministic, non-destructive JSON modifier stack at author/cook time and emits ordinary spatial **`VMD1` `.model` mesh partitions**, deduplicated **4-layer world-space triplanar PBR `MaterialInstance`s**, and static **`Shape::Mesh` colliders** (with per-triangle physical surfaces). Shipped game players (`crates/player` `.wasm` and `crates/desktop`) link **0 bytes** of terrain authoring, erosion, or meshing code—every terrain chunk streams, shades, casts shadows, traces GI, collides, and bakes into `pe-navigation` through the standard 3D mesh pipeline.
 

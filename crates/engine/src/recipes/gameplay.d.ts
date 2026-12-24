@@ -104,8 +104,9 @@ type LightSource = {kind:"sphere",radius:number}|{kind:"rect",width:number,heigh
 /** Set point to true to clear an existing cone and source to null to return to a point. Shadow mode is fixed by the authored Light. */
 type LightEdit = { color?:string, radius?:number, lumens?:number, scattering?:number, source?:LightSource|null }
   & ({ point?:boolean, spot?:never } | { point?:false, spot:LightSpot })
-/** Only the rate (particles born per second, 0 to stop) and color of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch. */
-interface EmitterEdit { color?:string, rate?:number }
+/** The rate (particles born per second, 0 to stop), color, size and speed of an existing emitter can change at runtime; authored Emitter.simulation fields (including opt-in GPU particle simulation) are configured via scene.patch.
+ * size (0.01 to 100, default 1) multiplies the radius and spawn volume, and speed (0 to 100, default 1) the launch velocity and spread, of the particles born from then on. Both need a simulation. */
+interface EmitterEdit { color?:string, rate?:number, size?:number, speed?:number }
 interface EmitterCollision { floor?:number, restitution?:number, extinguishInWater?:boolean }
 /** 3D divergence-free curl-noise turbulence acceleration for stateful GPU particles. */
 interface EmitterTurbulence { strength?:number, frequency?:number, scrollSpeed?:number }

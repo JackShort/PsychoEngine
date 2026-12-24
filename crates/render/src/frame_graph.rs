@@ -22,6 +22,7 @@ pub(super) enum Pass {
     Glossy,
     Subsurface,
     Refraction,
+    SceneFade,
     Volume,
     Pyramid,
     Particles,
@@ -54,6 +55,9 @@ impl Default for Journal {
 impl Journal {
     pub fn has_refraction(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::Refraction))
+    }
+    pub fn has_scene_fade(&self) -> bool {
+        self.order[..self.used].iter().any(|p| matches!(p, Pass::SceneFade))
     }
     pub fn has_subsurface(&self) -> bool {
         self.order[..self.used].iter().any(|p| matches!(p, Pass::Subsurface))
@@ -495,6 +499,15 @@ impl Renderer {
                     "render",
                     &["opaque", "depth", "refractionScene"],
                     &["refractionScene", "opaque", "motion"],
+                    &["draw lists", "materials", "lights", "probes current"],
+                ),
+                // Transparent surfaces that fade near the opaque scene, in a
+                // frame without glass.
+                Pass::SceneFade => out.stage(
+                    "transparentFade",
+                    "render",
+                    &["opaque", "depth"],
+                    &["opaque", "motion"],
                     &["draw lists", "materials", "lights", "probes current"],
                 ),
                 Pass::Volume => {

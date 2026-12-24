@@ -1,4 +1,4 @@
-//! `pe-terrain` — Tier-1 compiled PsychoEngine UE6-aligned Partitioned 3D Mesh
+//! `pe-terrain` — Tier-1 compiled PsychoEngine Partitioned 3D Mesh
 //! Terrain authoring plugin.
 //!
 //! Authoring, GPU erosion, 3D SDF caves/arches/overhangs, gameplay constraints,

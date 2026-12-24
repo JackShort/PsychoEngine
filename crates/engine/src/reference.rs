@@ -77,6 +77,7 @@ pub fn component(name:&str)->Result<Value>{
             "speed":range(-32.,32.,"playback multiplier"),"looping":{"type":"boolean"},
             "segments":{"type":"integer","minimum":3,"maximum":128},"tube":{"type":"number","minimum":0.001,"exclusiveMaximum":0.5},
             "bevel":range(0.,2048.,"metres"),"gi":{"type":"boolean"},"castsShadow":{"type":"boolean"},"visible":{"type":"boolean"},
+            "shadowOnly":{"type":"boolean","default":false,"description":"Cast shadows without appearing in any view or in bounce light. Inherited by nested parts."},
             "viewmodel":{"type":"boolean","default":false,"description":"Render in the dedicated first-person viewmodel pass (independent FOV, tight near clip, isolated depth). Inherited by nested parts."},
             "viewmodelShadow":{"type":"boolean","default":false,"description":"Allow a viewmodel piece to cast world shadows (requires viewmodel: true on this node or an ancestor group)."}
         }),json!([])),
@@ -183,7 +184,7 @@ pub fn component(name:&str)->Result<Value>{
                 "collision":{"type":["object","null"],"additionalProperties":false,"properties":{"floor":{"type":["number","null"],"minimum":-2000,"maximum":2000,"description":"world Y, needs negative Y acceleration"},
                   "restitution":range(0.,1.,"retained speed"),"extinguishInWater":{"type":"boolean"}}}
             });
-            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,500.,"particles born per second, for as long as it is above 0. At 0, live particles age out."),"color":color.clone(),
+            ("presentation",json!({"kind":{"type":"string","enum":["smoke","dust","mist","motes","embers"]},"rate":range(0.,20000.,"particles born per second, for as long as it is above 0. At 0, live particles age out."),"color":color.clone(),
             "simulation":{"type":"object","additionalProperties":false,"default":world::particles::Config::default(),
               "description":"Optional GPU emitter. Positions in metres. Time in presentation seconds. Capacity admission precedes weather and visibility.",
               "properties":settings}}),json!(["kind","rate","color"]))},

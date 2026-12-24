@@ -20,7 +20,7 @@ struct TrailSample {
     pos_time: vec4f, // world xyz at sample tick, sample_seconds - eval_seconds
     rot: vec4f, // world unit quaternion (x, y, z, w)
     color: vec4f, // linear rgb * tint * emission, opacity
-    counts: vec4u, // x = cumulative births
+    counts: vec4u, // x = cumulative births, y = f32 size and z = f32 speed of the births before this sample
 }
 struct Simulated {pos:vec4f, color:vec4f, shape:vec4f}
 struct Statistics {
@@ -51,7 +51,7 @@ struct SimEmitter {
 }
 struct ParticleState {
     pos_age: vec4f,       // xyz = world pos, w = age (< 0 = inactive)
-    vel_life: vec4f,      // xyz = velocity, w = lifetime
+    vel_life: vec4f,      // xyz = velocity, w = size of a primary, lifetime of a sub-particle
     color_alpha: vec4f,   // rgb = linear color, a = base opacity
     state_meta: vec4u,    // x = emitter_idx (bit 31 = sub), y = rng_state, z = flags, w = local_slot
     prev_pos_size: vec4f, // xyz = previous pos, w = current radius
@@ -442,12 +442,15 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
     let dst=src.indices.w+lane;
     let period=src.schedule.x;
     let slots=src.schedule.y;
-    let birth=(n/slots)*period+((n%slots)*period)/slots;
+    // (n%slots)*period/slots, split so that a high rate does not overflow.
+    let lap=n%slots;
+    let birth=(n/slots)*period+lap*(period/slots)+lap*(period%slots)/slots;
     let seed=roll_id(birth^src.schedule.z);
     var age:f32;
     var start:vec3f;
     var v0:vec3f;
     var tint_color:vec4f;
+    var size=1.;
     if src.trail.y>=2u{
         let first=src.trail.x;
         let count=src.trail.y;
@@ -473,8 +476,9 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         }
         let emit_pos=mix(s0.pos_time.xyz,s1.pos_time.xyz,frac);
         let emit_rot=q_nlerp(s0.rot,s1.rot,frac);
-        start=emit_pos+quat_rotate(emit_rot,noise3_id(seed)*src.volume.xyz);
-        v0=quat_rotate(emit_rot,src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz);
+        size=bitcast<f32>(s1.counts.y);
+        start=emit_pos+quat_rotate(emit_rot,noise3_id(seed)*src.volume.xyz*size);
+        v0=quat_rotate(emit_rot,src.velocity.xyz+noise3_id(seed+3u)*src.spread.xyz)*bitcast<f32>(s1.counts.z);
         tint_color=mix(s0.color,s1.color,frac);
     }else{
         age=(f32(src.indices.z-1u-birth)+src.volume.w)*src.origin.w;
@@ -522,7 +526,7 @@ fn emit_particles(@builtin(workgroup_id) group_id:vec3u,@builtin(local_invocatio
         }
     }
     let center=vec3f(lateral.x,y,lateral.y);
-    let radius=mix(src.size.x,src.size.y,relative);
+    let radius=mix(src.size.x,src.size.y,relative)*size;
     let fade=smoothstep(0.,.035,relative)*(1.-smoothstep(.66,1.,relative));
     let opacity=tint_color.a*fade*sat(1.-src.response.z*f.weather.z);
     let clip=f.clip*vec4f(center,1.);
@@ -649,7 +653,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var st=state_in[pid];
     let just_spawned=(st.state_meta.z&PARTICLE_FLAG_BORN)!=0u;
     if (do_reset||(flags&SIM_FLAG_CLEAR)!=0u)&&!just_spawned{
-        st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,life),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
+        st=ParticleState(vec4f(em.origin_life.xyz,-1.),vec4f(0.,0.,0.,1.),vec4f(0.),vec4u(em_idx,0u,0u,local_slot),vec4f(0.));
     }
     // Local particles travel with their emitter, and all of them with the origin of the world.
     // A newborn is already in place.
@@ -677,7 +681,8 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     var vel=st.vel_life.xyz;
     var pos=prev_p;
     let rel=sat(age/life);
-    let radius=mix(em.size_spin.x,em.size_spin.y,rel);
+    let size=st.vel_life.w;
+    let radius=mix(em.size_spin.x,em.size_spin.y,rel)*size;
     var collided=false;
     var water_trigger=false;
     var impact_pos=pos;
@@ -693,7 +698,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
             prev_p=pos;
             vel=apply_forces(prev_p,vel,em,dt,time-left);
             pos=prev_p+vel*dt;
-            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*em.collide_cfg.z);
+            let col_r=max(.005,mix(em.size_spin.x,em.size_spin.y,sat((age-left)/life))*size*em.collide_cfg.z);
 
             // 1. Explicit floor collision.
             if (flags&SIM_FLAG_FLOOR)!=0u&&pos.y-col_r<em.turb_floor.w{
@@ -757,7 +762,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         let base_cursor=atomicAdd(&stats.subCursor,burst_n);
         atomicAdd(&stats.subSpawned,burst_n);
         let sub_life=max(.05,em.sub_color.a);
-        let sub_r=max(.002,em.sub_cfg.w);
+        let sub_r=max(.002,em.sub_cfg.w*size);
         for(var k=0u;k<burst_n;k=k+1u){
             let sub_slot=(base_cursor+k)%sub_cap;
             let state_idx=sim_params.counts.y+sub_slot;
@@ -789,7 +794,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
     }
 
     st.pos_age=vec4f(pos,select(-1.,age,alive));
-    st.vel_life=vec4f(vel,life);
+    st.vel_life=vec4f(vel,size);
     st.state_meta=vec4u(em_idx,rng,p_flags,local_slot);
     st.prev_pos_size=vec4f(prev_p,radius);
     state_out[pid]=st;
@@ -807,7 +812,7 @@ fn simulate_particles(@builtin(global_invocation_id) gid:vec3u){
         return;
     }
 
-    let eff_width=select(em.attr_weights.z,radius,em.attr_weights.z<=0.);
+    let eff_width=select(em.attr_weights.z*size,radius,em.attr_weights.z<=0.);
     if ribbon_segs>=2u{
         // Connected multi-segment world-space ribbon trail over the last `ribbon_segs` ticks.
         // The history keeps one point per tick, on ticks that all particles share.

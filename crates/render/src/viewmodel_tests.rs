@@ -797,3 +797,39 @@ fn gpu_viewmodel_pass_prevents_wall_clipping_self_occludes_scales_with_fov_and_e
         "sun-facing viewmodel must be strongly lit in world space: lit={lit_px:?} away={away_px:?}"
     );
 }
+
+#[test]
+fn shadow_only_parts_cast_without_appearing_or_bouncing_light() {
+    let p = project(json!([
+        {
+            "id": "wall",
+            "name": "Wall",
+            "components": { "Visual": { "kind": "box", "translation": [0, 0, -2] } }
+        },
+        {
+            "id": "caster",
+            "name": "Caster",
+            "components": {
+                "Visual": {
+                    "kind": "group",
+                    "shadowOnly": true,
+                    "parts": [
+                        { "kind": "box", "translation": [0.2, 0.1, -1] },
+                        { "kind": "box", "translation": [-0.2, 0.1, -1], "opacity": 0.35 }
+                    ]
+                }
+            }
+        }
+    ]));
+    let mut manifest = Manifest::default();
+    let mut stream = Stream::default();
+    triangle(&mut manifest, &mut stream, "box");
+    manifest.visuals.slots = vec![0; 3];
+    let mut plan = Planner::new(&p, &manifest, &mut stream).unwrap();
+    plan.extract(&manifest.visuals, &wide_camera(), 0., true, false, 64, None, |_| None);
+    let visible = plan.opaque.draws.len() + plan.stats.cut_programs.iter().sum::<usize>();
+    assert_eq!(visible, 1, "only the wall is drawn");
+    assert!(plan.transparent.draws.is_empty());
+    assert_eq!(plan.proxies.len(), 1, "a caster gives no bounce light");
+    assert_eq!(plan.stats.shadow, 3, "all three cast");
+}

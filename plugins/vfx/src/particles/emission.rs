@@ -12,7 +12,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use wgpu::{self as w, Buffer, BufferUsages as Usage, Device, Queue};
-use world::particles::{BirthRun, RateLog, Window};
+use world::particles::{BirthRun, RateLog, Scale, Window};
 
 fn encode_recorded(v: Option<bool>) -> u8 {
     match v {
@@ -155,6 +155,7 @@ struct Birth {
     position: Vec3,
     rotation: Quat,
     color: Vec4,
+    scale: Scale,
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -247,6 +248,7 @@ impl Births {
                 position: Vec3::from_array(b.position),
                 rotation: Quat::from_array(b.rotation),
                 color: Vec3::from_array(b.color).extend(b.opacity),
+                scale: b.scale,
             });
         }
         self.taken = Some(first.max(end));
@@ -269,16 +271,19 @@ impl Births {
         let steady = |s: f64| c.window(rate, s).births;
         let count = |at: f64, s: f64| log.map_or_else(|| steady(s), |l| l.count(at * hz));
         let end = count(at, now);
-        // A change of source counts afresh up to the last frame.
+        // A change of source counts afresh up to the last frame. A log takes over the ordinals of
+        // the steady rate before it, and a birth on that very frame may round either way there.
         let first = match self.taken {
             Some(taken) if self.source == source => taken,
-            Some(_) => count(self.at, last),
+            Some(taken) => Some(count(self.at, last)).filter(|n| n.abs_diff(taken) > 1).unwrap_or(taken),
             None => count(at - f64::from(c.lifetime), now - f64::from(c.lifetime)),
         }
         .min(end);
+        let scale = birth.scale;
         let mut push = |run: BirthRun, clock: f64| {
             for k in 0..run.count {
                 birth.ordinal = run.first + k;
+                birth.scale = run.scale;
                 birth.seconds = now - (clock - (run.at + f64::from(k) * run.every)) / hz;
                 out.push(birth);
             }
@@ -286,7 +291,7 @@ impl Births {
         if let Some(log) = log {
             log.runs(first, end).for_each(|run| push(run, at * hz));
         } else if let Some((log, at)) = own {
-            log.runs(first, end).for_each(|run| push(run, at));
+            log.runs(first, end).for_each(|run| push(BirthRun { scale, ..run }, at));
         } else if first < end {
             let every = hz / f64::from(rate);
             push(
@@ -295,6 +300,7 @@ impl Births {
                     count: end - first,
                     at: f64::from(c.start) * hz + f64::from(first) * every,
                     every,
+                    scale,
                 },
                 now * hz,
             );
@@ -922,6 +928,7 @@ impl Simulation {
             let mut color = linear(to_rgb(&site.source.color));
             let mut opacity = c.opacity;
             let mut pos = site.position;
+            let mut scale = Scale::default();
             site.enabled = enabled;
             site.trail_samples = 0;
             let trail_opt = if c.space == world::particles::Space::World {
@@ -945,6 +952,10 @@ impl Simulation {
                     site.source.rate = e.rate;
                     site.source.color.clone_from(&e.color);
                     color = linear(to_rgb(&e.color));
+                    scale = Scale {
+                        size: e.size,
+                        speed: e.speed,
+                    };
                 }
                 color *= Vec3::from_array(pose.tint) * pose.emission;
                 opacity *= pose.opacity;
@@ -969,7 +980,7 @@ impl Simulation {
                         pos_time: [s.position[0], s.position[1], s.position[2], rel_t],
                         rot: s.rotation,
                         color: [s.color[0], s.color[1], s.color[2], s.opacity],
-                        counts: [s.births, 0, 0, 0],
+                        counts: [s.births, s.scale.size.to_bits(), s.scale.speed.to_bits(), 0],
                     });
                 }
                 (w, [first_sample, sample_count, 0, 0])
@@ -1004,7 +1015,12 @@ impl Simulation {
                             pos_time: pos.extend(((time - at) / hz) as f32).to_array(),
                             rot: Quat::IDENTITY.to_array(),
                             color: color.extend(opacity).to_array(),
-                            counts: [run.first + n, 0, 0, 0],
+                            counts: [
+                                run.first + n,
+                                run.scale.size.to_bits(),
+                                run.scale.speed.to_bits(),
+                                0,
+                            ],
                         });
                     }
                 }
@@ -1019,6 +1035,8 @@ impl Simulation {
                 }
                 (w, [0, 0, 0, 0])
             };
+            // Births on a trail carry their own scale.
+            let Scale { size, speed } = if trail_header[1] > 0 { Scale::default() } else { scale };
             let kind = sprite_kind(&site.source, c);
             let floor = c.collision.as_ref().and_then(|v| v.floor).map(|y| y + self.origin.y);
             let water = c.collision.as_ref().is_some_and(|v| v.extinguish_in_water);
@@ -1043,12 +1061,12 @@ impl Simulation {
                     schedule: [w.period, w.slots, site.seed, kind],
                     trail: trail_header,
                     origin: pos.extend(sec_per_birth),
-                    volume: Vec3::from_array(c.volume).extend(w.phase),
-                    velocity: Vec3::from_array(c.velocity).extend(c.lifetime),
-                    spread: Vec3::from_array(c.spread).extend(c.drag),
+                    volume: (Vec3::from_array(c.volume) * size).extend(w.phase),
+                    velocity: (Vec3::from_array(c.velocity) * speed).extend(c.lifetime),
+                    spread: (Vec3::from_array(c.spread) * speed).extend(c.drag),
                     acceleration: Vec3::from_array(c.acceleration).extend(c.wind),
                     color: color.extend(opacity),
-                    size: vec4(c.radius[0], c.radius[1], c.aspect, c.spin),
+                    size: vec4(c.radius[0] * size, c.radius[1] * size, c.aspect, c.spin),
                     response: vec4(
                         floor.unwrap_or(0.),
                         bounce,
@@ -1126,6 +1144,7 @@ impl Simulation {
                 let mut color = linear(to_rgb(&s.site.source.color));
                 let mut opacity = c.opacity;
                 let mut pos = s.site.position;
+                let mut scale = Scale::default();
                 s.site.enabled = enabled;
                 let (pose_opt, is_direct) = match state.presentation(&s.site.id, alpha) {
                     Some(p) => (Some(p), true),
@@ -1145,6 +1164,10 @@ impl Simulation {
                         s.site.source.rate = e.rate;
                         s.site.source.color.clone_from(&e.color);
                         color = linear(to_rgb(&e.color));
+                        scale = Scale {
+                            size: e.size,
+                            speed: e.speed,
+                        };
                     }
                     color *= Vec3::from_array(pose.tint) * pose.emission;
                     opacity *= pose.opacity;
@@ -1181,6 +1204,7 @@ impl Simulation {
                             position: pos,
                             rotation: Quat::IDENTITY,
                             color: color.extend(opacity),
+                            scale,
                         },
                         &mut fresh,
                     );
@@ -1214,16 +1238,17 @@ impl Simulation {
                     let origin = if local { pos } else { b.position };
                     // Same draws as `emit_particles`: volume, then velocity, both in emitter space.
                     let seed = world::mix(b.ordinal ^ s.site.seed);
-                    let at = origin + b.rotation * (noise3(seed) * Vec3::from_array(c.volume));
+                    let at = origin + b.rotation * (noise3(seed) * Vec3::from_array(c.volume) * b.scale.size);
                     let velocity = b.rotation
                         * (Vec3::from_array(c.velocity)
-                            + noise3(seed.wrapping_add(3)) * Vec3::from_array(c.spread));
+                            + noise3(seed.wrapping_add(3)) * Vec3::from_array(c.spread))
+                        * b.scale.speed;
                     ParticleStateGpu {
                         pos_age: at.extend(age(b) as f32).to_array(),
-                        vel_life: velocity.extend(c.lifetime).to_array(),
+                        vel_life: velocity.extend(b.scale.size).to_array(),
                         color_alpha: b.color.to_array(),
                         meta: [em_idx, seed, PARTICLE_FLAG_BORN, p.slot],
-                        prev_pos_size: at.extend(c.radius[0]).to_array(),
+                        prev_pos_size: at.extend(c.radius[0] * b.scale.size).to_array(),
                     }
                 }));
                 for run in self.born.chunk_by(|a, b| a.meta[3] + 1 == b.meta[3]) {
@@ -2352,5 +2377,135 @@ mod tests {
         sim_a.enter(0, true, Vec3::ZERO);
         let (_, _, seq_b) = run_frames(&mut sim_a, &run.state, 0..16, true);
         assert_eq!(seq_a, seq_b, "reset + identical dt sequence must be deterministic");
+    }
+
+    /// An emitter told to be three times as large and twice as fast, next to one left alone.
+    #[test]
+    fn gpu_size_and_speed_apply_from_birth() {
+        let Some((d, q)) = gpu() else { return };
+        use world::particles::Space;
+        let source = ::render::gpu::shader_source::link(crate::particles::EMISSION_WGSL, false);
+        let module = d.create_shader_module(w::ShaderModuleDescriptor {
+            label: Some("scaled emission test shader"),
+            source: w::ShaderSource::Wgsl(source.into()),
+        });
+        let analytic = d.create_compute_pipeline(&w::ComputePipelineDescriptor {
+            label: Some("scaled emit_particles test"),
+            layout: None,
+            module: &module,
+            entry_point: Some("emit_particles"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let stateful = StatefulPipelines::new(&d, &module);
+        let water = gpu::empty(&d, "test water", Usage::STORAGE | Usage::COPY_DST, 256 * 16);
+        let nowhere = art::scene::BoxProxy {
+            min: [500., 500., 500., 1.],
+            max: [501., 501., 501., 1.],
+            albedo: [0.6, 0.6, 0.6, 0.],
+        };
+        let boxes = gpu::upload(&d, "test boxes", Usage::STORAGE | Usage::COPY_DST, &[nowhere]);
+        let depth = gpu::Image::new(&d, "test depth", 16, 16, gpu::DEPTH);
+        let eye = vec3(0., 60., 30.);
+        let mut frame = ::render::lighting::Frame::zeroed();
+        frame.clip = Mat4::perspective_infinite_reverse_rh(1., 1., 0.5)
+            * Mat4::look_at_rh(eye, vec3(0., 0., -5.), Vec3::Y);
+        frame.eye = eye.extend(1.);
+        frame.screen = Vec4::splat(1024.);
+        frame.lens = vec4(512., 0., 0., 1.);
+        frame.counts[1] = 1;
+        frame.clip_planes = vec4(0.5, 500., 2., 1. / 500.);
+        let uniform = gpu::upload(&d, "test frame", Usage::UNIFORM | Usage::COPY_DST, &[frame]);
+
+        for (space, gpu_sim) in [
+            (Space::World, false),
+            (Space::Local, false),
+            (Space::World, true),
+            (Space::Local, true),
+        ] {
+            let config = world::particles::Config {
+                space,
+                gpu_sim,
+                capacity: 128,
+                lifetime: 1.,
+                velocity: [4., 0., 0.],
+                spread: [0.; 3],
+                volume: [0.; 3],
+                acceleration: [0.; 3],
+                wind: 0.,
+                drag: 0.,
+                radius: [0.25, 0.25],
+                opacity: 1.,
+                ..Default::default()
+            };
+            let emitter = |id: &str, z: f32| {
+                json!({"id":id,"name":id,"components":{"Transform":{"translation":[0,0,z]},"Driver":{},
+                    "Emitter":{"kind":"smoke","rate":60.0,"color":"#ff8844","simulation":config}}})
+            };
+            let mut project = world::fixtures::example();
+            project.game.play = Some(world::Play::default());
+            project.game.terrain = Some(world::Terrain::default());
+            project.kits.clear();
+            project.game.requirements.clear();
+            project.scene = serde_json::from_value(json!({
+                "schema": 1,
+                "scene": project.game.scene,
+                "entities": [
+                    {"id":"camera","name":"Opening","components":{"Transform":{"translation":[0,60,30]},"Camera":{"target":[0,0,-5],"fov":60}}},
+                    emitter("plain", 0.), emitter("large", -10.),
+                ]
+            }))
+            .unwrap();
+            // The large one changes at tick 31, halfway through the life of its first particles.
+            let script = "return {step(f){return f.tick>30?{actors:{large:{emitter:{size:3,speed:2}}}}:{}}}";
+            project.scripts.insert(project.game.rules.clone(), script.into());
+            let mut run =
+                world::Run::new(&project, &world::cook_rules(script).unwrap(), 7, 0).unwrap();
+            let mut sim = Simulation::new(&d, &project);
+            let sprites = gpu::empty(
+                &d,
+                "scaled test sprites",
+                Usage::STORAGE | Usage::COPY_SRC | Usage::COPY_DST,
+                sim.capacity as usize * std::mem::size_of::<SpriteOut>(),
+            );
+            let bind = (!gpu_sim).then(|| sim.bindings(&d, &analytic, &uniform, &sprites, &water));
+            for tick in 1..=48u32 {
+                run.advance(1).unwrap();
+                let mut enc = d.create_command_encoder(&Default::default());
+                // The presentation clock runs one tick ahead of the trails'.
+                let seconds = (tick + 1) as f32 / 60.;
+                sim.prepare_with_depth_flag(&q, &run.state, seconds, 1., true, 0, false);
+                if let Some(bind) = &bind {
+                    sim.record(&d, &mut enc, &analytic, bind, None, 1, true);
+                } else {
+                    sim.record_stateful(
+                        &d, &mut enc, &stateful, &uniform, &sprites, &boxes, &depth.view, &water,
+                        None, tick, true, true,
+                    );
+                }
+                q.submit([enc.finish()]);
+            }
+            let out = read_buf::<SpriteOut>(&d, &q, &sprites, sim.count as usize);
+            let of = |z: f32, radius: f32| -> Vec<f32> {
+                let mut x: Vec<f32> = (out.iter())
+                    .filter(|s| (s.pos[2] - z).abs() < 1. && (s.pos[3] - radius).abs() < 1e-3)
+                    .map(|s| s.pos[0])
+                    .collect();
+                x.sort_by(f32::total_cmp);
+                x
+            };
+            let (plain, small, large) = (of(0., 0.25), of(-10., 0.25), of(-10., 0.75));
+            let label = format!("{space:?} gpu_sim {gpu_sim}");
+            assert!(plain.len() > 40, "{label}: {} sprites", plain.len());
+            assert_eq!(plain.len(), small.len() + large.len(), "{label}");
+            assert!((15..=18).contains(&large.len()), "{label}: {} large", large.len());
+            for (k, x) in large.iter().enumerate() {
+                assert!((x - 2. * plain[k]).abs() < 0.02, "{label}: {x} against {}", plain[k]);
+            }
+            // What was in the air already flies on as it was.
+            for (k, x) in small.iter().rev().enumerate() {
+                assert!((x - plain[plain.len() - 1 - k]).abs() < 0.02, "{label}");
+            }
+        }
     }
 }

@@ -122,7 +122,7 @@ Categorized guide to every document in `docs/`. For interactive CLI/MCP discover
 | [forward-lighting.md](forward-lighting.md) | WebGPU forward shading architecture, WGSL specialization overrides, and lighting pipeline stages. |
 | [first-person.md](first-person.md) | Dedicated first-person viewmodel pass (`Visual.viewmodel`, `viewmodelFov`, `viewmodelNearMeters`), anti-wall-clipping depth, world PBR lighting, and per-view visibility. |
 | [environment.md](environment.md) | Procedural and HDRI sky lighting, ambient/glossy IBL, and box-projected local reflection probes. |
-| [terrain.md](terrain.md) | UE6-aligned Partitioned 3D Mesh Terrain (`pe-terrain`): landforms, GPU hydraulic/thermal erosion, 3D SDF caves/arches/overhangs, self-solving pads/switchback roads/rivers/lakes, triplanar PBR, 3D PCG coupling, and topographic inspection. |
+| [terrain.md](terrain.md) | Partitioned 3D Mesh Terrain (`pe-terrain`): landforms, GPU hydraulic/thermal erosion, 3D SDF caves/arches/overhangs, self-solving pads/switchback roads/rivers/lakes, triplanar PBR, 3D PCG coupling, and topographic inspection. |
 | [bounce-light.md](bounce-light.md) | Probe grids for bounce light: how they follow the camera, rest and wake, keep light behind walls, and what they cost. |
 | [lighting-depth.md](lighting-depth.md) | Horizon ambient occlusion, 256-light clusters, 4 sun shadow cascades, soft shadows, glass refraction, and projected PBR decals (`#decals`). |
 | [local-shadows.md](local-shadows.md) | Local shadow map atlas, proxy shadows, soft local penumbras, and sphere/rectangle/tube area lights. |

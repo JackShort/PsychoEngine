@@ -494,7 +494,12 @@ fn resolve_piece_materials(
                 max_displacement: resolved.max_displacement_m.unwrap_or(0.0).max(0.0),
                 blend: Some(resolved.blend),
                 cutoff: resolved.cutoff,
-                flags: crate::materials::custom::material_flags(&resolved),
+                flags: crate::materials::custom::material_flags(&resolved)
+                    | if world::materials::surface_reads_scene(project, resolved.master) {
+                        crate::materials::custom::READS_SCENE
+                    } else {
+                        0
+                    },
                 surface_layer,
                 from_slot_map,
                 color: resolved.color.map(|hex| linear(to_rgb(hex)).to_array()),
@@ -548,6 +553,7 @@ struct Part {
     imported: bool,
     local: Mat4,
     casts: bool,
+    shadow_only: bool,
     gi: bool,
     viewmodel: bool,
     section_mask: u32,
@@ -643,6 +649,7 @@ impl Root {
         parent: Mat4,
         alpha: f32,
         casts: bool,
+        shadow_only: bool,
         gi: bool,
         viewmodel: bool,
         viewmodel_shadow: bool,
@@ -661,7 +668,8 @@ impl Root {
         let viewmodel = viewmodel || v.viewmodel;
         let viewmodel_shadow = viewmodel_shadow || v.viewmodel_shadow;
         let casts = casts && v.casts_shadow;
-        let gi = gi && v.gi;
+        let shadow_only = shadow_only || v.shadow_only;
+        let gi = gi && v.gi && !shadow_only;
         if v.kind != "group" {
             let slot = slots(v).ok_or("missing visual slot")? as usize;
             let model = manifest
@@ -746,6 +754,7 @@ impl Root {
                 imported: v.kind == "model",
                 local,
                 casts: if viewmodel { viewmodel_shadow && casts } else { casts },
+                shadow_only,
                 gi: if viewmodel { false } else { gi },
                 viewmodel,
                 section_mask: v.section_mask,
@@ -782,7 +791,7 @@ impl Root {
             });
         }
         for (i, child) in v.parts.iter().enumerate() {
-            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
+            self.attach(child, project, manifest, rtt_slots, slots, local, alpha, casts, shadow_only, gi, viewmodel, viewmodel_shadow, false, &format!("{path}.parts.{i}"))?
         }
         Ok(())
     }
@@ -1082,7 +1091,9 @@ struct Stats {
     viewmodel_triangles: usize,
     /// Visible glass pieces in the transparent batch.
     refractive: usize,
-    /// Those with a rough layer, which read blurred levels of the scene.
+    /// Visible transparent pieces that fade near the scene behind them.
+    fading: usize,
+    /// Glass with a rough layer, which reads blurred levels of the scene.
     frosted: usize,
     /// Widest mean scattering radius of visible skin, in pixels.
     flesh: f32,
@@ -1244,6 +1255,7 @@ impl Planner {
                     Mat4::IDENTITY,
                     1.,
                     true,
+                    false,
                     true,
                     false,
                     false,
@@ -2313,7 +2325,7 @@ impl Planner {
                     }
                     let bc = b.center();
                     let br = b.radius();
-                    let piece_visible = show && visible && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
+                    let piece_visible = show && visible && !part.shadow_only && active_sight.is_some_and(|s| s.visible_box(reach.lo, reach.hi, 0.04));
                     let piece_away = bc.distance(self.focus);
                     let piece_shadow = shadow
                         && casts
@@ -2559,6 +2571,7 @@ impl Planner {
                             self.stats.transparent += 1;
                             self.stats.transparent_triangles += count as usize / 3;
                             self.stats.refractive += usize::from(shading.family as usize == 2);
+                            self.stats.fading += usize::from(custom_mat[0] != 0 && custom_mat[2] & crate::materials::custom::READS_SCENE != 0);
                             self.stats.frosted += usize::from(shading.family as usize == 2 && shading.roughness > 0.);
                         } else if custom_mat[0] == 0 && !has_wpo && let Some(&Some(job))=part.cluster_jobs.get(i) {
                             used_cluster = true;
@@ -3940,6 +3953,11 @@ impl Visuals {
     /// transparent pass needs a copy of the opaque scene to refract.
     pub fn refractive(&self) -> bool {
         self.planner.stats.refractive > 0
+    }
+    /// Whether the last update put a surface in view that fades near the
+    /// scene, which is when the transparent pass needs the scene depth.
+    pub fn fading(&self) -> bool {
+        self.planner.stats.fading > 0
     }
     /// Whether any of that glass is rough.
     pub fn frosted(&self) -> bool {
