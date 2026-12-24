@@ -30,7 +30,7 @@ pub const EMISSION_WGSL: &str = concat!(
     include_str!("../../shaders/particle_sheet_table.wgsl"),
     include_str!("../../shaders/emission.wgsl")
 );
-/// Embedded WGSL source of the pass that sorts particles that play a sheet.
+/// Embedded WGSL source of the passes that sort particles that play a sheet.
 pub const PARTICLE_ORDER_WGSL: &str = concat!(
     include_str!("../../shaders/particle_sheet_table.wgsl"),
     include_str!("../../shaders/particle_order.wgsl")
@@ -112,7 +112,7 @@ pub struct VfxParticlePipelines {
     dust: ParticleShaderPair,
     /// Variants for lamps and sheets, compiled when a scene first needs one.
     looks: [OnceLock<ParticleShaderPair>; 6],
-    order: OnceLock<ComputePipeline>,
+    order: OnceLock<emission::OrderPipelines>,
 }
 
 impl VfxParticlePipelines {
@@ -144,10 +144,10 @@ impl VfxParticlePipelines {
         })
     }
 
-    fn order(&self, device: &Device) -> &ComputePipeline {
+    fn order(&self, device: &Device) -> &emission::OrderPipelines {
         self.order.get_or_init(|| {
             let module = gpu::shader(device, "particle order", PARTICLE_ORDER_WGSL, false);
-            gpu::cs(device, &module, "order_sheets")
+            emission::OrderPipelines::new(device, &module)
         })
     }
 }
@@ -234,7 +234,7 @@ impl ParticleSystemHandle for VfxParticleSystem {
     }
 
     fn place_sheets(&mut self, slot: &dyn Fn(&str) -> Option<u32>) {
-        let spare = self.effects.spare;
+        let spare = self.effects.spare.clone();
         self.effects.simulation.place_sheets(spare, slot);
     }
 
@@ -452,8 +452,8 @@ impl ParticleSystemHandle for VfxParticleSystem {
     ) {
         let programs = programs.as_any().downcast_ref::<VfxParticlePipelines>();
         if let Some(programs) = programs.filter(|_| self.effects.simulation.has_sheets()) {
-            let (kernel, sprites) = (programs.order(device), &self.effects.buffer);
-            self.effects.simulation.record_order(device, encoder, kernel, uniform, sprites);
+            let (passes, sprites) = (programs.order(device), &self.effects.buffer);
+            self.effects.simulation.record_order(device, encoder, passes, uniform, sprites);
         }
     }
 }
@@ -625,7 +625,7 @@ mod tests {
                     "simulate_particles",
                 ][..],
             ),
-            ("particle_order.wgsl", &order, &["order_sheets"][..]),
+            ("particle_order.wgsl", &order, &["rank", "merge_far", "merge_near", "write_order"][..]),
         ]
         .into_iter()
         .chain(draws)
@@ -1060,6 +1060,28 @@ mod tests {
                 assert!(close(at(48), [0., 1., 0.]), "{label}: near card {:?}", at(48));
                 assert!(close(at(1), [0., 0., 0.]), "{label}: beside them {:?}", at(1));
             }
+        }
+    }
+
+    /// The last of many emitters plays its film like the first, and covers all those behind it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_particles_play_the_sheet_of_the_last_of_many_emitters() {
+        const EDGE: u32 = Studio::EDGE;
+        let Some(studio) = Studio::new(Vec3::Z * 10., Vec3::Y) else { return };
+        let many = world::particles::Config { capacity: 32, ..cards(20, 4.) };
+        let (slow, fast) = (many, cards(1, 2.));
+        let names: Vec<String> = (0..300).map(|i| format!("far-{i}")).collect();
+        for gpu_sim in [false, true] {
+            let [slow, fast] = [&slow, &fast].map(|c| world::particles::Config { gpu_sim, ..c.clone() });
+            let mut list: Vec<_> = (0..300)
+                .map(|i| (names[i].as_str(), [0., 0., -2. - i as f32 * 0.01], "#ffffff", &slow))
+                .collect();
+            list.push(("near", [0., 0., 0.], "#ffffff", &fast));
+            let picture = studio.shoot(&list, 6001);
+            let i = ((EDGE / 2) * EDGE + EDGE / 2) as usize * 4;
+            let seen = &picture[i..i + 3];
+            assert!(seen.iter().zip([0., 1., 0.]).all(|(a, b)| (a - b).abs() < 0.02), "gpu_sim {gpu_sim}: {seen:?}");
         }
     }
 

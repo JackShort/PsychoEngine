@@ -1028,7 +1028,7 @@ impl Project {
             check(false, "scene.limit", "scene", &msg);
         }
         let mut ids=BTreeSet::new();
-        let (mut emitters,mut slots,mut sheets)=(0usize,0u32,0u32);
+        let (mut emitters,mut slots)=(0usize,0u32);
         let mut render_targets=0usize;
         let mut bends=0usize;
         let mut driven=BTreeSet::new();
@@ -1124,11 +1124,6 @@ impl Project {
                     if let Err(error)=config.validate_with_max(pb.per_emitter){check(false,"emitter.simulation",id,&error)}
                     if let Some(sheet)=&config.sheet{
                         check(self.assets.get(&sheet.surface).is_some_and(|a|a.format=="surface"),"emitter.sheet",id,"An emitter's sheet must name a surface asset");
-                        sheets=sheets.saturating_add(config.capacity);
-                        if sheets>crate::particles::MAX_SHEET_PARTICLES{
-                            let msg=format!("The emitters with a sheet hold {sheets} particles in all, the limit is {} per scene. Lower their capacity",crate::particles::MAX_SHEET_PARTICLES);
-                            check(false,"emitter.sheet",id,&msg);
-                        }
                     }
                     if emitters>pb.emitters||slots>pb.slots{
                         let msg=format!("Particle budget exceeded: observed {emitters} GPU emitters and {slots} slots, configured limit is {} emitters and {} slots per scene",pb.emitters,pb.slots);
