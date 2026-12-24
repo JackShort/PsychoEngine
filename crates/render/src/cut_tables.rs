@@ -102,6 +102,9 @@ enum Work {
     /// The card can take longer than a frame to find room. None when it has none.
     #[cfg(not(target_arch = "wasm32"))]
     Busy(std::thread::JoinHandle<Option<Made>>),
+    /// A browser says a few frames later whether the card had room.
+    #[cfg(target_arch = "wasm32")]
+    Asked(Box<Made>, std::rc::Rc<std::cell::Cell<Option<bool>>>),
     Ready(Box<Made>),
 }
 /// A change of room on its way.
@@ -112,25 +115,23 @@ pub(super) struct Move {
     done: usize,
 }
 
-fn make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Option<Made> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let scope = d.push_error_scope(w::ErrorFilter::OutOfMemory);
+fn make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Made {
     let new = plan.room;
-    let made = Made {
+    Made {
         nodes: (new.nodes != old.nodes || plan.packed.is_some()).then(|| NodeTables::new(d, new.nodes, skinned)),
         rows: (new.rows != old.rows).then(|| RowTables::new(d, new.rows, skinned)),
         compacted: (new.output != old.output).then(|| output(d, new.output)),
-    };
-    // The native device answers at once.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut answer = std::pin::pin!(scope.pop());
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        if !matches!(answer.as_mut().poll(&mut context), std::task::Poll::Ready(None)) {
-            return None;
-        }
     }
-    Some(made)
+}
+/// The same, or nothing when the card has no room. The native device answers
+/// at once.
+#[cfg(not(target_arch = "wasm32"))]
+fn try_make(d: &Device, old: Room, plan: &Plan, skinned: bool) -> Option<Made> {
+    let scope = d.push_error_scope(w::ErrorFilter::OutOfMemory);
+    let made = make(d, old, plan, skinned);
+    let mut answer = std::pin::pin!(scope.pop());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    matches!(answer.as_mut().poll(&mut context), std::task::Poll::Ready(None)).then_some(made)
 }
 
 impl Element {
@@ -202,10 +203,21 @@ impl Cuts {
             };
             m.work = Work::Ready(Box::new(made));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let Work::Ready(made) = &m.work else { return false };
         #[cfg(target_arch = "wasm32")]
-        let Work::Ready(made) = &m.work;
+        if let Work::Asked(made, answer) = m.work {
+            match answer.get() {
+                Some(true) => m.work = Work::Ready(made),
+                Some(false) => {
+                    ledger.refused();
+                    return false;
+                }
+                None => {
+                    self.moving = Some(Move { work: Work::Asked(made, answer), ..m });
+                    return false;
+                }
+            }
+        }
+        let Work::Ready(made) = &m.work else { return false };
         if let Some(next) = &made.nodes {
             loop {
                 let end = match &m.plan.packed {
@@ -230,12 +242,20 @@ impl Cuts {
         let work = {
             let (d, plan) = (d.clone(), plan.clone());
             let _ = at_once;
-            Work::Busy(std::thread::spawn(move || make(&d, old, &plan, skinned)))
+            Work::Busy(std::thread::spawn(move || try_make(&d, old, &plan, skinned)))
         };
         #[cfg(target_arch = "wasm32")]
-        let work = {
-            let _ = at_once;
-            Work::Ready(Box::new(make(d, old, &plan, skinned).expect("buffers")))
+        let work = if at_once {
+            // Nobody can wait for the answer here. A card without room for
+            // the opening frame ends the game, as for any other buffer.
+            Work::Ready(Box::new(make(d, old, &plan, skinned)))
+        } else {
+            let scope = d.push_error_scope(w::ErrorFilter::OutOfMemory);
+            let made = make(d, old, &plan, skinned);
+            let (error, answer) = (scope.pop(), std::rc::Rc::new(std::cell::Cell::new(None)));
+            let told = answer.clone();
+            wasm_bindgen_futures::spawn_local(async move { told.set(Some(error.await.is_none())) });
+            Work::Asked(Box::new(made), answer)
         };
         Move { plan, work, done: 0 }
     }
@@ -304,10 +324,7 @@ impl Cuts {
     /// The new tables take the place of the old ones, with what the last frame
     /// chose. The old ones go once the frames that read them are done.
     fn replace(&mut self, d: &Device, q: &Queue, m: Move, ledger: &mut Ledger) {
-        #[cfg(not(target_arch = "wasm32"))]
         let Work::Ready(made) = m.work else { return };
-        #[cfg(target_arch = "wasm32")]
-        let Work::Ready(made) = m.work;
         let mut e = d.create_command_encoder(&Default::default());
         if let Some(next) = &made.nodes {
             let mut copy = |from: u32, to: u32, count: u64| {

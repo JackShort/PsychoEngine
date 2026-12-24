@@ -388,8 +388,7 @@ impl Ledger {
         self.spread(plan.room);
     }
     /// The card has no room for larger tables. The copies make do with these
-    /// for a while. A browser does not say so in time.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// for a while.
     pub fn refused(&mut self) {
         self.frozen = false;
         (self.calm, self.peak) = (0, [0; 2]);
