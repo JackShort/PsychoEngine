@@ -112,7 +112,7 @@ return { revision: patched.revision, opsPerPixel: check.operationsPerPixel, layo
 | --- | --- | --- | --- |
 | `blend` | `"opaque" \| "masked" \| "translucent"` | `"opaque"` | Pipeline routing and alpha-cutout mode. |
 | `cutoff` | `f32` in `[0, 1]` | `0.5` (`masked`), `0.0` (else) | Alpha test threshold used in coverage and shadow cutout passes. |
-| `twoSided` | `bool` | `false` | Disables back-face culling and flips shading normals on back faces. |
+| `twoSided` | `bool` | `false` | Flips shading normals on back faces. Back faces draw with either value, except those of a surface that [bends the scene](#bending-the-scene): they draw only with `true`. |
 | `unlit` | `bool` | `false` | True unlit short-circuit (`CGBUF_UNLIT` / `custom_unlit`): routes `o.base` into additive emission, skips snow, projected decals, wetness darkening, and all sun/lamp/DDGI/IBL/coat/sheen lighting (zero dielectric Fresnel leak), outputting pure emission + aerial fog. |
 | `shading` | `Shading` object | none | Optional surface family (`standard`, `clearcoat`, `glass`, `skin`, `hair`, `fabric`, `foliage`, `eye`) and composable `coat`/`sheen`/`blendMask` slabs. |
 | `baseSurface` | `"surface"` asset ID | none | Optional imported `"surface"` asset sampled as incoming `p.base`, `p.normal`, `p.roughness`, `p.metallic`, `p.opacity`. |
@@ -541,7 +541,7 @@ o.opacity = 0.0;
 return o;
 ```
 
-The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. The frame stops before each such surface and copies the picture so far, so transparent surfaces behind it shift along with the scene and those in front of it stay where they are. Particles draw later and are not shifted. Each bending surface in view costs one copy of the picture and one more render pass. `family: "glass"` bends the view by its own index of refraction and ignores the call.
+The value is what the last call in the hook passed. A shift that would leave the frame fades out over the last 3% of it, and one that lands on something in front of the surface keeps the straight view. The frame stops before each such surface and copies the picture so far, so transparent surfaces behind it shift along with the scene and those in front of it stay where they are. Particles draw later and are not shifted. Both sides of a closed shape would read the same copy, so without `twoSided` the far side does not draw. With it, the side that draws last shows. Each bending surface in view costs one copy of the picture and one more render pass. `family: "glass"` bends the view by its own index of refraction and ignores the call.
 
 ### Bounded loops and `// oe:repeat`
 

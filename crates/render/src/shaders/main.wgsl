@@ -2923,13 +2923,13 @@ fn see_through(v:Varying)->Veiled{
        let straight=textureLoad(scene_color,vec2i(v.pos.xy),0).rgb;
        // A surface in front of this one is not behind it.
        let found=select(textureSampleLevel(scene_color,scene_filter,bent,0.).rgb,straight,scene_z(bent)>v.pos.z);
-       // The copy was taken right before this surface, so `straight` is what
-       // the blend finds here, smoke and glass included, and the shifted view
-       // takes its place. The blend needs some alpha to add it with.
-       let share=.98;
-       blend=1.-(1.-alpha)*share;
-       let light=(out.color.rgb*alpha+(found-straight*share)*(1.-alpha))/blend;
-       out.color=vec4f(clamp(light,vec3f(-65504.),vec3f(65504.)),out.color.a);
+       // The copy was taken right before this surface and holds the smoke and
+       // glass behind it. The shifted view replaces the picture. A difference
+       // from the straight view would show as a ghost where two sides of one
+       // surface lie over each other, since both read the same copy.
+       blend=1.;
+       let light=out.color.rgb*alpha+found*(1.-alpha);
+       out.color=vec4f(clamp(light,vec3f(0.),vec3f(65504.)),out.color.a);
    }
    var cover=alpha;
    if thin{

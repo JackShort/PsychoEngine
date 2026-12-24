@@ -350,8 +350,10 @@ fn oe_bend_scene(metres: vec2f) {
 }
 "#;
 
-/// Hands the shift that the surface asked for to the `transparent` entry point.
-const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;";
+/// Hands the shift that the surface asked for to the `transparent` entry point. The far side of a
+/// one-sided surface would shift the same copy of the picture once more, so it does not draw.
+const SCENE_BEND_WGSL: &str = "   bend=oe_scene_bend;
+   if (v.custom_mat.z&1u)==0u&&dot(facing,f.eye.xyz-v.p)<=0.{discard;}";
 
 const MAIN_SAMPLE_WGSL: &str = r#"
 fn oe_sample(slot: u32, uv: vec2f) -> OETexSample {

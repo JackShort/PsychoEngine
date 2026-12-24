@@ -2070,6 +2070,16 @@ fn headless_quad_fixture(
     quads: &[(&str, [f32; 4], f32, &str)], // (entity_id, [x0,y0,x1,y1], z, material_id)
 ) -> (Project, String, Vec<u8>, Vec<u8>) {
     let mut stream = Stream::default();
+    let pieces = quads.iter().map(|&(id, [x0, y0, x1, y1], z, material)| (id, push_quad(&mut stream, x0, y0, x1, y1, z), material)).collect();
+    headless_piece_fixture(materials, instances, stream, pieces)
+}
+
+fn headless_piece_fixture(
+    materials: BTreeMap<String, MaterialAsset>,
+    instances: BTreeMap<String, MaterialInstance>,
+    stream: Stream,
+    pieces: Vec<(&str, Piece, &str)>, // (entity_id, piece, material_id)
+) -> (Project, String, Vec<u8>, Vec<u8>) {
     let mut manifest = Manifest {
         version: 1,
         ..Default::default()
@@ -2083,8 +2093,7 @@ fn headless_quad_fixture(
             "Camera": {"target": [0, 0, 0], "fov": 50}
         }
     })];
-    for (idx, &(eid, [x0, y0, x1, y1], z, mat_id)) in quads.iter().enumerate() {
-        let piece = push_quad(&mut stream, x0, y0, x1, y1, z);
+    for (idx, (eid, piece, mat_id)) in pieces.into_iter().enumerate() {
         manifest.visuals.models.push(Model {
             source: "quad".into(),
             pieces: vec![piece],
@@ -2893,11 +2902,11 @@ fn gpu_translucent_surface_bends_the_opaque_scene() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_translucent_surface_bends_the_smoke_behind_it() {
-    let draw = |waves: usize, bend: f32| {
+    let draw = |waves: usize, bend: f32, closed: bool| {
         let mut mats = BTreeMap::new();
         let mut add = |name: &str, blend, body: &str| {
             let surface = Some(format!("var o = oe_surface(p); {body} return o;"));
-            mats.insert(name.to_string(), MaterialAsset { blend, two_sided: true, unlit: true, surface, ..Default::default() });
+            mats.insert(name.to_string(), MaterialAsset { blend, two_sided: name != "wave", unlit: true, surface, ..Default::default() });
         };
         // Bright stripes that would show through as light and dark ghosts, behind smoke that hides them.
         add("wall", BlendMode::Opaque, "o.base = vec3f(select(0.0, 1.0, fract(p.position.x * 2.0) > 0.5));");
@@ -2905,7 +2914,19 @@ fn gpu_translucent_surface_bends_the_smoke_behind_it() {
         add("wave", BlendMode::Translucent, &format!("oe_bend_scene(vec2f({bend:.3}, 0.0)); o.opacity = 0.0;"));
         let mut quads = vec![("wall", [-3., -3., 3., 3.], 0., "wall"), ("smoke", [-2., -2., 2., 2.], 0.3, "smoke")];
         quads.extend([("near", [-1., -1., 1., 1.], 0.5, "wave"), ("nearer", [-1., -1., 1., 1.], 0.6, "wave")].into_iter().take(waves));
-        let (p, manifest_text, base, code) = headless_quad_fixture(mats, BTreeMap::new(), &quads);
+        let mut stream = Stream::default();
+        let mut pieces: Vec<_> = quads.iter().map(|&(id, [x0, y0, x1, y1], z, material)| (id, push_quad(&mut stream, x0, y0, x1, y1, z), material)).collect();
+        if closed {
+            // The far side of a shell, drawn after the near one of the same piece.
+            let first = pieces.last().unwrap().1.first as usize;
+            let far = stream.vertices.len() as u32;
+            stream.vertices.extend([(-1., -1.), (-1., 1.), (1., 1.), (1., -1.)].map(|(x, y)| ModelVertex::new(vec3(x, y, 0.4), -Vec3::Z, vec2(x * 0.5 + 0.5, 0.5 - y * 0.5))));
+            stream.indices.extend([0, 1, 2, 0, 2, 3].map(|i| far + i));
+            let shell = Piece::measure(&stream, first).unwrap();
+            let near = &mut pieces.last_mut().unwrap().1;
+            *near = Piece { material: near.material.clone(), ..shell };
+        }
+        let (p, manifest_text, base, code) = headless_piece_fixture(mats, BTreeMap::new(), stream, pieces);
         let game = crate::Game::new(&serde_json::to_string(&p).unwrap(), &code).unwrap();
         let level = crate::Level { base, coarse: None };
         let mut r = crate::Renderer::open_headless(&game, &manifest_text, false, 128, 128, 1.0, false, None, None, None, level).unwrap();
@@ -2914,7 +2935,7 @@ fn gpu_translucent_surface_bends_the_smoke_behind_it() {
         let row = crate::render::native::wait(Some(&r.device), r.linear_pixels(40, 40, 48, 1)).unwrap();
         row.chunks(3).map(|p| p[1]).collect::<Vec<f32>>()
     };
-    let still = draw(1, 0.);
+    let still = draw(1, 0., false);
     let (dark, light) = (still[0], still[47]);
     assert!(light > dark * 2., "{dark} {light}");
     // The edge in the smoke stands at the middle of the row. A shift to the right brings it left.
@@ -2924,9 +2945,11 @@ fn gpu_translucent_surface_bends_the_smoke_behind_it() {
         }
         row.iter().position(|v| *v > (dark + light) * 0.5).unwrap()
     };
-    let [none, one, two] = [edge(&still), edge(&draw(1, 0.2)), edge(&draw(2, 0.2))];
+    let [none, one, two, shell] = [edge(&still), edge(&draw(1, 0.2, false)), edge(&draw(2, 0.2, false)), edge(&draw(1, 0.2, true))];
     // A fifth of a metre is 7.8 pixels at the first wave and 8.1 at the second.
-    println!("edge {none} {one} {two}");
+    println!("edge {none} {one} {two} {shell}");
+    // Both sides of a shell read one copy. Only the near one may shift it.
+    assert_eq!(shell, one);
     assert!(none.abs_diff(24) <= 1 && (none - one).abs_diff(8) <= 1 && (none - two).abs_diff(16) <= 2, "{none} {one} {two}");
 }
 
