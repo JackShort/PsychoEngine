@@ -1,0 +1,491 @@
+//! A busy scene for the mixer, without a device or a window.
+use super::{
+    desk::{self, Booth, Command, Desk, Feed, Knob, Mixing, Pace, Turn},
+    engine::{Clip, Engine, Generator, Source, Voice},
+    dsp::Param,
+    mixer::{Library, Mixer},
+    streamed::tests::{cook, song},
+};
+use crate::bundle::Bundle;
+use serde_json::{Value, json};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Counts what the current thread takes from the heap and gives back.
+struct Counting;
+thread_local!(static HEAP: Cell<[u64; 2]> = const { Cell::new([0; 2]) });
+fn count(slot: usize) {
+    let _ = HEAP.try_with(|h| {
+        let mut n = h.get();
+        n[slot] += 1;
+        h.set(n);
+    });
+}
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(0);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(0);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        count(0);
+        unsafe { System.realloc(at, layout, size) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        count(1);
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+/// How often `f` allocates and frees.
+pub fn heap<T>(f: impl FnOnce() -> T) -> (T, [u64; 2]) {
+    let before = HEAP.with(Cell::get);
+    let out = f();
+    let after = HEAP.with(Cell::get);
+    (out, [after[0] - before[0], after[1] - before[1]])
+}
+
+/// Streamed music, beds, synthesized cues, held engines and shots in 3D
+/// between three rooms, and voices that follow the game.
+pub struct Busy {
+    pub mixer: Mixer,
+    pub booth: Option<Booth>,
+    pub tick: u32,
+    dir: PathBuf,
+}
+impl Busy {
+    pub fn new(name: &str) -> Self {
+        let mut busy = Self::idle(name);
+        let (mixer, start) = (&mut busy.mixer, Instant::now());
+        while { let now = mixer.inspect("null"); now["graphs"]["ready"] != true || now["streams"].as_array().unwrap().len() < 2 } {
+            assert!(mixer.errors.is_empty(), "{:?}", mixer.errors);
+            assert!(start.elapsed() < Duration::from_secs(60), "audio loader timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        mixer.scene("playing", 1);
+        busy
+    }
+    /// Before anything is loaded.
+    fn idle(name: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        let dir = std::env::temp_dir().join(format!("pe-audio-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("audio")).unwrap();
+        let mut manifest = json!({"schema":1,"build":"busy","files":{}});
+        for (id, rate, frames, channels) in [("song", 44100, 44100 * 12, 2), ("steps", 48000, 48000, 1)] {
+            let bytes = cook(rate, &song(rate, frames, channels)).0;
+            let file = format!("audio/{id}.wav");
+            std::fs::write(dir.join(&file), &bytes).unwrap();
+            manifest["files"][file] = json!({"bytes":bytes.len(),"sha256":format!("{:x}", Sha256::digest(&bytes))});
+        }
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let library = Library::new(&Bundle::open(&dir).unwrap());
+        let room = |id: &str, x: i32, room: f64| json!({"id":id,"center":[x,1.5,0],"halfExtents":[6,3,8],"fade":1,"send":0.4,"room":room,"damping":0.4});
+        let config = json!({
+            "music": {"file":"song","gain":0.8},
+            "ambient": [{"preset":"wind","gain":0.4}, {"preset":"rain","gain":0.4}],
+            "voiceLimits": {"tracked":16,"active":96},
+            "cues": {"steps":{"file":"steps"}},
+            "parameters": {"rpm":{"min":0,"max":1,"default":0.2,"smoothMs":10}},
+            "graphs": {
+                "motor": {"continuous":true,"bus":"effects","gain":0.1,"fade":0.02,"nodes":[
+                    {"id":"tone","type":"oscillator","wave":"sawtooth","hz":{"parameter":"rpm","scale":320,"bias":110}},
+                    {"id":"filtered","type":"filter","input":"tone","hz":{"parameter":"rpm","scale":950,"bias":190}}]},
+                "shot": {"duration":0.6,"gain":0.2,"nodes":[
+                    {"id":"n","type":"noise","seed":3},
+                    {"id":"f","type":"filter","input":"n","hz":1800}]},
+                "bell": {"duration":0.8,"gain":0.2,"nodes":[{"id":"n","type":"oscillator","hz":660}]}
+            },
+            "graphMix": {"voices":64,"spatial":{"panning":"binaural"},"zones":[room("hall", 0, 0.5), room("vault", 12, 0.9), room("yard", -12, 0.3)]}
+        });
+        let (desk, booth) = desk::open(Engine::new(48000., 0.19));
+        let mut mixer = Mixer::new(config, Value::Null, desk, library, &Value::Null);
+        mixer.preload();
+        Self { mixer, booth: Some(booth), tick: 1, dir }
+    }
+    /// One tick of the game.
+    pub fn step(&mut self) {
+        let (state, events) = self.next();
+        self.mixer.update(self.tick, &state);
+        self.mixer.events(&events, self.tick, &Value::Null);
+    }
+    fn next(&mut self) -> (Value, Vec<Value>) {
+        self.tick += 1;
+        let (t, turn) = (self.tick, f64::from(self.tick) * 0.02);
+        let place = |i: u32| json!([f64::from(i * 7 % 30) - 15., 1.5, f64::from(i * 5 % 12) - 6.]);
+        let mut events = vec![];
+        let mut say = |detail: Value| events.push(json!({"kind":"audio","tick":t,"id":format!("{t}/{}", events.len()),"detail":detail}));
+        if t <= 25 {
+            say(json!({"cue":"motor","instance":format!("m{t}"),"at":place(t),"velocity":[1,0,0]}));
+        }
+        say(json!({"parameter":"rpm","value":0.5 + 0.4 * turn.sin()}));
+        say(json!({"move":format!("m{}", t % 24 + 2),"at":place(t % 24 + 2),"velocity":[0,0,1]}));
+        if t % 3 == 0 {
+            say(json!({"cue":"shot","at":place(t)}));
+        }
+        if t % 4 == 0 {
+            let cue = ["impact", "rim", "step", "whoosh", "pickup"][(t / 4 % 5) as usize];
+            say(json!({"cue":cue,"at":place(t + 3)}));
+        }
+        if t % 30 == 0 {
+            say(json!({"cue":"bell"}));
+        }
+        let cursors: serde_json::Map<String, Value> = (0..12u32)
+            .map(|i| {
+                let id = format!("walk{i}");
+                let row = json!({"playing":true,"instance":id,"cue":"steps","sourceRate":48000,"frames":48000,"rate":1,"loop":true,
+                    "generation":t / 120,"sourceSample":(t * 800 + i * 3000) % 48000,"tick":t,"at":place(i)});
+                (id, row)
+            })
+            .collect();
+        let state = json!({"camera":{"eye":[8. * turn.sin(),1.7,3. * turn.cos()],"target":[0,1.5,0],"roll":0},"tension":0.3,"soundCursors":cursors});
+        (state, events)
+    }
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+pub fn spread(mut of: Vec<f64>) -> String {
+    of.sort_by(f64::total_cmp);
+    let at = |q: f64| of[((of.len() - 1) as f64 * q) as usize];
+    format!("median {:.3}, 99 % {:.3}, worst {:.3} ms", at(0.5), at(0.99), at(1.))
+}
+
+/// `cargo test --release -p desktop -- --ignored --nocapture what_a_busy_scene_costs`
+#[test]
+#[ignore = "figures, not a check"]
+fn what_a_busy_scene_costs() {
+    use sha2::{Digest, Sha256};
+    let mut busy = Busy::new("costs");
+    let (mut held, mut hash) = (vec![], Sha256::new());
+    for size in [144usize, 240, 480] {
+        let (mut took, mut touched, mut most, mut calls) = (vec![], 0u64, [0; 2], 0u64);
+        let mut due = 0;
+        for _ in 0..600 {
+            let start = Instant::now();
+            busy.step();
+            held.push(start.elapsed().as_secs_f64() * 1000.);
+            due += 800;
+            while due >= size {
+                due -= size;
+                let mut out = vec![0f32; size * 2];
+                let start = Instant::now();
+                let ((), n) = heap(|| busy.booth.as_mut().unwrap().render(&mut out, 2));
+                took.push(start.elapsed().as_secs_f64() * 1000.);
+                calls += 1;
+                touched += u64::from(n != [0; 2]);
+                most = [most[0].max(n[0]), most[1].max(n[1])];
+                hash.update(bytemuck::cast_slice(&out));
+            }
+        }
+        println!("period of {} ms: {}; {touched} of {calls} touched the heap, up to {} allocations and {} frees", size / 48, spread(took), most[0], most[1]);
+    }
+    let report = busy.mixer.inspect("null");
+    println!("held by the game, per tick: {}", spread(held));
+    println!("voices {}, stream {}, dropped {}, errors {}", report["active"].as_array().unwrap().len(),
+        report["graphs"]["continuous"]["state"]["active"].as_array().map_or(0, Vec::len), report["dropped"], report["errors"]);
+    let start = Instant::now();
+    let _ = busy.mixer.inspect("null");
+    let inspect = start.elapsed();
+    let start = Instant::now();
+    busy.mixer.scene("paused", busy.tick);
+    println!("inspect {inspect:?}, pause {:?}", start.elapsed());
+    let start = Instant::now();
+    busy.mixer.scene("playing", busy.tick);
+    println!("resume {:?}, samples {:x}", start.elapsed(), hash.finalize());
+}
+
+/// The same scene as a film mixes it.
+#[test]
+#[ignore = "figures, not a check"]
+fn what_a_film_hears_of_a_busy_scene() {
+    use sha2::{Digest, Sha256};
+    let (mut busy, mut hash) = (Busy::idle("film"), Sha256::new());
+    busy.mixer.wait_ready().unwrap();
+    busy.mixer.offline_start(1, 512);
+    let mut out = vec![0f32; 1600];
+    for i in 0..900u64 {
+        let (state, events) = busy.next();
+        let cursors = state["soundCursors"].as_object();
+        busy.mixer.offline_tick(busy.tick, 512 + i * 800, &state["camera"], 0.3, cursors, &events, &Value::Null, i == 0);
+        busy.booth.as_mut().unwrap().render(&mut out, 2);
+        hash.update(bytemuck::cast_slice(&out));
+    }
+    let summary = busy.mixer.offline_summary();
+    println!("film samples {:x}, cues {}, late {}", hash.finalize(), summary["cues"], summary["late"]);
+}
+
+/// Opens the default device for a second, and plays silence.
+#[test]
+#[ignore = "figures, not a check"]
+fn what_the_device_asks_for() {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let device = cpal::default_host().default_output_device().expect("an output device");
+    let supported = device.default_output_config().unwrap();
+    println!("{:?}, buffers {:?}", supported.config(), supported.buffer_size());
+    let (channels, (tx, rx)) = (supported.channels() as usize, std::sync::mpsc::channel());
+    let mut last = Instant::now();
+    let stream = device
+        .build_output_stream(
+            &supported.config(),
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                out.fill(0.);
+                #[cfg(windows)]
+                let priority = unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                    GetThreadPriority(GetCurrentThread())
+                };
+                #[cfg(not(windows))]
+                let priority = 0;
+                let _ = tx.send((out.len() / channels, last.elapsed(), priority));
+                last = Instant::now();
+            },
+            |e| panic!("{e}"),
+            None,
+        )
+        .unwrap();
+    stream.play().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    drop(stream);
+    let calls: Vec<_> = rx.iter().collect();
+    println!("{} calls, first {:?}", calls.len(), &calls[..calls.len().min(4)]);
+    println!("then {}", spread(calls.iter().skip(2).map(|c| c.1.as_secs_f64() * 1000.).collect()));
+
+    let (mut output, mut desk) = super::Output::open(super::Mode::Device, 0.2);
+    std::thread::sleep(Duration::from_secs(1));
+    output.pump();
+    desk.ask();
+    println!("{}, {:.2} s, {} callbacks, {:?} gaps, frames ahead and batches waiting", output.state, desk.now(), desk.report.callbacks, desk.health());
+    output.lose_device();
+    let start = Instant::now();
+    while output.state != "running" || start.elapsed() < Duration::from_millis(50) {
+        output.pump();
+        assert!(start.elapsed() < Duration::from_secs(5), "{}", output.state);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("another device after {:?}", start.elapsed());
+    std::thread::sleep(Duration::from_millis(500));
+    desk.ask();
+    println!("{:.2} s, {} callbacks, {:?}", desk.now(), desk.report.callbacks, desk.health());
+    println!("scheduled as sound: {}", std::thread::spawn(desk::raise_mixing).join().unwrap());
+
+    let bank = render::SoundBank::new(r#"{"graphs":{"a":{"duration":0.1,"nodes":[{"id":"n","type":"noise","seed":1}]}},"graphMix":{"zones":[{"id":"z","center":[0,0,0],"halfExtents":[1,1,1],"fade":1,"send":1}]}}"#).unwrap();
+    let start = Instant::now();
+    let _room = Engine::zone(48000., &bank.impulse());
+    println!("the room of the graphs: {:?}", start.elapsed());
+}
+
+/// What the output library does with a device: a callback every `size` frames
+/// of `rate`. Returns the loudest sample of each period, and its longest time.
+fn device(mix: &Mixing, rate: f64, size: usize, periods: usize) -> (Vec<f32>, Duration, [u64; 2]) {
+    let mut feed = Feed::new(mix.shared.clone(), rate, 2);
+    mix.shared.pace(Pace::Device);
+    mix.shared.settle();
+    std::thread::spawn(move || {
+        let (mut out, mut loud) = (vec![0f32; size * 2], Vec::with_capacity(periods));
+        let (mut longest, mut touched) = (Duration::ZERO, [0; 2]);
+        let start = Instant::now();
+        for i in 0..periods {
+            let due = Duration::from_secs_f64((i * size) as f64 / rate);
+            while let Some(left) = due.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) {
+                if left > Duration::from_millis(2) { std::thread::sleep(Duration::from_millis(1)) } else { std::hint::spin_loop() }
+            }
+            let before = Instant::now();
+            let ((), n) = heap(|| feed.fill(&mut out, |v| v));
+            longest = longest.max(before.elapsed());
+            touched = [touched[0] + n[0], touched[1] + n[1]];
+            loud.push(out.iter().fold(0f32, |m, v| m.max(v.abs())));
+        }
+        (loud, longest, touched)
+    })
+    .join()
+    .unwrap()
+}
+/// A desk whose mix plays a held tone of 0.5 on every frame.
+fn tone() -> (Desk, Mixing) {
+    let mut engine = Engine::new(48000., 0.);
+    engine.bypass_limiter = true;
+    let (mut desk, booth) = desk::open(engine);
+    desk.set(Knob::Master, 1., 0);
+    desk.start(steady(1, 0));
+    desk.send();
+    (desk, booth.spawn())
+}
+fn steady(id: u64, start: u64) -> Voice {
+    let clip = Arc::new(Clip { channels: 1, rate: 48000., frames: 480, data: vec![0.5; 480] });
+    let source = Source::new(Generator::Clip { clip, position: 0., pitch: 1., looping: true }, start);
+    Voice { id, bus: 2, gain: Param::new(1.), placement: None, sources: vec![source] }
+}
+
+#[test]
+fn the_callback_uses_no_heap_and_goes_on_while_the_game_hangs() {
+    let dir = std::env::temp_dir().join(format!("pe-audio-hang-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"hang","files":{}}"#).unwrap();
+    let library = Library::new(&Bundle::open(&dir).unwrap());
+    let (desk, booth) = desk::open(Engine::new(48000., 0.));
+    let mut mixer = Mixer::new(json!({"ambient":{"preset":"wind"}}), Value::Null, desk, library, &Value::Null);
+    mixer.scene("playing", 1);
+    let mix = booth.spawn();
+    let shared = mix.shared.clone();
+    let sound = std::thread::spawn(move || device(&mix, 48000., 480, 100));
+    // The game stops for 50 ms at a time in the middle of a change.
+    let until = Instant::now() + Duration::from_millis(900);
+    while Instant::now() < until {
+        mixer.play("impact", &Value::Null);
+        mixer.hold(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+    let (loud, longest, touched) = sound.join().unwrap();
+    assert_eq!(touched, [0; 2], "the callback used the heap");
+    let gaps = shared.ring.gaps.load(std::sync::atomic::Ordering::Relaxed);
+    // Each hang is five periods long. A few gaps can come from a busy test computer.
+    assert!(gaps <= 5, "{gaps} of 100 callbacks found too little, the longest took {longest:?}");
+    assert!(loud.iter().skip(20).filter(|v| **v > 0.).count() >= 75, "{loud:?}");
+}
+
+#[test]
+fn nothing_is_lost_when_the_game_sends_more_than_fits() {
+    let mut engine = Engine::new(48000., 0.);
+    engine.bypass_limiter = true;
+    let (mut desk, mut booth) = desk::open(engine);
+    desk.set(Knob::Master, 1., 0);
+    for id in 1..=300 {
+        desk.start(steady(id, 0));
+        desk.turn(Knob::Gain(id), 0, Turn::Set(id as f32));
+        desk.send();
+    }
+    assert!(desk.health().2 > 200, "{:?}", desk.health());
+    for _ in 0..8 {
+        booth.render(&mut [0.; 256], 2);
+        desk.look();
+        desk.send();
+    }
+    assert_eq!(desk.health().2, 0);
+    let order: Vec<_> = booth.engine.voices.iter().map(|v| (v.id, v.gain.value)).collect();
+    assert_eq!(order, (1..=300).map(|id| (id, id as f32)).collect::<Vec<_>>());
+    // The game hears of each voice that ends, also when it looks late.
+    for id in 1..=300 {
+        desk.release(id, 0);
+    }
+    desk.send();
+    for _ in 0..50 {
+        booth.render(&mut [0.; 256], 2);
+    }
+    desk.look();
+    assert!((1..=300).all(|id| !desk.sounds(id)));
+}
+
+#[test]
+fn a_sound_that_comes_late_is_whole_and_a_loop_is_where_it_should_be() {
+    let mut engine = Engine::new(48000., 0.);
+    engine.render(&mut [0.; 2 * 1280], 2);
+    let ramp = Arc::new(Clip { channels: 1, rate: 48000., frames: 48000, data: (0..48000).map(|i| i as f32).collect() });
+    for (id, follows) in [(1, false), (2, true)] {
+        let mut voice = steady(id, 0);
+        let generator = Generator::Clip { clip: ramp.clone(), position: 100., pitch: 1., looping: follows };
+        voice.sources = vec![Source::new(generator, 80)];
+        voice.sources[0].stop = Some(5000);
+        voice.sources[0].follows = follows;
+        engine.apply(Command::Voice(voice));
+    }
+    let state = |i: usize| match &engine.voices[i].sources[0] {
+        Source { generator: Generator::Clip { position, .. }, start, stop, .. } => (*position, *start, *stop),
+        _ => unreachable!(),
+    };
+    assert_eq!(state(0), (100., 1280, Some(6200)));
+    assert_eq!(state(1), (1300., 80, Some(5000)));
+    assert_eq!(engine.report().late, 2);
+}
+
+#[test]
+fn another_device_takes_the_mix_at_its_own_pace_and_the_music_goes_on() {
+    let (mut desk, mix) = tone();
+    let began = Instant::now();
+    mix.shared.pace(Pace::Clock);
+    for (rate, size) in [(44100., 441), (96000., 700), (48000., 144), (192000., 1920)] {
+        desk.look();
+        let before = desk.frame;
+        let (loud, _, touched) = device(&mix, rate, size, 30);
+        assert_eq!(touched, [0; 2]);
+        // No gap between the frames of two rates: a held tone stays where it is.
+        assert!(loud.iter().skip(2).filter(|v| (**v - 0.5).abs() < 1e-6).count() >= 26, "{rate}: {loud:?}");
+        desk.look();
+        let (mixed, asked) = ((desk.frame - before) as f64, (size * 30) as f64 * 48000. / rate);
+        assert!(mixed >= asked - 256. && mixed <= asked + 9600., "{rate}: {mixed} for {asked}");
+        // The device is gone for a while.
+        mix.shared.pace(Pace::Clock);
+        std::thread::sleep(Duration::from_millis(60));
+        desk.look();
+        assert!(desk.frame as f64 > before as f64 + mixed + 1200., "{rate}: the music stood still");
+    }
+    assert!(desk.now() < began.elapsed().as_secs_f64() + 0.5);
+    // Held, the time stands still, and what the game sends still arrives.
+    mix.shared.pace(Pace::Held);
+    std::thread::sleep(Duration::from_millis(80));
+    desk.look();
+    let frame = desk.frame;
+    desk.set(Knob::Bus(2), 0.25, 0);
+    desk.send();
+    std::thread::sleep(Duration::from_millis(120));
+    desk.ask();
+    assert_eq!((desk.frame, desk.health().2), (frame, 0));
+    mix.shared.pace(Pace::Clock);
+    std::thread::sleep(Duration::from_millis(120));
+    desk.ask();
+    assert_eq!(desk.report.buses[2], 0.25);
+    assert!(desk.report.voices.iter().any(|v| v.id == 1));
+}
+
+#[test]
+fn a_mono_device_hears_both_sides_and_spare_channels_stay_silent() {
+    let (_desk, mix) = tone();
+    for (channels, heard) in [(1, vec![0.5]), (2, vec![0.5; 2]), (4, vec![0.5, 0.5, 0., 0.])] {
+        let mut feed = Feed::new(mix.shared.clone(), 48000., channels);
+        mix.shared.pace(Pace::Device);
+        mix.shared.settle();
+        let mut out = vec![9f32; 100 * channels];
+        feed.fill(&mut out, |v| v);
+        assert_eq!(&out[99 * channels..], &heard[..], "{channels} channels");
+        mix.shared.pace(Pace::Held);
+    }
+}
+
+/// `cargo test --release -p desktop -- --ignored --nocapture how_a_device_hears_a_busy_scene`
+#[test]
+#[ignore = "figures, not a check"]
+fn how_a_device_hears_a_busy_scene() {
+    for (size, stall) in [(144, 0), (240, 0), (480, 0), (144, 50), (240, 50), (480, 50)] {
+        let mut busy = Busy::new("device");
+        let mix = busy.booth.take().unwrap().spawn();
+        let shared = mix.shared.clone();
+        let periods = 48000 * 4 / size;
+        let sound = std::thread::spawn(move || device(&mix, 48000., size, periods));
+        let (mut held, start) = (vec![], Instant::now());
+        while !sound.is_finished() {
+            let before = Instant::now();
+            busy.step();
+            held.push(before.elapsed().as_secs_f64() * 1000.);
+            if stall > 0 && busy.tick % 10 == 0 {
+                busy.mixer.hold(Duration::from_millis(stall));
+            }
+            let due = Duration::from_secs_f64(f64::from(busy.tick) / 60.);
+            std::thread::sleep(due.saturating_sub(start.elapsed()));
+        }
+        let (_, longest, touched) = sound.join().unwrap();
+        let gaps = shared.ring.gaps.load(std::sync::atomic::Ordering::Relaxed);
+        println!("period of {} ms, game hangs {stall} ms: {gaps} gaps in {periods}, longest callback {longest:?}, heap {touched:?}, {:.1} ms ahead, game {}",
+            size / 48, shared.ring.ahead() as f64 / 48., spread(held));
+    }
+}

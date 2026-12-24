@@ -1,6 +1,7 @@
 //! Small signal blocks for the output graph: scheduled parameters, the two
 //! filters the page's adapter uses, a partitioned convolver for the rooms and
 //! the output limiter.
+use super::desk::Turn;
 use std::f32::consts::PI;
 
 /// A value that follows scheduled changes, like an `AudioParam`.
@@ -47,6 +48,14 @@ impl Param {
     }
     pub fn cancel(&mut self, at: u64) {
         self.events.retain(|e| e.0 < at);
+    }
+    pub fn turn(&mut self, at: u64, turn: Turn) {
+        match turn {
+            Turn::Cancel => self.cancel(at),
+            Turn::Set(v) => self.set(v, at),
+            Turn::Approach(v, seconds) => self.approach(v, at, seconds),
+            Turn::Line(v, end) => self.line(v, at, end),
+        }
     }
     /// The level this parameter is heading for once its schedule has run.
     #[cfg(test)]

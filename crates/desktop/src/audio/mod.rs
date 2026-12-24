@@ -1,6 +1,7 @@
-//! Native sound output. `engine` is the software mixer the device pulls
-//! from, `mixer` decides what plays, `graphs` hosts the engine's own sound
-//! bank. None of it feeds the simulation: sound follows published state.
+//! Native sound output. `engine` is the software mixer, `desk` carries the
+//! game's changes to it and its frames to the device, `mixer` decides what
+//! plays, `graphs` hosts the engine's own sound bank. None of it feeds the simulation: sound follows published state.
+pub mod desk;
 pub mod dsp;
 pub mod engine;
 pub mod graphs;
@@ -8,12 +9,15 @@ pub mod mixer;
 pub mod occlusion;
 pub mod streamed;
 pub mod tables;
+#[cfg(test)]
+mod load_tests;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use desk::{Booth, Desk, Feed, Mixing, Pace};
 use engine::Engine;
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -28,50 +32,15 @@ pub enum Mode {
     /// As `Null`, and the mix is written as a 16-bit WAV on exit.
     Dump(PathBuf),
 }
-/// The mixer at a device's rate. The device can change during a game, and the
-/// mixer keeps the rate it started with.
-struct Feed {
-    engine: Arc<Mutex<Engine>>,
-    /// Mixer frames per device frame.
-    step: f64,
-    at: f64,
-    ends: [Vec<f32>; 2],
-    block: Vec<f32>,
+/// Who mixes.
+enum Mix {
+    /// This thread, for a run without a device.
+    Here(Box<Booth>),
+    /// A thread of its own, ahead of the device.
+    Ahead(Mixing),
 }
-impl Feed {
-    fn new(engine: Arc<Mutex<Engine>>, rate: f64, channels: usize) -> Self {
-        let step = engine.lock().unwrap_or_else(|p| p.into_inner()).rate / rate;
-        Self { engine, step, at: 1., ends: [vec![0.; channels], vec![0.; channels]], block: vec![] }
-    }
-    fn fill(&mut self, out: &mut [f32]) {
-        let channels = self.ends[0].len();
-        let mut engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
-        if self.step == 1. {
-            return engine.render(out, channels);
-        }
-        let frames = out.len() / channels;
-        // `at` lies between the two ends. Mix every frame this block passes.
-        let need = (self.at + self.step * frames.saturating_sub(1) as f64).floor() as usize;
-        self.block.resize(need * channels, 0.);
-        engine.render(&mut self.block, channels);
-        let mut taken = 0;
-        for frame in out.chunks_exact_mut(channels) {
-            while self.at >= 1. {
-                self.ends.swap(0, 1);
-                self.ends[1].copy_from_slice(&self.block[taken * channels..][..channels]);
-                taken += 1;
-                self.at -= 1.;
-            }
-            for (o, (a, b)) in frame.iter_mut().zip(self.ends[0].iter().zip(&self.ends[1])) {
-                *o = a + (b - a) * self.at as f32;
-            }
-            self.at += self.step;
-        }
-    }
-}
-
 pub struct Output {
-    pub engine: Arc<Mutex<Engine>>,
+    mix: Mix,
     stream: Option<cpal::Stream>,
     /// `running`, `null`, or why no device could be opened.
     pub state: String,
@@ -85,16 +54,15 @@ pub struct Output {
     /// When to look for a device again.
     retry: Option<Instant>,
 }
-fn device(reverb: f32, mixer: Option<&Arc<Mutex<Engine>>>, stale: &Arc<AtomicBool>) -> Result<(cpal::Stream, Arc<Mutex<Engine>>), String> {
+fn default_device() -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
     let device = cpal::default_host().default_output_device().ok_or("no output device")?;
-    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    Ok((device, config))
+}
+fn connect((device, supported): (cpal::Device, cpal::SupportedStreamConfig), mix: &Mixing, stale: &Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
-    let channels = config.channels as usize;
-    let rate = config.sample_rate.0 as f64;
-    let engine = mixer.cloned().unwrap_or_else(|| Arc::new(Mutex::new(Engine::new(rate, reverb))));
-    let mut feed = Feed::new(engine.clone(), rate, channels);
-    let mut mix = Vec::<f32>::new();
+    let mut feed = Feed::new(mix.shared.clone(), config.sample_rate.0 as f64, config.channels as usize);
     let stale = stale.clone();
     let failed = move |e: cpal::StreamError| {
         render::journal::say(&format!("audio: {e}"));
@@ -105,33 +73,31 @@ fn device(reverb: f32, mixer: Option<&Arc<Mutex<Engine>>>, stale: &Arc<AtomicBoo
     };
     let stream = match format {
         cpal::SampleFormat::F32 => {
-            device.build_output_stream(&config, move |out: &mut [f32], _: &cpal::OutputCallbackInfo| feed.fill(out), failed, None)
+            device.build_output_stream(&config, move |out: &mut [f32], _: &cpal::OutputCallbackInfo| feed.fill(out, |v| v), failed, None)
         }
         cpal::SampleFormat::I16 => device.build_output_stream(
             &config,
-            move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                mix.resize(out.len(), 0.);
-                feed.fill(&mut mix);
-                out.iter_mut().zip(&mix).for_each(|(o, v)| *o = (v.clamp(-1., 1.) * 32767.) as i16);
-            },
+            move |out: &mut [i16], _: &cpal::OutputCallbackInfo| feed.fill(out, |v| (v.clamp(-1., 1.) * 32767.) as i16),
             failed,
             None,
         ),
         cpal::SampleFormat::U16 => device.build_output_stream(
             &config,
-            move |out: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                mix.resize(out.len(), 0.);
-                feed.fill(&mut mix);
-                out.iter_mut().zip(&mix).for_each(|(o, v)| *o = ((v.clamp(-1., 1.) * 0.5 + 0.5) * 65535.) as u16);
-            },
+            move |out: &mut [u16], _: &cpal::OutputCallbackInfo| feed.fill(out, |v| ((v.clamp(-1., 1.) * 0.5 + 0.5) * 65535.) as u16),
             failed,
             None,
         ),
         other => return Err(format!("unsupported sample format {other:?}")),
     }
     .map_err(|e| e.to_string())?;
-    stream.play().map_err(|e| e.to_string())?;
-    Ok((stream, engine))
+    // Have the first frames ready before the device asks for them.
+    mix.shared.pace(Pace::Device);
+    mix.shared.settle();
+    if let Err(e) = stream.play() {
+        mix.shared.pace(Pace::Clock);
+        return Err(e.to_string());
+    }
+    Ok(stream)
 }
 /// A WASAPI stream stays on the device it was opened for, while macOS moves
 /// one to the new default itself. Look for a new default once a second, off
@@ -154,47 +120,81 @@ fn follow_default(stale: &Arc<AtomicBool>) {
     });
 }
 impl Output {
-    pub fn open(mode: Mode, reverb: f32) -> Self {
+    /// The output, and the game's way to the mix.
+    pub fn open(mode: Mode, reverb: f32) -> (Self, Desk) {
         let stale = Arc::new(AtomicBool::new(false));
-        let mut retry = None;
-        let (stream, engine, state) = match &mode {
+        let (mut retry, mut stream) = (None, None);
+        let (mix, desk, state) = match &mode {
             Mode::Device => {
                 #[cfg(windows)]
                 follow_default(&stale);
-                match device(reverb, None, &stale) {
-                    Ok((stream, engine)) => (Some(stream), engine, "running".to_string()),
+                let device = default_device();
+                let rate = device.as_ref().map_or(48000., |(_, config)| config.sample_rate().0 as f64);
+                let (desk, booth) = desk::open(Engine::new(rate, reverb));
+                let mix = booth.spawn();
+                mix.shared.pace(Pace::Clock);
+                let state = match device.and_then(|d| connect(d, &mix, &stale)) {
+                    Ok(playing) => {
+                        stream = Some(playing);
+                        "running".to_string()
+                    }
                     Err(reason) => {
                         retry = Some(Instant::now() + Duration::from_secs(1));
-                        (None, Arc::new(Mutex::new(Engine::new(48000., reverb))), format!("unavailable: {reason}"))
+                        format!("unavailable: {reason}")
                     }
-                }
+                };
+                (Mix::Ahead(mix), desk, state)
             }
-            _ => (None, Arc::new(Mutex::new(Engine::new(48000., reverb))), "null".into()),
+            _ => {
+                let (desk, booth) = desk::open(Engine::new(48000., reverb));
+                (Mix::Here(Box::new(booth)), desk, "null".into())
+            }
         };
         let dump = match mode {
             Mode::Dump(path) => Some((path, vec![])),
             _ => None,
         };
-        Self { engine, stream, state, started: Instant::now(), paused: None, idle: 0., dump, stale, retry }
+        (Self { mix, stream, state, started: Instant::now(), paused: None, idle: 0., dump, stale, retry }, desk)
     }
     /// Leave the device and look for one again, as when it is unplugged.
     pub fn lose_device(&mut self) {
         self.stale.store(true, Ordering::Relaxed);
     }
-    /// Without a device the host keeps the audio clock moving itself.
+    /// Look after the device. Without one asked for, mix what is due.
     pub fn pump(&mut self) {
+        let mix = match &mut self.mix {
+            Mix::Ahead(mix) => mix,
+            Mix::Here(booth) => {
+                if self.paused.is_some() {
+                    return;
+                }
+                let due = ((self.started.elapsed().as_secs_f64() - self.idle) * booth.engine.rate) as u64;
+                // A stalled host does not owe more than a second.
+                let frames = due.saturating_sub(booth.engine.frame).min(booth.engine.rate as u64) as usize;
+                if frames == 0 {
+                    return;
+                }
+                let mut mix = vec![0f32; frames * 2];
+                booth.render(&mut mix, 2);
+                if let Some((_, pcm)) = &mut self.dump {
+                    // Ten minutes of stereo is the most a test run keeps.
+                    if pcm.len() < 48000 * 2 * 600 {
+                        pcm.extend_from_slice(&mix);
+                    }
+                }
+                return;
+            }
+        };
         if self.stale.swap(false, Ordering::Relaxed) && (self.stream.is_some() || self.retry.is_some()) {
             self.stream = None;
             self.state = "reconnecting".into();
             self.retry = Some(Instant::now() + Duration::from_millis(100));
-            self.take_clock();
+            // The music goes on meanwhile.
+            mix.shared.pace(if self.paused.is_some() { Pace::Held } else { Pace::Clock });
         }
-        if self.paused.is_some() {
-            return;
-        }
-        if self.retry.is_some_and(|at| at <= Instant::now()) {
-            match device(0., Some(&self.engine), &self.stale) {
-                Ok((stream, _)) => {
+        if self.paused.is_none() && self.retry.is_some_and(|at| at <= Instant::now()) {
+            match default_device().and_then(|d| connect(d, mix, &self.stale)) {
+                Ok(stream) => {
                     self.stream = Some(stream);
                     self.state = "running".into();
                     self.retry = None;
@@ -205,40 +205,20 @@ impl Output {
                 }
             }
         }
-        if self.stream.is_some() {
-            return;
-        }
-        let mut engine = self.engine.lock().unwrap_or_else(|p| p.into_inner());
-        let due = ((self.started.elapsed().as_secs_f64() - self.idle) * engine.rate) as u64;
-        // A stalled host does not owe the device more than a second.
-        let frames = due.saturating_sub(engine.frame).min(engine.rate as u64) as usize;
-        if frames == 0 {
-            return;
-        }
-        let mut mix = vec![0f32; frames * 2];
-        engine.render(&mut mix, 2);
-        if let Some((_, pcm)) = &mut self.dump {
-            // Ten minutes of stereo is the most a test run keeps.
-            if pcm.len() < 48000 * 2 * 600 {
-                pcm.extend_from_slice(&mix);
-            }
-        }
-    }
-    /// Go on from the frame the device reached.
-    fn take_clock(&mut self) {
-        let now = self.engine.lock().unwrap_or_else(|p| p.into_inner()).now();
-        self.idle = self.started.elapsed().as_secs_f64() - now;
-        if let Some(since) = &mut self.paused {
-            *since = Instant::now();
-        }
     }
     pub fn suspend(&mut self) {
         if let Some(stream) = &self.stream {
             let _ = stream.pause();
         }
+        if let Mix::Ahead(mix) = &self.mix {
+            mix.shared.pace(Pace::Held);
+        }
         self.paused.get_or_insert_with(Instant::now);
     }
     pub fn resume(&mut self) {
+        if let Mix::Ahead(mix) = &self.mix {
+            mix.shared.pace(if self.stream.is_some() { Pace::Device } else { Pace::Clock });
+        }
         if let Some(stream) = &self.stream {
             let _ = stream.play();
         }
@@ -268,35 +248,3 @@ impl Output {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn another_device_rate_takes_the_mixer_at_its_own_pace() {
-        for rate in [44100., 48000., 96000., 192000.] {
-            let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-            let mut feed = Feed::new(engine.clone(), rate, 2);
-            // Uneven blocks, as a device asks for them.
-            let mut asked = 0;
-            for frames in [480, 1, 441, 1056, 7].into_iter().cycle().take(400) {
-                feed.fill(&mut vec![0.; frames * 2]);
-                asked += frames;
-            }
-            let mixed = engine.lock().unwrap().frame as f64;
-            // The mixer works in blocks of 128 frames.
-            assert!((mixed - asked as f64 * 48000. / rate).abs() <= 130., "{rate}: {mixed} of {asked}");
-        }
-    }
-
-    #[test]
-    fn the_clock_goes_on_from_where_a_lost_device_stopped() {
-        let mut output = Output::open(Mode::Null, 0.);
-        output.engine.lock().unwrap().render(&mut vec![0.; 48000 * 2 * 3], 2);
-        output.take_clock();
-        std::thread::sleep(Duration::from_millis(60));
-        output.pump();
-        let now = output.engine.lock().unwrap().now();
-        assert!((3.05..3.6).contains(&now), "{now}");
-    }
-}

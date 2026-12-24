@@ -3,16 +3,14 @@
 //! sample clock (512-sample guard window, 800 samples per 60 Hz tick).
 use super::ProgressTracker;
 use crate::audio::{
+    desk,
     engine::Engine,
     mixer::{Library, Mixer, audio_config, clamp, heard, vector},
     occlusion::Occlusion,
 };
 use crate::bundle::Res;
 use serde_json::{Value, json};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Scheduling guard matching `tests/runtime/cinema-mix.mjs`. As whole blocks of 256 samples it
@@ -130,11 +128,11 @@ pub fn render_clip_audio(
         "ui": 1.0,
         "dialogue": 1.0,
     });
-    let engine = Arc::new(Mutex::new(Engine::new(f64::from(SAMPLE_RATE), reverb)));
+    let (desk, mut booth) = desk::open(Engine::new(f64::from(SAMPLE_RATE), reverb));
     let mut mixer = Mixer::new(
         config,
         prefs,
-        engine.clone(),
+        desk,
         library,
         &world["game"]["budgets"],
     );
@@ -165,7 +163,7 @@ pub fn render_clip_audio(
     let mut scratch = Vec::<f32>::new();
     let mut listener_count = 0u64;
 
-    let drain_frames = |count: u64,
+    let mut drain_frames = |count: u64,
                             rendered: &mut u64,
                             out: &mut Vec<f32>,
                             buf: &mut Vec<f32>| {
@@ -174,7 +172,7 @@ pub fn render_clip_audio(
         }
         let n = count as usize;
         buf.resize(n * 2, 0.0);
-        engine.lock().unwrap_or_else(|p| p.into_inner()).render(buf, 2);
+        booth.render(buf, 2);
         let seg_start = *rendered;
         let seg_end = seg_start + count;
         let copy_lo = seg_start.max(window_start);
@@ -269,6 +267,7 @@ pub fn render_clip_audio(
     }
 
     let (wav, peak, rms, clipped) = encode_wav_pcm16(&output_pcm)?;
+    booth.report();
     let mixed = mixer.offline_summary();
     let report = json!({
         "rate": SAMPLE_RATE,
@@ -345,10 +344,10 @@ mod tests {
         let bundle = crate::bundle::Bundle::open(&dir).unwrap();
         let library = Library::new(&bundle);
 
-        let engine = Arc::new(Mutex::new(Engine::new(f64::from(SAMPLE_RATE), 0.1)));
+        let (desk, mut booth) = desk::open(Engine::new(f64::from(SAMPLE_RATE), 0.1));
         let config = json!({"cues": {"hit": {"preset": "beep", "gain": 0.8}}});
         let prefs = json!({"sound": true, "volume": 0.82, "ambient": 1, "music": 1, "effects": 1, "ui": 1, "dialogue": 1});
-        let mut mixer = Mixer::new(config, prefs, engine.clone(), library, &Value::Null);
+        let mut mixer = Mixer::new(config, prefs, desk, library, &Value::Null);
         mixer.preload();
         mixer.wait_ready().unwrap();
         mixer.offline_start(0, GUARD_SAMPLES);
@@ -378,7 +377,7 @@ mod tests {
             mixer.offline_tick(t, frame, &cam, 0.0, None, &events, &Value::Null, t == 0);
             let step = SAMPLES_PER_TICK.min(need - rendered);
             buf.resize((step as usize) * 2, 0.0);
-            engine.lock().unwrap().render(&mut buf, 2);
+            booth.render(&mut buf, 2);
             let seg_start = rendered;
             let seg_end = seg_start + step;
             let lo = seg_start.max(GUARD_SAMPLES);
@@ -390,7 +389,7 @@ mod tests {
         }
         let rem = need - rendered;
         buf.resize((rem as usize) * 2, 0.0);
-        engine.lock().unwrap().render(&mut buf, 2);
+        booth.render(&mut buf, 2);
         out.extend_from_slice(&buf);
 
         let (wav, peak, rms, _clipped) = encode_wav_pcm16(&out).unwrap();

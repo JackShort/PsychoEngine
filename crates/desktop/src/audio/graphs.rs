@@ -1,6 +1,8 @@
 //! The engine's own sound graphs, as `web/audio-graphs.mjs` plays them:
 //! finite graphs are rendered once into clips off the main thread, and
-//! continuous graphs run in one Rust sound bank on the output callback.
+//! continuous graphs run in one Rust sound bank with the mix.
+use super::desk::{Desk, Knob, Turn};
+use super::dsp::Convolver;
 use super::engine::{BUSES, Clip, Engine, SOURCE_RATE, Stream};
 use super::mixer::{Decoded, Library, Meta, Mixer, REACH, Sustained, bus_index, clamp, spatial, vector};
 use render::SoundBank;
@@ -17,7 +19,7 @@ const PER_TICK: u64 = 800;
 pub struct Prepared {
     plan: Value,
     clips: Vec<(String, Arc<Clip>, Value)>,
-    impulse: Option<Vec<f32>>,
+    zone: Option<Convolver>,
     stream: Option<SoundBank>,
     /// The sound config, for a probe beside the game when the stream places sounds in 3D.
     config: String,
@@ -27,7 +29,7 @@ pub struct Prepared {
 fn parse(text: &str) -> Result<Value, String> {
     serde_json::from_str(text).map_err(|e| e.to_string())
 }
-fn synthesize(config: &Value, budgets: &Value, library: &Library) -> Result<Prepared, String> {
+fn synthesize(config: &Value, budgets: &Value, library: &Library, rate: f64) -> Result<Prepared, String> {
     let start = Instant::now();
     let text = config.to_string();
     let mut bank = SoundBank::new(&text)?;
@@ -88,6 +90,7 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library) -> Result<Prep
     if impulse.as_ref().map_or(0, |i| i.len() * 4) != wanted {
         return Err("Incomplete room response".into());
     }
+    let zone = impulse.map(|i| Engine::zone(rate, &i));
     // Under graphMix.spatial the stream also plays positional clips, so it
     // exists without a continuous graph and takes the clips baked here.
     let spatial = !plan["graphMix"]["spatial"].is_null();
@@ -105,14 +108,14 @@ fn synthesize(config: &Value, budgets: &Value, library: &Library) -> Result<Prep
     } else {
         None
     };
-    Ok(Prepared { plan, clips, impulse, stream, config: text, milliseconds: start.elapsed().as_secs_f64() * 1000. })
+    Ok(Prepared { plan, clips, zone, stream, config: text, milliseconds: start.elapsed().as_secs_f64() * 1000. })
 }
 /// Compile the graph bank once, off the main and output threads.
-pub fn load(config: Value, budgets: &Value, library: Library) -> Receiver<Result<Prepared, String>> {
+pub fn load(config: Value, budgets: &Value, library: Library, rate: f64) -> Receiver<Result<Prepared, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let budgets = budgets.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(synthesize(&config, &budgets, &library));
+        let _ = tx.send(synthesize(&config, &budgets, &library, rate));
     });
     rx
 }
@@ -170,8 +173,8 @@ pub struct Graphs {
     pub occlusion: Option<String>,
 }
 impl Graphs {
-    pub fn new(prepared: Prepared, e: &mut Engine) -> Self {
-        let Prepared { plan, clips, impulse, stream, config, milliseconds } = prepared;
+    pub fn new(prepared: Prepared, e: &mut Desk) -> Self {
+        let Prepared { plan, clips, zone, stream, config, milliseconds } = prepared;
         let live = plan["graphs"]
             .as_array()
             .into_iter()
@@ -179,16 +182,9 @@ impl Graphs {
             .filter(|g| g["continuous"] == true)
             .filter_map(|g| g["id"].as_str().map(String::from))
             .collect();
-        e.stream = stream.map(|bank| {
-            let mut stream = Stream::new(bank, e.rate, !plan["graphMix"]["spatial"].is_null());
-            stream.reset(e.frame);
-            stream
-        });
-        let room = impulse.is_some();
+        let room = zone.is_some();
+        e.install(stream.map(|bank| Stream::new(bank, e.rate, !plan["graphMix"]["spatial"].is_null())), zone);
         let tied = plan["graphMix"]["zones"].as_array().is_some_and(|zones| zones.iter().any(|z| !z["entity"].is_null()));
-        if let Some(impulse) = impulse {
-            e.set_zone(&impulse);
-        }
         Self {
             plan,
             clips: clips.into_iter().map(|(id, clip, info)| (id, (clip, info))).collect(),
@@ -212,23 +208,21 @@ impl Graphs {
             rooms: Value::Null,
             heard: 0,
             starts: VecDeque::new(),
-            occlusion: (e.stream.as_ref().is_some_and(|s| s.wide()) || tied).then_some(config),
+            occlusion: (e.wide() || tied).then_some(config),
         }
     }
     /// Switch to deterministic offline sample-accurate timing (zero real-time lead)
     /// and raise the stream queue capacity for long offline mixes.
-    pub fn set_offline(&mut self, e: &mut Engine) {
+    pub fn set_offline(&mut self, e: &mut Desk) {
         self.lead = 0;
-        if let Some(stream) = &mut e.stream {
-            stream.offline = true;
-        }
+        e.offline();
     }
     /// Schedule a listener update at an exact 48 kHz sample in offline mode.
-    pub fn listener_offline(&mut self, e: &mut Engine, camera: Option<&Value>, sample: u64) {
+    pub fn listener_offline(&mut self, e: &mut Desk, camera: Option<&Value>, sample: u64) {
         let time = sample as f64 / SOURCE_RATE;
         let eye = camera.and_then(|c| vector(&c["eye"]));
         let cut = camera.is_some_and(|c| c["cut"] == true);
-        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some())
+        if let (Some(camera), Some(_), true) = (camera, eye, e.has_stream())
             && !camera["target"].is_null()
         {
             let mut listener = json!({
@@ -240,9 +234,7 @@ impl Graphs {
             if !camera["up"].is_null() {
                 listener["up"] = camera["up"].clone();
             }
-            if let Some(stream) = &mut e.stream {
-                stream.queue(json!({"sample": sample, "listener": listener}));
-            }
+            e.row(json!({"sample": sample, "listener": listener}));
         }
         if !self.room {
             return;
@@ -250,16 +242,16 @@ impl Graphs {
         let (send, id) = self.zone_send(eye);
         let frame = e.at(time);
         if cut {
-            e.zone_send.set(send as f32, frame);
+            e.set(Knob::Zone, send as f32, frame);
         } else if self.last_send != Some(send) {
             // As in a film, the send is there by the tick that needs it.
-            e.zone_send.line(send as f32, e.frame, frame);
+            e.turn(Knob::Zone, e.frame, Turn::Line(send as f32, frame));
         }
         self.last_send = Some(send);
         self.zone = id;
     }
     /// Schedule a cue or control event at an exact offline time without real-time lookahead clamping.
-    pub fn play_offline(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64) {
+    pub fn play_offline(&mut self, m: &mut Mixer, e: &mut Desk, cue: Option<&str>, event: &Value, when: f64) {
         let mut clean = event.clone();
         if let Some(o) = clean.as_object_mut() {
             o.remove("clockTick");
@@ -286,10 +278,8 @@ impl Graphs {
     pub fn is_live(&self, cue: &str) -> bool {
         self.binding(cue).and_then(|b| b["graph"].as_str()).is_some_and(|g| self.live.contains(g))
     }
-    pub fn reset(&mut self, e: &mut Engine) {
-        if let Some(stream) = &mut e.stream {
-            stream.reset(e.frame);
-        }
+    pub fn reset(&mut self, e: &mut Desk) {
+        e.reset_stream();
         self.anchor = None;
         self.batch_tick = None;
         self.forget();
@@ -301,11 +291,9 @@ impl Graphs {
     }
     /// Commands queued before the bank was ready keep their separation:
     /// move the whole group so its earliest lands just ahead of the device.
-    pub fn settle(&mut self, e: &mut Engine) {
+    pub fn settle(&mut self, e: &mut Desk) {
         let soon = ((e.now() + 0.012) * SOURCE_RATE).round() as u64;
-        if let Some(stream) = &mut e.stream {
-            stream.shift(soon);
-        }
+        e.shift_rows(soon);
     }
     pub fn late(&mut self, m: &mut Mixer, cue: &str, tick: u64) {
         if self.binding(cue).is_some() {
@@ -357,7 +345,7 @@ impl Graphs {
         let shifted = t + event["offsetSamples"].as_f64().unwrap_or(0.) / SOURCE_RATE;
         ((now + 0.002).max(shifted) * SOURCE_RATE).round() / SOURCE_RATE
     }
-    fn reserve_with(&mut self, m: &mut Mixer, e: &mut Engine, priority: f64, t: f64, cue: &str) -> bool {
+    fn reserve_with(&mut self, m: &mut Mixer, e: &mut Desk, priority: f64, t: f64, cue: &str) -> bool {
         let limit = self.policy()["voices"].as_u64().unwrap_or(u64::MAX) as usize;
         let active: Vec<&Meta> = m.active.iter().filter(|v| v.graph.is_some() && !v.ending && v.until > t).collect();
         if active.len() < limit {
@@ -380,7 +368,7 @@ impl Graphs {
         true
     }
     /// Make room for one more graph voice, stealing a lower priority.
-    pub fn reserve(m: &mut Mixer, e: &mut Engine, priority: f64, t: f64, cue: &str) -> bool {
+    pub fn reserve(m: &mut Mixer, e: &mut Desk, priority: f64, t: f64, cue: &str) -> bool {
         let Some(mut graphs) = m.graphs.take() else {
             return true;
         };
@@ -388,7 +376,7 @@ impl Graphs {
         m.graphs = Some(graphs);
         free
     }
-    fn submit(&self, e: &mut Engine, cue: Option<&str>, event: &Value, time: f64, elapsed: Option<u64>) {
+    fn submit(&self, e: &mut Desk, cue: Option<&str>, event: &Value, time: f64, elapsed: Option<u64>) {
         let mut row = Map::new();
         row.insert("sample".into(), json!((time * SOURCE_RATE).round() as u64));
         row.insert("cue".into(), json!(cue));
@@ -408,25 +396,23 @@ impl Graphs {
                 None => json!({"sample":row["sample"],"instance":event["instance"].as_str().unwrap_or(cue),"obstruction":event["obstruction"]}),
             }
         });
-        if let Some(stream) = &mut e.stream {
-            stream.queue(Value::Object(row));
-            if let Some(obstruction) = obstruction {
-                stream.queue(obstruction);
-            }
+        e.row(Value::Object(row));
+        if let Some(obstruction) = obstruction {
+            e.row(obstruction);
         }
     }
     /// Start the stream again from what the game has going, each sound as far
     /// in as it has reached by now. One from a later tick belongs to a
     /// timeline the game has left.
-    pub fn rejoin(&mut self, m: &mut Mixer, e: &mut Engine, sounds: &[Sustained], parameters: &BTreeMap<String, (Value, i64)>) {
+    pub fn rejoin(&mut self, m: &mut Mixer, e: &mut Desk, sounds: &[Sustained], parameters: &BTreeMap<String, (Value, i64)>) {
         let (tick, now) = (m.tick as i64, e.now());
-        let Some(stream) = &mut e.stream else {
+        if !e.has_stream() {
             return;
-        };
-        let wide = stream.wide();
-        stream.reset(e.frame);
+        }
+        let wide = e.wide();
+        e.reset_stream();
         if wide && !self.rooms.is_null() {
-            stream.queue(json!({"sample":(now * SOURCE_RATE).round() as u64 + self.lead,"rooms":self.rooms}));
+            e.row(json!({"sample":(now * SOURCE_RATE).round() as u64 + self.lead,"rooms":self.rooms}));
         }
         self.starts.clear();
         let since = |from: i64, offset: i64| ((tick - from) * PER_TICK as i64 - offset).max(0) as u64;
@@ -456,11 +442,11 @@ impl Graphs {
     }
     /// `elapsed` source samples of a continuous sound or parameter change
     /// have already passed. Only `rejoin` starts one part way through.
-    pub fn play(&mut self, m: &mut Mixer, e: &mut Engine, cue: Option<&str>, event: &Value, when: f64, elapsed: Option<u64>) {
+    pub fn play(&mut self, m: &mut Mixer, e: &mut Desk, cue: Option<&str>, event: &Value, when: f64, elapsed: Option<u64>) {
         let tick = event["tick"].as_u64().unwrap_or(m.tick as u64);
         let now = e.now();
         let Some(cue) = cue else {
-            if e.stream.is_some() {
+            if e.has_stream() {
                 let t = self.time(event, now, when);
                 self.submit(e, None, event, t, elapsed);
             }
@@ -488,8 +474,8 @@ impl Graphs {
         // Under graphMix.spatial a clip with a position plays in the stream,
         // through the same 3D renderer as the offline mixer. When the stream
         // has failed it keeps the stereo panner below.
-        let placed = source.is_some() && !event["at"].is_null() && e.stream.as_ref().is_some_and(|s| s.wide() && s.error.is_none());
-        if placed || (e.stream.is_some() && self.live.contains(&graph)) {
+        let placed = source.is_some() && !event["at"].is_null() && e.wide() && !e.stream_failed();
+        if placed || (e.has_stream() && self.live.contains(&graph)) {
             let t = self.time(event, now, when);
             // Each placed clip is its own stream voice, named by the probe
             // beside the game when occlusion is on.
@@ -564,10 +550,8 @@ impl Graphs {
         };
         if at.is_none() {
             let frame = e.at(t);
-            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-                v.gain.cancel(0);
-                v.gain.set(gain as f32, frame);
-            }
+            e.cancel(Knob::Gain(id), 0);
+            e.set(Knob::Gain(id), gain as f32, frame);
         }
         m.file(e, id, &Decoded::Clip(clip), t, pitch, false);
         if BUSES[bus] == "dialogue" || def["duck"] == true {
@@ -589,8 +573,8 @@ impl Graphs {
     /// Rows a SoundProbe measured beside the game: {voice, obstruction}. A
     /// voice that has not started yet takes its first row as it starts, so
     /// it never opens clear and then closes.
-    pub fn obstruct(&self, e: &mut Engine, rows: &Value, at: f64) {
-        let (Some(rows), true) = (rows.as_array(), e.stream.is_some()) else {
+    pub fn obstruct(&self, e: &mut Desk, rows: &Value, at: f64) {
+        let (Some(rows), true) = (rows.as_array(), e.has_stream()) else {
             return;
         };
         for row in rows {
@@ -599,12 +583,10 @@ impl Graphs {
             };
             let (start, named) = self.starts.iter().find(|(k, ..)| k == voice).map_or((0., true), |s| (s.1, s.2));
             let target = if named { "voice" } else { "instance" };
-            if let Some(stream) = &mut e.stream {
-                stream.queue(json!({"sample":(at.max(start)*SOURCE_RATE).round() as u64,target:voice,"obstruction":obstruction}));
-            }
+            e.row(json!({"sample":(at.max(start)*SOURCE_RATE).round() as u64,target:voice,"obstruction":obstruction}));
         }
     }
-    pub fn start_loops(&mut self, m: &mut Mixer, e: &mut Engine, t: f64) {
+    pub fn start_loops(&mut self, m: &mut Mixer, e: &mut Desk, t: f64) {
         for bed in self.plan["loops"].as_array().cloned().unwrap_or_default() {
             let (name, b) = (bed["name"].as_str().unwrap_or_default(), &bed["binding"]);
             let Some(clip) = b["graph"].as_str().and_then(|g| self.clip(g)) else {
@@ -653,21 +635,21 @@ impl Graphs {
     /// Where a SoundProbe found the zones tied to an entity, `{rooms, room}`.
     /// The stream hears it with the listener of the same tick, so a frame
     /// shift moves both at once.
-    pub fn place(&mut self, e: &mut Engine, rows: &Value, sample: Option<u64>) {
+    pub fn place(&mut self, e: &mut Desk, rows: &Value, sample: Option<u64>) {
         let Some(row) = rows.as_array().into_iter().flatten().find(|r| r["rooms"].is_array()) else {
             return;
         };
         self.tied = row["room"].clone();
         self.rooms = row["rooms"].clone();
-        if let Some(stream) = e.stream.as_mut().filter(|s| s.wide()) {
-            stream.queue(json!({"sample":sample.unwrap_or(self.heard),"rooms":row["rooms"],"cut":row["cut"] == true}));
+        if e.wide() {
+            e.row(json!({"sample":sample.unwrap_or(self.heard),"rooms":row["rooms"],"cut":row["cut"] == true}));
         }
     }
     /// Move the stream's listener and the send into the zone room.
-    pub fn listener(&mut self, e: &mut Engine, camera: Option<&Value>, time: f64) {
+    pub fn listener(&mut self, e: &mut Desk, camera: Option<&Value>, time: f64) {
         let eye = camera.and_then(|c| vector(&c["eye"]));
         let cut = camera.is_some_and(|c| c["cut"] == true);
-        if let (Some(camera), Some(_), true) = (camera, eye, e.stream.is_some()) {
+        if let (Some(camera), Some(_), true) = (camera, eye, e.has_stream()) {
             if !camera["target"].is_null() {
                 let at = (e.now() * SOURCE_RATE).round() as u64 + self.lead;
                 let mut listener = json!({"eye":camera["eye"],"target":camera["target"],"roll":camera["roll"].as_f64().unwrap_or(0.),"cut":cut});
@@ -676,9 +658,7 @@ impl Graphs {
                 }
                 let sample = at.max((time * SOURCE_RATE).round() as u64);
                 self.heard = sample;
-                if let Some(stream) = &mut e.stream {
-                    stream.queue(json!({"sample":sample,"listener":listener}));
-                }
+                e.row(json!({"sample":sample,"listener":listener}));
             }
         }
         if !self.room {
@@ -687,29 +667,32 @@ impl Graphs {
         let (send, id) = self.zone_send(eye);
         let frame = e.at(time);
         if cut {
-            e.zone_send.set(send as f32, frame);
+            e.set(Knob::Zone, send as f32, frame);
         } else if self.last_send != Some(send) {
-            e.zone_send.approach(send as f32, frame, 0.035);
+            e.approach(Knob::Zone, send as f32, frame, 0.035);
         }
         self.last_send = Some(send);
         self.zone = id;
     }
     /// State of the stream that plays continuous and placed sounds.
-    pub fn continuous(&self, e: &Engine) -> Option<Value> {
-        e.stream.as_ref().map(|s| match &s.error {
+    pub fn continuous(&self, e: &Desk) -> Option<Value> {
+        e.has_stream().then_some(())?;
+        // Nothing is known of a stream before its first frames.
+        let Some(s) = &e.report.stream else { return Some(json!({"ready":true})) };
+        Some(match &s.error {
             Some(error) => json!({"ready":false,"error":error}),
-            None => json!({"ready":true,"state":parse(&s.inspect()).unwrap_or_default(),"deviceRate":e.rate,"late":s.late,"listenerLeadSamples":self.lead,"cursor":s.cursor}),
+            None => json!({"ready":true,"state":parse(&s.state).unwrap_or_default(),"deviceRate":e.rate,"late":s.late,"listenerLeadSamples":self.lead,"cursor":s.cursor}),
         })
     }
-    pub fn inspect(&self, e: &Engine, active: &[Meta]) -> Value {
+    pub fn inspect(&self, e: &Desk, active: &[Meta]) -> Value {
         let voices: Vec<Value> = active
             .iter()
             .filter(|v| v.graph.is_some())
             .map(|v| {
-                let voice = e.voices.iter().find(|x| x.id == v.id);
+                let voice = e.report.voices.iter().find(|x| x.id == v.id);
                 json!({"id":v.key,"cue":v.name,"graph":v.graph,"bus":BUSES[v.bus],"priority":v.priority,"start":v.start,
                     "end":if v.looping||!v.until.is_finite(){Value::Null}else{json!(v.until)},"looping":v.looping,"pitch":v.pitch,
-                    "gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map_or(0.,|p|p.pan.value),"at":v.at,"ending":v.ending})
+                    "gain":voice.map(|x|x.gain),"pan":voice.and_then(|x|x.pan).unwrap_or(0.),"at":v.at,"ending":v.ending})
             })
             .collect();
         let continuous = self.continuous(e);
@@ -719,7 +702,7 @@ impl Graphs {
             "limits":self.plan["limits"],"routing":self.policy(),"history":self.recent,"drops":self.drops,
             "continuous":continuous,"samples":self.plan["samples"],
             "clips":self.clips.iter().map(|(id,(_,info))|{let mut row=info.clone();row["id"]=json!(id);row}).collect::<Vec<_>>(),
-            "reverb":if self.room{json!({"zone":self.zone,"send":e.zone_send.value,"target":self.last_send,"impulseBytes":self.plan["impulseBytes"]})}else{Value::Null},
+            "reverb":if self.room{json!({"zone":self.zone,"send":e.report.zone,"target":self.last_send,"impulseBytes":self.plan["impulseBytes"]})}else{Value::Null},
             "active":voices,"meters":null,"scope":"peak after device limiting","physicalOutput":"unmeasured"})
     }
 }

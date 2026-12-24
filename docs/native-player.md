@@ -291,6 +291,8 @@ Not ported from the journey page: click to walk, the camera moving out from behi
 
 The player mixes at the output device's rate in Rust and hands the device interleaved samples. It follows the page's mixer: five buses (music, ambient, effects, dialogue, interface), music ducking under dialogue, room sends, zone reverb from the build's impulse response, a master gain and a limiter. Cue files are the build's PCM WAV files. Sound graphs and continuous streams come from the same `SoundBank` the page uses, rendered at 48 kHz and resampled when the device runs at another rate. The mix itself, spatialization and what the simulation asks to hear are unchanged.
 
+The mix has a thread of its own, which the system schedules as sound. It works 5 ms further ahead than the device asks for, so 15 ms for a device that takes 10 ms at a time. The device's callback only copies finished frames. It takes no lock and uses no heap, and a game that hangs does not interrupt the sound. When the callback finds too little, the mix moves another 5 ms ahead, up to 60. `inspect` counts these as `gaps` and shows `aheadFrames`. `lateVoices` counts sounds that reached the mix after their time. They start at once and keep their length, and a loop goes on where it should be. `waitingBatches` is what the game has changed and the mix has not taken yet. Nothing of it is lost.
+
 Audio imported with `settings.stream` stays compressed as block ADPCM or FLAC in memory. The player decodes the blocks it needs for a loop, a single effect or the selected range of a named cue. Streamed assets have their own size budget separate from PCM. The same [audio limits](audio.md) and the same three-second charge against the decode budget apply, and `inspect` lists the file under `streams`.
 
 Under `graphMix.spatial` the player behaves as the page does. The stream's 3D voices and zone returns are added after the room send. A finite clip with a position plays through the stream's 3D renderer, not the stereo panner. Its history row is marked `placed`. If the stream fails, the clip falls back to the stereo panner. When the bank has occlusion, the player runs `SoundProbe` next to the game. After each batch of game events it measures the positional voices from the listener's eye against the game's colliders. The stream then muffles each voice from its start. The probe only reads the game, so recordings and digests do not change.
@@ -541,7 +543,7 @@ The page shell's responsibilities, and what replaces each one:
 | `requestAnimationFrame`, frame pacing, fixed 60 Hz steps from a time carry | Redraw requests with the same cadence and step logic in `pacing.rs`. Wall-clock time only decides how many fixed steps to run. |
 | Keyboard, pointer, wheel, pointer lock, gamepad polling, touch | Window events and raw mouse motion mapped to browser key codes and the standard controller layout in `input.rs` and `main.rs`. |
 | Shell state machine, menus, settings, rebinding, notices | `platform.rs` for engine interface games, `journey.rs` for journey games. |
-| Web Audio graph, worklet for continuous sound | `audio/`: a software mixer shared with the device callback. |
+| Web Audio graph, worklet for continuous sound | `audio/`: a software mixer on its own thread, ahead of the device callback. |
 | `localStorage` and save generations | Files under the data folder, in `storage.rs`. |
 | Download and file picker for recordings | A file in `recordings/`, and drag and drop. |
 | Level streaming and background decoding | `levels.rs` with a loader thread. |

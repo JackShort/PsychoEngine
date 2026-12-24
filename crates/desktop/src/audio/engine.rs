@@ -1,7 +1,8 @@
 //! The output graph the page builds from Web Audio nodes, as one software
 //! mixer: voices into five buses, music ducking, room sends, master gain and
-//! the limiter. It runs on the device callback at the device's own rate.
+//! the limiter. It runs at the rate of the first device, on a thread of its own.
 //! Nothing here feeds the simulation.
+use super::desk::{Command, Knob, Report, StreamState, VoiceState};
 use super::dsp::{Biquad, Convolver, Limiter, Param, normalization, pan};
 use super::streamed::Playhead;
 use render::SoundBank;
@@ -110,6 +111,8 @@ pub struct Source {
     pub level: f32,
     pub wobble: Option<(f32, f32)>,
     pub pan: f32,
+    /// It belongs to a place in time. When it comes late, the start is skipped.
+    pub follows: bool,
     done: bool,
 }
 impl Source {
@@ -124,6 +127,7 @@ impl Source {
             level: 1.,
             wobble: None,
             pan: 0.,
+            follows: false,
             done: false,
         }
     }
@@ -315,12 +319,16 @@ pub struct Engine {
     /// Largest output sample since the engine was created.
     pub loudest: f32,
     pub callbacks: u64,
+    /// Voices that have come to their end since someone last took these.
+    pub ended: Vec<u64>,
+    /// Voices that came after their time.
+    late: u64,
 }
 
 impl Engine {
     pub fn new(rate: f64, reverb: f32) -> Self {
         // The same generator and decay as the page, so both rooms share a response.
-        let length = (3.77 * rate).floor() as usize;
+        let length = Self::noise_frames(rate);
         let mut seed = 0x7ab7u32;
         let noise: Vec<f32> = (0..length)
             .map(|_| {
@@ -360,24 +368,122 @@ impl Engine {
             peak: 0.,
             loudest: 0.,
             callbacks: 0,
+            ended: vec![],
+            late: 0,
         }
     }
-    pub fn now(&self) -> f64 {
-        self.frame as f64 / self.rate
+    pub fn noise_frames(rate: f64) -> usize {
+        (3.77 * rate).floor() as usize
     }
-    pub fn at(&self, seconds: f64) -> u64 {
-        (seconds.max(0.) * self.rate).round() as u64
+    pub fn apply(&mut self, command: Command) {
+        match command {
+            Command::Turn(knob, at, turn) => {
+                let param = match knob {
+                    Knob::Master => Some(&mut self.master),
+                    Knob::Bus(i) => Some(&mut self.bus[i]),
+                    Knob::Duck => Some(&mut self.duck),
+                    Knob::Zone => Some(&mut self.zone_send),
+                    Knob::Gain(id) | Knob::Pan(id) | Knob::Cutoff(id) => {
+                        self.voices.iter_mut().find(|v| v.id == id).and_then(|v| match (knob, &mut v.placement) {
+                            (Knob::Pan(_), Some(p)) => Some(&mut p.pan),
+                            (Knob::Cutoff(_), Some(p)) => Some(&mut p.cutoff),
+                            (Knob::Gain(_), _) => Some(&mut v.gain),
+                            _ => None,
+                        })
+                    }
+                };
+                if let Some(param) = param {
+                    param.turn(at, turn);
+                }
+            }
+            Command::Voice(voice) => self.start(voice),
+            Command::Release(id, at) => {
+                let from = self.frame.max(at);
+                let stop = from + (0.084 * self.rate).round() as u64;
+                if let Some(v) = self.voices.iter_mut().find(|v| v.id == id) {
+                    v.gain.cancel(from);
+                    v.gain.approach(0., from, 0.018);
+                    for s in &mut v.sources {
+                        s.stop = Some(s.stop.map_or(stop, |old| old.min(stop)));
+                    }
+                }
+            }
+            Command::Remove(id) => self.voices.retain(|v| v.id != id),
+            Command::Install(stream, zone) => {
+                self.stream = stream.map(|s| *s);
+                if let Some(stream) = &mut self.stream {
+                    stream.reset(self.frame);
+                }
+                self.zone = zone.map(|z| *z);
+            }
+            Command::ResetStream => {
+                if let Some(stream) = &mut self.stream {
+                    stream.reset(self.frame);
+                }
+            }
+            Command::Row(row) => {
+                if let Some(stream) = &mut self.stream {
+                    stream.queue(row);
+                }
+            }
+            Command::ShiftRows(soon) => {
+                if let Some(stream) = &mut self.stream {
+                    stream.shift(soon);
+                }
+            }
+            Command::Offline => {
+                self.bypass_limiter = true;
+                if let Some(stream) = &mut self.stream {
+                    stream.offline = true;
+                }
+            }
+        }
     }
-    pub fn noise_seconds(&self) -> f64 {
-        self.noise.len() as f64 / self.rate
+    /// A voice that the game sent too late starts now and keeps its length. A
+    /// loop or a sound that follows the game goes on where it should be.
+    fn start(&mut self, mut voice: Voice) {
+        let first = voice.sources.iter().map(|s| s.start).min().unwrap_or(self.frame);
+        let late = self.frame.saturating_sub(first);
+        if late > 0 {
+            self.late += 1;
+            for s in &mut voice.sources {
+                if s.follows {
+                    let missed = self.frame.saturating_sub(s.start) as f64 / self.rate;
+                    match &mut s.generator {
+                        Generator::Clip { clip, position, pitch, .. } => *position += missed * *pitch * clip.rate,
+                        Generator::Stream { playhead, position, pitch, .. } => *position += missed * *pitch * playhead.stream.rate,
+                        _ => {}
+                    }
+                    continue;
+                }
+                s.start += late;
+                s.stop = s.stop.map(|stop| stop + late);
+            }
+        }
+        self.voices.push(voice);
     }
-    pub fn reduction(&self) -> f32 {
-        self.limiter.reduction
+    pub fn report(&self) -> Report {
+        Report {
+            peak: self.peak,
+            loudest: self.loudest,
+            reduction: self.limiter.reduction,
+            callbacks: self.callbacks,
+            master: self.master.value,
+            buses: std::array::from_fn(|i| self.bus[i].value),
+            zone: self.zone_send.value,
+            late: self.late,
+            voices: self
+                .voices
+                .iter()
+                .map(|v| VoiceState { id: v.id, gain: v.gain.value, pan: v.placement.as_ref().map(|p| p.pan.value), layers: v.sources.len() })
+                .collect(),
+            stream: self.stream.as_ref().map(|s| StreamState { error: s.error.clone(), state: s.inspect(), late: s.late, cursor: s.cursor }),
+        }
     }
     /// A 48 kHz true-stereo response, scaled in time to this device with
     /// its area preserved. Used unnormalized, as the page does.
-    pub fn set_zone(&mut self, impulse: &[f32]) {
-        let scale = self.rate / SOURCE_RATE;
+    pub fn zone(rate: f64, impulse: &[f32]) -> Convolver {
+        let scale = rate / SOURCE_RATE;
         let frames = impulse.len() / 4;
         let length = (frames as f64 * scale).ceil() as usize;
         let mut response = vec![0f32; length * 4];
@@ -392,7 +498,7 @@ impl Engine {
                 }
             }
         }
-        self.zone = Some(Convolver::new(&response, 4, 1.));
+        Convolver::new(&response, 4, 1.)
     }
     fn voice(&mut self, voice: &mut Voice, count: usize) {
         let (rate, start) = (self.rate, self.frame);
@@ -524,7 +630,13 @@ impl Engine {
             self.voice(voice, n);
         }
         // A voice lives until its last source has finished.
-        voices.retain(|v| !v.sources.is_empty());
+        let ended = &mut self.ended;
+        voices.retain(|v| {
+            if v.sources.is_empty() {
+                ended.push(v.id);
+            }
+            !v.sources.is_empty()
+        });
         voices.append(&mut self.voices);
         self.voices = voices;
         let (mut room_l, mut room_r) = (vec![0f32; n], vec![0f32; n]);

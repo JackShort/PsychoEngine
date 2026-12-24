@@ -75,14 +75,14 @@ impl Playhead {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use codec::{ADPCM_HEADER as HEADER, ADPCM_MOVES as MOVES, ADPCM_STEPS as STEPS};
     const BLOCK: usize = codec::ADPCM_BLOCK as usize;
 
     /// The cooker's layout and arithmetic, as tests/unit/audio-stream.mjs writes
     /// it. Returns the file and what it decodes to, one vector per channel.
-    fn cook(rate: u32, pcm: &[Vec<i16>]) -> (Vec<u8>, Vec<Vec<f32>>) {
+    pub fn cook(rate: u32, pcm: &[Vec<i16>]) -> (Vec<u8>, Vec<Vec<f32>>) {
         let (n, frames) = (pcm.len(), pcm[0].len());
         let blocks = frames.div_ceil(BLOCK);
         let mut file = vec![0u8; HEADER + blocks * 1024 * n];
@@ -138,7 +138,7 @@ mod tests {
         }
         (file, decoded)
     }
-    fn song(rate: u32, frames: usize, channels: usize) -> Vec<Vec<i16>> {
+    pub fn song(rate: u32, frames: usize, channels: usize) -> Vec<Vec<i16>> {
         (0..channels)
             .map(|c| {
                 (0..frames)

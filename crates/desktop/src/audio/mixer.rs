@@ -1,6 +1,7 @@
 //! What plays and when: the `Mixer` of `web/audio.mjs`. The simulation
 //! timestamps cues, the device clock plays them, and seeking resets both.
-use super::engine::{BUSES, Clip, Engine, Envelope, Generator, Placement, Source, Voice, Wave};
+use super::desk::{Desk, Knob};
+use super::engine::{BUSES, Clip, Envelope, Generator, Placement, Source, Voice, Wave};
 use super::graphs::{self, Graphs};
 use super::streamed::{Encoded, Playhead, stream_info};
 use super::tables::{self, Layer};
@@ -8,7 +9,7 @@ use crate::bundle::{Bundle, Pin, Reader};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex, mpsc::Receiver},
+    sync::{Arc, mpsc::Receiver},
 };
 
 pub fn clamp(v: f64, lo: f64, hi: f64) -> f64 {
@@ -120,6 +121,7 @@ impl Allowance {
     }
 }
 
+const STOPPED: &str = "The sound mixer stopped after a fault";
 fn over_budget(reason: String) -> String {
     format!("Audio budget exceeded: {reason} (raise the audio limits in game.budgets.assets)")
 }
@@ -397,7 +399,8 @@ impl Decoded {
 }
 
 pub struct Mixer {
-    pub engine: Arc<Mutex<Engine>>,
+    /// The way to the mix. Away while a call changes it.
+    desk: Option<Desk>,
     pub config: Value,
     pub prefs: Prefs,
     files: HashMap<String, Decoded>,
@@ -471,7 +474,7 @@ pub struct Counters {
 }
 
 impl Mixer {
-    pub fn new(config: Value, prefs: Value, engine: Arc<Mutex<Engine>>, library: Library, budgets: &Value) -> Self {
+    pub fn new(config: Value, prefs: Value, desk: Desk, library: Library, budgets: &Value) -> Self {
         let max_voices = world::audio::MAX_VOICES as f64;
         let limit = |key: &str, default: f64| {
             clamp(config["voiceLimits"][key].as_f64().unwrap_or(default), 1., max_voices) as usize
@@ -485,7 +488,7 @@ impl Mixer {
             budget: (limit("tracked", 32.), limit("active", 44.)),
             music: options(&config["music"]),
             ambient,
-            engine,
+            desk: Some(desk),
             prefs: Prefs(prefs),
             files: HashMap::new(),
             loading: None,
@@ -526,7 +529,8 @@ impl Mixer {
             config,
         };
         if wants_graphs {
-            this.graph_load = Some(graphs::load(this.config.clone(), budgets, this.library.clone()));
+            let rate = this.desk.as_ref().map_or(48000., |d| d.rate);
+            this.graph_load = Some(graphs::load(this.config.clone(), budgets, this.library.clone(), rate));
         }
         this.settings();
         this
@@ -577,7 +581,7 @@ impl Mixer {
         });
     }
     /// Take finished decodes and a finished graph bank. Called every frame.
-    fn collect(&mut self, e: &mut Engine) {
+    fn collect(&mut self, e: &mut Desk) {
         let mut restart = false;
         if let Some(rx) = &self.loading {
             let done: Vec<_> = rx.try_iter().collect();
@@ -630,15 +634,27 @@ impl Mixer {
             self.start_loops(e);
         }
         // A voice lives in the engine until its last source has ended.
-        self.active.retain(|m| e.voices.iter().any(|v| v.id == m.id));
+        self.active.retain(|m| e.sounds(m.id));
         let active = &self.active;
         self.instances.retain(|_, id| active.iter().any(|m| m.id == *id));
     }
-    fn with<T>(&mut self, f: impl FnOnce(&mut Self, &mut Engine) -> T) -> T {
-        let shared = self.engine.clone();
-        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
-        self.collect(&mut e);
-        f(self, &mut e)
+    fn with<T>(&mut self, f: impl FnOnce(&mut Self, &mut Desk) -> T) -> T {
+        self.at_desk(|m, e| {
+            m.collect(e);
+            f(m, e)
+        })
+    }
+    /// What `f` changes is heard at once, and nothing waits meanwhile.
+    fn at_desk<T>(&mut self, f: impl FnOnce(&mut Self, &mut Desk) -> T) -> T {
+        let mut e = self.desk.take().expect("the mixer is at its desk already");
+        e.look();
+        let out = f(self, &mut e);
+        e.send();
+        if e.stopped() && !self.errors.iter().any(|e| e == STOPPED) {
+            self.errors.push(STOPPED.into());
+        }
+        self.desk = Some(e);
+        out
     }
     fn usable(&self) -> bool {
         self.prefs.sound() && self.live
@@ -649,9 +665,9 @@ impl Mixer {
     pub fn settings(&mut self) {
         self.with(|m, e| {
             let t = e.frame;
-            e.master.approach(if m.prefs.sound() { m.prefs.level("volume", 0.76) as f32 } else { 0. }, t, 0.022);
+            e.approach(Knob::Master, if m.prefs.sound() { m.prefs.level("volume", 0.76) as f32 } else { 0. }, t, 0.022);
             for (i, name) in BUSES.iter().enumerate() {
-                e.bus[i].approach(m.prefs.level(name, 1.) as f32, t, 0.04);
+                e.approach(Knob::Bus(i), m.prefs.level(name, 1.) as f32, t, 0.04);
             }
             if !m.prefs.sound() {
                 m.stop(e, false);
@@ -700,7 +716,7 @@ impl Mixer {
     fn meta(&mut self, id: u64) -> Option<&mut Meta> {
         self.active.iter_mut().find(|m| m.id == id)
     }
-    fn stop(&mut self, e: &mut Engine, keep_tail: bool) {
+    fn stop(&mut self, e: &mut Desk, keep_tail: bool) {
         self.running = false;
         for id in std::mem::take(&mut self.instances).into_values() {
             self.stop_cursor(e, id);
@@ -714,8 +730,8 @@ impl Mixer {
         self.lagging |= !(self.sustained.is_empty() && self.parameters.is_empty());
         if !keep_tail {
             let t = e.frame;
-            e.duck.cancel(t);
-            e.duck.approach(1., t, 0.09);
+            e.cancel(Knob::Duck, t);
+            e.approach(Knob::Duck, 1., t, 0.09);
         }
         let ids: Vec<u64> = self
             .active
@@ -727,37 +743,25 @@ impl Mixer {
             self.release(e, id, 0.);
         }
     }
-    pub fn release(&mut self, e: &mut Engine, id: u64, at: f64) {
+    pub fn release(&mut self, e: &mut Desk, id: u64, at: f64) {
         let Some(meta) = self.meta(id).filter(|m| !m.ending) else {
             return;
         };
         meta.ending = true;
-        let t = e.frame.max(e.at(at));
-        let stop = t + e.at(0.084);
-        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-            v.gain.cancel(t);
-            v.gain.approach(0., t, 0.018);
-            for s in &mut v.sources {
-                s.stop = Some(s.stop.map_or(stop, |old| old.min(stop)));
-            }
-        }
+        e.release(id, e.at(at));
     }
-    fn locate(&self, e: &mut Engine, id: u64, smooth: f32) {
+    fn locate(&self, e: &mut Desk, id: u64, smooth: f32) {
         let Some(meta) = self.active.iter().find(|m| m.id == id) else {
             return;
         };
         let p = spatial(meta.at, self.camera.as_ref(), meta.range);
         let (t, rate) = (e.frame, e.rate);
-        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-            v.gain.approach((meta.level * p.gain) as f32, t, smooth);
-            if let Some(place) = &mut v.placement {
-                place.pan.approach(p.pan as f32, t, smooth);
-                place.cutoff.approach(p.hz.min(rate * 0.48) as f32, t, smooth);
-            }
-        }
+        e.approach(Knob::Gain(id), (meta.level * p.gain) as f32, t, smooth);
+        e.approach(Knob::Pan(id), p.pan as f32, t, smooth);
+        e.approach(Knob::Cutoff(id), p.hz.min(rate * 0.48) as f32, t, smooth);
     }
     /// Open a voice on a bus, stealing a quieter one when the mix is full.
-    pub fn voice(&mut self, e: &mut Engine, mut meta: Meta) -> Option<u64> {
+    pub fn voice(&mut self, e: &mut Desk, mut meta: Meta) -> Option<u64> {
         let limit = self.budget.1;
         if self.active.len() >= limit {
             if self.active.len() >= limit + 8 {
@@ -783,7 +787,7 @@ impl Mixer {
         self.next_id += 1;
         meta.id = id;
         let placed = spatial(meta.at, self.camera.as_ref(), meta.range);
-        e.voices.push(Voice {
+        e.start(Voice {
             id,
             bus: meta.bus,
             gain: super::dsp::Param::new(0.),
@@ -795,13 +799,8 @@ impl Mixer {
         self.locate(e, id, smooth);
         Some(id)
     }
-    fn add(e: &mut Engine, id: u64, source: Source) {
-        if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-            v.sources.push(source);
-        }
-    }
     /// One synthesized layer of a preset, a custom cue or a score step.
-    fn layer(&self, e: &mut Engine, id: u64, a: &Layer, time: f64, pitch: f64) {
+    fn layer(&self, e: &mut Desk, id: u64, a: &Layer, time: f64, pitch: f64) {
         let t = time + clamp(a.start, 0., 5.);
         let length = clamp(a.duration, 0.018, 300.);
         let limit = (e.rate * 0.48).min(16400.);
@@ -824,9 +823,9 @@ impl Mixer {
         source.envelope = Some(Envelope { attack, peak: clamp(a.gain, 0., 1.) as f32, decay: (length - attack) / 5.7 });
         source.pan = clamp(a.pan, -1., 1.) as f32;
         source.stop = Some(e.at(t + length + 0.024));
-        Self::add(e, id, source);
+        e.add(id, source);
     }
-    pub fn file(&self, e: &mut Engine, id: u64, file: &Decoded, time: f64, pitch: f64, looping: bool) {
+    pub fn file(&self, e: &mut Desk, id: u64, file: &Decoded, time: f64, pitch: f64, looping: bool) {
         // Looping beds join the simulation clock. One-shots start at frame zero.
         let elapsed = self.tick as f64 / 60. * pitch;
         let offset = match file {
@@ -834,10 +833,11 @@ impl Mixer {
             Decoded::Clip(c) => elapsed % c.duration(),
             Decoded::Stream(s) => ((elapsed * s.rate).floor() % s.frames as f64) / s.rate,
         };
-        let generator = file.generator(offset, pitch, looping);
-        Self::add(e, id, Source::new(generator, e.at(time)));
+        let mut source = Source::new(file.generator(offset, pitch, looping), e.at(time));
+        source.follows = looping;
+        e.add(id, source);
     }
-    fn texture(&self, e: &mut Engine, id: u64, parts: &[tables::Bed], t: f64) {
+    fn texture(&self, e: &mut Desk, id: u64, parts: &[tables::Bed], t: f64) {
         for (i, &(kind, hz, level, pan, speed, depth)) in parts.iter().enumerate() {
             let generator = if kind == "noise" {
                 let offset = (0.53 * i as f64 + self.tick as f64 / 60.) % e.noise_seconds();
@@ -850,16 +850,16 @@ impl Mixer {
             source.level = level as f32;
             source.wobble = Some((speed as f32, depth as f32));
             source.pan = pan as f32;
-            Self::add(e, id, source);
+            e.add(id, source);
         }
     }
-    pub fn duck(e: &mut Engine, level: f64, t: f64, back: f64) {
+    pub fn duck(e: &mut Desk, level: f64, t: f64, back: f64) {
         let at = e.at(t);
-        e.duck.cancel(at);
-        e.duck.approach(level as f32, at, 0.036);
+        e.cancel(Knob::Duck, at);
+        e.approach(Knob::Duck, level as f32, at, 0.036);
         if back.is_finite() {
             let at = e.at(back);
-            e.duck.approach(1., at, 0.285);
+            e.approach(Knob::Duck, 1., at, 0.285);
         }
     }
     fn remember(&mut self, row: Value) {
@@ -886,7 +886,7 @@ impl Mixer {
     }
     /// A named voice follows the last authoritative game snapshot.
     /// Rewinding, muting and correction do not issue gameplay events.
-    fn cursor_voice(&mut self, e: &mut Engine, row: &Value, t: f64) -> Option<u64> {
+    fn cursor_voice(&mut self, e: &mut Desk, row: &Value, t: f64) -> Option<u64> {
         if row["playing"] != true || !self.usable() {
             return None;
         }
@@ -925,13 +925,12 @@ impl Mixer {
         meta.order = self.counters.scheduled as i64;
         let id = self.voice(e, meta)?;
         if at.is_none() {
-            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-                v.gain.cancel(0);
-                v.gain.set(gain as f32, e.frame.max((t * e.rate).round() as u64));
-            }
+            e.cancel(Knob::Gain(id), 0);
+            e.set(Knob::Gain(id), gain as f32, e.frame.max((t * e.rate).round() as u64));
         }
-        let generator = clip.generator(offset, rate, looping);
-        Self::add(e, id, Source::new(generator, e.at(t)));
+        let mut source = Source::new(clip.generator(offset, rate, looping), e.at(t));
+        source.follows = true;
+        e.add(id, source);
         if BUSES[bus] == "dialogue" || def["duck"] == true {
             if let Some(m) = self.meta(id) {
                 m.duck = true;
@@ -945,17 +944,17 @@ impl Mixer {
             "sourceSample":row["sourceSample"],"sourceFraction":row["sourceFraction"],"duration":if end.is_finite(){json!(end-t)}else{Value::Null}}));
         Some(id)
     }
-    fn stop_cursor(&mut self, e: &mut Engine, id: u64) {
+    fn stop_cursor(&mut self, e: &mut Desk, id: u64) {
         let now = e.frame;
         if self.meta(id).is_some_and(|m| m.duck) {
-            e.duck.cancel(now);
-            e.duck.approach(1., now, 0.09);
+            e.cancel(Knob::Duck, now);
+            e.approach(Knob::Duck, 1., now, 0.09);
         }
         // A seek replaces the old voice with no overlap or one-shot tail.
-        e.voices.retain(|v| v.id != id);
+        e.remove(id);
         self.active.retain(|m| m.id != id);
     }
-    fn sync_cursors(&mut self, e: &mut Engine, rows: Option<&Map<String, Value>>, now: f64) {
+    fn sync_cursors(&mut self, e: &mut Desk, rows: Option<&Map<String, Value>>, now: f64) {
         // A virtual voice keeps advancing in the same source clock as an
         // audible one. Re-enter the mix at that exact position when a slot opens.
         let previous = std::mem::take(&mut self.parked);
@@ -1026,7 +1025,7 @@ impl Mixer {
             }
         }
     }
-    fn graph_play(&mut self, e: &mut Engine, id: Option<&str>, event: &Value, when: f64, startup: bool) {
+    fn graph_play(&mut self, e: &mut Desk, id: Option<&str>, event: &Value, when: f64, startup: bool) {
         let Some(mut graphs) = self.graphs.take() else {
             return;
         };
@@ -1070,7 +1069,7 @@ impl Mixer {
     }
     /// Bring the stream up to date with what it missed. Each sound joins where
     /// the game has it now. One-shot cues that were missed stay missed.
-    fn rejoin(&mut self, e: &mut Engine) {
+    fn rejoin(&mut self, e: &mut Desk) {
         if !self.lagging {
             return;
         }
@@ -1086,7 +1085,7 @@ impl Mixer {
     pub fn play(&mut self, id: &str, event: &Value) {
         self.with(|m, e| m.play_at(e, id, event, 0.))
     }
-    fn play_at(&mut self, e: &mut Engine, id: &str, event: &Value, when: f64) {
+    fn play_at(&mut self, e: &mut Desk, id: &str, event: &Value, when: f64) {
         let def = options(match self.config["cues"].get(id) {
             Some(def) => def,
             None => &Value::Null,
@@ -1207,7 +1206,7 @@ impl Mixer {
         })
     }
     /// Events that are `past` only set what goes on.
-    fn route(&mut self, e: &mut Engine, events: &[Value], tick: u32, acoustics: &Value, past: bool) {
+    fn route(&mut self, e: &mut Desk, events: &[Value], tick: u32, acoustics: &Value, past: bool) {
         let now = e.now();
         let tick = tick as i64;
         if let Some(g) = &mut self.graphs {
@@ -1338,7 +1337,7 @@ impl Mixer {
             self.play_at(e, &cue, &event, now + clamp(0.026 + delta, 0.003, 0.26));
         }
     }
-    fn start_loops(&mut self, e: &mut Engine) {
+    fn start_loops(&mut self, e: &mut Desk) {
         let ids: Vec<u64> = self.active.iter().filter(|v| (v.looping && v.cursor.is_none()) || v.score).map(|v| v.id).collect();
         for id in ids {
             self.release(e, id, 0.);
@@ -1410,9 +1409,7 @@ impl Mixer {
             }
             if m.tension != tension {
                 for &(id, level, rise) in &m.beds {
-                    if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-                        v.gain.approach((level * (1. + tension * rise)) as f32, e.frame, 0.31);
-                    }
+                    e.approach(Knob::Gain(id), (level * (1. + tension * rise)) as f32, e.frame, 0.31);
                 }
                 m.tension = tension;
             }
@@ -1451,7 +1448,7 @@ impl Mixer {
         self.occlusion.take()
     }
     /// What that probe measured since the last update, heard from `at` on.
-    fn acoustics(&mut self, e: &mut Engine, rows: &Value, at: f64) {
+    fn acoustics(&mut self, e: &mut Desk, rows: &Value, at: f64) {
         for row in rows.as_array().into_iter().flatten() {
             if let Some(s) = self.sustained.iter_mut().find(|s| row["voice"] == s.event["voice"].as_str().unwrap_or(&s.instance)) {
                 s.obstruction = Some(row["obstruction"].clone());
@@ -1469,8 +1466,9 @@ impl Mixer {
     }
     /// Block until all preloaded audio files and compiled sound graphs finish loading.
     pub fn wait_ready(&mut self) -> Result<(), String> {
-        let shared = self.engine.clone();
-        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        self.at_desk(Self::ready)
+    }
+    fn ready(&mut self, e: &mut Desk) -> Result<(), String> {
         if let Some(rx) = self.loading.take() {
             for (id, decoded) in rx {
                 match decoded {
@@ -1484,8 +1482,8 @@ impl Mixer {
         if let Some(rx) = self.graph_load.take() {
             match rx.recv() {
                 Ok(Ok(prepared)) => {
-                    let mut graphs = Graphs::new(prepared, &mut e);
-                    graphs.set_offline(&mut e);
+                    let mut graphs = Graphs::new(prepared, e);
+                    graphs.set_offline(e);
                     self.occlusion = graphs.occlusion.clone();
                     self.graphs = Some(graphs);
                 }
@@ -1507,14 +1505,15 @@ impl Mixer {
     }
     /// Initialize deterministic offline rendering at `start_sample` (typically the guard of the offline mix).
     pub fn offline_start(&mut self, tick: u32, start_sample: u64) {
-        let shared = self.engine.clone();
-        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
-        e.bypass_limiter = true;
-        e.master.cancel(0);
-        e.master.set(0.82, 0);
-        for bus in &mut e.bus {
-            bus.cancel(0);
-            bus.set(1.0, 0);
+        self.at_desk(|m, e| m.start_offline(e, tick, start_sample));
+    }
+    fn start_offline(&mut self, e: &mut Desk, tick: u32, start_sample: u64) {
+        e.offline();
+        e.cancel(Knob::Master, 0);
+        e.set(Knob::Master, 0.82, 0);
+        for bus in 0..BUSES.len() {
+            e.cancel(Knob::Bus(bus), 0);
+            e.set(Knob::Bus(bus), 1.0, 0);
         }
         self.phase = "playing".into();
         self.tick = tick;
@@ -1529,8 +1528,8 @@ impl Mixer {
         self.running = true;
         self.beds.clear();
         if let Some(mut g) = self.graphs.take() {
-            g.set_offline(&mut e);
-            g.start_loops(self, &mut e, t);
+            g.set_offline(e);
+            g.start_loops(self, e, t);
             self.graphs = Some(g);
         }
         self.tension = -1.;
@@ -1551,17 +1550,15 @@ impl Mixer {
             let mut meta = Meta::new(0, name, if music { 0 } else { 1 }, level);
             meta.priority = 5.;
             meta.looping = true;
-            let Some(id) = self.voice(&mut e, meta) else {
+            let Some(id) = self.voice(e, meta) else {
                 continue;
             };
-            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-                v.gain.cancel(0);
-                v.gain.set(level as f32, start_sample);
-            }
+            e.cancel(Knob::Gain(id), 0);
+            e.set(Knob::Gain(id), level as f32, start_sample);
             let pitch = clamp(a["pitch"].as_f64().unwrap_or(1.), 0.4, 2.);
             match (&clip, texture) {
-                (Some(clip), _) => self.file(&mut e, id, clip, t, pitch, true),
-                (None, Some(parts)) => self.texture(&mut e, id, parts, t),
+                (Some(clip), _) => self.file(e, id, clip, t, pitch, true),
+                (None, Some(parts)) => self.texture(e, id, parts, t),
                 _ => {}
             }
             let rise = clamp(
@@ -1596,10 +1593,23 @@ impl Mixer {
         acoustics: &Value,
         cut: bool,
     ) {
-        let shared = self.engine.clone();
-        let mut e = shared.lock().unwrap_or_else(|p| p.into_inner());
+        self.at_desk(|m, e| m.tick_offline(e, tick, sample, camera, tension, sound_cursors, events, acoustics, cut));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn tick_offline(
+        &mut self,
+        e: &mut Desk,
+        tick: u32,
+        sample: u64,
+        camera: &Value,
+        tension: f64,
+        sound_cursors: Option<&Map<String, Value>>,
+        events: &[Value],
+        acoustics: &Value,
+        cut: bool,
+    ) {
         // Retire finished voices before scheduling new ones.
-        self.active.retain(|m| e.voices.iter().any(|v| v.id == m.id));
+        self.active.retain(|m| e.sounds(m.id));
         let active = &self.active;
         self.instances.retain(|_, id| active.iter().any(|m| m.id == *id));
 
@@ -1613,25 +1623,23 @@ impl Mixer {
         let tension = clamp(tension, 0., 1.);
 
         if sound_cursors.is_some() || !self.instances.is_empty() || !self.parked.is_empty() {
-            self.sync_cursors(&mut e, sound_cursors, t);
+            self.sync_cursors(e, sound_cursors, t);
         }
         if self.tension != tension {
             for &(id, level, rise) in &self.beds {
-                if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
-                    let target = (level * (1. + tension * rise)) as f32;
-                    // The first tick has no past to swell from.
-                    if self.tension < 0. {
-                        v.gain.set(target, sample);
-                    } else {
-                        v.gain.approach(target, sample, 0.31);
-                    }
+                let target = (level * (1. + tension * rise)) as f32;
+                // The first tick has no past to swell from.
+                if self.tension < 0. {
+                    e.set(Knob::Gain(id), target, sample);
+                } else {
+                    e.approach(Knob::Gain(id), target, sample, 0.31);
                 }
             }
             self.tension = tension;
         }
         if let Some(g) = &mut self.graphs {
-            g.place(&mut e, acoustics, Some(sample));
-            g.listener_offline(&mut e, self.camera.as_ref(), sample);
+            g.place(e, acoustics, Some(sample));
+            g.listener_offline(e, self.camera.as_ref(), sample);
         }
         let placed: Vec<u64> = self
             .active
@@ -1644,21 +1652,12 @@ impl Mixer {
                 continue;
             };
             let p = spatial(meta.at, self.camera.as_ref(), meta.range);
-            let rate = e.rate;
-            if let Some(v) = e.voices.iter_mut().find(|v| v.id == id) {
+            let hz = p.hz.min(e.rate * 0.48);
+            for (knob, value) in [(Knob::Gain(id), meta.level * p.gain), (Knob::Pan(id), p.pan), (Knob::Cutoff(id), hz)] {
                 if cut {
-                    v.gain.set((meta.level * p.gain) as f32, sample);
+                    e.set(knob, value as f32, sample);
                 } else {
-                    v.gain.approach((meta.level * p.gain) as f32, sample, 0.024);
-                }
-                if let Some(place) = &mut v.placement {
-                    if cut {
-                        place.pan.set(p.pan as f32, sample);
-                        place.cutoff.set(p.hz.min(rate * 0.48) as f32, sample);
-                    } else {
-                        place.pan.approach(p.pan as f32, sample, 0.024);
-                        place.cutoff.approach(p.hz.min(rate * 0.48) as f32, sample, 0.024);
-                    }
+                    e.approach(knob, value as f32, sample, 0.024);
                 }
             }
         }
@@ -1675,9 +1674,9 @@ impl Mixer {
                         clamp(self.music["gain"].as_f64().unwrap_or(1.), 0., 2.),
                     );
                     meta.score = true;
-                    if let Some(id) = self.voice(&mut e, meta) {
+                    if let Some(id) = self.voice(e, meta) {
                         let at = self.next.max(t);
-                        layers.iter().for_each(|layer| self.layer(&mut e, id, layer, at, 1.));
+                        layers.iter().for_each(|layer| self.layer(e, id, layer, at, 1.));
                     }
                 }
                 self.beat += 1;
@@ -1739,7 +1738,7 @@ impl Mixer {
                 control["tick"] = json!(event_tick);
                 self.track(None, &control);
                 if let Some(mut g) = self.graphs.take() {
-                    g.play_offline(self, &mut e, None, &control, t);
+                    g.play_offline(self, e, None, &control, t);
                     self.graphs = Some(g);
                 }
                 continue;
@@ -1773,30 +1772,38 @@ impl Mixer {
                 .flatten()
                 .find(|row| row["voice"] == name);
             event["obstruction"] = measured.map_or(Value::Null, |row| row["obstruction"].clone());
-            self.play_at(&mut e, &cue, &event, t);
+            self.play_at(e, &cue, &event, t);
         }
-        self.acoustics(&mut e, acoustics, t);
+        self.acoustics(e, acoustics, t);
+    }
+    /// The game hangs while it is at its desk.
+    #[cfg(test)]
+    pub fn hold(&mut self, time: std::time::Duration) {
+        self.with(|_, _| std::thread::sleep(time));
     }
     /// What an offline mix did with its events. The timing is null when no
     /// sound started, and `continuous` when the game has no sound stream.
-    pub fn offline_summary(&self) -> Value {
+    pub fn offline_summary(&mut self) -> Value {
+        self.at_desk(|_, _| ());
         let mut files: Vec<&String> = self.files.keys().collect();
         files.sort();
         let timed = self.offline.as_ref().filter(|o| o.started > 0);
-        let e = self.engine.lock().unwrap_or_else(|p| p.into_inner());
+        let e = self.desk.as_ref();
         json!({"events":self.counters.events,"cues":self.counters.scheduled,"dropped":self.counters.dropped,
             "duplicates":self.counters.duplicates,"stolen":self.counters.stolen,"beats":self.beat,"files":files,
             "late":timed.map(|o| o.late),"maxDriftSamples":timed.map(|o| o.drift),
-            "continuous":self.graphs.as_ref().and_then(|g| g.continuous(&e))})
+            "continuous":self.graphs.as_ref().zip(e).and_then(|(g, e)| g.continuous(e))})
     }
     pub fn inspect(&mut self, output: &str) -> Value {
         self.with(|m, e| {
+            e.ask();
+            let (report, health) = (&e.report, e.health());
             let active: Vec<Value> = m
                 .active
                 .iter()
                 .map(|v| {
-                    let voice = e.voices.iter().find(|x| x.id == v.id);
-                    json!({"name":v.name,"bus":BUSES[v.bus],"gain":voice.map(|x|x.gain.value),"pan":voice.and_then(|x|x.placement.as_ref()).map(|p|p.pan.value),"layers":voice.map_or(0,|x|x.sources.len())})
+                    let voice = report.voices.iter().find(|x| x.id == v.id);
+                    json!({"name":v.name,"bus":BUSES[v.bus],"gain":voice.map(|x|x.gain),"pan":voice.and_then(|x|x.pan),"layers":voice.map_or(0,|x|x.layers)})
                 })
                 .collect();
             let (mut files, mut streams, mut ids) = (vec![], vec![], vec![]);
@@ -1812,10 +1819,10 @@ impl Mixer {
             }
             let state = if output != "running" { output } else if m.live { "running" } else { "suspended" };
             json!({"state":state,"running":m.running,"events":m.counters.events,"scheduled":m.counters.scheduled,"dropped":m.counters.dropped,
-                "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":e.peak,"loudest":e.loudest,
-                "callbacks":e.callbacks,"reduction":e.reduction(),
-                "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(e.bus[i].value))).collect::<Map<String,Value>>(),
-                "master":e.master.value,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
+                "duplicates":m.counters.duplicates,"late":m.counters.late,"time":e.now(),"beat":m.beat,"score":m.score,"peak":report.peak,"loudest":report.loudest,
+                "callbacks":report.callbacks,"reduction":report.reduction,"gaps":health.0,"aheadFrames":health.1,"waitingBatches":health.2,"lateVoices":report.late,
+                "buses":BUSES.iter().enumerate().map(|(i,b)|(b.to_string(),json!(report.buses[i]))).collect::<Map<String,Value>>(),
+                "master":report.master,"active":active,"files":ids,"decodedFiles":files,"streams":streams,
                 "sustained":m.sustained.iter().map(|s| &s.instance).collect::<Vec<_>>(),
                 "voiceLimits":{"tracked":m.budget.0,"active":m.budget.1},"virtual":m.parked.values().collect::<Vec<_>>(),
                 "virtualizations":m.counters.parkings,"promotions":m.counters.promotions,"stolen":m.counters.stolen,"realignments":m.counters.realignments,
@@ -1855,6 +1862,7 @@ fn custom_layer(a: &Value) -> Layer {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{desk, engine::Engine};
     use super::*;
     use world::audio::codec;
 
@@ -1951,8 +1959,8 @@ mod tests {
             "hit":{"duration":0.01,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"short"}]},
             "rain":{"continuous":true,"gain":1,"fade":0,"nodes":[{"id":"read","type":"sample","file":"long","loop":true}]}
         },"cues":{"steps":{"file":"short"}}});
-        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
+        let (desk, mut booth) = desk::open(Engine::new(48000., 0.));
+        let mut mixer = Mixer::new(config, Value::Null, desk, library.clone(), &Value::Null);
         mixer.preload();
         mixer.scene("playing", 1);
         let start = Instant::now();
@@ -1970,18 +1978,18 @@ mod tests {
         let mut out = vec![0.; 8192];
         for cue in ["hit", "steps"] {
             mixer.play(cue, &Value::Null);
-            engine.lock().unwrap().render(&mut out, 2);
+            booth.render(&mut out, 2);
             assert!(out.iter().any(|&s| s > 0.001), "{cue} was silent");
-            assert!(engine.lock().unwrap().voices.is_empty(), "{cue} looped");
+            assert!(booth.engine.voices.is_empty(), "{cue} looped");
         }
         mixer.update(
             2,
             &json!({"soundCursors":{"walk":{"playing":true,"instance":"walk","cue":"steps",
             "sourceRate":48000,"sourceSample":2048,"frames":2560,"rate":1,"tick":2}}}),
         );
-        engine.lock().unwrap().render(&mut out, 2);
+        booth.render(&mut out, 2);
         assert!(out.iter().any(|&s| s < -0.001) && out.iter().all(|&s| s <= 0.), "seek missed the short final block");
-        assert!(engine.lock().unwrap().voices.is_empty());
+        assert!(booth.engine.voices.is_empty());
 
         let mut changed = lossless;
         changed[0] ^= 1;
@@ -2014,8 +2022,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"wall-test","files":{}}"#).unwrap();
         let library = Library::new(&Bundle::open(&dir).unwrap());
-        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library, &Value::Null);
+        let (desk, booth) = desk::open(Engine::new(48000., 0.));
+        let mut mixer = Mixer::new(config, Value::Null, desk, library, &Value::Null);
         mixer.preload();
         mixer.scene("playing", 1);
         let start = Instant::now();
@@ -2025,9 +2033,10 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "audio loader timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+        let booth = std::cell::RefCell::new(booth);
         let render = |frames: usize| {
             let mut out = vec![0.; frames * 2];
-            engine.lock().unwrap().render(&mut out, 2);
+            booth.borrow_mut().render(&mut out, 2);
             out.iter().map(|x| f64::from(x * x)).sum::<f64>()
         };
         // The first batch starts 42 ms ahead. Once 37 of them have passed, the
@@ -2057,7 +2066,7 @@ mod tests {
         let hum = json!({"cue":"hum","instance":"wind","at":[0,0,-3]});
         play(&mut mixer, "near", hum, json!([0.1, 800, 0, 20000]));
         let heard = || {
-            let state: Value = serde_json::from_str(&engine.lock().unwrap().stream.as_ref().unwrap().inspect()).unwrap();
+            let state: Value = serde_json::from_str(&booth.borrow().engine.stream.as_ref().unwrap().inspect()).unwrap();
             let row = |v: &Value| (v["voice"].as_str().unwrap_or_default().to_string(), (v["obstruction"][0].as_f64().unwrap() * 1000.).round() as u32);
             state["active"].as_array().unwrap().iter().map(row).collect::<Vec<_>>()
         };
@@ -2151,22 +2160,21 @@ mod tests {
         std::fs::write(dir.join("manifest.json"), r#"{"schema":1,"build":"voices-test","files":{}}"#).unwrap();
         let library = Library::new(&Bundle::open(&dir).unwrap());
         let make = |config: Value| {
-            let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-            (Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null), engine)
+            let (desk, booth) = desk::open(Engine::new(48000., 0.));
+            (Mixer::new(config, Value::Null, desk, library.clone(), &Value::Null), booth)
         };
         // Omitted voiceLimits retain the original 32/44 defaults.
         let (mut default_mixer, _) = make(json!({}));
         assert_eq!(default_mixer.inspect("null")["voiceLimits"], json!({"tracked": 32, "active": 44}));
 
         // Configured voiceLimits above 32/44 are honored and admit >44 simultaneous voices.
-        let (mut wide_mixer, wide_engine) = make(json!({"voiceLimits": {"tracked": 128, "active": 256}}));
+        let (mut wide_mixer, _wide) = make(json!({"voiceLimits": {"tracked": 128, "active": 256}}));
         assert_eq!(wide_mixer.inspect("null")["voiceLimits"], json!({"tracked": 128, "active": 256}));
         {
-            let mut e = wide_engine.lock().unwrap();
             for i in 0..100 {
                 let mut meta = Meta::new(0, &format!("v{i}"), 2, 0.5);
                 meta.priority = 1.;
-                assert!(wide_mixer.voice(&mut e, meta).is_some(), "voice {i} should be admitted");
+                assert!(wide_mixer.at_desk(|m, e| m.voice(e, meta)).is_some(), "voice {i} should be admitted");
             }
             assert_eq!(wide_mixer.active.len(), 100);
             assert_eq!(wide_mixer.counters.stolen, 0);
@@ -2203,8 +2211,8 @@ mod tests {
                 {"preset": "crowd", "gain": 0.2}
             ]
         });
-        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine, library, &Value::Null);
+        let (desk, _booth) = desk::open(Engine::new(48000., 0.));
+        let mut mixer = Mixer::new(config, Value::Null, desk, library, &Value::Null);
         assert_eq!(mixer.ambient.len(), 8);
         mixer.scene("playing", 1);
         assert_eq!(mixer.beds.len(), 8, "all 8 ambient beds must start without a 4-bed cap");
@@ -2229,8 +2237,8 @@ mod tests {
                 "pad": {"layers": layers, "range": 500_000.0}
             }
         });
-        let engine = Arc::new(Mutex::new(Engine::new(48000., 0.)));
-        let mut mixer = Mixer::new(config, Value::Null, engine.clone(), library.clone(), &Value::Null);
+        let (desk, mut booth) = desk::open(Engine::new(48000., 0.));
+        let mut mixer = Mixer::new(config, Value::Null, desk, library.clone(), &Value::Null);
         assert_eq!(mixer.wait_limit(), 1024);
         assert_eq!(mixer.seen_limit(), 4096);
 
@@ -2238,7 +2246,7 @@ mod tests {
         let small = Mixer::new(
             json!({"voiceLimits": {"active": 8}}),
             Value::Null,
-            Arc::new(Mutex::new(Engine::new(48000., 0.))),
+            desk::open(Engine::new(48000., 0.)).0,
             library,
             &Value::Null,
         );
@@ -2253,7 +2261,8 @@ mod tests {
         mixer.play("pad", &json!({"at": [0, 0, -10]}));
         let meta = mixer.active.iter().find(|m| m.name == "pad").expect("pad voice");
         assert_eq!(meta.range, 500_000.0);
-        let e = engine.lock().unwrap();
+        booth.render(&mut [0.; 2], 2);
+        let e = &booth.engine;
         let voice = e.voices.iter().find(|v| v.id == meta.id).expect("engine voice");
         assert_eq!(voice.sources.len(), 24);
         let stop = voice.sources[0].stop.expect("source stop frame");
