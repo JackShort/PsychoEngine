@@ -184,7 +184,6 @@ pub struct Surface {
     view_cache_valid: bool,
     last_model_keys: Set<String>,
     last_read_keys: Set<String>,
-    last_read_values: Map<String, Value>,
     last_vm_input: Option<VmInputKey>,
     last_resolve_input: Option<ResolveInputKey>,
     last_matrix: Option<[f32; 16]>,
@@ -220,7 +219,6 @@ impl Surface {
             view_cache_valid: false,
             last_model_keys: Set::new(),
             last_read_keys: Set::new(),
-            last_read_values: Map::new(),
             last_vm_input: None,
             last_resolve_input: None,
             last_matrix: None,
@@ -513,7 +511,7 @@ impl Surface {
         }
         self.last_read_keys
             .iter()
-            .all(|k| obj.get(k) == self.last_read_values.get(k))
+            .all(|k| obj.get(k) == self.model.get(k))
     }
     fn can_skip_vm_world(
         &self,
@@ -553,25 +551,26 @@ impl Surface {
         {
             return false;
         }
+        // What the last view read is still in the model that it was given.
         for k in &self.last_read_keys {
             let same = match k.as_str() {
                 "tick" => {
-                    self.last_read_values.get("tick").and_then(Value::as_u64)
+                    self.model.get("tick").and_then(Value::as_u64)
                         == Some(u64::from(run.state.tick))
                 }
                 "outcome" => {
-                    self.last_read_values.get("outcome") == Some(&json!(run.state.result))
+                    self.model.get("outcome") == Some(&json!(run.state.result))
                 }
-                "state" => self.last_read_values.get("state") == Some(&game.state),
-                "hud" => self.last_read_values.get("hud") == Some(&game.ui),
+                "state" => self.model.get("state") == Some(&game.state),
+                "hud" => self.model.get("hud") == Some(&game.ui),
                 "camera" => {
-                    self.last_read_values.get("camera") == Some(&json!(game.camera))
+                    self.model.get("camera") == Some(&json!(game.camera))
                 }
                 "level" if game.level.is_some() => {
                     game.level.as_ref().map(|l| l.summary()).as_ref()
-                        == self.last_read_values.get("level")
+                        == self.model.get("level")
                 }
-                _ => plat.get(k) == self.last_read_values.get(k),
+                _ => plat.get(k) == self.model.get(k),
             };
             if !same {
                 return false;
@@ -764,19 +763,12 @@ impl Surface {
             && let Some(obj) = model_out.as_object()
         {
             self.last_model_keys = obj.keys().cloned().collect();
-            self.last_read_values.clear();
-            for k in &read_keys {
-                if let Some(v) = obj.get(k) {
-                    self.last_read_values.insert(k.clone(), v.clone());
-                }
-            }
             self.last_read_keys = read_keys;
             self.last_vm_input = Some(vm_input);
             self.view_cache_valid = true;
         } else {
             self.view_cache_valid = false;
             self.last_read_keys.clear();
-            self.last_read_values.clear();
             self.last_vm_input = None;
         }
         self.model = model_out;

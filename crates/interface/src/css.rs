@@ -1,6 +1,7 @@
 //! CSS authoring subset. Parsing and cascade run without any browser APIs.
 use super::{Color, Fields, Map, Result, Viewport};
 use serde::{Deserialize, Serialize};
+use std::rc::Rc;
 pub const PROPERTIES: &str = "display visibility position top right bottom left inset width min-width max-width height min-height max-height aspect-ratio padding margin padding-left padding-right padding-top padding-bottom margin-left margin-right margin-top margin-bottom gap row-gap column-gap flex-direction flex-wrap flex flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self grid-template-columns grid-template-rows grid-column grid-row overflow pointer-events z-index background background-color color border border-radius border-width border-color opacity font-size font-family font-weight line-height letter-spacing text-align white-space direction text-transform text-shadow transform transform-origin transition animation";
 pub const MAX_CSS_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_RULES: usize = 16_384;
@@ -87,7 +88,7 @@ struct Rule {
 fn indifferent(v: &[Option<bool>; 2]) -> bool {
     *v == [None; 2]
 }
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Target {
     pub tag: String,
     pub id: String,
@@ -99,6 +100,39 @@ pub struct Target {
     pub selected: bool,
     pub dragging: bool,
     pub dragover: bool,
+}
+/// What an element hands down: itself, for selectors that ask about ancestors,
+/// and the values its children inherit. An element whose own share and whose
+/// ancestors stay the same keeps the same one, so a child can tell by the
+/// pointer that nothing above it changed.
+#[derive(Debug)]
+pub struct Cascade {
+    pub target: Target,
+    pub passed: Fields,
+    pub up: Option<Rc<Cascade>>,
+}
+impl Cascade {
+    pub fn new(target: Target, style: &Fields, up: Option<Rc<Cascade>>) -> Self {
+        let passed = style.iter().filter(|(k, _)| inherited(k));
+        Self { target, passed: passed.map(|(k, v)| (k.clone(), v.clone())).collect(), up }
+    }
+}
+fn inherited(property: &str) -> bool {
+    property.starts_with("--")
+        || matches!(
+            property,
+            "font-size"
+                | "line-height"
+                | "color"
+                | "font-family"
+                | "font-weight"
+                | "letter-spacing"
+                | "text-align"
+                | "direction"
+                | "white-space"
+                | "text-transform"
+                | "visibility"
+        )
 }
 fn identifier(x: &str) -> bool {
     !x.is_empty()
@@ -143,7 +177,7 @@ fn simple(sel: &str, t: &Target, root: bool) -> bool {
     true
 }
 impl Rule {
-    fn matches(&self, t: &Target, ancestors: &[Target], view: &Viewport, dims: [f32; 2]) -> bool {
+    fn matches(&self, t: &Target, up: Option<&Cascade>, view: &Viewport, dims: [f32; 2]) -> bool {
         let [width, height] = dims;
         if self.prefers[0].is_some_and(|more| more != view.contrast)
             || self.prefers[1].is_some_and(|reduce| reduce != view.reduced_motion)
@@ -152,18 +186,18 @@ impl Rule {
                 .is_some_and(|[lo, hi]| height < lo || height > hi)
             || width < self.min
             || width > self.max
-            || !simple(self.selector.last().unwrap(), t, ancestors.is_empty())
+            || !simple(self.selector.last().unwrap(), t, up.is_none())
         {
             return false;
         }
-        let mut i = ancestors.len();
+        let mut above = up;
         for part in self.selector.iter().rev().skip(1) {
             loop {
-                if i == 0 {
+                let Some(ancestor) = above else {
                     return false;
-                }
-                i -= 1;
-                if simple(part, &ancestors[i], i == 0) {
+                };
+                above = ancestor.up.as_deref();
+                if simple(part, &ancestor.target, above.is_none()) {
                     break;
                 }
             }
@@ -418,32 +452,11 @@ impl Sheet {
     pub fn resolve(
         &self,
         t: &Target,
-        parents: &[Target],
-        parent: &Fields,
+        up: Option<&Cascade>,
         inline: &Fields,
         view: &Viewport,
     ) -> Result<Fields> {
-        let mut out = Fields::new();
-        for (k, v) in parent {
-            if k.starts_with("--")
-                || matches!(
-                    k.as_str(),
-                    "font-size"
-                        | "line-height"
-                        | "color"
-                        | "font-family"
-                        | "font-weight"
-                        | "letter-spacing"
-                        | "text-align"
-                        | "direction"
-                        | "white-space"
-                        | "text-transform"
-                        | "visibility"
-                )
-            {
-                out.insert(k.clone(), v.clone());
-            }
-        }
+        let mut out = up.map(|c| c.passed.clone()).unwrap_or_default();
         let dims = view.logical();
         if let Some(index) = &self.index {
             let mut candidates = Vec::with_capacity(24);
@@ -467,7 +480,7 @@ impl Sheet {
             candidates.dedup();
             for idx in candidates {
                 let rule = &self.rules[idx];
-                if rule.matches(t, parents, view, dims) {
+                if rule.matches(t, up, view, dims) {
                     for (k, v) in &rule.props {
                         out.insert(k.clone(), v.clone());
                     }
@@ -475,7 +488,7 @@ impl Sheet {
             }
         } else {
             for rule in &self.rules {
-                if rule.matches(t, parents, view, dims) {
+                if rule.matches(t, up, view, dims) {
                     for (k, v) in &rule.props {
                         out.insert(k.clone(), v.clone());
                     }
@@ -520,12 +533,13 @@ impl Sheet {
         Ok(out)
     }
     // Animations use the presentation clock. A deterministic capture supplies it explicitly.
-    pub fn animate(&self, props: &mut Fields, elapsed: f32, reduce: bool) -> Result<()> {
+    /// Returns whether the animation is over, so that a later time gives the same.
+    pub fn animate(&self, props: &mut Fields, elapsed: f32, reduce: bool) -> Result<bool> {
         let Some(value) = props.get("animation").cloned() else {
-            return Ok(());
+            return Ok(true);
         };
         if value == "none" || reduce {
-            return Ok(());
+            return Ok(true);
         }
         let mut words = value.split_whitespace();
         let name = words.next().ok_or("missing animation name")?;
@@ -550,7 +564,7 @@ impl Sheet {
         }
         let age = (elapsed - delay).max(0.) / duration.max(0.001);
         if !infinite && age > 1. && !hold {
-            return Ok(());
+            return Ok(true);
         }
         let t = if infinite {
             if alternate && age.floor() as i32 % 2 == 1 {
@@ -578,7 +592,7 @@ impl Sheet {
                 _ => return Err(format!("keyframe requires a value for {k}")),
             }
         }
-        Ok(())
+        Ok(hold && !infinite && age >= 1.)
     }
 }
 pub fn time(s: &str) -> Result<f32> {
@@ -701,6 +715,9 @@ pub struct Motion {
     previous: Fields,
     started: f32,
     last: Fields,
+    /// When the last sample was taken, if every transition and animation in it
+    /// was over.
+    settled: Option<f32>,
 }
 impl Motion {
     pub fn new(now: f32) -> Self {
@@ -708,6 +725,10 @@ impl Motion {
             born: now,
             ..Self::default()
         }
+    }
+    /// Whether the same values would give the last sample again.
+    pub fn settled(&self, now: f32) -> bool {
+        self.settled.is_some_and(|then| now >= then)
     }
     pub fn sample(
         &mut self,
@@ -721,6 +742,8 @@ impl Motion {
             self.started = now;
             self.previous = values.clone()
         }
+        self.settled = None;
+        let mut over = true;
         let mut paint = values.clone();
         if let Some(val) = values.get("transition").filter(|v| *v != "none")
             && !reduced
@@ -735,10 +758,9 @@ impl Motion {
                 let duration = time(args.next().ok_or("transition needs a duration")?)?;
                 let ease_name = args.next().unwrap_or("ease");
                 let delay = args.next().map(time).transpose()?.unwrap_or(0.);
-                let t = ease(
-                    ease_name,
-                    ((now - self.started - delay) / duration.max(0.001)).clamp(0., 1.),
-                );
+                let age = ((now - self.started - delay) / duration.max(0.001)).clamp(0., 1.);
+                over &= age >= 1.;
+                let t = ease(ease_name, age);
                 if t < 1. {
                     for (prop, x) in &self.from {
                         if (k == "all" || prop == k)
@@ -751,7 +773,8 @@ impl Motion {
             }
         }
         self.last = paint.clone();
-        sheet.animate(&mut paint, (now - self.born).max(0.), reduced)?;
+        over &= sheet.animate(&mut paint, (now - self.born).max(0.), reduced)?;
+        self.settled = over.then_some(now);
         Ok(paint)
     }
     /// Returns true if advancing presentation time from `prev` to `next` can
@@ -816,8 +839,7 @@ fn cascade() {
     let state = |target: &Target| {
         css.resolve(
             target,
-            &[],
-            &Fields::new(),
+            None,
             &Fields::new(),
             &Viewport::default(),
         )
@@ -866,7 +888,7 @@ fn viewport_height() {
             ..Default::default()
         };
         assert_eq!(
-            css.resolve(&t, &[], &Fields::new(), &Fields::new(), &view)
+            css.resolve(&t, None, &Fields::new(), &view)
                 .unwrap()
                 .contains_key("display"),
             active

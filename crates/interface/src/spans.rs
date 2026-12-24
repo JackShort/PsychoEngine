@@ -2,12 +2,13 @@
 //! takes part in the CSS cascade like an element, but only its text paint
 //! survives: colour, size, weight, family, spacing and case.
 use super::{
-    css::{Sheet, Target},
+    css::{Cascade, Sheet, Target},
     layout,
     package::Image,
     text::{OBJECT, Run, Style},
     *,
 };
+use std::rc::Rc;
 
 const MAX_RUNS: usize = 4096;
 const MAX_SPAN_DEPTH: usize = 64;
@@ -17,7 +18,6 @@ pub(crate) struct Inline<'a> {
     pub images: &'a Map<String, Image>,
     pub strings: &'a Fields,
     pub view: &'a Viewport,
-    pub parents: Vec<Target>,
     pub runs: Vec<Run>,
     /// What a screen reader hears: the text, with each icon's `alt`.
     pub plain: String,
@@ -44,13 +44,14 @@ impl Inline<'_> {
         });
         Ok(())
     }
-    /// `fields` and `style` are those of the element or span that owns `list`.
+    /// `fields`, `style` and `up` are those of the element or span that owns `list`.
     pub fn flatten(
         &mut self,
         list: &[Value],
         id: &str,
         fields: &Fields,
         style: &Style,
+        up: &Rc<Cascade>,
         depth: usize,
     ) -> Result<()> {
         if depth > MAX_SPAN_DEPTH {
@@ -76,8 +77,7 @@ impl Inline<'_> {
             };
             let resolved = self.sheet.resolve(
                 &target,
-                &self.parents,
-                fields,
+                Some(up),
                 &crate::tree::inline(props)?,
                 self.view,
             )?;
@@ -117,10 +117,8 @@ impl Inline<'_> {
                 }
                 "span" => {
                     if let Some(nested) = item["runs"].as_array() {
-                        self.parents.push(target);
-                        let done = self.flatten(nested, own, &resolved, &inner, depth + 1);
-                        self.parents.pop();
-                        done?
+                        let up = Rc::new(Cascade::new(target, &resolved, Some(up.clone())));
+                        self.flatten(nested, own, &resolved, &inner, &up, depth + 1)?
                     } else {
                         let text = item["text"].as_str().unwrap_or("");
                         let text = props["stringKey"]

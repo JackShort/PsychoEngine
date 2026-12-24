@@ -53,6 +53,9 @@ pub(crate) fn derive(
     props: &Value,
     scopes: &mut [(usize, usize)],
 ) -> Option<Value> {
+    if !matches!(tag, "tab" | "tabpanel") {
+        return None;
+    }
     let mut out = props.clone();
     if !out.is_object() {
         out = json!({})

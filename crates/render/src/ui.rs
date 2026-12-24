@@ -368,7 +368,7 @@ impl Overlay {
             self.last_feedback_key = None;
         }
         if key != self.last {
-            packet["semantics"] = json!(sem);
+            packet["semantics"] = Value::Array(sem);
             self.last = key
         }
         if let Some((report, count)) = rollback {

@@ -364,6 +364,79 @@ button:hover { background: #444444; }
     assert_eq!(s.tree.get("go").unwrap().text, "Next");
 }
 
+/// Every reuse of a kept style is also compared with a new one in the tests of
+/// this crate, so this one only has to show which elements get a new style.
+#[test]
+fn elements_keep_their_style_until_something_it_rests_on_changes() {
+    let source = json!({
+        "jsx": r#"
+function view(u) {
+    const g = u.game
+    return <screen id="hud" class={g.tone}>
+        <panel id="box" style={{left: g.x, color: g.ink}}><button id="go"><text id="label">Go</text></button></panel>
+        <text id="count">{g.n}</text>
+        <panel id="bar" style={{width: g.n}}/>
+    </screen>
+}
+"#,
+        "css": r#"
+#hud { color: #ffffff; }
+#box { transition: left 100ms linear; }
+#bar { position: absolute; height: 4px; }
+button:hover text { color: #ff0000; }
+#hud.dark { color: #333333; }
+@media(max-width:600px) { #label { font-size: 9px; } }
+"#
+    });
+    let mut s = Surface::load(&build(&source)).unwrap();
+    let mut model = json!({"tone": "light", "x": 0, "n": 1, "ink": "#ffffff"});
+    let mut view = Viewport::default();
+    let mut time = 0.;
+    // The elements with a new style after one more frame.
+    let mut frame = |s: &mut Surface, model: &Value, view: &Viewport, ms: f32| {
+        let before = s.tree.nodes.iter().map(|n| (n.id.clone(), n.style.clone())).collect::<Map<_, _>>();
+        time += ms;
+        s.update(model, view.clone(), time, None).unwrap();
+        let fresh = |n: &&tree::Node| before.get(&n.id).is_none_or(|old| !std::rc::Rc::ptr_eq(old, &n.style));
+        s.tree.nodes.iter().filter(fresh).map(|n| n.id.clone()).collect::<Vec<_>>().join(" ")
+    };
+    let all = "hud box go label count bar";
+    assert_eq!(frame(&mut s, &model, &view, 0.), all);
+    // Another text and another inline width leave the rest alone.
+    model["n"] = json!(2);
+    assert_eq!(frame(&mut s, &model, &view, 16.), "bar");
+    assert_eq!(s.tree.get("count").unwrap().text, "2");
+    // A transition works out its own element until it is over, but not the
+    // elements in it, which inherit nothing of what moves.
+    model["x"] = json!(100);
+    for left in ["0", "50", "100"] {
+        assert_eq!(frame(&mut s, &model, &view, 50.), "box");
+        assert_eq!(s.tree.get("box").unwrap().style["left"], left);
+    }
+    model["n"] = json!(3);
+    assert_eq!(frame(&mut s, &model, &view, 50.), "bar");
+    // What the elements in it inherit reaches them, though they are the same.
+    model["ink"] = json!("#00ff00");
+    assert_eq!(frame(&mut s, &model, &view, 16.), "box go label");
+    assert_eq!(s.tree.get("label").unwrap().paint.color[0], 0.);
+    assert_eq!(frame(&mut s, &model, &view, 100.), "box");
+    // A state reaches what is below it.
+    let c = s.tree.get("label").unwrap().bounds.center();
+    s.event(&json!({"type": "pointermove", "x": c.x, "y": c.y})).unwrap();
+    assert_eq!(frame(&mut s, &model, &view, 16.), "go label");
+    assert_eq!(s.tree.get("label").unwrap().paint.color[1], 0.);
+    // So does a class on the screen.
+    model["tone"] = json!("dark");
+    assert_eq!(frame(&mut s, &model, &view, 16.), all);
+    assert_eq!(s.tree.get("count").unwrap().paint.color[0], 0.2);
+    // A new size, scale, language or preference starts from the beginning.
+    view.size = [500., 300.];
+    assert_eq!(frame(&mut s, &model, &view, 16.), all);
+    assert_eq!(s.tree.get("label").unwrap().paint.text.size, 9.);
+    view.variables = [("--any".into(), "1px".into())].into();
+    assert_eq!(frame(&mut s, &model, &view, 16.), all);
+}
+
 #[test]
 fn vm_cache_skip_keeps_model_fresh_for_snapshot_inspect_and_replace() {
     let base = build(&json!({

@@ -120,7 +120,7 @@ fn large_css_over_64_kib_and_512_rules_parses_and_cascades() {
         ..Default::default()
     };
     let resolved = sheet
-        .resolve(&target, &[], &Fields::new(), &Fields::new(), &Viewport::default())
+        .resolve(&target, None, &Fields::new(), &Viewport::default())
         .unwrap();
     assert!(resolved.contains_key("background"));
 }

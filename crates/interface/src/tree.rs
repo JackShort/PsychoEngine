@@ -1,7 +1,7 @@
 //! Retained layout, paint and semantic tree. The same transforms and clip
 //! rectangles feed hit testing, diagnostics, accessibility and the GPU pass.
 use super::{
-    css::{Motion, Target},
+    css::{Cascade, Motion, Target},
     layout::{Paint, Text},
     package::Package,
     text::Paragraph,
@@ -101,8 +101,8 @@ pub struct Node {
     pub props: Value,
     pub parent: Option<usize>,
     pub path: String,
-    pub style: Fields,
-    pub paint: Paint,
+    pub style: Rc<Fields>,
+    pub paint: Rc<Paint>,
     pub focusable: bool,
     pub disabled: bool,
     pub scope: usize,
@@ -203,6 +203,26 @@ struct Kept {
     measure: Option<Measure>,
     children: Vec<NodeId>,
     motion: Motion,
+    styled: Option<Styled>,
+}
+/// The style of an element and what it was worked out from, apart from the
+/// viewport: a new one drops them all. Most elements of an interface that
+/// changes in every frame keep theirs. While an element has a transition or an
+/// animation under way, `Motion::settled` keeps it from being used again.
+struct Styled {
+    cascade: Rc<Cascade>,
+    inline: Value,
+    place: Place,
+    style: Rc<Fields>,
+    paint: Rc<Paint>,
+}
+/// What decides about the box of an element besides its style.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    hidden: bool,
+    world: bool,
+    surface: bool,
+    root: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Contact {
@@ -349,7 +369,7 @@ struct Context<'a> {
     input: &'a Interaction,
     strings: &'a Fields,
     time: f32,
-    ancestors: Vec<Target>,
+    ancestors: Vec<Rc<Cascade>>,
     /// Open tab lists as (owner node, ordinal of its next tab).
     tablists: Vec<(usize, usize)>,
 }
@@ -421,6 +441,53 @@ fn role(tag: &str) -> &str {
 }
 fn failure(e: taffy::TaffyError) -> String {
     e.to_string()
+}
+/// The style of an element from the beginning, with the box and paint it gives.
+fn work_out(
+    ctx: &Context,
+    view: &Viewport,
+    motion: &mut Motion,
+    target: &Target,
+    up: Option<&Cascade>,
+    props: &Value,
+    place: Place,
+) -> Result<(Fields, Style, Paint)> {
+    let sheet = &ctx.package.sheet;
+    let mut base = sheet.resolve(target, up, &inline(props)?, view)?;
+    for (k, v) in crate::choice::defaults(&target.tag) {
+        base.entry((*k).into()).or_insert_with(|| (*v).into());
+    }
+    let style = motion.sample(sheet, base, ctx.time, view.reduced_motion)?;
+    let (mut box_style, mut paint) = layout::compute(&style, view, &target.tag)?;
+    if place.hidden {
+        // Panels of unselected tabs keep their place in the source and
+        // take none on the screen.
+        box_style.display = Display::None;
+        paint.visible = false;
+    }
+    if place.world || place.surface {
+        if place.surface && (place.world || ctx.package.config.plane.is_some()) {
+            return Err("use a surface in a spatial view without a billboard anchor".into());
+        }
+        // Treat projected labels as independent boxes with intrinsic size.
+        // A flex parent must never stretch a label across the viewport.
+        box_style.position = Position::Absolute;
+        box_style.align_self = Some(AlignItems::Start);
+        box_style.justify_self = Some(AlignItems::Start);
+    } else if place.root {
+        // A fragment may contribute absolutely positioned siblings of
+        // the screen. Keep their intrinsic dimensions so an anchored
+        // label or button does not become another full-screen layer.
+        let overlay = target.tag != "screen" && box_style.position == Position::Absolute;
+        box_style.position = Position::Absolute;
+        if !overlay && !style.contains_key("width") {
+            box_style.size.width = percent(1_f32)
+        }
+        if !overlay && !style.contains_key("height") {
+            box_style.size.height = percent(1_f32)
+        }
+    }
+    Ok((style, box_style, paint))
 }
 impl Tree {
     pub fn get(&self, id: &str) -> Option<&Node> {
@@ -794,78 +861,75 @@ impl Tree {
                 || ctx.input.contacts.values().any(|c| c.target == id && c.drag && c.moved),
             dragover: ctx.input.over == id,
         };
-        let empty = Fields::new();
-        let inherited = parent.map(|i| &self.nodes[i].style).unwrap_or(&empty);
-        let props_inline = inline(props).map_err(|e| format!("{path} {id} {e}"))?;
-        let mut base = ctx
-            .package
-            .sheet
-            .resolve(
-                &target,
-                &ctx.ancestors,
-                inherited,
-                &props_inline,
-                &self.viewport,
-            )
-            .map_err(|e| format!("{path} {id} {e}"))?;
-        for (k, v) in crate::choice::defaults(tag) {
-            base.entry((*k).into()).or_insert_with(|| (*v).into());
-        }
         let kept = self.retained.entry(id.clone()).or_insert_with(|| Kept {
             handle: self.layout.new_leaf(Style::default()).unwrap(),
             measure: None,
             children: vec![],
             motion: Motion::new(ctx.time),
+            styled: None,
         });
-        let style = kept
-            .motion
-            .sample(
-                &ctx.package.sheet,
-                base,
-                ctx.time,
-                self.viewport.reduced_motion,
-            )
-            .map_err(|e| format!("{path} {id} {e}"))?;
-        let (mut box_style, mut paint) =
-            layout::compute(&style, &self.viewport, tag).map_err(|e| format!("{path} {id} {e}"))?;
-        if props["panelHidden"] == true {
-            // Panels of unselected tabs keep their place in the source and
-            // take none on the screen.
-            box_style.display = Display::None;
-            paint.visible = false;
-        }
-        if props.get("world").is_some() || props.get("surface").is_some() {
-            if props.get("surface").is_some()
-                && (props.get("world").is_some() || ctx.package.config.plane.is_some())
-            {
-                return Err(format!(
-                    "{path} {id} use a surface in a spatial view without a billboard anchor"
-                ));
-            }
-            // Treat projected labels as independent boxes with intrinsic size.
-            // A flex parent must never stretch a label across the viewport.
-            box_style.position = Position::Absolute;
-            box_style.align_self = Some(AlignItems::Start);
-            box_style.justify_self = Some(AlignItems::Start);
-        } else if parent.is_none() {
-            // A fragment may contribute absolutely positioned siblings of
-            // the screen. Keep their intrinsic dimensions so an anchored
-            // label or button does not become another full-screen layer.
-            let overlay = tag != "screen" && box_style.position == Position::Absolute;
-            box_style.position = Position::Absolute;
-            if !overlay && !style.contains_key("width") {
-                box_style.size.width = percent(1_f32)
-            }
-            if !overlay && !style.contains_key("height") {
-                box_style.size.height = percent(1_f32)
-            }
-        }
         let handle = kept.handle;
         let mut updated = false;
-        if self.layout.style(handle).map_err(failure)? != &box_style {
-            self.layout.set_style(handle, box_style).map_err(failure)?;
-            updated = true
-        }
+        let up = ctx.ancestors.last();
+        let place = Place {
+            hidden: props["panelHidden"] == true,
+            world: props.get("world").is_some(),
+            surface: props.get("surface").is_some(),
+            root: parent.is_none(),
+        };
+        let make = |motion: &mut Motion| {
+            work_out(ctx, &self.viewport, motion, &target, up.map(|c| &**c), props, place)
+                .map_err(|e| format!("{path} {id} {e}"))
+        };
+        // Taken out, so that an error below leaves no half of it behind.
+        let last = kept.styled.take();
+        let same_target = last.as_ref().is_some_and(|s| {
+            s.cascade.target == target
+                && match (&s.cascade.up, up) {
+                    (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                }
+        });
+        let styled = match last {
+            Some(s)
+                if same_target
+                    && s.place == place
+                    && s.inline == props["style"]
+                    && kept.motion.settled(ctx.time) =>
+            {
+                #[cfg(test)]
+                {
+                    let (style, box_style, paint) = make(&mut kept.motion.clone())?;
+                    assert_eq!(style, *s.style, "{id}");
+                    assert_eq!(&box_style, self.layout.style(handle).unwrap(), "{id}");
+                    assert_eq!(format!("{paint:?}"), format!("{:?}", s.paint), "{id}");
+                }
+                s
+            }
+            last => {
+                let (style, box_style, paint) = make(&mut kept.motion)?;
+                if self.layout.style(handle).map_err(failure)? != &box_style {
+                    self.layout.set_style(handle, box_style).map_err(failure)?;
+                    updated = true
+                }
+                let cascade = Cascade::new(target, &style, up.cloned());
+                Styled {
+                    // Children keep their styles when they inherit the same.
+                    cascade: last
+                        .map(|s| s.cascade)
+                        .filter(|c| same_target && c.passed == cascade.passed)
+                        .unwrap_or_else(|| Rc::new(cascade)),
+                    inline: props["style"].clone(),
+                    place,
+                    style: Rc::new(style),
+                    paint: Rc::new(paint),
+                }
+            }
+        };
+        let (style, paint) = (styled.style.clone(), styled.paint.clone());
+        let cascade = styled.cascade.clone();
+        kept.styled = Some(styled);
         let mut text = value["text"].as_str().unwrap_or("").to_owned();
         if let Some(key) = props["stringKey"].as_str() {
             text = ctx.strings.get(key).cloned().unwrap_or_else(|| {
@@ -915,14 +979,11 @@ impl Tree {
         }
         let mut rich = vec![];
         if let Some(list) = value["runs"].as_array().filter(|_| field.is_none()) {
-            let mut parents = ctx.ancestors.clone();
-            parents.push(target.clone());
             let mut spans = crate::spans::Inline {
                 sheet: &ctx.package.sheet,
                 images: &ctx.package.images,
                 strings: ctx.strings,
                 view: &self.viewport,
-                parents,
                 runs: vec![],
                 plain: String::new(),
             };
@@ -933,7 +994,7 @@ impl Tree {
                 tint: false,
             };
             spans
-                .flatten(list, &id, &style, &own, 0)
+                .flatten(list, &id, &style, &own, &cascade, 0)
                 .map_err(|e| format!("{path} {id} {e}"))?;
             text = spans.plain;
             rich = spans.runs;
@@ -1053,7 +1114,7 @@ impl Tree {
             rich,
             handle,
         });
-        ctx.ancestors.push(target);
+        ctx.ancestors.push(cascade);
         Ok(MountedNode {
             ix,
             id,
@@ -1143,6 +1204,9 @@ impl Tree {
             width: (width - safe[1] - safe[3]).max(1.),
             height: (height - safe[0] - safe[2]).max(1.),
         };
+        if self.viewport != view {
+            self.retained.values_mut().for_each(|kept| kept.styled = None);
+        }
         self.viewport = view;
         let mut context = Context {
             package,
@@ -1582,7 +1646,7 @@ impl Tree {
             let text = n.paragraph.as_ref();
             let mut row = json!({"id":id,"role":n.role,"tag":n.tag,"source":n.path,"text":n.text,"stringKey":n.props["stringKey"],
             "parent":n.parent.map(|i|&self.nodes[i].id),"command":n.props.get("action").or_else(||n.props.get("onPress")),
-            "props":n.props,"style":n.style,"textStyle":n.paint.text,"fontMissing":text.map(|t|&t.missing),"textSize":text.map(|t|t.size),
+            "props":n.props,"style":*n.style,"textStyle":n.paint.text,"fontMissing":text.map(|t|&t.missing),"textSize":text.map(|t|t.size),
             "overflow":text.is_some_and(|t|t.size[0]>n.content.width+1.||t.size[1]>n.content.height+1.),
             "visible":n.visible,"alpha":n.alpha,"depth":n.depth,"focus":input.focus==*id,"focusable":n.focusable,
             "surface":n.panel.as_ref().map(|p|p.inspect(n.local,n.matrix)),

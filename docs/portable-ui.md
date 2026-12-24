@@ -47,6 +47,7 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. World-anchored nodes and `surface={...}` panels project cleanly into every stereo eye and split-screen view using each view's own camera projection and depth texture. Pointer handlers receive `event.detail.world` and `event.detail.ray` (plus `event.detail.hand` when triggered by a 3D WebXR ray).
 - For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`. See [drag and drop](#drag-and-drop) for payloads, typed targets and the keyboard and controller equivalent.
 - Tabs, selects, multi-line fields, dialogs and rich text are described under [controls for menus, inventories and chat](#controls-for-menus-inventories-and-chat).
+- `view` runs again when something it read has changed, such as `ui.game.tick` or `ui.game.state`. The style of an element is worked out again only when its own classes, states such as `:hover` or inline `style` changed, when something above it did that its rules or inherited values can depend on, or while its own transition or animation runs. A new window size, scale, theme, language or preference does it for every element. So give a value that changes in every frame to the element that shows it, as text or inline `style`. A class on the screen that changes in every frame costs the most.
 
 ## Agent authoring and inspection
 
