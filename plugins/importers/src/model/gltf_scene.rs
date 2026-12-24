@@ -997,7 +997,9 @@ fn primitive(
             for i in 0..3 {
                 v.color[i] = (c[i].clamp(0., 1.).sqrt() * 255.).round() as u8;
             }
-            if !material.blend && material.cutoff == 0. {
+            // glTF draws an opaque surface without its alpha. A custom material
+            // may keep a mask there, which `rgba` leaves alone.
+            if !material.blend && material.cutoff == 0. && materials.settings["vertexColors"] != "rgba" {
                 v.color[3] = 255
             }
         }
