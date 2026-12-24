@@ -402,3 +402,49 @@ fn many_vehicles_feel_what_each_feels_alone() {
         assert_eq!(plan.contacts[id][0].hit.as_ref().unwrap().id, "deck");
     }
 }
+
+/// A motor whose speed changes in every tick keeps its own group awake and no
+/// other. Either end of its joint may be the static one.
+#[test]
+fn a_joint_that_is_tuned_wakes_its_own_group_only() {
+    let _turn = thread_turn();
+    let mut w = row(20);
+    put(&mut w, "post", solid(cube(0.1, 0.1, 0.1)), [10., 2., 6.]);
+    for (id, x) in [("door", 10.6), ("hatch", 9.4)] {
+        put(&mut w, id, body(cube(0.4, 0.4, 0.05)), [x, 2., 6.]);
+    }
+    let motor = |speed: f32| JointKind::Hinge { axis_a: [0., 1., 0.], axis_b: [0., 1., 0.], motor_speed: speed, max_torque: 5., limits: None, spring: None };
+    let ends = [("door", "post", [-0.6, 0., 0.], [0.; 3]), ("post", "hatch", [0.; 3], [0.6, 0., 0.])];
+    for (a, b, anchor_a, anchor_b) in ends {
+        w.add_joint(Joint { anchor_a, anchor_b, ..link(a, b, motor(0.)) }).unwrap();
+    }
+    run(&mut w, 200, "touch");
+    assert!(left_out(&w, "door") && left_out(&w, "hatch") && count_left_out(&w) >= 22);
+    for (joint, id, other) in [(0, "door", "hatch"), (1, "hatch", "door")] {
+        let before = w.pose(id).unwrap().rotation;
+        for tick in 0..40 {
+            w.retune(joint, motor(1. + (tick % 5) as f32 * 0.1)).unwrap();
+            assert!(!left_out(&w, id) && left_out(&w, "box07"));
+            assert!(joint == 1 || left_out(&w, other));
+            run(&mut w, 1, "touch");
+        }
+        assert!(quat(before).dot(quat(w.pose(id).unwrap().rotation)).abs() < 0.99, "{id} did not turn");
+    }
+    // Another kind of joint starts without the load of the old one.
+    run(&mut w, 200, "touch");
+    w.retune(0, JointKind::Rope { length: 0.7 }).unwrap();
+    assert_eq!(w.0.joint_impulses[0], [0.; 6]);
+    run(&mut w, 30, "touch");
+}
+
+#[test]
+fn joints_are_tuned_together_or_not_at_all() {
+    let mut w = yard();
+    let rope = |length: f32| JointKind::Rope { length };
+    let before = w.clone();
+    assert!(w.retune_all(vec![(0, rope(0.7)), (1, rope(-1.))]).is_err());
+    assert!(w.retune_all(vec![(0, rope(0.7)), (3, rope(0.7))]).is_err());
+    assert_eq!(w, before);
+    w.retune_all(vec![(0, rope(0.7)), (1, rope(0.8))]).unwrap();
+    assert_eq!([&w.config().joints[0].kind, &w.config().joints[1].kind], [&rope(0.7), &rope(0.8)]);
+}

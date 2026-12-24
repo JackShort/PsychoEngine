@@ -402,7 +402,7 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
 
   Digests match here too. Between 8 and 16 threads a second run found no clear winner.
 - A world at rest takes no time. When no body is awake and a tick leaves the state as it was, bit for bit, every further tick would do the same, so ticks are skipped until something changes the world or its ground. Skipping changes nothing about when bodies fall asleep or wake. A body with `buoyancy` allows no such rest in a world with a water field, because waves and tides can lift a body that sleeps. A plain water level allows it until it changes.
-- While some bodies move, a tick leaves the others out. Bodies that touch, nearly touch, share a joint or ride on one another form a group. A group that a tick leaves unchanged rests by itself, so later ticks visit only the other groups and the static bodies near them. When a moving body reaches a group that was left out, the tick starts over with that group in it. An action of a script on one body brings in the group of that body. Everything else that changes a world, such as adding or removing a body, setting a frame, enabling a static body or changing the ground, makes the next tick visit everything. The engine looks for groups again once enough idle bodies have been visited to pay for the search. Poses, contacts and queries show the bodies left out as before, and no result depends on which ones they are. A group with a rider, a body that has a `frame`, is left out only when the whole world rests.
+- While some bodies move, a tick leaves the others out. Bodies that touch, nearly touch, share a joint or ride on one another form a group. A group that a tick leaves unchanged rests by itself, so later ticks visit only the other groups and the static bodies near them. When a moving body reaches a group that was left out, the tick starts over with that group in it. An action of a script on one body brings in the group of that body, and so does a change to a joint. A spawn from a pool is such an action, since it switches on a body that is there already. Everything else that changes a world, such as adding or removing a body, setting a frame, enabling a static body or changing the ground, makes the next tick visit everything. The engine looks for groups again once enough idle bodies have been visited to pay for the search. Poses, contacts and queries show the bodies left out as before, and no result depends on which ones they are. A group with a rider, a body that has a `frame`, is left out only when the whole world rests.
 - Awake and sleeping ticks differ so much that a mean or a median over both says little. The medians in the first point above come from ticks in which nearly all boxes slept. The next table keeps them apart, in milliseconds a tick, before → after resting worlds were skipped, on the Windows laptop. Old and new build took turns, four runs each, with the processor's performance limit at 86% and other work on it. Two copies of the same program differed by up to 10% in the awake ticks there, so those differences mean nothing. A scene falls and settles in its first 44 ticks. The mean of the sleeping ticks still contains the two or three full ones that find the world at rest. Every later one takes less than a microsecond, or about 30 µs on the largest height field, which is compared in every tick.
 
   | Scene | Threads | 44 awake ticks | Sleeping ticks |
@@ -429,12 +429,14 @@ A checked `Physics` snapshot contains authored bodies, poses, sleep counters, pe
 
   | Scene | 1 thread | 16 threads |
   | --- | --- | --- |
-  | 1 character on 4,096 static tiles | 1.17 → 0.02 | 1.15 → 0.02 |
-  | 32 characters on 4,096 static tiles | 1.84 → 0.42 | 0.47 → 0.32 |
-  | 200 characters on 4,096 static tiles | 3.80 → 2.72 | 1.73 → 1.65 |
-  | 1 character between 4,096 sleeping boxes | 0.93 → 0.01 | 0.95 → 0.01 |
-  | 32 characters between 4,096 sleeping boxes | 2.98 → 0.15 | 1.46 → 0.17 |
-  | 200 characters between 4,096 sleeping boxes | 5.17 → 1.16 | 2.53 → 1.02 |
+  | 1 character on 4,096 static tiles | 1.10 → 0.02 | 1.03 → 0.02 |
+  | 32 characters on 4,096 static tiles | 1.80 → 0.41 | 0.44 → 0.30 |
+  | 200 characters on 4,096 static tiles | 4.82 → 3.61 | 1.91 → 2.02 |
+  | 1 character between 4,096 sleeping boxes | 1.07 → 0.01 | 1.18 → 0.01 |
+  | 32 characters between 4,096 sleeping boxes | 2.80 → 0.15 | 1.49 → 0.15 |
+  | 200 characters between 4,096 sleeping boxes | 4.14 → 1.15 | 2.67 → 0.92 |
+
+  A powered ragdoll gives its joints a new target in every tick. Eight of them beside 4,096 sleeping boxes took 24 to 26 ms a tick on 16 threads, most of it for copies of the whole world, and now take about 2.1 ms. Without the boxes they take about 2.0 ms.
 - Script frames allow 512 receiving actors, 1,024 contact records, 64 queries and 512 returned hits per tick. Use layers, `Driver.receive` and query limits to control these costs.
 - Run `cargo test -p world --lib physics` from the engine workspace for the native suite. It covers 10,000 ticks with checkpoint restores and reversed insertion order, Psychoscript movement and rollback, thin obstacles, sleep and wake, transformed meshes, joints, suspension and water. The joint and ragdoll tests check every joint kind against its limits, replay and restore it bit for bit, and compare digests at 1, 2, 3 and 8 contact threads. The [verification map](physics-navigation-verification.md) lists fixtures that also compare native and WebAssembly state at every tick. These checks cover the tested builds and scenarios. Other architectures, browser families and a comparison with Rapier remain unverified.
 

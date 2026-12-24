@@ -137,9 +137,10 @@ impl Physics {
         Ok(())
     }
     fn rouse(&mut self, joint: usize) {
-        let Joint { a, b, .. } = &self.0.config.joints[joint];
-        for id in [a.clone(), b.clone()] {
-            if let Some(entry) = self.0.bodies.get_mut(&id) {
+        let Snapshot { config, bodies, .. } = self.0.touch_joint(joint);
+        let Joint { a, b, .. } = &config.joints[joint];
+        for id in [a, b] {
+            if let Some(entry) = bodies.get_mut(id) {
                 entry.quiet = 0;
                 entry.lift = None;
                 entry.pose.sleeping = false;
@@ -173,26 +174,38 @@ impl Physics {
     /// speed, limits, a spring or its target. The remembered load survives
     /// unless the kind itself changes.
     pub fn retune(&mut self, index: usize, kind: JointKind) -> Result<()> {
+        self.retune_all(vec![(index, kind)])
+    }
+    /// Replace the kinds of several joints, or of none if one of them is invalid.
+    pub(super) fn retune_all(&mut self, kinds: Vec<(usize, JointKind)>) -> Result<()> {
+        let tuned = kinds.into_iter().map(|(index, kind)| self.tuned(index, kind).map(|joint| (index, joint)));
+        for (index, joint) in tuned.collect::<Result<Vec<_>>>()? {
+            if self.0.config.joints[index] == joint {
+                continue;
+            }
+            let state = self.0.touch_joint(index);
+            let old = std::mem::replace(&mut state.config.joints[index], joint);
+            let same = std::mem::discriminant(&old.kind) == std::mem::discriminant(&state.config.joints[index].kind);
+            if !same && let Some(stored) = state.joint_impulses.get_mut(index) {
+                *stored = [0.; 6];
+            }
+            self.rouse(index);
+        }
+        Ok(())
+    }
+    /// A joint with another kind.
+    fn tuned(&self, index: usize, kind: JointKind) -> Result<Joint> {
         let old = self.0.config.joints.get(index).ok_or_else(|| format!("Unknown joint {index}"))?;
         if let Some(owner) = self.cell_owner(&old.a).or_else(|| self.cell_owner(&old.b)) {
             return Err(format!("joint {index}: immutable cell collision owned by {owner}"));
         }
-        let same = std::mem::discriminant(&old.kind) == std::mem::discriminant(&kind);
         let mut config = PhysicsConfig {
             joints: vec![Joint { kind, ..old.clone() }],
             ..Default::default()
         };
         self.check_joint(&config.joints[0])?;
         checkpoint::config(&mut config);
-        if config.joints[0] == *old {
-            return Ok(());
-        }
-        self.0.config.joints[index] = config.joints.remove(0);
-        if !same && let Some(stored) = self.0.joint_impulses.get_mut(index) {
-            *stored = [0.; 6];
-        }
-        self.rouse(index);
-        Ok(())
+        Ok(config.joints.remove(0))
     }
     /// Merge fields into a named joint's kind, as gameplay scripts do:
     /// `{"motorSpeed": 2}` or `{"spring": {"stiffness": 40, "damping": 4}}`.

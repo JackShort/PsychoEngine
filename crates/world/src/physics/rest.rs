@@ -6,7 +6,7 @@
 //! This decides nothing about when a body falls asleep or wakes: the solver
 //! found that nothing happens.
 use super::solver::{Groups, Watch};
-use super::{CachedManifold, ContactEvent, Entry, PhysicsConfig, Pose, Snapshot, Terrain};
+use super::{CachedManifold, ContactEvent, Entry, Joint, PhysicsConfig, Pose, Snapshot, Terrain};
 use std::ops::{Deref, DerefMut};
 
 /// The state of a world. Whoever may change all of it wakes the world, because
@@ -67,6 +67,19 @@ impl State {
             }
         }
         Some((self.data.bodies.get_mut(id)?, &self.data.config))
+    }
+    /// A joint to act on, by its place, with its bodies and the impulses of all
+    /// joints. Only the group that it holds together wakes.
+    pub(super) fn touch_joint(&mut self, joint: usize) -> &mut Snapshot {
+        if let (Some(groups), Some(Joint { a, b, .. })) = (&mut self.groups, self.data.config.joints.get(joint)) {
+            // One end may be static. The other one has the group.
+            if groups.touch(a) | groups.touch(b) {
+                groups.asked = true;
+            } else {
+                self.forget();
+            }
+        }
+        &mut self.data
     }
     /// Whether some bodies may be left out of this tick. Other ground or water
     /// under them ends that.
