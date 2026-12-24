@@ -1330,6 +1330,41 @@ fn dynamic_stack_remains_stable() {
             assert!(w.poses().all(|(_, p)| p.sleeping), "{high} at {x}, {z}: {:?}", w.poses().collect::<Vec<_>>());
         }
     }
+    // Set down upright against uneven or sloping ground, stacks come to rest and keep standing.
+    let hills = Terrain { form: crate::Landform::Hills, relief: 0.1, wavelength: 10., elevation: 0., ..Default::default() };
+    let slope = 3f32.to_radians();
+    for tilted in [false, true] {
+        let ground = if tilted { void() } else { hills.clone() };
+        let height = |x: f32, z: f32| if tilted { 0.5 / slope.cos() + x * slope.tan() } else { ground.height(x, z) };
+        let mut w = Physics::default();
+        if tilted {
+            let turned = glam::Quat::from_rotation_z(slope).to_array();
+            w.insert("ground", &Body { kind: BodyKind::Static, friction: 0.7, ..body(cube(20., 0.5, 20.)) }, [0.; 3], turned).unwrap();
+        }
+        let mut rest = std::collections::BTreeMap::new();
+        for (k, high) in [3, 5, 8, 3, 5, 8].into_iter().enumerate() {
+            let (x, z) = ((k % 3) as f32 * 5.3 - 5., (k / 3) as f32 * 5.7 - 3.);
+            let e = 0.25;
+            let up = glam::Vec3::new(height(x - e, z) - height(x + e, z), 2. * e, height(x, z - e) - height(x, z + e)).normalize();
+            let turn = glam::Quat::from_rotation_arc(glam::Vec3::Y, up);
+            let low = [[-e, -e], [e, -e], [-e, e], [e, e], [0., 0.]].map(|[a, c]| {
+                let v = glam::Vec3::new(x, 0., z) + turn * glam::Vec3::new(a, 0., c);
+                (height(v.x, v.z) - v.y) * up.y
+            });
+            let low = low.into_iter().fold(f32::MIN, f32::max);
+            for i in 0..high {
+                let at = glam::Vec3::new(x, 0., z) + up * (low + 0.2502 + i as f32 * 0.5002);
+                let id = format!("stack{k}.{i}");
+                w.insert(&id, &body(cube(e, e, e)), at.to_array(), turn.to_array()).unwrap();
+                rest.insert(id, at);
+            }
+        }
+        run(&mut w, &ground, 600);
+        for (id, p) in w.poses().filter(|(id, _)| id.starts_with("stack")) {
+            let moved = glam::Vec3::from_array(p.translation).distance(rest[id]);
+            assert!(p.sleeping && moved < 0.03, "{id} moved {moved} m, tilted {tilted}: {p:?}");
+        }
+    }
 }
 
 #[test]
