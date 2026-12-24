@@ -330,7 +330,7 @@ def windowed(p, folder, binary):
     read = lambda name: json.loads((work/name).read_text())
     saved, restored = read("at-save.json"), read("restored.json")
     assert read("menu.json")["icon"] == "default"
-    assert read("paused.json")["persistence"] == dict(mode="persistent", slot="local", tick=saved["tick"], generation=1)
+    assert read("paused.json")["persistence"] == dict(mode="persistent", slot="local", tick=saved["tick"], generation=1, index=0)
     assert restored["recording"]["inputs"] == saved["recording"]["inputs"] and restored["tick"] > saved["tick"]
     resumed = dict(seat=0, seed=restored["recording"]["seed"], recording=restored["recording"],
                    expect={"digest": restored["digest"]})
