@@ -2,8 +2,14 @@
 //! frame. They go in the order of asking, and a newer save of a slot takes the place of one that
 //! still waits. A save counts as done when it lies on the disk, and nobody is told before that.
 //! Whoever reads the saves waits until all of them are written.
+//!
+//! The [journal](crate::journal) goes the same way, so it is removed only after the saves that were
+//! asked for before.
 use crate::storage::{Recovery, Saves};
 use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 pub struct Job {
@@ -43,10 +49,19 @@ impl Written {
         }
     }
 }
+enum Work {
+    Save(Job),
+    /// A line of the journal, with its path if it is the first.
+    Note(Option<PathBuf>, String),
+    /// Remove the journal.
+    Forget(PathBuf),
+}
 #[derive(Default)]
 struct Queue {
-    waiting: Vec<Job>,
+    waiting: Vec<Work>,
     busy: bool,
+    /// What it is busy with is a save.
+    saving: bool,
     ended: bool,
     written: Vec<Written>,
 }
@@ -54,8 +69,31 @@ struct Shared {
     queue: Mutex<Queue>,
     turn: Condvar,
     saves: Mutex<Saves>,
+    journal: Mutex<Option<File>>,
 }
 impl Shared {
+    fn work(&self, work: Work) {
+        match work {
+            Work::Save(job) => self.write(job),
+            Work::Note(first, line) => {
+                let mut journal = lock(&self.journal);
+                if let Some(path) = first {
+                    // The first game on a computer has no folder yet.
+                    let _ = path.parent().map(fs::create_dir_all);
+                    *journal = File::create(path).ok();
+                }
+                // A full disk leaves a line cut off, and the ones before it still count.
+                // The game goes on without a journal then.
+                if journal.as_mut().is_some_and(|file| file.write_all(line.as_bytes()).is_err()) {
+                    *journal = None;
+                }
+            }
+            Work::Forget(path) => {
+                *lock(&self.journal) = None;
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
     fn write(&self, job: Job) {
         let mut saves = lock(&self.saves);
         let status = saves.commit(&job.slot, &job.data);
@@ -72,12 +110,12 @@ impl Shared {
         let mut queue = lock(&self.queue);
         loop {
             if !queue.waiting.is_empty() {
-                let job = queue.waiting.remove(0);
-                queue.busy = true;
+                let work = queue.waiting.remove(0);
+                (queue.busy, queue.saving) = (true, matches!(work, Work::Save(_)));
                 drop(queue);
-                self.write(job);
+                self.work(work);
                 queue = lock(&self.queue);
-                queue.busy = false;
+                (queue.busy, queue.saving) = (false, false);
                 self.turn.notify_all();
             } else if queue.ended {
                 return;
@@ -98,31 +136,50 @@ pub struct Saving {
 }
 impl Saving {
     pub fn new(saves: Saves) -> Self {
-        let shared = Arc::new(Shared { queue: Mutex::default(), turn: Condvar::new(), saves: Mutex::new(saves) });
+        let shared = Arc::new(Shared { queue: Mutex::default(), turn: Condvar::new(), saves: Mutex::new(saves), journal: Mutex::default() });
         let thread = shared.clone();
         let alone = std::thread::Builder::new().name("saves".into()).spawn(move || thread.serve()).is_err();
         Self { shared, alone }
     }
-    pub fn save(&self, job: Job) {
+    fn ask(&self, work: Work) {
         if self.alone {
-            return self.shared.write(job);
+            return self.shared.work(work);
         }
         let mut queue = lock(&self.shared.queue);
-        queue.waiting.retain(|older| older.slot != job.slot);
-        queue.waiting.push(job);
+        if let Work::Save(job) = &work {
+            queue.waiting.retain(|older| !matches!(older, Work::Save(older) if older.slot == job.slot));
+        }
+        queue.waiting.push(work);
         self.shared.turn.notify_all();
+    }
+    pub fn save(&self, job: Job) {
+        self.ask(Work::Save(job));
+    }
+    /// Add a line to the journal. `first` begins a new one there.
+    pub fn note(&self, first: Option<PathBuf>, line: String) {
+        self.ask(Work::Note(first, line));
+    }
+    /// Remove the journal once the saves that were asked for before are written.
+    pub fn forget(&self, journal: PathBuf) {
+        self.ask(Work::Forget(journal));
+    }
+    fn wait(&self, until: impl Fn(&Queue) -> bool) {
+        let mut queue = lock(&self.shared.queue);
+        while !until(&queue) {
+            queue = self.shared.turn.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    /// Wait until nothing is left to write.
+    pub fn settle(&self) {
+        self.wait(|queue| !queue.busy && queue.waiting.is_empty());
     }
     /// What was written since the last call.
     pub fn written(&self) -> Vec<Written> {
         std::mem::take(&mut lock(&self.shared.queue).written)
     }
-    /// The saves, once everything that waits is on the disk.
+    /// The saves, once all of them are on the disk. The journal may still wait.
     pub fn saves(&self) -> MutexGuard<'_, Saves> {
-        let mut queue = lock(&self.shared.queue);
-        while queue.busy || !queue.waiting.is_empty() {
-            queue = self.shared.turn.wait(queue).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(queue);
+        self.wait(|queue| !queue.saving && !queue.waiting.iter().any(|work| matches!(work, Work::Save(_))));
         lock(&self.shared.saves)
     }
 }
@@ -193,6 +250,40 @@ mod tests {
         }
         assert_eq!(new().open("local").unwrap()["tick"], 11);
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn the_journal_and_the_saves_do_not_hold_up_the_game() {
+        let dir = std::env::temp_dir().join(format!("pe-desktop-journal-thread-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let saving = Saving::new(Saves::new("game", "build", "sim", Store::new(&dir)));
+        let path = dir.join("storage").join("a.journal.jsonl");
+        let text = || fs::read_to_string(&path).unwrap_or_default();
+        saving.note(Some(path.clone()), "1\n".into());
+        saving.note(None, "2\n".into());
+        saving.settle();
+        assert_eq!(text(), "1\n2\n");
+        // A save is being written. The lines after it wait, and the game does not.
+        let (first, go, at) = held("camp", 1);
+        saving.save(first);
+        at.recv().unwrap();
+        saving.note(None, "3\n".into());
+        saving.save(job("local", 4));
+        saving.forget(path.clone());
+        assert_eq!(text(), "1\n2\n", "the journal stays while the save before its end is not written");
+        go();
+        saving.settle();
+        assert!(!path.exists());
+        assert_eq!(saving.saves().open("local").unwrap()["tick"], 4);
+        // Without a first line there is no journal to add to, and a new run begins a new one.
+        saving.note(None, "5\n".into());
+        saving.settle();
+        assert!(!path.exists());
+        for line in ["6\n", "7\n"] {
+            saving.note(Some(path.clone()), line.into());
+        }
+        saving.settle();
+        assert_eq!(text(), "7\n");
+        let _ = fs::remove_dir_all(dir);
     }
     #[test]
     fn a_save_that_cannot_be_written_says_so() {

@@ -680,7 +680,7 @@ impl Platform {
         }
         self.phase = next.into();
         if next == "result" && let Some(journal) = &mut self.journal {
-            journal.end();
+            journal.end(&self.saving);
         }
         self.mixer.scene(next, self.tick);
         // Start already discarded the previous run's input. Preserve only
@@ -1067,9 +1067,7 @@ impl Platform {
         if let Some(journal) = &mut self.journal {
             journal.restart();
             if id == "menu" {
-                // A save that was asked for just before may still wait, and until then only the journal has the run.
-                drop(self.saving.saves());
-                journal.end();
+                journal.end(&self.saving);
             }
         }
         self.sent_controls.clear();
@@ -1519,9 +1517,10 @@ impl Platform {
                 self.saving.saves().recovery_seen();
             }
             if let Some(journal) = &mut self.journal {
-                journal.end();
+                journal.end(&self.saving);
             }
         }
+        closing::write(|| self.saving.settle());
     }
     pub fn resized(&mut self) {
         self.reset_presentation(None);
@@ -1956,13 +1955,13 @@ impl Platform {
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
         let kept = self.saving.saves().keep_recovery(&data, self.resumed);
         if let Some(journal) = self.journal.as_mut().filter(|_| kept.is_ok_and(|s| s["mode"] == "persistent")) {
-            journal.end();
+            journal.end(&self.saving);
         }
     }
     /// Keep what was played on disk, in case the program ends without a word.
     fn note_played(&mut self, now: bool) {
         if let Some(journal) = &mut self.journal {
-            journal.keep(&self.runtime.game, self.next_id, self.camera.as_ref(), self.resumed, now);
+            journal.keep(&self.saving, &self.runtime.game, self.next_id, self.camera.as_ref(), self.resumed, now);
         }
     }
     /// The game's name, and what holds up a launch that takes too long.

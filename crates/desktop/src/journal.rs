@@ -1,18 +1,15 @@
 //! What was played, on disk while the game runs. A panic, a fault in native code, a forced end or
 //! a power cut leaves nobody to ask for the state. The next start makes the recovery save from this.
 //!
-//! Each line has a stretch of the recording. A thread writes them, and the file goes when the game
-//! ends in order.
-use crate::storage::Saves;
+//! Each line has a stretch of the recording. The thread of the saves writes them, and the file goes
+//! when the game ends in order.
+use crate::{saving::Saving, storage::Saves};
 use render::Game;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, File},
-    io::Write,
+    fs,
     path::PathBuf,
-    sync::mpsc,
-    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -35,37 +32,11 @@ struct Line {
     resumed: Option<u64>,
 }
 
-struct Writer {
-    lines: Option<mpsc::Sender<String>>,
-    thread: Option<JoinHandle<()>>,
-}
-impl Writer {
-    fn new(path: PathBuf) -> Option<Self> {
-        let (lines, rest) = mpsc::channel::<String>();
-        let write = move || {
-            // The first game on a computer has no folder yet.
-            let _ = path.parent().map(fs::create_dir_all);
-            let Ok(mut file) = File::create(path) else { return };
-            // A full disk leaves a line cut off, and the ones before it still count.
-            while rest.recv().is_ok_and(|line| file.write_all(line.as_bytes()).is_ok()) {}
-        };
-        let thread = std::thread::Builder::new().name("journal".into()).spawn(write).ok()?;
-        Some(Self { lines: Some(lines), thread: Some(thread) })
-    }
-}
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.lines = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 pub struct Journal {
     path: PathBuf,
     build: String,
-    writer: Option<Writer>,
+    /// The run has no line in it yet.
+    fresh: bool,
     /// The last tick in it.
     tick: u32,
     camera: Value,
@@ -73,20 +44,20 @@ pub struct Journal {
 }
 impl Journal {
     pub fn new(path: PathBuf, build: &str) -> Self {
-        Self { path, build: build.into(), writer: None, tick: 0, camera: Value::Null, due: Instant::now() }
+        Self { path, build: build.into(), fresh: true, tick: 0, camera: Value::Null, due: Instant::now() }
     }
     /// Another run has begun, or this one goes on from an earlier tick.
     pub fn restart(&mut self) {
-        (self.writer, self.tick) = (None, 0);
+        (self.fresh, self.tick) = (true, 0);
         self.due = Instant::now();
     }
     /// The run needs no recovery: it is over, or a save has all of it.
-    pub fn end(&mut self) {
+    pub fn end(&mut self, saving: &Saving) {
         self.restart();
-        let _ = fs::remove_file(&self.path);
+        saving.forget(self.path.clone());
     }
     /// Add what was played since the last line, once a second or `now`.
-    pub fn keep(&mut self, game: &Game, next_id: u64, camera: Option<&Value>, resumed: Option<u64>, now: bool) {
+    pub fn keep(&mut self, saving: &Saving, game: &Game, next_id: u64, camera: Option<&Value>, resumed: Option<u64>, now: bool) {
         let tick = game.tick();
         if tick < self.tick {
             self.restart();
@@ -95,11 +66,7 @@ impl Journal {
             return;
         }
         self.due = Instant::now() + EVERY;
-        let first = self.writer.is_none();
-        if first {
-            self.writer = Writer::new(self.path.clone());
-        }
-        let Some(lines) = self.writer.as_ref().and_then(|w| w.lines.as_ref()) else { return };
+        let first = std::mem::take(&mut self.fresh);
         let mut line = format!(r#"{{"record":{},"nextId":{next_id}"#, game.stretch(self.tick));
         let camera = camera.unwrap_or(&Value::Null);
         if first || *camera != self.camera {
@@ -113,8 +80,7 @@ impl Journal {
             line += &format!(r#","resumed":{from}"#);
         }
         self.tick = tick;
-        // Without a disk to write to, the game goes on without a journal.
-        let _ = lines.send(line + "}\n");
+        saving.note(first.then(|| self.path.clone()), line + "}\n");
     }
     /// Turn what a game left that ended without a word into the recovery save.
     pub fn take(&self, saves: &mut Saves) {
