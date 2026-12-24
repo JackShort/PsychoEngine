@@ -66,6 +66,8 @@ fn model_surfaces(
         };
         let m = &piece.material;
         let repeat = finish.repeat * if imported { m.repeat } else { 1. };
+        // The vertex colours choose between layers, whose means they carry.
+        let weights = imported && override_layer.is_none() && m.vertex_layers.is_some();
         let (material_slot, emissive_slot, base_factor, fallback_average, base_glow, fallback_emissive) =
             if imported {
                 if let Some(layer) = override_layer {
@@ -82,7 +84,7 @@ fn model_surfaces(
                         m.texture,
                         m.emissive_map,
                         Vec3::from_slice(&m.color[..3]) * (1. - m.metallic * 0.25),
-                        Vec3::from_array(m.average),
+                        if weights { Vec3::ONE } else { Vec3::from_array(m.average) },
                         Vec3::from_array(m.glow),
                         Vec3::from_array(m.emissive_average.unwrap_or([1.; 3])),
                     )
@@ -101,7 +103,7 @@ fn model_surfaces(
             };
         for t in indices.chunks_exact(3) {
             let v = [t[0], t[1], t[2]].map(|i| &stream.vertices[i as usize]);
-            let vcol = v.iter().map(|v| linear_vertex_rgb(v.color)).sum::<Vec3>() / 3.;
+            let vcol = v.iter().map(|v| if weights { m.at_vertex(v.color) } else { linear_vertex_rgb(v.color) }).sum::<Vec3>() / 3.;
             let base_albedo = vcol * base_factor;
             let uvs = v.map(|v| [v.uv[0] * repeat, v.uv[1] * repeat]);
             let two_sided = triangles.get(tri_idx).is_some_and(|tri| tri.two_sided);

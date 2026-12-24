@@ -95,6 +95,7 @@ impl Finish {
         for (field, values, hi) in [
             ("color", &self.color[..], 1.),
             ("average", &self.average[..], 1.),
+            ("vertexLayers", self.vertex_layers.as_ref().map_or(&[][..], |l| l.as_flattened()), 1.),
             (
                 "emissiveAverage",
                 self.emissive_average.as_ref().map_or(&[][..], |c| &c[..]),

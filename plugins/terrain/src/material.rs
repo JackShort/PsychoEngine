@@ -697,6 +697,14 @@ mod tests {
             }
             let expected = clean.map(|v| v / sum);
             let encoded = encode_splat_vertex_color(raw);
+            // Bounce light takes the same mix from the layers' mean colours.
+            let layers = [[0.1, 0.3, 0.0], [0.5, 0.1, 0.9], [0.2, 0.6, 0.3], [0.9, 0.0, 0.4]];
+            let finish = art::visual::Finish { vertex_layers: Some(layers), ..Default::default() };
+            let mixed = finish.at_vertex(encoded);
+            for k in 0..3 {
+                let want: f32 = (0..4).map(|i| expected[i] * layers[i][k]).sum();
+                assert!((mixed[k] - want).abs() < 0.01, "{raw:?} {k}: {mixed} {want}");
+            }
             let decoded = decode_shader_splat(encoded);
             for i in 0..4 {
                 let tol = if i < 3 { 0.005 } else { 0.012 };

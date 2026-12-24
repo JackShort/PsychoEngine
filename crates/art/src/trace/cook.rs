@@ -241,7 +241,7 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
         let open = !solid.unwrap_or_else(|| closed(&points));
         let m = &piece.material;
         let (material, glow) = if imported {
-            let base = Vec3::from_slice(&m.color[..3]) * Vec3::from_array(m.average) * (1. - m.metallic * 0.25);
+            let base = Vec3::from_slice(&m.color[..3]) * (1. - m.metallic * 0.25);
             let emitted = Vec3::from_array(m.glow) * Vec3::from_array(m.emissive_average.unwrap_or([1.; 3]));
             (base, emitted)
         } else {
@@ -250,7 +250,7 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
         for (t, p) in indices.chunks_exact(3).zip(points) {
             let v = [t[0], t[1], t[2]].map(|i| &stream.vertices[i as usize]);
             let n: Vec3 = v.iter().map(|v| normal(v.normal)).sum();
-            let albedo = v.iter().map(|v| rgb(v.color)).sum::<Vec3>() / 3. * material;
+            let albedo = v.iter().map(|v| if imported { m.at_vertex(v.color) } else { rgb(v.color) }).sum::<Vec3>() / 3. * material;
             // Emission is stored as a multiple of the albedo.
             let emission = if glow.max_element() > 0. { glow.max_element() / albedo.max_element().max(0.02) } else { 0. };
             triangles.push(Triangle { points: p, albedo, emission, two_sided: open }.facing(n));

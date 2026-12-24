@@ -216,7 +216,7 @@ The reference starts where the diagnostic raster replay of the frame starts (`di
 
 What the reference does not model:
 
-- Textures past the first surface: a traced hit has its triangle's colour, which is the vertex colour times the piece's average texture colour, as the probes see it.
+- Textures past the first surface: a traced hit has its triangle's colour, which is the vertex colour times the piece's average texture colour, as the probes see it. Mesh terrain keeps the weights of its materials in the vertex colours, so there it is their mean colours, mixed by those weights (`vertexLayers` of the piece).
 - Objects that are not traced: skinned, moving and deforming models, foliage and anything else outside the traced set count as their box proxies, as the probes see them.
 - Glass, transmission, translucency, water and cut-outs: every first surface is opaque, and the raster replay draws only the nearest surface.
 - Clear coat, sheen, skin scattering, hair, anisotropy and relief at the first surface: it shades a single GGX lobe over a Lambertian base.

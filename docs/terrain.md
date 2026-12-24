@@ -132,6 +132,7 @@ Only spatial partitions overlapped by 3D modifiers allocate narrow-band 3D SDF g
 ### 5. Triplanar Material Layering (`weights`, `paint`) & Resolution (`remesh`)
 - `terrain.build` installs one shared programmable world-space 4-layer triplanar Master `MaterialAsset` (`terrain_triplanar`, working identically on Standard Thin G-Buffer, Compact, shadows, and texture baking with zero UV stretching on vertical cliffs or cave ceilings) and deduplicates per-partition `MaterialInstance`s from up to 16 palette materials.
 - `weights` rules blend materials automatically using elevation, slope, curvature, `minFlow`/`minWear`/`minSediment`/`minTalus`/`minWetness`, `caveInterior`, `ceiling`, and `region`. Explicit `paint` strokes override on top.
+- Bounce light, reflections and lamps see the ground in its materials' mean colours, mixed by the same weights. The means come from each material's `color` and `surface` when `terrain.build` runs, so build the terrain again after exchanging a surface. A terrain built before 23 December 2026 lit its surroundings in the red, green and blue of its weights until it is built again.
 - `resolution` presets (`draft`, `author`, `final`, or custom `{ minEdge, maxEdge, gridStep, voxelSize }`) and optional `remesh` modifiers control border-locked QEM adaptive simplification and collision triangle caps.
 
 ---

@@ -860,6 +860,11 @@ pub struct Finish {
     /// import time via `settings.materials.<slot>.material`.
     #[serde(default, rename = "materialRef", skip_serializing_if = "Option::is_none")]
     pub material_ref: Option<String>,
+    /// Set where the vertex colours are the weights of four layers of a
+    /// custom material instead of paint: the linear mean colour of each. The
+    /// fourth weighs what the others leave. Bounce light reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertex_layers: Option<[[f32; 3]; 4]>,
 }
 impl Default for Finish {
     fn default() -> Self {
@@ -886,7 +891,18 @@ impl Default for Finish {
             wetness: 1.,
             load_early: false,
             material_ref: None,
+            vertex_layers: None,
         }
+    }
+}
+impl Finish {
+    /// Linear mean colour of the surface at a vertex, without `color`.
+    pub fn at_vertex(&self, c: [u8; 4]) -> Vec3 {
+        let v = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32) / 255.;
+        let v = v * v;
+        let Some(layers) = self.vertex_layers else { return v * Vec3::from_array(self.average) };
+        let [a, b, c, d] = layers.map(Vec3::from_array);
+        a * v.x + b * v.y + c * v.z + d * (1. - v.element_sum()).max(0.)
     }
 }
 fn is_zero_pair(v: &[f32; 2]) -> bool {

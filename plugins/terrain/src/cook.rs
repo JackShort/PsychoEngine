@@ -187,6 +187,7 @@ pub fn cook_terrain_with_field(
     let mut partition_assets = Vec::with_capacity(grid.total() as usize);
     let mut summaries = Vec::with_capacity(grid.total() as usize);
     let mut material_instances = BTreeSet::new();
+    let colors = mean_colors(project_root, project, &spec)?;
 
     let mut total_vertices = 0usize;
     let mut total_triangles = 0usize;
@@ -218,8 +219,11 @@ pub fn cook_terrain_with_field(
         };
         let mat_inst_id =
             ensure_partition_material_instance(project, &spec.id, &spec, cooked.slot_indices)?;
-        if let Some(piece) = cooked.imported.model.pieces.first_mut() {
+        let art::visual::Imported { model, stream, .. } = &mut cooked.imported;
+        if let Some(piece) = model.pieces.first_mut() {
             piece.material.material_ref = Some(mat_inst_id.clone());
+            piece.material.vertex_layers = Some(cooked.slot_indices.map(|i| colors[i]));
+            piece.material.average = mean_color(&piece.material, stream);
         }
         material_instances.insert(mat_inst_id.clone());
 
@@ -340,6 +344,42 @@ pub fn cook_terrain_with_field(
         material_instances: material_instances.into_iter().collect(),
         evaluation,
     })
+}
+
+/// Linear mean colour of each terrain material: its colour times the mean of
+/// its surface's texture, as far as it has one.
+fn mean_colors(root: &Path, project: &Project, spec: &TerrainSpec) -> Result<Vec<[f32; 3]>> {
+    spec.materials
+        .iter()
+        .map(|mat| {
+            let tint = world::visual::parse_hex_color(&mat.color)
+                .map_err(|e| anyhow::anyhow!("terrain material {:?}: {e}", mat.id))?;
+            let surface = mat.surface.as_ref().and_then(|id| project.assets.get(id));
+            let Some(asset) = surface.filter(|a| a.format == "surface") else {
+                return Ok(tint);
+            };
+            let data = engine::assets::bytes(root, asset)?;
+            let tiles = art::material::parse(&data).map_err(anyhow::Error::msg)?;
+            let Some(tile) = tiles.first() else { return Ok(tint) };
+            let tile = tile.decode().map_err(anyhow::Error::msg)?;
+            let mean = engine::surfaces::average(&tile.color, true);
+            Ok([0, 1, 2].map(|k| (tint[k] * mean[k]).clamp(0., 1.)))
+        })
+        .collect()
+}
+
+/// Mean colour over the area of a chunk, for the boxes that stand in for it.
+fn mean_color(material: &art::visual::Finish, stream: &art::visual::Stream) -> [f32; 3] {
+    let mut sum = glam::Vec3::ZERO;
+    let mut total = 0.;
+    for t in stream.indices.chunks_exact(3) {
+        let v = [t[0], t[1], t[2]].map(|i| &stream.vertices[i as usize]);
+        let p = v.map(|v| glam::Vec3::from_array(v.pos));
+        let area = (p[1] - p[0]).cross(p[2] - p[0]).length();
+        sum += v.iter().map(|v| material.at_vertex(v.color)).sum::<glam::Vec3>() / 3. * area;
+        total += area;
+    }
+    (sum / f32::max(total, 1e-9)).clamp(glam::Vec3::ZERO, glam::Vec3::ONE).to_array()
 }
 
 /// Materialize any deferred (`cooked == false`) terrain documents.
