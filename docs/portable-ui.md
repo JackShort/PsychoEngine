@@ -195,7 +195,7 @@ A `save` can fail, for example without room on the disk. The player then holds i
 
 ### After an error
 
-When an error ended the last game, `u.game.hasSave` is true in the menu and `command("load")` goes on where the game stopped, so an ordinary **Continue** entry needs no change. That holds if there is no save, or if the last save belongs to the same run. If it belongs to another run, Continue still loads that save. `u.game.recovery` tells more: its `tick`, and in `continues` which of the two it is. A menu can offer the other run itself:
+When an error or a crash ended the last game, `u.game.hasSave` is true in the menu and `command("load")` goes on where the game stopped, so an ordinary **Continue** entry needs no change. That holds if there is no save, or if the last save belongs to the same run. If it belongs to another run, Continue still loads that save. `u.game.recovery` tells more: its `tick`, and in `continues` which of the two it is. A menu can offer the other run itself:
 
 ```jsx
 {u.game.recovery && !u.game.recovery.continues && <button id="resume" onPress="resume">Go on where the game stopped</button>}
@@ -203,7 +203,7 @@ When an error ended the last game, `u.game.hasSave` is true in the menu and `com
 if(e.action==="resume")command("load",{slot:"recovery"})
 ```
 
-The offer ends once a game was played and closed in order. If the game that was taken up fails again within a minute, Continue means the player's own save from then on. Only the desktop player does this. A page offers the recording as a download.
+The offer ends once a game was played and closed in order. If the game that was taken up fails again within a minute, or twice crashes before it goes on, Continue means the player's own save from then on. After a crash the last second can be missing, and the interface starts with fresh state. Only the desktop player does this. A page offers the recording as a download.
 
 ### Saves of another version
 

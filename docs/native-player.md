@@ -303,7 +303,7 @@ An exported recording is written to `recordings/` in that folder. To import one,
 
 **Closing.** Saves and key bindings that were asked for before the end are written before the program goes. That holds for the window's close button, for Command+Q and Quit in the Dock on a Mac, for the game's [`quit` command](portable-ui.md#quitting-and-the-close-button), and for signing out or shutting down on Windows and macOS. A drive that does not answer gets ten seconds. Then the window has long gone, and the program ends without the last save. The one before it stays readable. A graphics driver that still compiles shaders gets four seconds more.
 
-**After an error.** The recovery save is offered at the next start, by the menu's ordinary Continue where it belongs to the same run as the last save. [The rules](portable-ui.md#after-an-error). A panic or a fault in native code ends the program too suddenly for one.
+**After an error.** The recovery save is offered at the next start, by the menu's ordinary Continue where it belongs to the same run as the last save. [The rules](portable-ui.md#after-an-error). A panic, a fault in native code, a forced end and a power cut leave no time to make one. So while a game is played, what was played is added once a second to a journal in `storage/`, and the next start makes the recovery save from it. Such a save has no state of the interface, which starts afresh. The journal goes when the game ends in order, returns to its menu or comes to its result. A later version of the game cannot use it.
 
 **A second copy.** A game that is started again while it runs only brings its window to the front, so two copies never write to the same saves. The first holds a lock on `running.lock` in its folder. The system frees it however the program ends. If the first is just closing, the second waits until its saves are written. To run two copies on purpose, for example two builds, give one of them its own `--data` folder. On Linux with Wayland the desktop may only point to the window.
 
@@ -506,6 +506,7 @@ WINDOWS_GAME='C:\Games\bell-yard\bell-yard.exe' WINDOWS_DIGEST=DIGEST ./scripts/
 | `{"capture": "frame.png"}` | Write the next presented frame. |
 | `{"close": true}` | Ask the game to close, as the window's button does. |
 | `{"exit": true}` | Close. |
+| `{"kill": true}` | End the program at once with code 9. Nothing is saved, as after a crash. |
 
 File names are relative to the script's folder.
 

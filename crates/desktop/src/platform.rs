@@ -10,6 +10,7 @@ use crate::bundle::{Bundle, Res};
 use crate::closing::{self, Closing};
 use crate::display::{self, Display};
 use crate::input::{Pad, RumbleCapability};
+use crate::journal::Journal;
 use crate::pacing::{Cadence, Memory, Resolution};
 use crate::runtime::{Event, FrameArgs, FrameOut, LiveSwapOptions, PROFILES, Quality, Runtime, Size};
 use crate::screen_reader::ScreenReader;
@@ -323,6 +324,8 @@ pub struct Platform {
     resumed: Option<u64>,
     /// A game was started or loaded.
     played: bool,
+    /// Runs that keep nothing have none.
+    journal: Option<Journal>,
     saves: Saves,
     persistence: Value,
     recoveries: VecDeque<Value>,
@@ -456,7 +459,11 @@ impl Platform {
         let window_mode = presentation["window"]["mode"].as_str().map(String::from);
         let menu_camera = presentation["openingCamera"].as_str().and_then(|id| cameras.get(id)).or_else(|| cameras.values().next()).cloned();
         let base_camera = presentation["camera"].as_str().and_then(|id| cameras.get(id)).cloned();
-        let saves = Saves::new(&game_id, &build, &world.simulation, store.clone());
+        let mut saves = Saves::new(&game_id, &build, &world.simulation, store.clone());
+        let journal = remember.then(|| Journal::new(saves.journal(), &build));
+        if let Some(journal) = &journal {
+            journal.take(&mut saves);
+        }
         let stored = saves.open("local").filter(|_| saves.openable("local").is_some_and(|item| item["from"].is_null()));
         let other_saves = Arc::new(Mutex::new(vec![]));
         if remember {
@@ -515,6 +522,7 @@ impl Platform {
             recovery: if remember { saves.recovery() } else { None },
             resumed: None,
             played: false,
+            journal,
             saves,
             persistence,
             recoveries: VecDeque::new(),
@@ -658,7 +666,13 @@ impl Platform {
         if next == "paused" {
             self.previous_mode = self.phase.clone();
         }
+        if self.phase == "playing" {
+            self.note_played(true);
+        }
         self.phase = next.into();
+        if next == "result" && let Some(journal) = &mut self.journal {
+            journal.end();
+        }
         self.mixer.scene(next, self.tick);
         // Start already discarded the previous run's input. Preserve only
         // records sent after start or by a paused menu, never device state.
@@ -937,6 +951,9 @@ impl Platform {
             "load" => {
                 let continues = self.phase == "menu" && slot == "local";
                 let kept = self.recovery.take_if(|r| slot == "recovery" || continues && r.continues);
+                if kept.is_some() {
+                    self.saves.recovery_taken();
+                }
                 let item = kept.map(|r| {
                     let mut item = r.item;
                     item["resumes"] = json!(true);
@@ -1032,6 +1049,12 @@ impl Platform {
     fn entered(&mut self, id: &str) {
         self.played |= !matches!(id, "menu" | "replay");
         self.resumed = None;
+        if let Some(journal) = &mut self.journal {
+            journal.restart();
+            if id == "menu" {
+                journal.end();
+            }
+        }
         self.sent_controls.clear();
         self.action_trace.clear();
         self.device_trace.clear();
@@ -1114,6 +1137,9 @@ impl Platform {
                 }
             }
             Op::Seek(tick) => {
+                if let Some(journal) = &mut self.journal {
+                    journal.restart();
+                }
                 if let Err(reason) = self.runtime.seek(tick) {
                     self.note(reason);
                 }
@@ -1433,8 +1459,13 @@ impl Platform {
                 }
             });
         }
-        if self.played && self.phase != "failure" {
-            self.saves.recovery_seen();
+        if self.phase != "failure" {
+            if self.played {
+                self.saves.recovery_seen();
+            }
+            if let Some(journal) = &mut self.journal {
+                journal.end();
+            }
         }
     }
     pub fn resized(&mut self) {
@@ -1776,6 +1807,7 @@ impl Platform {
                 self.sent_controls = if sent.pulse.is_some() { String::new() } else { signature };
             }
             self.input.commit();
+            self.note_played(false);
         }
         self.cut = false;
         self.drain();
@@ -1865,10 +1897,15 @@ impl Platform {
             return;
         }
         let data = json!({"id":"recovery","tick":s.tick,"record":s.record,"hud":s.hud,"interface":s.interface,"camera":self.camera,"nextId":self.next_id});
-        let _ = self.saves.commit("recovery", &data);
-        // The last recovery led to an error again within a minute. Continue means the player's own save then.
-        if self.resumed.is_some_and(|from| u64::from(s.tick) < from + 60 * 60) {
-            self.saves.recovery_seen();
+        let kept = self.saves.keep_recovery(&data, self.resumed);
+        if let Some(journal) = self.journal.as_mut().filter(|_| kept.is_ok_and(|s| s["mode"] == "persistent")) {
+            journal.end();
+        }
+    }
+    /// Keep what was played on disk, in case the program ends without a word.
+    fn note_played(&mut self, now: bool) {
+        if let Some(journal) = &mut self.journal {
+            journal.keep(&self.runtime.game, self.next_id, self.camera.as_ref(), self.resumed, now);
         }
     }
     /// The game's name, and what holds up a launch that takes too long.

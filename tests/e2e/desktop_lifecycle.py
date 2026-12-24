@@ -243,6 +243,22 @@ def recovered(game):
     work, _, _ = game.run([*onward, {"exit": True}], keep=True)
     again = nodes(work/"menu.json")
     assert again["continue"] == f"Continue at {kept['local']}" and "kept" not in again, again
+    # Somebody ends the program, or it crashes. Nothing asks the game for its state then.
+    journal = lambda: list((game.data/"storage").glob("*.journal.jsonl"))
+    assert not journal()
+    ends = [{"wait": {"ms": 2500}}, {"inspect": "at.json"}, {"kill": True}]
+    work, _, _ = game.run([*PLAY, platform("save"), *ends], code=9)
+    saved, at = saves(game)["local"], json.loads((work/"at.json").read_text())["tick"]
+    assert journal() and at > saved, (saved, at)
+    work, _, _ = game.run([*onward, *ends], keep=True, code=9)
+    first, on = nodes(work/"menu.json"), json.loads((work/"on.json").read_text())["tick"]
+    kept["killed"] = saves(game)["recovery"]
+    assert at-90 <= kept["killed"] <= at+60 and kept["killed"] > saved, (kept, at)
+    assert first["continue"] == f"Continue at {kept['killed']}" and on >= kept["killed"], (first, on)
+    # It ended within a minute again. A game that is closed in order leaves nothing.
+    work, _, _ = game.run([*menu, {"press": "begin"}, {"wait": {"phase": "playing", "tick": 90}, "within": 400}, {"exit": True}], keep=True)
+    again = nodes(work/"menu.json")
+    assert again["continue"] == f"Continue at {saved}" and "kept" not in again and not journal(), (again, journal())
     return kept
 
 

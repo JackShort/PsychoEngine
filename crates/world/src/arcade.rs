@@ -2393,6 +2393,20 @@ mod tests{
         // A copy that a page already rewrote gets the spelling back.
         r.restore(&rewritten(&written)).unwrap();assert_eq!(r.recording(),written);
     }
+    // A journal that was kept while this was played gives the same run back, without a digest.
+    let mut kept=start(source);kept.enqueue(written.inputs[0].clone()).unwrap();
+    let mut lines=vec![];
+    for n in [2,1,3]{let after=kept.state.tick;kept.advance(n).unwrap();lines.push(json!(kept.stretch(after)).to_string());}
+    let read=|n:usize|Recording::joined(lines[..n].iter().map(|l|serde_json::from_str(l).unwrap())).unwrap();
+    assert_eq!((read(1).ticks,read(3).inputs),(2,written.inputs.clone()));
+    assert!(read(3).digest.is_empty());
+    desktop.restore(&read(3)).unwrap();assert_eq!(desktop.recording(),written);
+    desktop.reset(1,0).unwrap();desktop.restore_across(&read(3)).unwrap();assert_eq!(desktop.recording(),written);
+    let mut changed=read(3);changed.ticks=5;
+    assert_eq!(desktop.restore(&changed),Err("recording_mismatch".into()));
+    // A line that is not the next one ends it.
+    let gap=[lines[0].as_str(),lines[0].as_str(),lines[2].as_str()].map(|l|serde_json::from_str(l).unwrap());
+    assert_eq!(Recording::joined(gap).unwrap().ticks,2);
     // The fingerprint still finds a changed value.
     let mut damaged=rewritten(&written);damaged.inputs[0].input["right"]=json!(0.9999);
     assert_eq!(desktop.restore(&damaged),Err("recording_mismatch".into()));

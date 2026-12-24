@@ -196,13 +196,13 @@ impl Recovery {
         self.item["tick"].as_u64().unwrap_or(0)
     }
 }
-/// Whether one recording is the other one played further.
+/// Whether one recording is the other one, or that one played further.
 fn follows(earlier: &Value, later: &Value) -> bool {
     let parts = |item: &Value| parse(item["record"].as_str().map(String::from));
     let (Some(a), Some(b)) = (parts(earlier), parts(later)) else { return false };
     let (Some(first), Some(all), Some(at)) = (a["inputs"].as_array(), b["inputs"].as_array(), a["ticks"].as_u64()) else { return false };
     ["epochs", "version", "simulation", "seed", "seat"].iter().all(|k| a[k] == b[k])
-        && b["ticks"].as_u64() > Some(at)
+        && b["ticks"].as_u64() >= Some(at)
         && all.starts_with(first)
         && all[first.len()..].iter().all(|input| input["tick"].as_u64() >= Some(at))
 }
@@ -440,6 +440,34 @@ impl Saves {
     fn seen_key(&self) -> String {
         format!("{}recovery-seen", self.prefix)
     }
+    /// Where the [journal](crate::journal) of a running game goes. All versions of the game share it.
+    pub fn journal(&self) -> PathBuf {
+        self.store.path(&format!("game.{}.journal", self.game)).with_extension("jsonl")
+    }
+    /// Whether the player's own save has all of this run.
+    pub fn covers(&self, run: &Value) -> bool {
+        self.open("local").is_some_and(|local| follows(run, &local))
+    }
+    /// Keep what an error left behind. `resumed` is the tick at which the run took up a recovery.
+    pub fn keep_recovery(&mut self, data: &Value, resumed: Option<u64>) -> Result<Value, String> {
+        let status = self.commit("recovery", data)?;
+        // That one led to an error again within a minute. Continue means the player's own save then.
+        if resumed.is_some_and(|from| data["tick"].as_u64() < Some(from + 60 * 60)) {
+            self.recovery_seen();
+        }
+        Ok(status)
+    }
+    /// The player takes it up. If the game ends twice without a word on the way there, it is offered
+    /// no longer.
+    pub fn recovery_taken(&self) {
+        let Some(item) = self.open("recovery") else { return };
+        let (key, generation) = (format!("{}recovery-taken", self.prefix), item["generation"].to_string());
+        if self.store.get(&key).is_some_and(|taken| taken == generation) {
+            self.recovery_seen();
+        } else {
+            let _ = self.store.set(&key, &generation);
+        }
+    }
     /// What an error left behind, unless a game was played and closed in order since.
     pub fn recovery(&self) -> Option<Recovery> {
         let item = self.open("recovery").filter(|item| !self.refused(&self.simulation, "recovery", item))?;
@@ -633,8 +661,61 @@ mod tests {
         saves.recovery_seen();
         assert!(saves.recovery().is_none() && saves.open("recovery").is_some());
         // The next error leaves a new one.
-        saves.commit("recovery", &json!({"tick":4,"record":record(4)})).unwrap();
+        saves.keep_recovery(&json!({"tick":4,"record":record(4)}), None).unwrap();
         assert_eq!(saves.recovery().unwrap().tick(), 4);
+        // The game ended on the way there. It gets a second try and no third.
+        saves.recovery_taken();
+        assert!(saves.recovery().is_some());
+        saves.recovery_taken();
+        assert!(saves.recovery().is_none());
+        // Another error within a minute of taking it up, and one later.
+        saves.keep_recovery(&json!({"tick":3603,"record":record(3603)}), Some(4)).unwrap();
+        assert!(saves.recovery().is_none());
+        saves.keep_recovery(&json!({"tick":3604,"record":record(3604)}), Some(4)).unwrap();
+        assert_eq!(saves.recovery().unwrap().tick(), 3604);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_journal_becomes_the_recovery_up_to_its_last_whole_line() {
+        let dir = scratch("journal");
+        let mut saves = Saves::new("game", "build", "sim", Store::new(&dir));
+        let path = saves.journal();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let journal = crate::journal::Journal::new(path.clone(), "build");
+        let line = |simulation: &str, ticks: u32, inputs: &[u32], more: &str| {
+            let inputs: Vec<_> = inputs.iter().map(|tick| world::Command { action: world::Action::Input, id: format!("action-{tick}"), tick: *tick, ..Default::default() }).collect();
+            let record = world::Recording { epochs: vec![], version: 1, simulation: simulation.into(), seed: 7, seat: 0, inputs, ticks, digest: String::new(), seen: String::new(), integrity: String::new() };
+            format!("{{\"record\":{},\"nextId\":{ticks},\"build\":\"build\"{more}}}\n", json!(record))
+        };
+        let mut kept = |text: String| {
+            fs::write(&path, text).unwrap();
+            journal.take(&mut saves);
+            assert!(!path.exists());
+            let found = saves.recovery().map(|r| r.item);
+            if let Some(item) = found.as_ref().filter(|item| item["tick"] == 240) {
+                saves.commit("local", item).unwrap();
+                saves.recovery_seen();
+            }
+            found
+        };
+        let lines = [line("sim", 60, &[3, 40], r#","camera":[{"fov":50}]"#), line("sim", 121, &[90], ""), line("sim", 180, &[150], r#","camera":[null]"#)];
+        let item = kept(lines[..2].concat() + &lines[2][..90]).unwrap();
+        assert_eq!((&item["tick"], &item["nextId"], &item["camera"]["fov"]), (&json!(121), &json!(121), &json!(50)));
+        let record: world::Recording = serde_json::from_str(item["record"].as_str().unwrap()).unwrap();
+        assert_eq!((record.ticks, record.inputs.iter().map(|c| c.tick).collect::<Vec<_>>()), (121, vec![3, 40, 90]));
+        let item = kept(lines.concat()).unwrap();
+        assert_eq!((&item["tick"], &item["camera"]), (&json!(180), &Value::Null));
+        // Nothing usable leaves the one before.
+        let later = line("sim", 300, &[], "").replace("\"build\":\"build\"", "\"build\":\"later\"");
+        for text in [String::new(), "\0\0\0".into(), line("another version", 300, &[], ""), later] {
+            assert_eq!(kept(text).unwrap()["tick"], 180);
+        }
+        // The run had taken up a recovery only seconds before.
+        assert!(kept(line("sim", 200, &[], r#","resumed":180"#)).is_none());
+        // The player saved in the last moment.
+        assert_eq!(kept(line("sim", 240, &[3], "")).unwrap()["tick"], 240);
+        assert!(kept(line("sim", 240, &[3], "")).is_none());
+        assert_eq!(kept(line("sim", 241, &[3], "")).unwrap()["tick"], 241);
         let _ = fs::remove_dir_all(dir);
     }
     #[test]

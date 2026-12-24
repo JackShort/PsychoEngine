@@ -455,6 +455,8 @@ impl Game{
     /// The recording and the state at its end, for a save that opens at once.
     pub fn keep(&self)->JsResult<KeptSave>{Ok(KeptSave(self.run.keep().map_err(err)?))}
     pub fn save(&self)->String{self.run.recording_text()}
+    /// What was played after a tick, for a journal. See `Run::stretch`.
+    pub fn stretch(&self,after:u32)->String{serde_json::to_string(&self.run.stretch(after)).unwrap()}
     pub fn status(&self)->String{serde_json::to_string(&self.run.inspect()).unwrap()}
     /// Configured simulation/geometry/particle budgets alongside live and peak usage for F1 telemetry.
     #[wasm_bindgen(js_name=budgetTelemetry)]

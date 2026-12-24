@@ -32,6 +32,21 @@ pub struct Recording{
     #[serde(default,skip_serializing_if="String::is_empty")]pub seen:String,
     pub integrity:String,
 }
+impl Recording{
+    fn seal(&mut self){self.integrity.clear();self.integrity=fingerprint(self);}
+    /// One recording of [stretches](Run::stretch) up to the first that does not go on from the last.
+    pub fn joined(stretches:impl IntoIterator<Item=Self>)->Option<Self>{
+        let mut stretches=stretches.into_iter();
+        let mut all=stretches.next()?;
+        for next in stretches{
+            let same=(all.version,all.seed,all.seat)==(next.version,next.seed,next.seat)&&all.simulation==next.simulation&&all.epochs==next.epochs;
+            if !same||next.ticks<=all.ticks||next.inputs.iter().any(|c|c.tick<=all.ticks){break}
+            all.ticks=next.ticks;all.inputs.extend(next.inputs);
+        }
+        all.digest.clear();all.seal();
+        Some(all)
+    }
+}
 #[derive(Clone)]
 struct Snapshot {state:State,event_count:usize,receipt_count:usize}
 /// Checkpoints accelerate interactive seeking. Durable recordings carry only trusted inputs and
@@ -306,12 +321,20 @@ impl Run{
  }
  pub fn recording(&self)->Recording{
    let mut r=Recording{inputs:self.inputs.values().flatten().cloned().collect(),..self.frame(self.state.digest(),self.state.seen())};
-   r.integrity=fingerprint(&r);r
+   r.seal();r
  }
- /// Whether this run gives just this recording, which may be older than `seen`.
+ /// The recording of the ticks after `after` alone, for a journal that is written while the game
+ /// plays. It has no digest, because that takes the whole state.
+ pub fn stretch(&self,after:u32)->Recording{
+   let played=self.inputs.range(after.saturating_add(1)..).take_while(|(t,_)|**t<=self.state.tick);
+   Recording{inputs:played.flat_map(|(_,v)|v).cloned().collect(),..self.frame(String::new(),String::new())}
+ }
+ /// Whether this run gives just this recording. An older one lacks `seen`, and what a journal
+ /// kept has no digest either.
  fn recorded(&self,r:&Recording)->bool{
    let mut now=self.recording();
-   if r.seen.is_empty(){now.seen.clear();now.integrity.clear();now.integrity=fingerprint(&now);}
+   if r.digest.is_empty(){now.digest.clear();}
+   if r.seen.is_empty(){now.seen.clear();now.seal();}
    now==*r
  }
  pub fn restore(&mut self,r:&Recording)->Result<()>{self.restore_observed(r,&mut |_|Ok(()))}
@@ -332,12 +355,13 @@ impl Run{
  /// engine may keep other things in its state, so an equal `State::seen` is enough as well:
  /// the player finds all as it was, and the run goes on from what this engine replayed. The
  /// identity can't: it changes with every script, and an engine may move bodies in another
- /// way under the same one. A save that does not fit gives `OTHER_VERSION`.
+ /// way under the same one. A save that does not fit gives `OTHER_VERSION`. What a journal kept
+ /// has no digest, so only the version that wrote it takes it.
  pub fn restore_across(&mut self,r:&Recording)->Result<()>{
     let r=&*r.as_written();
     if !r.intact(){return Err("damaged_recording".into())}
     let other=|e:String|format!("{OTHER_VERSION}: {e}");
-    if !r.epochs.is_empty()||!self.transitions.is_empty(){return self.restore_known(r).map_err(other)}
+    if r.digest.is_empty()||!r.epochs.is_empty()||!self.transitions.is_empty(){return self.restore_known(r).map_err(other)}
     let here=Recording{simulation:self.simulation.clone(),..r.clone()};
     let mut fresh=self.loaded(&here).map_err(other)?;
     while fresh.state.tick<r.ticks.min(fresh.state.limit)&&fresh.state.result.is_none(){fresh.step().map_err(other)?;}

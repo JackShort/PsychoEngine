@@ -18,6 +18,7 @@ mod frame_time;
 mod icon;
 mod input;
 mod instance;
+mod journal;
 mod levels;
 mod notices;
 mod pacing;
@@ -275,6 +276,9 @@ fn covered(window: &Window) -> Option<bool> {
 fn covered(_: &Window) -> Option<bool> {
     None
 }
+
+/// The exit code after a script's `kill`.
+const KILLED: i32 = 9;
 
 impl Host {
     fn fail(&mut self, event_loop: &ActiveEventLoop, reason: String) {
@@ -562,6 +566,10 @@ impl Host {
             }
             if step["exit"] == true {
                 return Ok(false);
+            }
+            if step["kill"] == true {
+                // No destructor runs and nothing is saved, but no system shows a report either.
+                std::process::exit(KILLED);
             }
             if step.get("wait").is_none() && step.as_object().is_some_and(|s| s.is_empty()) {
                 continue;
