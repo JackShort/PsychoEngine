@@ -6,7 +6,7 @@ use crate::contact;
 use crate::ground::{self, GroundView, StepReport, sample_atmosphere, sample_water};
 use crate::mass;
 use crate::math::{
-    BodySnapshot, Motion, Q, StepFrame, V, approach, norm_q, sqrt_f32,
+    BodySnapshot, Motion, Q, StepFrame, V, approach, norm_q, norm_v, sqrt_f32,
 };
 use crate::parts;
 use crate::power;
@@ -21,7 +21,7 @@ use crate::tires;
 use glam::Vec3;
 use serde_json::{Value, json};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use world::plugin::{
     ComponentSchemaDesc, InitCtx, PluginId, PluginScriptSchema, PluginState, QueryCtx,
     ScriptMethodDesc, SimPlugin, TickCtx, shift_place,
@@ -30,6 +30,12 @@ use world::{BodyAction, BodyKind, Issue, Project, Result};
 
 const SNAPSHOT_MAGIC: &[u8; 4] = b"PEVH";
 const SNAPSHOT_VERSION: u32 = 2;
+/// Also has the pull on every vehicle. Written only when one has any, so that
+/// the others keep their bytes.
+const SNAPSHOT_PULLED: u32 = 3;
+/// A change of speed in one tick that no load on a joint makes, in metres and
+/// in radians per second. It was a crash, and does not come again.
+const CRASH: f32 = 1.5;
 const MAX_SNAPSHOT_ENTITIES: usize = world::budgets::SAFE_MAX_COUNT;
 
 /// Complete deterministic runtime state for `pe-vehicles`.
@@ -488,7 +494,8 @@ impl PluginState for VehiclesState {
     fn snapshot(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.bytes(SNAPSHOT_MAGIC);
-        w.u32(SNAPSHOT_VERSION);
+        let pulled = self.vehicles.values().any(|e| e.runtime.pull != [[0.0; 3]; 2]);
+        w.u32(if pulled { SNAPSHOT_PULLED } else { SNAPSHOT_VERSION });
         w.u32(self.tick);
         w.u32(self.world_seed);
 
@@ -581,6 +588,10 @@ impl PluginState for VehiclesState {
             w.arr_vec(&rt.events);
             w.u32(rt.sequence);
             w.f32s(&rt.assisted);
+            if pulled {
+                w.f32s(&rt.pull[0]);
+                w.f32s(&rt.pull[1]);
+            }
 
             // Optional Ground
             match &entry.ground {
@@ -742,7 +753,7 @@ impl PluginState for VehiclesState {
             return Err("invalid pe-vehicles snapshot magic".into());
         }
         let ver = r.u32()?;
-        if ver != SNAPSHOT_VERSION {
+        if ver != SNAPSHOT_VERSION && ver != SNAPSHOT_PULLED {
             return Err(format!("unsupported pe-vehicles snapshot version {ver}"));
         }
         let tick = r.u32()?;
@@ -848,6 +859,12 @@ impl PluginState for VehiclesState {
                 events: r.arr_vec::<4>(MAX_WHEELS)?,
                 sequence: r.u32()?,
                 assisted: r.f32_array::<4>()?,
+                pull: if ver == SNAPSHOT_PULLED {
+                    [r.f32_array::<3>()?, r.f32_array::<3>()?]
+                } else {
+                    [[0.0; 3]; 2]
+                },
+                foreseen: None,
             };
 
             let ground = if r.bool()? {
@@ -1190,6 +1207,11 @@ fn step_vehicle_pre(
 
     // Predict pre-contact velocity change from gravity + aero + chassis water drag.
     car.v += (frame.gravity * body.gravity_scale + (aero + extra_force) * car.inv_mass) * frame.dt;
+    // Without the pull of a heavy load on a joint, the car seems to tip over it
+    // in every tick. The tires would push against that, and it would roll away.
+    let [push, turn] = entry.runtime.pull.map(Vec3::from_array);
+    car.v += push;
+    car.w += turn;
 
     if count > 0 {
         if !power::valid(entry) {
@@ -1244,6 +1266,7 @@ fn step_vehicle_pre(
 
     signals::pre(entry, &body, frame, &out, &ground.ids);
     out.store_into(entry);
+    entry.runtime.foreseen = Some([(car.v - push).to_array(), (car.w - turn).to_array()]);
     Ok(())
 }
 
@@ -1422,8 +1445,15 @@ impl SimPlugin for VehiclesPlugin {
             gravity: Vec3::from_array(ctx.physics.config().effective_gravity()),
         };
 
+        // Only a joint pulls all the time. What a car runs into does not.
+        let joints = ctx.physics.config().joints.iter().filter(|j| j.enabled && !vs.vehicles.is_empty());
+        let tied: BTreeSet<&str> = joints.flat_map(|j| [j.a.as_str(), j.b.as_str()]).collect();
         let ids: Vec<String> = vs.vehicles.keys().cloned().collect();
         for id in ids {
+            let foreseen = vs.vehicles.get_mut(&id).and_then(|e| {
+                e.runtime.pull = [[0.0; 3]; 2];
+                e.runtime.foreseen.take()
+            });
             let Some(body) = BodySnapshot::from_physics(ctx.physics, &id) else {
                 continue;
             };
@@ -1431,6 +1461,12 @@ impl SimPlugin for VehiclesPlugin {
                 continue;
             }
             if let Some(entry) = vs.vehicles.get_mut(&id) {
+                if let Some([v, w]) = foreseen.filter(|_| tied.contains(id.as_str())) {
+                    let pull = [body.velocity - Vec3::from_array(v), body.angular_velocity - Vec3::from_array(w)];
+                    if pull.iter().all(|p| p.length_squared() < CRASH * CRASH) {
+                        entry.runtime.pull = pull.map(|p| norm_v(p.to_array()));
+                    }
+                }
                 signals::post(entry, &body, &frame);
             }
         }

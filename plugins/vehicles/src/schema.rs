@@ -1841,6 +1841,12 @@ pub struct VehicleRuntime {
     pub events: Vec<Q>,
     pub sequence: u32,
     pub assisted: Q,
+    /// By how much what hangs on the car changed its velocity and its turning
+    /// speed in the last tick. The tires expect the same again.
+    pub pull: [V; 2],
+    /// The velocities that the plugin expects after this tick. Only set while
+    /// the tick runs.
+    pub foreseen: Option<[V; 2]>,
 }
 
 impl VehicleRuntime {
@@ -1880,6 +1886,8 @@ impl VehicleRuntime {
             events: Vec::new(),
             sequence: 0,
             assisted: [0.0; 4],
+            pull: [[0.0; 3]; 2],
+            foreseen: None,
         }
     }
 

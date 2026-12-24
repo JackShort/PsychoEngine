@@ -21,7 +21,7 @@ use glam::Vec3;
 use serde_json::{Value, json};
 use std::any::Any;
 use std::collections::BTreeMap;
-use world::physics::{Body, BodyKind, Shape};
+use world::physics::{Body, BodyKind, Joint, JointKind, Shape};
 use world::plugin::services::{AtmosphereField, AtmosphereSample, WaterField, WaterSurfaceSample};
 use world::plugin::{InitCtx, PluginId, PluginRegistry, PluginState, QueryCtx, SimPlugin, TickCtx};
 use world::{Entity, Landform, Physics, Project, Stage, Terrain, Water};
@@ -511,6 +511,114 @@ fn the_inner_wheel_turns_further_whichever_axle_steers() {
     turned(1.0, 0.0);
     turned(0.0, -1.0);
     turned(1.0, -0.4);
+}
+
+/// Something heavy in front hangs on a joint. The tires know nothing of it, but
+/// must not take its pull for a slide.
+#[test]
+fn a_parked_car_with_a_load_on_a_joint_stands_still() {
+    let load = |mass: f32| Body {
+        shape: Shape::Box {
+            half_extents: [0.4, 0.25, 0.05],
+        },
+        ..car_body(mass)
+    };
+    for (kind, mass) in [
+        (JointKind::Fixed { rotation: [0.0, 0.0, 0.0, 1.0] }, 400.0),
+        (JointKind::Fixed { rotation: [0.0, 0.0, 0.0, 1.0] }, 900.0),
+    ] {
+        let controls = json!({"controls": [0.0, 0.0, 0.0, 1.0]});
+        let entities = vec![
+            make_entity("car", [0.0, 0.63, 0.0], car_body(1450.0), BTreeMap::from([("vehicles.Vehicle".into(), controls)])),
+            make_entity("load", [0.0, 0.63, -2.2], load(mass), BTreeMap::new()),
+        ];
+        let mut h = Harness::new(&make_project(flat_terrain(), entities, Some(VehiclesConfig::default())), vec![]);
+        h.physics
+            .add_joint(Joint {
+                a: "load".into(),
+                b: "car".into(),
+                anchor_b: [0.0, 0.0, -2.2],
+                kind,
+                ..Joint::default()
+            })
+            .unwrap();
+        let mut seen = vec![];
+        for second in 1..=10 {
+            h.step_n(60);
+            let pose = h.physics.pose("car").unwrap();
+            let up = glam::Quat::from_array(pose.rotation) * Vec3::Y;
+            println!("{mass} kg, {second} s: at {:?} lean {:.2}", pose.translation, up.y.min(1.0).acos().to_degrees());
+            seen.push((Vec3::from_array(pose.translation), up));
+        }
+        let (then, now) = (seen[3], seen[9]);
+        assert!((then.0 - now.0).length() < 0.002, "{mass} kg crept from {} to {}", then.0, now.0);
+        assert!((then.1 - now.1).length() < 0.001, "{mass} kg nods");
+
+        // A save keeps what the tires expect.
+        let saved = h.state.snapshot();
+        assert_eq!(saved[4..8], 3u32.to_le_bytes());
+        let mut again = h.state.clone();
+        again.restore(&saved).unwrap();
+        assert!(again.snapshot() == saved);
+        h.physics.remove_joint(0).unwrap();
+        h.step_one();
+        assert_eq!(h.state.snapshot()[4..8], 2u32.to_le_bytes());
+    }
+}
+
+/// The pull of the last tick must not build up when the load is much heavier
+/// than the car.
+#[test]
+fn a_car_with_a_heavy_load_speeds_up_and_brakes_without_jerks() {
+    let run = |mass: f32| {
+        let load = Body {
+            shape: Shape::Box {
+                half_extents: [0.4, 0.25, 0.4],
+            },
+            // It is only slow to move. Its weight would crush the springs.
+            gravity_scale: 0.0,
+            ..car_body(mass)
+        };
+        let entities = vec![
+            make_entity("car", [0.0, 0.63, 0.0], car_body(1450.0), BTreeMap::from([("vehicles.Vehicle".into(), json!({}))])),
+            make_entity("load", [0.0, 0.63, 3.0], load, BTreeMap::new()),
+        ];
+        let mut h = Harness::new(&make_project(flat_terrain(), entities, Some(VehiclesConfig::default())), vec![]);
+        h.physics
+            .add_joint(Joint {
+                a: "load".into(),
+                b: "car".into(),
+                anchor_a: [0.0, 0.0, -0.8],
+                anchor_b: [0.0, 0.0, 2.2],
+                kind: JointKind::Ball,
+                ..Joint::default()
+            })
+            .unwrap();
+        let mut speeds = vec![];
+        for (throttle, brake) in [(0.0, 1.0), (0.8, 0.0), (0.0, 1.0), (0.0, 1.0), (0.0, 1.0)] {
+            h.command("drive", json!({"target": "car", "throttle": throttle, "steer": 0.0, "brake": brake, "park": 0.0}));
+            for _ in 0..240 {
+                h.step_one();
+                speeds.push(-h.physics.pose("car").unwrap().velocity[2]);
+            }
+        }
+        speeds
+    };
+    for mass in [100.0, 1450.0, 5800.0] {
+        let speeds = run(mass);
+        let steps: Vec<f32> = speeds.windows(2).map(|w| (w[1] - w[0]) * 60.0).collect();
+        // Half a second after each change, the car only does what it is told.
+        let jerk = |from: usize, to: usize| steps[from..to].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        let least = |from: usize, to: usize| steps[from..to].iter().copied().fold(f32::MAX, f32::min);
+        println!(
+            "{mass} kg: {:.2} m/s after 4 s, at rest {:.4}, jerk {:.3} going and {:.3} braking, hardest braking {:.2} m/s2, end {:.4}",
+            speeds[479], speeds[239], jerk(270, 479), jerk(490, 540), least(480, 719), speeds[719]
+        );
+        // The load swings on its joint for a while after a stop.
+        let last = speeds[1140..].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        assert!(speeds[239].abs() < 1e-3 && last < 0.005, "{mass} kg does not stand: {last}");
+        assert!(jerk(270, 479) < 0.5, "{mass} kg jerks");
+    }
 }
 
 #[test]
