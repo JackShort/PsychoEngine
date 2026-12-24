@@ -35,8 +35,10 @@ pub const PORTABLE_DETAIL_PAGES: usize = 1_024;
 pub const PORTABLE_MAX_PAGE_ID: u32 = 32 + PORTABLE_DETAIL_PAGES as u32;
 /// Desktop-native builds (`game.budgets.target = "native"`) lift browser-sized
 /// clustering and page limits so dense scenes can fill multi-hundred-MiB to GiB
-/// desktop geometry pools.
-pub const NATIVE_DETAIL_PAGES: usize = 16_384;
+/// desktop geometry pools. A page costs an address, two feedback words and
+/// a few bytes on the CPU, so this only keeps a broken manifest from asking
+/// for the address table's worth: 256 GiB at the default page size.
+pub const NATIVE_DETAIL_PAGES: usize = 1 << 20;
 pub const NATIVE_MAX_PAGE_ID: u32 = 32 + NATIVE_DETAIL_PAGES as u32;
 pub const NATIVE_MAX_PLACED_NODES: usize = 4 << 20;
 pub const NATIVE_MAX_PLACED_GROUPS: usize = 65_535;

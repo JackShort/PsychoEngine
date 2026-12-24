@@ -115,7 +115,7 @@ Projects targeting desktop only (`game.budgets.target = "native"`, or the `"desk
 
 | Build ceiling | Portable / web (`"any"`, `"web"`) | Desktop-only (`"native"`) |
 | --- | --- | --- |
-| Detail pages per level | 1,024 (IDs `32..1055`) | 16,384 (IDs `32..16415`) |
+| Detail pages per level | 1,024 (IDs `32..1055`) | 1,048,576 (IDs `32..1048607`) |
 | Clustered placed nodes / groups | 1,048,576 / 16,384 | 4,194,304 / 65,535 |
 | Shared cut output ceiling | 16,777,216 indices | 67,108,864 indices |
 | Blend-shape records / placed parts | 4,194,304 / 65,536 | 16,777,216 / 262,144 |
