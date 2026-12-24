@@ -213,6 +213,10 @@ impl Lamps {
         self.cells.sample(state, alpha, eyes, whole, &mut self.current);
         &self.current
     }
+    /// Those of the last `sample`, with what `direct` changed.
+    pub fn current(&self) -> &[Radiance] {
+        &self.current
+    }
     pub fn cells_report(&self) -> Value {
         let mut v = self.cells.report();
         v["sharedWithoutRoom"] = json!(self.rows.waiting());

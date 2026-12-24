@@ -1162,7 +1162,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
     assert_eq!((plan.sun_static_count[3], plan.sun_dynamic_count[3]), (5, 1));
     let h0_static = plan.sun_static_hash;
     let h0_dynamic = plan.sun_dynamic_hash;
-    plan.commit_shadow_batches([Action::Full; CASCADES]);
+    plan.commit_shadow_batches([Action::Full; CASCADES], &[]);
     assert_eq!(plan.sun_unique_drawn, 6);
 
     // Frame 1: actor animates (`seconds: 0.2`) while static scene & tree stay unchanged.
@@ -1185,7 +1185,7 @@ fn sun_cascade_frustum_culling_and_dirty_invalidation_track_moving_and_fading_ca
         Action::ComposeOverStatic,
         Action::ComposeOverStatic,
         Action::Skip,
-    ]);
+    ], &[]);
     assert_eq!(plan.instances.len() - base_instances, 4, "only 4 dynamic actor instances should be committed");
     assert_eq!(plan.sun_unique_drawn, 1);
     assert_eq!(plan.sun_drawn_parts[DETAIL_CASCADE], 0);
@@ -1438,6 +1438,65 @@ fn foliage_wind_packs_bits_pads_bounds_and_routes_shadows_only_when_blowing() {
     plan.extract(&m.visuals, &camera(), 2.0, false, false, 16, None, |_| None);
     assert_ne!(plan.sun_dynamic_hash[0], h1, "dynamic sun shadow hash must advance with wind clock");
     assert_ne!(plan.shadow_keys.as_ref().unwrap()[0].stamp, k1.stamp, "local shadow stamp must advance with wind clock");
+}
+
+#[test]
+fn lamps_draw_every_caster_in_their_reach_however_far_from_the_camera() {
+    use crate::cascades::{Action, CASCADES, Frustum};
+    use crate::shadows::{Draw, Tile, Volume};
+    let at = |id: &str, x: f32| json!({"id":id,"name":id,"components":{"Transform":{"translation":[x,0,0]},"Visual":{"kind":"model","asset":"quad"}}});
+    let lamp = json!({"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[400,5,0]},"Light":{"color":"#ffffff","radius":25,"lumens":1200,"shadow":"map"}}});
+    let p = project(json!([lamp, at("near", 0.), at("lit", 402.), at("beside", 440.)]));
+    let (mut m, mut g) = (Manifest::default(), Stream::default());
+    triangle(&mut m, &mut g, "quad");
+    m.visuals.slots = vec![0; 3];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    plan.sun_frustums = Some([Frustum::from_clip(Mat4::orthographic_rh(-100., 100., -100., 100., -100., 100.)); CASCADES]);
+    plan.lamp_reach.get_or_insert_default().fill([(vec3(400., 5., 0.), 25.)].into_iter());
+    plan.extract(&m.visuals, &camera(), 1.0, true, false, 16, None, |_| None);
+    let keys: Vec<_> = plan.shadow_keys.iter().flatten().map(|k| k.center.x.round()).collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert!((399. ..405.).contains(&keys[0]));
+    // Its row goes to the card only with a face that sees it.
+    let origin = vec3(400., 5., 0.);
+    let face = |axis: Vec3| {
+        let clip = Mat4::perspective_rh(1.571, 1., 0.05, 25.) * Mat4::look_to_rh(origin, axis, Vec3::X);
+        Draw { slot: 0, tile: Tile { level: 0, x: 0, y: 0, size: 64 }, clip, axis, actors: false, volume: Volume::new(&clip, origin, 25., 0.7854) }
+    };
+    for (faces, drawn) in [(vec![], 0), (vec![face(Vec3::Y)], 0), (vec![face(Vec3::Y), face(Vec3::NEG_Y)], 1)] {
+        plan.extract(&m.visuals, &camera(), 1.0, false, false, 16, None, |_| None);
+        plan.commit_shadow_batches([Action::Skip; CASCADES], &faces);
+        assert_eq!(plan.shadow.draws.iter().map(|d| d.instances.len()).sum::<usize>(), drawn);
+    }
+}
+
+#[test]
+fn clustered_casters_of_kept_shadow_maps_are_told_of_and_take_no_rows() {
+    use crate::cascades::{Action, CASCADES, Frustum};
+    let at = |id: &str, x: f32| json!({"id":id,"name":id,"components":{"Transform":{"translation":[x,0,0]},"Visual":{"kind":"model","asset":"quad"}}});
+    let p = project(json!([at("near", 0.), at("far", 60.)]));
+    let (mut m, mut g) = (Manifest::default(), Stream::default());
+    triangle(&mut m, &mut g, "quad");
+    m.visuals.slots = vec![0; 2];
+    let piece = &m.visuals.models[0].pieces[0];
+    let node = |error, geometry, children| art::refinement::Node { min: piece.min, max: piece.max, error, geometry, children };
+    for (id, visual_indices) in [(0, 3), (32, 6)] {
+        m.pages.push(art::scene::Page { id, visual_vertices: 64, visual_indices, ..Default::default() });
+    }
+    let nodes = vec![node(0.6, [0, piece.first, piece.count], [1, 2]), node(0., [32, 0, 3], [0, 0]), node(0., [32, 3, 3], [0, 0])];
+    m.visuals.hierarchy.push(art::refinement::Group { slot: 0, piece: 0, roots: 1, pixels: 1.25, nodes, ..Default::default() });
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let wide = |half: f32| Frustum::from_clip(Mat4::orthographic_rh(-half, half, -half, half, -100., 100.));
+    // The first cascade holds the near one alone, the others both.
+    plan.sun_frustums = Some(std::array::from_fn(|k| wide(if k == 0 { 20. } else { 100. })));
+    for (first, others, drawn) in [(Action::Full, Action::Full, 2), (Action::Full, Action::Skip, 1), (Action::Skip, Action::Skip, 0)] {
+        plan.extract(&m.visuals, &camera(), 1.0, true, false, 16, None, |_| None);
+        let rows = plan.instances.len();
+        plan.commit_shadow_batches(std::array::from_fn(|k| if k == 0 { first } else { others }), &[]);
+        assert_eq!((plan.casts.len(), plan.casts.iter().filter(|c| c.drawn).count()), (2, drawn));
+        assert_eq!(plan.instances.len() - rows, drawn);
+    }
+    assert_eq!(CASCADES, plan.cut_draws.len());
 }
 
 /// All that a frame hands on, to compare two planners.

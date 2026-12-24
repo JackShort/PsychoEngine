@@ -3666,13 +3666,14 @@ fn gpu_material_programs_shade_clustered_models() {
 }
 
 /// A clustered model whose coarse root is a closed square and whose detail is
-/// two bars with a gap between them. Once the detail is on the card, the sun
+/// two bars with a gap between them. Once the detail is on the card, light
 /// falls through the gap that the camera sees, also with the camera and the
-/// scene at rest, when the cascades keep their depth.
+/// scene at rest, when the shadow maps keep their depth.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
-    for custom in [false, true] {
+fn gpu_shadows_follow_the_detail_that_the_camera_draws() {
+    // The sun, or a lamp in its place.
+    for (custom, lamp) in [(false, false), (true, false), (false, true), (true, true)] {
         let mats = BTreeMap::from([(
             "white".to_string(),
             MaterialAsset { surface: Some("var o = oe_surface(p); o.base = vec3f(0.8); return o;".into()), ..Default::default() },
@@ -3691,6 +3692,10 @@ fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
             if let Some(v) = e.components.visual.as_mut().filter(|_| !custom) {
                 v.material = None;
             }
+        }
+        if lamp {
+            let lamp = json!({"id":"lamp","name":"Lamp","components":{"Transform":{"translation":[0,3.6,4.8]},"Light":{"color":"#ffffff","radius":9,"lumens":400000,"shadow":"map"}}});
+            project.scene.entities.push(serde_json::from_value(lamp).unwrap());
         }
         let mut manifest: Manifest = serde_json::from_str(&manifest_text).unwrap();
         let piece = &manifest.visuals.models[0].pieces[0];
@@ -3711,26 +3716,37 @@ fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
             ..Default::default()
         });
         let game = crate::Game::new(&serde_json::to_string(&project).unwrap(), &code).unwrap();
+        // A lamp's texels are as wide as the picture's pixels.
+        let size = if lamp { 256 } else { 64 };
         let mut renderer =
-            crate::Renderer::open_headless(&game, &serde_json::to_string(&manifest).unwrap(), false, 64, 64, 1.0, false, None, None, None, crate::Level { base, coarse: None })
+            crate::Renderer::open_headless(&game, &serde_json::to_string(&manifest).unwrap(), false, size, size, 1.0, false, None, None, None, crate::Level { base, coarse: None })
                 .expect("open_headless caster cut");
         let draw = |r: &mut crate::Renderer, frames| {
             for _ in 0..frames {
-                assert!(r.draw(&game, r#"{"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0,0.6,0.8],"strength":3,"jitter":false}"#).expect("draw"));
+                let strength = if lamp { 0 } else { 3 };
+                let view = json!({"eye":[0,0,4],"target":[0,0,0],"fov":50,"sun":[0,0.6,0.8],"strength":strength,"jitter":false});
+                assert!(r.draw(&game, &view.to_string()).expect("draw"));
                 let _ = r.device.poll(wgpu::PollType::wait_indefinitely());
             }
         };
         let at = |r: &crate::Renderer, x, y| crate::render::native::wait(Some(&r.device), r.linear_pixels(x, y, 1, 1)).unwrap()[1];
         let cut = |r: &crate::Renderer| serde_json::from_str::<Value>(&r.report()).unwrap()["geometry"]["visuals"]["refinement"]["casters"].clone();
 
+        let faces = |r: &crate::Renderer| serde_json::from_str::<Value>(&r.report()).unwrap()["localShadows"].clone();
+        // The wall under the gap, then in the shadow of a bar.
+        let spots = if lamp { [(128, 248), (184, 248)] } else { [(32, 44), (43, 44)] };
+
         // Without the page both draw the closed root, which hides its shadow.
         draw(&mut renderer, 12);
         assert_eq!(cut(&renderer)["triangles"], 2, "{}", cut(&renderer));
+        // In the sun the root stands in front of that spot.
+        let closed = if lamp { at(&renderer, spots[0].0, spots[0].1) } else { 0. };
         renderer.page(32, &bytes).unwrap();
+        draw(&mut renderer, 1);
+        assert!(renderer.settling(), "a still waits for the new detail");
         draw(&mut renderer, 12);
-        // The wall under the gap, then under a bar beside the bar itself.
-        let (open, shaded) = (at(&renderer, 32, 44), at(&renderer, 43, 44));
-        assert!(open > 2. * shaded, "custom {custom}: the sun falls through the gap, got {open} against {shaded}: {}", cut(&renderer));
+        let [open, shaded] = spots.map(|(x, y)| at(&renderer, x, y));
+        assert!(open > 2. * shaded.max(closed), "custom {custom}, lamp {lamp}: light falls through the gap, got {open} against {shaded} and {closed} before: {} {}", cut(&renderer), faces(&renderer));
         let report = cut(&renderer);
         assert_eq!(report["triangles"], 4, "{report}");
         assert_eq!((report["unseenScale"].as_f64(), report["shedDraws"].as_u64()), (Some(4.), Some(0)), "{report}");
@@ -3739,6 +3755,11 @@ fn gpu_the_suns_shadows_follow_the_detail_that_the_camera_draws() {
         let rest = cut(&renderer);
         assert_eq!((&rest["turn"], &rest["drawn"]), (&report["turn"], &json!(false)), "{rest}");
         assert_eq!(rest["triangles"], 4, "the kept depth keeps its pages: {rest}");
+        if lamp {
+            let faces = faces(&renderer);
+            assert!(faces["views"].as_u64().unwrap() > 0 && faces["cached"] == faces["views"] && faces["refreshed"] == 0, "{faces}");
+        }
+        assert!(!renderer.settling());
     }
 }
 

@@ -272,9 +272,9 @@ impl Resources{
         v.set_shadow_attribution(enabled);
     }
  }
- pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],wind:[bool;crate::cascades::CASCADES])->bool{
+ pub fn commit_shadows(&mut self,q:&w::Queue,actions:[crate::cascades::Action;crate::cascades::CASCADES],lamps:&[crate::shadows::Draw],wind:[bool;crate::cascades::CASCADES])->bool{
     self.instances.commit_shadows(q,actions,wind);
-    self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions))
+    self.visuals.as_mut().is_some_and(|v|v.commit_shadows(q,actions,lamps))
  }
  #[allow(clippy::too_many_arguments)]
  pub(crate) fn build_shadow_attribution(

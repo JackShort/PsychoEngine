@@ -119,6 +119,7 @@ mod skin;
 #[cfg(test)]
 mod glass_tests;
 mod glossy;
+mod nearby;
 mod shadows;
 #[doc(hidden)]
 pub mod rig;

@@ -397,6 +397,14 @@ fn measure(window: &Window, compact: bool, video: &Video, resolution: &mut Resol
     }
 }
 
+/// The figures of the lamps' shadow maps, without the list of every face.
+fn lamp_shadows(report: &Value) -> Value {
+    let mut figures = report.clone();
+    if let Some(all) = figures.as_object_mut() {
+        all.retain(|_, v| !v.is_array() && !v.is_object());
+    }
+    figures
+}
 impl Platform {
     pub fn open(bundle: Bundle, window: Arc<Window>, options: Options, mut progress: impl FnMut(f64, &str)) -> Res<Self> {
         let reader = ScreenReader::open(&window);
@@ -1878,6 +1886,7 @@ impl Platform {
         json!({"level":level,"renderer":if report["mode"]=="planar"{"planar"}else{"spatial"},"interface":report["interface"],
             "geometry":report["geometry"],"cpu":match &self.runtime.view{Some(crate::runtime::View::Spatial(r))=>json!(r.cpu()),_=>Value::Null},
             "internal":report["internal"],"upscaling":report["shading"]["upscaling"],"jitter":report["jitter"],"profile":report["profile"],"memory":report["memoryEstimate"],"memoryPools":report["memoryPools"],"tier":report["tier"],"device":report["device"],"frame":report["frame"].as_u64().unwrap_or(0),"tick":tick,
+            "lampShadows":lamp_shadows(&report["localShadows"]),
             "closeUps":{"subsurface":report["shading"]["subsurface"],"strands":report["shading"]["strands"]},"virtualTexture":report["virtualTexture"],
             "meshTracing":report["shading"]["meshTracing"],"visBuffer":report["shading"]["visBuffer"],"lighting":{"probes":report["lighting"]["probes"],"probesAwake":report["lighting"]["probesAwake"],"raysScheduled":report["lighting"]["raysScheduled"],"reflections":{"raysScheduled":report["lighting"]["reflections"]["raysScheduled"]}},"gpu":gpu,"output":report["output"],"notices":report["notices"]})
     }

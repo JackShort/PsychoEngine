@@ -1,17 +1,20 @@
-//! The cut that the sun's cascades draw. It is made on the frames that redraw
-//! a cascade, before the camera's own cut, and shares its tables and its
-//! commands: the shadow passes are done with those by the time the camera's
-//! cut replaces them. Where the camera sees a surface the two cuts choose
+//! The cut that the sun's cascades and the shadows of lamps draw. It is made
+//! on the frames that redraw one of them, before the camera's own cut, and
+//! shares its tables and its commands: the shadow passes are done with those
+//! by the time the camera's cut replaces them. Where the camera sees a surface
+//! the two cuts choose
 //! alike, so no surface stands in the shadow of a coarser copy of itself.
-//! The rest may be coarser, and gives way first when the page pool is full:
-//! nothing here ever costs the camera's own cut any detail.
+//! The rest may be coarser, and gives way first when the page pool or the room
+//! for the cut is full: nothing here ever costs the camera's own cut any detail.
 use super::*;
+use crate::shadows::Detail;
 
-/// A clustered placement that casts into a cascade drawn this frame.
+/// A clustered placement in reach of a shadow map.
 pub(crate) struct Cast {
     pub job: usize,
-    /// Its row in the frame's instances.
-    pub instance: u32,
+    /// Whether a map is drawn from it this frame. The others keep the depth
+    /// they have, and with it the pages they were drawn from.
+    pub drawn: bool,
     pub matrix: Mat4,
     pub wind: bool,
 }
@@ -34,8 +37,8 @@ pub(super) struct Casters {
     /// Laid out as the camera's. It stays as the last cut left it, since the
     /// cascades drawn then are still in use.
     pub(super) feedback: Buffer,
-    /// The camera's output and a floor for every placement beside it, so that
-    /// what the camera sees is whole whatever else casts.
+    /// The camera's output twice, for what it sees and for what only shadows
+    /// show, and a floor for every placement beside it.
     compacted: Buffer,
     pub(super) valve: Valve,
     /// The frame of the last cut.
@@ -50,7 +53,7 @@ pub(super) struct Casters {
 impl Casters {
     /// Indices that the output should hold.
     fn wants(c: &Cuts) -> usize {
-        (c.output + c.sizing.floors).min(c.limits.1 as usize / 4).max(c.output)
+        (2 * c.output + c.sizing.floors).min(c.sizing.whole).min(c.limits.1 as usize / 4).max(c.output)
     }
     fn new(d: &Device, c: &Cuts) -> Self {
         let kept = B::STORAGE | B::COPY_DST | B::COPY_SRC;
@@ -70,6 +73,16 @@ impl Casters {
             idle: 0,
         }
     }
+    /// Indices that a cut may draw.
+    fn room(&self, cap: usize, floors: usize) -> usize {
+        (2 * cap + floors).min(self.compacted.size() as usize / 4)
+    }
+    /// What all casters in reach want of that room, by the last cut read back.
+    pub(super) fn fills(&self, read: &[u32], cap: usize, sizing: &Sizing) -> f32 {
+        let room = self.room(cap, sizing.floors);
+        // Room for every whole cut cannot fill, however small it is.
+        if read.len() < FIELDS || room >= sizing.whole { 0. } else { read[ASKED] as f32 / (room as f32).max(1.) }
+    }
     fn fits(&self, c: &Cuts) -> bool {
         self.status.size() == c.status.size() && self.placements.size() == c.placements.size() && self.feedback.size() == c.feedback.size() && self.compacted.size() as usize / 4 >= Self::wants(c)
     }
@@ -81,47 +94,60 @@ impl Casters {
     }
 }
 
+/// What the camera's cut depends on.
+#[derive(Clone, Copy, Default)]
+struct Look {
+    camera: Mat4,
+    /// The scales of both valves and the pages there are.
+    detail: [u32; 3],
+}
+impl Look {
+    /// A camera at rest is still off by a few last digits from frame to frame,
+    /// as it is blended between two ticks that agree.
+    fn same(&self, other: &Self) -> bool {
+        self.detail == other.detail && (0..4).all(|k| {
+            let (a, b) = (self.camera.col(k), other.camera.col(k));
+            (a - b).abs().max_element() <= 4e-6 * a.abs().max_element()
+        })
+    }
+}
 /// When the kept cascades are drawn anew because the camera chose other
 /// detail.
 #[derive(Default)]
 pub(super) struct Pace {
-    /// What the camera's cut depended on last frame.
-    last: u64,
+    /// That of the last frame.
+    last: Look,
     /// And when the cascades were last told to follow it.
-    drawn: u64,
+    drawn: Look,
     at: u64,
     turn: u64,
 }
 impl Pace {
     /// Frames between two turns while the choice keeps changing.
     const WAIT: u64 = 8;
-    /// The number of the turn that the cascades should be drawn at. It moves
-    /// on once the picture rests, and now and then before that.
-    fn next(&mut self, look: u64, frame: u64) -> u64 {
-        let rests = std::mem::replace(&mut self.last, look) == look;
-        if look != self.drawn && (rests || frame >= self.at + Self::WAIT) {
+    /// The turn that the shadows should be drawn at. It moves on once the
+    /// picture rests, and now and then before that.
+    fn next(&mut self, look: Look, frame: u64) -> Detail {
+        let rests = std::mem::replace(&mut self.last, look).same(&look);
+        if !look.same(&self.drawn) && (rests || frame >= self.at + Self::WAIT) {
             (self.drawn, self.at) = (look, frame);
             self.turn += 1;
         }
-        self.turn
+        Detail { turn: self.turn, rests }
     }
 }
 
 impl Cuts {
-    /// Which cut the sun's casters should be drawn from. `look` stands for the
+    /// Which cut the casters should be drawn from. `look` stands for the
     /// camera without its jitter.
-    pub fn turn(&mut self, look: impl std::hash::Hash) -> u64 {
-        use std::hash::{DefaultHasher, Hash, Hasher};
-        let mut h = DefaultHasher::new();
-        look.hash(&mut h);
+    pub fn turn(&mut self, camera: Mat4) -> Detail {
         let unseen = self.casters.as_ref().map_or(1., |c| c.valve.scale);
-        (self.scale().to_bits(), unseen.to_bits(), self.version).hash(&mut h);
-        self.pace.next(h.finish(), self.frame)
+        self.pace.next(Look { camera, detail: [self.scale().to_bits(), unseen.to_bits(), self.version as u32] }, self.frame)
     }
-    /// Hand over what the cascades of this frame draw, after `prepare`.
-    /// `casting` tells whether anything clustered is in reach of one at all.
-    pub fn cast(&mut self, d: &Device, q: &Queue, casts: &[Cast], casting: bool) {
-        if casts.is_empty() && self.casters.is_none() {
+    /// Hand over all that is in reach of a shadow map, after `prepare`.
+    pub fn cast(&mut self, d: &Device, q: &Queue, casts: &[Cast]) {
+        let due = casts.iter().any(|c| c.drawn);
+        if !due && self.casters.is_none() {
             return;
         }
         if self.casters.as_ref().is_none_or(|c| !c.fits(self)) {
@@ -130,13 +156,13 @@ impl Cuts {
             self.bytes = self.weigh();
         }
         let c = self.casters.as_mut().unwrap();
-        c.idle = if casting { 0 } else { c.idle.saturating_add(1) };
-        c.due = !casts.is_empty();
+        c.idle = if casts.is_empty() { c.idle.saturating_add(1) } else { 0 };
+        c.due = due;
         if !c.due {
             return;
         }
         c.made = self.frame;
-        let room = (self.cap + self.sizing.floors).min(c.compacted.size() as usize / 4) as u32;
+        let room = c.room(self.cap, self.sizing.floors) as u32;
         // Sixteenths, above the flags. See `loose` in the shader.
         let flags = 1 | 16 | ((UNSEEN * c.valve.scale * 16.) as u32) << 8;
         let scale = self.valve.scale.to_bits();
@@ -150,7 +176,7 @@ impl Cuts {
             let Some(p) = c.upload.get_mut(cast.job) else { continue };
             let t = cast.matrix.transpose();
             p.row = [t.x_axis, t.y_axis, t.z_axis].map(|v| v.to_array());
-            p.control[1] = flags | u32::from(self.prototype || cast.wind) << 1;
+            p.control[1] = flags | u32::from(self.prototype || cast.wind) << 1 | u32::from(!cast.drawn) << 5;
             p.control[2] = stretch(cast.matrix).to_bits();
         }
         q.write_buffer(&c.placements, 0, bytemuck::cast_slice(&c.upload));
@@ -252,13 +278,18 @@ mod tests {
     fn cascades_follow_the_camera_once_it_rests_and_seldom_before() {
         let mut p = Pace::default();
         // Every frame looks elsewhere.
-        let turns = (1..=32u64).map(|frame| p.next(frame * 7, frame)).collect::<Vec<_>>();
+        let at = |x: f32| Look { camera: Mat4::from_translation(Vec3::new(x, 700., 0.)), ..Default::default() };
+        let turns = (1..=32u64).map(|frame| p.next(at(frame as f32 * 7.), frame).turn).collect::<Vec<_>>();
         assert_eq!(turns.last(), Some(&4), "{turns:?}");
         assert!(turns.windows(2).all(|t| t[1] - t[0] <= 1));
         // It stops: one more turn, with the final choice, and no other.
-        let still = (33..=60u64).map(|frame| p.next(500, frame)).collect::<Vec<_>>();
-        assert_eq!((still[0], still[1]), (4, 5), "{still:?}");
-        assert!(still[1..].iter().all(|&t| t == 5));
+        // The last digit of its place wavers.
+        let still = (33..=60u64).map(|frame| p.next(at(if frame % 3 == 0 { 500. } else { 500.00006 }), frame)).collect::<Vec<_>>();
+        assert_eq!((still[0], still[1]), (Detail { turn: 4, rests: false }, Detail { turn: 5, rests: true }), "{still:?}");
+        assert!(still[1..].iter().all(|t| *t == still[1]));
+        // Creeping on is no rest for long.
+        let creeping = (61..=400u64).map(|frame| p.next(at(500. + (frame - 60) as f32 * 1e-3), frame).turn).max();
+        assert!(creeping > Some(8), "{creeping:?}");
     }
     #[test]
     fn missing_pages_of_casters_wait_behind_the_cameras() {

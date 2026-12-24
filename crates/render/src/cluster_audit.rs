@@ -301,6 +301,14 @@ impl Renderer {
     pub fn error_scale(&self)->f32{
         self.steady.world.visuals.as_ref().and_then(|v|v.cuts.as_ref()).map_or(1.,|c|c.scale())
     }
+    /// For a still: whether the last frame was drawn at another level of detail
+    /// than the one before it, or shadows are left that do not follow it yet.
+    #[cfg(not(target_arch="wasm32"))]
+    pub fn settling(&self)->bool{
+        let cut=self.steady.world.visuals.as_ref().is_some_and(|v|v.cuts.is_some());
+        let plan=&self.steady.local.plan;
+        cut&&!plan.detail.rests||plan.waiting>0
+    }
     /// Lower the shared cut output of every clustered domain for a test, or
     /// restore it with no argument. Returns each domain's limit in indices.
     #[wasm_bindgen(js_name=cutBudget)]

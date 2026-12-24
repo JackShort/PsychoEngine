@@ -608,7 +608,8 @@ impl Cuts{
         // The casters give way first. What they still hold at their own limit
         // is what the camera needs as well.
         if let Some(c)=self.casters.as_mut().filter(|c|s.cast>=c.valve.adjusted){
-            c.valve.follow(0.,self.crowd[1],s.frame,self.frame);
+            let share=c.fills(&s.casters,self.cap,&self.sizing);
+            c.valve.follow(share,self.crowd[1],s.frame,self.frame);
         }
     }
     pub fn prepare(&mut self,q:&Queue,jobs:&Jobs,pixels:f32,vis_enabled:bool){

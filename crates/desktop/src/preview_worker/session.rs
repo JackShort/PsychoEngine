@@ -43,6 +43,11 @@ const PAGE_SETTLE_CALM: u32 = 16;
 /// Consecutive calm draws (no missing tiles, no staged tiles, no new page requests)
 /// matching `tests/runtime/harness.mjs`.
 const VIRTUAL_SETTLE_CALM: u32 = 6;
+/// Frames without another level of detail before a still is taken. The slowest
+/// shadow map follows within them.
+pub(super) const DETAIL_SETTLE_CALM: u32 = 8;
+/// Most frames that a still waits for that.
+pub(super) const DETAIL_SETTLE_LIMIT: u32 = 120;
 
 pub(super) fn sha256_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -2269,8 +2274,10 @@ fn draw_view_with_game(
 
     // A scene larger than its pool loads what each view needs.
     let paged = more_pages(scenery, loaded_pages);
-    if first && paged && let Some(r) = view.spatial_mut() {
+    if first && let Some(r) = view.spatial_mut() {
         r.fresh_view();
+    }
+    if first && paged && let Some(r) = view.spatial_mut() {
         let (mut frames_drawn, mut pages, mut quiet, mut scale) = (0u32, 0, 0u32, 1.);
         while frames_drawn < PAGE_SETTLE_LIMIT && quiet < PAGE_SETTLE_CALM {
             if cancelled.load(Ordering::Acquire) {
@@ -2331,16 +2338,20 @@ fn draw_view_with_game(
         }));
     }
 
+    // A still that is warmed up at all also waits for its detail to settle.
     let draws = count.max(1);
-    for i in 0..draws {
+    let (mut i, mut calm, mut is_last) = (0, 0, false);
+    while !is_last {
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
-        let is_last = i + 1 == draws;
+        let settled = !first || draws == 1 || calm >= DETAIL_SETTLE_CALM.min(draws - 1) || i >= draws + DETAIL_SETTLE_LIMIT;
+        is_last = i + 1 >= draws && settled;
         let reset = first && i == 0;
         match view {
             HeadlessView::Spatial(r) => {
                 present_spatial(r, game, reset, is_last, debug)?;
+                calm = if r.settling() { 0 } else { calm + 1 };
             }
             HeadlessView::Planar(r) => {
                 if is_last {
@@ -2351,8 +2362,10 @@ fn draw_view_with_game(
                 }
                 r.pump();
                 progress.step_tick();
+                calm += 1;
             }
         }
+        i += 1;
     }
 
     let image = view

@@ -7,7 +7,7 @@ use super::{
     ProgressTracker,
     image_io::encode_png,
     session::{
-        Active, CELL_SETTLE_LIMIT, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
+        Active, CELL_SETTLE_LIMIT, DETAIL_SETTLE_CALM, DETAIL_SETTLE_LIMIT, PreviewSession, advance_to, read_optional, serve_tiles, sha256_hex,
         upload_mesh_pages, upload_scene_streams, virtual_status,
     },
 };
@@ -550,7 +550,9 @@ fn draw_sequence(
         .view
         .spatial_mut()
         .ok_or("view.diagnose requires a spatial 3D scene")?;
-    for i in 0..count {
+    let (mut i, mut calm) = (0, 0);
+    // Go on until the level of detail and its shadows have settled.
+    while i < count || calm < DETAIL_SETTLE_CALM.min(count) && i < count + DETAIL_SETTLE_LIMIT {
         if cancelled.load(Ordering::Acquire) {
             return Err("Capture cancelled".into());
         }
@@ -563,6 +565,8 @@ fn draw_sequence(
         }
         r.pump();
         progress.step_tick();
+        calm = if r.settling() { 0 } else { calm + 1 };
+        i += 1;
     }
     Ok(())
 }

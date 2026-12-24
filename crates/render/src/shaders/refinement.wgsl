@@ -62,6 +62,7 @@ const FIELDS:u32=24u;
 // in bits 13 to 15.
 const APEX:u32=1u;   // far enough that an apex level meets the pixel limit
 const SHED:u32=2u;   // the shared output was full; draw the floor
+const IDLE:u32=4u;   // see PLACE_IDLE
 
 // Placement control.y bits (bits 8..31 hold instance index).
 const PLACE_ACTIVE:u32=1u;
@@ -70,6 +71,9 @@ const PLACE_VIS_ELIGIBLE:u32=4u;
 const PLACE_FOLIAGE:u32=8u;
 // Cut for the sun's cascades. Its upper bits hold `loose`, not an instance.
 const PLACE_CASTER:u32=16u;
+// Such a caster, in reach of shadow maps that keep their depth this frame. It
+// counts to the demand and keeps its pages, and takes no room.
+const PLACE_IDLE:u32=32u;
 
 const IN_VIEW:u32=1u;
 const WANTS_DETAIL:u32=2u;
@@ -391,7 +395,8 @@ fn rank(draw:u32,lane:u32,again:bool){
     let caster=(place.control.y&PLACE_CASTER)!=0u;
     let inside=!caster||intersects(pressed_box(box,place));
     if caster{bucket=(bucket>>1u)+select(16u,0u,inside);}
-    var mode=bucket<<8u;
+    let idle=caster&&(place.control.y&PLACE_IDLE)!=0u;
+    var mode=(bucket<<8u)|select(0u,IDLE,idle);
     var wanted=total;
     var least=min(total,low.range.y);
     var source=low.range.x;
@@ -438,6 +443,7 @@ fn rank(draw:u32,lane:u32,again:bool){
 // sizes the output so that every floor always fits.
 var<workgroup> wanted_by:array<atomic<u32>,32>;
 var<workgroup> least_by:array<atomic<u32>,32>;
+var<workgroup> idle_by:atomic<u32>;
 var<workgroup> lanes:array<u32,256>;
 var<workgroup> edge:vec2u;
 fn bucket_of(g:Grant)->u32{return (g.mode>>8u)&31u;}
@@ -461,9 +467,11 @@ fn share_out(lane:u32,again:bool){
   let a=min(lane*block,n);
   let b=min(a+block,n);
   if lane<32u{atomicStore(&wanted_by[lane],0u);atomicStore(&least_by[lane],0u);}
+  if lane==0u{atomicStore(&idle_by,0u);}
   workgroupBarrier();
   for(var e=a;e<b;e++){
     let g=grants[e];
+    if (g.mode&IDLE)!=0u{atomicAdd(&idle_by,g.wanted);continue;}
     atomicAdd(&wanted_by[bucket_of(g)],g.wanted);
     atomicAdd(&least_by[bucket_of(g)],g.least);
   }
@@ -487,7 +495,7 @@ fn share_out(lane:u32,again:bool){
     }
     edge=vec2u(cut,room);
     if !again{
-      atomicStore(&feedback[18],demand);
+      atomicStore(&feedback[18],demand+atomicLoad(&idle_by));
       atomicStore(&feedback[19],cut);
     }
   }
@@ -496,7 +504,7 @@ fn share_out(lane:u32,again:bool){
   var more=0u;
   for(var e=a;e<b;e++){
     let g=grants[e];
-    if bucket_of(g)==cut{more+=g.wanted-g.least;}
+    if bucket_of(g)==cut&&(g.mode&IDLE)==0u{more+=g.wanted-g.least;}
   }
   lanes[lane]=more;
   scan_lanes(lane);
@@ -504,6 +512,7 @@ fn share_out(lane:u32,again:bool){
   var total=0u;
   for(var e=a;e<b;e++){
     var g=grants[e];
+    if (g.mode&IDLE)!=0u{grants[e].first=0u;continue;}
     let bucket=bucket_of(g);
     var whole=bucket<cut;
     if bucket==cut{
@@ -559,12 +568,12 @@ fn settle(i:u32,lane:u32){
   let error=choices[i].projected;
   let draw=node.tree.y;
   let grant=grants[draw];
-  let whole=(grant.mode&(APEX|SHED))==0u;
+  let whole=(grant.mode&(APEX|SHED|IDLE))==0u;
   let offset=grant.first+choices[i].destination;
   // A placement drawing its floor copies that range once, from the lane of
   // its first node, in place of every node it selected.
   let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
-  if !whole&&i==grant.node&&granted>0u{
+  if (grant.mode&(APEX|SHED))!=0u&&(grant.mode&IDLE)==0u&&i==grant.node&&granted>0u{
     if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
     }else{

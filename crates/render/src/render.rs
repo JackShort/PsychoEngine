@@ -2047,7 +2047,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let jitter=if offline{Vec2::from_array(camera.film_shift)*vec2(2./width,2./height)}
           else if self.anti_aliasing.temporal()&&camera.jitter&&camera.debug==0{halton(self.generation%jitter_phases+1)*vec2(2./width,2./height)}else{Vec2::ZERO};
       let clip=tr(jitter.x,jitter.y,0.)*proj*view;
-      let look=(proj*view).to_cols_array().map(f32::to_bits);
+      let look=proj*view;
       let t=game.project.game.terrain();
       let sun=sky.sun;
       let sun_position=sun.truncate();
@@ -2191,7 +2191,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let want_attr=camera.shadow_attribution||live_wants_shadows||want_freeze;
       let need_build_attr=want_attr&&(!want_freeze||(self.frozen_shadow_attribution.is_none()&&self.shadow_attribution.is_none()));
       let r=&mut self.steady;
-      if let Some(v)=&mut r.world.visuals{v.turn_cut(look);}
+      r.local.plan.detail=r.world.visuals.as_mut().map(|v|v.turn_cut(look)).unwrap_or_default();
       let frustum_plan=r.distant.frustums(quality.cascades,f.sun_near,f.sun_far,near_size,center,crate::cascades::detail_center(eye,focus),sun_position,self.frames,stale,offline,skip_maps);
       let frustums=frustum_plan.frustums;
       r.world.set_sun_cascades(frustums,center,quality.cascades.pair(),r.local.plan.faces>0);
@@ -2214,6 +2214,12 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let shift=r.lamps.sync(&game.run).map_err(err)?;
       if shift!=Vec3::ZERO{r.local.plan.shift(shift);}
       let posed_state=layered.as_ref().unwrap_or(&game.run.state);
+      // Before the models, which need to know what the lamps reach.
+      r.lamps.sample(&r.world.manifest,posed_state,camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
+      let (own,others)=r.lamps.named();
+      r.local.plan.follow(own,others);
+      let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
+      if let Some(v)=&mut r.world.visuals{v.set_lamps(r.local.plan.reaches(lights));}
       r.custom_materials.begin_frame(&game.project,posed_state,alpha,&r.materials);
       r.world.update(&self.queue,sight,posed_state,alpha,reset,camera.audit,camera.boxes.len(),Some(&mut r.custom_materials));
       r.custom_materials.upload(&self.queue);
@@ -2294,10 +2300,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       }
       let r=&mut self.steady;
       let instances=super::timestamp();
-      r.lamps.sample(&r.world.manifest,layered.as_ref().unwrap_or(&game.run.state),camera.alpha.clamp(0.,1.),&sight.views().iter().map(|v|v.eye).collect::<Vec<_>>(),!camera.live,camera.lights.as_deref());
-      let (own,others)=r.lamps.named();
-      r.local.plan.follow(own,others);
-      let lights=r.lamps.direct(&camera.film_lights).map_err(err)?;
+      let lights=r.lamps.current();
       // Decals follow their entities. Their grid and rows sit after the
       // light clusters and are written only when one of them changed.
       let posed=layered.as_ref().unwrap_or(&game.run.state);
@@ -2349,7 +2352,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       };
       let r=&mut self.steady;
       r.distant.prepare(&self.device,&self.queue,&mut f,shadow_budget,quality.cascades,&frustum_plan,&shadow_state,stale,offline,skip_maps);
-      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,shadow_state.wind);
+      let instances_reallocated=r.world.commit_shadows(&self.queue,r.distant.actions,&r.local.plan.updates,shadow_state.wind);
       let custom_upgraded=self.ensure_drawn_custom_pipelines(matches!(camera.debug,4|12));
       if instances_reallocated||custom_upgraded{
           self.bind=SteadyBindings::new(&self.device,&self.program,&self.steady,self.water_records_buffer());
@@ -2810,6 +2813,7 @@ impl Renderer{
               if masked{entry.gbuf.shadow_cutout=true;}else{entry.gbuf.shadow_opaque=true;}
           };
           for range in vis.custom_shadow_ranges(){note_shadow(range.master,range.masked,&mut needs);}
+          for run in vis.lamp_cuts().filter(|run|run[0].master!=0){note_shadow(run[0].master,run[0].masked,&mut needs);}
           for k in 0..crate::cascades::CASCADES{
               for dynamic in [false,true]{
                   for range in vis.custom_cascade_ranges(k,dynamic){note_shadow(range.master,range.masked,&mut needs);}
@@ -3191,7 +3195,7 @@ impl Renderer{
                 let pair=if master==0{Some((&program.shadow[level],&bind.shadow[level]))}else{custom(master,masked)};
                 let Some((pipe,bg))=pair else{continue};
                 pass.set_pipeline(pipe);pass.set_bind_group(0,bg,&[]);
-                v.draw_cascade_cuts(pass,run);
+                v.draw_shadow_cuts(pass,run,None);
             }
         }
     };
