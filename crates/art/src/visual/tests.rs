@@ -441,7 +441,7 @@ fn indirect_light_can_cross_openings() {
         "indices":[0,1,2,0,2,3,4,5,6,4,6,7,8,9,7,8,7,2]}));
     let arch = shape::build(&v).unwrap();
     let piece = &arch.model.pieces[0];
-    let boxes = proxy::build(piece, &arch.stream, [piece.first, piece.count]);
+    let (boxes, _) = proxy::build(piece, &arch.stream, [piece.first, piece.count]);
     assert!(boxes.len() >= 3 && boxes.len() <= 24);
     let blocked = |x: f32, y: f32| {
         boxes

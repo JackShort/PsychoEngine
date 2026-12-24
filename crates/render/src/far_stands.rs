@@ -603,7 +603,10 @@ fn walls(content: &world::levels::stream::Content, stands: &[Stand], shapes: &Ha
     for s in stands {
         let root = Mat4::from_scale_rotation_translation(s.scale, s.rotation, s.at);
         for p in shapes[&s.look].iter().flat_map(|s| &s.pieces) {
-            out.extend(p.solid.iter().filter_map(|&[lo, hi]| Wall::new(root * p.place, lo.into(), hi.into())));
+            out.extend(p.solid.iter().filter_map(|&([lo, hi], slant)| {
+                let place = root * p.place;
+                Wall::new(slant.map_or(place, |s| place * s), lo, hi)
+            }));
         }
     }
     out.into_iter().map(|w| w.rooted(|x, z| content.ground.height(x, z))).collect()

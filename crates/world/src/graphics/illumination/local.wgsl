@@ -78,7 +78,7 @@ fn oe_proxy_visibility(a:vec3f,delta:vec3f,inv:vec3f)->OEVisibility{
             let near=max(lo.x,max(lo.y,lo.z));let far=min(hi.x,min(hi.y,hi.z));
             if (near>.002)&(near<=.997)&(far<.998)&(far>=max(.005,near)){return OEVisibility(0.,true);}
         }else if (entry>.002)&(exit<.998){
-            transmission*=1.-node.hi.w;
+            transmission*=1.-min(1.,node.hi.w);
             if transmission<=.001{return OEVisibility(0.,true);}
         }
     }

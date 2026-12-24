@@ -157,7 +157,7 @@ Three rules keep light out of closed rooms:
 
 A probe inside a wall has no light to give, so it must not count. It is marked as buried when more than a quarter of its rays end on the inner side of a [solid surface](mesh-tracing.md#design). Walls without an underside used to be open sheets, and the probes in them stayed valid and black. The floor and the walls beside them had a dark line 10 cm wide: 3 cm from such a wall the floor had 0.024 instead of 0.15.
 
-The same goes for probes below [mesh terrain](terrain.md). They used to count, which drew dark bands where a slope bends. Deep in a mountain the rays of a wide probe end before they meet its slopes. So one more ray goes straight up, and a probe is buried if it meets the ground from below.
+The same goes for probes below [mesh terrain](terrain.md). They used to count, which drew dark bands where a slope bends. Deep in a mountain the rays of a wide probe end before they meet its slopes. So one more ray goes straight up, and a probe is buried if it meets the ground from below. On Compact the ground is made of [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model), and rays that meet one of them from below count the same way.
 
 In a closed hall with a roof 0.3 m thick, the light by day and by night should be the same. It differed by 1.7 percent on average and by 40 in the worst thousandth of the pixels on Standard. Now that is 0.03 and 0.7 percent. On Compact, whose cells are a third larger, it goes from 1.9 and 64 percent to 1.2 and 24.
 
@@ -247,7 +247,7 @@ It counts in `memoryEstimate`, outside the [memory pools](graphics-memory.md). I
 
 ## Limits
 
-* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, mesh terrain is up to 23 percent off, because rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) there.
+* On open ground the mean light lies within 6 percent of the reference on Standard. On Compact, rays meet [boxes](mesh-tracing.md#boxes-that-stand-in-for-a-model) instead of mesh terrain. In highland the mean lies 5 to 10 percent above that of the true surface.
 * The sunlit top of a wall around a hole lights the ground beside it. In the path tracer that light ends after about 20 cm. The fine probes stand 1.2 m apart and spread it over 2 m, so the rim is 10 to 15 percent too bright on average.
 * Past the wide grid all ground gets the light at the grid's edge. A dark valley far away looks as bright as the edge until the player comes nearer.
 * The grids surround the point the camera looks at, not the camera. A third-person camera far from that point stands in a coarser grid.

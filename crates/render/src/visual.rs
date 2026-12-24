@@ -2888,7 +2888,7 @@ impl Planner {
                         let stand = rigid.then(|| planes::Stand::new(matrix));
                         // `local` has its own axes. A box that is `loose` around a
                         // sheet too small or too round for them is open inside.
-                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>| {
+                        let leaf = |b: Bounds, fill: f32, local: Option<(Bounds, &planes::Stand)>, loose: Option<f32>, ground: bool| {
                             let coverage = fill * coverage;
                             if coverage <= 0. {
                                 return None;
@@ -2903,7 +2903,11 @@ impl Planner {
                             );
                             // Negative values flag fractional coverage before
                             // flattening. max.w retains the original radiance.
-                            proxy.albedo[3] = if coverage < 1. { -coverage } else { power };
+                            if coverage < 1. {
+                                proxy.albedo[3] = -coverage;
+                            } else if ground {
+                                proxy = proxy.ground();
+                            }
                             if covered {
                                 proxy.max[3] = -1. - proxy.max[3];
                             }
@@ -2928,12 +2932,15 @@ impl Planner {
                         } else if let Some(skin) = piece.skin {
                             let joints = &placed[part.pose.starts[skin]..];
                             volume.occluders.iter().filter_map(|&(bone, bounds, fill)| {
-                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None)
+                                leaf(bounds.displaced(offset).transform(joints[bone]?), fill, None, None, false)
                             }).collect()
                         } else {
-                            piece.boxes.iter().filter_map(|&[lo, hi]| {
-                                let local=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
-                                leaf(local.displaced(offset).transform(matrix),1.,stand.as_ref().map(|s|(local,s)),None)
+                            piece.boxes.iter().zip(piece.solids()).filter_map(|(&[lo, hi], solid)| {
+                                let all=Bounds {lo:Vec3::from_array(lo),hi:Vec3::from_array(hi)};
+                                let [a,b]=solid.bounds;
+                                let own=solid.slant.filter(|_|rigid).map(|s|planes::Stand::leaning(matrix*s));
+                                let stand=own.as_ref().or(stand.as_ref()).map(|s|(Bounds {lo:a,hi:b},s));
+                                leaf(all.displaced(offset).transform(matrix),1.,stand,None,solid.ground)
                             }).collect()
                         };
                         let whole = if let Some(sheet) = sheet {
@@ -2942,9 +2949,9 @@ impl Planner {
                             let world = local.transform(axes);
                             let d = (world.hi - world.lo).max(Vec3::splat(0.03));
                             let fill = sheet.area * sheet.turn.z_axis.abs().element_sum() / (d.x * d.y + d.y * d.z + d.z * d.x);
-                            leaf(world, 1., Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)))
+                            leaf(world, 1., Some((local, &planes::Stand::new(axes))), Some(fill.min(1.)), false)
                         } else {
-                            leaf(solid, volume.coverage, stand.as_ref().map(|s| (volume.rest, s)), None)
+                            leaf(solid, volume.coverage, stand.as_ref().map(|s| (volume.rest, s)), None, false)
                         };
                         if !sheer {
                             leaves = Some(rest::Leaves { whole, split, count: if divides { proxies } else { usize::MAX } });

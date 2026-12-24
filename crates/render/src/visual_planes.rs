@@ -9,6 +9,8 @@ pub(super) struct Rigid(pub Vec<(usize, BoxProxy)>);
 /// it, and a frame can have ten thousand of them.
 pub(super) struct Stand {
     squares: Vec3,
+    /// Whether the box leans, so that what encloses it is much more than the box.
+    leans: bool,
     /// For each pair of sides: its normal, the height of a unit cube along it, the axis itself and
     /// the most that may be added to half the height.
     pairs: Option<[(Vec3, f32, Vec3, f32); 3]>,
@@ -29,8 +31,13 @@ impl Stand {
         };
         Self {
             squares: Vec3::from_array(axes.map(|v| v.length_squared())),
+            leans: false,
             pairs: pair(0).zip(pair(1)).zip(pair(2)).map(|((x, y), z)| [x, y, z]),
         }
+    }
+    /// The same for a single box whose top and bottom are slanted. It gets its planes always.
+    pub fn leaning(world: Mat4) -> Self {
+        Self { leans: true, ..Self::new(world) }
     }
     /// The planes of a box that is thin or long enough to need them, `center` being where its
     /// middle is in the world. May grow the proxy to hold what they pad.
@@ -42,7 +49,7 @@ impl Stand {
         // The root is `f32`'s own, a single instruction also in WebAssembly.
         let long = (lengths.max_element().sqrt() * 100.).round();
         let thin = (lengths.min_element().sqrt() * 100.).round();
-        if long < 90. || long < 2. * thin || !long.is_finite() {
+        if !self.leans && (long < 90. || long < 2. * thin) || !long.is_finite() {
             return None;
         }
         let mut rows = [[0.; 4]; 3];

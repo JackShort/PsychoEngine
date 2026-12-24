@@ -84,8 +84,9 @@ struct Bin {
 
 /// Append the depth-first, stackless tree of `boxes`. A miss jumps to the row in `min[3]`, a hit
 /// goes on with the next row. A leaf stores its opacity in `max[3]`, or the number of its plane
-/// row among `planes`, and its glow in `albedo[3]`. An inner row has 0 there, and -1 as its glow
-/// if all of its boxes are covered: triangles replace them, and rays that hit those skip it.
+/// row among `planes`, either with a half added where it is the ground, and its glow in
+/// `albedo[3]`. An inner row has 0 there, and -1 as its glow if all of its boxes are covered:
+/// triangles replace them, and rays that hit those skip it.
 pub fn flatten(out: &mut Vec<BoxProxy>, boxes: &[BoxProxy], planes: usize) {
     BoxTree::default().build(out, boxes, planes, None);
 }
@@ -400,7 +401,8 @@ fn leaf(v: &BoxProxy, planes: usize) -> BoxProxy {
     } else {
         1.
     };
-    BoxProxy { min: [a, b, c, 0.], max: [d, e, f, solid], albedo: [red, green, blue, glow] }
+    let ground = if v.albedo[3] == BoxProxy::GROUND { 0.5 } else { 0. };
+    BoxProxy { min: [a, b, c, 0.], max: [d, e, f, solid + ground], albedo: [red, green, blue, glow] }
 }
 fn mark(row: &BoxProxy) -> u64 {
     let words: [u64; 6] = bytemuck::pod_read_unaligned(bytemuck::bytes_of(row));
@@ -613,6 +615,9 @@ mod tests {
         let mut data = cloud(&mut rng, 512);
         for (i, v) in data.iter_mut().enumerate() {
             v.min[3] = -((i + 2) as f32);
+            if i % 3 == 0 {
+                *v = v.ground();
+            }
         }
         // A static prefix already occupies some rows. Escape addresses
         // and private plane tags must stay absolute after permutation.
@@ -625,7 +630,8 @@ mod tests {
             assert!(end > i && end <= hierarchy.len());
             if n.max[3] >= 2. {
                 assert_eq!(end, i + 1);
-                assert_eq!(n.max[3], n.albedo[3] + 2.);
+                let ground = if n.albedo[3] % 3. == 0. { 0.5 } else { 0. };
+                assert_eq!(n.max[3], n.albedo[3] + 2. + ground);
                 leaves += 1
             }
         }
