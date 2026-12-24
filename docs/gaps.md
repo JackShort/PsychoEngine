@@ -122,7 +122,6 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 ### Checks left from native captures
 
 - **The interface in captures and films** hasn't run on Windows, nor on the injury route of Stillwater. *Check only.*
-- **The first browser capture after a new web player can fail while the build still runs.** `render.capture` in a browser first makes a build, and waits 180 seconds for it (`build` in `crates/engine/src/preview.rs`). Packing a new player takes longer than that on a busy computer: 188 seconds with a load of about 50 on a Mac with 12 cores. The capture then says that the build did not complete. The build goes on, and the same capture works once it is done. **To do.** Go on waiting for as long as the job is running, and say how far it is. *Small.*
 
 ### Smaller film items
 
@@ -178,7 +177,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
   - **What this shows.** Followers stopped by both a wall and neighbours were suspected of counting as stopped by the wall. Mostly they don't: the first body met is a neighbour in about 86% of their ticks. Nearly all of these stops happen while the door is shut. Which layouts jam is close to chance: B clears 44 of today's 50 jams and causes 35 others. So 64 layouts can't tell these rules apart, and the last row is within the noise too.
   - **Next.** B costs a seventh of the cells and jams no more often, so it is worth another look if the cost ever matters. First find out what jams a layout. With B, followers that never arrive are blocked in at most 1% of the ticks after the door opens, so missing routes aren't what holds them up.
   - **Measure.** `measure_flocks_beside_stopped_followers` in `plugins/navigation/src/walk/tests/travel.rs` prints these scenes. Use at least 256 layouts for a door scene, compare layout by layout, and run them in threads.
-- **Some calls open the world every time.** Runs with a sealed build, a live patch or an intervention open the world in every call. In a large game this takes seconds. *Small.*
+- **Some calls open the world every time.** *Owner: Claude (gaps-work), in progress.* Runs with a sealed build, a live patch or an intervention open the world in every call. In a large game this takes seconds. *Small.*
 - **Fast turns.** At 180° a second the largest ankle step on a re-plant was about 70 mm. Measured again on the figure of `tests/plugins/model_locomotion.py`: 65 mm with `maxPin: 0.22` alone, 29 mm with `maxSlide: 0.022` as well, which is about what the foot in the air does, and 30 to 40 mm at release with the defaults. On this figure the step comes from the wide limit and not from the foot's own sweep. Check it on the game's character, then suggest `maxSlide` in the guide. *Small, optional.*
 
 ### Live cloth that meets the world

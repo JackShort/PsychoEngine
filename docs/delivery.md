@@ -74,6 +74,8 @@ See the [browser embedding SDK](embed.md) to mount the player inside a host page
 
 The CLI and MCP server start workers for `script.submit`, `build.create` and film rendering. The submitting command may exit once it returns a job ID. Use `job.status` to observe progress without starting work. Use `job.wait` to wait for completion or resume an interrupted job in its original session. After a timeout, keep the same ID. Retrying the original request with its key is safe. A lease prevents a late worker from publishing over its replacement.
 
+While a build runs, its `progress` says what it is at. `{"phase":"content"}` means that it prepares the content. `{"phase":"files","completed":3,"total":40}` means that three of the 40 files that have to be packed anew are done. The web player is the largest of them. After a new one, a busy computer can take several minutes. A preview or film that needs a build waits for it as long as a worker is at it, for up to an hour.
+
 The detached job test starts a new CLI for each call. It requires completion before the first wait or retry. Library embedders use in-process threads by default and must keep their own host alive.
 
 ## Prepared player

@@ -219,7 +219,7 @@ fn previous_build(db:&Db)->Option<pack::Previous>{
     if manifest["build"]!=id||manifest["wire"]!=pack::WIRE_FORMAT{return None}
     Some(pack::Previous{root,manifest,mode:pack::ReuseMode::DevImmutable})
 }
-fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
+fn complete(db:&Db,s:&Session,id:&str,lease:&str,steps:&pack::Steps)->Result<()>{
     let (rev,args,operation):(String,String,String)=db.sql.query_row("select revision,args,operation from jobs where id=? and session=? and state='running' and lease=?",
         params![id,s.id,lease],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.context("lease lost")?;
     let plan:Value=serde_json::from_str(&args)?;
@@ -300,7 +300,7 @@ fn complete(db:&Db,s:&Session,id:&str,lease:&str)->Result<()>{
         &&inputs["wire"]==pack::WIRE_FORMAT&&inputs["module"]==world::digest(&project::compile(&p)?),"inputs changed since scheduling. Queue a fresh build");
     let temp=stage(db,lease)?;
     ensure!(!temp.exists(),"build staging area exists");
-    let result=pack::export_incremental(&p,&db.root,&temp,web,previous_build(db))?;
+    let result=pack::export_incremental(&p,&db.root,&temp,web,previous_build(db),steps)?;
     let build=result.text("build")?;
     let dest=output(db,build)?;
     let seal=pack::sha(&fs::read(temp.join("manifest.json"))?);
@@ -362,14 +362,17 @@ pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     let (stop,watch)=mpsc::channel();
     let key=id.to_string();let ticket=lease.to_string();
     let file=project::for_library(project::local(root,".engine/journal.sqlite")?);
+    let steps=Arc::new(pack::Steps::default());let told=steps.clone();
     let pulse=thread::spawn(move||->Result<()>{
         let sql=rusqlite::Connection::open(file)?;
         while matches!(watch.recv_timeout(Duration::from_secs(2)),Err(mpsc::RecvTimeoutError::Timeout)){
-            if sql.execute("update jobs set updated=? where id=? and lease=? and state='running'",params![now(),key,ticket])?==0{break}
+            // Of the jobs, only a build has steps. The others write their own progress.
+            let progress=told.report().map(|v|v.to_string());
+            if sql.execute("update jobs set updated=?,result=coalesce(?,result) where id=? and lease=? and state='running'",params![now(),progress,key,ticket])?==0{break}
         }
         Ok(())
     });
-    let outcome=complete(&db,&s,id,lease);
+    let outcome=complete(&db,&s,id,lease,&steps);
     let _=stop.send(());let _=pulse.join();
     if let Err(err)=outcome{fail(&db,&s,id,lease,&err)?;}
     let temp=stage(&db,lease)?;

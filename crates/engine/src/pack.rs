@@ -38,6 +38,20 @@ pub(crate) fn each<T:Sync,R:Send>(items:&[T],work:impl Fn(&T)->Result<R>+Sync)->
     done.sort_by_key(|(i,_)|*i);
     done.into_iter().map(|(_,out)|out).collect()
 }
+/// How far an export is, for whoever waits for it.
+#[derive(Default)]
+pub(crate) struct Steps{begun:std::sync::atomic::AtomicBool,files:std::sync::atomic::AtomicUsize,packed:std::sync::atomic::AtomicUsize}
+impl Steps{
+    fn begin(&self){self.begun.store(true,std::sync::atomic::Ordering::Relaxed)}
+    fn pack(&self,files:usize){self.files.store(files,std::sync::atomic::Ordering::Relaxed)}
+    fn packed(&self){self.packed.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+    /// None before the export begins.
+    pub(crate) fn report(&self)->Option<Value>{
+        let [files,packed]=[&self.files,&self.packed].map(|n|n.load(std::sync::atomic::Ordering::Relaxed));
+        self.begun.load(std::sync::atomic::Ordering::Relaxed).then(||
+            if files==0{json!({"phase":"content"})}else{json!({"phase":"files","completed":packed,"total":files})})
+    }
+}
 fn check_notices(data:&[u8])->Result<()>{
     ensure!(std::str::from_utf8(data).is_ok_and(|s|!s.trim().is_empty()),"empty or invalid UTF-8 in {NOTICES}");
     Ok(())
@@ -290,18 +304,19 @@ pub fn export_for(p:&Project,project_dir:&Path,dest:&Path)->Result<Value>{
     export_for_with_options(p,project_dir,dest,ExportOptions::default())
 }
 pub fn export_for_with_options(p:&Project,project_dir:&Path,dest:&Path,options:ExportOptions)->Result<Value>{
-    export_incremental_with_options(p,project_dir,dest,frontend()?,None,options)
+    export_incremental_with_options(p,project_dir,dest,frontend()?,None,options,&Steps::default())
 }
 #[path="cook_folder.rs"]mod cook_folder;
 struct Staging(PathBuf);
 impl Drop for Staging{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
 pub fn export_with(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>)->Result<Value>{
-    export_incremental(p,project_dir,dest,files,None)
+    export_incremental(p,project_dir,dest,files,None,&Steps::default())
 }
-pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>)->Result<Value>{
-    export_incremental_with_options(p,project_dir,dest,files,previous,ExportOptions::default())
+pub(crate) fn export_incremental(p:&Project,project_dir:&Path,dest:&Path,files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,steps:&Steps)->Result<Value>{
+    export_incremental_with_options(p,project_dir,dest,files,previous,ExportOptions::default(),steps)
 }
-pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,options:ExportOptions)->Result<Value>{
+pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:&Path,mut files:BTreeMap<String,Vec<u8>>,previous:Option<Previous>,options:ExportOptions,steps:&Steps)->Result<Value>{
+   steps.begin();
    options.validate()?;
    ensure!(previous.is_none()||!dest.exists(),"reuse requires an empty staging area");
    let mut reuse=reuse::Reuse::default();
@@ -402,9 +417,12 @@ pub(crate) fn export_incremental_with_options(p:&Project,project_dir:&Path,dest:
    let same=each(&left,|(name,data)|Ok(reuse.lends(name,data,startup(name))))?;
    let (lent,fresh):(Vec<_>,Vec<_>)=left.into_iter().zip(same).partition(|(_,same)|*same);
    let (lent,fresh)=[lent,fresh].map(|l|l.into_iter().map(|(file,_)|file).collect::<Vec<_>>()).into();
+   steps.pack(fresh.len());
    let made=each(&fresh,|(name,data)|{
       let relative=format!("{folder}/{name}");
-      emit_by(dest,&relative,data,startup(name),options,sealed_later)
+      let item=emit_by(dest,&relative,data,startup(name),options,sealed_later)?;
+      steps.packed();
+      Ok(item)
    })?;
    if let Some(path)=made.last().and_then(|item|item["path"].as_str()){
       let only=if made.last().is_some_and(|item|item["brotli"]["only"]==1){".br"}else{""};

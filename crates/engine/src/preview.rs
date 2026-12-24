@@ -571,19 +571,34 @@ pub fn build(db: &Db, s: &Session, a: &Value, rev: &str) -> Result<String> {
         "build.create",
         &json!({"revision":rev,"requestKey":key}),
     )?;
-    let result = jobs::dispatch(
-        db,
-        s,
-        "job.wait",
-        &json!({"job":job["id"],"timeoutMs":180000}),
-    )?;
-    ensure!(
-        result["state"] == "succeeded",
-        "Preview build did not complete. Inspect job.status for {}. {}",
-        job["id"],
-        result["error"]
-    );
-    Ok(result.text("build")?.into())
+    built(BUILD_LIMIT, || {
+        store::check_active(&db.sql, s)?;
+        jobs::dispatch(db, s, "job.wait", &json!({"job":job["id"],"timeoutMs":5000}))
+    })
+}
+
+/// A build that takes longer than this has most likely stopped getting anywhere.
+const BUILD_LIMIT: Duration = Duration::from_secs(3600);
+
+/// Wait for a build for as long as a worker is at it, because packing a new
+/// player takes minutes on a busy computer. `look` waits a little and says how
+/// the job stands. It starts another worker when one was lost.
+fn built(limit: Duration, mut look: impl FnMut() -> Result<Value>) -> Result<String> {
+    let started = Instant::now();
+    loop {
+        let job = look()?;
+        match job.opt("state") {
+            Some("succeeded") => return Ok(job.text("build")?.into()),
+            Some("queued" | "running" | "interrupted") if started.elapsed() < limit => {}
+            Some("queued" | "running" | "interrupted") => bail!(
+                "The build of this preview still runs after {} minutes. Wait for it with job.wait for {} and capture again. Progress: {}",
+                limit.as_secs() / 60,
+                job["id"],
+                job["progress"]
+            ),
+            _ => bail!("Preview build did not complete. Inspect job.status for {}. {}", job["id"], job["error"]),
+        }
+    }
 }
 
 fn pass_code(name: &str) -> Result<(&'static str, u32)> {
@@ -1161,6 +1176,23 @@ fn produce_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capture_waits_for_its_build_while_a_worker_is_at_it() {
+        let wait = |limit, states: &[&str]| {
+            let mut states = states.iter();
+            built(Duration::from_secs(limit), || {
+                Ok(json!({"id":"job_a","state":states.next().unwrap(),"build":"b1","error":"no space",
+                    "progress":{"phase":"files","completed":3,"total":40}}))
+            })
+        };
+        assert_eq!(wait(3600, &["queued", "running", "interrupted", "running", "succeeded"]).unwrap(), "b1");
+        let failed = wait(3600, &["running", "failed"]).unwrap_err().to_string();
+        assert!(failed.contains("job_a") && failed.contains("no space"), "{failed}");
+        assert!(wait(3600, &["cancelled"]).is_err());
+        let slow = wait(0, &["running"]).unwrap_err().to_string();
+        assert!(slow.contains("still runs") && slow.contains("job.wait for \"job_a\"") && slow.contains("\"completed\":3"), "{slow}");
+    }
 
     #[test]
     fn clip_frames_and_passes_validate_cleanly() {
