@@ -135,7 +135,7 @@ fn capture_tree(p:&Project,entity_id:&str,depth:usize)->Result<PrefabNode>{
         rotation:None,
         scale:None,
         tags:e.tags.clone(),
-        components:Some(e.components.clone()),
+        components:Some(Box::new(e.components.clone())),
         overrides:BTreeMap::new(),
         children,
     })

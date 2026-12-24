@@ -196,8 +196,9 @@ pub struct PrefabNode {
     pub scale: Option<[f32; 3]>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// Boxed, since reading a tree holds a node on the stack for every level.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub components: Option<Components>,
+    pub components: Option<Box<Components>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub overrides: BTreeMap<String, serde_json::Value>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -281,7 +282,7 @@ impl Serialize for Scene {
                 if synced.prefab.is_none()
                     && (synced.components.is_some() || *root_comps != Components::default())
                 {
-                    let mut root = root_comps.clone();
+                    let mut root = Box::new(root_comps.clone());
                     if let Some(at) = synced.at {
                         root.transform.translation = at;
                     }
@@ -354,7 +355,7 @@ pub struct Instance {
 
 impl PrefabNode {
     pub fn local_root_components(&self) -> Components {
-        let mut c = self.components.clone().unwrap_or_default();
+        let mut c = self.components.as_deref().cloned().unwrap_or_default();
         if let Some(at) = self.at {
             c.transform.translation = at;
         }
@@ -445,6 +446,62 @@ fn merge_components_onto(base: &mut Components, overlay: &Components) {
     }
 }
 
+#[inline(never)]
+fn push_flat(flat: &Components, path: &str, parent: Option<String>, name: &str, out: &mut Vec<ExpandedPrefabNode>) {
+    out.push(ExpandedPrefabNode {
+        path: path.to_string(),
+        parent,
+        name: name.to_string(),
+        tags: vec![],
+        components: flat.clone(),
+    });
+}
+#[inline(never)]
+fn push_local(
+    node: &PrefabNode,
+    path: &str,
+    parent: Option<String>,
+    default_name: &str,
+    out: &mut Vec<ExpandedPrefabNode>,
+) {
+    out.push(ExpandedPrefabNode {
+        path: path.to_string(),
+        parent,
+        name: node.name.clone().unwrap_or_else(|| default_name.to_string()),
+        tags: node.tags.clone(),
+        components: node.local_root_components(),
+    });
+}
+/// Lays an expanded child over the node at `idx`, which an outer prefab
+/// already placed at the same path. Its descendants replace theirs.
+#[inline(never)]
+fn merge_expanded(
+    out: &mut Vec<ExpandedPrefabNode>,
+    start: usize,
+    idx: usize,
+    child: &PrefabNode,
+    sub: Vec<ExpandedPrefabNode>,
+) {
+    if let Some(first) = sub.first() {
+        merge_components_onto(&mut out[idx].components, &first.components);
+        if child.name.is_some() {
+            out[idx].name = first.name.clone();
+        }
+        for tag in &first.tags {
+            if !out[idx].tags.contains(tag) {
+                out[idx].tags.push(tag.clone());
+            }
+        }
+    }
+    for extra in sub.into_iter().skip(1) {
+        if let Some(pos) = out[start..].iter().position(|n| n.path == extra.path) {
+            out[start + pos] = extra;
+        } else {
+            out.push(extra);
+        }
+    }
+}
+
 impl Scene {
     pub fn is_tree_prefab(&self, name: &str) -> bool {
         self.prefab_trees.contains_key(name)
@@ -513,6 +570,8 @@ impl Scene {
         }
     }
 
+    /// Calls itself for every level of a tree and every prefab in a prefab, so
+    /// what holds whole nodes on the stack stays in functions of its own.
     #[allow(clippy::too_many_arguments)]
     fn expand_node(
         &self,
@@ -560,13 +619,7 @@ impl Scene {
                 )?;
                 visiting.pop();
             } else if let Some(flat) = self.prefabs.get(ref_name) {
-                out.push(ExpandedPrefabNode {
-                    path: path.to_string(),
-                    parent: parent.clone(),
-                    name: default_name.to_string(),
-                    tags: vec![],
-                    components: flat.clone(),
-                });
+                push_flat(flat, path, parent.clone(), default_name, out);
             } else {
                 return Err(format!("unknown prefab {ref_name}"));
             }
@@ -592,14 +645,7 @@ impl Scene {
                 }
             }
         } else {
-            let comps = node.local_root_components();
-            out.push(ExpandedPrefabNode {
-                path: path.to_string(),
-                parent,
-                name: node.name.clone().unwrap_or_else(|| default_name.to_string()),
-                tags: node.tags.clone(),
-                components: comps,
-            });
+            push_local(node, path, parent, default_name, out);
         }
 
         if out.len() > MAX_PREFAB_NODES {
@@ -623,25 +669,7 @@ impl Scene {
                     visiting,
                     &mut sub,
                 )?;
-                let idx = start_idx + existing_pos;
-                if let Some(first) = sub.first() {
-                    merge_components_onto(&mut out[idx].components, &first.components);
-                    if child_node.name.is_some() {
-                        out[idx].name = first.name.clone();
-                    }
-                    for tag in &first.tags {
-                        if !out[idx].tags.contains(tag) {
-                            out[idx].tags.push(tag.clone());
-                        }
-                    }
-                }
-                for extra in sub.into_iter().skip(1) {
-                    if let Some(pos) = out[start_idx..].iter().position(|n| n.path == extra.path) {
-                        out[start_idx + pos] = extra;
-                    } else {
-                        out.push(extra);
-                    }
-                }
+                merge_expanded(out, start_idx, start_idx + existing_pos, child_node, sub);
             } else {
                 self.expand_node(
                     child_node,
@@ -1387,5 +1415,67 @@ mod release_tests{
         assert!(p.issues().is_empty(), "{:?}", p.issues());
         p.game.budgets = Some(serde_json::from_value(json!({"profile": "web"})).unwrap());
         assert!(p.issues().is_empty(), "{:?}", p.issues());
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    use super::*;
+    use serde_json::json;
+    fn on_stack(size: usize, work: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new().stack_size(size).spawn(work).unwrap().join().unwrap();
+    }
+    /// A tree of prefab nodes as text, which holds about 62 levels before the reader refuses it.
+    fn tree(depth: usize, leaf: &str) -> String {
+        format!("{}{leaf}{}", r#"{"children":{"n":"#.repeat(depth), "}}".repeat(depth))
+    }
+    #[test]
+    fn the_deepest_prefabs_fit_the_smallest_main_thread() {
+        // The main thread of a program on Windows has this much.
+        on_stack(1 << 20, || {
+            serde_json::from_str::<PrefabNode>(&tree(62, r#"{"components":{"Visual":{"kind":"box"}}}"#)).unwrap();
+            let refused = serde_json::from_str::<PrefabNode>(&tree(100_000, "{}")).unwrap_err();
+            assert!(refused.to_string().contains("recursion limit"));
+            // The same inside a scene, there and back.
+            let mut scene = serde_json::to_value(crate::fixtures::example().scene).unwrap();
+            scene["prefabs"] = json!({"deep": "here"});
+            let text = scene.to_string().replace("\"here\"", &format!(r#"{{"tree":{}}}"#, tree(60, "{}")));
+            let scene: Scene = serde_json::from_str(&text).unwrap();
+            let again = serde_json::to_value(&scene).unwrap();
+            assert!(serde_json::from_value::<Scene>(again).unwrap() == scene);
+        });
+    }
+    #[test]
+    fn the_deepest_instance_fits_the_smallest_main_thread() {
+        on_stack(1 << 20, || {
+            let mut scene = crate::fixtures::example().scene;
+            let nest = |node| PrefabNode { children: [("n".to_string(), node)].into(), ..Default::default() };
+            let link = |name| PrefabNode { prefab: Some(name), ..Default::default() };
+            // Every level a prefab may reach, below every level a tree may have.
+            let end = (0..MAX_PREFAB_DEPTH).fold(PrefabNode::default(), |n, _| nest(n));
+            scene.prefab_trees.insert("p0".into(), end.clone());
+            for i in 1..=MAX_PREFAB_DEPTH + 1 {
+                scene.prefab_trees.insert(format!("p{i}"), link(format!("p{}", i - 1)));
+            }
+            scene.prefab_trees.insert("tall".into(), nest(end));
+            let deepest = scene.expand_prefab(&format!("p{MAX_PREFAB_DEPTH}")).unwrap();
+            assert_eq!(deepest.len(), MAX_PREFAB_DEPTH + 1);
+            for name in ["tall", &format!("p{}", MAX_PREFAB_DEPTH + 1)] {
+                assert!(scene.expand_prefab(name).unwrap_err().contains("depth exceeds"));
+            }
+        });
+    }
+    #[test]
+    fn the_deepest_visuals_fit_a_plain_thread() {
+        // Optimized code needs less than half a MiB.
+        on_stack(if cfg!(debug_assertions) { 2 << 20 } else { 1 << 20 }, || {
+            let parts = |depth: usize| {
+                format!("{}{{\"kind\":\"box\"}}{}", r#"{"kind":"group","parts":["#.repeat(depth), "]}".repeat(depth))
+            };
+            let deep: crate::Visual = serde_json::from_str(&parts(62)).unwrap();
+            serde_json::to_string(&deep).unwrap();
+            let refused = serde_json::from_str::<crate::Visual>(&parts(100_000)).unwrap_err();
+            assert!(refused.to_string().contains("recursion limit"));
+        });
     }
 }

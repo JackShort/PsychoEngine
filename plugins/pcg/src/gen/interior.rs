@@ -501,11 +501,11 @@ impl InteriorBlueprint {
                             name: Some(node_key),
                             at: Some([canonical(cx), canonical(cy), canonical(cz)]),
                             tags,
-                            components: Some(Components {
+                            components: Some(Box::new(Components {
                                 visual: Some(visual),
                                 body: Some(body),
                                 ..Components::default()
-                            }),
+                            })),
                             ..PrefabNode::default()
                         },
                     )?;
@@ -595,11 +595,11 @@ impl InteriorBlueprint {
                             at: Some([canonical(cx), canonical(cy), canonical(cz)]),
                             rotation: Some(rot),
                             tags: vec!["wall".into(), format!("floor_{lvl}"), tag.into()],
-                            components: Some(Components {
+                            components: Some(Box::new(Components {
                                 visual: Some(visual),
                                 body: Some(body),
                                 ..Components::default()
-                            }),
+                            })),
                             ..PrefabNode::default()
                         },
                     )?;
@@ -654,10 +654,10 @@ impl InteriorBlueprint {
                                 at: Some([canonical(cx), canonical(cy), canonical(cz)]),
                                 rotation: Some(rot),
                                 tags: vec!["window".into(), format!("floor_{lvl}")],
-                                components: Some(Components {
+                                components: Some(Box::new(Components {
                                     visual: Some(gvis),
                                     ..Components::default()
-                                }),
+                                })),
                                 ..PrefabNode::default()
                             },
                         )?;
@@ -713,11 +713,11 @@ impl InteriorBlueprint {
                         name: Some(key),
                         at: Some([canonical(cx), canonical(cy), canonical(cz)]),
                         tags: vec!["roof".into()],
-                        components: Some(Components {
+                        components: Some(Box::new(Components {
                             visual: Some(visual),
                             body: Some(body),
                             ..Components::default()
-                        }),
+                        })),
                         ..PrefabNode::default()
                     },
                 )?;
@@ -771,10 +771,10 @@ impl InteriorBlueprint {
                         at: Some(center.to_array().map(canonical)),
                         rotation: Some(ramp_q),
                         tags: vec!["stairs".into(), "walkable".into()],
-                        components: Some(Components {
+                        components: Some(Box::new(Components {
                             body: Some(static_box_body(ramp_size)),
                             ..Components::default()
-                        }),
+                        })),
                         ..PrefabNode::default()
                     },
                 )?;
@@ -825,14 +825,14 @@ impl InteriorBlueprint {
                         at: Some([canonical(stair.from[0]), canonical(y0), canonical(stair.from[1])]),
                         rotation: Some(stair_q),
                         tags: vec!["stairs".into()],
-                        components: Some(Components {
+                        components: Some(Box::new(Components {
                             visual: Some(Visual {
                                 kind: "group".into(),
                                 parts,
                                 ..Visual::default()
                             }),
                             ..Components::default()
-                        }),
+                        })),
                         ..PrefabNode::default()
                     },
                 )?;
@@ -862,11 +862,11 @@ impl InteriorBlueprint {
                             at: Some([canonical(cx), canonical(cy), canonical(cz)]),
                             rotation: Some(stair_q),
                             tags: vec!["stairs".into(), "walkable".into()],
-                            components: Some(Components {
+                            components: Some(Box::new(Components {
                                 visual: Some(visual),
                                 body: Some(static_box_body(size)),
                                 ..Components::default()
-                            }),
+                            })),
                             ..PrefabNode::default()
                         },
                     )?;
@@ -914,7 +914,7 @@ impl InteriorBlueprint {
                     rotation: Some(rot),
                     tags,
                     overrides: fix.overrides.clone(),
-                    components: fix.components.clone(),
+                    components: fix.components.clone().map(Box::new),
                     ..PrefabNode::default()
                 }
             } else if fix.kind.as_deref() == Some("light") {
@@ -951,7 +951,7 @@ impl InteriorBlueprint {
                     at: Some(pos),
                     rotation: Some(rot),
                     tags,
-                    components: Some(comps),
+                    components: Some(Box::new(comps)),
                     ..PrefabNode::default()
                 }
             } else if let Some(comps) = &fix.components {
@@ -960,7 +960,7 @@ impl InteriorBlueprint {
                     at: Some(pos),
                     rotation: Some(rot),
                     tags,
-                    components: Some(comps.clone()),
+                    components: Some(Box::new(comps.clone())),
                     ..PrefabNode::default()
                 }
             } else {
@@ -977,10 +977,10 @@ impl InteriorBlueprint {
         let tree = PrefabTree {
             name: Some(name.into()),
             tags: vec!["interior".into()],
-            components: Some(Components {
+            components: Some(Box::new(Components {
                 transform: Transform::default(),
                 ..Components::default()
-            }),
+            })),
             children,
             ..PrefabTree::default()
         };
