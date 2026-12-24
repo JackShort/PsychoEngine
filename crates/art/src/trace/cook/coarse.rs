@@ -4,8 +4,8 @@
 //! scene, and every model after them stays with its boxes. When the models
 //! of a project do not fit, the largest get a second, simplified set of
 //! triangles that only rays see.
-use super::{Coarse, Found, INSTANCE_ROWS, MODEL_TRIANGLES, closed, corners, piece_indices, rigid_piece};
-use crate::trace::Bounds;
+use super::{Coarse, Found, INSTANCE_ROWS, MODEL_TRIANGLES, corners, piece_indices, rigid_piece};
+use crate::trace::{Bounds, closed};
 use crate::visual::{Catalog, Model, Stream};
 use crate::work::{Reader, Shelf, Writer, spread};
 use meshopt::{SimplifyOptions as Options, VertexDataAdapter};

@@ -3,7 +3,7 @@
 //! a cooked shape to them in linear time. A package cooked without shapes,
 //! or a placement whose pieces differ from the cooked set, builds its tree
 //! at load as before.
-use super::{Model, Plan, Triangle, closed};
+use super::{Model, Plan, Triangle, solids};
 use crate::scene::{Geometry, INSTANCE, MOVEMENT};
 use crate::visual::{Catalog, Finish, Piece, Stream};
 use crate::{Mat4, Vec3};
@@ -238,8 +238,9 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
             continue;
         };
         let points = corners(indices, stream);
-        let open = !solid.unwrap_or_else(|| closed(&points));
         let m = &piece.material;
+        let normals: Vec<Vec3> = indices.chunks_exact(3).map(|t| t.iter().map(|&i| normal(stream.vertices[i as usize].normal)).sum()).collect();
+        let solid = if solid == Some(true) { vec![true; points.len()] } else { solids(&points, &normals) };
         let (material, glow) = if imported {
             let base = Vec3::from_slice(&m.color[..3]) * (1. - m.metallic * 0.25);
             let emitted = Vec3::from_array(m.glow) * Vec3::from_array(m.emissive_average.unwrap_or([1.; 3]));
@@ -247,13 +248,12 @@ pub fn model_triangles(model: &crate::visual::Model, stream: &Stream, pieces: &[
         } else {
             (Vec3::ONE, Vec3::ZERO)
         };
-        for (t, p) in indices.chunks_exact(3).zip(points) {
+        for (((t, p), n), solid) in indices.chunks_exact(3).zip(points).zip(normals).zip(solid) {
             let v = [t[0], t[1], t[2]].map(|i| &stream.vertices[i as usize]);
-            let n: Vec3 = v.iter().map(|v| normal(v.normal)).sum();
             let albedo = v.iter().map(|v| if imported { m.at_vertex(v.color) } else { rgb(v.color) }).sum::<Vec3>() / 3. * material;
             // Emission is stored as a multiple of the albedo.
             let emission = if glow.max_element() > 0. { glow.max_element() / albedo.max_element().max(0.02) } else { 0. };
-            triangles.push(Triangle { points: p, albedo, emission, two_sided: open }.facing(n));
+            triangles.push(Triangle { points: p, albedo, emission, two_sided: !solid }.facing(n));
         }
     }
     triangles
@@ -302,14 +302,14 @@ pub fn scenery(g: &Geometry, budget: usize) -> Scenery {
     for (id, list) in entities {
         let Some(list) = list.filter(|l| !l.is_empty()) else { continue };
         let points: Vec<[Vec3; 3]> = list.iter().map(|k| k.map(|i| Vec3::from_array(g.mesh.verts[i as usize].pos))).collect();
-        let open = !closed(&points);
+        let normals: Vec<Vec3> = list.iter().map(|k| k.iter().map(|&i| normal(g.mesh.verts[i as usize].normal)).sum()).collect();
+        let solid = solids(&points, &normals);
         let before = out.triangles.len();
-        for (k, p) in list.iter().zip(&points) {
+        for (((k, p), n), solid) in list.iter().zip(&points).zip(normals).zip(solid) {
             let v = k.map(|i| &g.mesh.verts[i as usize]);
-            let n: Vec3 = v.iter().map(|v| normal(v.normal)).sum();
             let color = v.iter().map(|v| Vec3::new(v.color[0] as f32, v.color[1] as f32, v.color[2] as f32) / 255.).map(|c| c * c).sum::<Vec3>() / 3.;
             let glow = v[0].finish[2] == crate::GLOW;
-            out.triangles.push(Triangle { points: *p, albedo: color, emission: if glow { 3.61 } else { 0. }, two_sided: open }.facing(n));
+            out.triangles.push(Triangle { points: *p, albedo: color, emission: if glow { 3.61 } else { 0. }, two_sided: !solid }.facing(n));
         }
         let rows = out.triangles.len();
         if rows + 2 * rows / 3 + INSTANCE_ROWS > budget {

@@ -497,6 +497,117 @@ pub fn closed(triangles: &[[Vec3; 3]]) -> bool {
     !edges.is_empty() && edges.values().all(|&v| v == 32)
 }
 
+/// Which triangles bound a solid, so that their backs face its inside.
+/// Triangles joined by edges are judged together. They bound a solid if
+/// every edge, after welding points closer than a millionth of the extent,
+/// joins two triangles that cross it in opposite directions. Walls often
+/// have no underside, as the floor closes it. Such a mesh counts too if its
+/// free edges all lie at its foot, the opening is small for its surface and
+/// it is thinner than a metre on average. The rest are sheets: a canopy, a
+/// basin or a house without thickness holds air. `normals` face out.
+pub fn solids(triangles: &[[Vec3; 3]], normals: &[Vec3]) -> Vec<bool> {
+    use std::collections::HashMap;
+    const NONE: u32 = u32::MAX;
+    fn root(up: &mut [u32], mut i: u32) -> u32 {
+        while up[i as usize] != i {
+            up[i as usize] = up[up[i as usize] as usize];
+            i = up[i as usize];
+        }
+        i
+    }
+    let b = triangles.iter().fold(Bounds::EMPTY, |b, t| b.union(Bounds::of(t)));
+    let cell = ((b.hi - b.lo).max_element() * 1e-6).max(1e-9);
+    let key = |p: Vec3| ((p - b.lo) / cell).round().as_ivec3().to_array();
+    // For each edge the triangle that crosses it either way, and whether
+    // more than two or two the same way do.
+    let mut edges: HashMap<([i32; 3], [i32; 3]), ([u32; 2], bool)> = HashMap::with_capacity(triangles.len() * 3 / 2);
+    let mut up: Vec<u32> = (0..triangles.len() as u32).collect();
+    for (i, t) in triangles.iter().enumerate() {
+        let k = t.map(key);
+        if k[0] == k[1] || k[1] == k[2] || k[2] == k[0] {
+            continue;
+        }
+        for (a, c) in [(k[0], k[1]), (k[1], k[2]), (k[2], k[0])] {
+            let (lo, hi, way) = if a < c { (a, c, 0) } else { (c, a, 1) };
+            let e = edges.entry((lo, hi)).or_insert(([NONE; 2], false));
+            let other = if e.0[0] != NONE { e.0[0] } else { e.0[1] };
+            if other != NONE {
+                let (p, q) = (root(&mut up, other), root(&mut up, i as u32));
+                up[p.max(q) as usize] = p.min(q);
+            }
+            if e.0[way] == NONE {
+                e.0[way] = i as u32;
+            } else {
+                e.1 = true;
+            }
+        }
+    }
+    #[derive(Clone, Copy)]
+    struct Part {
+        count: u32,
+        foot: f32,
+        rim: [f32; 2],
+        free: bool,
+        torn: bool,
+        volume: f32,
+        area: f32,
+        vector: Vec3,
+        out: f32,
+    }
+    let mut parts = vec![
+        Part {
+            count: 0,
+            foot: f32::MAX,
+            rim: [f32::MAX, f32::MIN],
+            free: false,
+            torn: false,
+            volume: 0.,
+            area: 0.,
+            vector: Vec3::ZERO,
+            out: 0.
+        };
+        triangles.len()
+    ];
+    for ((lo, hi), (ways, torn)) in &edges {
+        let i = ways[0].min(ways[1]);
+        let part = &mut parts[root(&mut up, i) as usize];
+        part.torn |= torn;
+        if ways.contains(&NONE) {
+            part.free = true;
+            for y in [lo[1], hi[1]] {
+                let y = b.lo.y + y as f32 * cell;
+                part.rim = [part.rim[0].min(y), part.rim[1].max(y)];
+            }
+        }
+    }
+    let of: Vec<usize> = (0..triangles.len() as u32).map(|i| root(&mut up, i) as usize).collect();
+    for (t, &p) in triangles.iter().zip(&of) {
+        parts[p].count += 1;
+        parts[p].foot = parts[p].foot.min(t[0].y).min(t[1].y).min(t[2].y);
+    }
+    let middle = b.center();
+    for ((t, n), &p) in triangles.iter().zip(normals).zip(&of) {
+        let part = &mut parts[p];
+        // Seen from a point of the opening, the opening adds no volume.
+        let [a, b, c] = t.map(|p| p - Vec3::new(middle.x, part.foot, middle.z));
+        let face = (b - a).cross(c - a) * 0.5;
+        part.volume += a.dot(b.cross(c)) / 6.;
+        part.area += face.length();
+        part.vector += face;
+        part.out += face.dot(*n).signum() * face.length();
+    }
+    of.iter()
+        .map(|&p| {
+            let p = &parts[p];
+            if p.torn || p.count < 4 {
+                return false;
+            }
+            let thick = 2. * p.volume * p.out.signum() / p.area.max(1e-12);
+            !p.free || p.rim[1] - p.foot <= 1e3 * cell && p.vector.length() <= 0.25 * p.area && thick > 1e-3 && thick < 1.
+        })
+        .collect()
+}
+
 /// A hit found by `trace`, which mirrors `mesh_trace` in trace.wgsl.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
@@ -727,6 +838,19 @@ mod tests {
         let points: Vec<[Vec3; 3]> = solid.iter().map(|t| t.points).collect();
         assert!(closed(&points));
         assert!(!closed(&points[..10]));
+        // A wall that stands on the floor has no underside, yet it is solid.
+        let judge = |keep: &dyn Fn(&[Vec3; 3]) -> bool, scale: Vec3| {
+            let points: Vec<_> = points.iter().map(|t| t.map(|p| p * scale)).filter(|t| keep(t)).collect();
+            let normals: Vec<_> = points.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a)).collect();
+            solids(&points, &normals)
+        };
+        let standing = |t: &[Vec3; 3]| t.iter().any(|p| p.y > 0.);
+        assert_eq!(judge(&|_| true, Vec3::ONE), [true; 12]);
+        assert_eq!(judge(&standing, vec3(4., 2., 0.15)), [true; 10]);
+        // Without a side, as a canopy and as a house without thickness it holds air.
+        assert_eq!(judge(&|t| t.iter().any(|p| p.z > 0.), vec3(4., 2., 0.15)), [false; 10]);
+        assert_eq!(judge(&standing, vec3(2., 0.2, 2.)), [false; 10]);
+        assert_eq!(judge(&standing, vec3(3., 6., 3.)), [false; 10]);
         let (rows, top) = place(&[(Model::build(&solid), Mat4::from_translation(vec3(0., 0., -5.)), Vec3::ONE)]);
         let outside = trace(&rows, 0, top, Vec3::ZERO, -Vec3::Z, 1e-4, 50.).unwrap();
         assert!((outside.t - 4.).abs() < 1e-4 && outside.front);
