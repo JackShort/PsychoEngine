@@ -809,13 +809,15 @@ fn entry_mtime(path: &Path) -> SystemTime {
         .unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// Bytes of a file, or of all files in a folder.
-fn weight(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
-    if !meta.is_dir() {
-        return meta.len();
+/// Bytes of a file, or of all files in a folder. The sizes come with the list of
+/// a folder. Windows takes a hundred times longer to open every file for its own.
+fn weight(path: &Path, meta: std::io::Result<fs::Metadata>) -> u64 {
+    match meta {
+        Ok(meta) if meta.is_dir() => fs::read_dir(path)
+            .map_or(0, |items| items.flatten().map(|item| weight(&item.path(), item.metadata())).sum()),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
     }
-    fs::read_dir(path).map_or(0, |items| items.flatten().map(|item| weight(&item.path())).sum())
 }
 
 /// Remove the oldest entries of a cache folder until at most `max_keep` are left, and until
@@ -826,7 +828,7 @@ pub fn prune_dir(dir: &Path, max_keep: usize, max_bytes: u64, keep_names: &[&str
     }
     let mut entries = Vec::new();
     let (mut protected, mut total) = (0usize, 0);
-    let size = |path: &Path| if max_bytes == u64::MAX { 0 } else { weight(path) };
+    let size = |path: &Path| if max_bytes == u64::MAX { 0 } else { weight(path, fs::symlink_metadata(path)) };
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
