@@ -274,7 +274,7 @@ pub fn compile_with(
     // Clusters and the models of cells come and go, so any one of their pages
     // has to fit beside the geometry that stays.
     let mut pooled = c.cell_pages.clone();
-    pooled.extend(c.catalog.hierarchy.iter().flat_map(|g| g.nodes.iter().map(|n| n.geometry[0])).filter(|&page| page != 0));
+    pooled.extend(c.catalog.hierarchy.iter().flat_map(|g| g.spans().map(|s| s[0])).filter(|&page| page != 0));
     let mut fixed_v = c.base.vertices.len();
     let mut fixed_i = c.base.indices.len();
     let mut largest_v = 0usize;

@@ -74,8 +74,10 @@ impl Snapshot {
             }
             if reason>3{continue}
             let address=cuts.committed[page as usize];
-            if address[1]==0{return Err(format!("Selected missing page {page}"))}
-            if first.checked_add(n).is_none_or(|end|end>cuts.committed_extent[page as usize]){
+            // While a level stands in, the roots may still be on their way.
+            let absent=address[1]==0;
+            if absent&&(parent!=u32::MAX||whole(index as usize)){return Err(format!("Selected missing page {page}"))}
+            if !absent&&first.checked_add(n).is_none_or(|end|end>cuts.committed_extent[page as usize]){
                 return Err(format!("Span at row {i} leaves page {page}'s allocation"))
             }
             let j=index as usize;
@@ -117,7 +119,16 @@ impl Snapshot {
             // whatever it wanted.
             let level=(mode&APEX!=0).then(||draw.apex.get((mode>>13&7) as usize).copied()).flatten();
             let shedding=mode&SHED!=0;
-            let full=level.unwrap_or(draw.floor);
+            let full=match level{
+                None=>draw.floor,
+                Some([page,first,n])=>{
+                    let address=cuts.committed[page as usize];
+                    if address[1]==0||page!=0&&n>cuts.committed_extent[page as usize]{
+                        return Err(format!("Level of command {j} drawn without its page {page}"))
+                    }
+                    [if page==0{first}else{address[0]+first},n]
+                }
+            };
             let source=if shedding{draw.floor}else{full};
             let floor=draw.floor[1];
             let expect=if apex{[full[1],full[1].min(floor),0]}else if total_span==0{[0,0,0]}else{[total_span,total_span.min(floor),sw_spans[j]]};
@@ -395,7 +406,7 @@ mod tests{
         s.grants=vec![3,3,0,5<<8|APEX,0,0,0,0];
         s.feedback[17]=0;s.feedback[16]=1;
         assert!(audit_within(8,&records,&elements,&committed,&extent,&s).is_err());
-        elements[0].apex=vec![[6,6],[0,3]];
+        elements[0].apex=vec![[0,6,6],[0,0,3]];
         s.grants=vec![3,3,0,1<<13|5<<8|APEX,0,0,0,0];
         s.feedback[18]=3;s.feedback[19]=32;
         assert_eq!(audit_within(8,&records,&elements,&committed,&extent,&s).unwrap(),[(0..3,0..1)]);

@@ -145,7 +145,7 @@ impl Element {
             style: Default::default(),
             capacity: g.capacity() as u32,
             floor: [low.range[0], low.range[1]],
-            apex: g.apex.iter().take(art::refinement::MAX_APEX).map(|a| [a.first, a.count]).collect(),
+            apex: g.apex.iter().take(art::refinement::MAX_APEX).map(|a| [a.page, a.first, a.count]).collect(),
             nodes: [start, count],
             skinned: !g.bones.is_empty(),
             roots: g.roots,
@@ -384,3 +384,6 @@ mod tests;
 #[cfg(test)]
 #[path = "cut_again_tests.rs"]
 mod again_tests;
+#[cfg(test)]
+#[path = "cut_stream_tests.rs"]
+mod stream_tests;

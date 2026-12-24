@@ -8,6 +8,10 @@ use crate::{
 use world::visual::Form;
 use world::{Project, Visual};
 
+/// Triangles that a clustered piece may keep in memory for good, whatever it
+/// looks like: some 64 KiB.
+pub(super) const KEPT_TRIANGLES: usize = 4096;
+
 struct Packed<V> {
     map: Places,
     vertices: Vec<V>,
@@ -266,6 +270,33 @@ impl Models {
         let (source, (_, [first, count], _)) = (Self::source(data), Self::piece_recipe(data, i, Settings::default()));
         (&source.vertices, &source.indices[first as usize..(first + count) as usize])
     }
+    /// How many of the finest levels come as pages, together with the roots.
+    /// None when the group is small enough to stay in memory as a whole.
+    ///
+    /// What stays also stands in for the model where nothing streams: in
+    /// reflections, for a camera on an arm and in distant views. A rigid model
+    /// therefore keeps a level that is true to a hundredth of its size.
+    fn streamed(draft: &Draft, piece: &crate::visual::Piece, settings: Settings) -> Option<usize> {
+        if draft.apex.is_empty() || settings.near_support_kib > 0 || settings.contour_support {
+            return None;
+        }
+        let mut room = KEPT_TRIANGLES * 3;
+        let mut first = draft.apex.len() - 1;
+        room = room.saturating_sub(draft.apex[first].0.len());
+        while first > 0 && draft.apex[first - 1].0.len() <= room {
+            first -= 1;
+            room -= draft.apex[first].0.len();
+        }
+        let roots = draft.indices[..draft.group.roots as usize].iter().map(Vec::len).sum::<usize>();
+        if first == 0 && roots <= room {
+            return None;
+        }
+        if piece.skin.is_none() {
+            let size = (Vec3::from(piece.max) - Vec3::from(piece.min)).length();
+            first = first.min(draft.apex.iter().rposition(|l| l.1 <= size * 0.01).unwrap_or(0));
+        }
+        Some(first)
+    }
     fn draft(data: &Imported, i: usize, settings: Settings) -> Option<Draft> {
         let (vertices, input) = Self::piece_source(data, i);
         let (coarse, _, settings) = Self::piece_recipe(data, i, settings);
@@ -397,10 +428,25 @@ impl Models {
         let mut foundation = Packed::new();
         let mut ranges = vec![];
         let mut staged = Vec::<Packed<ModelVertex>>::new();
+        let mut levels = vec![];
         let mut built = vec![];
         let mut budget = self.budget;
         budget.support.start_asset(settings_value.near_support_kib * 1024);
         let vertices = &source.vertices;
+        // The transfer target of a page is soft: one set that cannot be split
+        // may be larger. What needs more than is left opens the next page.
+        const ALONE: usize = usize::MAX / 2;
+        let last_page = budget.limits.max_page_id as usize;
+        let fits = |staged: &mut Vec<Packed<ModelVertex>>, need: usize| {
+            if staged.last().is_none_or(|last| !last.indices.is_empty() && last.bytes() + need > settings_value.page_kib * 1024) {
+                if page_start as usize + staged.len() >= last_page {
+                    return false;
+                }
+                staged.push(Packed::new());
+            }
+            true
+        };
+        let weight = |ids: &[u32]| ids.len() * (4 + std::mem::size_of::<ModelVertex>());
         for (i, piece) in model.pieces.iter().enumerate() {
             let draft = match &mut drafts {
                 Some(ready) => ready[i].take(),
@@ -418,43 +464,52 @@ impl Models {
             if let Some(slot) = piece.material.texture {
                 draft.group.materials.push(slot)
             }
-            for j in 0..draft.group.roots as usize {
-                foundation.set(
-                    vertices,
-                    &draft.indices[j],
-                    &mut draft.group.nodes[j],
-                    0,
-                    base_first,
-                );
+            let roots = 0..draft.group.roots as usize;
+            // Each finer level has a page to itself, since it is drawn alone.
+            let away = Self::streamed(&draft, piece, settings_value);
+            for (k, (ids, error)) in std::mem::take(&mut draft.apex).into_iter().enumerate() {
+                if away.is_some_and(|n| k < n) {
+                    if !fits(&mut staged, ALONE) {
+                        return Ok("page budget");
+                    }
+                    let [first, count] = staged.last_mut().unwrap().append(vertices, &ids);
+                    draft.group.apex.push(Apex { page: page_start + staged.len() as u32 - 1, first, count, error });
+                } else {
+                    levels.push((ids, error));
+                }
             }
-            ranges.push([start, foundation.indices.len() as u32 - start]);
-            if piece.material.cutoff==0. {
-                foundation.preserve(vertices,&draft.indices,&mut draft.group,base_first,&mut budget.support,settings_value.contour_support);
+            if away.is_some() {
+                // The finest level that stays takes the roots' place.
+                ranges.push([start, levels[0].0.len() as u32]);
+                for j in roots {
+                    if !fits(&mut staged, if j == 0 { ALONE } else { weight(&draft.indices[j]) }) {
+                        return Ok("page budget");
+                    }
+                    let page = page_start + staged.len() as u32 - 1;
+                    staged.last_mut().unwrap().set(vertices, &draft.indices[j], &mut draft.group.nodes[j], page, 0);
+                }
+            } else {
+                for j in roots {
+                    foundation.set(vertices, &draft.indices[j], &mut draft.group.nodes[j], 0, base_first);
+                }
+                ranges.push([start, foundation.indices.len() as u32 - start]);
+                if piece.material.cutoff == 0. {
+                    foundation.preserve(vertices, &draft.indices, &mut draft.group, base_first, &mut budget.support, settings_value.contour_support);
+                }
             }
             // A cutout's apex levels kept its covered area against the roots.
-            for (ids, error) in std::mem::take(&mut draft.apex) {
+            for (ids, error) in levels.drain(..) {
                 let [at, count] = foundation.append(vertices, &ids);
-                draft.group.apex.push(Apex { first: base_first + at, count, error });
+                draft.group.apex.push(Apex { page: 0, first: base_first + at, count, error });
             }
             for n in 0..draft.group.nodes.len() {
                 let children = draft.group.nodes[n].child_range();
                 if children.is_empty() {
                     continue;
                 }
-                // The transfer target is soft. An indivisible sibling set
-                // may be larger. A parent can never be only partly replaced.
-                let need = children
-                    .clone()
-                    .map(|i| draft.indices[i].len() * (4 + std::mem::size_of::<ModelVertex>()))
-                    .sum::<usize>();
-                if staged
-                    .last()
-                    .is_none_or(|last| last.bytes() + need > settings_value.page_kib * 1024)
-                {
-                    if page_start as usize + staged.len() >= budget.limits.max_page_id as usize {
-                        return Ok("page budget");
-                    }
-                    staged.push(Packed::new());
+                // A parent can never be only partly replaced.
+                if !fits(&mut staged, children.clone().map(|i| weight(&draft.indices[i])).sum()) {
+                    return Ok("page budget");
                 }
                 let page = page_start + staged.len() as u32 - 1;
                 let block = staged.last_mut().unwrap();

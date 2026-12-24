@@ -185,6 +185,9 @@ pub struct Residency{
     largest:[u64;2],
     /// Bytes of each hierarchy page, for the ones that are not resident.
     pub sizes:BTreeMap<u32,usize>,
+    /// Pages of roots and whole levels. They cover for all others, so they go
+    /// last.
+    pub coarse:BTreeSet<u32>,
     /// The budget changed and the pool has not followed yet.
     resizing:bool,
     resizes:u64,
@@ -200,7 +203,7 @@ impl Residency{
         let largest=[pages.iter().map(|p|u64::from(p.0)).max().unwrap_or(0),pages.iter().map(|p|u64::from(p.1)).max().unwrap_or(0)];
         let mut out=Self{vertices:Pool::new(0),indices:Pool::new(0),stride,budget,limit:budget,
             entries:BTreeMap::new(),used:0,peak:0,evictions:0,returns:0,deferred:0,evicted:BTreeSet::new(),last_evicted:vec![],
-            compactions:0,moved_bytes:0,total,largest,sizes:BTreeMap::new(),resizing:false,resizes:0};
+            compactions:0,moved_bytes:0,total,largest,sizes:BTreeMap::new(),coarse:BTreeSet::new(),resizing:false,resizes:0};
         let [v,i]=out.capacity(budget);
         (out.vertices,out.indices)=(Pool::new(v),Pool::new(i));
         out
@@ -336,13 +339,14 @@ impl Residency{
     fn evictable(&self,page:u32,entry:&Entry,demand:&Demand)->bool{
         demand.seen>=entry.installed+HOLD&&demand.last(page)+HOLD<=demand.seen
     }
-    /// Evictable pages, least recently needed first. Ties go to the older
-    /// installation, then the lower ID, so the order is reproducible.
+    /// Evictable pages, least recently needed first and coarse ones after all
+    /// others. Ties go to the older installation, then the lower ID, so the
+    /// order is reproducible.
     pub fn candidates(&self,demand:&Demand)->Vec<u32>{
         let mut out=self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand))
-            .map(|(&p,e)|(demand.last(p),e.installed,p)).collect::<Vec<_>>();
+            .map(|(&p,e)|(self.coarse.contains(&p),demand.last(p),e.installed,p)).collect::<Vec<_>>();
         out.sort_unstable();
-        out.into_iter().map(|v|v.2).collect()
+        out.into_iter().map(|v|v.3).collect()
     }
     fn remove(&mut self,page:u32){
         if let Some(e)=self.entries.remove(&page){
@@ -359,6 +363,8 @@ impl Residency{
         let spare=self.entries.iter().filter(|(p,e)|self.evictable(**p,e,demand)).map(|(_,e)|e.bytes).sum::<usize>();
         self.limit.saturating_add(spare).saturating_sub(self.used)
     }
+    /// Bytes that nothing holds.
+    pub fn free(&self)->usize{self.limit.saturating_sub(self.used)}
     fn place(&mut self,v:u32,i:u32)->Option<(u32,u32)>{
         let a=self.vertices.alloc(v)?;
         let Some(b)=self.indices.alloc(i)else{self.vertices.release(a,v);return None};

@@ -100,7 +100,7 @@ The damage of a blow comes off the building's health in full. It is spread over 
 - Navigation automatically detects in-place static shape replacement (`replace_own`) and incrementally rebakes breached walls and collapsed rubble into the walkable NavMesh under `rebakePerTick`.
 - Mesh tracing (`traced`) pre-builds shared per-piece BLASes with inactive TLAS slots while intact, then withdraws the whole hull and refits only moved rigid pieces dynamically in the TLAS per frame (emitting zero updates at rest).
 - Multiplayer `mode: "projected"` quantizes broken piece transforms compactly into the shared `TickSlab` (omitting standing identity pieces, going dormant at rest with 0 bytes/tick, and respecting spatial relevancy).
-- On the graphics card, the pieces of a building take room for clusters only while it is broken. Copies of a model share its geometry.
+- On the graphics card, the pieces of a building take room for clusters only while it is broken. Copies of a model share its geometry. While the building is in view, the shape its pieces would have at that distance [loads ahead](../../docs/clustered-geometry.md#what-stays-in-memory), so the first hit does not show a coarse one.
 - Entities with a breakable model may be scaled. All copies of one size share the same tables.
 
 ## Limits

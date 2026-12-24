@@ -15,9 +15,9 @@ struct Selection { flags:u32, projected:u32, reason:u32, destination:u32 }
 struct DrawIndexed {
   count:atomic<u32>, instances:u32, first:u32, base:i32, first_instance:u32
 }
-// The coarsest level of a placement, its last apex level or the roots, and
-// up to eight apex levels, finest first. Each is one contiguous range of
-// the foundation.
+// The coarsest level of a placement, its last apex level or the roots, which
+// lies in the foundation, and up to eight apex levels, finest first. Each is
+// one contiguous range of the foundation, or all of a page.
 struct Floor {
   lower:vec4f, // object minimum, reserved
   upper:vec4f, // object maximum, base pixel limit
@@ -25,6 +25,7 @@ struct Floor {
   first:array<vec4u,2>, // each apex level's first source index
   count:array<vec4u,2>, // and index count
   error:array<vec4f,2>, // and object-space error
+  page:array<vec4u,2>,  // and page, 0 in the foundation
 }
 // Written by rank_cut, settled by allocate, read by pack_cut. The floor's
 // first source index, first node, instance index (pad.x), and SW index count
@@ -59,10 +60,16 @@ struct SwQueue {
 // 20 swClusters, 21 swIndices, 22 hwClusters, 23 foliageDenseClusters.
 const FIELDS:u32=24u;
 // Grant modes. The distance bucket sits in bits 8 to 12, the apex level
-// in bits 13 to 15.
+// in bits 13 to 15. What the placement should draw once it is there sits in
+// bits 16 to 19: 0 for the cut, else one more than the level.
 const APEX:u32=1u;   // far enough that an apex level meets the pixel limit
 const SHED:u32=2u;   // the shared output was full; draw the floor
 const IDLE:u32=4u;   // see PLACE_IDLE
+const STANDIN:u32=8u; // the level stands in for the cut or another level
+const PAGED:u32=16u; // the level's triangles are those of a page
+const FAR:u32=32u;   // a level is all that the placement needs, none of its nodes
+// A page asked for with this comes only while there is free room for it.
+const SPARE:u32=1u;
 
 // Placement control.y bits (bits 8..31 hold instance index).
 const PLACE_ACTIVE:u32=1u;
@@ -344,12 +351,38 @@ fn classification(i:u32,flags:u32)->u32{
 // sampling normal maps and albedo on small triangles.
 var<workgroup> offsets:array<u32,64>;
 var<workgroup> sw_offsets:array<u32,64>;
+var<workgroup> absent:atomic<u32>;
+// The priority at which a placement asks for its roots, or 0.
+var<workgroup> asked:u32;
+// A root that comes as a page and that the placement needs to draw its cut.
+// What the depth hides counts too: the first run of a frame draws it. A root
+// whose children are open is not drawn itself.
+fn needs_root(i:u32,flags:u32)->bool{
+  let open=WANTS_DETAIL|AVAILABLE;
+  return nodes[i].tree.x==0xffffffffu&&(flags&IN_VIEW)!=0u&&(flags&open)!=open;
+}
+fn level_page(draw:u32,k:i32)->u32{return floors[draw].page[k/4][k%4];}
+fn level_there(draw:u32,k:i32)->bool{
+  let page=level_page(draw,k);
+  return page==0u||pages[page].y!=0u;
+}
+fn mark(page:u32){
+  if page!=0u{atomicOr(&feedback[FIELDS+arrayLength(&pages)+page],1u);}
+}
+fn request(page:u32,priority:u32){
+  if page!=0u&&pages[page].y==0u{atomicMax(&feedback[FIELDS+page],priority);}
+}
 @compute @workgroup_size(64)
 fn rank_cut(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,false);}
 // The same once the depth of the first run has shown what is hidden. The colours
 // are drawn against that depth, so a placement keeps the detail it was drawn at.
 @compute @workgroup_size(64)
 fn rank_again(@builtin(workgroup_id) id:vec3u,@builtin(local_invocation_index) lane:u32){rank(id.x,lane,true);}
+// How far a level is off the surface, in pixels.
+fn off(draw:u32,k:i32,low:Floor,box:Box,place:Placement,inside:bool)->f32{
+  let error=floors[draw].error[k/4][k%4];
+  return select(beyond(error,box,place),projected(vec4f(low.lower.xyz,error),box,place),inside);
+}
 fn rank(draw:u32,lane:u32,again:bool){
   let place=placements[draw];
   let block=(place.span.y+63u)/64u;
@@ -357,10 +390,13 @@ fn rank(draw:u32,lane:u32,again:bool){
   let b=min(a+block,place.span.x+place.span.y);
   var local=0u;
   var sw_local=0u;
+  if lane==0u{atomicStore(&absent,0u);}
+  workgroupBarrier();
   for(var i=a;i<b;i++){
     let flags=choices[i].flags;
     let reason=classification(i,flags);
     choices[i].reason=reason;
+    if nodes[i].mesh.z!=0u&&needs_root(i,flags)&&pages[nodes[i].mesh.x].y==0u{atomicStore(&absent,1u);}
     if reason<=3u{
       if is_sw_node(flags,reason){
         choices[i].destination=0u;
@@ -405,29 +441,83 @@ fn rank(draw:u32,lane:u32,again:bool){
     // as coarse as last frame's holds until its error passes the full
     // limit; a coarser one needs 80%.
     let first=grants[draw];
+    let levels=i32(min(low.range.z,8u));
     let kept=again&&total>0u&&(first.mode&(APEX|SHED))!=0u;
-    if !again&&total>0u&&low.range.z>0u&&(place.control.y&PLACE_ACTIVE)!=0u{
+    let live=(place.control.y&PLACE_ACTIVE)!=0u;
+    asked=0u;
+    if !again&&total>0u&&levels>0&&live{
       let before=first.mode;
-      let held=select(-1,i32((before>>13u)&7u),(before&APEX)!=0u&&f.settings.y==0u);
+      let held=select(-1,i32((before>>16u)&15u)-1,f.settings.y==0u);
       var limit=pixel_limit(low.upper.w,place);
       if !inside{limit*=loose(place);}
-      for(var k=i32(min(low.range.z,8u))-1;k>=0;k--){
-        let row=k/4;
-        let column=k%4;
-        let level=floors[draw].error[row][column];
-        if select(beyond(level,box,place),projected(vec4f(low.lower.xyz,level),box,place),inside)<limit*select(.8,1.,held>=k){
-          if floors[draw].count[row][column]>total{break;}
-          mode|=APEX|(u32(k)<<13u);
-          wanted=floors[draw].count[row][column];
-          least=min(wanted,low.range.y);
-          source=floors[draw].first[row][column];
-          sw_size=0u;
+      var want=-1;
+      for(var k=levels-1;k>=0;k--){
+        if off(draw,k,low,box,place,inside)<limit*select(.8,1.,held>=k){
+          if floors[draw].count[k/4][k%4]<=total{want=k;}
           break;
         }
       }
+      // Until that is there, the next finer thing that is, so that nothing gets
+      // coarser on the way, or else the finest of the coarser levels. The
+      // last one is always there.
+      var show=want;
+      let whole=atomicLoad(&absent)==0u;
+      if want>=0&&!level_there(draw,want){
+        show=want-1;
+        while(show>=0&&!level_there(draw,show)){show--;}
+        if show<0&&!whole{show=want+1;}
+      }else if want<0&&!whole{show=0;}
+      while(show>want&&show<levels-1&&!level_there(draw,show)){show++;}
+      mode|=u32(want+1)<<16u;
+      if show>=0{
+        mode|=APEX|(u32(show)<<13u)|select(0u,STANDIN,show!=want)|select(0u,FAR,want>=0);
+        wanted=floors[draw].count[show/4][show%4];
+        least=min(wanted,low.range.y);
+        let page=level_page(draw,show);
+        source=select(pages[page].x,floors[draw].first[show/4][show%4],page==0u);
+        mode|=select(0u,PAGED,page!=0u);
+        sw_size=0u;
+      }else if want>=0{mode|=STANDIN;}
     }
     if (mode&APEX)==0u&&total==0u{least=0u;}
+    // What is hidden now still goes by the same choice next frame.
+    if again{mode|=first.mode&(STANDIN|FAR|0xf0000u);}
     if !kept{grants[draw]=Grant(wanted,least,0u,mode,source,place.span.x,vec2u(place.control.y>>8u,sw_size));}
+    // The pages that this takes, and those that should come. The second run
+    // of a frame starts from empty counters and says the same again.
+    if live&&levels>0{
+      asked=SPARE;
+      for(var k=0;k<levels;k++){request(level_page(draw,k),SPARE);}
+      let now=select(mode,first.mode,again);
+      let want=i32((now>>16u)&15u)-1;
+      let show=select(-1,i32((now>>13u)&7u),(now&APEX)!=0u);
+      if show>=0{mark(level_page(draw,show));}
+      // What stands in may be finer than need be. That only costs triangles.
+      // The next finer level, or the roots, come shortly before they are due.
+      var due=want;
+      var error=off(draw,max(show,0),low,box,place,inside);
+      var limit=pixel_limit(low.upper.w,place);
+      if !inside{limit*=loose(place);}
+      let early=(now&STANDIN)==0u&&want>=0&&!caster&&error>=limit*.7;
+      if early{due=want-1;}
+      if early||(now&STANDIN)!=0u{
+        let priority=max(2u,bitcast<u32>(error))|select(0u,0x80000000u,!early&&show>want);
+        if due>=0{
+          request(level_page(draw,due),priority);
+          mark(level_page(draw,due));
+        }else{asked=priority;}
+      }
+    }
+  }
+  let priority=workgroupUniformLoad(&asked);
+  if priority!=0u{
+    for(var i=a;i<b;i++){
+      let page=nodes[i].mesh.x;
+      if nodes[i].mesh.z==0u||page==0u||nodes[i].tree.x!=0xffffffffu{continue;}
+      let due=priority!=SPARE&&needs_root(i,choices[i].flags);
+      request(page,select(SPARE,priority,due));
+      if due{mark(page);}
+    }
   }
   workgroupBarrier();
   for(var i=a;i<b;i++){
@@ -522,7 +612,10 @@ fn share_out(lane:u32,again:bool){
     }
     let shedding=select(!whole&&g.least<g.wanted,(g.mode&SHED)!=0u,again);
     g.mode=(g.mode&~SHED)|select(0u,SHED,shedding);
-    if shedding{g.floor=floors[e].range.x;}
+    if shedding{
+      g.floor=floors[e].range.x;
+      g.mode&=~PAGED;
+    }
     let hw_count=select(g.wanted-g.pad.y,g.least,shedding);
     g.first=hw_count;
     total+=hw_count;
@@ -574,10 +667,11 @@ fn settle(i:u32,lane:u32){
   // its first node, in place of every node it selected.
   let granted=select(grant.wanted-grant.pad.y,grant.least,(grant.mode&SHED)!=0u);
   if (grant.mode&(APEX|SHED))!=0u&&(grant.mode&IDLE)==0u&&i==grant.node&&granted>0u{
-    if grant.floor+granted>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
+    let packed=(grant.mode&PAGED)!=0u;
+    if grant.floor+select(granted,granted/3u,packed)>arrayLength(&source)||grant.first+granted>arrayLength(&compacted){
       count(7u,1u);
     }else{
-      spans[lane]=vec4u(grant.floor,granted,grant.first,0u);
+      spans[lane]=select(vec4u(grant.floor,granted,grant.first,0u),vec4u(0u,granted,grant.first,grant.floor+1u),packed);
       count(10u,granted);
       count(13u,1u);
       count(22u,1u);
@@ -587,8 +681,14 @@ fn settle(i:u32,lane:u32){
   // Residency marks follow the request keys, one word per page. A page
   // is needed when the cut draws from it or opens a node stored on it:
   // an opened ancestor's page gates every descendant it leads to.
+  // An open root's own page gates nothing. One that only the depth hides is
+  // drawn again next frame, before that is known. A placement that draws a
+  // whole level by choice needs none of it.
   let marks=FIELDS+arrayLength(&pages);
-  if reason<=4u&&node.mesh.x!=0u{atomicOr(&feedback[marks+node.mesh.x],1u);}
+  let root=node.tree.x==0xffffffffu;
+  let level_only=(grant.mode&FAR)!=0u;
+  let drawn=select(reason<=4u,needs_root(i,flags),root);
+  if drawn&&node.mesh.x!=0u&&!level_only{atomicOr(&feedback[marks+node.mesh.x],1u);}
   if reason<=3u{
     let page=pages[node.mesh.x];
     // The foundation holds plain indices, every other page one word for a triangle.
@@ -599,7 +699,8 @@ fn settle(i:u32,lane:u32){
     let size=node.mesh.z+extra;
     let level=node.tree.w&255u;
     let sw=is_sw_node(flags,reason);
-    if page.y==0u||end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)||
+    // A root may still be on its way, while a level stands in for all of them.
+    if (page.y==0u&&(whole||!root))||(page.y!=0u&&(end>arrayLength(&source)||node.tree.z+extra>arrayLength(&source)))||
         (!sw&&whole&&(offset+size>arrayLength(&compacted)||choices[i].destination+size>granted)){
       count(7u,1u);
     }else{
@@ -635,10 +736,10 @@ fn settle(i:u32,lane:u32){
       if reason==2u{count(2u,1u);}
       if reason==3u{count(12u,1u);}
       // A resident child page close to its threshold stays protected.
-      if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u{
+      if (flags&(AVAILABLE|PREFETCH))==(AVAILABLE|PREFETCH)&&node.mesh.w!=0u&&!level_only{
         atomicOr(&feedback[marks+node.mesh.w],1u);
       }
-      if (flags&(AVAILABLE|PREFETCH))==PREFETCH{
+      if (flags&(AVAILABLE|PREFETCH))==PREFETCH&&!level_only{
         let priority=max(1u,error)|select(0u,0x80000000u,reason==2u);
         atomicMax(&feedback[FIELDS+node.mesh.w],priority);
         count(11u,1u);

@@ -19,6 +19,15 @@ pub(super) trait Vertex: Point + bytemuck::Pod {
     fn influences(&self) -> [(u16, u8); 4] {
         [(0, 0); 4]
     }
+    /// The solid part that a vertex belongs to, if one joint alone carries it.
+    /// Parts that touch at rest move apart, such as the pieces of a wall that
+    /// breaks, so nothing holds their surfaces together.
+    fn part(&self) -> u32 {
+        match self.influences().map(|(j, w)| (w > 0).then_some(j)) {
+            [Some(j), None, None, None] | [None, Some(j), None, None] | [None, None, Some(j), None] | [None, None, None, Some(j)] => u32::from(j) + 1,
+            _ => 0,
+        }
+    }
 }
 /// World and texture area of triangles, three source indices each.
 fn area<V: Vertex>(vertices: &[V], ids: impl Iterator<Item = u32>) -> [f64; 2] {
@@ -105,7 +114,7 @@ pub(super) struct Draft {
 }
 
 /// Pieces of a mesh that share no position with one another, such as the
-/// boards of a fence or the bricks of a heap. A cutout keeps all of them:
+/// boards of a fence or the bricks of a heap, and parts with a joint each. A cutout keeps all of them:
 /// its cards are what covers the picture.
 struct Islands {
     /// Island of each source vertex the mesh uses.
@@ -124,7 +133,7 @@ impl Islands {
         for f in faces {
             for &i in &f.v {
                 let v = &vertices[i as usize];
-                let first = *at.entry((v.position().to_array().map(f32::to_bits), v.section())).or_insert(i);
+                let first = *at.entry((v.position().to_array().map(f32::to_bits), v.section(), v.part())).or_insert(i);
                 let (a, b) = (component(&mut parent, first), component(&mut parent, i));
                 parent[b as usize] = a;
             }
@@ -297,6 +306,8 @@ struct Builder<'a, V> {
     vertices: &'a [V],
     /// Some vertex carries skin weights: lock dominant joint changes.
     skinned: bool,
+    /// Every triangle belongs to a solid part. See `Vertex::part`.
+    solid: bool,
     /// An alpha-tested surface: keep its covered area at every level.
     cutout: bool,
     // Scratch map remaps sparse source indices locally for each simplifier
@@ -346,7 +357,8 @@ impl Edges {
         let mut same = vec![u32::MAX; vertices.len()];
         for &i in faces.iter().flat_map(|f| &f.v) {
             if same[i as usize] == u32::MAX {
-                same[i as usize] = *at.entry(vertices[i as usize].position().to_array().map(f32::to_bits)).or_insert(i);
+                let v = &vertices[i as usize];
+                same[i as usize] = *at.entry((v.position().to_array().map(f32::to_bits), v.part())).or_insert(i);
             }
         }
         drop(at);
@@ -480,7 +492,33 @@ impl<V: Vertex> Builder<'_, V> {
 
     /// Collapse edges until `target` indices or `limit` is reached.
     /// `open` allows collapses across hard edges from the start.
+    ///
+    /// Solid parts are done one by one. The simplifier would join them where
+    /// they touch, and one that cannot get simpler must not hold up the rest.
     fn collapse(&mut self, indices: &[u32], target: usize, limit: f32, open: bool) -> Option<(Vec<u32>, f32)> {
+        if !self.solid {
+            return self.collapse_surface(indices, target, limit, open);
+        }
+        let mut parts = BTreeMap::<u32, Vec<u32>>::new();
+        for t in indices.chunks_exact(3) {
+            parts.entry(self.vertices[t[0] as usize].part()).or_default().extend_from_slice(t);
+        }
+        let (mut out, mut error, mut simpler) = (Vec::with_capacity(indices.len()), 0f32, false);
+        for ids in parts.into_values() {
+            // As much of the target as of the triangles, but enough for a box.
+            let share = (target as u64 * ids.len() as u64 / indices.len() as u64) as usize / 3 * 3;
+            match self.collapse_surface(&ids, share.max(36), limit, open) {
+                Some((next, off)) => {
+                    out.extend(next);
+                    error = error.max(off);
+                    simpler = true;
+                }
+                None => out.extend(ids),
+            }
+        }
+        simpler.then_some((out, error))
+    }
+    fn collapse_surface(&mut self, indices: &[u32], target: usize, limit: f32, open: bool) -> Option<(Vec<u32>, f32)> {
         let mut original = Vec::new();
         let mut local = Vec::with_capacity(indices.len());
         for &v in indices {
@@ -505,11 +543,12 @@ impl<V: Vertex> Builder<'_, V> {
         // simplifier retains separate attribute vertices on either side.
         // Lock every copy of each exposed *position* and reject the result
         // if the complete directed boundary differs after simplification.
-        // Keep different materials separate even if they share positions.
+        // Keep different materials separate even if they share positions, and
+        // solid parts that touch.
         let mut positional=BTreeMap::new();
         let equivalents=points.iter().zip(&original).enumerate().map(|(i,(point,id))|{
-            let key=(point.map(f32::to_bits),self.vertices[*id as usize].section());
-            *positional.entry(key).or_insert(i as u32)
+            let v=&self.vertices[*id as usize];
+            *positional.entry((point.map(f32::to_bits),v.section(),v.part())).or_insert(i as u32)
         }).collect::<Vec<_>>();
         let geometric=|indices:&[u32]|indices.iter().map(|&i|equivalents[i as usize]).collect::<Vec<_>>();
         let topology=geometric(&local);
@@ -823,9 +862,14 @@ pub(super) fn build<V: Vertex>(
         .min((count / (target * 3)).max(1));
     let skinned = settings.skinned;
     let cutout = settings.cutout;
+    let solid = skinned && faces.iter().all(|f| {
+        let [a, b, c] = f.v.map(|i| vertices[i as usize].part());
+        a > 0 && a == b && b == c
+    });
     let mut builder = Builder {
         vertices,
         skinned,
+        solid,
         cutout,
         remap: vec![u32::MAX; vertices.len()],
         islands,

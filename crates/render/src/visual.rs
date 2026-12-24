@@ -35,6 +35,8 @@ pub(crate) mod cells;
 mod rows;
 #[path="visual_pages.rs"]
 mod pages;
+#[path = "visual_ahead.rs"]
+mod ahead;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "visual_pool.rs"]
 mod pool;
@@ -476,6 +478,15 @@ impl Volume {
             .enumerate()
             .filter(|(_, b)| b.lo.x <= b.hi.x)
             .collect();
+    }
+    fn include_bones<'a>(&mut self, bones: impl Iterator<Item = &'a art::refinement::Bone>) {
+        for &art::refinement::Bone(joint, lo, hi) in bones {
+            let own = Bounds { lo: lo.into(), hi: hi.into() };
+            match self.bones.binary_search_by_key(&(joint as usize), |b| b.0) {
+                Ok(k) => self.bones[k].1.union(own),
+                Err(k) => self.bones.insert(k, (joint as usize, own)),
+            }
+        }
     }
     fn in_world(
         &self,
@@ -1528,6 +1539,7 @@ struct Planner {
     /// Those of them that move, which lamps draw apart.
     shadow_movers: Vec<crate::shadows::Caster>,
     requests: BTreeSet<u32>,
+    ahead: ahead::Ahead,
     /// Whether hair that has strands may draw them.
     strands: bool,
     /// Current weather wind scalar and presentation clock for imported foliage sway.
@@ -1667,6 +1679,11 @@ impl Planner {
                     .map(|piece| if m.page.is_some() { Volume::bare(piece) } else { Volume::new(piece, stream, m) })
                     .collect(),
             });
+        }
+        // The mesh at hand can lack a small part that a finer level shows.
+        for g in &catalog.hierarchy {
+            let volume = models.get_mut(g.slot as usize).and_then(|m: &mut SourceModel| m.volume.get_mut(g.piece as usize));
+            volume.ok_or("missing clustered model")?.include_bones(g.bones.iter().take(g.roots as usize).flatten());
         }
         let mut coverage = vec![1.; material::MAX_LAYERS];
         let mut relief = vec![None; material::MAX_LAYERS];
@@ -1821,6 +1838,7 @@ impl Planner {
             shadow_keys: has_local_shadow_maps(p).then(Vec::new),
             shadow_movers: vec![],
             requests: BTreeSet::new(),
+            ahead: ahead::Ahead::new(catalog, &breaks),
             demand: demand::Demand::default(),
             wind: 0.,
             wind_clock: 0.,
@@ -1911,6 +1929,7 @@ impl Planner {
         self.marks.clear();
         self.requests.clear();
         self.pages.finer.clear();
+        self.ahead.pages.clear();
         self.has_wind = false;
         self.demand.begin(sight.first().clip);
         self.stats = Stats::default();
@@ -1995,6 +2014,9 @@ impl Planner {
             let mut pelvis_drop = 0f32;
             for (part_index, part) in root.parts.iter_mut().enumerate() {
                 if !part.stands(&state) {
+                    if part.form == Some(Form::Broken) && !advancing {
+                        self.ahead.ask(part.slot, parent * part.local, sight);
+                    }
                     part.withdraw(root.controller.is_some() || root.breaks, self.traced_sent, &mut self.traced_updates);
                     continue;
                 }
@@ -3825,7 +3847,8 @@ pub(crate) fn fit_residency_budget(requested: usize, fixed: [usize; 2], clustere
     let pages = clustered.iter().map(|p| [u64::from(p.0), u64::from(p.1)]);
     let total = pages.clone().fold([0; 2], |a, p| [a[0] + p[0], a[1] + p[1]]);
     let largest = pages.fold([0; 2], |a, p| [a[0].max(p[0]), a[1].max(p[1])]);
-    let most = [(limit[0] / BLOCK).saturating_sub(fixed[0]), (limit[1] / 4).saturating_sub(fixed[1])];
+    // Vertices are addressed by block, which reaches less far than some cards.
+    let most = [(limit[0] / BLOCK).min(pack::MOST_BLOCKS).saturating_sub(fixed[0]), (limit[1] / 4).saturating_sub(fixed[1])];
     requested.min(crate::residency::Residency::room(BLOCK, total, largest, most.map(|n| n as u64)))
 }
 
@@ -3943,6 +3966,7 @@ impl Visuals {
         let residency = (!pooled.is_empty()).then(|| {
             let budget = fit_residency_budget(budgets.geometry_budget, fixed, &clustered, most);
             let mut r = crate::residency::Residency::new(budget, BLOCK, &clustered);
+            r.coarse = manifest.visuals.hierarchy.iter().flat_map(|g| g.coarse_pages()).collect();
             r.sizes = pooled.iter().zip(&clustered).map(|(p, r)| (p.id, r.0 as usize * BLOCK + r.1 as usize * 4)).collect();
             r
         });
@@ -4020,7 +4044,7 @@ impl Visuals {
         Ok(Some(Self {
             advice: crate::refinement::advice(&manifest.visuals),
             page_nodes: art::refinement::Contents::new(&manifest.visuals.hierarchy),
-            page_models: manifest.visuals.hierarchy.iter().flat_map(|g| g.nodes.iter().map(|n| (n.geometry[0], g.slot))).filter(|p| p.0 != 0).collect(),
+            page_models: manifest.visuals.hierarchy.iter().flat_map(|g| g.spans().map(|s| (s[0], g.slot))).filter(|p| p.0 != 0).collect(),
             cuts,
             traced,
             residency,
@@ -4674,6 +4698,10 @@ impl Visuals {
     pub fn requests(&self) -> impl Iterator<Item = u32> + '_ {
         self.planner.requests.iter().copied()
     }
+    /// Pages that would only be handy to have. See `ahead::Ahead`.
+    pub fn handy(&self) -> impl Iterator<Item = u32> + '_ {
+        self.planner.ahead.pages.iter().copied()
+    }
     pub fn prepare_cut(&mut self,q:&Queue,pixels:f32,vis_enabled:bool,local:&[u32]){
         let need=self.cuts.as_ref().map(Cuts::need);
         self.planner.pages.count(need.as_ref());
@@ -4690,7 +4718,7 @@ impl Visuals {
             if let Some(r)=&self.residency{
                 let pages=&self.planner.pages;
                 let models=||pages.now.iter().copied().filter(|&p|!pages.loaded(p));
-                let asked=c.demand();
+                let asked=c.demand().into_iter().filter(|a|a.0>crate::refinement::SPARE).collect::<Vec<_>>();
                 let share=|need:&_,casters:bool|r.crowd(need,asked.iter().filter(|a|casters||crate::refinement::for_camera(a.0)).map(|a|a.1).chain(models()));
                 let all=share(&need,true);
                 c.crowd=[if c.has_casters(){share(&pages.demand(Some(c.seen())),false)}else{all},all];
@@ -4698,10 +4726,11 @@ impl Visuals {
             c.prepare(q,&self.planner.jobs,pixels,vis_enabled && self.vis_supported)
         }
     }
-    /// Bytes that missing hierarchy pages may take now, and the size of each
-    /// such page. Other pages always have room.
-    pub fn vacancy(&self)->(usize,Option<&BTreeMap<u32,usize>>){
-        self.residency.as_ref().map_or((usize::MAX,None),|r|(r.vacancy(&self.need()),Some(&r.sizes)))
+    /// Bytes that missing hierarchy pages may take now, how many of them are
+    /// free as it is, and the size of each such page. Other pages always have
+    /// room.
+    pub fn vacancy(&self)->([usize;2],Option<&BTreeMap<u32,usize>>){
+        self.residency.as_ref().map_or(([usize::MAX;2],None),|r|([r.vacancy(&self.need()),r.free()],Some(&r.sizes)))
     }
     pub fn residency_report(&self)->Value{
         let Some(r)=&self.residency else{return Value::Null};
@@ -5182,5 +5211,11 @@ mod strand_tests {
         let tight = 256usize << 20;
         let fitted = fit_residency_budget(ultra, fixed, &clustered, [tight; 2]);
         assert!(fits(fitted, tight) && fitted > 330 << 20, "{fitted}");
+        // A card that reads more in one binding still has no more vertices than
+        // their addresses reach.
+        let (large, all) = ([(pack::MOST_BLOCKS as u32 / 2) as usize, 0], vec![(3_000u32, 100_000u32); 3_000]);
+        let huge = fit_residency_budget(4 * ultra, large, &all, [16 * ultra; 2]);
+        let blocks = crate::residency::Residency::new(huge, BLOCK, &all).pool().0 as usize;
+        assert!(large[0] + blocks <= pack::MOST_BLOCKS && blocks > pack::MOST_BLOCKS / 2 - 6_000, "{blocks}");
     }
 }

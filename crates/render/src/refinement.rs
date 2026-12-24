@@ -27,6 +27,8 @@ const ASKED:usize=18;
 pub(crate) const GRANT:usize=32;
 pub(crate) const APEX:u32=1;
 pub(crate) const SHED:u32=2;
+/// The priority of a page that comes only while there is free room for it.
+pub(crate) const SPARE:u32=1;
 /// Selection flags written by `refinement.wgsl::assess`.
 pub(crate) const SW_RASTER:u32=64;
 pub(crate) const FOLIAGE_DENSE:u32=128;
@@ -136,6 +138,7 @@ pub(crate) struct Floor{
     pub first:[u32;MAX_APEX],
     pub count:[u32;MAX_APEX],
     pub error:[f32;MAX_APEX],
+    pub page:[u32;MAX_APEX],
 }
 pub(crate) struct Element{
     pub tag:u32,
@@ -146,8 +149,8 @@ pub(crate) struct Element{
     /// The foundation range drawn instead of the cut: the coarsest apex
     /// level when the group has one, else every root.
     pub floor:[u32;2],
-    /// First index and count of each apex level, finest first.
-    pub apex:Vec<[u32;2]>,
+    /// Page, first index and count of each apex level, finest first.
+    pub apex:Vec<[u32;3]>,
     pub nodes:[u32;2],
     pub instance:Option<u32>,
     pub style:Style,
@@ -398,7 +401,7 @@ pub(crate) struct Cuts{
     pace:casters::Pace,
     casters:Option<casters::Casters>,
 }
-fn stretch(m:Mat4)->f32{
+pub(crate) fn stretch(m:Mat4)->f32{
     // Largest eigenvalue of M^T M is bounded by the maximum absolute
     // row sum. Exact for TRS and safe under a sheared parent hierarchy.
     let [a,b,c]=[m.x_axis.truncate(),m.y_axis.truncate(),m.z_axis.truncate()];
@@ -416,7 +419,7 @@ fn floor(g:&Group)->Floor{
     let mut floor=Floor{lower:min.extend(0.).to_array(),upper:max.extend(g.pixels).to_array(),
         range:[range[0],range[1],g.apex.len().min(MAX_APEX) as u32,0],..Default::default()};
     for (k,a) in g.apex.iter().take(MAX_APEX).enumerate(){
-        (floor.first[k],floor.count[k],floor.error[k])=(a.first,a.count,a.error);
+        (floor.first[k],floor.count[k],floor.error[k],floor.page[k])=(a.first,a.count,a.error,a.page);
     }
     floor
 }
@@ -493,7 +496,7 @@ impl Cuts{
         let (records,elements,floor_rows,sizing)=flatten(groups,jobs,limits)?;
         let output=sizing.output(budget);
         let used=jobs.rows.iter().map(|j|j.index).chain(reserved.iter().copied()).collect::<BTreeSet<_>>();
-        let pages=used.iter().flat_map(|&i|&groups[i].nodes).map(|n|n.geometry[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
+        let pages=used.iter().flat_map(|&i|groups[i].spans()).map(|s|s[0]).filter(|&p|p!=0).collect::<BTreeSet<_>>();
         let last=*pages.last().ok_or("cluster hierarchy requires detail pages")?;
         if last>=limits.max_page_id{
             return Err(format!("cluster page id {last} exceeds limit {}",limits.max_page_id - 1))
@@ -691,7 +694,7 @@ impl Cuts{
         let p=&self.pipelines;
         if cached.as_ref().is_none_or(|v|v.depth!=*depth){
             let classify=group(device,&p.classify,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status)]);
-            let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),buf(11,&self.floors),buf(12,&self.grants)]));
+            let rank=[&p.rank,&p.rank_again].map(|p|group(device,p,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(3,&self.addresses),buf(4,&self.status),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let allocate=[&p.allocate,&p.allocate_again].map(|p|group(device,p,&[buf(2,&self.placements),buf(7,&self.compacted),buf(8,&self.commands),buf(9,&self.feedback),buf(11,&self.floors),buf(12,&self.grants)]));
             let reject=group(device,&p.reject,&[buf(0,uniform),buf(1,&self.nodes),buf(2,&self.placements),buf(4,&self.status),tex(5,depth),tex(10,wide)]);
             let compact=group(device,&p.compact,&[buf(1,&self.nodes),buf(3,&self.addresses),buf(4,&self.status),
@@ -969,9 +972,9 @@ mod tests{
         assert_eq!(rows[4].tree,[3,1,0,1]);
         // The coarsest apex level replaces the roots as the floor, and the
         // cut may choose any level.
-        group.apex=vec![art::refinement::Apex{first:18,count:6,error:0.2},art::refinement::Apex{first:24,count:3,error:0.5}];
+        group.apex=vec![art::refinement::Apex{page:0,first:18,count:6,error:0.2},art::refinement::Apex{page:0,first:24,count:3,error:0.5}];
         let (_,draws,floors,_)=flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).unwrap();
-        assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[18,6],[24,3]][..]));
+        assert_eq!((draws[0].floor,&draws[0].apex[..]),([24,3],&[[0,18,6],[0,24,3]][..]));
         assert_eq!((floors[0].range,floors[0].first,floors[0].count,floors[0].error),([24,3,2,0],[18,24,0,0,0,0,0,0],[6,3,0,0,0,0,0,0],[0.2,0.5,0.,0.,0.,0.,0.,0.]));
         group.nodes[2].geometry[2]=MAX_CUT_INDICES as u32;
         assert!(flatten(std::slice::from_ref(&group),&jobs,Limits::PORTABLE).is_err());
@@ -1045,7 +1048,7 @@ mod tests{
         }
         assert_eq!(std::mem::size_of::<Record>(),64);
         assert_eq!(std::mem::size_of::<Placement>(),80);
-        assert_eq!(std::mem::size_of::<Floor>(),144);
+        assert_eq!(std::mem::size_of::<Floor>(),176);
         assert_eq!(words(&[1,2,3,4]),[0x04030201]);
     }
     #[test]
@@ -1092,22 +1095,29 @@ impl crate::stream::Resources{
     pub(crate) fn pending_pages(&self)->Vec<u32>{
         let mut requested=self.cuts().flat_map(|(c,_)|c.demand()).collect::<Vec<_>>();
         let [models,later]=self.visuals.as_ref().map(|v|v.missing_models()).unwrap_or_default();
-        if requested.is_empty()&&models.is_empty()&&later.is_empty(){return self.requests.clone()}
+        let handy=self.visuals.iter().flat_map(|v|v.handy()).collect::<Vec<_>>();
+        if requested.is_empty()&&models.is_empty()&&later.is_empty()&&handy.is_empty(){return self.requests.clone()}
         requested.sort_unstable_by_key(|&(priority,page)|(std::cmp::Reverse(priority),page));
         let mut out=Vec::with_capacity(requested.len()+self.requests.len());
         let mut seen=BTreeSet::new();
         // The pages wanted most share the room there is. The others wait until
         // the cut lets a resident page go, instead of being fetched and refused.
-        let (mut vacancy,sizes)=self.visuals.as_ref().map_or((usize::MAX,None),|v|v.vacancy());
-        let mut add=|id|if !self.resident.contains(&id)&&seen.insert(id){
+        // Those that would only be handy take what is free without that.
+        let ([mut vacancy,mut free],sizes)=self.visuals.as_ref().map_or(([usize::MAX;2],None),|v|v.vacancy());
+        let mut add=|id,spare:bool|if !self.resident.contains(&id)&&seen.insert(id){
             let bytes=sizes.and_then(|s|s.get(&id)).copied().unwrap_or(0);
-            if bytes<=vacancy{vacancy-=bytes;out.push(id)}
+            if bytes<=if spare{free}else{vacancy}{
+                (vacancy,free)=(vacancy.saturating_sub(bytes),free.saturating_sub(bytes));
+                out.push(id)
+            }
         };
-        for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id)}
-        for id in models{add(id)}
-        for &id in &self.requests{add(id)}
-        for (_,id) in requested{add(id)}
-        for id in later{add(id)}
+        for &(_,id) in requested.iter().filter(|v|v.0>=0x80000000){add(id,false)}
+        for id in models{add(id,false)}
+        for &id in &self.requests{add(id,false)}
+        for &(_,id) in requested.iter().filter(|v|v.0>SPARE){add(id,false)}
+        for id in later{add(id,false)}
+        for id in handy{add(id,true)}
+        for &(_,id) in requested.iter().filter(|v|v.0==SPARE){add(id,true)}
         out
     }
 }

@@ -641,6 +641,125 @@ mod cooker{
     }
  }
 
+ /// A rippled sheet a hundred metres wide with two triangles to a square.
+ fn sheet_of(side:u32)->Imported{
+    let mut source=Imported::default();
+    let mesh=&mut source.stream;
+    for y in 0..=side{
+        for x in 0..=side{
+            let (u,v)=(x as f32/side as f32,y as f32/side as f32);
+            let height=(u*37.).sin()*(v*29.).cos()*1.5+(u*211.).sin()*(v*173.).sin()*0.1;
+            mesh.vertices.push(ModelVertex::new(Vec3::new(u*100.,v*100.,height),Vec3::Z,Vec2::new(u,v)));
+        }
+    }
+    for y in 0..side{
+        for x in 0..side{
+            let i=y*(side+1)+x;
+            mesh.indices.extend([i,i+1,i+side+2,i+side+2,i+side+1,i]);
+        }
+    }
+    source.model.source="panels".into();
+    source.model.pieces.push(Piece::measure(mesh,0).unwrap());
+    source
+ }
+
+ #[test]
+ fn a_large_model_keeps_one_true_level_and_the_coarser_ones_and_streams_the_rest(){
+    for skin in [false,true]{
+        let mut source=sheet_of(192);
+        if skin{
+            for v in &mut source.stream.vertices{(v.joints,v.weights)=([0;4],[255,0,0,0]);}
+            let skinned=skinned();
+            source.model.rig=skinned.model.rig;
+            source.model.pieces[0].skin=Some(0);
+        }
+        let mut m=Manifest::default();
+        let mut base=Stream::default();
+        let models=BTreeMap::from([("panels".to_owned(),source)]);
+        let details=crate::visual::compile(&scene(),&BTreeMap::new(),models,&mut m.visuals,&mut base).unwrap();
+        let page=|id,g:&Stream|Page{id,visual_vertices:g.vertices.len()as u32,visual_indices:g.indices.len()as u32,..Default::default()};
+        m.pages.push(page(0,&base));
+        m.pages.extend(details.iter().map(|(&id,g)|page(id,g)));
+        validate_models(&m,&base).unwrap();
+        for (&id,g) in &details{verify(&m.visuals.hierarchy,id,&g.vertices,&g.indices).unwrap();}
+        let g=&m.visuals.hierarchy[0];
+        assert!(g.streams_roots());
+        // The model's own range is the finest level that stays.
+        let kept=g.kept().collect::<Vec<_>>();
+        let piece=&m.visuals.models[0].pieces[0];
+        assert_eq!((piece.first,piece.count),(kept[0].first,kept[0].count));
+        let size=(Vec3::from(piece.max)-Vec3::from(piece.min)).length();
+        if skin{
+            // Nothing else is drawn from it, so its size alone counts.
+            assert!(kept.iter().map(|a|a.count/3).sum::<u32>()<=pages::KEPT_TRIANGLES as u32||kept.len()==1);
+        }else{
+            assert!(kept[0].error<=size*0.01);
+            assert!(kept.len()==1||kept[1].error>size*0.01||kept.iter().map(|a|a.count/3).sum::<u32>()<=pages::KEPT_TRIANGLES as u32);
+        }
+        assert!(base.indices.len()*8<g.nodes[..g.roots as usize].iter().map(|n|n.geometry[2] as usize).sum::<usize>()*4,"{} stay",base.indices.len()/3);
+        // Every finer level has a page of its own.
+        let alone=g.apex.iter().filter(|a|a.page!=0).collect::<Vec<_>>();
+        assert!(!alone.is_empty());
+        for a in &alone{assert_eq!((a.first,a.count),(0,details[&a.page].indices.len() as u32));}
+        assert_eq!(g.coarse_pages().filter(|p|alone.iter().any(|a|a.page==*p)).count(),alone.len());
+        // A level that says it stays elsewhere, or roots without one, fail.
+        for change in [|g:&mut Group|g.apex.last_mut().unwrap().page=g.apex[0].page,|g:&mut Group|g.apex.retain(|a|a.page!=0),
+            |g:&mut Group|g.apex[0].first=3,|g:&mut Group|g.nodes[0].geometry=[0,0,3]]{
+            let mut broken:Manifest=serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+            change(&mut broken.visuals.hierarchy[0]);
+            assert!(validate_models(&broken,&base).is_err());
+        }
+        // Vertices out of place are found in a level's page as well.
+        let level=&details[&alone[0].page];
+        let moved=level.vertices.iter().map(|v|{let mut v=*v;v.pos[1]+=1e3;v}).collect::<Vec<_>>();
+        assert!(Contents::new(&m.visuals.hierarchy).verify(&m.visuals.hierarchy,alone[0].page,&moved,&level.indices).is_err());
+    }
+ }
+
+ #[test]
+ fn solid_parts_that_touch_lose_detail_apart_from_one_another(){
+    // A wall of blocks that touch, each a closed box with finely divided
+    // sides and a joint of its own.
+    let mut mesh=Stream::default();
+    let (n,wide,high)=(12u32,8u16,5u16);
+    for j in 0..wide*high{
+        let at=Vec3::new((j%wide) as f32,0.,(j/wide) as f32);
+        for axis in 0..3{
+            for side in [0.,1.]{
+                let (u,v)=(Vec3::AXES[(axis+1)%3],Vec3::AXES[(axis+2)%3]);
+                let first=mesh.vertices.len() as u32;
+                for b in 0..=n{
+                    for a in 0..=n{
+                        let p=at+Vec3::AXES[axis]*side+u*(a as f32/n as f32)+v*(b as f32/n as f32);
+                        let mut vertex=ModelVertex::new(p,Vec3::AXES[axis]*(side*2.-1.),Vec2::ZERO);
+                        (vertex.joints,vertex.weights)=([j,0,0,0],[255,0,0,0]);
+                        mesh.vertices.push(vertex);
+                    }
+                }
+                for b in 0..n{
+                    for a in 0..n{
+                        let i=first+b*(n+1)+a;
+                        let quad=if side==1.{[0,1,n+2,0,n+2,n+1]}else{[0,n+2,1,0,n+1,n+2]};
+                        mesh.indices.extend(quad.map(|k|i+k));
+                    }
+                }
+            }
+        }
+    }
+    let settings=Settings{leaf_triangles:96,skinned:true,..Default::default()};
+    let coarse=mesh.indices.len()/30;
+    let tree=builder::build(&mesh.vertices,&mesh.indices,coarse,settings,0,0).unwrap();
+    let joint=|i:u32|mesh.vertices[i as usize].joints[0];
+    let (least,error)=tree.apex.last().unwrap();
+    // The sides that touch hold nothing up: the last level reaches its goal.
+    assert!(least.len()/3<=coarse/3&&*error<0.2,"{} triangles at {error}",least.len()/3);
+    for ids in tree.indices.iter().chain(tree.apex.iter().map(|a|&a.0)){
+        assert!(ids.chunks_exact(3).all(|f|joint(f[0])==joint(f[1])&&joint(f[1])==joint(f[2])));
+    }
+    let left=least.iter().map(|&i|joint(i)).collect::<BTreeSet<_>>();
+    assert!(*error>=1.||left.len()==usize::from(wide*high),"no block goes before it is too small to see");
+ }
+
  #[test]
  fn model_roots_keep_the_original_range_before_optional_source_faces(){
     let (mut manifest,mut base,_)=cook(&scene());

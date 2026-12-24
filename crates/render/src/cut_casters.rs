@@ -204,7 +204,7 @@ impl Cuts {
         let [assess, rank, allocate, compact] = cached.get_or_insert_with(|| {
             [
                 group(d, &p.casters, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(14, &self.status)]),
-                group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(4, &c.status), buf(11, &self.floors), buf(12, &c.grants)]),
+                group(d, &p.rank, &[buf(0, uniform), buf(1, &self.nodes), buf(2, &c.placements), buf(3, &self.addresses), buf(4, &c.status), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
                 group(d, &p.allocate, &[buf(2, &c.placements), buf(7, &c.compacted), buf(8, &self.commands), buf(9, &c.feedback), buf(11, &self.floors), buf(12, &c.grants)]),
                 group(
                     d,
@@ -264,8 +264,8 @@ impl Cuts {
 /// They come after every page that the camera misses.
 pub(super) fn ask(camera: &mut [u32], casters: &[u32], pages: usize) {
     for (own, &other) in camera.iter_mut().zip(casters).skip(FIELDS).take(pages) {
-        if *own == 0 && other != 0 {
-            *own = ((other & 0x7fff_ffff) >> 2).max(1);
+        if *own <= SPARE && other > SPARE {
+            *own = ((other & 0x7fff_ffff) >> 2).max(SPARE + 1);
         }
     }
 }

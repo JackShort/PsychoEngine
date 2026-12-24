@@ -247,7 +247,7 @@ pub fn cook_with_surfaces(project:&Project,meshes:&BTreeMap<String,Mesh>,models:
  cutouts.finish(&mut base,&mut index.prototype_hierarchy,ceiling,spatial.spare());
  let mut model_pages=crate::visual::compile_with(project,meshes,models,&mut index.visuals,&mut base.visuals,placed,shelf)?;
  index.traced=crate::trace::cook_with(project,&index.visuals,&mut base,shelf);
- let clustered=index.visuals.hierarchy.iter().flat_map(|g|&g.nodes).map(|n|n.geometry[0]).collect::<std::collections::BTreeSet<_>>();
+ let clustered=index.visuals.hierarchy.iter().flat_map(|g|g.spans()).map(|s|s[0]).collect::<std::collections::BTreeSet<_>>();
  let packing=std::iter::once((None,&mut base.visuals)).chain(model_pages.iter_mut().map(|(id,page)|(Some(id),page))).collect::<Vec<_>>();
  crate::work::each(packing.into_iter(),|(id,page)|if id.is_some_and(|id|clustered.contains(id)){page.pack_page()}else{page.pack()});
  let mut pages=vec![];

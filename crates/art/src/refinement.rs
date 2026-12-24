@@ -1,6 +1,8 @@
 //! Render-only spatial hierarchy shared by the cooker and the player.
-//! Each root is an unconditional fallback. All children of a refinement
-//! live in one verified page. No dependency on a network completion order.
+//! The coarsest whole level of a group, or its roots where it has none, is an
+//! unconditional fallback. Everything finer lives in verified pages, and all
+//! children of a refinement in one of them. No dependency on a network
+//! completion order.
 use crate::{Vec3, scene::Page};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,8 +237,10 @@ pub fn surface_support(settings: &serde_json::Value) -> Result<usize, String> {
 }
 
 /// A material group, possibly with multiple spatial roots. Node numbers are
-/// local to the group. Root indices are relative to the foundation stream.
-/// Other indices are relative to their declared page, never file offsets.
+/// local to the group. Indices are relative to their declared page, never file
+/// offsets. Page 0 is the foundation, which is always there. A small group has
+/// its roots and whole levels in it. Otherwise only the levels that stand in
+/// for the model elsewhere stay there and the roots are pages like the rest.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Group {
@@ -251,9 +255,10 @@ pub struct Group {
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub support: Vec<[u32;2]>,
     /// Simplified meshes of the whole group, finest first, for views where
-    /// one error suits all of it. Packed in the foundation after the support
-    /// spans. Only the group's open border is locked. Each level is coarser
-    /// than the last and no more exact.
+    /// one error suits all of it. Only the group's open border is locked. Each
+    /// level is coarser than the last and no more exact. The coarser ones lie
+    /// in the foundation back to back, after the support spans if the roots are
+    /// there as well. Each finer one fills a page of its own.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub apex: Vec<Apex>,
     /// A skinned group's bounds. Per node, sorted by joint: the bind-pose
@@ -273,11 +278,17 @@ impl Bone {
         self.0 == other.0 && (0..3).all(|k| self.1[k] <= other.1[k] && other.2[k] <= self.2[k])
     }
 }
+fn foundation(page: &u32) -> bool {
+    *page == 0
+}
 /// One level of a whole group, drawn instead of its cut.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Apex {
-    /// Absolute first index in the foundation and index count.
+    /// 0 for the foundation.
+    #[serde(default, skip_serializing_if = "crate::refinement::foundation")]
+    pub page: u32,
+    /// First index in the page and index count.
     pub first: u32,
     pub count: u32,
     /// Object-space error against the source.
@@ -307,10 +318,27 @@ impl Group {
     pub fn support_indices(&self) -> u32 {
         self.support.iter().fold(0u32, |sum, span| sum.saturating_add(span[1]))
     }
-    /// Foundation indices after the roots: support spans, then the apex
+    /// Whether the roots come as pages. The finest level in the foundation
+    /// then takes their place there.
+    pub fn streams_roots(&self) -> bool {
+        self.nodes.first().is_some_and(|n| n.geometry[0] != 0)
+    }
+    /// The levels in the foundation, finest first.
+    pub fn kept(&self) -> impl Iterator<Item = &Apex> {
+        self.apex.iter().filter(|a| a.page == 0)
+    }
+    /// Foundation indices after the piece's own range: support spans, then the
     /// levels.
     pub fn extra_indices(&self) -> u32 {
-        self.apex.iter().fold(self.support_indices(), |sum, a| sum.saturating_add(a.count))
+        self.kept().skip(self.streams_roots() as usize).fold(self.support_indices(), |sum, a| sum.saturating_add(a.count))
+    }
+    /// Page, first index and count of every node, then of every level.
+    pub fn spans(&self) -> impl Iterator<Item = [u32; 3]> {
+        self.nodes.iter().map(|n| n.geometry).chain(self.apex.iter().map(|a| [a.page, a.first, a.count]))
+    }
+    /// The pages that hold a root or a level. They stand in for all finer ones.
+    pub fn coarse_pages(&self) -> impl Iterator<Item = u32> {
+        self.nodes.iter().take(self.roots as usize).map(|n| n.geometry[0]).chain(self.apex.iter().map(|a| a.page)).filter(|&p| p != 0)
     }
     pub fn leaves(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|n| n.children[1] == 0)
@@ -365,6 +393,11 @@ impl Group {
         {
             return Err("invalid cluster forest, roots or pixel error".into());
         }
+        // Without its roots the group stands on a level that is always there.
+        let streams = self.streams_roots();
+        if streams && (self.kept().next().map(|a| [a.first, a.count]) != Some(base) || !self.support.is_empty()) {
+            return Err("clustered roots stream without a level in their place".into());
+        }
         let mut end = self.roots as usize;
         let mut first = base[0];
         let mut extra = base[0].checked_add(base[1]).ok_or("cluster span overflow")?;
@@ -400,10 +433,10 @@ impl Group {
                 return Err(format!("invalid cluster {i} bounds, depth or page range"));
             }
             if i < self.roots as usize {
-                if page != 0 || first != start {
+                if (page != 0) != streams || !streams && first != start {
                     return Err("cluster root coverage mismatch".into());
                 }
-                first += size;
+                first += if streams { 0 } else { size };
             } else if page == 0 {
                 return Err("cluster child must use a stream page".into());
             }
@@ -441,32 +474,44 @@ impl Group {
                 return Err("cluster fallback exceeds the first split budget".into());
             }
         }
-        if end != n || first.checked_sub(base[0]) != Some(base[1]) {
+        if end != n || !streams && first.checked_sub(base[0]) != Some(base[1]) {
             return Err("incomplete clustered foundation".into());
         }
         if !self.bones.is_empty() {
             self.validate_bones()?;
         }
-        // Apex levels follow the support spans back to back, each coarser
-        // than the last and no more exact.
+        // Apex levels follow the support spans back to back, or fill a page
+        // each, each coarser than the last and no more exact. The coarsest is
+        // always there.
         let mut error = 0f32;
         let mut fine = self.capacity() as u64;
-        let mut next = extra;
+        let mut next = if streams { base[0] } else { extra };
+        let mut kept = false;
         if self.apex.len() > MAX_APEX {
             return Err("invalid cluster apex".into());
         }
         for apex in &self.apex {
-            if apex.first != next
+            let whole = pages.get(&apex.page).copied();
+            kept |= apex.page == 0;
+            let place = if apex.page == 0 {
+                apex.first == next && whole.is_some_and(|n| apex.first.checked_add(apex.count).is_some_and(|end| end <= n))
+            } else {
+                streams && !kept && apex.first == 0 && whole == Some(apex.count)
+            };
+            if !place
                 || apex.count == 0
                 || apex.count % 3 != 0
                 || u64::from(apex.count) >= fine
                 || !apex.error.is_finite()
                 || apex.error < error
-                || apex.first.checked_add(apex.count).is_none_or(|end| pages.get(&0).is_none_or(|&n| end > n))
             {
                 return Err("invalid cluster apex".into());
             }
-            (error, fine, next) = (apex.error, u64::from(apex.count), apex.first + apex.count);
+            (error, fine) = (apex.error, u64::from(apex.count));
+            next += if apex.page == 0 { apex.count } else { 0 };
+        }
+        if !self.apex.is_empty() && !kept {
+            return Err("invalid cluster apex".into());
         }
         // Ordinary levels must still simplify monotonically. Optional source
         // faces on a streaming miss draw from *only* the owning root's
@@ -491,8 +536,7 @@ pub fn pages(groups: &[Group], manifest: &[Page], model: bool) -> Result<BTreeSe
         if !seen.insert((g.slot, g.piece)) {
             return Err("duplicate cluster group".into());
         }
-        for n in &g.nodes {
-            let [page, at, size] = n.geometry;
+        for [page, at, size] in g.spans() {
             if page > 0 {
                 if (page >= 32) != model {
                     return Err("cluster page has wrong geometry domain".into());
@@ -603,8 +647,16 @@ pub fn verify<V: Point>(
 ) -> Result<(), String> {
     groups
         .iter()
-        .flat_map(|g| g.nodes.iter().enumerate().filter(|(_, n)| n.geometry[0] == page).map(move |(i, _)| (g, i)))
-        .try_for_each(|(g, i)| enclosed(g, i, vertices, indices))
+        .flat_map(|g| g.spans().enumerate().filter(|(_, s)| s[0] == page).map(move |(i, _)| (g, i)))
+        .try_for_each(|(g, i)| within(g, i, vertices, indices))
+}
+/// Whether the triangles of a node, or past them of a level, lie where the
+/// group says.
+fn within<V: Point>(group: &Group, i: usize, vertices: &[V], indices: &[u32]) -> Result<(), String> {
+    match i.checked_sub(group.nodes.len()) {
+        None => enclosed(group, i, vertices, indices),
+        Some(level) => surrounded(group, level, vertices, indices),
+    }
 }
 /// Whether a node's triangles lie within the bounds it declares.
 fn enclosed<V: Point>(group: &Group, i: usize, vertices: &[V], indices: &[u32]) -> Result<(), String> {
@@ -621,7 +673,20 @@ fn enclosed<V: Point>(group: &Group, i: usize, vertices: &[V], indices: &[u32]) 
     }
     Ok(())
 }
-/// The nodes of every page. A scene can have tens of thousands of pages, and
+/// Whether the triangles of a whole level lie within the bounds of the roots.
+fn surrounded<V: Point>(group: &Group, level: usize, vertices: &[V], indices: &[u32]) -> Result<(), String> {
+    let Apex { first, count, .. } = group.apex[level];
+    let roots = &group.nodes[..group.roots as usize];
+    let min = roots.iter().fold(Vec3::INFINITY, |m, n| m.min(n.min.into()));
+    let max = roots.iter().fold(Vec3::NEG_INFINITY, |m, n| m.max(n.max.into()));
+    let inside = |v: &V| v.position().cmpge(min).all() && v.position().cmple(max).all();
+    let values = first.checked_add(count).and_then(|end| indices.get(first as usize..end as usize)).ok_or("cluster index extent")?;
+    if values.iter().any(|&i| !vertices.get(i as usize).is_some_and(inside)) {
+        return Err("cluster triangles outside declared bounds".into());
+    }
+    Ok(())
+}
+/// The nodes and levels of every page. A scene can have tens of thousands of pages, and
 /// each one that arrives is checked, so that must not walk all groups.
 #[derive(Default)]
 pub struct Contents(Vec<[u32; 3]>);
@@ -630,7 +695,7 @@ impl Contents {
         let mut rows: Vec<_> = groups
             .iter()
             .enumerate()
-            .flat_map(|(g, group)| group.nodes.iter().enumerate().map(move |(n, node)| [node.geometry[0], g as u32, n as u32]))
+            .flat_map(|(g, group)| group.spans().enumerate().map(move |(n, [page, ..])| [page, g as u32, n as u32]))
             .filter(|row| row[0] != 0)
             .collect();
         rows.sort_unstable();
@@ -642,6 +707,6 @@ impl Contents {
     }
     /// [`verify`] for the groups that this was made from.
     pub fn verify<V: Point>(&self, groups: &[Group], page: u32, vertices: &[V], indices: &[u32]) -> Result<(), String> {
-        self.page(page).iter().try_for_each(|&[_, g, n]| enclosed(&groups[g as usize], n as usize, vertices, indices))
+        self.page(page).iter().try_for_each(|&[_, g, n]| within(&groups[g as usize], n as usize, vertices, indices))
     }
 }
