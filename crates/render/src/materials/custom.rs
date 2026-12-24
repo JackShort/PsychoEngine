@@ -184,9 +184,12 @@ fn visit_visual_materials<'a>(
 /// 2. Remaining programmable master materials (so overflowing instances can
 ///    inherit their own master's valid defaults)
 /// 3. Remaining unreferenced material instances
+///
+/// Finding what the scene uses means a look at all of its entities. Without
+/// `used` that step is left out, which is enough while all of them fit.
 fn collect_prioritized_ids<'a>(
     project: &'a world::Project,
-    state: &'a world::State,
+    used: Option<&'a world::State>,
 ) -> Vec<&'a str> {
     let mut seen = BTreeSet::new();
     let mut ordered =
@@ -208,12 +211,12 @@ fn collect_prioritized_ids<'a>(
     }
 
     let mut active = BTreeSet::new();
-    for e in &project.scene.entities {
+    for e in project.scene.entities.iter().filter(|_| used.is_some()) {
         if let Some(v) = &e.components.visual {
             visit_visual_materials(v, project, &mut active);
         }
     }
-    if let Some(play) = &state.play {
+    if let Some(play) = used.and_then(|state| state.play.as_ref()) {
         for id in play.named_material_params.keys() {
             active.insert(id.as_str());
         }
@@ -252,6 +255,8 @@ pub(crate) struct CustomMaterials {
     /// Row and lane of each surface parameter of the masters that have any.
     surface_lanes: BTreeMap<u32, Vec<(u32, u32)>>,
     packer: ParamPacker,
+    /// The parameters of this project's materials don't all fit.
+    crowded: bool,
     static_slots: BTreeMap<String, StaticSlot>,
     /// [`scene_flags`] of the masters that have any.
     scene_readers: BTreeMap<u32, u32>,
@@ -276,6 +281,7 @@ impl CustomMaterials {
             master_row_counts: BTreeMap::new(),
             surface_lanes: BTreeMap::new(),
             packer: ParamPacker::new(),
+            crowded: false,
             static_slots: BTreeMap::new(),
             scene_readers: Default::default(),
         };
@@ -332,6 +338,7 @@ impl CustomMaterials {
         }
         self.static_slots.clear();
         self.packer.reset();
+        self.crowded = false;
     }
 
     /// Resets the per-frame parameter cursor to `1` (slot `0` is reserved for
@@ -360,15 +367,46 @@ impl CustomMaterials {
         alpha: f32,
         surface_slot: impl Fn(&str) -> u32,
     ) {
-        self.packer.reset();
-        self.static_slots.clear();
         self.terrain_master_id = 0;
+        self.fill(project, state, alpha, &surface_slot);
+        if self.packer.overflow_count > 0 && !self.crowded {
+            // Now it matters which of them come first.
+            self.crowded = true;
+            self.fill(project, state, alpha, &surface_slot);
+        }
         if !self.enabled {
             return;
         }
 
-        let ids = collect_prioritized_ids(project, state);
-        for id in ids {
+        if let Some(surfaces) = &project.game.terrain().surfaces
+            && let Some(slot) = self.static_slots.get(&surfaces.ground.material)
+        {
+            self.packer.data[0] = [
+                f32::from_bits(slot.master_id),
+                f32::from_bits(slot.param_base),
+                f32::from_bits(slot.flags),
+                0.0,
+            ];
+            if slot.has_surface {
+                self.terrain_master_id = slot.master_id;
+            }
+        }
+    }
+
+    /// Gives each programmable material its static slot, from an empty table.
+    fn fill(
+        &mut self,
+        project: &world::Project,
+        state: &world::State,
+        alpha: f32,
+        surface_slot: &impl Fn(&str) -> u32,
+    ) {
+        self.packer.reset();
+        self.static_slots.clear();
+        if !self.enabled {
+            return;
+        }
+        for id in collect_prioritized_ids(project, self.crowded.then_some(state)) {
             let Some(resolved) = resolve(project, id) else {
                 continue;
             };
@@ -382,7 +420,7 @@ impl CustomMaterials {
                 continue;
             };
             let values = state.named_material_params(id, resolved.master, &resolved.params, alpha);
-            let rows = pack_instance_params(layout, &values, &surface_slot);
+            let rows = pack_instance_params(layout, &values, surface_slot);
             let param_base = match self.packer.alloc_rows(&rows) {
                 Some(base) => base,
                 None => self
@@ -408,20 +446,6 @@ impl CustomMaterials {
                     evaluated_params: values,
                 },
             );
-        }
-
-        if let Some(surfaces) = &project.game.terrain().surfaces
-            && let Some(slot) = self.static_slots.get(&surfaces.ground.material)
-        {
-            self.packer.data[0] = [
-                f32::from_bits(slot.master_id),
-                f32::from_bits(slot.param_base),
-                f32::from_bits(slot.flags),
-                0.0,
-            ];
-            if slot.has_surface {
-                self.terrain_master_id = slot.master_id;
-            }
         }
     }
 
@@ -650,7 +674,7 @@ mod tests {
         let nav = world::Navigation::cook(&project);
         let state = world::State::start(&project, &nav, 1, 0).unwrap();
 
-        let ids = collect_prioritized_ids(&project, &state);
+        let ids = collect_prioritized_ids(&project, Some(&state));
         let pos_hero = ids.iter().position(|&id| id == "z_active_hero").unwrap();
         let pos_unused = ids.iter().position(|&id| id == "a_unused_0000").unwrap();
         assert!(
@@ -692,5 +716,19 @@ mod tests {
         assert_eq!(bases["a_unused_2499"], master_base);
         // Tail fallback row remains clean zero.
         assert_eq!(packer.data[FALLBACK_ZERO_SLOT as usize], [0.0; 4]);
+
+        // A frame notices that they don't fit and starts over with those in use.
+        let Some((device, _)) = crate::test_card::device() else { return };
+        let mut custom = CustomMaterials::new(&device, &project);
+        custom.begin_frame_with(&project, &state, 1.0, |_| UNBOUND_SURFACE_SLOT);
+        assert!(custom.crowded);
+        let base = custom.static_slots["z_active_hero"].param_base as usize;
+        assert!((custom.packer.data[base][0] - 0.3125).abs() < 1e-6);
+        project.material_instances.retain(|id, _| !id.starts_with("a_unused_1") && !id.starts_with("a_unused_2"));
+        custom.refresh(&project);
+        custom.begin_frame_with(&project, &state, 1.0, |_| UNBOUND_SURFACE_SLOT);
+        assert!(!custom.crowded);
+        let base = custom.static_slots["z_active_hero"].param_base as usize;
+        assert!((custom.packer.data[base][0] - 0.3125).abs() < 1e-6);
     }
 }
