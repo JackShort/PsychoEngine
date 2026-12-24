@@ -614,12 +614,14 @@ fn dense_staggered_schedule_is_invariant_to_input_order_and_thread_count() {
         plan: downcast_plan(stage.npc.as_ref().unwrap()).unwrap(),
         terrain: &stage.terrain,
         mesh: None,
+        moved: [0.; 3],
     };
     let right = Scope {
         game: &b,
         plan: downcast_plan(other.npc.as_ref().unwrap()).unwrap(),
         terrain: &other.terrain,
         mesh: None,
+        moved: [0.; 3],
     };
     let mut sensed = 0;
     let mut decisions = 0;
@@ -1947,7 +1949,12 @@ fn knowledge_keeps_its_place_when_the_frame_origin_moves() {
     let mut rules = base();
     rules["facts"]["post"] = json!({"type": "position"});
     rules["spots"] = json!({"rally": {"position": [2, 0, 2], "facing": [0, 0, 1], "tags": ["rally"]}});
+    // A lamp and a bank of mist that the settings place stay there as well.
+    rules["ambient"] = json!(0.1);
+    rules["lights"] = json!({"lamp": {"origin": [0, 3, -4], "radius": 6, "intensity": 1}});
     let mut p = project(source, rules);
+    p.game.environment.atmosphere = Some(read(json!({"sight": true, "volumes": [
+        {"id": "bank", "kind": "mist", "center": [0, 1, -2], "radii": [1, 3, 1], "density": 0.3, "erosion": 0}]})));
     p.game.terrain.as_mut().unwrap().form = world::Landform::Flat;
     p.game.plugin_configs.insert("navigation".into(), json!({"bounds": [-6, -6, 6, 6]}));
     p.game.plugin_configs.insert("npc".into(), json!({}));
@@ -1966,6 +1973,12 @@ fn knowledge_keeps_its_place_when_the_frame_origin_moves() {
         for [x, z] in [[0., 0.], [2., -2.], [5., 5.], [7., 0.]] {
             let at = glam::Vec3::new(x + shift[0], 0., z + shift[2]);
             places.push([at.x, f32::from(u8::from(ground.is_walkable(at))), at.z]);
+        }
+        // The heights tell how clear the air is and how bright the player.
+        for probe in watcher.probes.iter().filter(|probe| probe.id == "player") {
+            let (air, light) = (probe.transmittance.unwrap(), probe.exposure.unwrap());
+            assert!(air > 0.02 && air < 0.95 && light > 0.11, "{air} {light}");
+            places.extend([air, light].map(|v| [shift[0], v, shift[2]]));
         }
         places
     });

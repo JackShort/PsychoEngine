@@ -489,6 +489,9 @@ pub struct Stage{
     pub timelines:crate::visual::Timelines,
     pub param_specs:BTreeMap<String,crate::params::ParamSpec>,
     pub trigger_specs:BTreeMap<String,crate::params::TriggerSpec>,
+    /// How far the origin of a streamed world has moved since the level opened. Fog volumes and the
+    /// heights of haze keep the frame that it opened in, `water_y` follows.
+    pub frame_shift:[f32;3],
     pub terrain:Terrain,pub water_y:f32,pub actors:BTreeMap<String,Driver>,
     pub world_id:String,
     pub actor_tags:BTreeMap<String,Vec<String>>,
@@ -536,7 +539,7 @@ impl Stage{
         }
         let material_surface_assets=p.assets.iter().filter(|(_,a)|a.format=="surface").map(|(id,_)|id.clone()).collect();
         let mut bound=Default::default();
-        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,bound)}
+        Self{sound_bank,audio:crate::audio::Sources::new(p),level:None,walk:crate::navigation::walk::Mesh::from_project_with_plugins(p,&native_plugins),native_plugins,weather:(&p.game.environment).into(),day_cycle:p.game.environment.day_cycle,atmosphere:p.game.environment.atmosphere.clone().unwrap_or_default(),plan:crate::sdk::Plan::new(p),actor_view:p.game.play.as_ref().and_then(|v|v.actor_view.clone()),hierarchy,npc:crate::npc::Plan::from_project(p),timelines:crate::visual::Timelines::new(p),param_specs,trigger_specs,terrain:p.game.terrain().clone(),frame_shift:[0.;3],water_y:p.game.environment.water_y,actors,world_id:p.game.id.clone(),actor_tags,budgets:p.budgets(),emitters,has_gpu,gpu_materials,gpu_passes,material_param_specs,material_surface_assets,ragdoll_models:crate::physics::animated::prepare(p,&mut bound),animated_models:crate::physics::animated::Catalog::prepare(p,bound)}
     }
     /// Incrementally update a streamed region's stage from the prior cached stage,
     /// reusing project-invariant subsystems (sound bank, plugins, timelines, weather,

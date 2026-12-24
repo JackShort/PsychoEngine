@@ -196,8 +196,19 @@ pub(crate) struct Scope<'a> {
     plan: &'a NpcPlan,
     terrain: &'a Terrain,
     mesh: Option<&'a world::navigation::walk::Mesh>,
+    /// How far the origin of a streamed world has moved. Fog volumes and the lamps of the
+    /// settings keep the frame that it opened in.
+    moved: [f32; 3],
 }
 impl<'a> Scope<'a> {
+    fn weather(&self) -> &world::climate::Weather {
+        self.game.weather.as_ref().unwrap_or(&self.plan.weather)
+    }
+    /// How much light the air lets through between two points.
+    fn through_air(&self, air: &world::climate::Atmosphere, line: [DVec3; 2], tick: u32) -> f32 {
+        let [a, b] = line.map(|p| position(p - vector(self.moved)));
+        air.visibility(a, b, tick, self.weather())
+    }
     fn generation(&self, id: &str) -> Option<u32> {
         if let Some(s) = &self.game.sdk {
             Some(s.members.get(id)?.handle.generation)
@@ -266,6 +277,7 @@ impl NpcStorage {
             plan,
             terrain,
             mesh: None,
+            moved: [0.; 3],
         });
         Ok(storage)
     }
@@ -326,6 +338,7 @@ impl NpcStorage {
                 plan,
                 terrain: &stage.terrain,
                 mesh: game.walk_mesh(stage),
+                moved: self.moved,
             };
             let resolved = self.resolve_spots(
                 plan,
@@ -355,6 +368,7 @@ impl NpcStorage {
                 plan,
                 terrain,
                 mesh,
+                moved: self.moved,
             },
             tick,
         )
@@ -386,6 +400,7 @@ impl NpcStorage {
             plan,
             terrain,
             mesh,
+            moved: self.moved,
         };
         let NpcChanges {
             write,

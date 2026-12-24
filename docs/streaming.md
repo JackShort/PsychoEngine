@@ -48,6 +48,8 @@ The simulation runs in metres relative to the frame origin cell. When the primar
 
 Places that a plugin keeps move too, such as a fluid region, the destination of a crowd, a weather region or a zone of the `audio` plugin. A plugin of your own has to [move its places itself](../PLUGINS.md#simulation-worldplugin). Places in `pluginConfigs` are in the frame the level opened in and stay there in the world.
 
+The settings of `game.environment` and `play.npc` count from where the level opened as well: fog volumes, the heights of haze and altitude, still water, and lamps and spots with a fixed place. They stay there when the origin moves: in the picture, in `atmosphere` and `terrain` queries, for what characters see, and for whatever floats or drives through water.
+
 Sounds, their listener and the [zones of `graphMix`](audio.md) count from where the level opened. A script gives `at` in frame coordinates as for everything else, and the simulation converts it when it issues the sound. So a sound that plays, waits or moves while the origin moves stays where it is, without a gap, a jump or a change of pitch, live, in films and in `audio.render`. The `at` of `audio` events in `run.events` is in those coordinates too. Sounds work up to 10,000 km from there. Positions have a resolution of 8 mm at 100 km and 6 cm at 1,000 km, so Doppler gets rougher on very long journeys.
 
 Scripts see frame coordinates. Hold far destinations as a cell and local position, such as a [navigation](navigation.md) `cell` goal, rather than as frame metres, which change at a rebase.

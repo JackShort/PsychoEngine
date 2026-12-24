@@ -243,6 +243,7 @@ pub(super) fn ray_blocker<'a>(
 /// static/moving local lights with optional shadow rays) at any world sample point.
 pub(super) fn point_exposure<'a>(
     config: Option<&Config>,
+    moved: [f32; 3],
     poses: &Map<String, Presentation>,
     live_actor: &dyn Fn(&str) -> bool,
     physics: &'a Physics,
@@ -303,7 +304,7 @@ pub(super) fn point_exposure<'a>(
             )
         } else {
             (
-                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset),
+                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset) + vector(moved),
                 1.,
             )
         };
@@ -386,7 +387,7 @@ fn exposure_with(
             )
         } else {
             (
-                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset),
+                vector(l.origin.ok_or("NPC lamp has no origin")?) + vector(l.offset) + vector(s.moved),
                 1.,
             )
         };
@@ -690,9 +691,8 @@ fn sense_agent<'a>(
         };
         light_queries.push((c.id, rays));
         let light = if let Some(air) = &scope.plan.sight {
-            let weather = scope.game.weather.as_ref().unwrap_or(&scope.plan.weather);
-            let transmission =
-                air.visibility(position(eye), position(c.sample), tick, weather);
+            let weather = scope.weather();
+            let transmission = scope.through_air(air, [eye, c.sample], tick);
             probe.transmittance = Some(transmission);
             if transmission < 0.02 {
                 probe.status = "atmosphere".into();
@@ -1135,7 +1135,7 @@ mod parallel_perception_tests {
         let (stage, game) = build_crowd_npc_scene(40, 160);
         let plan = downcast_plan(stage.npc.as_ref().unwrap()).unwrap();
         let scope =
-            Scope { game: &game, plan, terrain: &stage.terrain, mesh: None };
+            Scope { game: &game, plan, terrain: &stage.terrain, mesh: None, moved: [0.; 3] };
         let mut found = 0;
         for (range, proximity, fov, max_signals) in
             [(2.5, 0., 360., 12), (4., 3., 120., 3), (0., 5., 90., 200), (7., 1., 200., 12), (0.5, 0.5, 60., 1)]

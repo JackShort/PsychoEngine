@@ -27,12 +27,16 @@ pub(super) fn matching_navigation(
             return Ok(None);
         }
         let mut nav = levels::stream::Region::build(&region.world, live, None)?.1;
-        if let Some(opened) = region.world.cell(&active.id) {
-            let shift = levels::stream::offset(opened, live.origin, region.world.size());
-            region.world.place_shared_discs(&mut nav, shift.map(|v| v as f32));
+        let shift = region.world.cell(&active.id).map(|opened| {
+            levels::stream::offset(opened, live.origin, region.world.size()).map(|v| v as f32)
+        });
+        if let Some(shift) = shift {
+            region.world.place_shared_discs(&mut nav, shift);
         }
         if let Some(stage) = nav.stage.as_mut() {
-            std::sync::Arc::make_mut(stage).native_plugins = plugins;
+            let stage = std::sync::Arc::make_mut(stage);
+            stage.native_plugins = plugins;
+            stage.follow_frame(shift.unwrap_or_default());
         }
         return Ok(Some(nav));
     }

@@ -123,8 +123,7 @@ Nothing here stops a game from running today. Items marked *optional* have a wor
 - **A lamp inside a distant house lights the ground around it.** *Owner: Claude (gaps-work), in progress.* It does so until its cell goes live, because nothing blocks light in cells that aren't live (`sample` in `crates/render/src/lamps/cells.rs`). A game can give such a lamp a `Driver`, and then it waits for its cell. *Medium.*
 - **A thin dashed line between live and far ground** *(owner: Claude (gaps-work), in progress)* shows in some pictures at night. *Small, low priority.*
 - **Bounced light** sees a cell's models as boxes and shared models as triangles, so the tint near them differs a little. *Medium, low priority.*
-- **The atmosphere of the simulation stays where the level opened.** *Owner: Claude (gaps-work), in progress.* The renderer moves fog volumes and reflection probes along when the origin of a streamed world moves. The atmosphere service of the simulation doesn't: it takes its places from the settings as they are. Check with a fog volume beside the start of a streamed world, before and after a `level.rebased` event. *Small.*
-- **Water height after a move in height.** *Owner: Claude (gaps-work), in progress.* The `water` of a terrain query and the picture now follow when the origin moves up or down. Other readers of `water_y` (effects, vehicles, sound) don't yet. Only worlds with `cells.stream` layers above each other are affected. *Small.*
+- **Reflection probes stay where the level opened** when the origin of a streamed world moves. *Owner: Claude (Mac), done, comes to `main` with the sea of streamed worlds.* Fog volumes, lamps and still water follow since 23 December. *Small.*
 - **Patterns of custom materials change once every 16 km** in a streamed world, unless their period divides 16,384 m (`opening_place` in `global.wgsl`, described in [custom materials](custom-materials.md)). *Low priority.*
 
 ## Captures and films

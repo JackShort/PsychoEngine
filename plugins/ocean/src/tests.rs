@@ -1075,6 +1075,18 @@ fn water_keeps_its_place_when_the_frame_origin_moves() {
         places.extend(state.impulses.iter().map(|i| [i.point[0], 0.0, i.point[1]]));
         places
     });
+    // Two steps up. A lake without a height of its own rests on the still water of the world.
+    let cfg = parse_ocean_config(json!({"bodies": [{"id": "tarn", "kind": "lake", "center": [-34, 2], "radius": [6, 4]}]}));
+    let proj = make_project_with(Terrain { form: Landform::Void, ..Default::default() }, Some(cfg.clone()), -1.5);
+    let mut state = OceanState::from_project(&proj, cfg, 7, None).unwrap();
+    for level in [-33.5, -65.5] {
+        OceanPlugin.shift_frame(&mut state, [0.0, -32.0, 0.0]).unwrap();
+        let bytes = state.snapshot();
+        for state in [&state.clone(), &{ state.restore(&bytes).unwrap(); state.clone() }] {
+            let lake = state.sample(vec3(-34.0, level, 2.0), 0.0).unwrap();
+            assert_eq!((state.water_y, state.compiled_hydrology.level, lake.height), (level, level, level));
+        }
+    }
 }
 
 /// Hulls too far from the coast get detailed water of their own, the nearest ones first. The rest

@@ -2338,7 +2338,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       let signature=if camera.boxes.is_empty(){String::new()}else{world::fingerprint(&camera.boxes)};
       let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
       let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]||signature!=self.box_signature
-          ||(f.direct-last.direct).abs().max_element()>0.02||(f.weather-last.weather).abs().max_element()>0.12
+          ||(f.direct-last.direct).abs().max_element()>0.02||(f.weather-last.weather-Vec4::W*(f.origin.y-last.origin.y)).abs().max_element()>0.12
           ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
           ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
       self.box_signature=signature;

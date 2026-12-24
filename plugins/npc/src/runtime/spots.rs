@@ -1783,6 +1783,7 @@ pub fn run_query(ctx: &SpotsContext<'_>, query: &SpotsQuery) -> Result<SpotsRepo
                     );
                     let (exp, hit_limit) = perception::point_exposure(
                         ctx.plan.map(|p| &p.config),
+                        ctx.storage.map_or([0.; 3], |s| s.moved),
                         ctx.poses,
                         &live_fn,
                         ctx.physics,

@@ -291,10 +291,12 @@ impl OceanState {
         self.compiled_hydrology = CompiledHydrology::from_physics(
             &self.config.bodies,
             &self.config.dry,
-            self.water_y,
+            // `water_y` has moved with the origin, and `moved` lifts the bodies that rest on it.
+            self.water_y - self.bodies_frame[1],
             physics,
         )
         .moved(self.bodies_frame.into(), self.dry_frame.into());
+        self.compiled_hydrology.level = self.water_y;
     }
 
     pub fn rebuild_sea_packet(&mut self) {
@@ -377,6 +379,7 @@ impl OceanState {
         for middle in shores.chain([&mut self.coast]) {
             *middle = (Vec2::from(*middle) + add.xz()).to_array();
         }
+        self.water_y += add.y;
         self.spectral.level += add.y;
         if let Some(authored) = &mut self.config.spectral {
             authored.level += add.y;

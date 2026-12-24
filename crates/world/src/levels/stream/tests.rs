@@ -1179,6 +1179,9 @@ fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
     let gauge = "return {step(f){f.request('sea',{type:'terrain',point:[0,0]});return {state:{sea:f.results.sea?.water??null}}}}";
     let mut p = world(gauge, [0; 3], 4, 32, [0., 30., 0.]);
     p.game.environment.water_y = -1.5;
+    // So do a bank of mist and the thin air of a height.
+    p.game.environment.atmosphere = serde_json::from_value(json!({"optics":{},"volumes":[
+        {"id":"bank","kind":"mist","center":[0,2,-2],"radii":[2,3,2],"density":0.5,"erosion":0}]})).unwrap();
     let play = p.game.play.as_mut().unwrap();
     play.sdk = Some(serde_json::from_value(json!({"version":1})).unwrap());
     let grid = play.levels.as_mut().unwrap().cells.as_mut().unwrap();
@@ -1186,12 +1189,22 @@ fn shared_scenery_keeps_its_place_when_the_frame_origin_moves() {
     p.validate().unwrap();
     let mut r = run(&p);
     // A script reads its answer in the next tick, in the frame it asked in.
-    let mut asked = json!(null);
+    let (mut asked, mut air_at_start) = (json!(null), None);
     for tick in 1..=240 {
         let up = r.frame_shift()[1];
         r.step().unwrap();
         assert_eq!(r.state.play.as_ref().unwrap().state["sea"], asked, "tick {tick}");
         asked = json!(-1.5 + up);
+        let (shift, stage) = (r.frame_shift(), r.nav.stage.as_ref().unwrap());
+        assert_eq!((stage.water_y, stage.frame_shift), (-1.5 + shift[1], shift), "tick {tick}");
+        let [a, b] = [[0., 2., 3.], [0., 2., -7.]].map(|p: [f32; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]);
+        let air = stage.sample_atmosphere(a, b, 1, &stage.weather);
+        assert_eq!((&air["from"], &air["to"]), (&json!(a), &json!(b)));
+        air_at_start.get_or_insert_with(|| air.clone());
+        for key in ["altitudeM", "clearDepth", "transmittance", "solarDepth"] {
+            assert_eq!(air[key], air_at_start.as_ref().unwrap()[key], "{key} at tick {tick}");
+        }
+        assert!(air["transmittance"].as_f64().unwrap() < 0.8);
     }
     assert!(r.frame_shift()[1] < -64., "{:?}", r.frame_shift());
 }
