@@ -2338,11 +2338,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           self.queue.write_buffer(&r.transport.cluster_words,(offset*4)as u64,bytemuck::cast_slice(&links));
       }
       f.decal=r.decals.header();f.decal_grid=r.decals.grids();
-      let density_change=f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035);
-      let new_light=self.light_frame==0||density_change||camera.clear_gi||(last.sun-sun).abs().max_element()>0.012||camera.gi!=last.settings[3]
-          ||(f.direct-last.direct).abs().max_element()>0.02||(f.weather-last.weather-Vec4::W*(f.origin.y-last.origin.y)).abs().max_element()>0.12
-          ||(f.cloud_shape-last.cloud_shape).abs().max_element()>0.04||f.cloud_ctrl[0]!=last.cloud_ctrl[0]||f.cloud_ctrl[1]!=last.cloud_ctrl[1]||(f.cloud_ctrl[3]&2)!=(last.cloud_ctrl[3]&2)
-          ||(f.sky-last.sky).abs().max_element()>0.015||(f.zenith-last.zenith).abs().max_element()>0.015||f.sky_diffuse!=last.sky_diffuse;
+      let new_light=self.light_frame==0||camera.clear_gi||camera.gi!=last.settings[3]||crate::lighting::jumped(&f,&last);
       if let Some(models)=&mut r.world.visuals{
           r.transport.refit_traced(&self.queue,models.take_traced_updates());
       }

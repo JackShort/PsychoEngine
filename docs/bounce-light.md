@@ -45,6 +45,17 @@ The field rests one to two seconds sooner and traces a quarter fewer rays until 
 | The sun, sky, fog or weather drifts | Every probe, kept awake with enough history that the light moves smoothly |
 | Cloud shadows travel with the wind | None. Resting probes take their turns sooner: see [below](#moving-clouds) |
 
+A clock changes the colour of the sky a little in every frame. That is a drift, and it wakes the probes only once the change adds up to something. It used to count as a jump in every frame, so no probe ever kept enough light to be calm. A wall in the shade of a street, under a computed sky with clouds, on Standard:
+
+| The sun turns, in thousandths of a radian a second | Probes awake | Rays in a frame | Change between two frames | Error |
+| --- | --- | --- | --- | --- |
+| 0.07, the real sun | 100% → 0% | 27,492 → 1,944 | 2.0% → 0.5% | 3.4% → 0.7% |
+| 0.5 | 100% → 59% | 27,492 → 15,945 | 2.5% → 0.6% | 3.7% → 1.0% |
+| 5, a day in 21 minutes | 100% → 100% | 27,492 | 2.4% → 0.7% | 4.5% → 1.4% |
+| 50 | 100% → 100% | 27,492 | 3.3% → 0.9% | 8.4% → 2.8% |
+
+With a still sun it is 0.5 and 0.8 percent. On Compact at 5, the change between two frames falls from 2.2 to 1.2 percent and the error from 5.8 to 3.2.
+
 Boxes that a page passes to `draw` count like any other box. They used to restart every probe whenever one of them moved.
 
 Large objects wake a wide area. When more than eight such areas come up in one grid and frame, one region around them all wakes instead, so that a crowd of cars costs the processor little. With 100 cars moving within 15 metres the update of the light takes about 0.3 ms.

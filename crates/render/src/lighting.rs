@@ -471,6 +471,17 @@ fn drift(f:&Frame)->Vec<(f32,f32)>{
     out.extend([(f.cloud_ctrl[0]as f32,0.1),(f.cloud_ctrl[1]as f32,0.1),(f.cloud_light.z,0.01)]);
     out
 }
+/// Whether the light of the whole scene is another one than in the last frame.
+/// A clock changes the sky a little in every frame, which is up to `drift`.
+pub(crate) fn jumped(f:&Frame,last:&Frame)->bool{
+    let apart=|a:Vec4,b:Vec4,by:f32|(a-b).abs().max_element()>by;
+    let switches=|f:&Frame|[f.cloud_ctrl[0],f.cloud_ctrl[1],f.cloud_ctrl[3]&2];
+    f.air.iter().zip(&last.air).any(|(a,b)|(a.radius.w-b.radius.w).abs()>0.035)
+        ||apart(f.sun,last.sun,0.012)||apart(f.direct,last.direct,0.02)
+        ||apart(f.weather-Vec4::W*(f.origin.y-last.origin.y),last.weather,0.12)
+        ||apart(f.cloud_shape,last.cloud_shape,0.04)||switches(f)!=switches(last)
+        ||apart(f.sky,last.sky,0.015)||apart(f.zenith,last.zenith,0.015)
+}
 /// Metres that the wind has carried the clouds, whose shadows then fall elsewhere.
 fn cloud_travel(f:&Frame)->Vec2{
     if f.cloud_ctrl[0]==0||f.cloud_ctrl[1]==0{return Vec2::ZERO}
@@ -1234,6 +1245,27 @@ impl Transport{
     assert!(field.awake()>50&&least(&field)>=field::DRIFT);
     wake_lamps(&mut field,&apart(&[source(20.)],&[],alike).0);
     assert_eq!(least(&field),field::CHANGED);
+ }
+ #[test]fn a_clock_that_moves_the_sky_never_throws_the_light_away(){
+    // Six degrees of the sun in 20 seconds, under clouds that take its colour.
+    let at=|frame:u32|{
+        let seconds=frame as f32/60.;
+        let (z,x)=(0.005*seconds).sin_cos();
+        Frame{sun:vec4(0.88*x,0.47,0.88*z,3.),sky_diffuse:[Vec4::splat(0.39+0.0001*seconds);9],..Default::default()}
+    };
+    let (mut last,mut seen)=(at(0),field::Drift::default());
+    assert_eq!(seen.check(&drift(&last)),Some(field::CHANGED));
+    let mut woken=0;
+    for i in 1..1200{
+        let f=at(i);
+        assert!(f.sky_diffuse!=last.sky_diffuse&&!jumped(&f,&last),"{i}");
+        if let Some(n)=seen.check(&drift(&f)){assert_eq!(n,field::DRIFT);woken+=1;}
+        last=f;
+    }
+    assert!(woken>20,"{woken}");
+    // Another sky at once still counts, and so does another sun.
+    assert_eq!(seen.check(&drift(&Frame{sky_diffuse:[Vec4::splat(0.2);9],..last})),Some(field::CHANGED));
+    assert!(jumped(&Frame{sun:vec4(0.47,0.88,0.,3.),..last},&last));
  }
  #[test]fn boxes_that_are_left_out_change_no_light(){
     // A street of small things, more than the rows can hold.
