@@ -101,7 +101,7 @@ Traced indirect light sees a cell's models as boxes. Presentation cloth and hair
 Models in cells that are not live draw too, out to `far.cells`. A forest reaches the horizon without a file that lists its trees, because both players work out where they stand from the catalogue they already hold.
 
 - Each different look gets pictures from 8 × 8 directions above its horizon when it first comes into reach. All stamps of one prefab have one look. The pictures hold color, cover, normals, depth and roughness, at 32 to 256 texels along an edge. The sun, the sky, lamps and haze light them as they light a live model.
-- A distant model is one upright card that blends the three nearest pictures. Up to 65,536 are drawn at once, nearest cells first.
+- A distant model is one card that blends the three nearest pictures. It leans from the near foot of the model to its far top, so the ground hides nothing of a wall. Up to 65,536 are drawn at once, nearest cells first.
 - Where the eye is so near that a texel would cover more than two pixels, the model itself stands, with its shadow, although its cell is not live. That is limited to 1.5 million triangles and to the room for placements that the live cells leave. The rest stay pictures.
 - All pictures share 64 MiB. When there are too many looks, the largest pictures shrink first. The looks that still find no room keep their boxes.
 - Live play spreads the work over several frames, so a forest fills in from near to far in the first seconds after the level opens. Films, captures and sweeps finish it before they draw.

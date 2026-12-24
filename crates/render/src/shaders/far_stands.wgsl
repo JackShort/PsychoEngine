@@ -92,7 +92,8 @@ fn stand_card(s: Stand, corner: u32) -> S {
     let sway = look.sway.w * u.gust.w;
     let most = 1.32 * abs(sway);
     v.shelter = vec3f(cell.crowd, cell.top, sway * smoothstep(.5, 1., most * pixels / metres));
-    var half = frame_half(look.size, d) * grow;
+    let frame = frame_half(look.size, d);
+    var half = frame * grow;
     if v.shelter.z != 0. {
         let start = root + rotate(q, look.sway.xyz * s.scale);
         v.gust = vec4f(stand_gust(start, u.clock.x), stand_gust(start, u.clock.y));
@@ -100,7 +101,13 @@ fn stand_card(s: Stand, corner: u32) -> S {
     }
     let right = frame_right(d);
     let spot = vec2f(f32(corner & 1u) * 2. - 1., f32(corner >> 1u) * 2. - 1.);
-    v.p = right * spot.x * half.x + cross(d, right) * spot.y * half.y;
+    let flat = right * spot.x * half.x + cross(d, right) * spot.y * half.y;
+    // The card leans back from the near end of the model's foot to the far end
+    // of its top. Upright, it would sink into the ground in front of its
+    // middle, which then hides the lower part of what is nearer. Only its
+    // depth changes: every corner stays on its line to the eye.
+    let lean = max(0., look.size.x * length(d.xz) - look.size.y * d.y) * spot.y * half.y / frame.y;
+    v.p = v.eye + (flat - v.eye) * (away / max(away - lean, away * .1));
     // The three corners around the eye's direction on the grid.
     let up = normalize(vec3f(d.x, max(d.y, 0.), d.z) + vec3f(0., 1e-5, 0.));
     let t = up.xz / (abs(up.x) + up.y + abs(up.z));
