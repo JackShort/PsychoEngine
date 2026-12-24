@@ -60,7 +60,12 @@ fn sleepers_follow_the_water_up_and_down() {
         for (id, y) in [("light", 0.), ("short", -1.9), ("long", 0.), ("heavy", bottom)] {
             near(height(&w, id), y, 0.01);
         }
-        assert!(asleep(&w, "long") && asleep(&w, "heavy"));
+        assert!(["long", "short", "heavy"].iter().all(|id| asleep(&w, id)));
+        // The taut rope of the short buoy goes on holding it.
+        for _ in 0..50 {
+            run(&mut w, &t, 0., field, 1);
+            assert!(asleep(&w, "short"), "field {field}");
+        }
         run(&mut w, &t, -1.5, field, 900);
         for (id, y) in [("light", -1.5), ("short", -1.9), ("long", -1.5), ("heavy", bottom)] {
             near(height(&w, id), y, 0.01);
@@ -154,7 +159,6 @@ fn a_sleeper_in_very_dense_water_can_be_saved() {
     }
     let _turn = thread_turn();
     let (mut w, t) = harbor();
-    // A field wakes what it lifts, so the buoy sleeps for one tick at a time.
     let mut saved = 0;
     for tick in 1..=900 {
         w.step_at_with_water(&t, 0., tick, Some(&Dense)).unwrap();
