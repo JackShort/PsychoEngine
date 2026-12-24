@@ -1006,7 +1006,9 @@ pub struct Renderer{
    device_info:Value,program:Box<Programs>,native_plugins:Vec<Box<dyn crate::plugin::RenderPluginInstance>>,water_records_fallback:Buffer,steady:Box<Persistent>,bind:SteadyBindings,targets:Box<Targets>,
    grade:world::grading::Grade,optics:Option<world::grading::Optics>,resolve:Option<[u32;2]>,quality:quality::Quality,
    anti_aliasing:quality::AntiAliasing,
-   journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
+   journal:Journal,frame:Box<Frame>,frames:u32,generation:u32,last_tick:u32,
+   /// `Game::renderer_epoch` of the last frame: a loaded save or another level has a new one.
+   shown_epoch:u32,compact:bool,tier:crate::tier::Tier,render_budgets:crate::tier::RenderBudgets,pools:crate::pools::Pools,fault:Arc<Mutex<Option<String>>>,
    survey:Option<survey::Survey>,film:Option<cinema::Film>,cpu:[f32;3],box_signature:String,clock:Option<crate::timing::Timer>,light_frame:u32,
    /// Views after the first, and every view's display rectangle. Both are empty for a single full view.
    subs:Vec<views::Sub>,ports:Vec<[u32;4]>,
@@ -1568,7 +1570,7 @@ impl Plan{
       let native_plugins=crate::plugin::global_render_registry().instantiate_active(&gpu_ctx,&game.project).map_err(err)?;
       let bind=SteadyBindings::new(&device,&program,&steady,Renderer::resolve_water_records(&native_plugins,&water_records_fallback));
       let exact=whole||output.is_none();
-      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
+      Ok(Renderer{device,queue,output,config,overlay:None,debug_draw:Default::default(),film:None,survey:None,device_info,program,native_plugins,water_records_fallback,steady,bind,targets,journal:Journal::default(),grade:Default::default(),optics:None,resolve,quality:quality::Quality::new(compact,false,&Default::default(),dim[1]as f32),frame:Default::default(),frames:0,generation:0,last_tick:0,shown_epoch:0,compact,tier,render_budgets,pools,fault,cpu:[0.;3],clock,light_frame:0,box_signature:String::new(),subs:vec![],ports:vec![],rtt_slots:Default::default(),viewmodel_clip:None,viewmodel_active:false,cells:Default::default(),
          #[cfg(target_arch="wasm32")]live:None,
          #[cfg(target_arch="wasm32")]pipelines:None,
          reference:Default::default(),
@@ -2048,8 +2050,9 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
           Some(cinema::overrides(&game.run.state,camera.alpha,&camera.film_actors)?)
       }else{None};
       let rest=motion.as_ref().map_or(camera.clear_gi&&!camera.live,|m|m.from.is_none());
-      let entered=r.fx.enter(game.renderer_epoch,rest,origin.truncate());
-      // Cloth and hair follow the game as well. Films and stills start them with the picture.
+      // Asked for both, as a game without emitters has no particles to enter anything.
+      let entered=r.fx.enter(game.renderer_epoch,rest,origin.truncate())|(std::mem::replace(&mut self.shown_epoch,game.renderer_epoch)!=game.renderer_epoch);
+      // Cloth, hair and plugins follow the game as well. Films and stills start them with the picture.
       let sim_reset=if camera.live{entered||ticks<self.last_tick||ticks>self.last_tick.saturating_add(world::HZ)}else{reset};
       // The depth on screen is from the last draw, which can be of any other moment of a film.
       r.fx.prepare(&self.queue,layered.as_ref().unwrap_or(&game.run.state),view,camera.seconds,alpha,weather.x,weather.z,f.storm.x,camera.debug==0&&camera.effects,run.is_none());
@@ -2255,7 +2258,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       self.cpu=[(poses-prep)as f32,(instances-poses)as f32,(super::timestamp()-instances)as f32];
       self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&f));
       *self.frame=f;
-      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,offline);
+      self.prepare_native_plugins(game,camera.seconds,sim_dt,ticks,alpha,reset,cut,sim_reset,offline);
       self.prepare_cells(game,alpha);
       self.admit_ground()?;
       self.grade=grade;self.optics=lens;self.quality=quality;
@@ -2292,7 +2295,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
          r.world.rewind(&self.queue);
          self.queue.write_buffer(&r.uniform,0,bytemuck::bytes_of(&*self.frame));
          if !self.native_plugins.is_empty(){
-             self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,offline);
+             self.prepare_native_plugins(game,camera.seconds,0.,ticks,alpha,false,false,false,offline);
          }
          commands=self.device.create_command_encoder(&w::CommandEncoderDescriptor{label:Some("valley frame display")});
       }
@@ -2920,13 +2923,13 @@ impl Renderer{
         }
   }
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,offline:bool){
+  pub(super) fn prepare_native_plugins(&mut self,game:&Game,time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool){
         let extent=[self.targets.color.width,self.targets.color.height];
         let frame=*self.frame;
-        self.prepare_native_plugins_for_frame(game,&frame,extent,time_seconds,dt,tick,alpha,reset,camera_cut,offline);
+        self.prepare_native_plugins_for_frame(game,&frame,extent,time_seconds,dt,tick,alpha,reset,camera_cut,restart,offline);
   }
   #[allow(clippy::too_many_arguments)]
-  pub(super) fn prepare_native_plugins_for_frame(&mut self,game:&Game,frame:&Frame,extent:[u32;2],time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,offline:bool){
+  pub(super) fn prepare_native_plugins_for_frame(&mut self,game:&Game,frame:&Frame,extent:[u32;2],time_seconds:f32,dt:f32,tick:u32,alpha:f32,reset:bool,camera_cut:bool,restart:bool,offline:bool){
         if self.native_plugins.is_empty(){return}
         let gpu=crate::plugin::GpuCtx{device:&self.device,queue:&self.queue,hdr_format:HDR,depth_format:DEPTH,extent,frame_bind_group_layout:&self.program.plugin_frame_layout};
         let frame_view=crate::plugin::FrameView{
@@ -2946,6 +2949,7 @@ impl Renderer{
             gpu_frame:self.frames.wrapping_add(1),
             reset,
             camera_cut,
+            restart,
             compact_profile:self.compact,
             offline,
             origin:frame.origin.truncate(),

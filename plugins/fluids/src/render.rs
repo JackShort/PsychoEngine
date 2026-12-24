@@ -2257,7 +2257,7 @@ impl RenderPluginInstance for FluidsRenderInstance {
         let tick = state.tick;
         let (gap, reset_flag) = match self.last_tick {
             None => (1u32, true),
-            Some(prev) if frame.reset || tick < prev => (1u32, true),
+            Some(prev) if frame.restart || tick < prev => (1u32, true),
             Some(prev) => (tick - prev, false),
         };
         // Advance detailed simulation once per committed tick (extra camera views on the

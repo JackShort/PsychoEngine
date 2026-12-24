@@ -1052,6 +1052,7 @@ impl Renderer {
                     false,
                     false,
                     false,
+                    false,
                 );
             }
             let mut e = self
