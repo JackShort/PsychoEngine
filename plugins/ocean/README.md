@@ -66,7 +66,7 @@ Leave the displacement columns empty for automatic clipping. The solver reads th
 
 A nonzero authored column area selects the explicit vessel profile, including for convex bodies. The default effective ballast for a convex shape is zero. Author `Body.centerOfMass` at the physical mass pivot. Shape bounds, fluid contact and moments depend on geometry and this pivot independently. Assign a zero built-in buoyancy factor to each body. World-space loads act through one resultant force and torque. Extreme force and stability limits still apply. The rotational stability limiter uses a diagonal approximation for off-axis inertia.
 
-A Piece accepts incident waves and pressure from vessels. It never emits its own wake or occupies any of the four vessel slots. Do not bind a Piece and a Hull to the same entity. An enabled piece must be dynamic.
+A Piece accepts incident waves and pressure from vessels. It never emits its own wake and doesn't count as a vessel. Do not bind a Piece and a Hull to the same entity. An enabled piece must be dynamic.
 
 | Authoring choice | Method | Limit |
 | --- | --- | --- |
@@ -111,7 +111,7 @@ Piece defaults are density 1,025 kg/m³, local drag coefficients [0.85, 1.02, 0.
 | 12 | Prepared equivalent prisms, one per compound part |
 | 13 | Invalid compound ranges, counts or assembly volume |
 
-Choose a closed, validated convex shape. The plugin rejects a fifth Hull, a 41st Piece and duplicate Hull/Piece ownership with pre-physics status 4, 5 and 6 respectively. These are registration limits. Choosing the equivalent model is a project decision. Never assume a full fleet and a full debris field fit the same allowance.
+Choose a closed, validated convex shape. The number of Hulls and Pieces has no practical limit, but each one costs time in every tick. An entity that is both a Hull and a Piece stops the run with an error. Choosing the equivalent model is a project decision. Never assume a full fleet and a full debris field fit the same allowance.
 
 ## One floating body with separate solids
 
@@ -134,7 +134,7 @@ For a prepared prism that the plane cuts across two complete axes, the wet depth
 
 A 225-tick horizon bounds the age of each source group. The final 0.52 seconds fade against both the group centroid age and its oldest contributing sample. Fields predicted from this finite history can diverge downstream from the persistent visible wake.
 
-A moving hull leaves two transverse pressure dipoles. Four active sources share twelve history slots. Neighbouring intervals from the same vessel may merge, preserving integrated strength, first moment and along-track spread. Crowding can reduce temporal resolution. Pressure fades after 2.6 seconds of mean age, expires by 3.12 seconds and has a hard cap of 219 ticks for every constituent.
+A moving hull leaves two transverse pressure dipoles. Every vessel is one active source. All of them share three history slots each, and at least twelve. Neighbouring intervals from the same vessel may merge, preserving integrated strength, first moment and along-track spread. Crowding can reduce temporal resolution. Pressure fades after 2.6 seconds of mean age, expires by 3.12 seconds and has a hard cap of 219 ticks for every constituent.
 
 At each pre-physics step, every active displacement column on a dynamic hull receives the preceding committed pressure, slope and water velocity from other vessels. A conservative bounds check skips pairs that cannot reach any column. The hull's own history is excluded by its simulation body key, including during turns. Kinematic bodies can emit a wake while following their prescribed motion. For a driven kinematic source, supply linear and angular velocity. A target that arrives with zero committed velocity emits no new wake. Set Hull.wake to zero to stop that vessel emitting. Clearing source bit 4 stops new hull impulses globally. Previously emitted pressure will decay. Reusing a body key before its history expires can temporarily suppress that predecessor's wake on the replacement hull.
 

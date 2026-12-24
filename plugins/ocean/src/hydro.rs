@@ -1,5 +1,5 @@
-//! Distributed flotation and hydrodynamics (up to 4 wake-emitting `ocean.Hull` vessels
-//! plus up to 40 detached `ocean.Piece` dynamic bodies).
+//! Distributed flotation and hydrodynamics (wake-emitting `ocean.Hull` vessels
+//! plus detached `ocean.Piece` dynamic bodies).
 //!
 //! A Hull's local +X axis points to the bow (unless `bow_minus_z` is true, which
 //! rotates local -Z into +X once). Uses `world::Physics` directly without Wasm ABI marshalling.

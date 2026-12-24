@@ -689,7 +689,7 @@ fn default_hull_heights() -> [f32; 12] {
     [0.0; 12]
 }
 
-/// Distributed 12-column buoyant vessel hull (up to 4 wake-emitting hulls per scene).
+/// Distributed 12-column buoyant vessel hull. Hulls near detailed water leave a wake.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, PluginComponent)]
 #[pe(
     name = "ocean.Hull",
