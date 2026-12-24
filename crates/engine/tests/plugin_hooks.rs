@@ -83,9 +83,11 @@ impl AuthorPlugin for Sails {
                 report(&json!({"phase":"sew","of":seams}))?;
                 ensure!(seams < 100, "the needle broke");
                 // Until somebody cancels it.
-                while seams == 99 {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    report(&json!({"phase":"sew","at":format!("{:?}", std::time::Instant::now())}))?;
+                if seams == 99 {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        report(&json!({"phase":"sew","at":format!("{:?}", std::time::Instant::now())}))?;
+                    }
                 }
                 Ok(json!({"sewn":seams}))
             },
