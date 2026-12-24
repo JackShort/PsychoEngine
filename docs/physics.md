@@ -250,7 +250,7 @@ Components use `c.joint(id)` to read and `c.tuneJoint(id, change)` to write. A w
 
 | Joint | Kind | Limits |
 | --- | --- | --- |
-| Knee, elbow | `hinge` | Knee −0.05 to 2.4 rad of flexion, elbow −0.05 to 2.5, measured from a straight limb whatever bend the rest pose has |
+| Knee, elbow | `hinge` | Knee −0.05 to 2.4 rad of flexion, elbow −0.05 to 2.5, measured from a straight limb whatever bend the rest pose has. A limb bent by more than 14° at rest, such as an arm holding a rifle, flexes in the plane it is bent in |
 | Hip | `coneTwist` | Swing 1.0 about an axis tilted 0.6 rad forward of the thigh, twist ±0.5 |
 | Shoulder | `coneTwist` | Swing 1.5 about an axis tilted 0.3 rad forward of the arm, twist ±0.9 |
 | Spine, chest | `coneTwist` | Swing 0.35, twist ±0.3 |

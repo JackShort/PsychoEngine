@@ -161,6 +161,60 @@ fn a_named_skeleton_becomes_sixteen_parts_on_fifteen_joints() {
     assert_eq!(mapped.parts.len(), 2);
 }
 
+/// Soldiers are often modelled with their weapon in hand. Their elbows are bent
+/// across the chest at rest, not straight ahead.
+#[test]
+fn arms_bent_across_the_chest_flex_about_their_own_axis() {
+    // Elbow and hand of the right arm: low and wide at a pistol grip, high in
+    // front of the chest, folded right back, and behind the back.
+    let holds: [([f32; 3], [f32; 3]); 4] = [
+        ([-0.316, 1.139, 0.056], [-0.174, 1.211, 0.25]),
+        ([-0.293, 1.182, 0.129], [-0.109, 1.329, 0.264]),
+        ([-0.2, 1.13, 0.09], [-0.12, 1.36, 0.16]),
+        ([-0.3, 1.16, -0.12], [-0.05, 1.12, -0.2]),
+    ];
+    for (elbow, hand) in holds {
+        let mirrored = |[x, y, z]: [f32; 3]| [-x, y, z];
+        let mut bones = vec![];
+        let mut add = |name: &str, parent: Option<usize>, translation: [f32; 3]| {
+            bones.push(Bone { name: name.into(), parent, translation, rotation: IDENTITY });
+        };
+        add("pelvis", None, [0., 0.93, 0.]);
+        add("spine", Some(0), [0., 1.12, 0.]);
+        add("head", Some(1), [0., 1.58, 0.1]);
+        add("upperarm_r", Some(1), [-0.18, 1.4, 0.05]);
+        add("lowerarm_r", Some(3), elbow);
+        add("hand_r", Some(4), hand);
+        add("upperarm_l", Some(1), [0.18, 1.4, 0.05]);
+        add("lowerarm_l", Some(6), mirrored(elbow));
+        add("hand_l", Some(7), mirrored(hand));
+        add("thigh_r", Some(0), [-0.12, 0.93, 0.]);
+        add("calf_r", Some(9), [-0.15, 0.51, 0.05]);
+        add("foot_r", Some(10), [-0.15, 0.09, 0.]);
+        let doll = Ragdoll::assemble(&bones, &Options { forward: Some([0., 0., 1.]), ..Default::default() })
+            .unwrap_or_else(|e| panic!("{hand:?}: {e}"));
+        for side in ["r", "l"] {
+            let index = |name: &str| doll.parts.iter().position(|p| p.name == format!("{name}_{side}")).unwrap();
+            let (upper, lower) = (&doll.parts[index("upperarm")], &doll.parts[index("lowerarm")]);
+            let JointKind::Hinge { axis_b, limits: Some([low, high]), .. } = doll.joints[lower.joint.unwrap()].kind else {
+                panic!("the elbow is not a limited hinge")
+            };
+            // The forearm turns in the plane of the bent arm.
+            let along = |p: &Part| quat(p.rotation) * V::Y;
+            let axis = quat(upper.rotation) * vec(axis_b);
+            assert!(axis.dot(along(lower)).abs() < 1e-5 && axis.dot(along(upper)).abs() < 1e-5, "{hand:?}");
+            // From 0.05 rad past straight to 2.5 rad of flexion, or as far as
+            // the rest pose is folded.
+            assert!((2.549..3.2).contains(&(high - low)), "{hand:?}: {low} to {high}");
+        }
+        let mut w = Physics::new(PhysicsConfig { gravity: [0.; 3], ..Default::default() }).unwrap();
+        doll.install(&mut w, [0.; 3], IDENTITY, true).unwrap();
+        w.validate().unwrap();
+        let (angle, gap) = violation(&w);
+        assert!(angle < 1e-5 && gap < 1e-5, "{hand:?} violates limits by {angle} rad, {gap} m");
+    }
+}
+
 /// Steps to tumble down, a ragdoll waiting disabled, and a crate.
 fn scene() -> (Physics, Ragdoll, Vec<Bone>) {
     let bones = skeleton();

@@ -203,6 +203,9 @@ impl Default for Options {
     }
 }
 
+/// Cosine of the bend from which a knee or elbow counts as bent at rest, 14°.
+const BENT_AT_REST: f64 = 0.97;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Part {
@@ -784,8 +787,14 @@ impl Ragdoll {
                 };
                 let hinge = |bend: V, low: f32, high: f32| {
                     // Flexion turns the child about this axis. Zero is a
-                    // straight limb, whatever bend the rest pose has.
-                    let axis = limb.dir.cross(bend).try_normalize().unwrap_or(forward.cross(up));
+                    // straight limb, whatever bend the rest pose has. A limb
+                    // that is plainly bent at rest, such as an arm holding
+                    // something across the chest, shows its own axis.
+                    let shown = (limb.dir.dot(s.dir) < BENT_AT_REST).then(|| limb.dir.cross(s.dir).try_normalize());
+                    let axis = shown
+                        .flatten()
+                        .or_else(|| limb.dir.cross(bend).try_normalize())
+                        .unwrap_or(forward.cross(up));
                     let (axis_a, axis_b) = (local(rotation, axis), local(qp, axis));
                     let rest = Frames::new(rotation, qp, axis_a, axis_b).hinge();
                     // Through glam's portable libm, which gives one answer on
@@ -794,12 +803,23 @@ impl Ragdoll {
                     let bent = glam::DVec2::new(limb.dir.dot(s.dir), limb.dir.cross(s.dir).dot(axis)).to_angle();
                     let straight = (rest - bent) as f32;
                     let rest = rest as f32;
+                    // The same range a whole turn away, where it stays
+                    // within the ±2π that a joint accepts.
+                    let turn = std::f32::consts::TAU;
+                    let (low, high) = ((straight + low).min(rest), (straight + high).max(rest));
+                    let shift = if low < -turn {
+                        turn
+                    } else if high > turn {
+                        -turn
+                    } else {
+                        0.
+                    };
                     JointKind::Hinge {
                         axis_a,
                         axis_b,
                         motor_speed: 0.,
                         max_torque: 0.,
-                        limits: Some([(straight + low).min(rest), (straight + high).max(rest)]),
+                        limits: Some([low + shift, high + shift]),
                         spring: spring.map(|s| Spring { rest, ..s }),
                     }
                 };
