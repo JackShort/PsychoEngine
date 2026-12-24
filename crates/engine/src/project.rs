@@ -40,6 +40,36 @@ pub fn atomic(path:impl AsRef<Path>,data:impl AsRef<[u8]>)->Result<()> {
     f.write_all(data.as_ref())?;f.sync_all()?;drop(f);fs::rename(tmp,path)?;
     Ok(())
 }
+/// Write the generated files of a folder that is still being made. Nothing reads
+/// them before the folder is complete, so they get their names at once and reach
+/// the disk together. `atomic` waits for the drive once per file, which took
+/// minutes for a level with twenty thousand detail pages.
+pub(crate) fn fresh<B:AsRef<[u8]>+Sync>(files:&[(PathBuf,B)])->Result<()>{
+    let folders=files.iter().filter_map(|(path,_)|path.parent()).collect::<std::collections::BTreeSet<_>>();
+    for folder in folders{fs::create_dir_all(folder)?;}
+    crate::pack::each(files,|(path,data)|{
+        use std::io::Write;
+        let mut f=match fs::OpenOptions::new().create_new(true).write(true).open(path){
+            Ok(f)=>f,
+            Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>return atomic(path,data),
+            Err(e)=>return Err(e).with_context(||format!("write {}",path.display())),
+        };
+        f.write_all(data.as_ref())?;
+        #[cfg(target_os="macos")]
+        {
+            use std::os::fd::AsRawFd;
+            // Hands the file to the drive. `sync_all` would also empty the
+            // drive's own cache, which is needed only once, below.
+            ensure!(unsafe{libc::fsync(f.as_raw_fd())}==0,std::io::Error::last_os_error());
+        }
+        #[cfg(not(target_os="macos"))]
+        f.sync_all()?;
+        Ok(())
+    })?;
+    #[cfg(target_os="macos")]
+    if let Some((path,_))=files.last(){fs::File::open(path)?.sync_all()?;}
+    Ok(())
+}
 pub fn save_json(path:impl AsRef<Path>,data:&impl Serialize)->Result<()>{
     let mut text=serde_json::to_string_pretty(data)?;text.push('\n');atomic(path,text)
 }
@@ -55,6 +85,19 @@ pub fn canonical(path:impl AsRef<Path>)->std::io::Result<PathBuf>{
         return Ok(plain.into())
     }
     Ok(full)
+}
+#[test]
+fn fresh_files_arrive_whole_and_replace_what_is_there()->Result<()>{
+    let dir=std::env::temp_dir().join(format!("engine-fresh-{}",std::process::id()));
+    fs::create_dir_all(dir.join("a"))?;
+    fs::write(dir.join("a/3.bin"),b"an older and longer file")?;
+    let files=(0..500u32).map(|i|(dir.join(format!("{}/{i}.bin",if i%2==0{"b/c"}else{"a"})),i.to_le_bytes().repeat(i as usize))).collect::<Vec<_>>();
+    fresh(&files)?;
+    for (path,data) in &files{assert_eq!(&fs::read(path)?,data,"{}",path.display());}
+    assert_eq!(fs::read_dir(dir.join("a"))?.count(),250,"no temporary file is left");
+    fresh::<Vec<u8>>(&[])?;
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 #[test]
 fn canonical_paths_are_ordinary_and_name_the_same_folder(){
@@ -181,9 +224,9 @@ pub(crate) fn cook_scope_with(p:&Project,looks:Option<&world::levels::stream::Lo
         cooked.index.labels.retain(|&tag,_|tag<2000+shared as u32);
     }
     crate::surfaces::bake_with_models(root,p,&mut cooked.index,dir,visuals.materials)?;
-    for (meta,geom) in cooked.index.pages.iter().zip(&cooked.pages){
-        atomic(dir.join(format!("scenery/{}.mesh",meta.name)),geom)?;
-    }
+    let pages=cooked.index.pages.iter().zip(&cooked.pages)
+        .map(|(meta,geom)|(dir.join(format!("scenery/{}.mesh",meta.name)),geom)).collect::<Vec<_>>();
+    fresh(&pages)?;
     if let Some((sky,id))=p.game.environment.sky.as_ref().and_then(|s|s.asset.as_ref().map(|id|(s,id))){
         let source=crate::assets::bytes(root,&p.assets[id])?;
         let (base,background)=crate::radiance::package(&source,sky.filter)?;

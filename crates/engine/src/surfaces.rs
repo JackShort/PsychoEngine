@@ -397,9 +397,8 @@ pub fn import(root:&Path,p:&mut Project,a:&Value)->Result<Value>{
 fn write_pages(dir:&Path,slot:u32,flags:u32,stream:&[u8])->Result<Option<u32>>{
     let pages=material::tiled::stream_pages(stream).map_err(anyhow::Error::msg)?;
     let edge=material::tiled::check_pages(&pages,flags).map_err(anyhow::Error::msg)?;
-    for page in pages{
-        project::atomic(dir.join(material::tiled::page_file(slot,page.level,page.x,page.y)),page.bytes)?;
-    }
+    let files=pages.iter().map(|page|(dir.join(material::tiled::page_file(slot,page.level,page.x,page.y)),page.bytes)).collect::<Vec<_>>();
+    project::fresh(&files)?;
     Ok(edge)
 }
 pub fn bake(root:&Path,p:&Project,index:&mut art::scene::Manifest,dir:&Path)->Result<()>{

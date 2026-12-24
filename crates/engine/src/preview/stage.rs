@@ -159,6 +159,22 @@ fn touch_mtime(path: &Path) {
 }
 
 fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -> Result<()> {
+    let mut found = vec![];
+    list_files(base, dir, &mut found)?;
+    out.extend(pack::each(&found, |(rel, path)| {
+        let data = fs::read(path)?;
+        Ok((
+            rel.clone(),
+            CachedFile {
+                bytes: data.len() as u64,
+                sha256: pack::sha(&data),
+            },
+        ))
+    })?);
+    Ok(())
+}
+
+fn list_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -172,7 +188,7 @@ fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -
         let meta = fs::symlink_metadata(&path)?;
         ensure!(!meta.file_type().is_symlink(), "unexpected symlink in cooked stage");
         if meta.file_type().is_dir() {
-            walk_files(base, &path, out)?;
+            list_files(base, &path, out)?;
         } else if meta.file_type().is_file() {
             let rel = path
                 .strip_prefix(base)
@@ -181,14 +197,7 @@ fn walk_files(base: &Path, dir: &Path, out: &mut BTreeMap<String, CachedFile>) -
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            let data = fs::read(&path)?;
-            out.insert(
-                rel,
-                CachedFile {
-                    bytes: data.len() as u64,
-                    sha256: pack::sha(&data),
-                },
-            );
+            out.push((rel, path));
         }
     }
     Ok(())

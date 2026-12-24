@@ -134,6 +134,8 @@ impl Budget {
 pub(crate) struct Models {
     uses: BTreeMap<String, Use>,
     clustered_candidates: BTreeSet<String>,
+    /// Forests built ahead by `draft_all`, one entry per piece.
+    drafts: BTreeMap<String, Vec<Option<Draft>>>,
     budget: Budget,
     max_vertices: usize,
     max_indices: usize,
@@ -225,7 +227,68 @@ impl Models {
                 }
             }
         }
-        Self { uses, clustered_candidates, budget, max_vertices, max_indices, dense_triangles }
+        let mut out = Self {
+            uses,
+            clustered_candidates,
+            drafts: BTreeMap::new(),
+            budget,
+            max_vertices,
+            max_indices,
+            dense_triangles,
+        };
+        out.draft_all(p, models);
+        out
+    }
+
+    /// The triangles and coarse target that one piece's forest starts from.
+    fn piece_source(data: &Imported, i: usize) -> (&[ModelVertex], &[u32], usize) {
+        let (piece, detail) = (&data.model.pieces[i], &data.model.detail);
+        let source = if detail.is_some() { &data.detail } else { &data.stream };
+        let [first, count] = detail.as_ref().map_or([piece.first, piece.count], |d| d.ranges[i]);
+        let input = &source.indices[first as usize..(first + count) as usize];
+        let coarse = if detail.is_some() { piece.count as usize / 3 } else { input.len() / 30 };
+        (&source.vertices, input, coarse)
+    }
+    fn draft(data: &Imported, i: usize, settings: Settings) -> Option<Draft> {
+        let (vertices, input, coarse) = Self::piece_source(data, i);
+        let piece = &data.model.pieces[i];
+        let settings = Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings };
+        builder::build(vertices, input, coarse, settings, 0, i as u32)
+    }
+    /// Building a forest takes nearly all the time of a cook and depends on
+    /// its own piece alone. Pages and budgets depend on the order, so `cook`
+    /// still assigns them one model after another.
+    fn draft_all(&mut self, p: &world::Project, models: &BTreeMap<String, Imported>) {
+        let mut jobs = vec![];
+        for name in &self.clustered_candidates {
+            let (Some(data), Some(asset)) = (models.get(name), p.assets.get(name)) else { continue };
+            let Ok(Some(settings)) = Settings::resolve(&asset.settings) else { continue };
+            if is_auto(&asset.settings)
+                && (Self::source_triangles(data) < ADVICE_MODEL_TRIANGLES || self.dense_triangles < ADVICE_SCENE_TRIANGLES)
+            {
+                continue;
+            }
+            self.drafts.insert(name.clone(), data.model.pieces.iter().map(|_| None).collect());
+            jobs.extend((0..data.model.pieces.len()).map(|i| (name, data, i, settings)));
+        }
+        // Largest first, so that no thread starts on one when the rest are done.
+        jobs.sort_by_key(|&(_, data, i, _)| std::cmp::Reverse(Self::piece_source(data, i).1.len()));
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(jobs.len());
+        let built = std::thread::scope(|scope| {
+            let work = || {
+                let mut out = vec![];
+                while let Some(&(name, data, i, settings)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    out.push((name.clone(), i, Self::draft(data, i, settings)));
+                }
+                out
+            };
+            let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            threads.into_iter().flat_map(|t| t.join().expect("a cluster builder thread panicked")).collect::<Vec<_>>()
+        });
+        for (name, i, draft) in built {
+            self.drafts.get_mut(&name).unwrap()[i] = draft;
+        }
     }
 
     /// The placement verdict alone, before any mesh is examined.
@@ -248,6 +311,7 @@ impl Models {
         pages: &mut BTreeMap<u32, Stream>,
     ) -> Result<&'static str, String> {
         let was_candidate = self.clustered_candidates.remove(name);
+        let drafts = self.drafts.remove(name);
         let reason = self.cook_inner(
             name,
             settings,
@@ -258,6 +322,7 @@ impl Models {
             groups,
             pages,
             was_candidate,
+            drafts,
         )?;
         if reason != "clustered" && was_candidate {
             self.budget.vertices += data.stream.vertices.len() + data.detail.vertices.len();
@@ -278,6 +343,7 @@ impl Models {
         groups: &mut Vec<Group>,
         pages: &mut BTreeMap<u32, Stream>,
         was_candidate: bool,
+        mut drafts: Option<Vec<Option<Draft>>>,
     ) -> Result<&'static str, String> {
         // Clusters are a per-model choice, off unless the settings ask. The
         // cooker cannot see cameras or how large a model appears, so it
@@ -320,22 +386,15 @@ impl Models {
         budget.support.start_asset(settings_value.near_support_kib * 1024);
         let vertices = &source.vertices;
         for (i, piece) in model.pieces.iter().enumerate() {
-            let [first, count] = model
-                .detail
-                .as_ref()
-                .map_or([piece.first, piece.count], |d| d.ranges[i]);
-            let input = &source.indices[first as usize..(first + count) as usize];
-            let coarse = if model.detail.is_some() {
-                piece.count as usize / 3
-            } else {
-                input.len() / 30
+            let draft = match &mut drafts {
+                Some(ready) => ready[i].take(),
+                None => Self::draft(data, i, settings_value),
             };
-            let Some(mut draft) =
-                builder::build(vertices, input, coarse, Settings { skinned: piece.skin.is_some(), cutout: piece.material.cutoff > 0., ..settings_value }, slot, i as u32)
-            else {
-                ranges.push(foundation.append(vertices, input));
+            let Some(mut draft) = draft else {
+                ranges.push(foundation.append(vertices, Self::piece_source(data, i).1));
                 continue;
             };
+            draft.group.slot = slot;
             if !budget.reserve(&draft.group, u.placements) {
                 return Ok("placed buffer budget");
             }

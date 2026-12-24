@@ -883,6 +883,51 @@ fn static_opaque_parts_are_traced_and_flag_their_proxies() {
     }
 }
 
+/// Vertex colours tint the boxes that stand for a model as they tint its
+/// triangles. A program that blends with what lies behind it, whose vertices
+/// may carry masks, neither returns light nor stops it.
+#[test]
+fn bounced_light_takes_paint_from_vertices_and_passes_through_blended_programs() {
+    let mut p = project(json!([
+        {"id":"wall","name":"Wall","components":{"Visual":{"kind":"model","asset":"shape","material":"paint"}}},
+        {"id":"haze","name":"Haze","components":{"Visual":{"kind":"model","asset":"shape","material":"haze"}}},
+        {"id":"lit","name":"Lit","components":{"Visual":{"kind":"model","asset":"shape","material":"haze","emission":2}}}
+    ]));
+    let program = |blend| world::materials::MaterialAsset {
+        blend,
+        surface: Some("var o = oe_surface(p); return o;".into()),
+        ..Default::default()
+    };
+    p.materials.insert("paint".into(), program(world::materials::BlendMode::Opaque));
+    p.materials.insert("haze".into(), program(world::materials::BlendMode::Translucent));
+    let mut m = Manifest::default();
+    let mut g = Stream::default();
+    triangle(&mut m, &mut g, "shape");
+    // One corner in three is black: the mean is taken in linear light.
+    for (v, c) in g.vertices.iter_mut().zip([[128, 64, 0, 255], [128, 64, 0, 255], [0, 0, 0, 255]]) {
+        v.color = c;
+    }
+    m.visuals.slots = vec![0, 0, 0];
+    let mut plan = Planner::new(&p, &m, &mut g).unwrap();
+    let library = plan.trace(&m.visuals, &art::trace::Cooked::default(), &g, crate::traced::VISUAL_ROWS);
+    assert_eq!(library.instances.len(), 1);
+    assert_eq!(plan.roots.iter().map(|r| r.parts[0].traced[0]).collect::<Vec<_>>(), [true, false, false]);
+    plan.extract(&m.visuals, &camera(), 0., true, true, 128, None, |_| None);
+    let tag = |id: &str| plan.roots.iter().find(|r| r.id == id).unwrap().tag as f32;
+    let boxes = |id: &str| plan.proxies.iter().filter(|b| b.min[3] == tag(id)).collect::<Vec<_>>();
+    let [wall] = boxes("wall")[..] else { panic!("one box stands for the wall") };
+    let want = vec3(128., 64., 0.) / 255.;
+    let got = Vec3::from_slice(&wall.albedo);
+    assert!(got.distance(want * want * 2. / 3.) < 1e-4, "{got}");
+    assert!(boxes("haze").is_empty());
+    // One that glows still lights what is around it.
+    assert_eq!(boxes("lit").len(), 1);
+    let mut base = scene::Geometry { visuals: g, ..Default::default() };
+    p.scene.entities.remove(0);
+    m.visuals.slots = vec![0, 0];
+    assert!(art::trace::cook(&p, &m.visuals, &mut base).models.is_empty());
+}
+
 #[test]
 fn textured_traced_models_enrich_triangle_albedo_per_uv_region() {
     let p = project(json!([
