@@ -1,3 +1,6 @@
+//! The command line and MCP host. A program names its plugins and calls [`launch`]:
+//! `src/bin/engine.rs` with all of the engine's own, and the one that
+//! `pe build --custom --target pe` writes with a game's.
 use anyhow::{Result,Context,ensure,bail};
 use engine::{desktop,error::{self,Args},jobs,mcp::Bridge,pack,project,registry::{self,read_file},service::{Service,GRANTS},transport::{self,Client}};
 use serde_json::{Value,json};
@@ -59,7 +62,48 @@ Pass --root DIR, --actor NAME or --grants read,stage,commit,execute to narrow a 
   pe unpin                              Use the active version in this game
 "#;
 
-fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<Value>>{
+/// What a custom build links.
+fn linked(package:&str)->Value{
+    json!({"target":"pe","package":package,"engine":engine::VERSION,"api":world::ENGINE_API,"schema":&*registry::DIGEST,
+        "simPlugins":world::plugin::global_sim_registry().ids(),"authorPlugins":engine::plugin::global_author_registry().ids()})
+}
+
+/// The commands that belong to a plugin crate rather than to the engine. A custom build
+/// without that crate says so.
+#[cfg(feature="network")]
+fn network(command:&str,args:&[String])->Result<()>{
+    match command{
+        "relay"=>pe_network::run_relay_cli(args),
+        "host"=>pe_network::run_host_cli(args),
+        "mesh"=>pe_network::run_mesh_cli(args),
+        "proxy"=>pe_network::run_proxy_cli(args),
+        _=>{ensure!(args.is_empty(),"invalid network worker");pe_network::serve()}
+    }
+}
+#[cfg(not(feature="network"))]
+fn network(command:&str,_:&[String])->Result<()>{
+    bail!("this program was built without the network plugin, which pe {command} needs. Add it with --plugins")
+}
+#[cfg(feature="importers")]
+fn accept_fab(client:&Client,data:&Value)->Result<Value>{
+    let (db,s)=client.service.connect(data.text("session")?)?;
+    s.require("acquire")?;
+    eprintln!("Project {}\n{}",db.root.display(),pe_importers::fab::ACCEPT);
+    let answer=if let Some(s)=data.opt("answer"){s.to_string()}else{let mut line=String::new();io::stdin().read_line(&mut line)?;line};
+    ensure!(matches!(answer.trim().to_lowercase().as_str(),"yes"|"i agree")||answer.trim()==pe_importers::fab::ACCEPT,"acceptance was not recorded");
+    pe_importers::fab::consent(&db.root,&s.actor,pe_importers::fab::ACCEPT)
+}
+#[cfg(not(feature="importers"))]
+fn accept_fab(_:&Client,_:&Value)->Result<Value>{
+    bail!("this program was built without the importers plugin, which fab.accept needs. Add it with --plugins")
+}
+
+fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool,package:Option<&str>)->Result<Option<Value>>{
+    if let Some(name)=package&&raw.first().is_some_and(|x|x=="--plugins"||x=="plugins"){
+        *op="plugins".into();
+        *pretty=raw.iter().any(|s|s=="--pretty");
+        return Ok(Some(linked(name)))
+    }
     if raw.as_slice()==["__audio"]{
         engine::audio::isolated::serve()?;return Ok(None)
     }
@@ -107,24 +151,9 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         }
         op.clear();
     }
-    if raw.first().is_some_and(|x|x=="__network"){
-        ensure!(raw.len()==1,"invalid network worker");
-        pe_network::serve()?;return Ok(None)
-    }
-    if raw.first().is_some_and(|x|x=="relay"){
-        pe_network::run_relay_cli(&raw[1..])?;return Ok(None)
-    }
-    if raw.first().is_some_and(|x|x=="host"){
-        *op="host".to_owned();
-        pe_network::run_host_cli(&raw[1..])?;return Ok(None)
-    }
-    if raw.first().is_some_and(|x|x=="mesh"){
-        *op="mesh".to_owned();
-        pe_network::run_mesh_cli(&raw[1..])?;return Ok(None)
-    }
-    if raw.first().is_some_and(|x|x=="proxy"){
-        *op="proxy".to_owned();
-        pe_network::run_proxy_cli(&raw[1..])?;return Ok(None)
+    if let Some(command)=raw.first().filter(|x|matches!(x.as_str(),"__network"|"relay"|"host"|"mesh"|"proxy")).cloned(){
+        if command!="__network"{*op=command.clone();}
+        network(&command,&raw[1..])?;return Ok(None)
     }
     if raw.first().is_some_and(|x|x=="__worker"){
         ensure!(raw.len()==6,"invalid build worker");
@@ -137,7 +166,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     let mut client=Client{service:Service::local(),socket:env::var_os("ENGINE_SOCKET").map(PathBuf::from)};
     let parsed=match registry::parse_cli(raw,op,pretty)?{
         registry::CliAction::Help=>{print!("{HELP}");return Ok(None)}
-        registry::CliAction::Version=>return Ok(Some(json!({"engine":engine::VERSION,"api":world::ENGINE_API,"schema":&*registry::DIGEST}))),
+        registry::CliAction::Version=>return Ok(Some(package.map(linked).unwrap_or_else(||json!({"engine":engine::VERSION,"api":world::ENGINE_API,"schema":&*registry::DIGEST})))),
         registry::CliAction::Run(run)=>run,
     };
     if let Some(scope)=parsed.scope{client.service.scope=Some(scope);}
@@ -145,7 +174,10 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
     if let Some(socket)=parsed.socket{client.socket=Some(socket);}
     if let Some(allowed)=parsed.allowed{client.service.allowed=allowed;}
     let data=parsed.data;let domains=parsed.domains;let output=parsed.output;
-    if op.is_empty(){print!("{HELP}");return Ok(None)}
+    if op.is_empty(){
+        if let Some(name)=package{return Ok(Some(linked(name)))}
+        print!("{HELP}");return Ok(None)
+    }
     if client.socket.is_some()&&op!="daemon"{
         ensure!(client.service.scope.is_none()&&client.service.allowed.len()==GRANTS.len(),"configure scope and grants on the daemon")
     }
@@ -190,12 +222,7 @@ fn execute(mut raw:Vec<String>,op:&mut String,pretty:&mut bool)->Result<Option<V
         }
         "fab.accept"=>{
             ensure!(client.socket.is_none(),"record agreement with the local CLI");
-            let (db,s)=client.service.connect(data.text("session")?)?;
-            s.require("acquire")?;
-            eprintln!("Project {}\n{}",db.root.display(),pe_importers::fab::ACCEPT);
-            let answer=if let Some(s)=data.opt("answer"){s.to_string()}else{let mut line=String::new();io::stdin().read_line(&mut line)?;line};
-            ensure!(matches!(answer.trim().to_lowercase().as_str(),"yes"|"i agree")||answer.trim()==pe_importers::fab::ACCEPT,"acceptance was not recorded");
-            Ok(Some(pe_importers::fab::consent(&db.root,&s.actor,pe_importers::fab::ACCEPT)?))
+            Ok(Some(accept_fab(&client,&data)?))
         }
         "play"=>{
             ensure!(client.socket.is_none(),"use runtime.open over a daemon socket");
@@ -341,38 +368,17 @@ fn keep_output_from_workers(){
     }
 }
 
-/// Register all compiled-in Tier 1 plugins (`SimPlugin`, `AuthorPlugin`, etc.)
-/// once at CLI startup before command discovery or dispatch.
-fn register_plugins(){
-    pe_atmosphere::register_all();
-    pe_ocean::register_all();
-    pe_vfx::register_all();
-    pe_animation::register_all();
-    pe_cloth::register_all();
-    pe_fluids::register_all();
-    pe_vegetation::register_all();
-    pe_audio::register_all();
-    pe_vehicles::register_all();
-    pe_destruction::register_all();
-    pe_crowds::register_all();
-    pe_network::register_all();
-    pe_cinema::register_all();
-    pe_navigation::register_all();
-    pe_npc::register_all();
-    pe_pcg::register_all();
-    pe_ui::register_all();
-    pe_importers::register_all();
-    pe_terrain::register_all();
-}
-
-fn main(){
+/// Runs one command of the command line, with the plugins that `register` adds. A custom
+/// build gives the name of its package, and answers `--plugins`, `--version` and a call
+/// without a command with what it links.
+pub fn launch(register:fn(),package:Option<&str>){
     engine::checkpoint::pin();
-    register_plugins();
+    register();
     #[cfg(windows)]
     keep_output_from_workers();
     jobs::enable_cli_workers();
     let mut op=String::new();let mut pretty=false;
-    let result=execute(env::args().skip(1).collect(),&mut op,&mut pretty);
+    let result=execute(env::args().skip(1).collect(),&mut op,&mut pretty,package);
     let failed=result.is_err();
     let data=match result{Ok(None)=>return,Ok(Some(v))=>v,Err(e)=>error::message(&op,&e)};
     let mut out=io::stdout().lock();

@@ -396,8 +396,7 @@ fn no_plugins_minimal_web_and_dotted_json_targets() {
         json!(["character-animation", "ocean"])
     );
     let pe_toml = fs::read_to_string(pe_out.join("Cargo.toml")).unwrap();
-    assert!(pe_toml.contains("crates/engine"));
-    assert!(pe_toml.contains("features = [\"compiler\"]"));
+    assert!(pe_toml.contains("crates/pe\", default-features = false, features = [] }"));
     assert!(pe_toml.contains("pe-animation = {"));
     assert!(pe_toml.contains("pe-ocean = {"));
     assert!(pe_toml.contains("features = [\"author\"]"));
@@ -581,10 +580,9 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
         String::from_utf8_lossy(&web_check_out.stderr)
     );
 
-    // 3. Generate a custom `pe` crate with `ocean` + `my_custom_plugin` and verify
-    //    it passes `cargo check --offline` cleanly with zero `render`/`wgpu` deps!
+    // 3. The same for `pe` with `ocean` + `my_custom_plugin`, and none of the renderer.
     let pe_out = tmp.0.join("custom-pe-ext");
-    run_pe_ok(
+    let built = run_pe_ok(
         &tmp.0,
         &[
             "build",
@@ -597,20 +595,73 @@ fn third_party_sim_plugin_generates_and_compiles_offline_end_to_end() {
             "ocean",
             "--add-plugin",
             &add_spec,
+            "--compile",
+            "--offline",
         ],
     );
-    let mut check_pe = Command::new("cargo");
-    check_pe
+    let program = PathBuf::from(built["build"]["artifact"].as_str().unwrap());
+    let tree = Command::new("cargo")
         .current_dir(&pe_out)
-        .env("CARGO_NET_OFFLINE", "true")
-        .args(["check", "--offline"]);
-    let pe_check_out = check_pe.output().unwrap();
-    assert!(
-        pe_check_out.status.success(),
-        "offline pe cargo check failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&pe_check_out.stdout),
-        String::from_utf8_lossy(&pe_check_out.stderr)
-    );
+        .args(["tree", "--offline", "--prefix", "none"])
+        .output()
+        .unwrap();
+    let tree = String::from_utf8_lossy(&tree.stdout);
+    assert!(tree.contains("pe-ocean v") && !tree.contains("wgpu v") && !tree.contains("pe-network v"), "{tree}");
+
+    // It is the engine's own command line: what it links, what it lacks, and every other command.
+    let state = tmp.0.join("custom-state");
+    let run = |args: &[&str]| {
+        let out = Command::new(&program)
+            .current_dir(&tmp.0)
+            .env("ENGINE_STATE", &state)
+            .env_remove("ENGINE_SOCKET")
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        serde_json::from_str::<Value>(&said).unwrap_or_else(|_| panic!("{args:?}: {said}{out:?}"))
+    };
+    for args in [&["--plugins"][..], &["--version"], &[]] {
+        let linked = run(args);
+        assert_eq!(linked["target"], json!("pe"), "{args:?}: {linked}");
+        assert!(linked["simPlugins"].as_array().unwrap().contains(&json!("my_custom_plugin")), "{linked}");
+    }
+    let relay = run(&["relay"]);
+    assert!(relay["message"].as_str().unwrap().contains("without the network plugin"), "{relay}");
+    assert!(run(&["doctor"]).get("browser").is_some());
+    // A recording is decoded by a second process of the same program.
+    let game = tmp.0.join("recording");
+    run(&["project.create", "--path", game.to_str().unwrap(), "--template", "blank", "--key", "create"]);
+    fs::create_dir_all(game.join("assets")).unwrap();
+    fs::write(game.join("assets/tone.wav"), wav(4800)).unwrap();
+    let opened = run(&["session.open", "--project", game.to_str().unwrap(), "--key", "open"]);
+    let session = opened["session"].as_str().unwrap();
+    let import = json!({"session":session,"base":opened["revision"],"requestKey":"import","id":"tone","path":"assets/tone.wav",
+        "settings":{"cue":"tone"},"distribute":true,"author":"Test","license":"CC0"});
+    let imported = run(&["asset.import", &import.to_string()]);
+    assert!(imported.get("code").is_none(), "{imported}");
+}
+
+/// A quiet tone in 48 kHz mono PCM16.
+fn wav(samples: u32) -> Vec<u8> {
+    let bytes = samples * 2;
+    let mut out = Vec::new();
+    out.extend(b"RIFF");
+    out.extend((36 + bytes).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    for half in [1u16, 1] {
+        out.extend(half.to_le_bytes());
+    }
+    out.extend(48_000u32.to_le_bytes());
+    out.extend(96_000u32.to_le_bytes());
+    for half in [2u16, 16] {
+        out.extend(half.to_le_bytes());
+    }
+    out.extend(b"data");
+    out.extend(bytes.to_le_bytes());
+    out.extend((0..samples).flat_map(|i| (((i as f32 * 0.06).sin() * 6000.0) as i16).to_le_bytes()));
+    out
 }
 
 #[test]

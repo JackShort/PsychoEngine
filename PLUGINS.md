@@ -78,11 +78,15 @@ author = ["dep:engine", "dep:anyhow", "dep:sha2"]  # CLI/MCP authoring commands,
 
 `--target desktop` makes the whole desktop player: `crates/desktop` is a library whose `launch(register_plugins)` runs it, and both the stock `psychoengine-player` and a custom build call it with their own plugins. The result opens a game window, exports with `export.native` and serves previews (`--preview-worker`) exactly like the stock one. `--plugins` and `--about` make it list what it links. Give the project's own crates with `--add-plugin crate=path`, and build all three targets with the same list: `pe` checks and cooks the project, `web` and `desktop` play it.
 
+`--target pe` makes the whole command line in the same way: `crates/pe` is a library whose `launch(register_plugins, package)` runs it, for the engine's own `pe` and for a custom build. Every command works, so the result can import, cook, play and export the project. Leave out `network` and there is no `pe relay`, `host`, `mesh` or `proxy`; leave out `importers` and there is no `fab.accept`. `--plugins`, `--version` and a call without a command list what it links.
+
+A `--release` build holds no path of the computer it was made on. Rust writes source paths into panic messages, so the builder names the engine `/psychoengine`, a plugin `/plugins/NAME`, the generated crate `/game` and the Cargo, toolchain, target and home folders `/cargo`, `/rustup`, `/build` and `/user`. Flags that are already in the environment stay.
+
 ### Static registration in engine targets
 
 Each plugin crate exposes `register_sim()`, `#[cfg(feature = "render")] register_render()`, `#[cfg(feature = "author")] register_author()`, and a convenience `register_all()` helper. Engine binaries register all compiled workspace plugins once at startup via their `register_plugins()` entry point:
 
-- **`crates/pe`** (`crates/pe/src/main.rs`): Enables `author` features (100% `wgpu`-free CLI, daemon, MCP, simulation, and offline cooking; headless GPU previews and `pe-terrain` WGSL compute erosion run on the warm `psychoengine-player --preview-worker` binary).
+- **`crates/pe`** (`crates/pe/src/lib.rs`): Enables `author` features (100% `wgpu`-free CLI, daemon, MCP, simulation, and offline cooking; headless GPU previews and `pe-terrain` WGSL compute erosion run on the warm `psychoengine-player --preview-worker` binary).
 - **`crates/desktop`** (`crates/desktop/src/bin/psychoengine-player.rs`, a thin program around the library in `src/lib.rs`): Enables `render` feature (standalone native Metal/Vulkan/D3D12 desktop player and warm headless preview/compute worker).
 - **`crates/player`** (`crates/player/src/lib.rs`): Enables `render` feature (exported `wasm32-unknown-unknown` WebGPU browser player).
 
