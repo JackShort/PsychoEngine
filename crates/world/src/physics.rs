@@ -1057,6 +1057,10 @@ struct Snapshot {
     /// Omitted when unconstrained (`UNLIMITED_COUNT`) to preserve v1 checkpoint byte parity.
     #[serde(default, rename = "bodyLimit", skip_serializing_if = "Option::is_none")]
     body_limit: Option<usize>,
+    /// Optional project-configured limit on overlapping pairs
+    /// (`game.budgets.world.pairs`). Omitted when it follows the body count.
+    #[serde(default, rename = "pairLimit", skip_serializing_if = "Option::is_none")]
+    pair_limit: Option<usize>,
     /// Derived non-serialized two-tree BVH broadphase cache. Ignored by serde
     /// and `PartialEq`, and reset to empty on `Clone`.
     #[serde(skip)]
@@ -1066,6 +1070,17 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// Every pair takes up to 4 kB, and bodies in one spot make a pair of every
+    /// two of them. Bodies that lie on each other make only a few pairs each,
+    /// so 64 for every body leaves them far below it.
+    fn most_pairs(&self) -> usize {
+        self.pair_limit.unwrap_or_else(|| {
+            self.bodies
+                .len()
+                .saturating_mul(64)
+                .max(crate::budgets::DEFAULT_WORLD_PAIRS)
+        })
+    }
     /// Look up a cached warm-start manifold by canonical pair `(a, b)`.
     #[allow(dead_code)]
     fn cached_manifold(&self, a: &str, b: &str) -> Option<&CachedManifold> {
@@ -1118,6 +1133,16 @@ impl Physics {
     /// more to notice when there are too many.
     pub fn most_hits(&self) -> usize {
         self.max_bodies().saturating_add(1)
+    }
+    /// Set the limit on overlapping pairs in one tick. None lets it follow the
+    /// number of bodies, see [`Physics::most_pairs`].
+    pub fn limit_pairs(mut self, pairs: Option<usize>) -> Self {
+        self.0.pair_limit = pairs;
+        self
+    }
+    /// Most pairs of overlapping bodies in one tick.
+    pub fn most_pairs(&self) -> usize {
+        self.0.most_pairs()
     }
     pub fn max_bodies(&self) -> usize {
         self.0.body_limit.unwrap_or(crate::budgets::UNLIMITED_COUNT)

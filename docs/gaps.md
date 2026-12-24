@@ -189,7 +189,6 @@ What a solution needs, read from the code and not tried:
 
 ### Speed of rigid bodies
 
-- **Many bodies in one spot can take all memory.** *Owner: Claude (Mac), in progress.* Since pairs and contacts have no limit of their own, memory and time grow with the square of the bodies that overlap. Spawning into one place by mistake is enough. Measured on the Windows laptop, all bodies in one spot: 500 spheres take 0.2 GB and 0.18 s for the first tick, 1,000 take 0.8 GB and 0.57 s, 2,000 take 3.4 GB and 2.7 s, and their save is 273 MB. 1,000 boxes take 1.8 GB, and 2,000 passed 6 GB before their first tick was done. By the same growth the 8,192 bodies that are allowed by default would need some 57 GB as spheres. Solid bodies push each other apart, so only the first ticks are slow, but 2,000 sensors take 1.3 s in every tick. Before, such a tick ended with an error above 65,536 pairs, which is about 363 bodies in one spot. A limit on pairs in the project's budgets, high by default and open to being raised, would turn this back into an error with a name. *Decision, then small.*
 - **Chains, nets and piles of ragdolls cost more than before the new contact solver.** *Owner: Claude (Windows), in progress: keeping each joint's inverted matrix for a substep, and solving groups without loops directly.* An island now ends its passes over joints once they change little. On a Windows laptop at 2.8 GHz with other builds running, `7d2f91e9` against `e448c704` and this state, in ms a tick:
 
   | Scene | 1 thread: old, before, now | 16 threads: old, before, now |

@@ -52,6 +52,10 @@ pub const DEFAULT_AUDIO_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_AUDIO_MAX_STREAM_BYTES: u64 = 48 * 1024 * 1024;
 pub const DEFAULT_AUDIO_MAX_SECONDS: u64 = 180;
 
+/// Pairs of overlapping bodies that every world may have in one tick. Without a
+/// budget of its own a project gets this many, or 64 for each body if that is more.
+pub const DEFAULT_WORLD_PAIRS: usize = 64 * DEFAULT_WORLD_BODIES;
+
 /// Overflow-safe upper bound for `usize` counts across both 32-bit Wasm and 64-bit native.
 pub const SAFE_MAX_COUNT: usize = (u32::MAX / 2) as usize;
 /// Overflow-safe upper bound for `u32` counts.
@@ -242,6 +246,9 @@ pub struct WorldBudgets {
     pub entities: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bodies: Option<usize>,
+    /// Pairs of bodies that may overlap in one tick.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -333,6 +340,8 @@ pub struct ResolvedSimulationBudgets {
 pub struct ResolvedWorldBudgets {
     pub entities: usize,
     pub bodies: usize,
+    /// None follows the number of bodies.
+    pub pairs: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -400,6 +409,7 @@ impl Default for ResolvedWorldBudgets {
         Self {
             entities: UNLIMITED_COUNT,
             bodies: UNLIMITED_COUNT,
+            pairs: None,
         }
     }
 }
@@ -497,6 +507,7 @@ impl ResolvedBudgets {
             world: ResolvedWorldBudgets {
                 entities: DEFAULT_WORLD_ENTITIES,
                 bodies: DEFAULT_WORLD_BODIES,
+                pairs: None,
             },
             geometry: ResolvedGeometryBudgets {
                 vertices: DEFAULT_GEOMETRY_VERTICES,
@@ -535,6 +546,7 @@ impl ResolvedBudgets {
                 world: ResolvedWorldBudgets {
                     entities: DEFAULT_WORLD_ENTITIES,
                     bodies: DEFAULT_WORLD_BODIES,
+                    pairs: None,
                 },
                 geometry: ResolvedGeometryBudgets {
                     vertices: MAX_GEOMETRY_VERTICES,
@@ -770,6 +782,9 @@ impl Budgets {
             }
             if let Some(v) = world.bodies {
                 out.world.bodies = check_count("game.budgets.world.bodies", v)?;
+            }
+            if let Some(v) = world.pairs {
+                out.world.pairs = Some(check_count("game.budgets.world.pairs", v)?);
             }
         }
         if let Some(geom) = &self.geometry {
@@ -1180,7 +1195,7 @@ mod tests {
         let cranked: Budgets = serde_json::from_value(json!({
             "target": "native",
             "simulation": { "sdkSlots": 100000, "receivingActors": 20000, "actorChanges": 20000 },
-            "world": { "entities": 500000, "bodies": 200000 },
+            "world": { "entities": 500000, "bodies": 200000, "pairs": 9000000 },
             "geometry": { "vertices": 100000000, "indices": 250000000 },
             "particles": { "emitters": 16384, "slots": 4000000, "perEmitter": 1000000 },
             "assets": { "maxFileBytes": 1073741824u64, "maxAudioDecodedBytes": 1073741824u64 },
@@ -1191,6 +1206,7 @@ mod tests {
         assert_eq!(r.simulation.sdk_slots, 100_000);
         assert_eq!(r.world.entities, 500_000);
         assert_eq!(r.world.bodies, 200_000);
+        assert_eq!(r.world.pairs, Some(9_000_000));
         assert_eq!(r.geometry.vertices, 100_000_000);
         assert_eq!(r.assets.max_file_bytes, 1024 * 1024 * 1024);
         // totalBytes stays unconstrained unless explicitly tightened below maxFileBytes.
@@ -1218,6 +1234,7 @@ mod tests {
             json!({"simulation": {"actorChanges": 0}}),
             json!({"world": {"entities": 0}}),
             json!({"world": {"bodies": 0}}),
+            json!({"world": {"pairs": 0}}),
             json!({"geometry": {"vertices": 0}}),
             json!({"geometry": {"indices": 0}}),
             json!({"particles": {"emitters": 0}}),
@@ -1423,6 +1440,7 @@ mod tests {
                 world: Some(WorldBudgets {
                     entities: Some(4),
                     bodies: Some(2),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }),
@@ -1451,7 +1469,7 @@ mod tests {
         // Default Physics omits bodyLimit from serialized checkpoint for v1 parity.
         let def = crate::Physics::new(crate::PhysicsConfig::default()).unwrap();
         let def_wire = serde_json::to_string(&def).unwrap();
-        assert!(!def_wire.contains("bodyLimit"), "{def_wire}");
+        assert!(!def_wire.contains("bodyLimit") && !def_wire.contains("pairLimit"), "{def_wire}");
     }
 
     #[test]

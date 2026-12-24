@@ -957,7 +957,7 @@ mod tests{
             {"op":"prefab.pool","prefab":"spark","count":600,"prefix":"sp"}
         ]}))?;
         assert!(p.by_id("sp--599").is_some());
-        p.game.budgets=Some(world::Budgets{world:Some(world::WorldBudgets{entities:Some(10),bodies:None}),..Default::default()});
+        p.game.budgets=Some(world::Budgets{world:Some(world::WorldBudgets{entities:Some(10),..Default::default()}),..Default::default()});
         assert!(apply(&mut p,&json!({"op":"prefab.pool","prefab":"spark","count":11,"prefix":"over"})).is_err());
         Ok(())
     }

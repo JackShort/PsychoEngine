@@ -887,7 +887,7 @@ impl Arcade{
                 grade:lens.grade,optics:lens.optics,arm:None,roll:0.,focus:0.,cut:true}
         })).ok_or("a scripted world needs an opening Camera")?;
         camera.validate()?;
-        let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?;
+        let mut physics=Physics::with_body_limit(config.physics.clone(),stage.budgets.world.bodies)?.limit_pairs(stage.budgets.world.pairs);
         let mut poses=BTreeMap::new();
         let mut locals=BTreeMap::new();
         for e in &p.scene.entities{

@@ -1495,6 +1495,19 @@ fn large_broadphase_candidates_and_ccd_impacts_succeed() {
     w.step(&void(), 0.).unwrap();
     assert_eq!(w.events().len(), 364 * 363 / 2);
 
+    // A project's own limit ends the tick with an error that names a body in the
+    // crowd, leaves the world as it was and is kept by a save.
+    let mut tight = w.clone().limit_pairs(Some(66_065));
+    put(&mut tight, "a0", body(sphere(1.)), [9., 0., 0.]);
+    let before = tight.clone();
+    let error = tight.step(&void(), 0.).unwrap_err();
+    assert!(error.contains("More than 66065 pairs") && error.contains("363 others overlap \"s1\""), "{error}");
+    assert_eq!(tight, before);
+    let saved: Physics = serde_json::from_str(&serde_json::to_string(&tight).unwrap()).unwrap();
+    assert_eq!(saved.most_pairs(), 66_065);
+    tight.limit_pairs(Some(66_066)).step(&void(), 0.).unwrap();
+    assert_eq!(w.most_pairs(), crate::budgets::DEFAULT_WORLD_PAIRS);
+
     // 40 staggered CCD projectiles hit 40 walls at 40 distinct fractions within one substep (> legacy 32 MAX_IMPACTS).
     let mut ccd = Physics::new(PhysicsConfig {
         gravity: [0.; 3],

@@ -267,6 +267,7 @@ impl Physics {
         }
         let body_limit = self.max_bodies();
         if body_limit == 0
+            || self.0.pair_limit == Some(0)
             || self.len() > body_limit
             || self.events().len() > MAX_CONTACTS.saturating_mul(2)
             || self

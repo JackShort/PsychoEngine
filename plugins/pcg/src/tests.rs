@@ -982,6 +982,7 @@ fn generated_mesh_recipe_respects_world_entity_and_body_budgets() -> Result<()> 
         world: Some(world::WorldBudgets {
             entities: Some(16_386),
             bodies: Some(1),
+            ..Default::default()
         }),
         ..Default::default()
     });

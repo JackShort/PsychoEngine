@@ -729,6 +729,7 @@ mod tests {
                     world: Some(world::WorldBudgets {
                         entities: Some(64_000),
                         bodies: Some(32_000),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 });

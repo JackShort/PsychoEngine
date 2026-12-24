@@ -25,7 +25,6 @@ pub(super) use groups::{Groups, Resting, Watch};
 const MARGIN: f64 = 0.00025;
 /// Change of lift, in multiples of its weight, that wakes a sleeping body.
 const LIFT_CHANGE: f32 = 0.01;
-const MAX_CANDIDATES: usize = crate::budgets::SAFE_MAX_COUNT;
 const MAX_EXTENDED_SPECULATIVE: f64 = 0.25;
 type Pair = (usize, usize);
 
@@ -1072,6 +1071,8 @@ struct Scene<'a> {
     water_y: f64,
     /// Which bodies are left out, if any.
     part: Option<&'a Groups>,
+    /// Most pairs of overlapping bodies in one search.
+    most_pairs: usize,
     /// Those of them that a body of this tick reached, by their place in the
     /// world. The tick has to start over with them.
     reached: Mutex<Vec<u32>>,
@@ -1088,6 +1089,7 @@ impl<'a> Scene<'a> {
         part: Option<&'a Groups>,
         gravity: V,
         water_y: f64,
+        most_pairs: usize,
     ) -> Result<Self> {
         let mut links = vec![];
         let mut excluded = vec![];
@@ -1156,6 +1158,7 @@ impl<'a> Scene<'a> {
             gravity,
             water_y,
             part,
+            most_pairs,
             reached: Mutex::default(),
         })
     }
@@ -1361,9 +1364,10 @@ impl<'a> Scene<'a> {
                     }
                     self.allowed(bodies, (lo, hi))
                 },
-                MAX_CANDIDATES,
+                self.most_pairs,
                 &mut pairs,
-            )?;
+            )
+            .map_err(|_| self.crowded(bodies, &active_query))?;
             return Ok(pairs);
         }
 
@@ -1394,7 +1398,7 @@ impl<'a> Scene<'a> {
                 (b, 8. * pad)
             }))?;
         }
-        let budget = MAX_CANDIDATES.saturating_sub(self.idle_pairs());
+        let budget = self.most_pairs.saturating_sub(self.idle_pairs());
         let allow = |i: usize, j: usize| {
             let pair = (i.min(j), i.max(j));
             if ccd_only && !bodies[pair.0].body.ccd && !bodies[pair.1].body.ccd {
@@ -1403,10 +1407,30 @@ impl<'a> Scene<'a> {
             self.allowed(bodies, pair).then_some(pair)
         };
         if !broad::collect(&intervals, &self.fixed, &mut pairs, budget, allow) {
-            return Err("Physics broad-phase pair budget exceeded".into());
+            return Err(self.crowded(bodies, &intervals));
         }
         pairs.sort_unstable();
         Ok(pairs)
+    }
+    /// The error for too many pairs. It names the body with the most others on
+    /// it, out of up to 256 spread over the list.
+    fn crowded(&self, bodies: &[Rigid], bounds: &[Interval]) -> String {
+        let (mut most, mut worst) = (0, 0);
+        for &(i, a) in bounds.iter().step_by(bounds.len().div_ceil(256).max(1)) {
+            let on = bounds
+                .iter()
+                .filter(|&&(j, b)| {
+                    i != j && a.intersects(b) && self.allowed(bodies, (i.min(j), i.max(j)))
+                })
+                .count();
+            if on > most {
+                (most, worst) = (on, i);
+            }
+        }
+        format!(
+            "More than {} pairs of bodies overlap in one tick. {most} others overlap {:?}, so many bodies may be in one spot. Spread them out, or raise game.budgets.world.pairs",
+            self.most_pairs, bodies[worst].id
+        )
     }
     fn examine_with(
         &self,
@@ -1607,7 +1631,7 @@ pub(super) fn check_pairs(config: &PhysicsConfig, _terrain: &Terrain, mut bodies
             mobile_items.iter().map(|&(i, b, _, _)| (i, b)).collect();
         let mut found = Vec::new();
         cache
-            .collect_sorted_pairs(&query_items, |_, _| true, MAX_CANDIDATES, &mut found)
+            .collect_sorted_pairs(&query_items, |_, _| true, usize::MAX, &mut found)
             .unwrap();
         let bounds = |i: usize| bodies[i].collider().bounds().grow(MARGIN);
         let mut expected = vec![];
@@ -1834,6 +1858,7 @@ pub(super) fn step(
         Vec::new()
     };
 
+    let most_pairs = world.most_pairs();
     let broad_cache = shared.is_none().then(|| world.broad.get_or_init());
     let mut scene = Scene::new(
         config,
@@ -1844,6 +1869,7 @@ pub(super) fn step(
         shared,
         gravity,
         f64::from(water_y),
+        most_pairs,
     )?;
     let ground = Entry {
         body: SharedBody::new(Body {
