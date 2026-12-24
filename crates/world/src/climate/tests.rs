@@ -65,7 +65,7 @@ fn deliberate_height_and_optical_depth_changes() {
     haze.aerosol_depth *= 2.;
     let thick = Source::evaluate(&haze, &w, 0., 0., 0.);
     assert!(thick.direct.cmplt(low.direct).all());
-    let a = aerial(&o, &w, 0.);
+    let a = aerial(&o, &w);
     let mut previous = 1.;
     for i in 1..101 {
         let t = (-optical_depth(Vec3::Y, vec3(4. * i as f32, 1., 0.), a)).exp();
@@ -84,45 +84,6 @@ fn deliberate_height_and_optical_depth_changes() {
         w.mix(&other, t as f32 / 60.).validate().unwrap();
     }
 }
-#[test]
-fn field_grid_and_fade_are_bounded() {
-    use super::field::{FieldCell, FieldHeader};
-    let h = FieldHeader {
-        version: 1,
-        size: [2, 2, 2],
-        min: [-2.; 3],
-        max: [2.; 3],
-        mask: 1 | 8 | 16,
-        fade: 1.,
-    };
-    let mut bytes = bytemuck::bytes_of(&h).to_vec();
-    for i in 0..8 {
-        let c = FieldCell {
-            density: 2.,
-            rain: 1.,
-            clouds: i as f32 / 7.,
-            ..Default::default()
-        };
-        bytes.extend(bytemuck::bytes_of(&c));
-    }
-    let w = weather(0.8);
-    let f = field::Field::decode(&bytes).unwrap().unwrap();
-    let v = f.sample(Vec3::ZERO, &w);
-    assert!((v.clouds - 0.5).abs() < 1e-6);
-    assert_eq!((v.density, v.wind, v.rain), (2., w.wind, 1.));
-    assert_eq!(f.sample(Vec3::X * 1.5, &w).rain, 0.5);
-    assert_eq!(f.sample(Vec3::X * 2.5, &w), field::Sample::scripted(&w));
-    assert!(field::Field::decode(&[]).unwrap().is_none());
-    bytes[52..56].copy_from_slice(&f32::NAN.to_le_bytes());
-    assert!(
-        field::Field::decode(&bytes)
-            .unwrap_err()
-            .contains("extinction")
-    );
-    bytes.truncate(65);
-    assert!(field::Field::decode(&bytes).is_err());
-}
-
 #[test]
 fn exposure_dusk_and_explicit_control() {
     let o = Optics::default();

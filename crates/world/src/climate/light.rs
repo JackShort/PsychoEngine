@@ -536,13 +536,13 @@ impl Lookup {
 
 /// Baseline exponential height fog and a homogeneous haze. A separate
 /// integration pass handles finite authored participating volumes.
-pub fn aerial(o: &Optics, w: &Weather, extra_per_m: f32) -> Vec4 {
+pub fn aerial(o: &Optics, w: &Weather) -> Vec4 {
     let wet = 1. + 0.65 * w.rain;
     Vec4::new(
         0.0015 * w.fog * wet,
         o.fog_height_m,
         o.sea_level_m,
-        0.0011 * w.fog * wet + 0.008 * w.snow + extra_per_m,
+        0.0011 * w.fog * wet + 0.008 * w.snow,
     )
 }
 /// Glam's scalar libm path is shared by native and Wasm gameplay.
@@ -567,9 +567,9 @@ pub fn dark_exposure(o: &Optics, s: &Source) -> f32 {
     let twilight = 1. - smooth(-0.046, 0.035, s.sun.y);
     glam::Vec2::splat(o.dark_exposure_stops * twilight).exp2().x
 }
-pub fn direct(source: &Source, w: &Weather, gain: f32) -> Vec3 {
-    source.direct * gain * (1. - 0.21 * w.rain - 0.14 * w.snow)
+pub fn direct(source: &Source, w: &Weather) -> Vec3 {
+    source.direct * (1. - 0.21 * w.rain - 0.14 * w.snow)
 }
-pub fn ambient_gain(w: &Weather, gain: f32) -> f32 {
-    (1. - 0.18 * w.rain - 0.11 * w.snow) * gain
+pub fn ambient_gain(w: &Weather) -> f32 {
+    1. - 0.18 * w.rain - 0.11 * w.snow
 }

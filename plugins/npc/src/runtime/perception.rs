@@ -692,7 +692,7 @@ fn sense_agent<'a>(
         let light = if let Some(air) = &scope.plan.sight {
             let weather = scope.game.weather.as_ref().unwrap_or(&scope.plan.weather);
             let transmission =
-                air.visibility_in(position(eye), position(c.sample), tick, weather, scope.field);
+                air.visibility(position(eye), position(c.sample), tick, weather);
             probe.transmittance = Some(transmission);
             if transmission < 0.02 {
                 probe.status = "atmosphere".into();
@@ -1135,7 +1135,7 @@ mod parallel_perception_tests {
         let (stage, game) = build_crowd_npc_scene(40, 160);
         let plan = downcast_plan(stage.npc.as_ref().unwrap()).unwrap();
         let scope =
-            Scope { game: &game, plan, terrain: &stage.terrain, field: None, mesh: None };
+            Scope { game: &game, plan, terrain: &stage.terrain, mesh: None };
         let mut found = 0;
         for (range, proximity, fov, max_signals) in
             [(2.5, 0., 360., 12), (4., 3., 120., 3), (0., 5., 90., 200), (7., 1., 200., 12), (0.5, 0.5, 60., 1)]

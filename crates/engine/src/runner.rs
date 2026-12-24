@@ -410,7 +410,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
         }
         if op=="play.inspect"{
             let mut sight=vec![];
-            let optics=stage.sample_atmosphere(game.camera.eye,game.camera.target,tick,game.weather(stage),None);
+            let optics=stage.sample_atmosphere(game.camera.eye,game.camera.target,tick,game.weather(stage));
             if let Some(lines)=a.get("sightLines"){
                 let lines=lines.as_array().context("sightLines expects a list of {from, to} points in metres")?;
                 ensure!(lines.len()<=1024,"at most 1024 atmosphere sight lines per request");
@@ -418,7 +418,7 @@ pub fn inspect(db:&Db,s:&Session,op:&str,a:&Value)->Result<Value>{
                     let from:[f32;3]=serde_json::from_value(q["from"].clone())?;
                     let to:[f32;3]=serde_json::from_value(q["to"].clone())?;
                     ensure!(from.iter().chain(&to).all(|x|x.is_finite()),"sight line coordinates must be finite");
-                    let mut line=stage.sample_atmosphere(from,to,tick,game.weather(stage),None);
+                    let mut line=stage.sample_atmosphere(from,to,tick,game.weather(stage));
                     line["index"]=json!(index);
                     sight.push(line);
                 }

@@ -29,8 +29,8 @@ impl ForwardFeatures {
         }
         let env = &project.game.environment;
         let mut absent = 0;
-        // Field providers animate density in declared cells. Weather,
-        // atmospheric scattering and cloud shadows remain fully dynamic.
+        // Weather, atmospheric scattering and cloud shadows stay in, as they
+        // can change at any time.
         if env.atmosphere.as_ref().is_none_or(|a| a.volumes.is_empty()) {
             absent |= AIR_CELLS;
         }

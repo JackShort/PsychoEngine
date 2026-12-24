@@ -1,6 +1,4 @@
-//! Shared native illumination WGSL shader snippets and atmosphere grid byte sizing.
-
-pub const ATMOSPHERE_BYTES: u64 = 80 + 32 * crate::climate::field::LIMIT as u64;
+//! Shared native illumination WGSL shader snippets.
 
 pub const NATIVE_LOCAL: &str = concat!(
     include_str!("illumination/local.wgsl"),

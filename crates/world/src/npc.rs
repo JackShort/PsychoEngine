@@ -281,7 +281,6 @@ pub trait NpcStorageHandle: Send + Sync + std::fmt::Debug {
         game: &Arcade,
         terrain: &Terrain,
         tick: u32,
-        field: Option<crate::climate::field::Field<'_>>,
         mesh: Option<&crate::navigation::walk::Mesh>,
     ) -> Result<()>;
     fn commit(
@@ -427,10 +426,9 @@ impl Storage {
         game: &Arcade,
         terrain: &Terrain,
         tick: u32,
-        field: Option<crate::climate::field::Field<'_>>,
         mesh: Option<&crate::navigation::walk::Mesh>,
     ) -> Result<()> {
-        self.0.sense(plan, game, terrain, tick, field, mesh)
+        self.0.sense(plan, game, terrain, tick, mesh)
     }
     pub fn commit(
         &mut self,
@@ -495,7 +493,7 @@ impl Arcade {
         if let Some(plan) = &stage.npc {
             let mut state = self.npc.take().ok_or("Missing NPC state")?;
             let mesh = self.walk_mesh(stage);
-            state.sense(plan, self, &stage.terrain, tick, None, mesh)?;
+            state.sense(plan, self, &stage.terrain, tick, mesh)?;
             self.npc = Some(state);
         }
         Ok(())

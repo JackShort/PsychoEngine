@@ -195,7 +195,6 @@ pub(crate) struct Scope<'a> {
     game: &'a Arcade,
     plan: &'a NpcPlan,
     terrain: &'a Terrain,
-    field: Option<world::climate::field::Field<'a>>,
     mesh: Option<&'a world::navigation::walk::Mesh>,
 }
 impl<'a> Scope<'a> {
@@ -266,7 +265,6 @@ impl NpcStorage {
             game,
             plan,
             terrain,
-            field: None,
             mesh: None,
         });
         Ok(storage)
@@ -327,7 +325,6 @@ impl NpcStorage {
                 game,
                 plan,
                 terrain: &stage.terrain,
-                field: None,
                 mesh: game.walk_mesh(stage),
             };
             let resolved = self.resolve_spots(
@@ -350,7 +347,6 @@ impl NpcStorage {
         game: &Arcade,
         terrain: &Terrain,
         tick: u32,
-        field: Option<world::climate::field::Field<'_>>,
         mesh: Option<&world::navigation::walk::Mesh>,
     ) -> Result<()> {
         self.sense_all(
@@ -358,7 +354,6 @@ impl NpcStorage {
                 game,
                 plan,
                 terrain,
-                field,
                 mesh,
             },
             tick,
@@ -390,7 +385,6 @@ impl NpcStorage {
             game,
             plan,
             terrain,
-            field: None,
             mesh,
         };
         let NpcChanges {
@@ -459,11 +453,10 @@ impl NpcStorageHandle for NpcStorage {
         game: &Arcade,
         terrain: &Terrain,
         tick: u32,
-        field: Option<world::climate::field::Field<'_>>,
         mesh: Option<&world::navigation::walk::Mesh>,
     ) -> Result<()> {
         let plan = downcast_plan(plan)?;
-        NpcStorage::sense(self, plan, game, terrain, tick, field, mesh)
+        NpcStorage::sense(self, plan, game, terrain, tick, mesh)
     }
     fn commit(
         &mut self,

@@ -5,7 +5,7 @@ use crate::lighting::Frame;
 use glam::{Vec3, Vec4};
 use serde_json::{Value, json};
 use world::climate::{
-    ResolvedClouds, Weather, field,
+    ResolvedClouds, Weather,
     light::{self, Lookup, Optics, Source},
 };
 
@@ -17,7 +17,6 @@ pub struct Illumination {
     pub lunar: Vec4,
     pub aerial: Vec4,
     pub exposure_gain: f32,
-    pub abrupt_weather: bool,
     pub ambient_gain: f32,
     pub ambient_color: Vec3,
 }
@@ -40,8 +39,7 @@ impl Illumination {
         let bright = |v: Vec4| light::luma(v.truncate());
         let delta = (self.direct.truncate() - other.direct.truncate()).length();
         let scale = bright(self.direct).max(bright(other.direct)).max(0.15);
-        self.abrupt_weather
-            || (self.direct.w - other.direct.w).abs() > 0.18
+        (self.direct.w - other.direct.w).abs() > 0.18
             || delta > scale * 0.45
             || (self.sun.truncate() - other.sun.truncate()).length_squared() > 0.36
             || (self.aerial.x - other.aerial.x).abs() > 0.002
@@ -55,8 +53,6 @@ pub(super) struct Solution {
     cloud_sh_key: Option<Vec<u32>>,
     cloud_sh: ([Vec4; 9], Vec3),
     source: Option<Source>,
-    supplied: Option<field::Sample>,
-    provider: Value,
     updates: u32,
     update_ms: f64,
     last_cost: f64,
@@ -72,8 +68,6 @@ impl Solution {
             cloud_sh_key: None,
             cloud_sh: ([Vec4::ZERO; 9], Vec3::ZERO),
             source: None,
-            supplied: None,
-            provider: Value::Null,
             updates: 0,
             update_ms: 0.,
             last_cost: 0.,
@@ -284,23 +278,13 @@ impl Dome {
         &mut self,
         queue: &w::Queue,
         env: &world::Environment,
-        w: &mut Weather,
-        provider: Option<field::Binding<'_>>,
+        w: &Weather,
         eye: Vec3,
         seconds: f32,
         offline: bool,
     ) -> Illumination {
         let started = crate::timestamp();
         let state = &mut self.solution;
-        let sample = field::resolve(provider.and_then(|p| p.field), eye, w);
-        sample.apply(w);
-        let abrupt_weather = state.supplied.is_some_and(|p| {
-            (p.density - sample.density).abs() > 0.35
-                || (p.clouds - sample.clouds).abs() > 0.35
-                || (p.ambient - sample.ambient).abs() > 0.25
-        });
-        state.supplied = provider.map(|_| sample);
-        state.provider = provider.map_or(Value::Null, |p| p.report());
         let optics = env
             .atmosphere
             .as_ref()
@@ -347,8 +331,8 @@ impl Dome {
                 clear_ambient
             }
         };
-        let direct = light::direct(&source, w, sample.direct);
-        let ambient_gain = light::ambient_gain(w, sample.ambient);
+        let direct = light::direct(&source, w);
+        let ambient_gain = light::ambient_gain(w);
         // The receiver is in linear scene space. Applying a display curve
         // here would make moonlit scattering glow after dark adaptation.
         let unattenuated = (light::luma(ambient_color) * 4.).clamp(0., 1.25);
@@ -360,13 +344,12 @@ impl Dome {
             lunar: source.moon.extend(source.phase),
             direct: direct.extend(sky_power),
             ambient_color,
-            abrupt_weather,
             exposure_gain: if env.sky.is_none() {
                 light::dark_exposure(&optics, &source)
             } else {
                 1.
             },
-            aerial: light::aerial(&optics, w, sample.extinction),
+            aerial: light::aerial(&optics, w),
             ambient_gain,
         }
     }
@@ -398,7 +381,7 @@ impl Dome {
             "direct":f.direct.to_array(),"solarDepth":src.solar_tau.to_array(),
             "solarTransmission":((-src.solar_tau).exp()*src.solar_visibility).to_array(),
             "aerial":f.aerial.to_array(),"focusOpticalDepth":tau,"focusTransmittance":(-tau).exp(),
-            "provider":s.provider,"sample":s.supplied,"exposure":f.grade.y,
+            "exposure":f.grade.y,
             "volumeDensities":f.air[..f.air_counts[0] as usize].iter().map(|a|a.radius.w).collect::<Vec<_>>(),"lookup":lookup,"cache":s.reason,
             "weatherAndSkyCpuMs":s.last_cost,"temporalReset":f.settings[1]!=0,"probeRefresh":f.trace[3]!=0,
             "shadowDirection":f.sun.truncate().to_array()})

@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub mod clouds;
-pub mod field;
 pub mod light;
 mod inspection;
 #[cfg(test)] mod tests;
@@ -119,19 +118,8 @@ impl Atmosphere {
         }
         Ok(())
     }
+    /// Same eye-local coefficients as the shader.
     pub fn visibility(&self, from: [f32; 3], to: [f32; 3], tick: u32, weather: &Weather) -> f32 {
-        self.visibility_in(from, to, tick, weather, None)
-    }
-    /// Same eye-local coefficients as the shader. A provider modulates each
-    /// finite volume at its moving centre, and samples free air at the viewer.
-    pub fn visibility_in(
-        &self,
-        from: [f32; 3],
-        to: [f32; 3],
-        tick: u32,
-        scripted: &Weather,
-        field: Option<field::Field<'_>>,
-    ) -> f32 {
         let a = Vec3::from_array(from);
         let delta = Vec3::from_array(to) - a;
         let d = delta.length();
@@ -140,18 +128,14 @@ impl Atmosphere {
         }
         let dir = delta / d;
         let sec = tick as f32 / 60.;
-        let sample = field::resolve(field, a, scripted);
-        let mut weather = scripted.clone();
-        sample.apply(&mut weather);
-        let coefficients = light::aerial(&self.optics.unwrap_or_default(), &weather, sample.extinction);
+        let coefficients = light::aerial(&self.optics.unwrap_or_default(), weather);
         let mut extinction = light::optical_depth(a, Vec3::from_array(to), coefficients);
         for volume in &self.volumes {
             if let Some((near, far)) = volume.interval(a, dir, sec, d) {
-                let weight = field.map_or(1., |g| g.sample(volume.origin(sec), &weather).density);
                 let width = (far - near) / 12.;
                 for i in 0..12 {
                     let p = a + dir * (near + (i as f32 + 0.5) * width);
-                    extinction += volume.sample(p, sec, weather.wind) * weight * width;
+                    extinction += volume.sample(p, sec, weather.wind) * width;
                 }
             }
         }

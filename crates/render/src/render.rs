@@ -1842,7 +1842,7 @@ impl Renderer{
        let cache=r.distant.static_bytes();
        let bytes=self.non_cache_bytes(Some(&mut allocations))+cache;
        allocations.push(json!({"id":"sunStaticCache","bytes":cache}));
-       let mut report=json!({"forwardFeatures":self.program.forward.report(),"extensions":Value::Null,"providers":Value::Null,"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
+       let mut report=json!({"forwardFeatures":self.program.forward.report(),"graphics":self.targets.custom.report(&self.program.graph,self.clock.as_ref()),
           "atmosphere":{"optics":r.dome.optics_report(&f),"lighting":r.medium.report(&f,self.clock.as_ref()),"clouds":r.clouds.report(&f,&self.targets.clouds,&r.dome,self.clock.as_ref()),"volumes":f.air_counts[0],"snow":f.storm.x,"lightning":f.storm.y,"wetness":f.storm.z,"snowCover":f.storm.w},
           "interface":self.overlay.as_ref().map(|r|{
               let mut info=r.report();if let Some((frame,ms))=self.clock.as_ref().and_then(|c|c.ui()){
@@ -2023,7 +2023,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       if let Some(v)=camera.clouds{weather_state.clouds=v}
       if let Some(v)=camera.rain{weather_state.rain=v}
       if let Some(v)=camera.wind{weather_state.wind=v}
-      let sky=self.steady.dome.illuminate(&self.queue,env,&mut weather_state,None,eye-origin.truncate(),camera.seconds,offline);
+      let sky=self.steady.dome.illuminate(&self.queue,env,&weather_state,eye-origin.truncate(),camera.seconds,offline);
       let exposure=if offline||camera.grade.is_some()||env.grade.is_some(){
           weather_state.exposure
       }else{weather_state.exposure*sky.exposure_gain};
@@ -2090,7 +2090,7 @@ pub fn draw(&mut self,game:&Game,options:&str)->JsResult<bool>{
       };
       sky.bind(&mut f);
       f.aerial.z+=origin.y;
-      f.atmosphere(env,&weather_state,None);
+      f.atmosphere(env,&weather_state);
       // The environment gives its places in the frame that the level opened in.
       for cell in &mut f.air[..f.air_counts[0]as usize]{cell.center+=origin}
       let cloud_spec=crate::clouds::CloudSystem::setup_frame(&mut f,env,&weather_state,center,sun_position,self.frames,offline,self.steady.clouds.shadow_size());

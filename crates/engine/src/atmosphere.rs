@@ -74,7 +74,7 @@ pub(super) fn inspect(
         .unwrap_or_default();
     let at = |y| Source::evaluate(&o, &w, y, seconds, env.day_cycle);
     let source = at(eye[1]);
-    let direct = light::direct(&source, &w, 1.);
+    let direct = light::direct(&source, &w);
     let clouds = ResolvedClouds::resolve(env, &w);
     let mut base = json!({
         "revision":revision,"mode":"constant","asset":null,"sky":env.sky,"eye":eye,
@@ -90,11 +90,11 @@ pub(super) fn inspect(
         "solarVisibility":source.solar_visibility,"moonVisibility":source.lunar_visibility,
         "solarOpticalDepth":source.solar_tau.to_array(),
         "solarTransmission":((-source.solar_tau).exp()*source.solar_visibility).to_array(),
-        "aerial":light::aerial(&o,&w,0.).to_array(),
+        "aerial":light::aerial(&o,&w).to_array(),
         "units":"Linear RGB, pre-exposure. Diffuse is irradiance divided by pi.",
         "unavailable":["Authored inputs only. No live field, occlusion, local volumes, analytic disks or weather textures."]
     });
-    let gain = light::ambient_gain(&w, 1.);
+    let gain = light::ambient_gain(&w);
     if let Some(sky) = &env.sky {
         let background = art::linear(art::to_rgb(&sky.tint)) * sky.brightness;
         let incoming = (background * gain * sky.ambient).to_array();

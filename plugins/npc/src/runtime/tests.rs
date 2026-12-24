@@ -613,14 +613,12 @@ fn dense_staggered_schedule_is_invariant_to_input_order_and_thread_count() {
         game: &a,
         plan: downcast_plan(stage.npc.as_ref().unwrap()).unwrap(),
         terrain: &stage.terrain,
-        field: None,
         mesh: None,
     };
     let right = Scope {
         game: &b,
         plan: downcast_plan(other.npc.as_ref().unwrap()).unwrap(),
         terrain: &other.terrain,
-        field: None,
         mesh: None,
     };
     let mut sensed = 0;

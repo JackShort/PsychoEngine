@@ -95,7 +95,7 @@ fn frustum_planes(clip:Mat4)->Option<[Vec4;6]>{
     ])
 }
 impl Frame{
-    pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather,field:Option<world::climate::field::Field<'_>>){
+    pub fn atmosphere(&mut self,env:&world::Environment,weather:&world::climate::Weather){
         self.storm=vec4(weather.snow,weather.lightning,
              weather.wetness.unwrap_or(self.weather.z),weather.snow_cover.unwrap_or(weather.snow));
         self.air_counts[0]=0;
@@ -109,9 +109,7 @@ impl Frame{
             };
             if s.volumes.len()<=cap{
                 for (target,v) in self.air.iter_mut().zip(&s.volumes){
-                    let center=v.origin(self.eye.w);
-                    let scale=field.map_or(1.,|g|g.sample(center,weather).density);
-                    write_vol(target,v,center,v.density*scale);
+                    write_vol(target,v,v.origin(self.eye.w),v.density);
                     self.air_counts[0]+=1;
                 }
             }else{
@@ -123,8 +121,7 @@ impl Frame{
                 let planes=frustum_planes(self.clip);
                 let mut ranked:Vec<(usize,u8,f32,Vec3,f32)>=s.volumes.iter().enumerate().map(|(i,v)|{
                     let center=v.origin(self.eye.w);
-                    let scale=field.map_or(1.,|g|g.sample(center,weather).density);
-                    let density=(v.density*scale).max(0.);
+                    let density=v.density.max(0.);
                     let radii=Vec3::from_array(v.radii);
                     let max_r=radii.max_element().max(0.1);
                     let rel=(eye_local-center)/radii.max(Vec3::splat(1e-3));
@@ -1755,7 +1752,7 @@ impl Transport{
     let view=Mat4::look_to_rh(eye,Vec3::NEG_Z,Vec3::Y);
     f.clip=proj*view;
     let weather=world::climate::Weather::from(&env);
-    f.atmosphere(&env,&weather,None);
+    f.atmosphere(&env,&weather);
     assert_eq!(f.air_counts[0]as usize,world::climate::MAX_VOLUMES);
     let seeds:Vec<u32>=f.air[..f.air_counts[0]as usize].iter().map(|c|c.style[0]).collect();
     assert!(seeds.contains(&8001),"nearby in-frustum fog volume past index 63 must be admitted");

@@ -353,7 +353,7 @@ impl Scene {
                     if !point.iter().chain(&to).all(|x| x.abs() <= 100000.) {
                         return Err("scene atmosphere coordinates outside ±100 km".into());
                     }
-                    Ok(stage.sample_atmosphere(point, to, self.tick, &self.weather, None))
+                    Ok(stage.sample_atmosphere(point, to, self.tick, &self.weather))
                 }
                 Extra::Terrain { point: [x, z] } => {
                     crate::plugin::services::validate_water_point([x, 0., z])?;
