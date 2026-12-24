@@ -1,13 +1,13 @@
 //! Find the draws an interface would lose on dense displays.
 //!
-//! The atlas packs every image before the first glyph. When the images leave
-//! too few rows, letters disappear from the screen while layout, labels and the
-//! semantic tree stay complete, and a check at one pixel per CSS pixel can pass
-//! while the same screen fails at two. This opens the screens a player can
+//! One frame can draw from a limited number of glyph pages. When a screen needs
+//! more, letters disappear from it while layout, labels and the semantic tree
+//! stay complete, and a check at one pixel per CSS pixel can pass while the same
+//! screen fails at two. This opens the screens a player can
 //! reach from the menu and lays each out through the ordinary `Surface` and
 //! `Atlas`. The answer is the `dropCount` that `ui.test` reports for it.
 use super::{Surface, Viewport, model};
-use interface::draw::{Atlas, MAX_QUADS};
+use interface::draw::{Atlas, MAX_PAGES, MAX_QUADS, PAGE};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use world::Project;
@@ -67,13 +67,12 @@ impl Screen {
         )
     }
 }
-/// Screens that lose draws, worst first, and what fills the atlas.
+/// Screens that lose draws, worst first, and why.
 pub(crate) struct Report {
     screens: Vec<Screen>,
     cause: String,
-    images: Value,
 }
-pub(crate) const HINT: &str = "Free atlas space for text: shrink, turn or drop interface images, or use fewer and smaller font sizes. Repeat one screen with ui.test, its viewport.pixelRatio and draw.dropCount.";
+pub(crate) const HINT: &str = "Use fewer and smaller font sizes on one screen, drop blurred shadows, or show less text at once. Repeat one screen with ui.test, its viewport.pixelRatio and draw.dropCount.";
 
 impl Report {
     /// One warning for a build result.
@@ -109,13 +108,10 @@ impl Report {
             .collect::<Vec<_>>();
         json!({"severity":"warning","kind":"ui_dropped_draws","target":"ui",
             "message":format!("{first}{more} {}", self.cause).trim(),"hint":HINT,
-            "count":count,"screens":rows,"images":self.images})
+            "count":count,"screens":rows,"text":{"pages":MAX_PAGES,"page":[PAGE,PAGE]}})
     }
     /// A target and a message for each screen.
     pub(crate) fn issues(&self) -> Vec<(String, String)> {
-        if self.screens.is_empty() {
-            return vec![("ui".into(), self.cause.clone())];
-        }
         self.screens
             .iter()
             .take(LISTED)
@@ -149,8 +145,7 @@ impl Check<'_> {
         }
     }
     /// Let the current screen settle, then prepare it at each density. Returns
-    /// a snapshot when its controls are worth trying. An error means the atlas
-    /// cannot even hold the images.
+    /// a snapshot when its controls are worth trying.
     fn measure(
         &mut self,
         phase: &'static str,
@@ -268,56 +263,18 @@ pub(crate) fn check(project: &Project, packed: &[u8]) -> Option<Report> {
         opened: BTreeSet::new(),
         screens: vec![],
     };
-    let fits = PHASES.iter().try_for_each(|phase| check.phase(phase, &fresh));
-    if fits.is_ok() && check.screens.is_empty() {
+    PHASES.iter().try_for_each(|phase| check.phase(phase, &fresh)).ok()?;
+    if check.screens.is_empty() {
         return None;
     }
     let mut screens = check.screens;
     screens.sort_by_key(|s| std::cmp::Reverse((s.losing(), s.dropped.iter().sum::<usize>())));
-    let sizes = check.surface.package.images.iter();
-    let mut largest = sizes.map(|(name, i)| (name, i.size)).collect::<Vec<_>>();
-    largest.sort_by_key(|(name, [w, h])| (std::cmp::Reverse(w * h), *name));
-    let list = largest
-        .iter()
-        .take(4)
-        .map(|(name, [w, h])| format!("{name} {w} x {h}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let count = largest.len();
-    let edge = check.surface.package.atlas_edge;
-    if fits.is_err() {
-        return Some(Report {
-            screens: vec![],
-            cause: format!("The {count} interface images do not fit the {edge} x {edge} atlas, so the interface cannot be drawn. Largest: {list}."),
-            images: json!({"count":count}),
-        });
-    }
-    // Glyphs go below the lowest image of each column.
-    let mut bottoms = vec![0; edge as usize];
-    let mut area = 0;
-    for (_, tile) in check.atlases[0].placed() {
-        let [x, y, w, h] = tile.coords().map(|v| v as u32);
-        bottoms[x as usize - 1..(x + w) as usize + 1].iter_mut().for_each(|b| *b = (y + h + 1).max(*b));
-        area += (w + 2) * (h + 2);
-    }
-    let rows = bottoms.iter().max().copied().unwrap_or(0);
-    let percent = |area: u32| area * 100 / (edge * edge);
-    let covered = percent(area);
-    let open = percent(bottoms.iter().map(|b| edge - b).sum());
-    let mut cause = if count == 0 {
-        format!("No images are in the {edge} x {edge} atlas, so its text alone is too large.")
-    } else {
-        format!(
-            "The {count} interface images cover {covered}% of the {edge} x {edge} atlas and leave {open}% open for text, with {} full rows. Largest: {list}.",
-            edge - rows
-        )
-    };
+    let mut cause = format!("The letters of one frame can fill {MAX_PAGES} pages of {PAGE} x {PAGE} texels.");
     if screens.iter().any(|s| s.quads) {
         cause = format!("At least one screen passes the limit of {MAX_QUADS} draws. {cause}");
     }
     Some(Report {
         screens,
         cause,
-        images: json!({"count":count,"atlas":[edge,edge],"rows":rows,"freeRows":edge-rows,"coveredPercent":covered,"openPercent":open}),
     })
 }

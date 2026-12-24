@@ -41,7 +41,7 @@ pub struct Package {
     pub code: Vec<u8>,
     pub fonts: text::Fonts,
     pub images: Map<String, Image>,
-    pub atlas_edge: u32,
+    pub atlas_size: [u32; 2],
     pub digest: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,7 +109,7 @@ impl Package {
             sheet: meta.sheet,
             code,
             fonts,
-            atlas_edge: draw::image_edge(images.values().map(|i| i.size), draw::NATIVE_MAX_EDGE)?,
+            atlas_size: draw::image_size(images.values().map(|i| i.size), draw::NATIVE_MAX_EDGE)?,
             images,
             digest: blake3::hash(data).to_hex().to_string(),
         })
@@ -263,7 +263,7 @@ pub mod compiler {
             images.push((name.clone(), item.size));
             blobs.push(item.pixels);
         }
-        draw::image_edge(images.iter().map(|(_, size)| *size), edge)?;
+        draw::image_size(images.iter().map(|(_, size)| *size), edge)?;
         if let Some(plane) = &config.plane {
             plane.check_sizes(|id| images.iter().find(|v| v.0 == id).map(|v| v.1))?;
         }

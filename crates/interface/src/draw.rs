@@ -1,21 +1,30 @@
-//! Device-independent draw list. Images and glyphs share a bounded atlas.
+//! Device-independent draw list. Images share a texture that is as large as
+//! they need, and glyphs have pages of their own.
 use crate::{
     package::Package,
     panel::Panel,
     tree::{Box2, Node, ViewProjection},
     *,
 };
-use std::{f32::consts::TAU, rc::Rc};
+use std::{collections::HashMap, f32::consts::TAU, rc::Rc};
+mod pages;
+pub use pages::{MAX_PAGES, PAGE, Patch};
+use pages::{KEPT_PAGES, Pages, Spot};
 
-/// Ordinary interfaces keep their original 16 MiB texture. Larger packages
-/// grow the atlas on demand up to the target edge limit.
+/// Up to this side the image texture grows by doubling, beyond it by 128.
 pub const EDGE: u32 = 2048;
 pub const MAX_EDGE: u32 = EDGE * 2;
 /// A desktop-only game may fill an atlas up to this side (checked at runtime
-/// against the live GPU's `max_texture_dimension_2d`), and the atlas is only
-/// as large as the images need.
+/// against the live GPU's `max_texture_dimension_2d`).
 pub const NATIVE_MAX_EDGE: u32 = EDGE * 8;
-const GLYPH_RESERVE: u32 = EDGE * EDGE / 4;
+/// A glyph that this many draws did without goes before the pages grow past
+/// `KEPT_PAGES`. As often, one page past that goes if the others suffice.
+const PATIENCE: u64 = 240;
+/// How a quad samples its texture, as the shader reads it. Zero has none.
+const IMAGE: f32 = 1.;
+const GLYPH: f32 = 4.;
+/// Texel for pixel, without a filter.
+const EXACT_GLYPH: f32 = 5.;
 pub const DEFAULT_QUAD_CAPACITY: usize = 16_384;
 pub const MAX_QUADS: usize = 262_144;
 pub const MAX_GLYPH_EDGE: usize = 4096;
@@ -33,19 +42,14 @@ pub enum DrawFilter {
     ScreenOnly,
 }
 
-pub struct Patch {
-    pub origin: [u32; 2],
-    pub size: [u32; 2],
-    pub pixels: Vec<u8>,
-}
 /// Blur shadows until they spread over this many texels, then make the glyph
 /// smaller instead. A wide blur has no detail left, so it needs no more room in
 /// the atlas than a narrow one.
 const SOFT: f32 = 2.5;
 /// Blur the coverage of a glyph. `sigma` is in texels. The result is larger by
-/// the returned margin on every side.
-fn soften(alpha: &[u8], [w, h]: [usize; 2], sigma: f32) -> (Vec<u8>, usize) {
-    let pad = (sigma * 3.).ceil() as usize;
+/// `margin` on every side.
+fn soften(alpha: &[u8], [w, h]: [usize; 2], sigma: f32) -> Vec<u8> {
+    let pad = margin(sigma);
     let mut kernel = (0..=2 * pad)
         .map(|i| (-0.5 * ((i as f32 - pad as f32) / sigma).powi(2)).exp())
         .collect::<Vec<_>>();
@@ -69,23 +73,48 @@ fn soften(alpha: &[u8], [w, h]: [usize; 2], sigma: f32) -> (Vec<u8>, usize) {
             }
         }
     }
-    (out.into_iter().map(|a| a.round().min(255.) as u8).collect(), pad)
+    out.into_iter().map(|a| a.round().min(255.) as u8).collect()
 }
+fn margin(sigma: f32) -> usize {
+    (sigma * 3.).ceil() as usize
+}
+/// Pixels with a frame around them that repeats the outer ones, so that a
+/// filter at the border finds no neighbour.
+fn framed(pixels: &[u8], [w, h]: [u32; 2], bytes: usize) -> Vec<u8> {
+    let row = w as usize * bytes;
+    let mut out = Vec::with_capacity((row + 2 * bytes) * (h as usize + 2));
+    let rows = pixels.chunks_exact(row);
+    for line in rows.clone().take(1).chain(rows.clone()).chain(rows.last()) {
+        out.extend_from_slice(&line[..bytes]);
+        out.extend_from_slice(line);
+        out.extend_from_slice(&line[row - bytes..]);
+    }
+    out
+}
+fn inside(origin: [u32; 2], size: [u32; 2]) -> Box2 {
+    let [x, y] = origin.map(|n| (n + 1) as f32);
+    let [width, height] = size.map(|n| n as f32);
+    Box2 { x, y, width, height }
+}
+fn texels(glyph: &Glyph) -> u32 {
+    (glyph.region.width as u32 + 2) * (glyph.region.height as u32 + 2)
+}
+/// By font, glyph, and quarter texels of height and blur.
+type GlyphKey = (usize, u16, u16, u16);
 #[derive(Clone, Copy, Default)]
-struct Tile {
+struct Glyph {
+    /// On its page, without the 1 px frame. Empty for a space.
     region: Box2,
     offset: [f32; 2],
+    spot: Spot,
+    /// The draw that last used it.
+    used: u64,
 }
 /// The lower edge of the used space as `[x, y]` steps from left to right. All
 /// rows from `y` down are free as far as the next step.
 struct Skyline {
     edge: u32,
     steps: Vec<[u32; 2]>,
-}
-impl Default for Skyline {
-    fn default() -> Self {
-        Self::new(EDGE)
-    }
 }
 impl Skyline {
     fn new(edge: u32) -> Self {
@@ -115,36 +144,16 @@ impl Skyline {
         let rest = (x + w < next).then(|| [x + w, self.steps[to - 1][1]]);
         self.steps.splice(from..to, [[x, y]].into_iter().chain(rest));
     }
-    /// The largest free rectangle as `[width, height]`.
-    fn largest(&self) -> [u32; 2] {
-        let ends = self.steps.iter().skip(1).map(|s| s[0]).chain([self.edge]).collect::<Vec<_>>();
-        let mut best = [0; 2];
-        for (i, &[x, _]) in self.steps.iter().enumerate() {
-            let mut top = 0;
-            for (step, end) in self.steps[i..].iter().zip(&ends[i..]) {
-                top = top.max(step[1]);
-                let size = [end - x, self.edge - top];
-                if size[0] * size[1] > best[0] * best[1] {
-                    best = size;
-                }
-            }
-        }
-        best
-    }
-    /// Texels below the edge.
-    fn open(&self) -> u32 {
-        let ends = self.steps.iter().skip(1).map(|s| s[0]).chain([self.edge]);
-        self.steps.iter().zip(ends).map(|(s, end)| (end - s[0]) * (self.edge - s[1])).sum()
+    fn bottom(&self) -> u32 {
+        self.steps.iter().map(|s| s[1]).max().unwrap_or(0)
     }
 }
-/// Positions for boxes sorted by height, and the space they leave for glyphs.
-/// The skyline is nearly always tighter. Plain rows can still win with a few
-/// large images, so keep the one that leaves more.
-fn arrange(sizes: &[[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, Skyline)> {
+/// Positions for boxes sorted by height, and the rows they take. The skyline is
+/// nearly always tighter. Plain rows can still win with a few large images.
+fn arrange(sizes: &[[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, u32)> {
     let mut sky = Skyline::new(edge);
     let spots = sizes.iter().map(|&[w, h]| sky.place(w, h)).collect::<Option<Vec<_>>>();
-    let tight = spots.map(|spots| (spots, sky));
-    let mut sky = Skyline::new(edge);
+    let tight = spots.map(|spots| (spots, sky.bottom()));
     let [mut x, mut y, mut strip] = [0; 3];
     let spots = sizes.iter().map(|&[w, h]| {
         if x + w > edge {
@@ -154,34 +163,33 @@ fn arrange(sizes: &[[u32; 2]], edge: u32) -> Option<(Vec<[u32; 2]>, Skyline)> {
             return None;
         }
         let spot = [x, y];
-        sky.cover(x, w, y + h);
         [x, strip] = [x + w, strip.max(h)];
         Some(spot)
     });
     let spots = spots.collect::<Option<Vec<_>>>();
-    let rows = spots.map(|spots| (spots, sky));
-    // The last of equals wins.
-    rows.into_iter().chain(tight).max_by_key(|(_, sky)| sky.open())
+    let rows = spots.map(|spots| (spots, y + strip));
+    tight.into_iter().chain(rows).min_by_key(|(_, bottom)| *bottom)
 }
-/// Use identical height ordering and gutters at cook time and on the
-/// player. Counting unpadded bytes misses both fragmentation and long
-/// narrow strips. Size stays stable across screens and camera views.
-pub(crate) fn image_edge(images: impl Iterator<Item = [u32; 2]>, max: u32) -> Result<u32> {
+/// The size of the texture for these images. Cooking and the player use the
+/// same order and gutters. It stays the same across screens and camera views.
+/// Up to `EDGE` the sides are powers of two, which place every texel exactly.
+pub(crate) fn image_size(images: impl Iterator<Item = [u32; 2]>, max: u32) -> Result<[u32; 2]> {
     let mut sizes = images.map(|s| s.map(|n| n + 2)).collect::<Vec<_>>();
+    if sizes.is_empty() {
+        return Ok([1, 1]);
+    }
     sizes.sort_by_key(|s| std::cmp::Reverse(s[1]));
     let area = sizes.iter().map(|[w, h]| u64::from(*w) * u64::from(*h)).sum::<u64>();
-    for edge in (EDGE..=max).step_by(128) {
-        if u64::from(edge) * u64::from(edge) >= area + u64::from(GLYPH_RESERVE)
-            && let Some((_, sky)) = arrange(&sizes, edge)
-            && sky.open() >= GLYPH_RESERVE
+    let small = (0..=EDGE.ilog2()).map(|n| 1 << n);
+    for edge in small.chain((EDGE..=max).step_by(128).skip(1)) {
+        if u64::from(edge) * u64::from(edge) >= area
+            && let Some((_, rows)) = arrange(&sizes, edge)
         {
-            return Ok(edge);
+            let height = if edge <= EDGE { rows.next_power_of_two() } else { rows.next_multiple_of(128) };
+            return Ok([edge, height.min(edge)]);
         }
     }
-    Err(format!(
-        "cannot pack {} UI images ({area} padded texels) into a {max} x {max} atlas with {GLYPH_RESERVE} texels for text",
-        sizes.len()
-    ))
+    Err(format!("cannot pack {} UI images ({area} padded texels) into a {max} x {max} atlas", sizes.len()))
 }
 
 #[derive(Clone, PartialEq)]
@@ -193,6 +201,25 @@ struct AtlasCacheKey {
     pixel_ratio_bits: u32,
     ray_hit: Option<crate::tree::RayHit>,
 }
+impl AtlasCacheKey {
+    fn new(s: &Surface, filter: DrawFilter) -> Self {
+        Self {
+            digest: s.package.digest.clone(),
+            revision: s.revision,
+            tree_version: s.tree.version,
+            filter,
+            pixel_ratio_bits: (s.tree.viewport.pixel_ratio * s.tree.viewport.scale).to_bits(),
+            ray_hit: if filter == DrawFilter::ScreenOnly { None } else { s.router.input.ray_hit.clone() },
+        }
+    }
+}
+/// Where a quad takes its texels from, in parts of the texture.
+#[derive(Clone, Copy, Default)]
+struct Source {
+    region: [f32; 4],
+    kind: f32,
+    page: f32,
+}
 #[derive(Default)]
 pub struct Atlas {
     pub quads: Vec<Quad>,
@@ -203,14 +230,26 @@ pub struct Atlas {
     pub dropped: usize,
     /// The largest glyph that found no room, with its frame.
     refused: Option<[u32; 2]>,
-    /// By font, glyph, and quarter texels of height and blur.
-    glyphs: Map<(usize, u16, u16, u16), Tile>,
-    images: Map<String, Tile>,
+    glyphs: HashMap<GlyphKey, Glyph>,
+    pages: Pages,
+    /// Counts what is drawn anew. The views of one frame count as one, because
+    /// a texel that the first uses must last until the frame is submitted.
+    draw: u64,
+    /// Whether part of this frame may already wait for the graphics card.
+    begun: bool,
+    /// Glyphs that this draw has not used, the longest unused last. Made when
+    /// the first one has to go.
+    unused: Option<Vec<(u64, GlyphKey)>>,
+    /// The last draw that packed the pages anew and still lost a glyph.
+    cramped: Option<u64>,
+    images: Map<String, Box2>,
+    size: [u32; 2],
     source: String,
     cached_key: Option<AtlasCacheKey>,
-    sky: Skyline,
     pixel_ratio: f32,
+    /// Texels of images and of glyphs, with their frames.
     pub occupied: u32,
+    pub inked: u32,
     pub text: usize,
 }
 impl Atlas {
@@ -224,101 +263,137 @@ impl Atlas {
         self.source = pkg.digest.clone();
         self.cached_key = None;
         self.occupied = 0;
-        self.glyphs.clear();
+        self.size = pkg.atlas_size;
         self.images.clear();
         self.patches.clear();
+        self.forget();
+        self.cramped = None;
         let mut sprites = pkg.images.iter().collect::<Vec<_>>();
         sprites.sort_by_key(|(_, v)| std::cmp::Reverse(v.size[1]));
         let sizes = sprites.iter().map(|(_, v)| v.size.map(|n| n + 2)).collect::<Vec<_>>();
-        let (spots, sky) = arrange(&sizes, pkg.atlas_edge).ok_or("UI atlas cannot pack images")?;
-        self.sky = sky;
-        for ((key, img), spot) in sprites.into_iter().zip(spots) {
+        let (spots, _) = arrange(&sizes, self.size[0]).ok_or("UI atlas cannot pack images")?;
+        for ((key, img), origin) in sprites.into_iter().zip(spots) {
             let [w, h] = img.size;
-            let tile = self.write(spot, w, h, img.pixels.clone());
-            self.images.insert(key.clone(), tile);
+            self.occupied += (w + 2) * (h + 2);
+            let pixels = framed(&img.pixels, img.size, 4);
+            self.patches.push(Patch { page: None, origin, size: [w + 2, h + 2], pixels });
+            self.images.insert(key.clone(), inside(origin, img.size));
         }
         Ok(())
     }
-    /// Queue pixels and a 1 px frame around them for upload at `spot`.
-    fn write(&mut self, spot: [u32; 2], w: u32, h: u32, pixels: Vec<u8>) -> Tile {
-        self.occupied += (w + 2) * (h + 2);
-        let width = w as usize;
-        let height = h as usize;
-        if width > 0 && height > 0 {
-            let mut framed = vec![0; (width + 2) * (height + 2) * 4];
-            for row in 0..height + 2 {
-                let off = row.saturating_sub(1).min(height - 1) * width * 4;
-                let slice = &pixels[off..off + width * 4];
-                let dest = &mut framed[row * (width + 2) * 4..(row + 1) * (width + 2) * 4];
-                dest[..4].copy_from_slice(&slice[..4]);
-                dest[4..(width + 1) * 4].copy_from_slice(slice);
-                dest[(width + 1) * 4..].copy_from_slice(&slice[(width - 1) * 4..]);
-            }
-            self.patches.push(Patch {
-                origin: spot,
-                size: [w + 2, h + 2],
-                pixels: framed,
-            });
+    /// Empty the pages.
+    fn forget(&mut self) {
+        self.patches.retain(|p| p.page.is_none());
+        self.glyphs.clear();
+        self.pages.clear();
+        self.unused = None;
+        self.inked = 0;
+    }
+    /// Begin a frame. Whatever it draws stays until the next one.
+    fn next_draw(&mut self) {
+        self.draw += 1;
+        self.begun = false;
+        self.unused = None;
+        let last = self.pages.len().saturating_sub(1);
+        if last < KEPT_PAGES || !self.draw.is_multiple_of(PATIENCE) {
+            return;
         }
-        Tile {
-            region: Box2 {
-                x: (spot[0] + 1) as f32,
-                y: (spot[1] + 1) as f32,
-                width: w as f32,
-                height: h as f32,
-            },
-            offset: [0.; 2],
+        let recent = self.glyphs.values().filter(|g| g.region.width > 0. && g.used + PATIENCE >= self.draw);
+        if recent.map(texels).sum::<u32>() < last as u32 * (PAGE * PAGE / 4 * 3) {
+            let inked = &mut self.inked;
+            self.glyphs.retain(|_, glyph| {
+                let gone = glyph.region.width > 0. && glyph.spot.page == last;
+                *inked -= if gone { texels(glyph) } else { 0 };
+                !gone
+            });
+            self.pages.pop();
+            self.patches.retain(|p| p.page != Some(last));
         }
     }
-    fn glyph(
-        &mut self,
-        pkg: &Package,
-        font: usize,
-        glyph: u16,
-        height_q: u16,
-        blur_q: u16,
-    ) -> Option<Tile> {
-        let key = (font, glyph, height_q, blur_q);
-        if let Some(tile) = self.glyphs.get(&key) {
-            return Some(*tile);
+    /// Make room for a glyph that found none, or say that there is no way.
+    fn make_room(&mut self) -> bool {
+        let pages = self.pages.len();
+        if pages >= KEPT_PAGES {
+            let draw = self.draw;
+            let glyphs = &self.glyphs;
+            let unused = self.unused.get_or_insert_with(|| {
+                let mut all = glyphs.iter().filter(|(_, g)| g.used < draw).map(|(key, g)| (g.used, *key)).collect::<Vec<_>>();
+                all.sort_unstable_by_key(|entry| std::cmp::Reverse(*entry));
+                all
+            });
+            while let Some(&(used, key)) = unused.last() {
+                if pages < MAX_PAGES && used + PATIENCE >= draw {
+                    break;
+                }
+                unused.pop();
+                // This draw may have come to need it after all.
+                if self.glyphs.get(&key).is_none_or(|glyph| glyph.used == draw) {
+                    continue;
+                }
+                let glyph = self.glyphs.remove(&key).unwrap();
+                if glyph.region.width > 0. {
+                    self.inked -= texels(&glyph);
+                    self.pages.give(glyph.spot, glyph.region.width as u32 + 2);
+                    return true;
+                }
+            }
         }
+        if pages < MAX_PAGES {
+            self.pages.add();
+        }
+        pages < MAX_PAGES
+    }
+    fn glyph(&mut self, pkg: &Package, key: GlyphKey) -> Option<Glyph> {
+        if let Some(glyph) = self.glyphs.get_mut(&key) {
+            glyph.used = self.draw;
+            return Some(*glyph);
+        }
+        let (font, index, height_q, blur_q) = key;
         let face = &pkg.fonts.faces[font].raster;
-        if glyph >= face.glyph_count() {
+        if index >= face.glyph_count() {
             return None;
         }
         let height = height_q as f32 * 0.25;
-        let size = face.metrics_indexed(glyph, height);
-        if size.width > MAX_GLYPH_EDGE || size.height > MAX_GLYPH_EDGE {
+        let m = face.metrics_indexed(index, height);
+        if m.width > MAX_GLYPH_EDGE || m.height > MAX_GLYPH_EDGE {
             return None;
         }
         let sigma = blur_q as f32 * 0.25;
         // Spread this wide, even a solid glyph covers less than half a level.
-        let faint = (size.width * size.height) as f32 * 510. < TAU * sigma * sigma;
-        if size.width == 0 || size.height == 0 || faint {
-            self.glyphs.insert(key, Tile::default());
-            return Some(Tile::default());
+        let faint = (m.width * m.height) as f32 * 510. < TAU * sigma * sigma;
+        let mut glyph = Glyph { used: self.draw, ..Default::default() };
+        if m.width == 0 || m.height == 0 || faint {
+            self.glyphs.insert(key, glyph);
+            return Some(glyph);
         }
-        let (m, mut alpha) = face.rasterize_indexed(glyph, height);
-        let mut pad = 0;
-        if blur_q > 0 {
-            (alpha, pad) = soften(&alpha, [m.width, m.height], sigma);
-        }
-        let pixels = alpha
-            .into_iter()
-            .flat_map(|a| [255, 255, 255, a])
-            .collect::<Vec<_>>();
-        let [w, h] = [m.width, m.height].map(|n| (n + 2 * pad) as u32);
-        let framed = [w + 2, h + 2];
-        let Some(spot) = self.sky.place(framed[0], framed[1]) else {
-            let area = |size: [u32; 2]| size[0] * size[1];
-            self.refused = self.refused.into_iter().chain([framed]).max_by_key(|size| area(*size));
-            return None;
+        let pad = if blur_q > 0 { margin(sigma) } else { 0 };
+        let size = [m.width, m.height].map(|n| (n + 2 * pad) as u32);
+        let [w, h] = size.map(|n| n + 2);
+        glyph.spot = loop {
+            if let Some(spot) = self.pages.place(w, h) {
+                break spot;
+            }
+            if w > PAGE || h > PAGE || !self.make_room() {
+                self.refused = self.refused.into_iter().chain([[w, h]]).max_by_key(|[w, h]| w * h);
+                return None;
+            }
         };
-        let mut tile = self.write(spot, w, h, pixels);
-        tile.offset =
-            [m.xmin as f32 - pad as f32, -(m.height as f32 + m.ymin as f32) - pad as f32];
-        self.glyphs.insert(key, tile);
-        Some(tile)
+        let (_, mut alpha) = face.rasterize_indexed(index, height);
+        if blur_q > 0 {
+            alpha = soften(&alpha, [m.width, m.height], sigma);
+        }
+        let Spot { page, origin } = glyph.spot;
+        self.patches.push(Patch { page: Some(page), origin, size: [w, h], pixels: framed(&alpha, size, 1) });
+        self.inked += w * h;
+        glyph.region = inside(origin, size);
+        glyph.offset = [m.xmin as f32 - pad as f32, -(m.height as f32 + m.ymin as f32) - pad as f32];
+        self.glyphs.insert(key, glyph);
+        Some(glyph)
+    }
+    /// Part of the image texture.
+    fn image(&self, b: Box2) -> Source {
+        let [w, h] = self.size.map(|n| n as f32);
+        Source { region: [b.x / w, b.y / h, b.width / w, b.height / h], kind: IMAGE, page: 0. }
     }
     #[allow(clippy::too_many_arguments)]
     fn push_raw(
@@ -327,7 +402,7 @@ impl Atlas {
         matrix: glam::Affine2,
         depth: f32,
         clip: Box2,
-        src: Option<Box2>,
+        src: Source,
         color: Color,
         edge: Color,
         radius: f32,
@@ -348,10 +423,10 @@ impl Atlas {
             [x.x, y.x, t.x, depth],
             [x.y, y.y, t.y, self.pixel_ratio],
             clip.coords(),
-            src.unwrap_or_default().coords().map(|v| v / (self.sky.edge as f32)),
+            src.region,
             color,
             edge,
-            [radius, width, if src.is_some() { 1. } else { 0. }, 0.],
+            [radius, width, src.kind, src.page],
         ])
     }
     #[allow(clippy::too_many_arguments)]
@@ -364,7 +439,7 @@ impl Atlas {
         panels: &[Rc<Panel>],
         diegetic_bands: &[[f32; 2]],
         b: Box2,
-        src: Option<Box2>,
+        src: Source,
         mut color: Color,
         mut edge: Color,
         radius: f32,
@@ -430,6 +505,7 @@ impl Atlas {
         diegetic_bands: &[[f32; 2]],
         mut b: Box2,
         mut source: Box2,
+        page: usize,
         color: Color,
         mut exact: bool,
     ) {
@@ -448,7 +524,8 @@ impl Atlas {
                 b = clip;
             }
         }
-        let start = self.quads.len();
+        let region = source.coords().map(|v| v / PAGE as f32);
+        let kind = if exact { EXACT_GLYPH } else { GLYPH };
         self.push(
             n,
             matrix,
@@ -457,17 +534,13 @@ impl Atlas {
             panels,
             diegetic_bands,
             b,
-            Some(source),
+            // A gradient has the numbers above zero.
+            Source { region, kind, page: -(page as f32) },
             color,
             [0.; 4],
             0.,
             0.,
         );
-        if exact {
-            for q in &mut self.quads[start..] {
-                q[7][2] = 3.;
-            }
-        }
     }
     #[allow(clippy::too_many_arguments)]
     fn sprite(
@@ -480,11 +553,10 @@ impl Atlas {
         diegetic_bands: &[[f32; 2]],
         key: &str,
     ) {
-        let Some(tile) = self.images.get(key) else {
+        let Some(&source) = self.images.get(key) else {
             self.dropped += 1;
             return;
         };
-        let source = tile.region;
         let b = n.content;
         let tint = if n.flag("tint") {
             n.paint.color
@@ -518,7 +590,7 @@ impl Atlas {
                         panels,
                         diegetic_bands,
                         rect(x, y),
-                        Some(rect(u, v)),
+                        self.image(rect(u, v)),
                         tint,
                         [0.; 4],
                         0.,
@@ -535,7 +607,7 @@ impl Atlas {
                 panels,
                 diegetic_bands,
                 b,
-                Some(source),
+                self.image(source),
                 tint,
                 [0.; 4],
                 n.paint.radius,
@@ -582,7 +654,7 @@ impl Atlas {
             glam::Affine2::IDENTITY,
             depth,
             panel.extent(),
-            None,
+            Source::default(),
             [1.0, 1.0, 1.0, 0.95],
             [0.08, 0.14, 0.20, 0.95],
             r,
@@ -643,7 +715,7 @@ impl Atlas {
                     panels,
                     diegetic_bands,
                     n.local,
-                    None,
+                    Source::default(),
                     p.bg,
                     p.border,
                     p.radius,
@@ -712,7 +784,7 @@ impl Atlas {
                         panels,
                         diegetic_bands,
                         band,
-                        None,
+                        Source::default(),
                         color,
                         [0.; 4],
                         0.,
@@ -731,8 +803,18 @@ impl Atlas {
             // would darken the letter before it.
             let layers: &[bool] = if p.shadow.is_some() { &[true, false] } else { &[false] };
             for &under in layers {
+                // Lines that are scrolled away need no glyphs. Leave room for
+                // letters that reach far beyond their line.
+                let reach = para.styles.iter().map(|s| s.text.size).fold(text.size, f32::max) * 2.
+                    + p.shadow.map_or(0., |s| s.offset[1].abs() + s.blur * 2.);
                 let mut y = top;
                 for (row, line) in para.lines.iter().enumerate() {
+                    let above = y + ty + line.height + reach < node_clip.y;
+                    let below = y + ty - reach > node_clip.y + node_clip.height;
+                    if axis_aligned && n.field.is_none() && (above || below) {
+                        y += line.height;
+                        continue;
+                    }
                     let mut x = content.x + (content.width - line.width) * text.alignment();
                     if let Some([left, upper]) = n.field.as_ref().and_then(|f| f.origin(row)) {
                         x = left;
@@ -742,12 +824,11 @@ impl Atlas {
                         let Some(style) = para.styles.get(icon.run as usize) else {
                             continue;
                         };
-                        let Some(tile) = style.icon.as_ref().and_then(|src| self.images.get(src))
+                        let Some(&source) = style.icon.as_ref().and_then(|src| self.images.get(src))
                         else {
                             self.dropped += 1;
                             continue;
                         };
-                        let source = tile.region;
                         let tint = if style.tint { style.color } else { [1.; 4] };
                         let b = Box2 {
                             x: x + icon.pos[0],
@@ -763,7 +844,7 @@ impl Atlas {
                             panels,
                             diegetic_bands,
                             b,
-                            Some(source),
+                            self.image(source),
                             tint,
                             [0.; 4],
                             0.,
@@ -792,7 +873,7 @@ impl Atlas {
                             (key_q, scale)
                         };
                         let blur_q = (blur / ratio / scale * 4.).round().min(65535.) as u16;
-                        let Some(tile) = self.glyph(&s.package, g.font, g.index, height_q, blur_q)
+                        let Some(tile) = self.glyph(&s.package, (g.font, g.index, height_q, blur_q))
                         else {
                             packed = false;
                             // A sharp shadow is missing along with its letter.
@@ -829,6 +910,7 @@ impl Atlas {
                                 diegetic_bands,
                                 b,
                                 tile.region,
+                                tile.spot.page,
                                 shadow.color,
                                 exact && blur_q == 0,
                             );
@@ -853,6 +935,7 @@ impl Atlas {
                                     ..b
                                 },
                                 tile.region,
+                                tile.spot.page,
                                 ink,
                                 exact && desired_px >= 18.,
                             )
@@ -866,6 +949,7 @@ impl Atlas {
                             diegetic_bands,
                             b,
                             tile.region,
+                            tile.spot.page,
                             ink,
                             exact,
                         );
@@ -883,7 +967,7 @@ impl Atlas {
                     panels,
                     diegetic_bands,
                     caret,
-                    None,
+                    Source::default(),
                     p.color,
                     [0.; 4],
                     0.,
@@ -896,52 +980,52 @@ impl Atlas {
         }
         packed
     }
-    /// Each packed image and its place in the atlas, without the 1 px frame.
-    pub fn placed(&self) -> impl Iterator<Item = (&str, Box2)> {
-        self.images.iter().map(|(name, tile)| (name.as_str(), tile.region))
-    }
+    /// Draw a new frame.
     pub fn prepare(&mut self, s: &Surface) -> Result<()> {
+        if !self.current(s, DrawFilter::All) {
+            self.next_draw();
+        }
         self.prepare_filtered(s, DrawFilter::All)
     }
+    /// Whether the draw list already shows this.
+    fn current(&self, s: &Surface, filter: DrawFilter) -> bool {
+        self.cached_key.as_ref().is_some_and(|key| *key == AtlasCacheKey::new(s, filter))
+    }
+    /// Fill the draw list, and upload what is new.
+    fn fill(&mut self, s: &Surface, view: Option<&ViewProjection>, filter: DrawFilter) -> Result<()> {
+        if self.source != s.package.digest {
+            self.reset(&s.package)?
+        }
+        let mut old = self.patches.len();
+        // Slots of other sizes can leave gaps that add up to enough room. Pack
+        // anew then, but not again and again for a frame that needs too much.
+        let hopeless = |atlas: &Self| atlas.cramped.is_some_and(|draw| draw + PATIENCE >= atlas.draw);
+        let first = !std::mem::replace(&mut self.begun, true);
+        if !self.process(s, view, filter) && first && !hopeless(self) && self.inked < MAX_PAGES as u32 * (PAGE * PAGE / 8 * 7) {
+            self.forget();
+            self.generation += 1;
+            old = self.patches.len();
+            if !self.process(s, view, filter) {
+                self.cramped = Some(self.draw);
+            }
+        }
+        pages::join(&mut self.patches, old);
+        self.draw_version = self.draw_version.wrapping_add(1);
+        Ok(())
+    }
+    /// Draw one more part of the frame that `prepare` began.
     pub fn prepare_filtered(&mut self, s: &Surface, filter: DrawFilter) -> Result<()> {
-        let pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
-        let ray_hit = if filter == DrawFilter::ScreenOnly {
-            None
-        } else {
-            s.router.input.ray_hit.clone()
-        };
-        if let Some(prev) = &self.cached_key
-            && prev.digest == s.package.digest
-            && prev.revision == s.revision
-            && prev.tree_version == s.tree.version
-            && prev.filter == filter
-            && prev.pixel_ratio_bits == pixel_ratio.to_bits()
-            && prev.ray_hit == ray_hit
-        {
+        if self.current(s, filter) {
             return Ok(());
         }
-        self.pixel_ratio = pixel_ratio;
+        self.pixel_ratio = s.tree.viewport.pixel_ratio * s.tree.viewport.scale;
         self.panels.clear();
         if filter != DrawFilter::ScreenOnly {
             self.panels
                 .extend(s.tree.panels.iter().rev().map(|p| p.uniform()));
         }
-        if self.source != s.package.digest {
-            self.reset(&s.package)?
-        }
-        if !self.process(s, None, filter) {
-            self.reset(&s.package)?;
-            self.process(s, None, filter);
-        }
-        self.cached_key = Some(AtlasCacheKey {
-            digest: s.package.digest.clone(),
-            revision: s.revision,
-            tree_version: s.tree.version,
-            filter,
-            pixel_ratio_bits: pixel_ratio.to_bits(),
-            ray_hit,
-        });
-        self.draw_version = self.draw_version.wrapping_add(1);
+        self.fill(s, None, filter)?;
+        self.cached_key = Some(AtlasCacheKey::new(s, filter));
         Ok(())
     }
     /// Prepare quads and panel uniforms reprojected for a specific stereo eye or
@@ -961,28 +1045,25 @@ impl Atlas {
             self.panels
                 .extend(projected.panels.iter().rev().map(|p| p.uniform()));
         }
-        if self.source != s.package.digest {
-            self.reset(&s.package)?
-        }
-        if !self.process(s, Some(&projected), filter) {
-            self.reset(&s.package)?;
-            self.process(s, Some(&projected), filter);
-        }
-        self.draw_version = self.draw_version.wrapping_add(1);
-        Ok(())
+        self.fill(s, Some(&projected), filter)
     }
-    pub fn edge(&self) -> u32 {
-        self.sky.edge
+    /// The size of the image texture.
+    pub fn size(&self) -> [u32; 2] {
+        self.size
+    }
+    /// How many pages of `PAGE` x `PAGE` texels the glyphs need.
+    pub fn pages(&self) -> usize {
+        self.pages.len()
     }
     /// Why text is missing: the largest glyph that found no room and the
     /// largest free space, both `[width, height]` in texels with the frame that
     /// each glyph needs.
     pub fn unfit(&self) -> Option<Value> {
         let glyph = self.refused?;
-        Some(json!({"glyph":glyph,"free":self.sky.largest()}))
+        Some(json!({"glyph":glyph,"free":self.pages.largest()}))
     }
     pub fn report(&self) -> Value {
-        let mut out = json!({"atlas":[self.edge(),self.edge()],"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
+        let mut out = json!({"atlas":self.size,"glyphPages":self.pages(),"glyphPixels":self.inked,"generation":self.generation,"glyphs":self.glyphs.len(),"images":self.images.len(),"dropCount":self.dropped,
        "capacity":MAX_QUADS,"worldSurfaces":self.panels.len(),"instances":self.quads.len(),"text":self.text,"atlasPixels":self.occupied,"uploads":self.patches.len()});
         if let Some(unfit) = self.unfit() {
             out["unfit"] = unfit;
@@ -1013,8 +1094,8 @@ impl Atlas {
             let image = self
                 .images
                 .get(item.image)
-                .ok_or("missing planar image")?
-                .region;
+                .copied()
+                .ok_or("missing planar image")?;
             let [x, y, w, h] =
                 item.source
                     .unwrap_or([0, 0, image.width as u32, image.height as u32]);
@@ -1032,7 +1113,7 @@ impl Atlas {
                 [c, -s, item.position.x, -1.],
                 [s, c, item.position.y, self.pixel_ratio],
                 viewport,
-                uv.map(|f| f / self.sky.edge as f32),
+                std::array::from_fn(|i| uv[i] / self.size[i % 2] as f32),
                 item.tint,
                 [0.; 4],
                 [0., 0., if item.nearest { 3. } else { 2. }, 0.],

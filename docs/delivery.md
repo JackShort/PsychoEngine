@@ -2,7 +2,7 @@
 
 A static export is a self-contained game directory. The entry point is `index.html`. `manifest.json` identifies a versioned `app-BUILD/` directory with the Wasm player, scripts, interface, world, compiled Psychoscript, scene pages and prepared assets. Standalone games have no path to the authoring service. Networked players are an explicit separate [export](network.md).
 
-Choose an unused location beneath the project's `dist/`. In an agent session call `build.create`, wait for a successful `job.wait`, check `build.verify` and call `export.web` with that build ID. The [example authoring client](../scripts/author.py) does this with `--browser` and retains an `author.json` receipt after each stage. A preview is deliberately distinguishable from an exported player. When the interface would [lose text to a full atlas](portable-ui.md#text-lost-to-a-full-atlas), the build still succeeds and `result.warnings` says which screens and why.
+Choose an unused location beneath the project's `dist/`. In an agent session call `build.create`, wait for a successful `job.wait`, check `build.verify` and call `export.web` with that build ID. The [example authoring client](../scripts/author.py) does this with `--browser` and retains an `author.json` receipt after each stage. A preview is deliberately distinguishable from an exported player. When the interface would [lose text](portable-ui.md#text-lost-to-full-pages), the build still succeeds and `result.warnings` says which screens and why.
 
 ```sh
 ./engine verify /absolute/path/to/game/dist/web

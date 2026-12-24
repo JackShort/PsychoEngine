@@ -17,7 +17,7 @@ use crate::render::{Renderer, planar::PlanarRenderer};
 use crate::{Game, JsResult, err, gpu::*};
 use interface::{
     Surface, Viewport,
-    draw::{Atlas, DEFAULT_QUAD_CAPACITY, MAX_QUADS, Quad},
+    draw::{Atlas, DEFAULT_QUAD_CAPACITY, MAX_QUADS, PAGE, Quad},
 };
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -40,8 +40,10 @@ pub struct Overlay {
     pipeline: w::RenderPipeline,
     surface_pipeline: Option<w::RenderPipeline>,
     format: w::TextureFormat,
-    texture: w::Texture,
-    view: w::TextureView,
+    images: w::Texture,
+    images_view: w::TextureView,
+    glyphs: w::Texture,
+    glyphs_view: w::TextureView,
     sampler: w::Sampler,
     quads: w::Buffer,
     quads_capacity: usize,
@@ -86,7 +88,8 @@ impl Overlay {
         for &(_, cap, _) in &self.view_buffers {
             buffers += cap * std::mem::size_of::<Quad>() + DISPLAY_BYTES;
         }
-        buffers + (self.texture.width() * self.texture.height() * 4) as usize
+        let texels = |t: &w::Texture| (t.width() * t.height() * t.depth_or_array_layers()) as usize;
+        buffers + texels(&self.images) * 4 + texels(&self.glyphs)
     }
     fn ui_pipeline(d: &w::Device, format: w::TextureFormat, panels: bool) -> w::RenderPipeline {
         let source = if panels {
@@ -132,18 +135,14 @@ impl Overlay {
             cache: None,
         })
     }
-    fn atlas_texture(d: &w::Device, edge: u32) -> JsResult<w::Texture> {
+    fn images(d: &w::Device, [width, height]: [u32; 2]) -> JsResult<(w::Texture, w::TextureView)> {
         let limit = d.limits().max_texture_dimension_2d;
-        if edge > limit {
-            return Err(err(format!("UI atlas needs {edge} x {edge}, device supports {limit}")));
+        if width.max(height) > limit {
+            return Err(err(format!("UI atlas needs {width} x {height}, device supports {limit}")));
         }
-        Ok(d.create_texture(&w::TextureDescriptor {
-            label: Some("UI atlas"),
-            size: w::Extent3d {
-                width: edge,
-                height: edge,
-                depth_or_array_layers: 1,
-            },
+        let texture = d.create_texture(&w::TextureDescriptor {
+            label: Some("UI images"),
+            size: w::Extent3d { width, height, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
@@ -151,14 +150,34 @@ impl Overlay {
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
             texture_binding_view_dimension: None,
             view_formats: &[],
-        }))
+        });
+        let view = texture.create_view(&Default::default());
+        Ok((texture, view))
+    }
+    fn glyphs(d: &w::Device, pages: usize) -> (w::Texture, w::TextureView) {
+        let texture = d.create_texture(&w::TextureDescriptor {
+            label: Some("UI glyphs"),
+            size: w::Extent3d { width: PAGE, height: PAGE, depth_or_array_layers: pages.max(1) as u32 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::R8Unorm,
+            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST | w::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: Some(w::TextureViewDimension::D2Array),
+            view_formats: &[],
+        });
+        let view = texture.create_view(&w::TextureViewDescriptor {
+            dimension: Some(w::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        (texture, view)
     }
     pub fn create(d: &w::Device, format: w::TextureFormat, white: f32, packed: &[u8]) -> JsResult<Box<Self>> {
         let surface = Surface::load(packed).map_err(err)?;
         let atlas = Atlas::from_package(&surface.package).map_err(err)?;
-        let texture = Self::atlas_texture(d, atlas.edge())?;
+        let (images, images_view) = Self::images(d, atlas.size())?;
+        let (glyphs, glyphs_view) = Self::glyphs(d, atlas.pages());
         let pipeline = Self::ui_pipeline(d, format, false);
-        let view = texture.create_view(&Default::default());
         let sampler = d.create_sampler(&w::SamplerDescriptor {
             mag_filter: w::FilterMode::Linear,
             min_filter: w::FilterMode::Linear,
@@ -182,8 +201,10 @@ impl Overlay {
             pipeline,
             surface_pipeline: None,
             format,
-            texture,
-            view,
+            images,
+            images_view,
+            glyphs,
+            glyphs_view,
             sampler,
             quads,
             quads_capacity,
@@ -382,28 +403,40 @@ impl Overlay {
     fn upload_patches(&mut self, d: &w::Device, q: &w::Queue) -> JsResult<()> {
         // A hot replacement (or rollback) may change the packing. Atlas
         // reset queues every sprite, so resize before uploading any patch.
-        if self.texture.width() != self.atlas.edge() {
-            self.texture = Self::atlas_texture(d, self.atlas.edge())?;
-            self.view = self.texture.create_view(&Default::default());
+        if [self.images.width(), self.images.height()] != self.atlas.size() {
+            (self.images, self.images_view) = Self::images(d, self.atlas.size())?;
             self.uploaded_draw_version = None;
+        }
+        let layers = self.glyphs.depth_or_array_layers();
+        let pages = self.atlas.pages().max(1) as u32;
+        if layers != pages {
+            let (glyphs, view) = Self::glyphs(d, self.atlas.pages());
+            let mut commands = d.create_command_encoder(&Default::default());
+            commands.copy_texture_to_texture(
+                self.glyphs.as_image_copy(),
+                glyphs.as_image_copy(),
+                w::Extent3d { depth_or_array_layers: pages.min(layers), ..glyphs.size() },
+            );
+            q.submit([commands.finish()]);
+            (self.glyphs, self.glyphs_view) = (glyphs, view);
         }
         for update in self.atlas.patches.drain(..) {
             let [width, height] = update.size;
             q.write_texture(
                 w::TexelCopyTextureInfo {
-                    texture: &self.texture,
+                    texture: if update.page.is_some() { &self.glyphs } else { &self.images },
                     mip_level: 0,
                     aspect: w::TextureAspect::All,
                     origin: w::Origin3d {
                         x: update.origin[0],
                         y: update.origin[1],
-                        z: 0,
+                        z: update.page.unwrap_or(0) as u32,
                     },
                 },
                 &update.pixels,
                 w::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(width * 4),
+                    bytes_per_row: Some(width * if update.page.is_some() { 1 } else { 4 }),
                     rows_per_image: Some(height),
                 },
                 w::Extent3d {
@@ -536,10 +569,11 @@ impl Overlay {
             pipeline,
             &[
                 buf(0, quads_buf),
-                tex(1, &self.view),
+                tex(1, &self.images_view),
                 sample(2, &self.sampler),
                 buf(3, screen_buf),
                 tex(4, depth),
+                tex(5, &self.glyphs_view),
             ],
         );
         let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {

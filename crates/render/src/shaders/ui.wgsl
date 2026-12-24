@@ -13,6 +13,8 @@ struct Display {
 }
 @group(0) @binding(3) var<uniform> screen: Display;
 @group(0) @binding(4) var depthBuffer: texture_depth_2d;
+// How much of each texel a letter covers.
+@group(0) @binding(5) var glyphs: texture_2d_array<f32>;
 struct Vary {
     @builtin(position) pos: vec4f,
     @location(0) coord: vec2f,
@@ -60,7 +62,18 @@ fn paintElement(p:Vary,d:Draw)->vec4f{
         let a=mix(c.a,d.sprite.a,t);
         c=vec4f(mix(c.rgb*c.a,d.sprite.rgb*d.sprite.a,t)/max(a,.0001),a);
     }
-    if(kind>1.5){
+    if(kind>3.5){
+        let uv=d.sprite.xy+p.coord*d.sprite.zw;
+        let page=i32(-d.shape.w);
+        if(kind>4.5){
+            let size=vec2f(textureDimensions(glyphs));
+            let first=d.sprite.xy*size;
+            c.a*=textureLoad(glyphs,vec2i(clamp(uv*size,first+.5,first+d.sprite.zw*size-.5)),page,0).r;
+        }
+        else{c.a*=textureSampleLevel(glyphs,linearClamp,uv,page,0.).r;}
+        // The border of a filtered letter fades like the one of an image.
+        kind=select(1.,3.,kind>4.5);
+    }else if(kind>1.5){
         // Clamp to the selected sprite, not the full texture. Frames can
         // touch on the source sheet without bleeding into each other.
         let edge=d.sprite.xy+d.sprite.zw;

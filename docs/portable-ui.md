@@ -2,7 +2,7 @@
 
 Start from the blank template. The authoring surface is a project revision and three editable files. Use `ui.read` to fetch their combined source. Use `ui.set` with `base`, `source` and `requestKey` to stage the replacement. The source has `jsx`, `css` and the fields from `ui/config.json` at the same level. `workspace.sync` on the main branch materializes the files. A running build stays pinned until an explicit update.
 
-The compiler transforms JSX to Psychoscript, compiles the stylesheet and checks input bindings. It rasterizes supported SVGs, validates PNGs and bundles selected fonts into `interface.pui`. Rust computes layout with Taffy, resolves input and focus, shapes text with rustybuzz and submits a shared WebGPU atlas. The browser supplies device events, an accessibility mirror, text composition, startup messages, local storage and audio. The engine provides no visual editor. Native desktop adapters have not been qualified.
+The compiler transforms JSX to Psychoscript, compiles the stylesheet and checks input bindings. It rasterizes supported SVGs, validates PNGs and bundles selected fonts into `interface.pui`. Rust computes layout with Taffy, resolves input and focus, shapes text with rustybuzz and submits one shared WebGPU draw list. The browser supplies device events, an accessibility mirror, text composition, startup messages, local storage and audio. The engine provides no visual editor. Native desktop adapters have not been qualified.
 
 If the opening view requires higher-resolution textures, the [startup loading phase](material-detail.md#wait-for-selected-materials-in-the-opening-screen) can hold the menu while the stock player uploads selected materials. Use the `loading` model to show progress in the same portable interface.
 
@@ -41,8 +41,8 @@ The runtime calls `handle(event,state,ui)` for routed events and `view(ui)` to o
 - `ui.schema` returns the exact CSS properties, available lengths, selectors, helpers and event names. Use element, class, ID, descendant and state selectors, CSS custom properties, flex, grid, block and absolute layouts. Width and height conditions use `@media(min-width:700px) and (max-height:640px)`. The same block accepts `(prefers-contrast: more)` and `(prefers-reduced-motion: reduce)`, each also with `no-preference`. Unsupported properties and unsupported layout values are errors. This is a subset of CSS.
 - Use `transition` for changed properties and `@keyframes` with `animation` for timed motion. Supply deterministic `timeMs` and `atMs` in inspections. Test `reducedMotion` independently. The viewport supports `size` in CSS pixels, `scale`, `pixelRatio`, `textScale`, `safeArea` in top/right/bottom/left order, `theme`, `locale`, `variables` and `contrast`.
 - `background` takes a color or a gradient of two colors, such as `linear-gradient(to top, #000c 20%, #0000 70%)`. Give a side or an angle in degrees first, or leave it out to go down. Each color can have a position from 0% to 100%. Without one they sit at the two ends.
-- `text-shadow` takes `x y color` or `x y blur color`, such as `0 1px 4px #000c`. The blur is a length as in CSS, and a shadow lies under all letters of its text. A blurred shadow keeps its own copy of every glyph in the atlas. Wide blurs use smaller copies.
-- Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. Each image can be up to 2048 × 2048 pixels. The portable package allows 32 MiB including image pixels, code and fonts. The interface supports 16,384 total quads. Inspect `draw.dropCount`, and see [text lost to a full atlas](#text-lost-to-a-full-atlas).
+- `text-shadow` takes `x y color` or `x y blur color`, such as `0 1px 4px #000c`. The blur is a length as in CSS, and a shadow lies under all letters of its text. A blurred shadow keeps its own copy of every glyph. Wide blurs use smaller copies.
+- Map `fonts` from family alias to a project TTF/OTF asset ID or `builtin:mono`. Map `images` to PNG/SVG assets. Use `<image src="frame" slice={8}/>` for nine-slice panels. SVG inputs cannot fetch external references. Each image can be up to 2048 × 2048 pixels. The portable package allows 32 MiB including image pixels, code and fonts. The interface supports 16,384 total quads. Inspect `draw.dropCount`, and see [text lost to full pages](#text-lost-to-full-pages).
 - Localize with `strings` keyed by locale, `t(key,fallback)` and `stringKey` for inspection. Use `themes` for maps of CSS custom properties. Check right-to-left text with a font that covers the chosen script.
 - Use `world={[x,y,z]}` to anchor a node in the shared world. The default depth test respects scene occlusion. `depth="always"` keeps a marker readable through surfaces. World-anchored nodes and `surface={...}` panels project cleanly into every stereo eye and split-screen view using each view's own camera projection and depth texture. Pointer handlers receive `event.detail.world` and `event.detail.ray` (plus `event.detail.hand` when triggered by a 3D WebXR ray).
 - For drag and drop use `draggable`, `dropTarget` and `onDrop`. The source is `event.detail.from`. See [drag and drop](#drag-and-drop) for payloads, typed targets and the keyboard and controller equivalent.
@@ -475,24 +475,35 @@ For the presented frame, attach to a development instance and call `runtime.ui` 
 
 Input and `ui.reload` need a control attachment. Build the replacement revision first. A candidate must accept the existing state version, activate its current screen without issuing commands and fit the atlas and draw budgets. Invalid candidates leave the prior view unchanged. A running development player retains one previous interface. If a handler, layout or resource fails after mounting, the player drops the failed batch, restores the interface at the swap boundary, clears active captures and draws the current committed world. Inspect `ui.rejectedEdit` for the reason, affected package IDs and triggering JSX action when available. Earlier committed gameplay effects stay committed. Switching between planar and spatial rendering needs a new player.
 
-### Text lost to a full atlas
+### Images and letters in graphics memory
 
-Images and glyphs share one atlas. During packaging, the engine selects the smallest square that fits the images with a one-pixel border on every side and leaves at least 1,048,576 texels available for text. The sides start at 2048 pixels (16 MiB for the texture) and grow in steps of 128 to at most 4096 (64 MiB). The player repeats that calculation when opening a package. Changing screens keeps the same dimensions. Replacing a package can grow or shrink the texture. Check `draw.atlas` for the selected dimensions and `draw.atlasPixels` for occupied texels, including borders.
+**Images** share one texture. Packaging and the player pack them with a one-pixel border into the smallest size that fits: up to 2048 texels the sides are powers of two, and beyond that they grow in steps of 128 to at most 4096 (16384 for a game with `game.budgets.target:"native"`). An interface without images has a texture of one texel. `draw.atlas` in `ui.test` and in the live report gives the size and `draw.atlasPixels` the texels in use. Changing screens keeps the texture, and replacing a package can change it.
 
-The space reserved for text can be split into several regions. Images go in first, tallest first, each as high up as it fits, or in plain rows where that leaves more room. Glyphs then fill the space below and beside them, and grow with the pixel ratio. When they do not fit, letters vanish from the screen while the layout, labels and semantic tree stay complete. A screen can pass at pixel ratio 1 and lose text at 2.
+**Letters** have pages of 2048 × 2048 texels with one byte each (4 MiB), so images take no room from them. A glyph is stored once for each font, size and blur, when a screen first shows it. An ideograph takes about 0.3 KiB at 16 px and 2.3 KiB at 48 px, in physical pixels.
+
+- Up to 4 pages fill before anything has to go. Then glyphs make room that the last 240 changed frames did not show, the longest unused first.
+- If that is not enough, the pages grow to at most 16 (64 MiB). Pages that are no longer needed go again, one every 240 changed frames.
+- A screen with 5,000 different ideographs in 16 px and 24 px, 10,000 glyphs in all, takes 2 pages at pixel ratio 1 and 5 at 2. Its first frame takes about 0.1 s, because every letter has to be laid out and drawn, and later ones 1 to 2 ms.
+- Lines that are scrolled out of sight take none.
+
+`draw.glyphPages` and `draw.glyphPixels` give the pages and the texels in use, and `draw.glyphs` the number of glyphs.
+
+### Text lost to full pages
+
+What one frame shows has to fit into 16 pages, and a glyph with its border into one. If a screen needs more, letters vanish from it while the layout, labels and semantic tree stay complete. That takes very large type in many sizes: at 300 physical pixels a page holds about 100 letters. A screen can pass at pixel ratio 1 and lose text at 3.
 
 `build.create`, `pe export` and `qa.check` lay the interface out at pixel ratios 1, 2 and 3 and warn about each screen that would lose draws. A build still succeeds and carries the warning in `result.warnings`. An interface that fits adds nothing to the result. For example:
 
 ```json
 {"severity":"warning","kind":"ui_dropped_draws","target":"ui",
- "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 155 draws: 35 at pixel ratio 3. At pixel ratio 3 its largest glyph without room needs 211 x 289 texels, and the largest free space is 1251 x 48. …",
+ "message":"Screen 'controls' in phase 'menu', opened with open-settings then open-controls, loses some of its 155 draws: 35 at pixel ratio 3. At pixel ratio 3 its largest glyph without room needs 811 x 989 texels, and the largest free space is 640 x 992. …",
  "count":1,
  "screens":[{"phase":"menu","screen":"controls","opened":["open-settings","open-controls"],"draws":155,"dropped":{"1":0,"2":0,"3":35},
-  "unfit":{"3":{"glyph":[211,289],"free":[1251,48]}}}],
- "images":{"count":4,"atlas":[2048,2048],"rows":2000,"freeRows":48,"coveredPercent":54,"openPercent":27}}
+  "unfit":{"3":{"glyph":[811,989],"free":[640,992]}}}],
+ "text":{"pages":16,"page":[2048,2048]}}
 ```
 
-`unfit` gives the largest glyph that found no room on that screen and the largest free space that was left, as width and height in texels with the one-pixel border. If the space is wide enough but not as high as the glyph, a smaller font size or a lower image next to it is enough. If there is hardly any space, the images or the number of different sizes have to shrink. `ui.test` reports the same values in `draw.unfit`, and leaves the field out when every glyph has a place. `openPercent` is the part of the atlas left for text, and `freeRows` the rows with no image at all. The rest, beyond `coveredPercent`, is closed in above other images. A wide image below narrower ones closes in the most, so turning, resizing or splitting images can free space without losing texels. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:3}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
+`unfit` gives the largest glyph that found no room on that screen and the largest free space that was left, as width and height in texels with the one-pixel border. Use fewer and smaller sizes on one screen, or show less at once. `ui.test` reports the same values in `draw.unfit`, and leaves the field out when every glyph has a place. To repeat one screen, call `ui.test` with the listed `phase` in `model`, `viewport:{pixelRatio:3}` and an `activate` input for each control in `opened`, then read `draw.dropCount`.
 
 The check starts from each player phase with the project's opening state at 1280 × 720 and presses up to 64 controls per phase, at most four deep. It does not play the game. Use `ui.test` with a `run` or your own `model` for screens that need progress, world-anchored text, other window sizes, themes, languages or larger text. The web player draws at a ratio of at most 2. The desktop player uses the display's own ratio.
 

@@ -5,7 +5,7 @@
 //! - Disconnected navigation regions and unreachable spawns when navigation is configured.
 //! - Unmapped or invalid control actions.
 //! - Dead, unfocusable, zero-area, or occluded portable UI interactive nodes.
-//! - Interface draws lost to a full atlas at common pixel densities.
+//! - Interface text lost to full glyph pages at common pixel densities.
 use super::*;
 use interface::{Surface, Viewport};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

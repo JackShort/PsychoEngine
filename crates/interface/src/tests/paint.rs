@@ -95,7 +95,7 @@ fn text_shadows_blur_beneath_every_letter() {
             let grown = shadow[0][axis + 2] - letter[0][axis + 2];
             assert!((15. ..24.).contains(&grown), "{grown}");
         }
-        assert_eq!(shadow[7][2], 1.);
+        assert_eq!(shadow[7][2], 4., "filtered");
     }
 }
 #[test]
@@ -104,24 +104,23 @@ fn blur_keeps_coverage_and_a_bounded_tile() {
     let cover = |shadow: &str, ratio: f32| {
         let (_, atlas) = shadowed(shadow, ratio);
         let tile = |q: &draw::Quad| {
-            let edge = atlas.edge() as f32;
-            let [x, y] = [q[4][0] * edge - 1., q[4][1] * edge - 1.];
-            let patch = atlas
-                .patches
-                .iter()
-                .find(|p| p.origin == [x.round() as u32, y.round() as u32])
-                .unwrap();
-            let [w, h] = patch.size.map(|n| n as usize);
+            let [x, y, w, h] = q[4].map(|v| (v * draw::PAGE as f32) as usize);
+            let inside = |p: &&draw::Patch| {
+                let [left, top] = p.origin.map(|n| n as usize);
+                x >= left && x < left + p.size[0] as usize && y >= top && y < top + p.size[1] as usize
+            };
+            let patch = atlas.patches.iter().find(inside).unwrap();
+            let [left, top] = [x - patch.origin[0] as usize, y - patch.origin[1] as usize];
             let mut sum = 0.;
             let mut peak = 0;
-            for row in 1..h - 1 {
-                for column in 1..w - 1 {
-                    let a = patch.pixels[(row * w + column) * 4 + 3];
+            for row in top..top + h {
+                for column in left..left + w {
+                    let a = patch.pixels[row * patch.size[0] as usize + column];
                     sum += a as f32 / 255.;
                     peak = peak.max(a);
                 }
             }
-            (sum * (q[0][2] / (w - 2) as f32).powi(2), peak, w.max(h))
+            (sum * (q[0][2] / w as f32).powi(2), peak, w.max(h))
         };
         (tile(&atlas.quads[0]), tile(&atlas.quads[4]))
     };
