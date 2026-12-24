@@ -787,7 +787,7 @@ impl Targets{
     self.compose=Self::compose_groups(d,p,r,&self.color,&self.motion,&self.depth,&self.contact,&self.clouds);
     let indirect_view=&self.signals.indirect.as_ref().or(self.indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
     self.compose_indirect=Self::compose_indirect_group(d,p,indirect_view,&self.ssgi,&self.veil);
-    self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace);
+    self.ssgi_pass=Self::ssgi_groups(d,p,&r.uniform,&self.color,&self.motion,&self.depth,&self.history,indirect_view,&self.ssgi_trace,&self.ssgi);
     self.ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,&r.uniform),tex(3,&self.depth.view),tex(50,&self.ssgi_trace.view),tex(51,&self.ssgi.view)]);
     if let (Some(targets),Some(programs))=(&mut self.glossy,&p.glossy){targets.rebind(d,programs,&Self::glossy_scene(p,r));}
     self.dust=Self::dust_group(d,p,r,&self.depth,&self.water,&self.veil);
@@ -822,10 +822,10 @@ impl Targets{
     })
  }
  #[allow(clippy::too_many_arguments)]
- fn ssgi_groups(d:&Device,p:&Programs,u:&Buffer,color:&Image,motion:&Image,depth:&Image,history:&[Image;2],indirect_view:&w::TextureView,ssgi_trace:&Image)->[BindGroup;2]{
+ fn ssgi_groups(d:&Device,p:&Programs,u:&Buffer,color:&Image,motion:&Image,depth:&Image,history:&[Image;2],indirect_view:&w::TextureView,ssgi_trace:&Image,ssgi:&Image)->[BindGroup;2]{
     std::array::from_fn(|i|group(d,&p.ssgi_half,&[
         buf(0,u),tex(1,&color.view),tex(2,&motion.view),tex(3,&depth.view),
-        sample(4,&p.sampler),tex(5,&history[1-i].view),tex(51,&ssgi_trace.view),tex(52,indirect_view)
+        sample(4,&p.sampler),tex(5,&history[1-i].view),tex(50,&ssgi.view),tex(51,&ssgi_trace.view),tex(52,indirect_view)
     ]))
  }
  /// The transparent pipelines' second group: the copy of the opaque scene
@@ -995,7 +995,7 @@ impl Targets{
     let contact_pass=group(d,&p.contact_half,&[buf(0,u),tex(2,&motion.view),tex(3,&depth.view),tex(8,&r.shadow.view),tex(9,&contact_trace.view),sample(34,&p.shadow_filter)]);
     let contact_filter=group(d,&p.contact_filter,&[tex(7,&contact_trace.view),tex(9,&contact.view)]);
     let indirect_view=&signals.indirect.as_ref().or(indirect_fallback.as_ref()).expect("indirect gbuf or fallback").view;
-    let ssgi_pass=Self::ssgi_groups(d,p,u,&color,&motion,&depth,&history,indirect_view,&ssgi_trace);
+    let ssgi_pass=Self::ssgi_groups(d,p,u,&color,&motion,&depth,&history,indirect_view,&ssgi_trace,&ssgi);
     let ssgi_filter=group(d,&p.ssgi_filter,&[buf(0,u),tex(3,&depth.view),tex(50,&ssgi_trace.view),tex(51,&ssgi.view)]);
     let clouds=crate::clouds::CloudTargets::new(d,&p.clouds,&r.clouds,&r.dome,u,&p.sampler,&p.tile,w,h,&depth);
     let compose=Self::compose_groups(d,p,r,&color,&motion,&depth,&contact,&clouds);

@@ -383,6 +383,32 @@ fn occlude(c:vec3f,share:f32,terms:vec2f)->vec3f{
 // frame's resolved HDR history (falling back to current opaque radiance on
 // disocclusion, resets, or offline film). Stores (coverage * mean_hit_rgb, coverage)
 // so bilateral filtering and the DDGI blend preserve uniform-furnace energy.
+// `ssgi_in` holds what the filter made of the last frame. Four rays a frame are too few
+// alone: beside a bright doorway they left specks that temporal() could not smooth out.
+const SSGI_SHARE:f32=.08;
+fn ssgi_earlier(px:vec2i,p:vec3f,d:f32)->vec4f{
+   // Each texel stands for one pixel of the last frame, which has to show this place.
+   let uv=(vec2f(px)+.5)/f.screen.xy-textureLoad(vectors,px,0).xy;
+   let size=vec2i(textureDimensions(ssgi_in));
+   let full=vec2f(textureDimensions(history));
+   let at=(uv*f.screen.xy-.5)*.5;
+   let base=vec2i(floor(at));
+   let frac=at-floor(at);
+   let was=length(p-f.prev_eye.xyz);
+   var sum=vec4f(0.);var total=0.;
+   for(var k=0;k<4;k++){
+      let o=vec2i(k&1,k>>1u);
+      let q=base+o;
+      if any(q<vec2i(0))||any(q>=size){continue;}
+      let shown=((vec2f(q)*2.+.5)/f.screen.xy-f.aux.zw*vec2f(.5,-.5))*full;
+      let there=textureLoad(history,clamp(vec2i(floor(shown)),vec2i(0),vec2i(full)-1),0).w;
+      if abs(there-was)>.03+.02*d{continue;}
+      let side=mix(1.-frac,frac,vec2f(o));
+      let w=side.x*side.y;
+      sum+=textureLoad(ssgi_in,q,0)*w;total+=w;
+   }
+   return select(vec4f(-1.),sum/max(total,1e-5),total>.05);
+}
 @compute @workgroup_size(8,8)
 fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
    let sdim=textureDimensions(ssgi_out);
@@ -483,7 +509,12 @@ fn ssgi_half(@builtin(global_invocation_id) gid:vec3u){
       }
    }
    let inv_r=1./f32(rays);
-   textureStore(ssgi_out,at,vec4f(rad_sum*inv_r,sat(cov_sum*inv_r)));
+   var light=vec4f(rad_sum*inv_r,sat(cov_sum*inv_r));
+   if use_hist{
+      let earlier=ssgi_earlier(px_i,p,d);
+      if earlier.a>=0.{light=mix(earlier,light,max(SSGI_SHARE,f.motion_ctrl.w));}
+   }
+   textureStore(ssgi_out,at,light);
 }
 // Slope-aware 3x3 depth-plane bilateral filter over half-resolution SSGI.
 // Filtering (cov * mean_hit_rgb, cov) with the same normalized kernel keeps

@@ -280,7 +280,7 @@ fn vertex_attribute_locations_and_visbuffer_budgets_hold() {
     let (comp_lit, _) = &all["image/compose_lit:Fragment"];
     assert!(comp_lit.sampled <= 15 && comp_lit.storage <= 5 && comp_lit.storage_textures == 0, "compose_lit: {comp_lit:?}");
     let (ssgi, _) = &all["image/ssgi_half:Compute"];
-    assert!(ssgi.sampled <= 5 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
+    assert!(ssgi.sampled <= 6 && ssgi.storage == 0 && ssgi.storage_textures == 1, "ssgi_half: {ssgi:?}");
     for (name, (c, _)) in &all {
         if name.starts_with("vis_raster/") {
             assert!(c.storage <= 7, "{name}: {c:?}");
