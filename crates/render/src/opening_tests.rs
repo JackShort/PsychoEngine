@@ -81,6 +81,7 @@ fn a_window_answers_while_its_device_opens() {
 fn a_window_keeps_its_loading_screen_while_the_next_backend_opens() {
     run("window, Dx12 after Vulkan", true, &[("PSYCHOENGINE_BACKEND_FAIL", "vulkan")]);
     run("minimized, Dx12 after Vulkan", true, &[("PSYCHOENGINE_BACKEND_FAIL", "vulkan")]);
+    run("window on another desktop, Dx12 after Vulkan", true, &[("PSYCHOENGINE_BACKEND_FAIL", "vulkan")]);
     run("window, Vulkan after Dx12", true, &[("WGPU_BACKEND", "dx12"), ("PSYCHOENGINE_BACKEND_FAIL", "dx12")]);
 }
 
@@ -94,11 +95,12 @@ fn the_case() {
         Ok("vulkan without a compiler") => plays("Vulkan", "Direct3D 12", "dxcompiler.dll is not beside the player"),
         Ok("in turn") => in_turn(),
         Ok("late") => late(),
-        Ok("window on Vulkan") => opens_in_a_window(&["Vulkan"], true),
-        Ok("window on Dx12") => opens_in_a_window(&["Dx12"], true),
-        Ok("window, Dx12 after Vulkan") => opens_in_a_window(&["Vulkan", "Dx12"], true),
-        Ok("minimized, Dx12 after Vulkan") => opens_in_a_window(&["Vulkan", "Dx12"], false),
-        Ok("window, Vulkan after Dx12") => opens_in_a_window(&["Dx12", "Vulkan"], true),
+        Ok("window on Vulkan") => opens_in_a_window(window::Hidden::new(), &["Vulkan"], true),
+        Ok("window on Dx12") => opens_in_a_window(window::Hidden::new(), &["Dx12"], true),
+        Ok("window, Dx12 after Vulkan") => opens_in_a_window(window::Hidden::new(), &["Vulkan", "Dx12"], true),
+        Ok("minimized, Dx12 after Vulkan") => opens_in_a_window(window::Hidden::new(), &["Vulkan", "Dx12"], false),
+        Ok("window on another desktop, Dx12 after Vulkan") => opens_in_a_window(window::Hidden::elsewhere(), &["Vulkan", "Dx12"], true),
+        Ok("window, Vulkan after Dx12") => opens_in_a_window(window::Hidden::new(), &["Dx12", "Vulkan"], true),
         Ok("window without a third dimension") => {
             let window = window::Hidden::new();
             let connecting = planar::PlanarRenderer::open_beside(window.clone(), false, SIZE[0], SIZE[1]).unwrap();
@@ -257,9 +259,8 @@ const SIZE: [u32; 2] = [320, 240];
 
 /// Open as the player does in a window, on each of `backends` in turn. All but
 /// the last one fail. A window that is not `seen` draws nothing meanwhile.
-fn opens_in_a_window(backends: &[&str], seen: bool) {
+fn opens_in_a_window(window: Arc<window::Hidden>, backends: &[&str], seen: bool) {
     let (game, manifest, base) = &test_scene();
-    let window = window::Hidden::new();
     let begin = |before, last| {
         let brand = crate::Brand { icon: (2, 2, vec![200; 16]), name: "Bell Yard".into() };
         let level = Level { base: base.clone(), coarse: None };
@@ -333,7 +334,7 @@ fn opens_in_a_window(backends: &[&str], seen: bool) {
     assert!(before.is_none(), "no backend was left");
 }
 
-/// A native window that is never shown.
+/// A native window that nobody ever sees.
 mod window {
     use super::*;
     use std::{ffi::c_void, sync::atomic::AtomicU32, thread::ThreadId};
@@ -342,6 +343,7 @@ mod window {
         core::w,
         Win32::{
             Foundation::{HANDLE, HWND, LPARAM, WPARAM},
+            Graphics::Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute},
             System::{
                 LibraryLoader::GetModuleHandleW,
                 Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, POWERBROADCAST_SETTING, PowerSettingRegisterNotification},
@@ -402,6 +404,20 @@ mod window {
             let [width, height] = SIZE.map(|v| v as i32);
             let window = unsafe { CreateWindowExW(Default::default(), w!("STATIC"), w!("opening test"), WS_POPUP, 0, 0, width, height, None, None, None, None) }.unwrap();
             Arc::new(Self { window: window.0 as isize, thread: std::thread::current().id() })
+        }
+        /// One that is open but cloaked, as Windows does with those of another
+        /// virtual desktop. Nobody sees it, and it doesn't take the focus.
+        pub fn elsewhere() -> Arc<Self> {
+            let made = Self::new();
+            let window = HWND(made.window as _);
+            let (yes, mut cloaked) = (windows_core::BOOL::from(true), 0u32);
+            unsafe {
+                DwmSetWindowAttribute(window, DWMWA_CLOAK, (&raw const yes).cast(), 4).unwrap();
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                DwmGetWindowAttribute(window, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4).unwrap();
+                assert!(cloaked != 0 && IsWindowVisible(window).as_bool());
+            }
+            made
         }
         pub fn pump(&self) {
             let mut message = MSG::default();
