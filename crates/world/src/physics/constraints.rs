@@ -1754,7 +1754,7 @@ fn solve_colored_trees(
     bias: bool,
     pass: usize,
 ) {
-    if !ws.due(pass) || (pass + 1) % PASSES_PER_TREE_SOLVE != 0 {
+    if !(pass + 1).is_multiple_of(PASSES_PER_TREE_SOLVE) {
         return;
     }
     if ws.rows.is_empty() {
@@ -1969,7 +1969,7 @@ fn solve_large_island(
     // Joints without loops can be solved exactly. If nothing touches them, that
     // leaves no passes for the threads to share.
     let many_joints = rows.joint_states.len() >= LARGE_JOINT_ISLAND_GRAPH_THRESHOLD;
-    let trees = many_joints && joint_tree::no_loops(joint_pairs, &rows.moving);
+    let trees = many_joints && joint_tree::loops(joint_pairs, &rows.moving) == 0;
     let use_colored_joints = many_joints && !(trees && touch_count == 0);
     {
         let moving_ref: &[SolverBody] = &rows.moving;

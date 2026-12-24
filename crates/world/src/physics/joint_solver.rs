@@ -9,7 +9,7 @@
 //! - Four row modes (`Rigid`, `Limit`, `Motor`, `Spring`) with bias-free post-position
 //!   relaxation (`use_bias = false`) that skips motors and springs.
 
-use super::joint_tree::JointTree;
+use super::joint_tree::{self, JointTree};
 use super::joints::{self, Frames};
 use super::motion::rotation_delta;
 use super::solver_types::*;
@@ -61,6 +61,9 @@ impl JointPasses {
 /// they form trees. Most machines and ragdolls settle earlier, and then passes
 /// cost less.
 const PASSES_BEFORE_TREES: usize = 4;
+/// Groups in which more than one joint in this many closes a loop, such as nets,
+/// are left to the passes. Trees are too small a part of them.
+const JOINTS_PER_LOOP: usize = 4;
 
 /// Constraint mode of a single 1-DOF [`JointRow`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,6 +453,8 @@ pub(super) struct JointWorkspace {
     tree: JointTree,
     /// Whether the passes took long since this island came here.
     stubborn: bool,
+    /// Whether too many joints close loops, once that is known.
+    tangled: Option<bool>,
 }
 
 impl JointWorkspace {
@@ -466,6 +471,7 @@ impl JointWorkspace {
     pub fn clear(&mut self) {
         self.rows.clear();
         self.stubborn = false;
+        self.tangled = None;
     }
 
     /// Rebuild rows for every joint state in `states` for the current substep.
@@ -564,11 +570,6 @@ impl JointWorkspace {
         }
     }
 
-    /// Whether the passes take long enough to solve trees exactly.
-    pub fn due(&mut self, pass: usize) -> bool {
-        self.stubborn |= pass + 1 >= PASSES_BEFORE_TREES;
-        self.stubborn
-    }
 
     /// Solve the joints that form trees exactly if the passes take long.
     /// Returns whether that left nothing to do.
@@ -580,7 +581,16 @@ impl JointWorkspace {
         pass: usize,
         alone: bool,
     ) -> bool {
-        self.due(pass) && self.tree.solve(&mut self.rows, bodies, inv_h, bias) && alone
+        self.stubborn |= pass + 1 >= PASSES_BEFORE_TREES;
+        if !self.stubborn {
+            return false;
+        }
+        let tangled = *self.tangled.get_or_insert_with(|| {
+            let joints = self.rows.chunk_by(|a, b| a.joint_index == b.joint_index);
+            let pairs: Vec<_> = joints.map(|rows| rows[0].pair).collect();
+            joint_tree::loops(&pairs, bodies) * JOINTS_PER_LOOP > pairs.len()
+        });
+        !tangled && self.tree.solve(&mut self.rows, bodies, inv_h, bias) && alone
     }
 
     /// Commit solved substep impulses back into every active [`JointState`].

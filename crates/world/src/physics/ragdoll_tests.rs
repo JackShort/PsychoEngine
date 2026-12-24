@@ -377,6 +377,41 @@ fn a_driven_ragdoll_reaches_and_holds_a_pose() {
     assert!(doll.drive(&mut w, Some((&target, Drive { frequency: 99., ..drive }))).is_err());
 }
 
+#[test]
+fn a_ragdoll_calms_down_on_its_stops() {
+    // Held at the hips, it lies on its back or its front in the air. Limbs
+    // that swing free calm down slowly, but never gain speed.
+    for (side, load) in [(-1., 0.), (1., 0.), (-1., 40.)] {
+        let doll = Ragdoll::assemble(&skeleton(), &Options::default()).unwrap();
+        let mut w = Physics::new(PhysicsConfig::default()).unwrap();
+        let turn = Q::from_rotation_x(side * std::f64::consts::FRAC_PI_2);
+        doll.install(&mut w, [0., 3., 0.], turn.to_array().map(|x| x as f32), true).unwrap();
+        let hips = &doll.parts[0].id;
+        let pose = w.pose(hips).unwrap().clone();
+        w.insert("hook", &solid(sphere(0.01)), pose.translation, pose.rotation).unwrap();
+        let hold = JointKind::Fixed { rotation: IDENTITY };
+        w.add_joint(Joint { a: hips.clone(), b: "hook".into(), kind: hold, ..Joint::default() }).unwrap();
+        for part in doll.parts.iter().filter(|p| load > 0. && (p.name.ends_with("Hand") || p.name.ends_with("Foot"))) {
+            let id = format!("weight{}", part.bone);
+            let weight = Body { mass: load, group: part.body.group, ..body(sphere(0.1)) };
+            w.insert(&id, &weight, w.pose(&part.id).unwrap().translation, IDENTITY).unwrap();
+            w.add_joint(Joint { a: id, b: part.id.clone(), ..Joint::default() }).unwrap();
+        }
+        let mut before = f64::INFINITY;
+        for second in (4..=20).step_by(4) {
+            let mut most = 0f64;
+            for _ in 0..240 {
+                run(&mut w, &void(), 1);
+                most = w.poses().map(|(_, pose)| vec(pose.velocity).length()).fold(most, f64::max);
+            }
+            assert!(most < 0.95 * before, "{load} kg: {most} m/s after {second} s, {before} before");
+            before = most;
+        }
+        let (angle, gap) = violation(&w);
+        assert!(angle < 0.001 && gap < 0.0005, "{load} kg: {angle} rad, {gap} m");
+    }
+}
+
 /// A ragdoll that drops two metres onto the ground.
 pub(super) fn fall() -> Physics {
     let doll = Ragdoll::assemble(&skeleton(), &Options::default()).unwrap();

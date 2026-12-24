@@ -74,13 +74,15 @@ pub(super) struct JointTree {
     links: Vec<Link>,
     /// Whether every row is rigid.
     all_rigid: bool,
-    /// Whether a joint closes a loop.
+    /// Whether a joint of this island is known to close a loop.
     loops: bool,
     /// Whether `links` hold the softness of the rows, or none.
     ready: Option<bool>,
     start: Vec<u32>,
     touching: Vec<u32>,
     walk: Vec<u32>,
+    /// The place of a joint, its parent and its child, in the order of the walk.
+    order: Vec<[u32; 3]>,
     mass: Vec<Mass>,
     /// The inverse inertia that the rows were built with.
     inertia: Vec<glam::DMat3>,
@@ -298,9 +300,9 @@ fn outward<const N: usize>(link: &mut Link, push: &mut [[f64; DIRECTIONS]]) {
     link.rest[..N].copy_from_slice(&impulse);
 }
 
-/// Whether joints between these pairs close no loop. Bodies that cannot move
+/// How many joints between these pairs close a loop. Bodies that cannot move
 /// close none.
-pub(super) fn no_loops(pairs: &[LocalPair], bodies: &[SolverBody]) -> bool {
+pub(super) fn loops(pairs: &[LocalPair], bodies: &[SolverBody]) -> usize {
     fn root(parent: &mut [u32], mut i: u32) -> u32 {
         while parent[i as usize] != i {
             parent[i as usize] = parent[parent[i as usize] as usize];
@@ -309,14 +311,15 @@ pub(super) fn no_loops(pairs: &[LocalPair], bodies: &[SolverBody]) -> bool {
         i
     }
     let mut parent: Vec<u32> = (0..bodies.len() as u32).collect();
-    pairs.iter().all(|&(a, b)| {
+    let closes = |&&(a, b): &&LocalPair| {
         if !bodies[a as usize].dynamic || !bodies[b as usize].dynamic {
-            return true;
+            return false;
         }
         let (a, b) = (root(&mut parent, a), root(&mut parent, b));
         parent[a as usize] = b;
-        a != b
-    })
+        a == b
+    };
+    pairs.iter().filter(closes).count()
 }
 
 impl JointTree {
@@ -326,8 +329,8 @@ impl JointTree {
         fn of<T>(list: &Vec<T>) -> usize {
             list.capacity() * size_of::<T>()
         }
-        let Self { held, planned, links, all_rigid: _, loops: _, ready: _, start, touching, walk, mass, inertia, push } = self;
-        of(held) + of(planned) + of(links) + of(start) + of(touching) + of(walk) + of(mass) + of(inertia) + of(push)
+        let Self { held, planned, links, all_rigid: _, loops: _, ready: _, start, touching, walk, order, mass, inertia, push } = self;
+        of(held) + of(planned) + of(links) + of(start) + of(touching) + of(walk) + of(order) + of(mass) + of(inertia) + of(push)
     }
 
     /// Forget the last substep and note the bodies as the new rows see them.
@@ -493,6 +496,7 @@ impl JointTree {
     /// that would close a loop is left to the passes.
     fn plan(&mut self, bodies: usize) {
         self.links.clear();
+        self.order.clear();
         // The joints of body `i` are `touching[start[i]..start[i + 1]]`.
         self.start.clear();
         self.start.resize(bodies + 2, 0);
@@ -546,21 +550,22 @@ impl JointTree {
                         }
                         self.walk.push(child);
                     }
-                    self.links.push(Link {
-                        held,
-                        index: k,
-                        parent,
-                        child,
-                        to_parent: NO_SIDES,
-                        to_child: NO_SIDES,
-                        soft: ZERO,
-                        inverse: ZERO,
-                        carry: [[0.; ROWS]; DIRECTIONS],
-                        rest: [0.; ROWS],
-                    });
+                    self.order.push([k, parent, child]);
                 }
             }
         }
-        self.loops = self.links.len() != self.held.len();
+        self.loops = self.order.len() != self.held.len();
+        self.links.extend(self.order.iter().map(|&[index, parent, child]| Link {
+            held: self.held[index as usize],
+            index,
+            parent,
+            child,
+            to_parent: NO_SIDES,
+            to_child: NO_SIDES,
+            soft: ZERO,
+            inverse: ZERO,
+            carry: [[0.; ROWS]; DIRECTIONS],
+            rest: [0.; ROWS],
+        }));
     }
 }
