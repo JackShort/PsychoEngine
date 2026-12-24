@@ -630,6 +630,7 @@ pub fn extract_volumetric_partition(
     let opt_vertices = meshopt::optimize_vertex_fetch(&mut opt_indices, &raw_vertices);
 
     let stream = Stream {
+        packed: vec![],
         vertices: opt_vertices,
         indices: opt_indices,
         keys: Vec::new(),

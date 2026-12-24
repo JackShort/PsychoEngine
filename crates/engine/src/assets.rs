@@ -103,6 +103,9 @@ pub fn validate(p:&Project)->Result<()>{
             let timing:world::visual::Motion=serde_json::from_value(value.clone())?;
             world::visual::validate_motion(&timing).map_err(anyhow::Error::msg)?;
         }
+        if matches!(asset.format.as_str(),"model"|"glb"|"gltf"){
+            art::visual::clips::Precision::read(&asset.settings).map_err(|e|anyhow::anyhow!("model {k}: {e}"))?;
+        }
         if asset.format=="surface"{
             let i=asset.settings.int("slot",art::material::MAX_LAYERS as u32)?;ensure!(i<art::material::MAX_LAYERS as u32&&slots.insert(i),"missing, invalid or duplicate material slot {i}");
         }

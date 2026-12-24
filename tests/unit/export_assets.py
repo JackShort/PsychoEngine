@@ -263,7 +263,7 @@ def actor(raw, tag, layers, stats):
 
 def mesh(page, raw, layers, bindings, marked):
     """Check ART1 geometry and optional visual stream boundaries: VIZ3/VIZ4
-    with 44-byte vertices, or VIZ1/VIZ2 with 40-byte ones from before
+    and, with packed clips, VIZ5 with 44-byte vertices, or VIZ1/VIZ2 with 40-byte ones from before
     vertices carried a tangent."""
     require(len(raw)==page["bytes"] and len(raw)>=20 and digest(page["digest"]), "mesh page size mismatch")
     magic, key, vertices, count, clusters = struct.unpack_from("<5I",raw)
@@ -293,10 +293,13 @@ def mesh(page, raw, layers, bindings, marked):
         return
     require(pos+16<=len(raw),"missing visual model header")
     sig,verts,n,keys=struct.unpack_from("<4s3I",raw,pos)
-    require(sig in (b"VIZ1",b"VIZ2",b"VIZ3",b"VIZ4") and n>0 and (verts,n)==expected,"invalid visual header")
+    require(sig in (b"VIZ1",b"VIZ2",b"VIZ3",b"VIZ4",b"VIZ5") and n>0 and (verts,n)==expected,"invalid visual header")
     stride=40 if sig in (b"VIZ1",b"VIZ2") else 44
     pos=indices(raw,pos+16+stride*verts,n,verts)+20*keys
-    if sig in (b"VIZ2",b"VIZ4"):
+    if sig==b"VIZ5":
+        require(pos+4<=len(raw),"missing packed clips")
+        pos+=4+4*struct.unpack_from("<I",raw,pos)[0]
+    if sig in (b"VIZ2",b"VIZ4",b"VIZ5"):
         require(pos+4<=len(raw),"missing morph data")
         pos+=4+12*struct.unpack_from("<I",raw,pos)[0]
     require(pos==len(raw),"invalid mesh payload length")

@@ -119,6 +119,7 @@ pub fn schema(name: &str, root: &mut Value) {
                 "gravity":{"type":"number","minimum":0,"maximum":39.24,"default":9.81},
                 "wind":xyz,"gust":xyz}}
     }});
+    let metres = json!({"type":"number","minimum":0.00001,"maximum":0.1});
     p["settings"]["properties"] = json!({
         "surface":{"type":"string","description":"Apply a project surface before unwrapping. Import a local image or map ZIP via asset.import with settings.kind set to surface."},
         "rig":{"description":"auto, humanoid, quadruped, chain or custom. Options include type, forward, joints, axis, segments, softness, smooth, replace, testPose, zones and weightCopies. A zone limits selected piece indices to listed joint names or #indices.",
@@ -173,6 +174,10 @@ pub fn schema(name: &str, root: &mut Value) {
                 "targets":{"type":"array","minItems":1,"maxItems":super::super::MAX_PARTS,"items":{"type":"integer","minimum":1,"maximum":super::super::MAX_TRIANGLES}},
                 "maxStreamBytes":{"type":"integer","minimum":1,"maximum":super::lod::MAX_BYTES}
             }},
+        "clipPrecision":{"default":art::visual::clips::DEFAULT_ERROR as f64,
+            "description":"How far the skin may be off, in metres, when an export, a preview or a pin packs this model's clips to about a sixth of their size. \"exact\" keeps every key as imported, and {exact:[names]} does so for single clips, for instance for contact that must hold to the last bit. The model file itself always keeps exact keys. Bind again after a change on a pinned model.",
+            "oneOf":[{"const":"exact"},metres,{"type":"object","additionalProperties":false,"properties":{
+                "error":metres,"exact":{"type":"array","items":{"type":"string"}}}}]},
         "clustered":{"description":"Off unless asked. True or sizes build a cluster hierarchy at cook time; \"auto\" enables clustering at build time when the model (>= 65,536 triangles) and scene (>= 262,144 dense triangles) meet clusterAdvice thresholds; omitted or false keeps conventional levels. geometry.visuals.clusterAdvice in the renderer report says whether each conventional model would likely pay.",
             "oneOf":[{"type":"boolean"},{"const":"auto"},super::refinement::options()]},
         "liveCloth":live_cloth(),

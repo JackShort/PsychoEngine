@@ -73,6 +73,16 @@ impl Precision {
         }
         Ok(out)
     }
+    /// Refuse the name of a clip that the model does not have.
+    pub fn check(&self, rig: &Rig) -> Result<(), String> {
+        match self.exact.iter().find(|n| !rig.clips.iter().any(|c| c.name == **n)) {
+            None => Ok(()),
+            Some(name) => {
+                let names: Vec<_> = rig.clips.iter().map(|c| c.name.as_str()).collect();
+                Err(format!("{SETTING}.exact names no clip {name}. This model has {}", names.join(", ")))
+            }
+        }
+    }
 }
 
 fn chain(nodes: &[Node], local: &[Local], base: Mat4, out: &mut Vec<Mat4>) {
@@ -704,6 +714,23 @@ fn records(c: &Channel) -> usize {
 }
 
 impl Imported {
+    /// Draw the clips that the simulation reads, if the asset is pinned to
+    /// this model. An old pin holds exact keys, and they stay. Says whether
+    /// there was such a pin.
+    pub fn adopt_pin(&mut self, asset: &world::Asset, rig_id: &str) -> Result<bool, String> {
+        use world::visual::bones::asset::{Data, FIELD};
+        let pin = &asset.settings[FIELD];
+        if pin["sourceDigest"] != asset.digest || pin["meshId"] != self.model.mesh_id || pin["rigId"] != rig_id {
+            return Ok(false);
+        }
+        if pin["version"] != 1 {
+            let data = Data::load(asset, &mut 0)?;
+            self.model.rig = data.rig;
+            self.stream.keys = data.tracks.exact;
+            self.stream.packed = data.tracks.packed;
+        }
+        Ok(true)
+    }
     /// Replace exact keys by packed tracks where that is smaller and the skin
     /// stays within the chosen distance. Take identities such as
     /// [`Imported::mesh_id`] before, because they name the exact keys.
@@ -719,10 +746,7 @@ impl Imported {
         if precision.error <= 0. || self.stream.keys.is_empty() || !self.model.rig.packed.is_empty() {
             return Ok(report);
         }
-        if let Some(name) = precision.exact.iter().find(|n| !self.model.rig.clips.iter().any(|c| c.name == **n)) {
-            let names: Vec<_> = self.model.rig.clips.iter().map(|c| c.name.as_str()).collect();
-            return Err(format!("{SETTING}.exact names no clip {name}. This model has {}", names.join(", ")));
-        }
+        precision.check(&self.model.rig)?;
         let key = world::fingerprint(&("clips", VERSION, self.mesh_id(), precision));
         let known = DONE.lock().unwrap().iter().find(|d| d.0 == key).map(|d| d.1.clone());
         let done = known.unwrap_or_else(|| {

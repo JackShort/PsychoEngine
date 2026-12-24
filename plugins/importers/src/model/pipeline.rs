@@ -897,6 +897,7 @@ impl Source {
             ));
         }
         let rig = &pack.model.rig;
+        clips::Precision::read(settings).and_then(|p| p.check(rig)).map_err(anyhow::Error::msg)?;
         let clips = rig
             .clips
             .iter()

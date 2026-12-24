@@ -43,7 +43,14 @@ impl Cook<'_> {
                 data.model.validate_detail_for(&data.detail, native)?;
                 // Identity excludes atlas slots and proxy boxes. Compute it
                 // before optional hierarchy construction changes the mesh.
-                data.model.mesh_id = data.mesh_id();
+                let (mesh_id, rig_id) = data.mesh_ids();
+                data.model.mesh_id = mesh_id;
+                if let Some(asset) = v.asset.as_ref().and_then(|name| self.project.assets.get(name)) {
+                    let fault = |e| format!("model {}: {e}", v.asset.as_deref().unwrap_or_default());
+                    if !data.adopt_pin(asset, &rig_id).map_err(fault)? {
+                        clips::Precision::read(&asset.settings).and_then(|p| data.pack_clips(&p)).map_err(fault)?;
+                    }
+                }
                 if matches!(v.kind.as_str(), "model" | "mesh" | "torus" | "tube") {
                     for (i, p) in data.model.pieces.iter_mut().enumerate() {
                         let (g, range) = if let Some(detail) = &data.model.detail {
@@ -100,6 +107,7 @@ impl Cook<'_> {
                 }
                 if self.deltas > max_morph_deltas(native)
                     || self.base.keys.len() + data.stream.keys.len() > max_keys(native)
+                    || self.base.packed.len() + data.stream.packed.len() > max_packed(native)
                 {
                     return Err("visual geometry or animation budget exceeded".into());
                 }
@@ -128,11 +136,15 @@ impl Cook<'_> {
                 {
                     channel.first += key_base;
                 }
+                for span in data.model.rig.packed.iter_mut().filter(|s| s[1] > 0) {
+                    span[0] += self.base.packed.len() as u32;
+                }
                 self.base
                     .indices
                     .extend(data.stream.indices.into_iter().map(|i| start + i));
                 self.base.vertices.extend(data.stream.vertices);
                 self.base.keys.extend(data.stream.keys);
+                self.base.packed.extend(data.stream.packed);
                 self.base.deltas.extend(data.stream.deltas);
                 let slot = self.catalog.models.len() as u32;
                 self.catalog.models.push(data.model);

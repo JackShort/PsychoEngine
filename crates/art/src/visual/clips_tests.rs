@@ -289,3 +289,80 @@ fn the_setting_is_read_from_the_model_or_its_recipe() {
         assert!(read(json!({"clipPrecision":bad})).is_err(), "{bad}");
     }
 }
+
+/// Two models in one export: one packed, one that its author keeps exact.
+#[test]
+fn an_export_packs_each_model_by_its_own_setting() {
+    let (mut a, mut b) = (figure(), figure());
+    act(&mut a, "walk", 1.2, 30., 0., 10);
+    act(&mut b, "run", 0.8, 30., 0., 11);
+    let sources = [("a", copy(&a)), ("b", copy(&b)), ("c", copy(&a))];
+    let mut p = world::fixtures::example();
+    p.assets.clear();
+    for (name, settings) in [("a", json!({})), ("b", json!({"clipPrecision":"exact"})), ("c", json!({"clipPrecision":0.001}))] {
+        let asset = json!({"digest":"","format":"model","source":"fixture","license":"original","settings":settings});
+        p.assets.insert(name.into(), serde_json::from_value(asset).unwrap());
+    }
+    let part = |name: &str| json!({"id":name,"name":name,"components":{"Visual":{"kind":"model","asset":name}}});
+    p.scene.entities = serde_json::from_value(json!([part("a"), part("b"), part("c")])).unwrap();
+    let cook = |p: &world::Project| {
+        let models = BTreeMap::from([("a".into(), copy(&a)), ("b".into(), copy(&b)), ("c".into(), copy(&a))]);
+        let (mut catalog, mut base) = (Catalog::default(), Stream::default());
+        compile(p, &BTreeMap::new(), models, &mut catalog, &mut base).map(|_| (catalog, base))
+    };
+    let (catalog, base) = cook(&p).unwrap();
+    let packed: Vec<bool> = catalog.models.iter().map(|m| m.rig.packed.iter().any(|s| s[1] > 0)).collect();
+    assert_eq!(packed, [true, false, true]);
+    assert_eq!(base.keys.len(), b.stream.keys.len());
+    assert!(catalog.models[2].rig.packed[0][1] < catalog.models[0].rig.packed[0][1]);
+    let (mut x, mut y) = (Pose::default(), Pose::default());
+    for (model, (_, source)) in catalog.models.iter().zip(&sources) {
+        // The identity still names the model file.
+        assert_eq!(model.mesh_id, source.mesh_id());
+        model.rig.sample(base.tracks(), Some(0), 0.37, false, &mut x);
+        source.model.rig.sample(source.stream.tracks(), Some(0), 0.37, false, &mut y);
+        assert!(x.world.iter().zip(&y.world).all(|(x, y)| x.abs_diff_eq(*y, 3e-3)));
+    }
+    p.assets.get_mut("b").unwrap().settings["clipPrecision"] = json!({"exact":["walk"]});
+    let error = cook(&p).err().unwrap();
+    assert!(error.contains("model b") && error.contains("no clip walk"), "{error}");
+}
+
+/// Each clip has its own limit, so a clip with an additive layer on top may be
+/// off by the sum of both.
+#[test]
+fn an_additive_layer_adds_its_own_limit_at_most() {
+    let mut data = figure();
+    act(&mut data, "walk", 1.2, 30., 0., 12);
+    act(&mut data, "sway", 1.2, 30., 0., 13);
+    let before = copy(&data);
+    data.pack_clips(&Precision::default()).unwrap();
+    let mut worst = 0f32;
+    for k in 0..200 {
+        let layer = json!({"layers":[{"clip":"sway","seconds":k as f32 * 0.0131,"weight":1.,"additive":true}]});
+        let animation: world::visual::Animation = serde_json::from_value(layer).unwrap();
+        let pose = |d: &Imported| {
+            let mut out = Pose::default();
+            let play = Playback {
+                clip: Some(0),
+                seconds: k as f32 * 0.0171,
+                speed: 1.,
+                looping: true,
+                animation: Some(&animation),
+                model: Mat4::IDENTITY,
+            };
+            d.model.rig.controlled(d.stream.tracks(), play, &mut out);
+            out
+        };
+        let (a, b) = (pose(&before), pose(&data));
+        let skin = &before.model.rig.skins[0];
+        for v in &before.stream.vertices[..180] {
+            let place = |p: &Pose| {
+                let j = v.joints[0] as usize;
+                (p.world[skin.joints[j]] * Mat4::from_cols_array(&skin.inverse[j])).transform_point3(Vec3::from_array(v.pos))
+            };
+            worst = worst.max(place(&a).distance(place(&b)));
+        }
+    }
+    assert!(worst > DEFAULT_ERROR * 0.5 && worst <= DEFAULT_ERROR * 2., "{worst}");
+}

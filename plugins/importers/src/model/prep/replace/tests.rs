@@ -369,3 +369,74 @@ fn never_overcommits_archive_slots() {
     assert!(replace(&root.0, &mut p, &a).is_err());
     assert_eq!(p, before);
 }
+
+/// A pin from before clips were packed keeps its poses in the simulation and
+/// in the picture when the project is opened and exported. Only binding again
+/// changes them, and then both read the same packed clips.
+#[test]
+fn an_old_pin_stays_exact_until_it_is_bound_again() {
+    use art::visual::{Pose, Stream};
+    use world::visual::bones::{self, asset::FIELD};
+    let root = Workspace::new();
+    let mut p = engine::project::template("blank").unwrap();
+    let times: Vec<f32> = (0..=60).map(|k| k as f32 / 30.).collect();
+    let bend = |speed: f32| -> Vec<[f32; 4]> {
+        times.iter().map(|t| art::Quat::from_rotation_x((t * speed).sin() * 0.4).to_array()).collect()
+    };
+    let channel = |node: &str, speed| json!({"node":node,"path":"rotation","times":times,"values":bend(speed)});
+    let shape = json!({"kind":"capsule","size":[0.45,2,0.45],"color":"#661122"});
+    let settings = json!({"rig":{"type":"chain","segments":4},
+        "animations":[{"name":"sway","channels":[channel("#1", 3.), channel("#2", 5.)]}]});
+    prepare(&root.0, &mut p, &args("live", shape, settings)).unwrap();
+    actor(&mut p, "live");
+    let source = engine::importers::imported_mesh(&root.0, &p.assets["live"]).unwrap();
+    let (mesh, _) = source.mesh_ids();
+    let (rig, keys) = (&source.model.rig, &source.stream.keys);
+    let old = bones::asset::encode(&p.assets["live"], &mesh, rig, keys, source.model.correction).unwrap();
+    assert_eq!(old["version"], 1);
+    p.assets.get_mut("live").unwrap().settings[FIELD] = old.clone();
+
+    let poses = |p: &Project| {
+        let out = engine::project::strip_world(p, &root.0).unwrap();
+        let (rig, tracks, _) = bones::binding(&out.assets["live"], &mut 0).unwrap();
+        let models = crate::model::pipeline::bundle::for_project(&root.0, p).unwrap().models;
+        let (mut catalog, mut base) = (Default::default(), Stream::default());
+        art::visual::compile(p, &Default::default(), models, &mut catalog, &mut base).unwrap();
+        let model = catalog.models.iter().find(|m| m.source == "live").unwrap();
+        assert_eq!(model.mesh_id, mesh);
+        let (mut simulated, mut drawn) = (Pose::default(), Pose::default());
+        let mut all = vec![];
+        for k in 0..40 {
+            let t = k as f32 * 0.047;
+            rig.sample(&tracks, Some(0), t, true, &mut simulated);
+            model.rig.sample(base.tracks(), Some(0), t, true, &mut drawn);
+            assert_eq!(simulated.world, drawn.world, "the picture shows what the simulation reads");
+            all.push(simulated.world.clone());
+        }
+        (out.assets["live"].settings[FIELD].clone(), all)
+    };
+    let mut pose = Pose::default();
+    let (kept, before) = poses(&p);
+    assert_eq!(kept, old);
+    for (k, world) in before.iter().enumerate() {
+        rig.sample(keys, Some(0), k as f32 * 0.047, true, &mut pose);
+        assert_eq!(&pose.world, world);
+    }
+
+    let row = pose_binding::bind(&root.0, &mut p, &json!({"asset":"live"})).unwrap();
+    assert_eq!(row["packed"], json!(true), "{row}");
+    let (fresh, after) = poses(&p);
+    assert_eq!((&fresh["version"], &fresh["rigId"]), (&json!(2), &old["rigId"]));
+    assert_ne!(before, after);
+    for (x, y) in before.iter().flatten().zip(after.iter().flatten()) {
+        assert!(x.abs_diff_eq(*y, 1e-3));
+    }
+
+    // The author can ask for exact keys, and then a pin holds them again.
+    p.assets.get_mut("live").unwrap().settings["clipPrecision"] = json!("exact");
+    let row = pose_binding::bind(&root.0, &mut p, &json!({"asset":"live"})).unwrap();
+    assert_eq!(row["packed"], json!(false));
+    assert_eq!(p.assets["live"].settings[FIELD], old);
+    p.assets.get_mut("live").unwrap().settings["clipPrecision"] = json!("about right");
+    assert!(assets::validate(&p).unwrap_err().to_string().contains("model live: clipPrecision expects"));
+}

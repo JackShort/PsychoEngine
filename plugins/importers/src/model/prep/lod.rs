@@ -306,6 +306,11 @@ pub(super) fn prepare(
     if let Some(clusters) = asset.settings.get("clustered") {
         metadata["clustered"] = clusters.clone();
     }
+    // The exact keys pass through, so the author's choice does too.
+    let precision = [Some(&asset.settings), asset.settings.get("recipe")];
+    if let Some(value) = precision.into_iter().flatten().find_map(|v| v.get(art::visual::clips::SETTING)) {
+        metadata[art::visual::clips::SETTING] = value.clone();
+    }
     package.report["coarseTriangles"] = json!(n);
     package.report["vertices"] = json!(
         package

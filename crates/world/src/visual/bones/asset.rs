@@ -5,7 +5,7 @@
 //! which differ from them a little. Only a new pin writes it, so a recording
 //! of a game with an older pin keeps its poses.
 use crate::Result;
-use crate::visual::evaluator::{Key, Keys, NATIVE_MAX_KEYS, Rig, Tracks};
+use crate::visual::evaluator::{Key, NATIVE_MAX_KEYS, Rig, Tracks};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use glam::Mat4;
 use serde_json::Value;
@@ -80,7 +80,7 @@ pub fn encode<'k>(
     asset: &crate::Asset,
     mesh_id: &str,
     rig: &Rig,
-    keys: impl Into<Keys<'k>>,
+    keys: impl Into<crate::visual::evaluator::Keys<'k>>,
     correction: Option<[f32; 16]>,
 ) -> Result<Value> {
     let keys = keys.into();

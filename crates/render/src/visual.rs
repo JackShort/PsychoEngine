@@ -1263,7 +1263,7 @@ struct Planner {
     origin: Vec3,
     roots: Vec<Root>,
     models: Vec<SourceModel>,
-    keys: Vec<Key>,
+    keys: Tracks,
     opaque: Batch,
     viewmodel_opaque: Batch,
     viewmodel_transparent: Batch,
@@ -1546,7 +1546,7 @@ impl Planner {
             origin: Vec3::ZERO,
             roots,
             models,
-            keys: std::mem::take(&mut stream.keys),
+            keys: Tracks { exact: std::mem::take(&mut stream.keys), packed: std::mem::take(&mut stream.packed) },
             opaque: Batch::default(),
             viewmodel_opaque: Batch::default(),
             viewmodel_transparent: Batch::default(),
@@ -3714,7 +3714,7 @@ impl Visuals {
             let stride=std::mem::size_of::<ModelVertex>();
             let residency=self.residency.as_mut().ok_or("cluster pool missing")?;
             let (pool_v,pool_i)=residency.pool();
-            if !stream.deltas.is_empty()||!stream.keys.is_empty()||
+            if !stream.deltas.is_empty()||!stream.keys.is_empty()||!stream.packed.is_empty()||
                 stream.vertices.len()>pool_v as usize||stream.indices.len()>pool_i as usize{
                 return Err("invalid cluster page payload or capacity".into())
             }

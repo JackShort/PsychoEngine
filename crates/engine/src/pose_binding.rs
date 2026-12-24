@@ -3,11 +3,12 @@
 use crate::error::{Args, id, page};
 use crate::importers::{decode_imported_mesh as decode, imported_mesh as imported};
 use anyhow::{Context, Result, ensure};
-use art::visual::Imported;
+use art::visual::{Imported, clips::Precision};
 use serde_json::{Value, json};
 use std::path::Path;
 use world::plugin::entity_key as key;
 use world::visual::bones::asset::{self, FIELD};
+use world::visual::evaluator::Tracks;
 use world::{Asset, Project, Visual};
 
 fn summarize(name: &str, model: &Asset) -> Result<Value> {
@@ -19,7 +20,10 @@ fn summarize(name: &str, model: &Asset) -> Result<Value> {
         row["meshId"] = json!(mesh);
         row["meshWords"] = json!(asset::words(mesh).map_err(anyhow::Error::msg)?);
         row["rigId"] = binding["rigId"].clone();
-        row["encodedBytes"] = json!(binding.text("rig")?.len() + binding.text("keys")?.len());
+        // Without clips, or with packed ones alone, there are no keys.
+        let size = |field: &str| binding[field].as_str().map_or(0, str::len);
+        row["encodedBytes"] = json!(size("rig") + size("keys") + size("packed"));
+        row["packed"] = json!(size("packed") > 0);
         row["stale"] = json!(binding["sourceDigest"] != model.digest);
     }
     Ok(row)
@@ -47,7 +51,7 @@ pub fn bind(root: &Path, p: &mut Project, a: &Value) -> Result<Value> {
             "meshId changed. Inspect models.mesh again"
         );
     }
-    pin(name, model, &data)
+    pin(name, model, data)
 }
 
 /// Settle the pin of the asset `name`, which has just taken the place of `old`.
@@ -95,7 +99,7 @@ pub fn replaced(
 fn bind_import(p: &mut Project, name: &str, bytes: &[u8]) -> Result<Value> {
     let model = p.assets.get_mut(name).context("unknown model asset")?;
     let data = decode(model, bytes)?;
-    pin(name, model, &data)
+    pin(name, model, data)
 }
 
 /// Rig nodes that `old` pinned and `new` no longer has. Scripts name bones and
@@ -108,13 +112,20 @@ fn lost_nodes(old: &Value, new: &Value) -> Result<Vec<String>> {
     Ok(lost.into_iter().collect())
 }
 
-fn pin(name: &str, model: &mut Asset, data: &Imported) -> Result<Value> {
+fn pin(name: &str, model: &mut Asset, mut data: Imported) -> Result<Value> {
+    // The identities name the exact keys of the model file, and the pin holds
+    // the clips as an export packs them.
     let (mesh_id, rig_id) = data.mesh_ids();
-    let binding = asset::encode(
+    let keys = data.stream.keys.len();
+    let precision = Precision::read(&model.settings).map_err(anyhow::Error::msg)?;
+    let report = data.pack_clips(&precision).map_err(anyhow::Error::msg)?;
+    let tracks = Tracks { exact: data.stream.keys, packed: data.stream.packed };
+    let binding = asset::encode_packed(
         model,
         &mesh_id,
+        &rig_id,
         &data.model.rig,
-        &data.stream.keys,
+        &tracks,
         data.model.correction,
     )
     .map_err(anyhow::Error::msg)?;
@@ -130,7 +141,8 @@ fn pin(name: &str, model: &mut Asset, data: &Imported) -> Result<Value> {
     let mut info = summarize(name, model)?;
     info["nodes"] = json!(data.model.rig.nodes.len());
     info["clips"] = json!(data.model.rig.clips.len());
-    info["keys"] = json!(data.stream.keys.len());
+    info["keys"] = json!(keys);
+    info["animation"] = json!(report);
     Ok(info)
 }
 
