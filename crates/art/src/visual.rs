@@ -71,7 +71,7 @@ pub struct ModelVertex {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LegacyVertex {
-    head: [u8; 36],
+    head: [u32; 9],
     weights: [u8; 4],
 }
 impl ModelVertex {
@@ -191,7 +191,7 @@ impl Stream {
                 .into_iter()
                 .map(|old| {
                     let mut v = ModelVertex::zeroed();
-                    bytemuck::bytes_of_mut(&mut v)[..36].copy_from_slice(&old.head);
+                    bytemuck::bytes_of_mut(&mut v)[..36].copy_from_slice(bytemuck::bytes_of(&old.head));
                     v.weights = old.weights;
                     v
                 })
