@@ -373,10 +373,45 @@ pub fn worker(root:&Path,actor:&str,sid:&str,id:&str,lease:&str)->Result<()>{
     if let Err(err)=outcome{fail(&db,&s,id,lease,&err)?;}
     let temp=stage(&db,lease)?;
     if temp.is_dir(){let _=fs::remove_dir_all(temp);}
+    let _=fs::remove_file(log(&db,id)?);
     Ok(())
 }
+/// Where the next worker of a job writes what goes wrong. Without the file the job runs all the same.
+fn notes(file:&Path,lease:&str)->Stdio{
+    let open=||->std::io::Result<fs::File>{
+        if let Some(dir)=file.parent(){fs::create_dir_all(dir)?}
+        let mut out=fs::OpenOptions::new().create(true).append(true).open(file)?;
+        std::io::Write::write_all(&mut out,format!("== worker {lease}\n").as_bytes())?;
+        Ok(out)
+    };
+    open().map_or_else(|_|Stdio::null(),Stdio::from)
+}
+/// What the workers of a job wrote before they stopped, one part for each worker.
+fn log(db:&Db,id:&str)->Result<PathBuf>{
+    project::local(&db.root,&format!(".engine/work/{}.log",error::id(id)?))
+}
+/// How often a worker of the job crashed, and what the last one said. A worker that was stopped
+/// from outside, with the computer for example, says nothing and is not counted.
+fn crashes(text:&str)->(usize,Option<String>){
+    let marks=["panicked at","has overflowed its stack","memory allocation of"];
+    let parts:Vec<_>=text.split("== worker ").filter_map(|part|marks.iter().filter_map(|m|part.find(m)).min()
+        .map(|at|part[part[..at].rfind('\n').map_or(0,|n|n+1)..].lines().take(3).map(str::trim).filter(|l|!l.is_empty()&&!l.starts_with("note:")&&!l.starts_with("stack backtrace"))
+            .collect::<Vec<_>>().join(" ").chars().take(600).collect::<String>())).collect();
+    (parts.len(),parts.last().cloned())
+}
 /// Reconcile after a restart. A late worker loses its right to promote when its lease changes.
+/// A job whose worker crashed gets a second one. After the second crash it fails with the reason.
 fn launch(db:&Db,s:&Session,id:&str)->Result<()>{
+    let file=log(db,id)?;
+    if let (2..,Some(last))=crashes(&String::from_utf8_lossy(&fs::read(&file).unwrap_or_default())){
+        let lost:Option<String>=db.sql.query_row("select lease from jobs where id=? and session=? and state='running' and updated<?",
+            params![id,s.id,now()-LEASE],|r|r.get(0)).optional()?.flatten();
+        if let Some(lease)=lost{
+            fail(db,s,id,&lease,&anyhow::anyhow!("the worker of this job crashed twice: {last}"))?;
+            let _=fs::remove_file(file);
+        }
+        return Ok(())
+    }
     let tx=transaction(&db.sql)?;
     store::check_active(&tx,s)?;
     let lease=token(&tx,"lease")?;
@@ -388,7 +423,7 @@ fn launch(db:&Db,s:&Session,id:&str)->Result<()>{
     if CLI_WORKERS.load(std::sync::atomic::Ordering::Relaxed){
         let result=std::env::current_exe().and_then(|binary| {
             Command::new(binary).arg("__worker").arg(&db.root).args([&s.actor,&s.id,id,&lease])
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(notes(&file,&lease)).spawn()
         });
         match result{
             Ok(mut process)=>{thread::spawn(move||{let _=process.wait();});},
@@ -715,6 +750,40 @@ mod tests {
         );
         let loaded = store::read(&db.sql, &rev_web)?;
         assert!(!loaded.budgets().web_portability_warnings().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_whose_worker_crashes_twice_fails_with_the_reason() -> Result<()> {
+        let dir = TempDir::new("jobs_crash")?;
+        let db = Db::open(&dir.0, "ada")?;
+        let s = open_session(&db)?;
+        let lapsed = |id: &str| {
+            db.sql.execute(
+                "insert into jobs(id,session,revision,operation,args,state,created,updated,lease) values(?,?,?,'build.create','{}','running',0,0,'lease_a')",
+                params![id, s.id, s.head],
+            )
+        };
+        let said = |id: &str, text: &str| -> Result<()> {
+            let file = log(&db, id)?;
+            fs::create_dir_all(file.parent().unwrap())?;
+            Ok(fs::write(file, text)?)
+        };
+        let panic = "== worker lease_a\n\nthread 'pe-world-7' (12) panicked at crates/world/src/clip.rs:112:35:\nindex out of bounds: the len is 1 but the index is 1\nstack backtrace:\n";
+        lapsed("job_a")?;
+        said("job_a", &format!("{panic}{panic}"))?;
+        let out = wait(&db, &s, &json!({"job": "job_a", "timeoutMs": 4000}))?;
+        assert_eq!(out["state"], "failed", "{out}");
+        let text = out["error"]["message"].as_str().unwrap();
+        assert!(text.contains("crashed twice") && text.contains("clip.rs:112:35") && text.contains("the index is 1"), "{text}");
+        assert!(!text.contains("backtrace") && !log(&db, "job_a")?.exists(), "{text}");
+
+        // One crash and any number of stops from outside get another worker.
+        lapsed("job_b")?;
+        said("job_b", &format!("== worker lease_x\n== worker lease_y\n{panic}== worker lease_z\n"))?;
+        launch(&db, &s, "job_b")?;
+        let lease: Option<String> = db.sql.query_row("select lease from jobs where id='job_b'", [], |r| r.get(0))?;
+        assert_ne!(lease.as_deref(), Some("lease_a"));
         Ok(())
     }
 
